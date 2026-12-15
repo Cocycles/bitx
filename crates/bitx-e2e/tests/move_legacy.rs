@@ -17,26 +17,12 @@ fn component_files(ws: &Path) -> Vec<String> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
-            let rel = p
-                .strip_prefix(base)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
             if p.is_dir() {
                 if !matches!(rel.as_str(), "node_modules" | ".bit" | ".git") {
                     walk(base, &p, out);
                 }
-            } else if !matches!(
-                rel.as_str(),
-                ".bitmap"
-                    | "workspace.jsonc"
-                    | "package.json"
-                    | "bit.lock"
-                    | "tsconfig.json"
-                    | ".gitignore"
-                    | "AGENTS.md"
-                    | ".mcp.json"
-            ) {
+            } else if !matches!(rel.as_str(), ".bitmap" | "workspace.jsonc" | "package.json" | "bit.lock" | "tsconfig.json" | ".gitignore" | "AGENTS.md" | ".mcp.json") {
                 out.push(rel);
             }
         }
@@ -101,10 +87,7 @@ fn moving_an_imported_component_moves_its_files() {
     let (_a, h) = moved_after_import();
     let files = component_files(&h.ws);
     assert!(!files.is_empty());
-    assert!(
-        files.iter().all(|f| f.starts_with("components/utils")),
-        "{files:?}"
-    );
+    assert!(files.iter().all(|f| f.starts_with("components/utils")), "{files:?}");
 }
 
 /// move root directory after import › should not recognize the component as modified

@@ -52,58 +52,27 @@ impl Obj for LaneObj {
     }
     fn field(&self, name: &str, args: &Args) -> Result<Out> {
         let snap = self.ui.model.snapshot();
-        let comp = |id: &str| {
-            self.ui
-                .model
-                .component(&snap, id)
-                .map(|c| Out::obj(super::schema::CompObj::new(c, self.ui.clone())))
-        };
+        let comp = |id: &str| self.ui.model.component(&snap, id).map(|c| Out::obj(super::schema::CompObj::new(c, self.ui.clone())));
         Ok(match name {
             "components" => {
-                let ids = self.v["laneComponentIds"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                let ids = self.v["laneComponentIds"].as_array().cloned().unwrap_or_default();
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|l| l as usize)
-                    .unwrap_or(usize::MAX);
+                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize).unwrap_or(usize::MAX);
                 Out::List(
                     ids.iter()
                         .skip(offset)
                         .take(limit)
-                        .filter_map(|i| {
-                            comp(&format!(
-                                "{}/{}@{}",
-                                i["scope"].as_str()?,
-                                i["name"].as_str()?,
-                                i["version"].as_str().unwrap_or_default()
-                            ))
-                        })
+                        .filter_map(|i| comp(&format!("{}/{}@{}", i["scope"].as_str()?, i["name"].as_str()?, i["version"].as_str().unwrap_or_default())))
                         .collect(),
                 )
             }
-            "readmeComponent" => self.v["readmeComponent"]
-                .as_str()
-                .and_then(comp)
-                .unwrap_or_else(Out::null),
-            _ => JsonObj {
-                ty: "Lane",
-                v: self.v.clone(),
-                nested: LANE_NESTED,
-            }
-            .field(name, args)?,
+            "readmeComponent" => self.v["readmeComponent"].as_str().and_then(comp).unwrap_or_else(Out::null),
+            _ => JsonObj { ty: "Lane", v: self.v.clone(), nested: LANE_NESTED }.field(name, args)?,
         })
     }
 }
 
-const LANE_NESTED: &[(&str, &str)] = &[
-    ("id", "LaneId"),
-    ("createdBy", "LaneOwner"),
-    ("laneComponentIds", "ComponentID"),
-];
+const LANE_NESTED: &[(&str, &str)] = &[("id", "LaneId"), ("createdBy", "LaneOwner"), ("laneComponentIds", "ComponentID")];
 
 /// main as the UI's default lane: the workspace's components at main's heads (a tag when tagged)
 fn default_lane(ui: &Arc<Ui>) -> Out {
@@ -138,79 +107,37 @@ impl Obj for Lanes {
         Ok(match name {
             "id" => "lanes".into(),
             "list" => {
-                let ids: Option<Vec<String>> =
-                    args.get("ids").and_then(|v| v.as_array()).map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    });
-                let search = args
-                    .get("search")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_lowercase();
+                let ids: Option<Vec<String>> = args.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                let search = args.get("search").and_then(|v| v.as_str()).unwrap_or_default().to_lowercase();
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|l| l as usize)
-                    .unwrap_or(usize::MAX);
+                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize).unwrap_or(usize::MAX);
                 // local lanes, newest first, then main
                 let mut local: Vec<&LaneInfo> = lanes.iter().filter(|l| l.id.is_some()).collect();
-                let date = |l: &LaneInfo| {
-                    l.log["date"]
-                        .as_str()
-                        .and_then(|d| d.parse::<u64>().ok())
-                        .or_else(|| l.log["date"].as_u64())
-                        .unwrap_or(0)
-                };
+                let date = |l: &LaneInfo| l.log["date"].as_str().and_then(|d| d.parse::<u64>().ok()).or_else(|| l.log["date"].as_u64()).unwrap_or(0);
                 local.sort_by_key(|l| std::cmp::Reverse(date(l)));
-                let wanted = |name: &str| {
-                    ids.as_ref().is_none_or(|ids| {
-                        ids.iter()
-                            .any(|i| i == name || i.rsplit('/').next() == Some(name))
-                    })
-                };
-                let matches =
-                    |text: String| search.is_empty() || text.to_lowercase().contains(&search);
+                let wanted = |name: &str| ids.as_ref().is_none_or(|ids| ids.iter().any(|i| i == name || i.rsplit('/').next() == Some(name)));
+                let matches = |text: String| search.is_empty() || text.to_lowercase().contains(&search);
                 let mut items: Vec<Out> = local
                     .into_iter()
                     .filter(|l| wanted(&l.name()) || l.id.as_ref().is_some_and(|i| wanted(&i.name)))
-                    .filter(|l| {
-                        matches(format!(
-                            "{} {}",
-                            l.name(),
-                            l.log["username"].as_str().unwrap_or_default()
-                        ))
-                    })
+                    .filter(|l| matches(format!("{} {}", l.name(), l.log["username"].as_str().unwrap_or_default())))
                     .map(|l| lane(&self.ui, l, None))
                     .collect();
-                if wanted(crate::heads::DEFAULT_LANE)
-                    && matches(crate::heads::DEFAULT_LANE.to_string())
-                {
+                if wanted(crate::heads::DEFAULT_LANE) && matches(crate::heads::DEFAULT_LANE.to_string()) {
                     items.push(default_lane(&self.ui));
                 }
                 Out::List(items.into_iter().skip(offset).take(limit).collect())
             }
-            "current" => {
-                match current.and_then(|c| lanes.iter().find(|l| l.id.as_ref() == Some(&c))) {
-                    Some(l) => {
-                        let in_ws: std::collections::HashSet<String> = self
-                            .ui
-                            .model
-                            .snapshot()
-                            .comps
-                            .iter()
-                            .map(|c| c.key())
-                            .collect();
-                        lane(&self.ui, l, Some(&in_ws))
-                    }
-                    // on main, main is the current lane (legacy getCurrentLaneId falls back to the default lane): the UI
-                    // lists the workspace's components only while it views the current lane, so a null here left the
-                    // components sidebar empty
-                    None => default_lane(&self.ui),
+            "current" => match current.and_then(|c| lanes.iter().find(|l| l.id.as_ref() == Some(&c))) {
+                Some(l) => {
+                    let in_ws: std::collections::HashSet<String> = self.ui.model.snapshot().comps.iter().map(|c| c.key()).collect();
+                    lane(&self.ui, l, Some(&in_ws))
                 }
-            }
+                // on main, main is the current lane (legacy getCurrentLaneId falls back to the default lane): the UI
+                // lists the workspace's components only while it views the current lane, so a null here left the
+                // components sidebar empty
+                None => default_lane(&self.ui),
+            },
             "default" => default_lane(&self.ui),
             other => return Err(anyhow!("Lanes.{other} isn't served by bitx yet")),
         })

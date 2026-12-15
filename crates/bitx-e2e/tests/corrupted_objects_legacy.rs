@@ -24,15 +24,8 @@ fn setup() -> Helper {
     h.bit("tag");
     h.bit("export");
     let comp = h.json("cat-component comp1@latest");
-    let hash = comp["files"][0]["file"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{comp}"))
-        .to_string();
-    fs::write(
-        h.path(&format!(".bit/objects/{}/{}", &hash[..2], &hash[2..])),
-        "",
-    )
-    .unwrap();
+    let hash = comp["files"][0]["file"].as_str().unwrap_or_else(|| panic!("{comp}")).to_string();
+    fs::write(h.path(&format!(".bit/objects/{}/{}", &hash[..2], &hash[2..])), "").unwrap();
     h
 }
 
@@ -54,11 +47,6 @@ fn import_all_history_fixes_it() {
     // must be back (non-empty) after the import.
     let comp = h.json("cat-component comp1@latest");
     let hash = comp["files"][0]["file"].as_str().unwrap().to_string();
-    let len = fs::metadata(h.path(&format!(".bit/objects/{}/{}", &hash[..2], &hash[2..])))
-        .unwrap()
-        .len();
-    assert!(
-        len > 0,
-        "the corrupted object is still empty after import --all-history"
-    );
+    let len = fs::metadata(h.path(&format!(".bit/objects/{}/{}", &hash[..2], &hash[2..]))).unwrap().len();
+    assert!(len > 0, "the corrupted object is still empty after import --all-history");
 }

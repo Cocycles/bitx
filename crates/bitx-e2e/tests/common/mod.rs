@@ -50,20 +50,11 @@ static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 /// `.bit/.bitx-background.lock` (the API verdicts' refresh `.bit/.bitx-api-refresh.lock`) while it runs, which
 /// bitx's own commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
 pub fn wait_for_background(ws: &Path) {
-    for lock in [
-        ws.join(".bit").join(".bitx-background.lock"),
-        ws.join(".bit").join(".bitx-api-refresh.lock"),
-    ] {
-        let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock) else {
-            continue;
-        };
+    for lock in [ws.join(".bit").join(".bitx-background.lock"), ws.join(".bit").join(".bitx-api-refresh.lock")] {
+        let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock) else { continue };
         let started = std::time::Instant::now();
         while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(120),
-                "bitx background work in {} still running after 2 minutes",
-                ws.display()
-            );
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
@@ -76,12 +67,7 @@ pub fn remove_dir_all_retrying(p: &Path) -> std::io::Result<()> {
     let started = std::time::Instant::now();
     loop {
         match fs::remove_dir_all(p) {
-            Err(e)
-                if e.raw_os_error() == Some(32)
-                    && started.elapsed() < std::time::Duration::from_secs(10) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(100))
-            }
+            Err(e) if e.raw_os_error() == Some(32) && started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(100)),
             r => return r,
         }
     }
@@ -105,16 +91,8 @@ pub fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<
     {
         // a relative target with '/' in it doesn't resolve on Windows: its separators are the platform's
         let src = PathBuf::from(src.to_string_lossy().replace('/', "\\"));
-        let target = if src.is_absolute() {
-            src.clone()
-        } else {
-            dst.parent().unwrap_or(Path::new(".")).join(&src)
-        };
-        if target.is_dir() {
-            std::os::windows::fs::symlink_dir(&src, dst)
-        } else {
-            std::os::windows::fs::symlink_file(&src, dst)
-        }
+        let target = if src.is_absolute() { src.clone() } else { dst.parent().unwrap_or(Path::new(".")).join(&src) };
+        if target.is_dir() { std::os::windows::fs::symlink_dir(&src, dst) } else { std::os::windows::fs::symlink_file(&src, dst) }
     }
 }
 
@@ -160,11 +138,7 @@ pub fn posix_tool(name: &str) -> PathBuf {
 /// A Node package manager's command (`npm`, `npx`, `pnpm`, `yarn`): on Windows its `.cmd` shim, which a process
 /// started without a shell only finds by its full name.
 pub fn node_tool(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.cmd")
-    } else {
-        name.to_string()
-    }
+    if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() }
 }
 
 /// Python 3: `python3`; on Windows the `py -3` launcher (there `python3` is only the Microsoft Store's stub).
@@ -181,11 +155,7 @@ pub fn python() -> Command {
 /// A program printing the SHA-1 of its stdin (`<hex>  -`): `shasum`, which macOS has; `sha1sum` from Git on
 /// Windows, which has no `shasum`.
 pub fn sha1_tool() -> PathBuf {
-    if cfg!(windows) {
-        posix_tool("sha1sum")
-    } else {
-        PathBuf::from("shasum")
-    }
+    if cfg!(windows) { posix_tool("sha1sum") } else { PathBuf::from("shasum") }
 }
 
 /// Remove the link at `p` itself, never what it points at (the harness's link to the real `~/.bitx/store`, say):
@@ -228,23 +198,11 @@ pub fn lazy_runtime_by_default() {
 /// global config read from the case's home (a Homebrew or nvm one would route a case's installs elsewhere). A case
 /// that needs one passes it.
 pub fn isolate_npm_config(c: &mut Command, home: &Path) {
-    const KEYS: [&str; 8] = [
-        "https_proxy",
-        "http_proxy",
-        "proxy",
-        "all_proxy",
-        "no_proxy",
-        "node_extra_ca_certs",
-        "xdg_config_home",
-        "prefix",
-    ];
+    const KEYS: [&str; 8] = ["https_proxy", "http_proxy", "proxy", "all_proxy", "no_proxy", "node_extra_ca_certs", "xdg_config_home", "prefix"];
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().to_string();
         let l = k.to_lowercase();
-        if l.starts_with("npm_config_")
-            || l.starts_with("pnpm_config_")
-            || KEYS.contains(&l.as_str())
-        {
+        if l.starts_with("npm_config_") || l.starts_with("pnpm_config_") || KEYS.contains(&l.as_str()) {
             c.env_remove(&k);
         }
     }
@@ -257,29 +215,20 @@ pub fn isolate_npm_config(c: &mut Command, home: &Path) {
 pub fn bin() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        let real = PathBuf::from(
-            std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"),
-        );
+        let real = PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"));
         if real.file_stem().is_some_and(|s| s == "bitx") {
             return real;
         }
-        let Ok(real) = fs::canonicalize(&real) else {
-            return real;
-        };
+        let Ok(real) = fs::canonicalize(&real) else { return real };
         #[cfg(windows)]
-        let dir = real
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(format!("as-bitx-{}", std::process::id()));
+        let dir = real.parent().unwrap_or(Path::new(".")).join(format!("as-bitx-{}", std::process::id()));
         #[cfg(not(windows))]
         let dir = std::env::temp_dir().join(format!("bitx-e2e-bin-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let link = dir.join(if cfg!(windows) { "bitx.exe" } else { "bitx" });
         let _ = fs::remove_file(&link);
         #[cfg(windows)]
-        fs::hard_link(&real, &link)
-            .or_else(|_| fs::copy(&real, &link).map(|_| ()))
-            .unwrap();
+        fs::hard_link(&real, &link).or_else(|_| fs::copy(&real, &link).map(|_| ())).unwrap();
         #[cfg(not(windows))]
         std::os::unix::fs::symlink(&real, &link).unwrap();
         link
@@ -297,18 +246,9 @@ pub fn real_bin() -> PathBuf {
 /// `$HOME/.cargo` unless told otherwise, so a case running cargo (a crate's build) points them at the real ones.
 #[allow(dead_code)]
 pub fn toolchain_env() -> Vec<(&'static str, PathBuf)> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let of = |k: &str, dir: &str| {
-        std::env::var_os(k)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(dir))
-    };
-    vec![
-        ("RUSTUP_HOME", of("RUSTUP_HOME", ".rustup")),
-        ("CARGO_HOME", of("CARGO_HOME", ".cargo")),
-    ]
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let of = |k: &str, dir: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| home.join(dir));
+    vec![("RUSTUP_HOME", of("RUSTUP_HOME", ".rustup")), ("CARGO_HOME", of("CARGO_HOME", ".cargo"))]
 }
 
 impl Helper {
@@ -320,20 +260,11 @@ impl Helper {
     /// A fresh case with an initialized workspace whose default scope is `scope`.
     pub fn new_with_scope(scope: &str) -> Self {
         lazy_runtime_by_default();
-        let root = std::env::temp_dir().join(format!(
-            "bitx-e2e-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let home = root.join("home");
         fs::create_dir_all(home.join(".bitx")).unwrap();
-        let real = PathBuf::from(
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .expect("HOME"),
-        )
-        .join(".bitx");
+        let real = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).expect("HOME")).join(".bitx");
         if real.join("store").exists() {
             symlink(&real.join("store"), &home.join(".bitx").join("store")).unwrap();
         }
@@ -348,15 +279,8 @@ impl Helper {
         }
         let ws = root.join("ws");
         fs::create_dir_all(&ws).unwrap();
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ws.clone());
-        let h = Helper {
-            root,
-            ws,
-            owned: true,
-            kept: Default::default(),
-        };
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        let h = Helper { root, ws, owned: true, kept: Default::default() };
         h.bit(&format!("init --bitmap --default-scope {scope}"));
         h.disable_missing_manually_configured_packages_issue();
         h
@@ -367,9 +291,7 @@ impl Helper {
     /// `teambit.component/issues` `ignoreIssues`, as `workspaceJsonc.disableMissingManuallyConfiguredPackagesIssue()`.
     pub fn disable_missing_manually_configured_packages_issue(&self) {
         let p = self.ws.join("workspace.jsonc");
-        let Ok(text) = fs::read_to_string(&p) else {
-            return;
-        };
+        let Ok(text) = fs::read_to_string(&p) else { return };
         if text.contains("teambit.component/issues") {
             return;
         }
@@ -390,23 +312,13 @@ impl Helper {
     pub fn another_workspace(&self, name: &str, default_scope: &str) -> Helper {
         let ws = self.root.join(name);
         fs::create_dir_all(&ws).unwrap();
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ws.clone());
-        let h = Helper {
-            root: self.root.clone(),
-            ws,
-            owned: false,
-            kept: Default::default(),
-        };
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        let h = Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() };
         h.bit(&format!("init --bitmap --default-scope {default_scope}"));
         h.disable_missing_manually_configured_packages_issue();
         for e in fs::read_dir(&self.root).unwrap().flatten() {
             let p = e.path();
-            if p.join("objects").is_dir()
-                && p.join("scope.json").is_file()
-                && !p.join(".bit").exists()
-            {
+            if p.join("objects").is_dir() && p.join("scope.json").is_file() && !p.join(".bit").exists() {
                 h.connect(&e.file_name().to_string_lossy(), &p);
             }
         }
@@ -419,15 +331,8 @@ impl Helper {
         self.settle();
         let ws = self.root.join(name);
         fs::rename(&self.ws, &ws).unwrap();
-        LIVE.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ws.clone());
-        Helper {
-            root: self.root.clone(),
-            ws,
-            owned: false,
-            kept: Default::default(),
-        }
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() }
     }
 
     /// Wait for bitx's background work in this workspace ([`wait_for_background`]).
@@ -439,23 +344,8 @@ impl Helper {
     /// (`__api-types-refresh`) - and that judging waited for: the next status shows TypeScript's verdicts. (In CI, as
     /// the cases run, status shows syntax's and judges nothing.)
     pub fn judge_status_api(&self) -> Run {
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = self
-            .command("status --log")
-            .env_remove("CI")
-            .output()
-            .unwrap();
-        let r = Run {
-            out: strip_ansi(&format!(
-                "{}{}",
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            )),
-            ok: status.success(),
-        };
+        let Output { status, stdout, stderr } = self.command("status --log").env_remove("CI").output().unwrap();
+        let r = Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() };
         assert!(r.ok, "{}", r.out);
         self.settle();
         r
@@ -473,24 +363,8 @@ impl Helper {
         let dir = self.root.join(name);
         if !dir.exists() {
             fs::create_dir_all(&dir).unwrap();
-            let out = Command::new(bin())
-                .current_dir(&dir)
-                .args(["init", "--bare", name])
-                .env("HOME", self.root.join("home"))
-                .env("USERPROFILE", self.root.join("home"))
-                .env(
-                    "LOCALAPPDATA",
-                    self.root.join("home").join("AppData").join("Local"),
-                )
-                .env("CI", "1")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "bit init --bare {name} failed:\n{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let out = Command::new(bin()).current_dir(&dir).args(["init", "--bare", name]).env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+            assert!(out.status.success(), "bit init --bare {name} failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
         self.connect(name, &dir);
         dir
@@ -509,48 +383,23 @@ impl Helper {
         let mut c = Command::new(bin());
         c.current_dir(&self.ws)
             .args(split(line).into_iter().flat_map(|a| self.glob(a)))
-            .env("HOME", self.root.join("home"))
-            .env("USERPROFILE", self.root.join("home"))
-            .env(
-                "LOCALAPPDATA",
-                self.root.join("home").join("AppData").join("Local"),
-            )
+            .env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local"))
             .env("CI", "1")
             .envs(toolchain_env())
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
             // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
-            .env(
-                "BITX_E2E_CASE",
-                std::thread::current().name().unwrap_or_default(),
-            )
+            .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")
             // run as bitx (`bin()`), whatever name a shim passed down to the suite
             .env_remove("BITX_INVOKED_AS");
         // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
-        for k in [
-            "BIT_CLOUD_TOKEN",
-            "BIT_CLOUD_ID_TOKEN",
-            "ACTIONS_ID_TOKEN_REQUEST_URL",
-            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        ] {
+        for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
             c.env_remove(k);
         }
         // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
-        for k in [
-            "GITHUB_ACTIONS",
-            "GITHUB_STEP_SUMMARY",
-            "GITLAB_CI",
-            "TF_BUILD",
-            "TEAMCITY_VERSION",
-            "BUILDKITE",
-            "BITBUCKET_BUILD_NUMBER",
-            "CIRCLECI",
-            "JENKINS_URL",
-            "BITX_CI_FORMAT",
-            "FORCE_COLOR",
-        ] {
+        for k in ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITLAB_CI", "TF_BUILD", "TEAMCITY_VERSION", "BUILDKITE", "BITBUCKET_BUILD_NUMBER", "CIRCLECI", "JENKINS_URL", "BITX_CI_FORMAT", "FORCE_COLOR"] {
             c.env_remove(k);
         }
         isolate_npm_config(&mut c, &self.root.join("home"));
@@ -559,52 +408,20 @@ impl Helper {
 
     /// Run `bit <line>`; the output is stdout and stderr together, without colors.
     pub fn run(&self, line: &str) -> Run {
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = self.command(line).output().unwrap();
-        Run {
-            out: strip_ansi(&format!(
-                "{}{}",
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            )),
-            ok: status.success(),
-        }
+        let Output { status, stdout, stderr } = self.command(line).output().unwrap();
+        Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
     }
 
     /// `run` with extra environment variables (e.g. a registry URL override).
     pub fn run_with(&self, line: &str, env: &[(&str, &str)]) -> Run {
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = self
-            .command(line)
-            .envs(env.iter().copied())
-            .output()
-            .unwrap();
-        Run {
-            out: strip_ansi(&format!(
-                "{}{}",
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            )),
-            ok: status.success(),
-        }
+        let Output { status, stdout, stderr } = self.command(line).envs(env.iter().copied()).output().unwrap();
+        Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
     }
 
     /// Start `bit <line>` with extra environment variables, its stdout and stderr piped: a command that runs while the
     /// case does something else.
     pub fn spawn_with(&self, line: &str, env: &[(&str, &str)]) -> std::process::Child {
-        self.command(line)
-            .envs(env.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+        self.command(line).envs(env.iter().copied()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
     }
 
     /// Run `bit <line>`, which must succeed.
@@ -625,8 +442,7 @@ impl Helper {
     pub fn json(&self, line: &str) -> Value {
         let out = self.bit(&format!("{line} --json"));
         let start = out.find(['[', '{']).unwrap_or(0);
-        serde_json::from_str(&out[start..])
-            .unwrap_or_else(|e| panic!("bit {line} --json: {e}\n{out}"))
+        serde_json::from_str(&out[start..]).unwrap_or_else(|e| panic!("bit {line} --json: {e}\n{out}"))
     }
 
     /// `bitx ide <endpoint>` with `{"args": args}` on stdin (an IDE's request): its stdout, which must be JSON only,
@@ -640,39 +456,23 @@ impl Helper {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(serde_json::json!({ "args": args }).to_string().as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(serde_json::json!({ "args": args }).to_string().as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         if !out.status.success() {
             return Err(strip_ansi(&String::from_utf8_lossy(&out.stderr)));
         }
-        Ok(serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-            panic!(
-                "ide {endpoint}: stdout isn't JSON only ({e}):\n{}",
-                String::from_utf8_lossy(&out.stdout)
-            )
-        }))
+        Ok(serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("ide {endpoint}: stdout isn't JSON only ({e}):\n{}", String::from_utf8_lossy(&out.stdout))))
     }
 
     /// [`Helper::ide`], which must succeed.
     pub fn ide_ok(&self, endpoint: &str, args: Value) -> Value {
-        self.ide(endpoint, args)
-            .unwrap_or_else(|e| panic!("ide {endpoint} failed:\n{e}"))
+        self.ide(endpoint, args).unwrap_or_else(|e| panic!("ide {endpoint} failed:\n{e}"))
     }
 
     /// `bit list --json`: the entry of `id`.
     pub fn listed(&self, id: &str) -> Value {
         let list = self.json("list");
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .find(|c| c["id"] == id)
-            .cloned()
-            .unwrap_or_else(|| panic!("{id} not listed: {list}"))
+        list.as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or_else(|| panic!("{id} not listed: {list}"))
     }
 
     /// `bit status --json`.
@@ -689,14 +489,8 @@ impl Helper {
         let mut at = self.ws.clone();
         for part in Path::new(relative).components() {
             at.push(part);
-            let is_link = fs::symlink_metadata(&at)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            if is_link
-                && !fs::canonicalize(&at)
-                    .map(|t| t.starts_with(&root))
-                    .unwrap_or(true)
-            {
+            let is_link = fs::symlink_metadata(&at).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            if is_link && !fs::canonicalize(&at).map(|t| t.starts_with(&root)).unwrap_or(true) {
                 unlink(&at);
             }
         }
@@ -732,12 +526,7 @@ impl Helper {
             .env("GIT_COMMITTER_EMAIL", "dev@example.com")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
     }
 
     /// `.bitmap` as JSON (comment header skipped).
@@ -775,16 +564,9 @@ impl Helper {
 
     /// A shell's glob expansion of one argument (`dir/*`: the workspace entries it matches), else the argument.
     fn glob(&self, arg: String) -> Vec<String> {
-        let Some(prefix) = arg.strip_suffix("/*") else {
-            return vec![arg];
-        };
-        let Ok(entries) = fs::read_dir(self.ws.join(prefix)) else {
-            return vec![arg];
-        };
-        let mut out: Vec<String> = entries
-            .flatten()
-            .map(|e| format!("{prefix}/{}", e.file_name().to_string_lossy()))
-            .collect();
+        let Some(prefix) = arg.strip_suffix("/*") else { return vec![arg] };
+        let Ok(entries) = fs::read_dir(self.ws.join(prefix)) else { return vec![arg] };
+        let mut out: Vec<String> = entries.flatten().map(|e| format!("{prefix}/{}", e.file_name().to_string_lossy())).collect();
         out.sort();
         out
     }
@@ -795,13 +577,7 @@ impl Drop for Helper {
         // the case's workspaces leave the live list; the owner waits for their background work before removing them
         let mine: Vec<PathBuf> = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-            let (mine, rest) = live.drain(..).partition(|ws| {
-                if self.owned {
-                    ws.starts_with(&self.root)
-                } else {
-                    *ws == self.ws
-                }
-            });
+            let (mine, rest) = live.drain(..).partition(|ws| if self.owned { ws.starts_with(&self.root) } else { *ws == self.ws });
             *live = rest;
             mine
         };
@@ -886,61 +662,34 @@ pub fn version_numbers(v: &str) -> Vec<u64> {
 
 fn find_typescript(only_five: bool) -> Option<PathBuf> {
     if let Some(ts) = std::env::var_os("BITX_E2E_TYPESCRIPT").map(PathBuf::from) {
-        let version = fs::read_to_string(ts.join("package.json"))
-            .ok()
-            .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
-            .and_then(|p| p["version"].as_str().map(String::from))
-            .unwrap_or_default();
+        let version = fs::read_to_string(ts.join("package.json")).ok().and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()).and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_default();
         if !ts.join("lib").join("typescript.js").is_file() {
-            eprintln!(
-                "BITX_E2E_TYPESCRIPT={} has no lib/typescript.js: looking under ~/.bitx/runtime",
-                ts.display()
-            );
+            eprintln!("BITX_E2E_TYPESCRIPT={} has no lib/typescript.js: looking under ~/.bitx/runtime", ts.display());
         } else if only_five && !version.starts_with("5.") {
             eprintln!("BITX_E2E_TYPESCRIPT={} is TypeScript {version}, not 5.x: looking under ~/.bitx/runtime", ts.display());
         } else {
             return Some(ts);
         }
     }
-    let own = Command::new("sh")
-        .arg("-c")
-        .arg("eval echo ~$(id -un)")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|h| !h.is_empty());
+    let own = Command::new("sh").arg("-c").arg("eval echo ~$(id -un)").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|h| !h.is_empty());
     for home in std::env::var("HOME").ok().into_iter().chain(own) {
         let runtime = PathBuf::from(home).join(".bitx").join("runtime");
-        let (mut five, mut other): (Vec<(Vec<u64>, PathBuf)>, Vec<(Vec<u64>, PathBuf)>) =
-            Default::default();
+        let (mut five, mut other): (Vec<(Vec<u64>, PathBuf)>, Vec<(Vec<u64>, PathBuf)>) = Default::default();
         for r in fs::read_dir(runtime).into_iter().flatten().flatten() {
-            for e in fs::read_dir(r.path().join("node_modules").join(".pnpm"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
+            for e in fs::read_dir(r.path().join("node_modules").join(".pnpm")).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 let ts = e.path().join("node_modules").join("typescript");
-                let Some(version) = name.strip_prefix("typescript@") else {
-                    continue;
-                };
+                let Some(version) = name.strip_prefix("typescript@") else { continue };
                 if !ts.join("lib").join("typescript.js").is_file() {
                     continue;
                 }
                 let v = version_numbers(version);
-                if v.first() == Some(&5) {
-                    five.push((v, ts))
-                } else {
-                    other.push((v, ts))
-                }
+                if v.first() == Some(&5) { five.push((v, ts)) } else { other.push((v, ts)) }
             }
         }
         five.sort();
         other.sort();
-        if let Some((_, ts)) = five
-            .pop()
-            .or_else(|| if only_five { None } else { other.pop() })
-        {
+        if let Some((_, ts)) = five.pop().or_else(|| if only_five { None } else { other.pop() }) {
             return Some(ts);
         }
     }
@@ -952,13 +701,12 @@ fn find_typescript(only_five: bool) -> Option<PathBuf> {
 /// case's stderr isn't shown, so a skip there would pass unseen.
 pub fn skipped_without_typescript(case: &str) {
     let message = format!("*** SKIPPED: {case}: no TypeScript found (BITX_E2E_TYPESCRIPT, $HOME/.bitx/runtime, ~/.bitx/runtime) - the TypeScript path did NOT run ***");
-    if std::env::var_os("CI").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("BITX_E2E_REQUIRE_TYPESCRIPT").is_some_and(|v| !v.is_empty())
-    {
+    if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) || std::env::var_os("BITX_E2E_REQUIRE_TYPESCRIPT").is_some_and(|v| !v.is_empty()) {
         panic!("{message} (CI / BITX_E2E_REQUIRE_TYPESCRIPT is set: TypeScript is required)");
     }
     eprintln!("\n{message}\n");
 }
+
 
 /// An installed aspect registering app type `edge-host`, as `(path in the package, content)`: `@acme/edge.edge-host`
 /// (component `acme.edge/edge-host@1.0.0`), its compiled dist registering the type (`getReactAppType('edge-host')` in
@@ -985,10 +733,7 @@ pub fn edge_host_package_files() -> Vec<(&'static str, String)> {
 /// ([`edge_host_package_files`]), plus a `portal.helpers.ts` (the same shape, a suffix nothing registers).
 pub fn edge_host_app_component(h: &Helper) {
     h.write("portal/portal.edge-host.ts", "import type { EdgeAppOptions } from '@acme/edge.edge-host';\n\nexport const Portal: EdgeAppOptions = {\n  name: 'portal',\n  port: 4100,\n};\n\nexport default Portal;\n");
-    h.write(
-        "portal/index.ts",
-        "export { Portal } from './portal.edge-host';\n",
-    );
+    h.write("portal/index.ts", "export { Portal } from './portal.edge-host';\n");
     h.write("portal/portal.helpers.ts", "export const x = 1;\n");
     h.bit("add portal");
 }
@@ -997,10 +742,7 @@ pub fn edge_host_app_component(h: &Helper) {
 /// using it. Nothing in workspace.jsonc.
 pub fn installed_app_type_fixture(h: &Helper) {
     for (path, content) in edge_host_package_files() {
-        h.write(
-            &format!("node_modules/@acme/edge.edge-host/{path}"),
-            &content,
-        );
+        h.write(&format!("node_modules/@acme/edge.edge-host/{path}"), &content);
     }
     edge_host_app_component(h);
 }

@@ -11,8 +11,8 @@
 //! On a lane `head` covers the lane's components: the remote lane's heads fast-forward the local lane, and
 //! components new on the remote lane are brought into the workspace (unless `workspace_only`).
 
-use crate::program::BIT;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::program::BIT;
 use std::fs;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,10 +44,7 @@ impl To {
             "latest" => To::Latest,
             "reset" => To::Reset,
             _ => match s.strip_prefix("head~") {
-                Some(n) => To::HeadBack(
-                    n.parse()
-                        .map_err(|_| anyhow!("\"{s}\": expected head~<number>"))?,
-                ),
+                Some(n) => To::HeadBack(n.parse().map_err(|_| anyhow!("\"{s}\": expected head~<number>"))?),
                 None => To::Version(s.to_string()),
             },
         })
@@ -165,12 +162,7 @@ pub fn checkout(ws: &Workspace, remote: &Remote, opts: &Options) -> Result<Check
 
 /// `checkout`, bringing in only lane components of `scopes` (new to the workspace): `ci sync` mirrors a cross-scope
 /// lane over its own scope's slice.
-pub fn checkout_in_scopes(
-    ws: &Workspace,
-    remote: &Remote,
-    opts: &Options,
-    scopes: Option<&[String]>,
-) -> Result<CheckoutReport> {
+pub fn checkout_in_scopes(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>) -> Result<CheckoutReport> {
     checkout_with(ws, remote, opts, scopes, false)
 }
 
@@ -178,23 +170,12 @@ pub fn checkout_in_scopes(
 /// three-way merged with the checked-out version's (legacy #10916): a conflict stops the checkout like a file
 /// conflict; `ours` keeps the local config, `theirs` drops the conflicted aspects from it (the version's apply),
 /// `manual` drops them too and writes the conflicts to the merge-conflict file.
-pub fn checkout_merging_local_config(
-    ws: &Workspace,
-    remote: &Remote,
-    opts: &Options,
-) -> Result<CheckoutReport> {
+pub fn checkout_merging_local_config(ws: &Workspace, remote: &Remote, opts: &Options) -> Result<CheckoutReport> {
     checkout_with(ws, remote, opts, None, true)
 }
 
-fn checkout_with(
-    ws: &Workspace,
-    remote: &Remote,
-    opts: &Options,
-    scopes: Option<&[String]>,
-    merge_local_config: bool,
-) -> Result<CheckoutReport> {
-    if matches!(opts.to, To::Version(_) | To::HeadBack(_)) && opts.patterns.is_empty() && !opts.all
-    {
+fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option<&[String]>, merge_local_config: bool) -> Result<CheckoutReport> {
+    if matches!(opts.to, To::Version(_) | To::HeadBack(_)) && opts.patterns.is_empty() && !opts.all {
         bail!("specify the components to check out (ids, names or patterns), or --all");
     }
     if opts.workspace_only && opts.to != To::Head {
@@ -205,27 +186,13 @@ fn checkout_with(
     let mut bitmap = ws.bitmap()?;
     let lane_id = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
     let lane_exported = bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false);
-    let matches = |id: &ComponentId| {
-        opts.patterns.is_empty()
-            || opts
-                .patterns
-                .iter()
-                .any(|p| crate::models::matches_pattern(id, p))
-    };
+    let matches = |id: &ComponentId| opts.patterns.is_empty() || opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p));
     // `checkout reset` undoes a local delete too (its mark in .bitmap; the files come back with the version)
     if opts.to == To::Reset {
         // and the unsnapped config (deprecate, env set, deps set...): the version's config again (legacy resetConfig)
         let mut undeleted = false;
-        for e in bitmap
-            .entries
-            .iter_mut()
-            .filter(|e| matches(&e.id()) && !e.is_new())
-        {
-            if e.value
-                .as_object_mut()
-                .and_then(|o| o.shift_remove("config"))
-                .is_some()
-            {
+        for e in bitmap.entries.iter_mut().filter(|e| matches(&e.id()) && !e.is_new()) {
+            if e.value.as_object_mut().and_then(|o| o.shift_remove("config")).is_some() {
                 undeleted = true;
             }
         }
@@ -234,41 +201,16 @@ fn checkout_with(
             bitmap = ws.bitmap()?;
         }
         // (a component.json is the component's config too: written again from the version)
-        let reset_ids: Vec<ComponentId> = bitmap
-            .entries
-            .iter()
-            .filter(|e| !e.is_new())
-            .map(|e| e.id())
-            .filter(|id| matches(id))
-            .collect();
+        let reset_ids: Vec<ComponentId> = bitmap.entries.iter().filter(|e| !e.is_new()).map(|e| e.id()).filter(|id| matches(id)).collect();
         crate::eject_conf::rewrite_from_versions(ws, &reset_ids)?;
     }
-    let mut report = CheckoutReport {
-        strategy: opts.strategy,
-        ..Default::default()
-    };
+    let mut report = CheckoutReport { strategy: opts.strategy, ..Default::default() };
     // `reset` writes each component's .bitmap version: an exported one the local scope lacks (a .bitmap from git, a
     // fresh clone) is fetched first, as legacy's component load imports it - else it was skipped, and the snap or tag
     // that followed stopped on objects the workspace never had
     if opts.to == To::Reset {
-        let has_version = |e: &crate::workspace::BitMapEntry| {
-            ModelComponent::load(&repo, &e.id())
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.resolve(e.version()).is_some())
-        };
-        let missing: Vec<ComponentId> = bitmap
-            .entries
-            .iter()
-            .filter(|e| {
-                matches(&e.id())
-                    && !e.is_new()
-                    && !e.scope().is_empty()
-                    && !e.version().is_empty()
-                    && !has_version(e)
-            })
-            .map(|e| e.id())
-            .collect();
+        let has_version = |e: &crate::workspace::BitMapEntry| ModelComponent::load(&repo, &e.id()).ok().flatten().is_some_and(|m| m.resolve(e.version()).is_some());
+        let missing: Vec<ComponentId> = bitmap.entries.iter().filter(|e| matches(&e.id()) && !e.is_new() && !e.scope().is_empty() && !e.version().is_empty() && !has_version(e)).map(|e| e.id()).collect();
         if !missing.is_empty() {
             if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &missing) {
                 report.fetch_error = Some(format!("{e:#}"));
@@ -277,13 +219,7 @@ fn checkout_with(
                 .entries
                 .iter()
                 .filter(|e| missing.contains(&e.id()))
-                .filter_map(|e| {
-                    ModelComponent::load(&repo, &e.id())
-                        .ok()
-                        .flatten()
-                        .and_then(|m| m.resolve(e.version()))
-                        .map(|h| (e.id(), h))
-                })
+                .filter_map(|e| ModelComponent::load(&repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).map(|h| (e.id(), h)))
                 .collect();
             if let Err(e) = prefetch_versions(&repo, remote, &wanted) {
                 report.fetch_error.get_or_insert_with(|| format!("{e:#}"));
@@ -296,8 +232,7 @@ fn checkout_with(
     // (`latest` on main too: the remote's tags, or its head when there are none - legacy importCurrentObjects)
     if opts.to == To::Head || (opts.to == To::Latest && lane_id.is_none()) {
         let fetched = match &lane_id {
-            Some(l) if lane_exported => crate::import::fetch_lane(&repo, remote, l, false, false)
-                .map(|f| remote_lane = Some(f)),
+            Some(l) if lane_exported => crate::import::fetch_lane(&repo, remote, l, false, false).map(|f| remote_lane = Some(f)),
             Some(_) => Ok(()),
             None => fetch_main_heads(ws, remote, &bitmap, &matches),
         };
@@ -315,9 +250,7 @@ fn checkout_with(
         }
     }
     let mut lane = match &lane_id {
-        Some(l) => Some(
-            Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?,
-        ),
+        Some(l) => Some(Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?),
         None => None,
     };
     // the remote lane's heads, fast-forwarding the local lane where it's behind
@@ -332,11 +265,7 @@ fn checkout_with(
 
     // 2. plan every component: target version and the files to write, before anything is written
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let root_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let skipped_ids: Vec<ComponentId> = report.skipped.iter().map(|(id, _)| id.clone()).collect();
     let mut plans: Vec<Plan> = Vec::new();
     let mut removals: Vec<(ComponentId, String)> = Vec::new();
@@ -344,13 +273,7 @@ fn checkout_with(
     // recovered components whose files are up to date, onto their deleted head: (id, version)
     let mut moved_to: Vec<(ComponentId, String)> = Vec::new();
     let refs = crate::heads::RemoteRefs::new(&repo);
-    crate::progress::phase(
-        format!(
-            "comparing {} components with their target versions",
-            bitmap.entries.iter().filter(|e| matches(&e.id())).count()
-        ),
-        0,
-    );
+    crate::progress::phase(format!("comparing {} components with their target versions", bitmap.entries.iter().filter(|e| matches(&e.id())).count()), 0);
     for entry in &bitmap.entries {
         let id = entry.id();
         if !matches(&id) || skipped_ids.contains(&id) {
@@ -358,9 +281,7 @@ fn checkout_with(
         }
         if entry.is_new() || entry.version().is_empty() {
             if !opts.patterns.is_empty() {
-                report
-                    .skipped
-                    .push((id, "new: it has no versions yet".into()));
+                report.skipped.push((id, "new: it has no versions yet".into()));
             }
             continue;
         }
@@ -369,15 +290,10 @@ fn checkout_with(
             continue;
         }
         let Some(model) = ModelComponent::load(&repo, &id)? else {
-            report.skipped.push((
-                id,
-                crate::cmds!("not in the local scope ({BIT} import it)").into(),
-            ));
+            report.skipped.push((id, crate::cmds!("not in the local scope ({BIT} import it)").into()));
             continue;
         };
-        let from_hash = model
-            .resolve(entry.version())
-            .ok_or_else(|| anyhow!("{id}: version {} isn't in the local scope", entry.version()))?;
+        let from_hash = model.resolve(entry.version()).ok_or_else(|| anyhow!("{id}: version {} isn't in the local scope", entry.version()))?;
         if opts.to == To::Head && lane.is_none() {
             let graph = VersionGraph::load(&repo, &id)?;
             crate::heads::ensure_local_head(&repo, &graph, &model, &id)?;
@@ -388,10 +304,7 @@ fn checkout_with(
                 continue;
             }
         }
-        let head = lane
-            .as_ref()
-            .and_then(|l| l.head_of(&id).cloned())
-            .or_else(|| model.head());
+        let head = lane.as_ref().and_then(|l| l.head_of(&id).cloned()).or_else(|| model.head());
         let to_hash = match &opts.to {
             To::Head => head,
             To::Reset => Some(from_hash.clone()),
@@ -409,10 +322,7 @@ fn checkout_with(
                 }
                 h
             }
-            To::Version(v) => match model
-                .resolve(v)
-                .or_else(|| repo.resolve_hash(v).ok().flatten())
-            {
+            To::Version(v) => match model.resolve(v).or_else(|| repo.resolve_hash(v).ok().flatten()) {
                 Some(h) => Some(h),
                 None => {
                     report.skipped.push((id, format!("has no version {v}")));
@@ -421,35 +331,20 @@ fn checkout_with(
             },
         };
         let Some(to_hash) = to_hash else {
-            report
-                .skipped
-                .push((id, format!("has no {}", describe(&opts.to))));
+            report.skipped.push((id, format!("has no {}", describe(&opts.to))));
             continue;
         };
         // on main, a lane-only entry main has now at the very version the workspace has (merged there elsewhere):
         // nothing to write, only available on main from now on
-        if opts.to == To::Head
-            && lane.is_none()
-            && to_hash == from_hash
-            && entry.value["isAvailableOnCurrentLane"] == false
-            && model.head().is_some()
-        {
+        if opts.to == To::Head && lane.is_none() && to_hash == from_hash && entry.value["isAvailableOnCurrentLane"] == false && model.head().is_some() {
             made_available.push(id.clone());
         }
         // the head is a deletion (made elsewhere - one made here is pending, not checked out): the component leaves
         // the workspace (legacy); one deleted with --update-main stays until it reaches main
         // (a recovered one - `bitx recover` marked it `removed: false` - stays: checked out at that head, the recovery
         // still pending, as legacy's isRecovered entry)
-        let recovered = entry
-            .config()
-            .and_then(|c| c.get("teambit.component/remove"))
-            .is_some_and(|r| r["removed"] == false);
-        if opts.to == To::Head
-            && to_hash != from_hash
-            && !recovered
-            && crate::import::head_is_deleted(&repo, &to_hash)
-            && !removes_on_main(&repo, &to_hash)
-        {
+        let recovered = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+        if opts.to == To::Head && to_hash != from_hash && !recovered && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
             removals.push((id.clone(), entry.root_dir().to_string()));
             continue;
         }
@@ -461,26 +356,12 @@ fn checkout_with(
             let mut live = Some(to_hash.clone());
             for _ in 0..1000 {
                 match &live {
-                    Some(h) if crate::import::head_is_deleted(&repo, h) => {
-                        live = graph.parents_of(h)?.into_iter().next()
-                    }
+                    Some(h) if crate::import::head_is_deleted(&repo, h) => live = graph.parents_of(h)?.into_iter().next(),
                     _ => break,
                 }
             }
             if let Some(live) = live.filter(|l| !crate::import::head_is_deleted(&repo, l)) {
-                match plan_component(
-                    ws,
-                    &repo,
-                    remote,
-                    &ignore,
-                    &root_dirs,
-                    entry,
-                    &model,
-                    &from_hash,
-                    &live,
-                    opts,
-                    &mut report,
-                )? {
+                match plan_component(ws, &repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &live, opts, &mut report)? {
                     Some(mut plan) => {
                         plan.to_hash = to_hash.clone();
                         plan.to = model.display_version(&to_hash);
@@ -491,19 +372,7 @@ fn checkout_with(
                 continue;
             }
         }
-        if let Some(plan) = plan_component(
-            ws,
-            &repo,
-            remote,
-            &ignore,
-            &root_dirs,
-            entry,
-            &model,
-            &from_hash,
-            &to_hash,
-            opts,
-            &mut report,
-        )? {
+        if let Some(plan) = plan_component(ws, &repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, opts, &mut report)? {
             plans.push(plan);
         }
     }
@@ -520,23 +389,8 @@ fn checkout_with(
                 .filter(|(_, h)| !crate::import::head_is_deleted(&repo, h))
                 .map(|(id, h)| (id.clone(), h.clone()))
                 .collect();
-            plans.extend(plan_new_components(
-                ws,
-                &repo,
-                missing,
-                &root_dirs,
-                &mut report,
-            )?);
-            plans.extend(plan_adopted(
-                ws,
-                &repo,
-                &bitmap,
-                l,
-                opts.strategy,
-                &root_dirs,
-                &matches,
-                &mut report,
-            )?);
+            plans.extend(plan_new_components(ws, &repo, missing, &root_dirs, &mut report)?);
+            plans.extend(plan_adopted(ws, &repo, &bitmap, l, opts.strategy, &root_dirs, &matches, &mut report)?);
         }
     }
 
@@ -544,35 +398,13 @@ fn checkout_with(
     if !report.merge_pending.is_empty() {
         return Err(merge_pending_failure(&report.merge_pending));
     }
-    if !opts.patterns.is_empty()
-        && plans.is_empty()
-        && removals.is_empty()
-        && moved_to.is_empty()
-        && report.skipped.is_empty()
-        && report.up_to_date == 0
-    {
-        bail!(
-            "no workspace component matches {}",
-            opts.patterns.join(", ")
-        );
+    if !opts.patterns.is_empty() && plans.is_empty() && removals.is_empty() && moved_to.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
+        bail!("no workspace component matches {}", opts.patterns.join(", "));
     }
-    let config_conflicts = if merge_local_config {
-        local_config_conflicts(&repo, &bitmap, &plans, opts)
-    } else {
-        Vec::new()
-    };
+    let config_conflicts = if merge_local_config { local_config_conflicts(&repo, &bitmap, &plans, opts) } else { Vec::new() };
     ensure_resolved(&plans, opts.strategy)?;
     if !config_conflicts.is_empty() && opts.strategy == Strategy::None {
-        let list: Vec<String> = config_conflicts
-            .iter()
-            .map(|r| {
-                format!(
-                    "{} (config: {})",
-                    r.comp_id,
-                    r.conflicted_aspects().join(", ")
-                )
-            })
-            .collect();
+        let list: Vec<String> = config_conflicts.iter().map(|r| format!("{} (config: {})", r.comp_id, r.conflicted_aspects().join(", "))).collect();
         bail!(
             "automatic merge failed for {} component{}:\n  {}\nnothing was written. rerun with --auto-merge-resolve <manual|ours|theirs>",
             list.len(),
@@ -585,23 +417,13 @@ fn checkout_with(
     let mut bitmap = bitmap;
     let mut txn = Transaction::new();
     write_plans(ws, &plans, &mut bitmap, &mut report)?;
-    apply_local_config_conflicts(
-        ws,
-        &mut bitmap,
-        &config_conflicts,
-        opts.strategy,
-        &mut report,
-    )?;
+    apply_local_config_conflicts(ws, &mut bitmap, &config_conflicts, opts.strategy, &mut report)?;
     for e in bitmap.entries.iter_mut() {
         if let Some((_, v)) = moved_to.iter().find(|(id, _)| *id == e.id()) {
             e.value["version"] = v.clone().into();
         }
     }
-    for e in bitmap
-        .entries
-        .iter_mut()
-        .filter(|e| made_available.contains(&e.id()))
-    {
+    for e in bitmap.entries.iter_mut().filter(|e| made_available.contains(&e.id())) {
         if let Some(o) = e.value.as_object_mut() {
             o.shift_remove("isAvailableOnCurrentLane");
             o.shift_remove("onLanesOnly");
@@ -612,11 +434,7 @@ fn checkout_with(
         if root_dir != "." && abs.is_dir() {
             fs::remove_dir_all(&abs)?;
         }
-        crate::platform::remove_link(
-            &ws.root
-                .join("node_modules")
-                .join(crate::deps::detect::component_package_name(id)),
-        );
+        crate::platform::remove_link(&ws.root.join("node_modules").join(crate::deps::detect::component_package_name(id)));
         bitmap.entries.retain(|e| e.id() != *id);
         report.removed.push(id.clone());
     }
@@ -646,14 +464,8 @@ fn bare_aspect_id(s: &str) -> &str {
 /// The components whose local config (.bitmap's `config`) conflicts with the version they move to (legacy
 /// getLocalConfigMergeResult): the workspace's side is the version it's at with the local config on top, merged
 /// with `bitx merge`'s config merger; only the aspects set locally count (the others come from the version anyway).
-fn local_config_conflicts(
-    repo: &Repository,
-    bitmap: &crate::workspace::bitmap::BitMap,
-    plans: &[Plan],
-    opts: &Options,
-) -> Vec<crate::config_merge::ConfigMergeResult> {
-    if opts.to == To::Reset || matches!(opts.strategy, Strategy::ForceOurs | Strategy::ForceTheirs)
-    {
+fn local_config_conflicts(repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap, plans: &[Plan], opts: &Options) -> Vec<crate::config_merge::ConfigMergeResult> {
+    if opts.to == To::Reset || matches!(opts.strategy, Strategy::ForceOurs | Strategy::ForceTheirs) {
         return Vec::new();
     }
     let ctx = crate::merge::MergeContext::new(bitmap, &[]);
@@ -663,9 +475,7 @@ fn local_config_conflicts(
         .filter_map(|p| {
             let from = p.from_hash.as_deref().filter(|f| *f != p.to_hash)?;
             let entry = bitmap.entries.iter().find(|e| e.id() == p.id)?;
-            let local = entry.value["config"]
-                .as_object()
-                .filter(|c| !c.is_empty())?;
+            let local = entry.value["config"].as_object().filter(|c| !c.is_empty())?;
             let base = Version::load(repo, from).ok().flatten()?;
             let other = Version::load(repo, &p.to_hash).ok().flatten()?;
             let current = with_local_config(&base, local);
@@ -681,19 +491,10 @@ fn local_config_conflicts(
                 strategy: None,
             };
             let mut result = merger.merge();
-            result.results.retain(|r| {
-                local
-                    .keys()
-                    .any(|k| bare_aspect_id(k) == bare_aspect_id(&r.id))
-            });
+            result.results.retain(|r| local.keys().any(|k| bare_aspect_id(k) == bare_aspect_id(&r.id)));
             // (a recovery's `removed: false` against the deleted head it recovers: the recovery is the point, kept)
-            if local
-                .get("teambit.component/remove")
-                .is_some_and(|r| r["removed"] == false)
-            {
-                result
-                    .results
-                    .retain(|r| bare_aspect_id(&r.id) != "teambit.component/remove");
+            if local.get("teambit.component/remove").is_some_and(|r| r["removed"] == false) {
+                result.results.retain(|r| bare_aspect_id(&r.id) != "teambit.component/remove");
             }
             result.has_conflicts().then_some(result)
         })
@@ -710,10 +511,7 @@ fn with_local_config(base: &Version, local: &serde_json::Map<String, Value>) -> 
     let exts = value["extensions"].as_array_mut().expect("array");
     for (key, config) in local {
         let bare = bare_aspect_id(key);
-        match exts
-            .iter_mut()
-            .find(|e| crate::models::ext_id(e).as_deref() == Some(bare))
-        {
+        match exts.iter_mut().find(|e| crate::models::ext_id(e).as_deref() == Some(bare)) {
             Some(e) => e["config"] = config.clone(),
             None => {
                 let (cid, version) = ComponentId::parse(key);
@@ -721,52 +519,28 @@ fn with_local_config(base: &Version, local: &serde_json::Map<String, Value>) -> 
                 if let Some(v) = version {
                     ext_id["version"] = v.into();
                 }
-                exts.push(
-                    serde_json::json!({ "extensionId": ext_id, "config": config, "data": {} }),
-                );
+                exts.push(serde_json::json!({ "extensionId": ext_id, "config": config, "data": {} }));
             }
         }
     }
-    Version {
-        hash: base.hash.clone(),
-        value,
-    }
+    Version { hash: base.hash.clone(), value }
 }
 
 /// The strategy applied to the local config conflicts (legacy applyLocalConfigConflicts): `ours` keeps the local
 /// config; `theirs` and `manual` drop the conflicted aspects from it (an env is two keys: `teambit.envs/envs` and the
 /// env's own), `manual` writing the conflicts to the merge-conflict file.
-fn apply_local_config_conflicts(
-    ws: &Workspace,
-    bitmap: &mut crate::workspace::bitmap::BitMap,
-    conflicts: &[crate::config_merge::ConfigMergeResult],
-    strategy: Strategy,
-    report: &mut CheckoutReport,
-) -> Result<()> {
+fn apply_local_config_conflicts(ws: &Workspace, bitmap: &mut crate::workspace::bitmap::BitMap, conflicts: &[crate::config_merge::ConfigMergeResult], strategy: Strategy, report: &mut CheckoutReport) -> Result<()> {
     if conflicts.is_empty() || strategy == Strategy::Ours {
         return Ok(());
     }
     for r in conflicts {
-        let Some(e) = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id().to_string() == r.comp_id)
-        else {
-            continue;
-        };
-        let Some(obj) = e.value.as_object_mut() else {
-            continue;
-        };
-        let Some(config) = obj.get_mut("config").and_then(|c| c.as_object_mut()) else {
-            continue;
-        };
+        let Some(e) = bitmap.entries.iter_mut().find(|e| e.id().to_string() == r.comp_id) else { continue };
+        let Some(obj) = e.value.as_object_mut() else { continue };
+        let Some(config) = obj.get_mut("config").and_then(|c| c.as_object_mut()) else { continue };
         let mut ids: Vec<String> = Vec::new();
         for aspect in r.conflicted_aspects() {
             if aspect == "teambit.envs/envs" {
-                if let Some(env) = config
-                    .get("teambit.envs/envs")
-                    .and_then(|c| c["env"].as_str())
-                {
+                if let Some(env) = config.get("teambit.envs/envs").and_then(|c| c["env"].as_str()) {
                     ids.push(bare_aspect_id(env).to_string());
                 }
             }
@@ -782,14 +556,7 @@ fn apply_local_config_conflicts(
             let path = ws.root.join("merge-conflict");
             // (an existing file - an earlier merge's - keeps its entries: these are added)
             let content = match fs::read_to_string(&path) {
-                Ok(existing) if !existing.trim().is_empty() => format!(
-                    "{}\n\n{}",
-                    existing.trim_end(),
-                    content
-                        .split_once("\n\n")
-                        .map(|(_, b)| b)
-                        .unwrap_or(&content)
-                ),
+                Ok(existing) if !existing.trim().is_empty() => format!("{}\n\n{}", existing.trim_end(), content.split_once("\n\n").map(|(_, b)| b).unwrap_or(&content)),
                 _ => content,
             };
             fs::write(&path, content)?;
@@ -802,19 +569,11 @@ fn apply_local_config_conflicts(
 /// legacy throwForFailures over merge-pending components: the checkout doesn't proceed.
 fn merge_pending_failure(ids: &[ComponentId]) -> anyhow::Error {
     let failures: Vec<String> = ids.iter().map(|id| format!("{id} - component is merge-pending and cannot be checked out, run \"bit status\" for more info")).collect();
-    anyhow!(
-        "unable to proceed due to the following failures:\n{}",
-        failures.join("\n")
-    )
+    anyhow!("unable to proceed due to the following failures:\n{}", failures.join("\n"))
 }
 
 /// Fetch the main heads of the workspace's exported components (matching `matches`) from their scopes.
-pub(crate) fn fetch_main_heads(
-    ws: &Workspace,
-    remote: &Remote,
-    bitmap: &crate::workspace::bitmap::BitMap,
-    matches: &dyn Fn(&ComponentId) -> bool,
-) -> Result<()> {
+pub(crate) fn fetch_main_heads(ws: &Workspace, remote: &Remote, bitmap: &crate::workspace::bitmap::BitMap, matches: &dyn Fn(&ComponentId) -> bool) -> Result<()> {
     let ids: Vec<ComponentId> = bitmap
         .entries
         .iter()
@@ -825,44 +584,21 @@ pub(crate) fn fetch_main_heads(
         return Ok(());
     }
     let repo = Repository::open(&ws.scope_path)?;
-    crate::progress::phase(
-        format!("fetching the latest heads of {} components", ids.len()),
-        0,
-    );
+    crate::progress::phase(format!("fetching the latest heads of {} components", ids.len()), 0);
     crate::import::fetch_main_heads(&repo, remote, &ids)
 }
 
 /// `checkout head` on main: new components another workspace exported meanwhile (legacy syncNewComponents) - their
 /// objects fetched from the defaultScope and .bitmap synced to the version there, so they're no longer new. A scope
 /// that doesn't have them (really new) is fine.
-fn sync_new_components(
-    ws: &Workspace,
-    remote: &Remote,
-    repo: &Repository,
-    bitmap: &mut crate::workspace::bitmap::BitMap,
-    matches: &dyn Fn(&ComponentId) -> bool,
-) -> Result<()> {
-    let ids: Vec<ComponentId> = bitmap
-        .entries
-        .iter()
-        .filter(|e| e.is_new() && matches(&e.id()))
-        .map(|e| e.id())
-        .filter(|id| !id.scope.is_empty())
-        .collect();
+fn sync_new_components(ws: &Workspace, remote: &Remote, repo: &Repository, bitmap: &mut crate::workspace::bitmap::BitMap, matches: &dyn Fn(&ComponentId) -> bool) -> Result<()> {
+    let ids: Vec<ComponentId> = bitmap.entries.iter().filter(|e| e.is_new() && matches(&e.id())).map(|e| e.id()).filter(|id| !id.scope.is_empty()).collect();
     if ids.is_empty() {
         return Ok(());
     }
     let _ = crate::import::fetch_main_heads(repo, remote, &ids);
-    let heads: Vec<(ComponentId, String)> = ids
-        .into_iter()
-        .filter_map(|id| {
-            ModelComponent::load(repo, &id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h)))
-                .map(|h| (id, h))
-        })
-        .collect();
+    let heads: Vec<(ComponentId, String)> =
+        ids.into_iter().filter_map(|id| ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))).map(|h| (id, h))).collect();
     if heads.is_empty() {
         return Ok(());
     }
@@ -873,11 +609,7 @@ fn sync_new_components(
 
 /// Fetch the target Versions the local scope doesn't have, and then their files, in parallel batches per
 /// scope (one round trip each instead of two per component).
-pub(crate) fn prefetch_versions(
-    repo: &Repository,
-    remote: &Remote,
-    wanted: &[(ComponentId, String)],
-) -> Result<()> {
+pub(crate) fn prefetch_versions(repo: &Repository, remote: &Remote, wanted: &[(ComponentId, String)]) -> Result<()> {
     use rayon::prelude::*;
     if !wanted.is_empty() {
         crate::progress::phase(format!("fetching {} versions", wanted.len()), 0);
@@ -893,31 +625,17 @@ pub(crate) fn prefetch_versions(
         m
     };
     let fetch_all = |m: BTreeMap<String, Vec<String>>| -> Result<()> {
-        let results: Vec<Result<usize>> = m
-            .par_iter()
-            .map(|(scope, hashes)| {
-                crate::import::fetch_objects_into(repo, remote, scope, None, hashes)
-            })
-            .collect();
+        let results: Vec<Result<usize>> = m.par_iter().map(|(scope, hashes)| crate::import::fetch_objects_into(repo, remote, scope, None, hashes)).collect();
         results.into_iter().collect::<Result<Vec<_>>>().map(|_| ())
     };
-    let missing: Vec<(String, String)> = wanted
-        .iter()
-        .filter(|(id, h)| !id.scope.is_empty() && !repo.has(h))
-        .map(|(id, h)| (id.scope.clone(), h.clone()))
-        .collect();
+    let missing: Vec<(String, String)> = wanted.iter().filter(|(id, h)| !id.scope.is_empty() && !repo.has(h)).map(|(id, h)| (id.scope.clone(), h.clone())).collect();
     if !missing.is_empty() {
         fetch_all(group(missing))?;
     }
     let mut files: Vec<(String, String)> = Vec::new();
     for (id, h) in wanted {
         if let Some(v) = Version::load(repo, h)? {
-            files.extend(
-                v.files()
-                    .into_iter()
-                    .filter(|f| !repo.has(&f.hash))
-                    .map(|f| (id.scope.clone(), f.hash)),
-            );
+            files.extend(v.files().into_iter().filter(|f| !repo.has(&f.hash)).map(|f| (id.scope.clone(), f.hash)));
         }
     }
     if !files.is_empty() {
@@ -945,9 +663,7 @@ pub(crate) fn sync_remote_lane(
         .collect();
     if !moved.is_empty() {
         let lid = lane.id.to_string();
-        if let Err(e) =
-            crate::import::fetch_objects_into(repo, remote, &lane.id.scope, Some(&lid), &moved)
-        {
+        if let Err(e) = crate::import::fetch_objects_into(repo, remote, &lane.id.scope, Some(&lid), &moved) {
             report.fetch_error = Some(format!("{e:#}"));
         }
     }
@@ -1002,13 +718,7 @@ pub(crate) fn plan_component(
         }
     }
     let Some(target) = Version::load(repo, to_hash)? else {
-        report.skipped.push((
-            id,
-            format!(
-                "{} isn't in the local scope ({BIT} import it)",
-                model.display_version(to_hash)
-            ),
-        ));
+        report.skipped.push((id, format!("{} isn't in the local scope ({BIT} import it)", model.display_version(to_hash))));
         return Ok(None);
     };
     // the workspace's version is the merge base: without it (a cold scope) every file would read as modified
@@ -1019,32 +729,11 @@ pub(crate) fn plan_component(
     }
     let base = Version::load(repo, from_hash)?;
     let prefix = format!("{}/", entry.root_dir());
-    let nested: Vec<String> = root_dirs
-        .iter()
-        .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
-        .cloned()
-        .collect();
+    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let dir_exists = ws.root.join(entry.root_dir()).is_dir();
-    let on_disk = if dir_exists {
-        component_files(ignore, entry.root_dir(), &nested)?
-    } else {
-        Vec::new()
-    };
-    let labels = (
-        format!("{} modified", model.display_version(from_hash)),
-        model.display_version(to_hash),
-    );
-    let plan = plan_files(
-        repo,
-        &id,
-        entry,
-        base.as_ref(),
-        &target,
-        &on_disk,
-        dir_exists,
-        opts,
-        &labels,
-    )?;
+    let on_disk = if dir_exists { component_files(ignore, entry.root_dir(), &nested)? } else { Vec::new() };
+    let labels = (format!("{} modified", model.display_version(from_hash)), model.display_version(to_hash));
+    let plan = plan_files(repo, &id, entry, base.as_ref(), &target, &on_disk, dir_exists, opts, &labels)?;
     let plan = Plan {
         from_hash: Some(from_hash.to_string()),
         from: model.display_version(from_hash),
@@ -1081,10 +770,7 @@ pub(crate) fn plan_adopted(
         .entries
         .iter()
         .filter(|e| e.is_new() && matches(&e.id()))
-        .filter_map(|e| {
-            lane.head_of(&e.id())
-                .map(|h| (e.id(), h.clone(), e.root_dir().to_string()))
-        })
+        .filter_map(|e| lane.head_of(&e.id()).map(|h| (e.id(), h.clone(), e.root_dir().to_string())))
         .filter(|(_, h, _)| !crate::import::head_is_deleted(repo, h))
         .collect();
     let mut plans = Vec::new();
@@ -1113,37 +799,22 @@ pub(crate) fn plan_new_components(
     }
     let default_dir = ws
         .config()?
-        .and_then(|c| {
-            c["teambit.workspace/workspace"]["defaultDirectory"]
-                .as_str()
-                .map(String::from)
-        })
+        .and_then(|c| c["teambit.workspace/workspace"]["defaultDirectory"].as_str().map(String::from))
         .unwrap_or_else(|| "{scope}/{name}".into());
     let heads: HashMap<ComponentId, String> = comps.iter().cloned().collect();
-    let mut planned: Vec<(ComponentId, String)> = comps
-        .iter()
-        .map(|(id, _)| (id.clone(), crate::import::component_dir(&default_dir, id)))
-        .collect();
+    let mut planned: Vec<(ComponentId, String)> = comps.iter().map(|(id, _)| (id.clone(), crate::import::component_dir(&default_dir, id))).collect();
     planned.sort();
     crate::import::resolve_dirs(&mut planned, root_dirs);
     let mut plans = Vec::new();
     for (id, dir) in planned {
         let head = heads[&id].clone();
-        let (Some(model), Some(target)) = (
-            ModelComponent::load(repo, &id)?,
-            Version::load(repo, &head)?,
-        ) else {
-            report
-                .skipped
-                .push((id, "new on the lane, but not in the local scope".into()));
+        let (Some(model), Some(target)) = (ModelComponent::load(repo, &id)?, Version::load(repo, &head)?) else {
+            report.skipped.push((id, "new on the lane, but not in the local scope".into()));
             continue;
         };
         let mut writes = BTreeMap::new();
         for f in target.files() {
-            writes.insert(
-                f.relative_path.clone(),
-                Some(repo.load_required(&f.hash)?.body),
-            );
+            writes.insert(f.relative_path.clone(), Some(repo.load_required(&f.hash)?.body));
         }
         plans.push(Plan {
             id,
@@ -1166,20 +837,14 @@ pub(crate) fn plan_new_components(
 /// Conflicts stop everything before a file is written, unless a strategy resolves them.
 /// workspace.jsonc with conflict markers (a merge's dependency conflicts) stops a checkout or switch, like legacy.
 pub(crate) fn ensure_workspace_config_resolved(ws: &Workspace) -> Result<()> {
-    if fs::read(ws.root.join(crate::workspace::WORKSPACE_JSONC))
-        .is_ok_and(|b| has_conflict_markers(&b))
-    {
+    if fs::read(ws.root.join(crate::workspace::WORKSPACE_JSONC)).is_ok_and(|b| has_conflict_markers(&b)) {
         bail!("please fix the conflicts in workspace.jsonc to continue");
     }
     Ok(())
 }
 
 pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> {
-    let leftover: Vec<String> = plans
-        .iter()
-        .filter(|p| !p.unresolved.is_empty())
-        .map(|p| format!("{} ({})", p.id, p.unresolved.join(", ")))
-        .collect();
+    let leftover: Vec<String> = plans.iter().filter(|p| !p.unresolved.is_empty()).map(|p| format!("{} ({})", p.id, p.unresolved.join(", "))).collect();
     if !leftover.is_empty() {
         bail!(
             "unresolved conflicts from an earlier merge in {} component{}:\n  {}\nnothing was written. resolve them first (or rerun with --force-ours to keep the files, --force-theirs to drop them)",
@@ -1188,11 +853,7 @@ pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> 
             leftover.join("\n  ")
         );
     }
-    let unresolved: Vec<String> = plans
-        .iter()
-        .filter(|p| !p.conflicts.is_empty())
-        .map(|p| format!("{} ({})", p.id, p.conflicts.join(", ")))
-        .collect();
+    let unresolved: Vec<String> = plans.iter().filter(|p| !p.conflicts.is_empty()).map(|p| format!("{} ({})", p.id, p.conflicts.join(", "))).collect();
     if !unresolved.is_empty() && strategy == Strategy::None {
         bail!(
             "automatic merge failed for {} component{}:\n  {}\nnothing was written. rerun with --auto-merge-resolve <manual|ours|theirs>, --force-ours or --force-theirs",
@@ -1206,45 +867,22 @@ pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> 
 
 /// After the files are written: workspace.jsonc's dependency policy follows the checked-out components (legacy
 /// updateDepsInWorkspaceConfig, for checkout and switch alike).
-pub(crate) fn update_workspace_policy(
-    ws: &Workspace,
-    repo: &Repository,
-    plans: &[Plan],
-    report: &mut CheckoutReport,
-) -> Result<()> {
-    let Some(cfg) = ws.config()? else {
-        return Ok(());
-    };
-    let versions: Vec<Version> = plans
-        .iter()
-        .filter_map(|p| Version::load(repo, &p.to_hash).ok().flatten())
-        .collect();
-    let mut update = crate::config_merge::checkout_policy_update(
-        &cfg,
-        &versions,
-        report.strategy == Strategy::Ours,
-        report.strategy == Strategy::Theirs,
-    );
+pub(crate) fn update_workspace_policy(ws: &Workspace, repo: &Repository, plans: &[Plan], report: &mut CheckoutReport) -> Result<()> {
+    let Some(cfg) = ws.config()? else { return Ok(()) };
+    let versions: Vec<Version> = plans.iter().filter_map(|p| Version::load(repo, &p.to_hash).ok().flatten()).collect();
+    let mut update = crate::config_merge::checkout_policy_update(&cfg, &versions, report.strategy == Strategy::Ours, report.strategy == Strategy::Theirs);
     if update.updates.is_empty() && update.conflicts.is_empty() {
         return Ok(());
     }
     let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);
     let src = fs::read_to_string(&path)?;
-    fs::write(
-        &path,
-        crate::config_merge::apply_workspace_policy(&src, &mut update),
-    )?;
+    fs::write(&path, crate::config_merge::apply_workspace_policy(&src, &mut update))?;
     report.workspace_deps = Some(update);
     Ok(())
 }
 
 /// Write the planned files and record the new versions (and new components) in `bitmap`.
-pub(crate) fn write_plans(
-    ws: &Workspace,
-    plans: &[Plan],
-    bitmap: &mut crate::workspace::bitmap::BitMap,
-    report: &mut CheckoutReport,
-) -> Result<()> {
+pub(crate) fn write_plans(ws: &Workspace, plans: &[Plan], bitmap: &mut crate::workspace::bitmap::BitMap, report: &mut CheckoutReport) -> Result<()> {
     if !plans.is_empty() {
         crate::progress::phase(format!("writing {} components", plans.len()), 0);
     }
@@ -1268,8 +906,7 @@ pub(crate) fn write_plans(
                 }
                 None => {
                     if path.exists() {
-                        fs::remove_file(&path)
-                            .with_context(|| format!("removing {}", path.display()))?;
+                        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
                     }
                 }
             }
@@ -1322,59 +959,24 @@ pub(crate) fn write_plans(
 /// `skipUpdatingBitmap`: `revert`, `stash load`). Each target: (component, the version its files are
 /// compared from, the version whose files to write). `to`: `Reset` makes the files exactly the target's;
 /// anything else three-way merges the target with the workspace's changes since `from`.
-pub(crate) fn write_versions_keeping_bitmap(
-    ws: &Workspace,
-    remote: &Remote,
-    targets: &[(ComponentId, String, String)],
-    to: To,
-    strategy: Strategy,
-) -> Result<CheckoutReport> {
+pub(crate) fn write_versions_keeping_bitmap(ws: &Workspace, remote: &Remote, targets: &[(ComponentId, String, String)], to: To, strategy: Strategy) -> Result<CheckoutReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let root_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
-    let opts = Options {
-        to,
-        patterns: vec![],
-        all: false,
-        strategy,
-        workspace_only: true,
-    };
-    let mut report = CheckoutReport {
-        strategy,
-        ..Default::default()
-    };
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let opts = Options { to, patterns: vec![], all: false, strategy, workspace_only: true };
+    let mut report = CheckoutReport { strategy, ..Default::default() };
     let mut plans = Vec::new();
     for (id, from, target) in targets {
         let Some(entry) = bitmap.entries.iter().find(|e| e.id() == *id).cloned() else {
-            report
-                .skipped
-                .push((id.clone(), "not in the workspace".into()));
+            report.skipped.push((id.clone(), "not in the workspace".into()));
             continue;
         };
         let Some(model) = ModelComponent::load(&repo, id)? else {
-            report
-                .skipped
-                .push((id.clone(), "not in the local scope".into()));
+            report.skipped.push((id.clone(), "not in the local scope".into()));
             continue;
         };
-        if let Some(mut p) = plan_component(
-            ws,
-            &repo,
-            remote,
-            &ignore,
-            &root_dirs,
-            &entry,
-            &model,
-            from,
-            target,
-            &opts,
-            &mut report,
-        )? {
+        if let Some(mut p) = plan_component(ws, &repo, remote, &ignore, &root_dirs, &entry, &model, from, target, &opts, &mut report)? {
             // the files change, the version doesn't
             p.to_hash = from.clone();
             p.from_hash = Some(from.clone());
@@ -1390,58 +992,21 @@ pub(crate) fn write_versions_keeping_bitmap(
 /// Workspace components moved to other versions with their local changes merged in (legacy's `import --merge`):
 /// each target is (component, the version to move to); base = the version in .bitmap, ours = the workspace,
 /// theirs = the target, labeled `<base> modified` / `<target>`. Conflicts follow `strategy` (none: nothing written).
-pub(crate) fn merge_versions(
-    ws: &Workspace,
-    remote: &Remote,
-    targets: &[(ComponentId, String)],
-    strategy: Strategy,
-) -> Result<CheckoutReport> {
+pub(crate) fn merge_versions(ws: &Workspace, remote: &Remote, targets: &[(ComponentId, String)], strategy: Strategy) -> Result<CheckoutReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let root_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
-    let mut report = CheckoutReport {
-        strategy,
-        ..Default::default()
-    };
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let mut report = CheckoutReport { strategy, ..Default::default() };
     let mut plans = Vec::new();
     for (id, to_hash) in targets {
-        let (Some(entry), Some(model)) = (
-            bitmap.entries.iter().find(|e| e.id() == *id).cloned(),
-            ModelComponent::load(&repo, id)?,
-        ) else {
-            report
-                .skipped
-                .push((id.clone(), "not in the workspace".into()));
+        let (Some(entry), Some(model)) = (bitmap.entries.iter().find(|e| e.id() == *id).cloned(), ModelComponent::load(&repo, id)?) else {
+            report.skipped.push((id.clone(), "not in the workspace".into()));
             continue;
         };
-        let from_hash = model
-            .resolve(entry.version())
-            .ok_or_else(|| anyhow!("{id}: version {} isn't in the local scope", entry.version()))?;
-        let opts = Options {
-            to: To::Version(to_hash.clone()),
-            patterns: vec![],
-            all: false,
-            strategy,
-            workspace_only: true,
-        };
-        if let Some(p) = plan_component(
-            ws,
-            &repo,
-            remote,
-            &ignore,
-            &root_dirs,
-            &entry,
-            &model,
-            &from_hash,
-            to_hash,
-            &opts,
-            &mut report,
-        )? {
+        let from_hash = model.resolve(entry.version()).ok_or_else(|| anyhow!("{id}: version {} isn't in the local scope", entry.version()))?;
+        let opts = Options { to: To::Version(to_hash.clone()), patterns: vec![], all: false, strategy, workspace_only: true };
+        if let Some(p) = plan_component(ws, &repo, remote, &ignore, &root_dirs, &entry, &model, &from_hash, to_hash, &opts, &mut report)? {
             plans.push(p);
         }
     }
@@ -1462,22 +1027,12 @@ pub fn sync_current_lane(ws: &Workspace, remote: &Remote) -> Result<Vec<(Compone
 
 /// [`sync_current_lane`], with the remote lane as it was fetched (None: no exported lane to fetch) - its components
 /// came with it at their remote lane heads, so a caller refreshing heads needn't ask for them again.
-pub fn sync_current_lane_fetched(
-    ws: &Workspace,
-    remote: &Remote,
-) -> Result<(
-    Vec<(ComponentId, String)>,
-    Option<crate::import::FetchedLane>,
-)> {
+pub fn sync_current_lane_fetched(ws: &Workspace, remote: &Remote) -> Result<(Vec<(ComponentId, String)>, Option<crate::import::FetchedLane>)> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let Some(id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else {
-        return Ok((Vec::new(), None));
-    };
+    let Some(id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok((Vec::new(), None)) };
     // an exported lane the local scope lost (a scope re-created): fetched and registered again, as it is remotely
-    if Lane::load(&repo, &id)?.is_none()
-        && bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false)
-    {
+    if Lane::load(&repo, &id)?.is_none() && bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false) {
         let fetched = crate::import::fetch_lane(&repo, remote, &id, false, true)?;
         crate::import::register_lane(&repo, &id, &fetched.hash, &fetched.components)?;
         let (path, content) = remote_lane_refs(&repo, &id, &fetched.components)?;
@@ -1489,26 +1044,13 @@ pub fn sync_current_lane_fetched(
 
 /// The exported local lane `id` fast-forwarded to the remote lane's heads where it's behind (diverged components
 /// left for a merge), its hidden updateDependents and remote refs updated. The moves.
-pub(crate) fn sync_lane(
-    repo: &Repository,
-    remote: &Remote,
-    id: &LaneId,
-) -> Result<Vec<(ComponentId, String)>> {
+pub(crate) fn sync_lane(repo: &Repository, remote: &Remote, id: &LaneId) -> Result<Vec<(ComponentId, String)>> {
     sync_lane_fetched(repo, remote, id).map(|(moves, _)| moves)
 }
 
 /// [`sync_lane`], with the remote lane as fetched (None: the lane isn't exported).
-fn sync_lane_fetched(
-    repo: &Repository,
-    remote: &Remote,
-    id: &LaneId,
-) -> Result<(
-    Vec<(ComponentId, String)>,
-    Option<crate::import::FetchedLane>,
-)> {
-    let Some(mut lane) = Lane::load(repo, id)? else {
-        return Ok((Vec::new(), None));
-    };
+fn sync_lane_fetched(repo: &Repository, remote: &Remote, id: &LaneId) -> Result<(Vec<(ComponentId, String)>, Option<crate::import::FetchedLane>)> {
+    let Some(mut lane) = Lane::load(repo, id)? else { return Ok((Vec::new(), None)) };
     if lane.is_new {
         return Ok((Vec::new(), None));
     }
@@ -1521,11 +1063,7 @@ fn sync_lane_fetched(
         txn.commit(repo)?;
         txn = Transaction::new();
     }
-    if let Some(obj) = lane_with_remote_update_dependents(
-        repo,
-        &Lane::load(repo, id)?.unwrap_or(lane),
-        &fetched.value,
-    )? {
+    if let Some(obj) = lane_with_remote_update_dependents(repo, &Lane::load(repo, id)?.unwrap_or(lane), &fetched.value)? {
         txn.replace_object(obj);
     }
     let (path, content) = remote_lane_refs(repo, id, &fetched.components)?;
@@ -1536,57 +1074,24 @@ fn sync_lane_fetched(
 
 /// The local Lane with the remote lane's hidden updateDependents (Ripple owns them: the remote's are current - a
 /// newer cascade, or none after it was dropped), when they differ. None: nothing to change.
-pub(crate) fn lane_with_remote_update_dependents(
-    repo: &Repository,
-    lane: &Lane,
-    remote_lane: &Value,
-) -> Result<Option<RawObject>> {
+pub(crate) fn lane_with_remote_update_dependents(repo: &Repository, lane: &Lane, remote_lane: &Value) -> Result<Option<RawObject>> {
     let mut v = repo.load_required(&lane.hash)?.json_value()?;
     let theirs = remote_lane["updateDependents"].clone();
     let theirs = if theirs.is_array() { theirs } else { json!([]) };
-    let ours = if v["updateDependents"].is_array() {
-        v["updateDependents"].clone()
-    } else {
-        json!([])
-    };
+    let ours = if v["updateDependents"].is_array() { v["updateDependents"].clone() } else { json!([]) };
     if ours == theirs {
         return Ok(None);
     }
     // (a hidden entry the local lane promoted to a component stays a component; a cascade made here and not
     // exported yet stays as it is - the remote doesn't know it yet)
-    let promoted: Vec<String> = v["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            Some(format!(
-                "{}/{}",
-                c["id"]["scope"].as_str()?,
-                c["id"]["name"].as_str()?
-            ))
-        })
-        .collect();
-    let split = |u: &Value| {
-        u.as_str()
-            .and_then(|x| x.rsplit_once('@'))
-            .map(|(i, h)| (i.to_string(), h.to_string()))
-    };
-    let local: Vec<(String, String)> = ours
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(split)
-        .filter(|(_, h)| crate::cascade::is_local(repo, h))
-        .collect();
+    let promoted: Vec<String> = v["components"].as_array().into_iter().flatten().filter_map(|c| Some(format!("{}/{}", c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?))).collect();
+    let split = |u: &Value| u.as_str().and_then(|x| x.rsplit_once('@')).map(|(i, h)| (i.to_string(), h.to_string()));
+    let local: Vec<(String, String)> = ours.as_array().into_iter().flatten().filter_map(split).filter(|(_, h)| crate::cascade::is_local(repo, h)).collect();
     let mut kept: Vec<Value> = theirs
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|u| {
-            split(u).is_some_and(|(id, _)| {
-                !promoted.iter().any(|p| *p == id) && !local.iter().any(|(l, _)| *l == id)
-            })
-        })
+        .filter(|u| split(u).is_some_and(|(id, _)| !promoted.iter().any(|p| *p == id) && !local.iter().any(|(l, _)| *l == id)))
         .cloned()
         .collect();
     kept.extend(local.iter().map(|(i, h)| Value::from(format!("{i}@{h}"))));
@@ -1594,67 +1099,31 @@ pub(crate) fn lane_with_remote_update_dependents(
         return Ok(None);
     }
     v["updateDependents"] = Value::Array(kept);
-    Ok(Some(RawObject::json(
-        ObjectType::Lane,
-        lane.hash.clone(),
-        &v,
-    )?))
+    Ok(Some(RawObject::json(ObjectType::Lane, lane.hash.clone(), &v)?))
 }
 
-pub(crate) fn lane_object_with(
-    repo: &Repository,
-    lane: &Lane,
-    moves: &[(ComponentId, String)],
-) -> Result<RawObject> {
+pub(crate) fn lane_object_with(repo: &Repository, lane: &Lane, moves: &[(ComponentId, String)]) -> Result<RawObject> {
     let mut v = repo.load_required(&lane.hash)?.json_value()?;
-    let comps = v["components"]
-        .as_array_mut()
-        .ok_or_else(|| anyhow!("lane {} is malformed", lane.id))?;
+    let comps = v["components"].as_array_mut().ok_or_else(|| anyhow!("lane {} is malformed", lane.id))?;
     for (id, head) in moves {
-        match comps
-            .iter_mut()
-            .find(|c| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str())
-        {
+        match comps.iter_mut().find(|c| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str()) {
             Some(c) => c["head"] = head.clone().into(),
-            None => {
-                comps.push(json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }))
-            }
+            None => comps.push(json!({ "id": { "scope": id.scope, "name": id.name }, "head": head })),
         }
     }
     // (a hidden updateDependent moved onto the lane is a lane component now)
     if let Some(ud) = v.get_mut("updateDependents").and_then(|u| u.as_array_mut()) {
-        ud.retain(|u| {
-            !moves.iter().any(|(id, _)| {
-                u.as_str()
-                    .and_then(|x| x.rsplit_once('@'))
-                    .is_some_and(|(x, _)| x == id.to_string())
-            })
-        });
+        ud.retain(|u| !moves.iter().any(|(id, _)| u.as_str().and_then(|x| x.rsplit_once('@')).is_some_and(|(x, _)| x == id.to_string())));
     }
     RawObject::json(ObjectType::Lane, lane.hash.clone(), &v)
 }
 
 /// `refs/remotes/<scope>/<lane>`: the remote lane's heads.
-pub(crate) fn remote_lane_refs(
-    repo: &Repository,
-    lane: &LaneId,
-    comps: &[(ComponentId, String)],
-) -> Result<(std::path::PathBuf, String)> {
-    let path = repo
-        .path
-        .join("refs")
-        .join("remotes")
-        .join(&lane.scope)
-        .join(&lane.name);
-    let items: Vec<Value> = comps
-        .iter()
-        .map(|(id, h)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": h }))
-        .collect();
+pub(crate) fn remote_lane_refs(repo: &Repository, lane: &LaneId, comps: &[(ComponentId, String)]) -> Result<(std::path::PathBuf, String)> {
+    let path = repo.path.join("refs").join("remotes").join(&lane.scope).join(&lane.name);
+    let items: Vec<Value> = comps.iter().map(|(id, h)| json!({ "id": { "scope": id.scope, "name": id.name }, "head": h })).collect();
     fs::create_dir_all(path.parent().unwrap())?;
-    Ok((
-        path,
-        crate::json::stringify_indent(&Value::Array(items), 2)?,
-    ))
+    Ok((path, crate::json::stringify_indent(&Value::Array(items), 2)?))
 }
 
 /// Whether the local scope has the Version object and every file it lists (`log` keeps a Version without its
@@ -1669,12 +1138,7 @@ pub fn has_version_and_files(repo: &Repository, hash: &str) -> bool {
 /// Before reading a version's files: fetch from the component's scope the Version and the files the local scope
 /// lacks (history fetched for `log` or a merge brings Versions without their files, as `log` shouldn't download
 /// every version's files).
-pub fn ensure_version(
-    repo: &Repository,
-    remote: &Remote,
-    id: &ComponentId,
-    hash: &str,
-) -> Result<()> {
+pub fn ensure_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
     if has_version_and_files(repo, hash) {
         return Ok(());
     }
@@ -1683,23 +1147,12 @@ pub fn ensure_version(
 
 /// Fetch one Version object of `id` (unless the local scope has it) and the files it references that the local
 /// scope lacks, from the component's scope.
-pub(crate) fn fetch_version(
-    repo: &Repository,
-    remote: &Remote,
-    id: &ComponentId,
-    hash: &str,
-) -> Result<()> {
+pub(crate) fn fetch_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
     if !repo.has(hash) {
         crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()])?;
     }
-    let ver = Version::load(repo, hash)?
-        .ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
-    let files: Vec<String> = ver
-        .files()
-        .into_iter()
-        .map(|f| f.hash)
-        .filter(|h| !repo.has(h))
-        .collect();
+    let ver = Version::load(repo, hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
+    let files: Vec<String> = ver.files().into_iter().map(|f| f.hash).filter(|h| !repo.has(h)).collect();
     if !files.is_empty() {
         crate::import::fetch_objects_into(repo, remote, &id.scope, None, &files)?;
     }
@@ -1737,30 +1190,12 @@ fn plan_files(
     opts: &Options,
     labels: &(String, String),
 ) -> Result<Plan> {
-    let base_files: HashMap<String, String> = base
-        .map(|b| {
-            b.files()
-                .into_iter()
-                .map(|f| (f.relative_path, f.hash))
-                .collect()
-        })
-        .unwrap_or_default();
-    let target_files: HashMap<String, String> = target
-        .files()
-        .into_iter()
-        .map(|f| (f.relative_path, f.hash))
-        .collect();
+    let base_files: HashMap<String, String> = base.map(|b| b.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default();
+    let target_files: HashMap<String, String> = target.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
     let mut disk: HashMap<String, (String, std::path::PathBuf)> = HashMap::new();
     for f in on_disk {
-        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR
-            && f.relative_path == ".bitmap"
-        {
-            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(
-                ".",
-                ".bitmap",
-                crate::workspace::files::normalize_eol(fs::read(&f.abs)?),
-            ))
-            .hash
+        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
+            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(fs::read(&f.abs)?))).hash
         } else {
             file_hash(&f.abs)?
         };
@@ -1770,33 +1205,16 @@ fn plan_files(
     // files are written as they are
     let deleted_here = !dir_exists && entry.is_soft_removed();
     let modified = !deleted_here
-        && (!dir_exists
-            || disk.len() != base_files.len()
-            || disk.iter().any(|(p, (h, _))| base_files.get(p) != Some(h)));
-    let load = |h: &str| -> Result<Vec<u8>> {
-        Ok(repo
-            .load_required(h)
-            .with_context(|| format!("a file of {id}"))?
-            .body)
-    };
+        && (!dir_exists || disk.len() != base_files.len() || disk.iter().any(|(p, (h, _))| base_files.get(p) != Some(h)));
+    let load = |h: &str| -> Result<Vec<u8>> { Ok(repo.load_required(h).with_context(|| format!("a file of {id}"))?.body) };
     // a file still holding conflict markers from an earlier merge isn't merged again (markers would nest):
     // like git, resolve first. Discarding (--force-theirs, reset) or keeping (--force-ours) is fine.
-    let merging = modified
-        && opts.to != To::Reset
-        && !matches!(opts.strategy, Strategy::ForceOurs | Strategy::ForceTheirs);
+    let merging = modified && opts.to != To::Reset && !matches!(opts.strategy, Strategy::ForceOurs | Strategy::ForceTheirs);
     if merging {
-        let mut unresolved: Vec<&String> = disk
-            .iter()
-            .filter(|(p, (h, _))| base_files.get(*p) != Some(h))
-            .filter(|(_, (_, abs))| fs::read(abs).is_ok_and(|b| has_conflict_markers(&b)))
-            .map(|(p, _)| p)
-            .collect();
+        let mut unresolved: Vec<&String> = disk.iter().filter(|(p, (h, _))| base_files.get(*p) != Some(h)).filter(|(_, (_, abs))| fs::read(abs).is_ok_and(|b| has_conflict_markers(&b))).map(|(p, _)| p).collect();
         unresolved.sort();
         if !unresolved.is_empty() {
-            return Ok(Plan {
-                unresolved: unresolved.into_iter().cloned().collect(),
-                ..Plan::empty(id, entry)
-            });
+            return Ok(Plan { unresolved: unresolved.into_iter().cloned().collect(), ..Plan::empty(id, entry) });
         }
     }
 
@@ -1839,11 +1257,7 @@ fn plan_files(
         overwrite_all(&mut plan)?;
         return Ok(plan);
     }
-    let mut paths: Vec<&String> = base_files
-        .keys()
-        .chain(target_files.keys())
-        .chain(disk.keys())
-        .collect();
+    let mut paths: Vec<&String> = base_files.keys().chain(target_files.keys()).chain(disk.keys()).collect();
     paths.sort();
     paths.dedup();
     for p in paths {
@@ -1873,12 +1287,7 @@ fn plan_files(
         let resolved: Option<Vec<u8>> = match (&ours, &theirs) {
             // binary on either side: no line merge - the workspace's file is left as is (legacy's binaryConflict, not
             // a conflict: nothing stops the checkout and no markers are written into it)
-            (Some(o), Some(t))
-                if crate::workspace::files::is_binary(o)
-                    || crate::workspace::files::is_binary(t) =>
-            {
-                Some(o.clone())
-            }
+            (Some(o), Some(t)) if crate::workspace::files::is_binary(o) || crate::workspace::files::is_binary(t) => Some(o.clone()),
             (Some(o), Some(t)) => {
                 let base_content = match b {
                     Some(b) => load(b)?,
@@ -1938,31 +1347,12 @@ mod tests {
     #[test]
     fn legacy_conflict_labels() {
         // git merge-file when git runs, else the in-process merge: the same markers either way
-        let labeled = crate::merge::merge_text(
-            b"a\nb\nc\n",
-            b"a\nB1\nc\n",
-            b"a\nB2\nc\n",
-            "0.0.1 modified",
-            "0.0.2",
-        )
-        .unwrap_err();
-        assert_eq!(
-            String::from_utf8(labeled).unwrap(),
-            "a\n<<<<<<< 0.0.1 modified\nB1\n=======\nB2\n>>>>>>> 0.0.2\nc\n"
-        );
+        let labeled = crate::merge::merge_text(b"a\nb\nc\n", b"a\nB1\nc\n", b"a\nB2\nc\n", "0.0.1 modified", "0.0.2").unwrap_err();
+        assert_eq!(String::from_utf8(labeled).unwrap(), "a\n<<<<<<< 0.0.1 modified\nB1\n=======\nB2\n>>>>>>> 0.0.2\nc\n");
     }
 }
 
 /// Whether a Version is a deletion made with --update-main (meant for main: it stays in a lane's workspace).
 pub(crate) fn removes_on_main(repo: &Repository, hash: &str) -> bool {
-    Version::load(repo, hash).ok().flatten().is_some_and(|v| {
-        v.value["extensions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| {
-                crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")
-                    && e["config"]["removeOnMain"] == true
-            })
-    })
+    Version::load(repo, hash).ok().flatten().is_some_and(|v| v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removeOnMain"] == true))
 }

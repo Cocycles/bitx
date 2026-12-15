@@ -65,10 +65,7 @@ fn strip_jsonc(s: &str) -> String {
 
 fn policy_dep_names(h: &Helper) -> Vec<String> {
     let v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
-    let mut names: Vec<String> = v[DR]["policy"]["dependencies"]
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
+    let mut names: Vec<String> = v[DR]["policy"]["dependencies"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     names.sort();
     names
 }
@@ -90,10 +87,7 @@ fn all_exist_ws() -> (Helper, Helper) {
     h2.bit(&format!("import {R}/bar/foo"));
     h2.populate_in(R, 2);
     h2.write("comp1/index.js", "const isOdd = require(\"is-odd\")");
-    h2.write(
-        "comp2/index.js",
-        &format!("const comp1 = require(\"@{R}/comp1\");const isEven = require(\"is-even\")"),
-    );
+    h2.write("comp2/index.js", &format!("const comp1 = require(\"@{R}/comp1\");const isEven = require(\"is-even\")"));
     let _ = std::fs::remove_dir_all(h2.path("node_modules"));
     h2.bit("install --add-missing-deps");
     (h, h2)
@@ -113,10 +107,7 @@ fn all_exist_missing_installed() {
 #[test]
 fn all_exist_missing_added_to_policy() {
     let (_owner, h) = all_exist_ws();
-    assert_eq!(
-        policy_dep_names(&h),
-        vec!["is-even".to_string(), "is-odd".to_string()]
-    );
+    assert_eq!(policy_dep_names(&h), vec!["is-even".to_string(), "is-odd".to_string()]);
 }
 
 // ---------------------------------------------------------------- skip unavailable packages

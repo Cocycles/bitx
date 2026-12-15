@@ -36,12 +36,7 @@ fn using_a_new_aspect_does_not_throw() {
     let h = Helper::with_remote(R);
     create_aspect(&h, "my-aspect");
     h.bit(&format!("use {R}/my-aspect"));
-    assert!(
-        h.read("workspace.jsonc")
-            .contains(&format!("\"{R}/my-aspect\"")),
-        "{}",
-        h.read("workspace.jsonc")
-    );
+    assert!(h.read("workspace.jsonc").contains(&format!("\"{R}/my-aspect\"")), "{}", h.read("workspace.jsonc"));
 }
 
 /// custom-aspects.e2e.ts › simple case of using an external aspect › bit use › should save the aspect in the
@@ -55,18 +50,8 @@ fn an_external_aspect_is_saved_with_its_version() {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     let out = b.bit(&format!("use {R}/my-aspect"));
-    assert!(
-        out.contains(&format!(
-            "features and extensions from \"{R}/my-aspect@0.0.1\" are now available"
-        )),
-        "{out}"
-    );
-    assert!(
-        b.read("workspace.jsonc")
-            .contains(&format!("\"{R}/my-aspect@0.0.1\": {{}}")),
-        "{}",
-        b.read("workspace.jsonc")
-    );
+    assert!(out.contains(&format!("features and extensions from \"{R}/my-aspect@0.0.1\" are now available")), "{out}");
+    assert!(b.read("workspace.jsonc").contains(&format!("\"{R}/my-aspect@0.0.1\": {{}}")), "{}", b.read("workspace.jsonc"));
 }
 
 /// legacy WorkspaceConfig.setExtension (overrideExisting: false): using an aspect configured already throws
@@ -77,10 +62,5 @@ fn an_aspect_configured_already_fails() {
     create_aspect(&h, "my-aspect");
     h.bit(&format!("use {R}/my-aspect"));
     let out = h.fails(&format!("use {R}/my-aspect"));
-    assert!(
-        out.contains(&format!(
-            "the extension {R}/my-aspect is already configured in the config file"
-        )),
-        "{out}"
-    );
+    assert!(out.contains(&format!("the extension {R}/my-aspect is already configured in the config file")), "{out}");
 }

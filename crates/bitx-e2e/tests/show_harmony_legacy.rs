@@ -29,28 +29,12 @@ fn exported_then_fresh_workspace() -> (Helper, Helper) {
 }
 
 fn fragment(show: &Value, title: &str) -> Value {
-    show.as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["title"] == title)
-        .map(|f| f["json"].clone())
-        .unwrap_or(Value::Null)
+    show.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or(Value::Null)
 }
 
 fn object_files(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|e| {
-            if e.path().is_dir() {
-                object_files(&e.path())
-            } else {
-                1
-            }
-        })
-        .sum()
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries.flatten().map(|e| if e.path().is_dir() { object_files(&e.path()) } else { 1 }).sum()
 }
 
 /// running bit show --remote on an empty workspace › should show the remote component successfully
@@ -77,9 +61,5 @@ fn shows_the_env_of_the_remote_component() {
 fn does_not_import_objects_to_the_local_scope() {
     let (_h, w) = exported_then_fresh_workspace();
     w.bit(&format!("show {R}/comp1 --remote"));
-    assert_eq!(
-        object_files(&w.path(".bit/objects")),
-        0,
-        "objects written to the local scope"
-    );
+    assert_eq!(object_files(&w.path(".bit/objects")), 0, "objects written to the local scope");
 }

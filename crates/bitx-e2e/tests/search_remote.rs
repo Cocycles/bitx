@@ -12,11 +12,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 /// bit.cloud's components, as the stand-in knows them
-const CLOUD: [&str; 3] = [
-    "acme.billing/payments",
-    "acme.billing/payment-form",
-    "teambit.payments/stripe",
-];
+const CLOUD: [&str; 3] = ["acme.billing/payments", "acme.billing/payment-form", "teambit.payments/stripe"];
 
 /// A stand-in for bit.cloud's API: `searchComponents` answered with the ids in CLOUD containing the query (and owned
 /// by one of its owners filter's, when there is one); a query of "boom" gets a GraphQL error. Every request body is
@@ -45,21 +41,14 @@ fn cloud() -> (String, Arc<Mutex<Vec<Value>>>) {
             log.lock().unwrap().push(req.clone());
             let q = &req["variables"]["query"];
             let text = q["queryString"].as_str().unwrap_or_default().to_lowercase();
-            let owners: Vec<String> = q["filters"]["owners"]["list"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| o.as_str().map(String::from))
-                .collect();
+            let owners: Vec<String> = q["filters"]["owners"]["list"].as_array().into_iter().flatten().filter_map(|o| o.as_str().map(String::from)).collect();
             let body = if text == "boom" {
                 json!({ "errors": [{ "message": "search is down" }] })
             } else {
                 let results: Vec<Value> = CLOUD
                     .iter()
                     .filter(|id| id.contains(&text))
-                    .filter(|id| {
-                        owners.is_empty() || owners.iter().any(|o| id.starts_with(&format!("{o}.")))
-                    })
+                    .filter(|id| owners.is_empty() || owners.iter().any(|o| id.starts_with(&format!("{o}."))))
                     .map(|id| json!({ "componentDescriptor": { "id": id } }))
                     .collect();
                 json!({ "data": { "searchComponents": { "results": results } } })
@@ -83,51 +72,26 @@ fn workspace() -> (Helper, Arc<Mutex<Vec<Value>>>) {
 }
 
 fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s.as_str().map(String::from))
-        .collect()
+    v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
 }
 
 #[test]
 fn searches_the_workspace_and_bit_cloud_filtered_by_the_default_scopes_owner() {
     let (h, seen) = workspace();
     let out = h.bit("search pay");
-    assert!(
-        out.contains("remote search filtered by owners: acme"),
-        "{out}"
-    );
-    assert!(
-        out.contains("Local (1)") && out.contains("Remote (2)"),
-        "{out}"
-    );
-    assert!(
-        out.contains("acme.billing/payment-form") && !out.contains("teambit.payments/stripe"),
-        "{out}"
-    );
+    assert!(out.contains("remote search filtered by owners: acme"), "{out}");
+    assert!(out.contains("Local (1)") && out.contains("Remote (2)"), "{out}");
+    assert!(out.contains("acme.billing/payment-form") && !out.contains("teambit.payments/stripe"), "{out}");
     let q = seen.lock().unwrap()[0]["variables"]["query"].clone();
     assert_eq!(q["queryString"], "pay", "{q}");
     assert_eq!(q["limit"], 20, "{q}");
-    assert_eq!(
-        q["filters"],
-        json!({ "owners": { "list": ["acme"], "operator": "or" } }),
-        "{q}"
-    );
+    assert_eq!(q["filters"], json!({ "owners": { "list": ["acme"], "operator": "or" } }), "{q}");
     let j = h.json("search pay");
-    assert_eq!(
-        strings(&j["remote"]),
-        vec!["acme.billing/payment-form", "acme.billing/payments"],
-        "{j}"
-    );
+    assert_eq!(strings(&j["remote"]), vec!["acme.billing/payment-form", "acme.billing/payments"], "{j}");
     assert_eq!(j["local"].as_array().unwrap().len(), 1, "{j}");
     assert_eq!(j["ownersUsed"], json!(["acme"]), "{j}");
     assert_eq!(j["remoteAvailable"], true, "{j}");
-    assert_eq!(
-        j["perQuery"][0],
-        json!({ "query": "pay", "remoteCount": 2, "localCount": 1 }),
-        "{j}"
-    );
+    assert_eq!(j["perQuery"][0], json!({ "query": "pay", "remoteCount": 2, "localCount": 1 }), "{j}");
 }
 
 #[test]
@@ -136,20 +100,11 @@ fn owners_given_or_none() {
     let j = h.json("search pay --owners acme,teambit --remote-only");
     assert_eq!(strings(&j["remote"]).len(), 3, "{j}");
     assert_eq!(j["local"], json!([]), "{j}");
-    assert_eq!(
-        seen.lock().unwrap()[0]["variables"]["query"]["filters"]["owners"]["list"],
-        json!(["acme", "teambit"])
-    );
+    assert_eq!(seen.lock().unwrap()[0]["variables"]["query"]["filters"]["owners"]["list"], json!(["acme", "teambit"]));
     let j = h.json("search stripe --skip-auto-owner --remote-only");
-    assert_eq!(
-        strings(&j["remote"]),
-        vec!["teambit.payments/stripe"],
-        "{j}"
-    );
+    assert_eq!(strings(&j["remote"]), vec!["teambit.payments/stripe"], "{j}");
     assert!(j.get("ownersUsed").is_none(), "{j}");
-    assert!(seen.lock().unwrap()[1]["variables"]["query"]
-        .get("filters")
-        .is_none());
+    assert!(seen.lock().unwrap()[1]["variables"]["query"].get("filters").is_none());
 }
 
 #[test]
@@ -164,16 +119,10 @@ fn several_queries_are_unioned() {
 fn a_failing_query_is_reported_and_the_others_still_answer() {
     let (h, _) = workspace();
     let out = h.bit("search boom pay");
-    assert!(
-        out.contains("Failed queries:") && out.contains("\"boom\": bit.cloud: search is down"),
-        "{out}"
-    );
+    assert!(out.contains("Failed queries:") && out.contains("\"boom\": bit.cloud: search is down"), "{out}");
     assert!(out.contains("Remote (2)"), "{out}");
     let j = h.json("search boom");
-    assert_eq!(
-        j["perQuery"][0]["error"], "bit.cloud: search is down",
-        "{j}"
-    );
+    assert_eq!(j["perQuery"][0]["error"], "bit.cloud: search is down", "{j}");
 }
 
 #[test]
@@ -182,11 +131,7 @@ fn with_bit_cloud_off_only_the_workspace_is_searched() {
     h.write("payments/index.js", "module.exports = () => 'pay';");
     h.bit("add payments");
     let r = h.run_with("search pay", &[("BITX_BIT_CLOUD", "off")]);
-    assert!(
-        r.ok && r.out.contains("Local (1)") && r.out.contains("remote search unavailable"),
-        "{}",
-        r.out
-    );
+    assert!(r.ok && r.out.contains("Local (1)") && r.out.contains("remote search unavailable"), "{}", r.out);
     let r = h.run_with("search pay --json", &[("BITX_BIT_CLOUD", "off")]);
     let j: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
     assert_eq!(j["remoteAvailable"], false, "{j}");
@@ -195,7 +140,5 @@ fn with_bit_cloud_off_only_the_workspace_is_searched() {
 #[test]
 fn local_only_and_remote_only_together_fail() {
     let (h, _) = workspace();
-    assert!(h
-        .fails("search pay --local-only --remote-only")
-        .contains("cannot be used together"));
+    assert!(h.fails("search pay --local-only --remote-only").contains("cannot be used together"));
 }

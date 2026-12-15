@@ -20,10 +20,7 @@ use crate::fs_version::OrderedPackageDep;
 /// declaring them owns them: bitx reads them as they are (adding only an import nothing declares). The `bit` field's
 /// exceptions apply either way.
 pub fn bit_managed(package_json: &Value) -> bool {
-    FIELDS
-        .iter()
-        .chain(["optionalDependencies"].iter())
-        .all(|f| package_json.get(*f).is_none())
+    FIELDS.iter().chain(["optionalDependencies"].iter()).all(|f| package_json.get(*f).is_none())
 }
 
 /// The dependency fields bitx writes, in the order it writes them
@@ -53,42 +50,20 @@ fn field_of(p: &OrderedPackageDep) -> &'static str {
 /// version - or `resolved`'s for one that has none yet (an import nothing declares: install resolves it). Packages
 /// still without a version are left out.
 /// A peer only tests import (the env lists vitest as a peer of its components) is a dev dependency.
-pub fn wanted(
-    packages: &[OrderedPackageDep],
-    imported: &std::collections::BTreeSet<String>,
-    imported_runtime: &std::collections::BTreeSet<String>,
-    resolved: &dyn Fn(&str) -> Option<String>,
-) -> Vec<(&'static str, String, String)> {
+pub fn wanted(packages: &[OrderedPackageDep], imported: &std::collections::BTreeSet<String>, imported_runtime: &std::collections::BTreeSet<String>, resolved: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, String, String)> {
     let mut out: Vec<(&'static str, String, String)> = Vec::new();
     // what the files import, or the user's own exceptions (`bit` field: source config) - not what only the env's
     // policy adds (a core env's @types/node 12.20.4, core-js): the env decides an imported package's field and version
-    for p in packages
-        .iter()
-        .filter(|p| p.hidden != Some(true) && (imported.contains(&p.name) || p.source == "config"))
-    {
+    for p in packages.iter().filter(|p| p.hidden != Some(true) && (imported.contains(&p.name) || p.source == "config")) {
         if out.iter().any(|(_, n, _)| *n == p.name) {
             continue;
         }
-        let version = if p.version.is_empty() || p.version == "*" {
-            resolved(&p.name)
-        } else {
-            Some(p.version.clone())
-        };
+        let version = if p.version.is_empty() || p.version == "*" { resolved(&p.name) } else { Some(p.version.clone()) };
         // a detected import at the version installed: written as npm writes one, `^5.1.0` (a policy's pin stays exact)
-        let version = version.map(|v| {
-            if p.source == "auto" && crate::semver::Semver::parse(&v).is_some() {
-                format!("^{v}")
-            } else {
-                v
-            }
-        });
+        let version = version.map(|v| if p.source == "auto" && crate::semver::Semver::parse(&v).is_some() { format!("^{v}") } else { v });
         if let Some(v) = version.filter(|v| !v.is_empty() && v != "-") {
             let field = match field_of(p) {
-                "peerDependencies"
-                    if imported.contains(&p.name) && !imported_runtime.contains(&p.name) =>
-                {
-                    "devDependencies"
-                }
+                "peerDependencies" if imported.contains(&p.name) && !imported_runtime.contains(&p.name) => "devDependencies",
                 f => f,
             };
             out.push((field, p.name.clone(), v));
@@ -100,23 +75,14 @@ pub fn wanted(
 /// Leaves out what a package.json above the package (its parent folders' up to the workspace root's) provides and
 /// it doesn't declare: Node resolves those from the parent's node_modules. A dev dependency (shared tooling -
 /// vitest, testing-library - declared once), or anything for a private package (never published).
-pub fn without_ancestor_provided(
-    wanted: &mut Vec<(&'static str, String, String)>,
-    package_json: &Value,
-    ancestors: &[Value],
-) {
+pub fn without_ancestor_provided(wanted: &mut Vec<(&'static str, String, String)>, package_json: &Value, ancestors: &[Value]) {
     let private = package_json["private"].as_bool() == Some(true);
     wanted.retain(|(field, name, _)| {
-        let provided = ancestors
-            .iter()
-            .any(|a| FIELDS.iter().any(|f| a[*f].get(name.as_str()).is_some()));
+        let provided = ancestors.iter().any(|a| FIELDS.iter().any(|f| a[*f].get(name.as_str()).is_some()));
         // a parent keeps it as its dev tooling (a type-test helper, a test runner): the repo's choice, whatever field
         // the import would get here (an `import type` in a source file reads as a runtime import)
-        let parent_dev = ancestors
-            .iter()
-            .any(|a| a["devDependencies"].get(name.as_str()).is_some());
-        !((parent_dev || (provided && (*field == "devDependencies" || private)))
-            && declared(package_json, name).is_none())
+        let parent_dev = ancestors.iter().any(|a| a["devDependencies"].get(name.as_str()).is_some());
+        !((parent_dev || (provided && (*field == "devDependencies" || private))) && declared(package_json, name).is_none())
     });
 }
 
@@ -125,10 +91,7 @@ pub fn ancestor_package_jsons(root: &std::path::Path, dir: &std::path::Path) -> 
     let mut out = Vec::new();
     let mut at = dir.parent();
     while let Some(d) = at.filter(|d| d.starts_with(root)) {
-        if let Some(v) = std::fs::read(d.join("package.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-        {
+        if let Some(v) = std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
             out.push(v);
         }
         if d == root {
@@ -141,10 +104,7 @@ pub fn ancestor_package_jsons(root: &std::path::Path, dir: &std::path::Path) -> 
 
 /// Where `name` is in the package.json (any dependency field), and its value
 fn declared<'a>(pj: &'a Value, name: &str) -> Option<(&'static str, &'a Value)> {
-    FIELDS
-        .iter()
-        .chain(["optionalDependencies"].iter())
-        .find_map(|f| pj[*f].get(name).map(|v| (*f, v)))
+    FIELDS.iter().chain(["optionalDependencies"].iter()).find_map(|f| pj[*f].get(name).map(|v| (*f, v)))
 }
 
 fn set(pj: &mut Value, field: &str, name: &str, version: &str) {
@@ -165,21 +125,13 @@ fn unset(pj: &mut Value, field: &str, name: &str) {
 }
 
 /// `install`: what's wanted and declared nowhere, added in its field. Nothing already there is touched.
-pub fn add_missing(
-    package_json: &Value,
-    wanted: &[(&'static str, String, String)],
-) -> (Value, Vec<Change>) {
+pub fn add_missing(package_json: &Value, wanted: &[(&'static str, String, String)]) -> (Value, Vec<Change>) {
     let mut pj = package_json.clone();
     let mut changes = Vec::new();
     for (field, name, version) in wanted {
         if declared(&pj, name).is_none() {
             set(&mut pj, field, name, version);
-            changes.push(Change {
-                field,
-                name: name.clone(),
-                from: None,
-                to: Some(version.clone()),
-            });
+            changes.push(Change { field, name: name.clone(), from: None, to: Some(version.clone()) });
         }
     }
     (pj, changes)
@@ -198,12 +150,7 @@ pub struct Fixed {
 
 /// The dependency fields `name` is declared in
 fn declared_in(pj: &Value, name: &str) -> Vec<&'static str> {
-    FIELDS
-        .iter()
-        .chain(["optionalDependencies"].iter())
-        .copied()
-        .filter(|f| pj[*f].get(name).is_some())
-        .collect()
+    FIELDS.iter().chain(["optionalDependencies"].iter()).copied().filter(|f| pj[*f].get(name).is_some()).collect()
 }
 
 /// `bitx deps fix`: the package.json as the imports and the env say. It adds what's missing, sets versions and moves
@@ -218,13 +165,7 @@ fn declared_in(pj: &Value, name: &str) -> Vec<&'static str> {
 /// - a runtime dependency nothing imports is reported in `unused`, and removed only with `prune` (unless `keep` says it
 ///   stays: a workspace package, an `@types/*`, the `bit` field's); devDependencies are never removed - scripts and
 ///   config files use tooling the component's files don't import
-pub fn fix(
-    package_json: &Value,
-    wanted: &[(&'static str, String, String)],
-    keep: &dyn Fn(&str) -> bool,
-    prune: bool,
-    library: bool,
-) -> Fixed {
+pub fn fix(package_json: &Value, wanted: &[(&'static str, String, String)], keep: &dyn Fn(&str) -> bool, prune: bool, library: bool) -> Fixed {
     let mut pj = package_json.clone();
     let mut changes = Vec::new();
     let mut peer_expected = Vec::new();
@@ -232,21 +173,12 @@ pub fn fix(
         let now_in = declared_in(&pj, name);
         let value_in = |pj: &Value, f: &str| pj[f][name.as_str()].as_str().map(String::from);
         // an app's peers are what it runs on: regular dependencies
-        let field: &'static str = if *field == "peerDependencies" && !library {
-            "dependencies"
-        } else {
-            field
-        };
+        let field: &'static str = if *field == "peerDependencies" && !library { "dependencies" } else { field };
         if now_in.contains(&field) {
             let now = value_in(&pj, field);
             if now.as_deref() != Some(version.as_str()) {
                 set(&mut pj, field, name, version);
-                changes.push(Change {
-                    field,
-                    name: name.clone(),
-                    from: now,
-                    to: Some(version.clone()),
-                });
+                changes.push(Change { field, name: name.clone(), from: now, to: Some(version.clone()) });
             }
             continue;
         }
@@ -266,26 +198,13 @@ pub fn fix(
         if let Some(f) = moved_from {
             let now = value_in(&pj, f);
             unset(&mut pj, f, name);
-            changes.push(Change {
-                field: f,
-                name: name.clone(),
-                from: now,
-                to: None,
-            });
+            changes.push(Change { field: f, name: name.clone(), from: now, to: None });
         }
         set(&mut pj, field, name, version);
-        changes.push(Change {
-            field,
-            name: name.clone(),
-            from: None,
-            to: Some(version.clone()),
-        });
+        changes.push(Change { field, name: name.clone(), from: None, to: Some(version.clone()) });
     }
     let mut unused = Vec::new();
-    let names: Vec<String> = pj["dependencies"]
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
+    let names: Vec<String> = pj["dependencies"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     for name in names {
         if wanted.iter().any(|(_, n, _)| *n == name) || keep(&name) {
             continue;
@@ -293,22 +212,12 @@ pub fn fix(
         if prune {
             let now = pj["dependencies"][&name].as_str().map(String::from);
             unset(&mut pj, "dependencies", &name);
-            changes.push(Change {
-                field: "dependencies",
-                name,
-                from: now,
-                to: None,
-            });
+            changes.push(Change { field: "dependencies", name, from: now, to: None });
         } else {
             unused.push(name);
         }
     }
-    Fixed {
-        package_json: pj,
-        changes,
-        unused,
-        peer_expected,
-    }
+    Fixed { package_json: pj, changes, unused, peer_expected }
 }
 
 /// A change as shown: `+ react ^19.0.0 (peer)`, `− lodash`, `~ clsx 2.0.0 → ^2.1.1`
@@ -332,43 +241,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn dep(
-        name: &str,
-        version: &str,
-        lifecycle: &'static str,
-        hidden: Option<bool>,
-    ) -> OrderedPackageDep {
-        OrderedPackageDep {
-            name: name.into(),
-            version: version.into(),
-            lifecycle,
-            source: "auto".into(),
-            optional: None,
-            hidden,
-        }
+    fn dep(name: &str, version: &str, lifecycle: &'static str, hidden: Option<bool>) -> OrderedPackageDep {
+        OrderedPackageDep { name: name.into(), version: version.into(), lifecycle, source: "auto".into(), optional: None, hidden }
     }
 
     #[test]
     fn the_imports_and_the_env_decide_the_fields() {
-        let pkgs = [
-            dep("react", "^17.0.0 || ^18.0.0 || ^19.0.0", "peer", None),
-            dep("@testing-library/react", "^16.0.0", "dev", None),
-            dep("vitest", "^4.1.0", "dev", Some(true)),
-            dep("clsx", "", "runtime", None),
-        ];
+        let pkgs = [dep("react", "^17.0.0 || ^18.0.0 || ^19.0.0", "peer", None), dep("@testing-library/react", "^16.0.0", "dev", None), dep("vitest", "^4.1.0", "dev", Some(true)), dep("clsx", "", "runtime", None)];
         let all: std::collections::BTreeSet<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let w = wanted(&pkgs, &all, &all, &|n| {
-            (n == "clsx").then(|| "^2.1.1".to_string())
-        });
+        let w = wanted(&pkgs, &all, &all, &|n| (n == "clsx").then(|| "^2.1.1".to_string()));
         let (pj, _) = add_missing(&json!({ "name": "@my-scope/button" }), &w);
-        assert_eq!(
-            pj["peerDependencies"],
-            json!({ "react": "^17.0.0 || ^18.0.0 || ^19.0.0" })
-        );
-        assert_eq!(
-            pj["devDependencies"],
-            json!({ "@testing-library/react": "^16.0.0" })
-        );
+        assert_eq!(pj["peerDependencies"], json!({ "react": "^17.0.0 || ^18.0.0 || ^19.0.0" }));
+        assert_eq!(pj["devDependencies"], json!({ "@testing-library/react": "^16.0.0" }));
         assert_eq!(pj["dependencies"], json!({ "clsx": "^2.1.1" }));
         // the env's hidden tooling isn't written
         assert!(pj["devDependencies"].get("vitest").is_none());
@@ -378,12 +262,7 @@ mod tests {
     fn install_only_adds_what_nothing_declares() {
         // react declared (in the wrong field, at a pinned version) stays as it is
         let pj = json!({ "name": "b", "dependencies": { "react": "18.2.0", "lodash": "^4.17.0" } });
-        let w = wanted(
-            &[dep("react", "^19.0.0", "peer", None)],
-            &["react".to_string()].into(),
-            &["react".to_string()].into(),
-            &|_| None,
-        );
+        let w = wanted(&[dep("react", "^19.0.0", "peer", None)], &["react".to_string()].into(), &["react".to_string()].into(), &|_| None);
         let (out, changes) = add_missing(&pj, &w);
         assert_eq!(out, pj);
         assert!(changes.is_empty());
@@ -392,12 +271,7 @@ mod tests {
     #[test]
     fn deps_fix_brings_it_to_what_the_code_and_env_say() {
         let pj = json!({ "name": "b", "dependencies": { "react": "^19.3.1", "lodash": "^4.17.0", "@my-scope/card": "workspace:*", "@types/node": "^22.0.0" } });
-        let w = wanted(
-            &[dep("react", "^17.0.0 || ^18.0.0 || ^19.0.0", "peer", None)],
-            &["react".to_string()].into(),
-            &["react".to_string()].into(),
-            &|_| None,
-        );
+        let w = wanted(&[dep("react", "^17.0.0 || ^18.0.0 || ^19.0.0", "peer", None)], &["react".to_string()].into(), &["react".to_string()].into(), &|_| None);
         let keep = |n: &str| n.starts_with("@my-scope/") || n.starts_with("@types/");
         let f = fix(&pj, &w, &keep, false, true);
         // react, a regular dependency the env expects as a peer: left, listed
@@ -408,10 +282,7 @@ mod tests {
         assert_eq!(f.package_json["dependencies"]["lodash"], "^4.17.0");
         // with prune: removed; a workspace package and an @types stay
         let f = fix(&pj, &w, &keep, true, true);
-        assert_eq!(
-            f.package_json["dependencies"],
-            json!({ "react": "^19.3.1", "@my-scope/card": "workspace:*", "@types/node": "^22.0.0" })
-        );
+        assert_eq!(f.package_json["dependencies"], json!({ "react": "^19.3.1", "@my-scope/card": "workspace:*", "@types/node": "^22.0.0" }));
     }
 
     #[test]
@@ -419,22 +290,12 @@ mod tests {
         // formik's shape: react a peer and a dev dependency, tooling in devDependencies nothing imports
         let pj = json!({ "name": "b", "peerDependencies": { "react": ">=16.8.0" }, "devDependencies": { "react": "^18.2.0", "typescript": "^4.0.3", "tsdx": "^0.14.1" } });
         // the env doesn't know react as a peer: it's a runtime import
-        let w = wanted(
-            &[dep("react", "^18.2.0", "runtime", None)],
-            &["react".to_string()].into(),
-            &["react".to_string()].into(),
-            &|_| None,
-        );
+        let w = wanted(&[dep("react", "^18.2.0", "runtime", None)], &["react".to_string()].into(), &["react".to_string()].into(), &|_| None);
         let f = fix(&pj, &w, &|_| false, true, true);
         assert_eq!(f.package_json, pj);
         assert!(f.changes.is_empty());
         // the env says peer: the peer's own range is set, the dev entry stays
-        let w = wanted(
-            &[dep("react", "^18.0.0", "peer", None)],
-            &["react".to_string()].into(),
-            &["react".to_string()].into(),
-            &|_| None,
-        );
+        let w = wanted(&[dep("react", "^18.0.0", "peer", None)], &["react".to_string()].into(), &["react".to_string()].into(), &|_| None);
         let f = fix(&pj, &w, &|_| false, true, true);
         assert_eq!(f.package_json["devDependencies"]["react"], "^18.2.0");
         assert_eq!(f.package_json["peerDependencies"]["react"], "^18.0.0");
@@ -443,49 +304,20 @@ mod tests {
     #[test]
     fn a_test_only_import_moves_to_dev_and_a_dev_one_stays() {
         let pj = json!({ "name": "b", "dependencies": { "chai": "^4.3.0" }, "devDependencies": { "clsx": "^2.1.1" } });
-        let w = wanted(
-            &[
-                dep("chai", "^4.3.0", "dev", None),
-                dep("clsx", "^2.1.1", "runtime", None),
-            ],
-            &["chai".to_string(), "clsx".to_string()].into(),
-            &["chai".to_string(), "clsx".to_string()].into(),
-            &|_| None,
-        );
+        let w = wanted(&[dep("chai", "^4.3.0", "dev", None), dep("clsx", "^2.1.1", "runtime", None)], &["chai".to_string(), "clsx".to_string()].into(), &["chai".to_string(), "clsx".to_string()].into(), &|_| None);
         let f = fix(&pj, &w, &|_| false, false, true);
         // chai: only tests import it - moved to dev; clsx stays in dev (a config file or script may be what imports it)
-        assert_eq!(
-            f.package_json["devDependencies"],
-            json!({ "chai": "^4.3.0", "clsx": "^2.1.1" })
-        );
+        assert_eq!(f.package_json["devDependencies"], json!({ "chai": "^4.3.0", "clsx": "^2.1.1" }));
         assert!(f.package_json.get("dependencies").is_none());
     }
 
     #[test]
     fn an_app_keeps_react_a_regular_dependency() {
-        let pj =
-            json!({ "name": "site", "dependencies": { "react": "^18.2.0", "chai": "^4.3.0" } });
-        let w = wanted(
-            &[
-                dep("react", "^18.0.0", "peer", None),
-                dep("react-dom", "^18.0.0", "peer", None),
-                dep("chai", "^4.3.0", "dev", None),
-            ],
-            &[
-                "react".to_string(),
-                "react-dom".to_string(),
-                "chai".to_string(),
-            ]
-            .into(),
-            &["react".to_string(), "react-dom".to_string()].into(),
-            &|_| None,
-        );
+        let pj = json!({ "name": "site", "dependencies": { "react": "^18.2.0", "chai": "^4.3.0" } });
+        let w = wanted(&[dep("react", "^18.0.0", "peer", None), dep("react-dom", "^18.0.0", "peer", None), dep("chai", "^4.3.0", "dev", None)], &["react".to_string(), "react-dom".to_string(), "chai".to_string()].into(), &["react".to_string(), "react-dom".to_string()].into(), &|_| None);
         let f = fix(&pj, &w, &|_| false, false, false);
         // react stays a dependency; a test-only chai isn't moved (an app's fields install the same)
-        assert_eq!(
-            f.package_json["dependencies"],
-            json!({ "react": "^18.0.0", "react-dom": "^18.0.0", "chai": "^4.3.0" })
-        );
+        assert_eq!(f.package_json["dependencies"], json!({ "react": "^18.0.0", "react-dom": "^18.0.0", "chai": "^4.3.0" }));
         assert!(f.package_json.get("peerDependencies").is_none());
     }
 }
@@ -496,61 +328,26 @@ mod peer_tests {
 
     #[test]
     fn no_dependency_fields_means_bit_manages_them() {
-        assert!(bit_managed(
-            &serde_json::json!({ "name": "button", "bit": { "dependencies": { "core-js": "^3" } } })
-        ));
+        assert!(bit_managed(&serde_json::json!({ "name": "button", "bit": { "dependencies": { "core-js": "^3" } } })));
         // an empty field is a declared one: the package's own (it has none)
-        assert!(!bit_managed(
-            &serde_json::json!({ "name": "button", "dependencies": {} })
-        ));
-        assert!(!bit_managed(
-            &serde_json::json!({ "name": "button", "devDependencies": { "vitest": "^4" } })
-        ));
+        assert!(!bit_managed(&serde_json::json!({ "name": "button", "dependencies": {} })));
+        assert!(!bit_managed(&serde_json::json!({ "name": "button", "devDependencies": { "vitest": "^4" } })));
     }
 
     #[test]
     fn a_parents_dev_tooling_is_never_added() {
         // vite's `import type { Equal } from '@type-challenges/utils'` in a source file, the root's dev dependency
-        let mut w = vec![
-            (
-                "dependencies",
-                "@type-challenges/utils".to_string(),
-                "^0.1.1".to_string(),
-            ),
-            ("dependencies", "clsx".to_string(), "^2.1.1".to_string()),
-        ];
+        let mut w = vec![("dependencies", "@type-challenges/utils".to_string(), "^0.1.1".to_string()), ("dependencies", "clsx".to_string(), "^2.1.1".to_string())];
         let root = serde_json::json!({ "devDependencies": { "@type-challenges/utils": "^0.1.1" }, "dependencies": { "clsx": "^2.1.1" } });
         without_ancestor_provided(&mut w, &serde_json::json!({ "name": "vite" }), &[root]);
         // clsx stays: a published package's runtime import must be its own, whatever the root has
-        assert_eq!(
-            w,
-            vec![("dependencies", "clsx".to_string(), "^2.1.1".to_string())]
-        );
+        assert_eq!(w, vec![("dependencies", "clsx".to_string(), "^2.1.1".to_string())]);
     }
 
     #[test]
     fn a_peer_only_tests_import_is_a_dev_dependency() {
-        let p = OrderedPackageDep {
-            name: "vitest".into(),
-            version: "^4.1.0".into(),
-            lifecycle: "peer",
-            source: "auto".into(),
-            optional: None,
-            hidden: None,
-        };
-        let w = wanted(
-            &[p],
-            &["vitest".to_string()].into(),
-            &Default::default(),
-            &|_| None,
-        );
-        assert_eq!(
-            w,
-            vec![(
-                "devDependencies",
-                "vitest".to_string(),
-                "^4.1.0".to_string()
-            )]
-        );
+        let p = OrderedPackageDep { name: "vitest".into(), version: "^4.1.0".into(), lifecycle: "peer", source: "auto".into(), optional: None, hidden: None };
+        let w = wanted(&[p], &["vitest".to_string()].into(), &Default::default(), &|_| None);
+        assert_eq!(w, vec![("devDependencies", "vitest".to_string(), "^4.1.0".to_string())]);
     }
 }

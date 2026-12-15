@@ -2,11 +2,11 @@
 //! Cargo's default (a binary per file) built and linked ~300 of them, each with its own copy of the harness - most of
 //! CI's e2e build. Tests are named `<area>::<case>`; scripts/e2e.sh still runs and times one area at a time.
 
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
 mod common;
 mod harmony_helpers;
 mod lane_support;
+#[path = "common/ci_sync.rs"]
+mod ci_sync;
 
 mod abort_merge_lane_legacy;
 mod add_cmd_legacy;
@@ -119,7 +119,6 @@ mod forked_env_missing_deps_legacy;
 mod fresh_clone;
 mod from_scope_object_parity;
 mod git_worktree_legacy;
-mod go_manifest;
 mod graph_cmd;
 mod graph_cmd_legacy;
 mod graph_harmony_legacy;
@@ -259,6 +258,7 @@ mod pnpm_default_hoisting_legacy;
 mod pnpm_lockfile;
 mod policies_order_legacy;
 mod polyglot_manifest;
+mod go_manifest;
 mod preview_files;
 mod publish_legacy;
 mod readme_env_legacy;

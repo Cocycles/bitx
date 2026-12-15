@@ -90,10 +90,7 @@ fn the_workspace_config_wins_over_the_global() {
     h.bit("config set shared-conf global-val");
     h.bit("config set shared-conf ws-val --local-track");
     let val = h.bit("config get shared-conf");
-    assert!(
-        val.contains("ws-val") && !val.contains("global-val"),
-        "{val}"
-    );
+    assert!(val.contains("ws-val") && !val.contains("global-val"), "{val}");
 }
 
 fn local_scope() -> Helper {
@@ -141,8 +138,5 @@ fn the_scope_config_wins_over_the_global() {
     h.bit("config set shared-conf global-val");
     h.bit("config set shared-conf scope-val --local");
     let val = h.bit("config get shared-conf");
-    assert!(
-        val.contains("scope-val") && !val.contains("global-val"),
-        "{val}"
-    );
+    assert!(val.contains("scope-val") && !val.contains("global-val"), "{val}");
 }

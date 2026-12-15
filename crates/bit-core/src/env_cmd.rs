@@ -42,10 +42,7 @@ fn write_bit_env(path: &std::path::Path, env: Option<&str>) -> Result<bool> {
         None => crate::workspace::jsonc::remove_key(&src, &["bit", "env"])?.0,
     };
     // an emptied "bit" field goes too
-    if crate::workspace::jsonc::parse(&out)?["bit"]
-        .as_object()
-        .is_some_and(|o| o.is_empty())
-    {
+    if crate::workspace::jsonc::parse(&out)?["bit"].as_object().is_some_and(|o| o.is_empty()) {
         out = crate::workspace::jsonc::remove_key(&out, &["bit"])?.0;
     }
     std::fs::write(path, out)?;
@@ -54,9 +51,7 @@ fn write_bit_env(path: &std::path::Path, env: Option<&str>) -> Result<bool> {
 
 /// workspace.jsonc pinning `env_cfg`'s version (a root `<env>@<version>` key), unless it's pinned already at it
 fn pin_env_version(ws: &Workspace, env_cfg: &str) -> Result<bool> {
-    let Some((bare, _)) = env_cfg.split_once('@') else {
-        return Ok(false);
-    };
+    let Some((bare, _)) = env_cfg.split_once('@') else { return Ok(false) };
     let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);
     let src = std::fs::read_to_string(&path)?;
     let cfg = crate::workspace::jsonc::parse(&src)?;
@@ -68,10 +63,7 @@ fn pin_env_version(ws: &Workspace, env_cfg: &str) -> Result<bool> {
             Ok(true)
         }
         None => {
-            std::fs::write(
-                &path,
-                crate::workspace::jsonc::set_value(&src, &[env_cfg], &json!({}))?,
-            )?;
+            std::fs::write(&path, crate::workspace::jsonc::set_value(&src, &[env_cfg], &json!({}))?)?;
             Ok(true)
         }
     }
@@ -92,17 +84,7 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     let bare = id.to_string();
     // a workspace env, by its id (a dotless scope parses as part of the name: matched by the full id)
     // (or by its name alone, as legacy resolves a workspace component)
-    if let Some(e) = bitmap
-        .entries
-        .iter()
-        .find(|e| e.id() == id || e.id().to_string() == bare)
-        .or_else(|| {
-            bitmap
-                .entries
-                .iter()
-                .find(|e| id.scope.is_empty() && e.id().name == bare)
-        })
-    {
+    if let Some(e) = bitmap.entries.iter().find(|e| e.id() == id || e.id().to_string() == bare).or_else(|| bitmap.entries.iter().find(|e| id.scope.is_empty() && e.id().name == bare)) {
         return Ok(e.id().to_string());
     }
     if crate::env_policy::is_core_env(&bare) {
@@ -115,21 +97,14 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
         return Ok(format!("{bare}@{v}"));
     }
     if let Some(cfg) = ws.config()? {
-        if let Some(key) = cfg.as_object().and_then(|o| {
-            o.keys()
-                .find(|k| k.split('@').next() == Some(bare.as_str()) && k.contains('@'))
-        }) {
+        if let Some(key) = cfg.as_object().and_then(|o| o.keys().find(|k| k.split('@').next() == Some(bare.as_str()) && k.contains('@'))) {
             return Ok(key.clone());
         }
     }
     let repo = Repository::open(&ws.scope_path)?;
-    crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id))
-        .map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
-    let m = ModelComponent::load(&repo, &id)?
-        .ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
-    let head = m
-        .head()
-        .ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
+    crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
+    let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
+    let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
     Ok(format!("{bare}@{}", m.tag_of(&head).unwrap_or(head)))
 }
 
@@ -137,9 +112,7 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
 /// config; whether anything was there.
 fn unset_entry(e: &mut BitMapEntry) -> bool {
     let current = e.value["config"][ENVS]["env"].as_str().map(String::from);
-    let Some(config) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) else {
-        return false;
-    };
+    let Some(config) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) else { return false };
     let before = config.len();
     config.shift_remove(ENVS);
     if let Some(env) = current {
@@ -155,10 +128,7 @@ fn unset_entry(e: &mut BitMapEntry) -> bool {
 /// `unset_entry` for a component.json (legacy removeSpecificComponentConfig): the env keys removed, the file
 /// written when they were there; whether they were.
 fn unset_config_file(dir: &std::path::Path, cj: &mut ComponentJson) -> Result<bool> {
-    let current = cj
-        .get(ENVS)
-        .and_then(|c| c["env"].as_str())
-        .map(String::from);
+    let current = cj.get(ENVS).and_then(|c| c["env"].as_str()).map(String::from);
     let mut changed = cj.remove_aspect(ENVS, false);
     if let Some(env) = current {
         changed |= cj.remove_aspect(&env, false);
@@ -169,43 +139,24 @@ fn unset_config_file(dir: &std::path::Path, cj: &mut ComponentJson) -> Result<bo
     Ok(changed)
 }
 
-pub fn set(
-    ws: &Workspace,
-    remote: &crate::remote::Remote,
-    pattern: &str,
-    env: &str,
-) -> Result<EnvReport> {
+pub fn set(ws: &Workspace, remote: &crate::remote::Remote, pattern: &str, env: &str) -> Result<EnvReport> {
     let env_cfg = env_for_config(ws, remote, env)?;
     let bare = env_cfg.split('@').next().unwrap_or(&env_cfg).to_string();
     let mut bitmap = ws.bitmap()?;
     let ids = crate::deprecation::matching(ws, &bitmap.entries, pattern)?;
-    let mut report = EnvReport {
-        env: env_cfg.clone(),
-        changed: vec![],
-        unchanged: vec![],
-        written: vec![],
-    };
+    let mut report = EnvReport { env: env_cfg.clone(), changed: vec![], unchanged: vec![], written: vec![] };
     let mut bitmap_changed = false;
     for id in ids {
         if id.to_string() == bare {
             bail!("{id} can't be its own env");
         }
-        let e = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == id)
-            .expect("matched");
+        let e = bitmap.entries.iter_mut().find(|e| e.id() == id).expect("matched");
         // manifest mode: package.json's bit.env (and any env the lock held before goes)
         if let Some(pj) = package_json(ws, e) {
             let lock_had = unset_entry(e);
             bitmap_changed |= lock_had;
             if write_bit_env(&pj, Some(&bare))? || lock_had {
-                report.written.push(
-                    pj.strip_prefix(&ws.root)
-                        .unwrap_or(&pj)
-                        .display()
-                        .to_string(),
-                );
+                report.written.push(pj.strip_prefix(&ws.root).unwrap_or(&pj).display().to_string());
                 report.changed.push(id);
             } else {
                 report.unchanged.push(id);
@@ -215,8 +166,7 @@ pub fn set(
         // a component with a component.json keeps its config there (legacy addSpecificComponentConfig)
         let dir = ws.root.join(e.root_dir());
         if let Some(mut cj) = ComponentJson::load(&dir)? {
-            if cj.get(ENVS).is_some_and(|c| c["env"] == bare.as_str()) && cj.get(&env_cfg).is_some()
-            {
+            if cj.get(ENVS).is_some_and(|c| c["env"] == bare.as_str()) && cj.get(&env_cfg).is_some() {
                 report.unchanged.push(id);
                 continue;
             }
@@ -224,19 +174,11 @@ pub fn set(
             cj.set_aspect(&env_cfg, json!({}), false);
             cj.set_aspect(ENVS, json!({ "env": bare }), false);
             cj.write(&dir, true)?;
-            report.written.push(
-                ComponentJson::path(&dir)
-                    .strip_prefix(&ws.root)
-                    .unwrap_or(&dir)
-                    .display()
-                    .to_string(),
-            );
+            report.written.push(ComponentJson::path(&dir).strip_prefix(&ws.root).unwrap_or(&dir).display().to_string());
             report.changed.push(id);
             continue;
         }
-        if e.value["config"][ENVS]["env"] == bare.as_str()
-            && e.value["config"].get(&env_cfg).is_some()
-        {
+        if e.value["config"][ENVS]["env"] == bare.as_str() && e.value["config"].get(&env_cfg).is_some() {
             report.unchanged.push(id);
             continue;
         }
@@ -252,18 +194,11 @@ pub fn set(
     }
     if bitmap_changed {
         ws.write_bitmap(&bitmap)?;
-        report.written.push(if ws.is_manifest_mode() {
-            crate::workspace::manifest::LOCK.into()
-        } else {
-            crate::workspace::BITMAP.into()
-        });
+        report.written.push(if ws.is_manifest_mode() { crate::workspace::manifest::LOCK.into() } else { crate::workspace::BITMAP.into() });
     }
     // manifest mode: the version, once, in workspace.jsonc
-    if report.written.iter().any(|w| w.ends_with("package.json")) && pin_env_version(ws, &env_cfg)?
-    {
-        report
-            .written
-            .push(crate::workspace::WORKSPACE_JSONC.into());
+    if report.written.iter().any(|w| w.ends_with("package.json")) && pin_env_version(ws, &env_cfg)? {
+        report.written.push(crate::workspace::WORKSPACE_JSONC.into());
     }
     Ok(report)
 }
@@ -271,19 +206,10 @@ pub fn set(
 pub fn unset(ws: &Workspace, pattern: &str) -> Result<EnvReport> {
     let mut bitmap = ws.bitmap()?;
     let ids = crate::deprecation::matching(ws, &bitmap.entries, pattern)?;
-    let mut report = EnvReport {
-        env: String::new(),
-        changed: vec![],
-        unchanged: vec![],
-        written: vec![],
-    };
+    let mut report = EnvReport { env: String::new(), changed: vec![], unchanged: vec![], written: vec![] };
     let mut bitmap_changed = false;
     for id in ids {
-        let e = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == id)
-            .expect("matched");
+        let e = bitmap.entries.iter_mut().find(|e| e.id() == id).expect("matched");
         let lock_had = unset_entry(e);
         bitmap_changed |= lock_had;
         let dir = ws.root.join(e.root_dir());
@@ -296,12 +222,7 @@ pub fn unset(ws: &Workspace, pattern: &str) -> Result<EnvReport> {
             Some(pj) => {
                 let had = write_bit_env(&pj, None)?;
                 if had {
-                    report.written.push(
-                        pj.strip_prefix(&ws.root)
-                            .unwrap_or(&pj)
-                            .display()
-                            .to_string(),
-                    );
+                    report.written.push(pj.strip_prefix(&ws.root).unwrap_or(&pj).display().to_string());
                 }
                 had
             }
@@ -315,38 +236,21 @@ pub fn unset(ws: &Workspace, pattern: &str) -> Result<EnvReport> {
     }
     if bitmap_changed {
         ws.write_bitmap(&bitmap)?;
-        report.written.push(if ws.is_manifest_mode() {
-            crate::workspace::manifest::LOCK.into()
-        } else {
-            crate::workspace::BITMAP.into()
-        });
+        report.written.push(if ws.is_manifest_mode() { crate::workspace::manifest::LOCK.into() } else { crate::workspace::BITMAP.into() });
     }
     Ok(report)
 }
 
 /// `replace <current> <new>`: every component on the current env moves to the new one.
-pub fn replace(
-    ws: &Workspace,
-    remote: &crate::remote::Remote,
-    current: &str,
-    new: &str,
-) -> Result<EnvReport> {
+pub fn replace(ws: &Workspace, remote: &crate::remote::Remote, current: &str, new: &str) -> Result<EnvReport> {
     let current = current.split('@').next().unwrap_or(current).to_string();
     // every version of the env (components on different versions of it group apart)
-    let using: Vec<String> = list(ws)?
-        .into_iter()
-        .filter(|(env, _)| env.split('@').next() == Some(current.as_str()))
-        .flat_map(|(_, ids)| ids.into_iter().map(|i| i.to_string()))
-        .collect();
+    let using: Vec<String> =
+        list(ws)?.into_iter().filter(|(env, _)| env.split('@').next() == Some(current.as_str())).flat_map(|(_, ids)| ids.into_iter().map(|i| i.to_string())).collect();
     if using.is_empty() {
         bail!("no workspace component uses {current}");
     }
-    let mut total = EnvReport {
-        env: String::new(),
-        changed: vec![],
-        unchanged: vec![],
-        written: vec![],
-    };
+    let mut total = EnvReport { env: String::new(), changed: vec![], unchanged: vec![], written: vec![] };
     for id in using {
         let r = set(ws, remote, &id, new)?;
         total.env = r.env;
@@ -366,12 +270,7 @@ pub fn list(ws: &Workspace) -> Result<Vec<(String, Vec<ComponentId>)>> {
     let status = crate::status::status(ws)?;
     let mut by_env: BTreeMap<String, Vec<ComponentId>> = BTreeMap::new();
     for st in &status.components {
-        let env = st
-            .issues
-            .env
-            .clone()
-            .or_else(|| st.stored_env.clone())
-            .unwrap_or_else(|| "teambit.harmony/node".into());
+        let env = st.issues.env.clone().or_else(|| st.stored_env.clone()).unwrap_or_else(|| "teambit.harmony/node".into());
         by_env.entry(env).or_default().push(st.id.clone());
     }
     let mut out: Vec<(String, Vec<ComponentId>)> = by_env.into_iter().collect();

@@ -109,10 +109,7 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// The suite's `before`: comp1 on the custom env tagged and exported, snapped on lane `dev` and exported, main
@@ -151,13 +148,7 @@ fn fresh_ws_on_lane() -> (Helper, Helper) {
 fn fresh_ws_on_lane_is_not_modified() {
     let (_h, w) = fresh_ws_on_lane();
     let status = w.status();
-    assert_eq!(
-        status["modifiedComponents"]
-            .as_array()
-            .map_or(0, |a| a.len()),
-        0,
-        "{status}"
-    );
+    assert_eq!(status["modifiedComponents"].as_array().map_or(0, |a| a.len()), 0, "{status}");
 }
 
 /// … › bit lane merge main › should not fail with a "config changes" false positive.
@@ -182,9 +173,5 @@ fn lane_merge_main_snaps_the_diverged_component() {
         .and_then(|c| c["head"].as_str().map(String::from))
         .unwrap_or_else(|| panic!("no comp1 in lane dev: {lane}"));
     let version: Value = serde_json::from_str(&w.bit(&format!("cat-object {head}"))).unwrap();
-    assert_eq!(
-        version["parents"].as_array().map_or(0, |a| a.len()),
-        2,
-        "{version}"
-    );
+    assert_eq!(version["parents"].as_array().map_or(0, |a| a.len()), 2, "{version}");
 }

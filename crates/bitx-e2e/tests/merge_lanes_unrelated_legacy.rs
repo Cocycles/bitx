@@ -34,13 +34,7 @@ fn settle() {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -96,16 +90,11 @@ fn connect_bare(scope_dir: &Path, name: &str, dir: &Path) {
 /// `workspaceJsonc.addDefaultScope(scope)`.
 fn set_default_scope(h: &Helper, scope: &str) {
     let text = h.read("workspace.jsonc");
-    let i = text
-        .find("\"defaultScope\"")
-        .expect("defaultScope in workspace.jsonc");
+    let i = text.find("\"defaultScope\"").expect("defaultScope in workspace.jsonc");
     let start = i + text[i..].find(':').unwrap() + 1;
     let q1 = start + text[start..].find('"').unwrap();
     let q2 = q1 + 1 + text[q1 + 1..].find('"').unwrap();
-    h.write(
-        "workspace.jsonc",
-        &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]),
-    );
+    h.write("workspace.jsonc", &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]));
 }
 
 /// `populateComponents(count, rewire, suffix)`: comp1 requires comp2 … requires compN, by relative path, or (rewired,
@@ -116,11 +105,7 @@ fn populate_with(h: &Helper, count: usize, suffix: &str, rewire: bool) {
             format!("module.exports = () => 'comp{i}{suffix}';")
         } else {
             let next = i + 1;
-            let path = if rewire {
-                format!("@{R}/comp{next}")
-            } else {
-                format!("../comp{next}")
-            };
+            let path = if rewire { format!("@{R}/comp{next}") } else { format!("../comp{next}") };
             format!("const comp{next} = require('{path}');\n\nmodule.exports = () => `comp{i}{suffix} and ${{comp{next}()}}`;")
         };
         h.write(&format!("comp{i}/index.js"), &body);
@@ -144,10 +129,7 @@ fn populate(h: &Helper, count: usize, suffix: &str) {
 /// `getHead(id)`: the component's head in the local scope (`cat-component`).
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `getHeadOfLane(lane, name)`: the local lane's head of the component `name`.
@@ -157,12 +139,7 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
-                || c["id"]["name"] == name
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {show}"))["head"]
         .as_str()
         .unwrap()
@@ -175,22 +152,12 @@ fn cat(h: &Helper, id: &str) -> Value {
 }
 
 fn parents(v: &Value) -> Vec<String> {
-    v["parents"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no parents: {v}"))
-        .iter()
-        .map(|p| p.as_str().unwrap().to_string())
-        .collect()
+    v["parents"].as_array().unwrap_or_else(|| panic!("no parents: {v}")).iter().map(|p| p.as_str().unwrap().to_string()).collect()
 }
 
 /// `logParsed(id).map(hash)`.
 fn log_hashes(h: &Helper, id: &str) -> Vec<String> {
-    h.json(&format!("log {id}"))
-        .as_array()
-        .unwrap_or_else(|| panic!("log {id}"))
-        .iter()
-        .map(|e| e["hash"].as_str().unwrap().to_string())
-        .collect()
+    h.json(&format!("log {id}")).as_array().unwrap_or_else(|| panic!("log {id}")).iter().map(|e| e["hash"].as_str().unwrap().to_string()).collect()
 }
 
 /// `expectStatusToBeClean(sections)`: the `sections` are not empty, every other one is (`componentsWithIssues` aside).
@@ -255,14 +222,7 @@ fn unrelated() -> Unrelated {
 
     restore(&h, &after_lane_export);
     h.bit("import -x");
-    Unrelated {
-        h,
-        origin_path,
-        after_lane_export,
-        remote_after_export,
-        main_head,
-        lane_scope_head,
-    }
+    Unrelated { h, origin_path, after_lane_export, remote_after_export, main_head, lane_scope_head }
 }
 
 /// `unrelated`, with the remote and the lane workspace put back as after the lane's export, then `bit import`.
@@ -289,11 +249,7 @@ fn unrelated_lane_merge_without_resolve_unrelated_fails() {
     let u = unrelated();
     let before = u.h.bitmap();
     u.h.fails(&format!("lane merge {R}/main -x"));
-    assert_eq!(
-        u.h.bitmap(),
-        before,
-        "a refused merge leaves .bitmap as it was"
-    );
+    assert_eq!(u.h.bitmap(), before, "a refused merge leaves .bitmap as it was");
 }
 
 /// `unrelated`, then `lane merge main --resolve-unrelated`.
@@ -336,9 +292,7 @@ fn resolved_unrelated_no_auto_snap() -> Unrelated {
     let u = unrelated();
     back_to_after_lane_export(&u);
     u.h.bit("import -x");
-    u.h.bit(&format!(
-        "lane merge {R}/main --resolve-unrelated --no-auto-snap -x"
-    ));
+    u.h.bit(&format!("lane merge {R}/main --resolve-unrelated --no-auto-snap -x"));
     u
 }
 
@@ -372,9 +326,7 @@ fn resolve_unrelated_theirs_takes_their_file() {
     let u = unrelated();
     back_to_after_lane_export(&u);
     u.h.bit("import -x");
-    u.h.bit(&format!(
-        "lane merge {R}/main --resolve-unrelated theirs --no-auto-snap -x"
-    ));
+    u.h.bit(&format!("lane merge {R}/main --resolve-unrelated theirs --no-auto-snap -x"));
     let file = u.h.read("comp1/index.js");
     assert!(file.contains("on-origin"), "{file}");
     assert!(!file.contains("on-lane"), "{file}");
@@ -437,18 +389,8 @@ fn unrelated_switch_to_main_and_checkout_head() {
     let list = u.h.json("list");
     assert_eq!(len(&list), 1, "{list}");
     let c = &list[0];
-    assert!(
-        c["localVersion"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("0.0")),
-        "{c}"
-    );
-    assert!(
-        c["currentVersion"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("0.0")),
-        "{c}"
-    );
+    assert!(c["localVersion"].as_str().is_some_and(|v| v.starts_with("0.0")), "{c}");
+    assert!(c["currentVersion"].as_str().is_some_and(|v| v.starts_with("0.0")), "{c}");
 }
 
 /// multiple scopes … › bit lane merge after soft-removed the unrelated component › should not throw
@@ -533,11 +475,7 @@ fn two_unrelated_lanes() -> TwoLanes {
     a.bit("snap");
     a.bit("export");
     let head_on_lane_b = head_of_lane(&a, "lane-b", "comp1");
-    TwoLanes {
-        h: a,
-        head_on_lane_a,
-        head_on_lane_b,
-    }
+    TwoLanes { h: a, head_on_lane_a, head_on_lane_b }
 }
 
 /// merge unrelated between two lanes with --resolve-unrelated › without specifying strategy, which defaults to "ours" ›
@@ -562,9 +500,7 @@ fn two_lanes_resolve_unrelated_ours() {
 #[test]
 fn two_lanes_resolve_unrelated_theirs() {
     let t = two_unrelated_lanes();
-    t.h.bit(&format!(
-        "lane merge {R}/lane-a --resolve-unrelated=theirs -x"
-    ));
+    t.h.bit(&format!("lane merge {R}/lane-a --resolve-unrelated=theirs -x"));
     let file = t.h.read("comp1/index.js");
     assert!(file.contains("lane-a"), "{file}");
     assert!(!file.contains("lane-b"), "{file}");

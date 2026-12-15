@@ -33,10 +33,7 @@ fn workspace_with_a_transitive_type() -> Helper {
             .file("index.js", "const { shapeOf } = require('@ci/shape');\nexports.make = () => ({ shape: shapeOf(1) });\n")
             .file("index.d.ts", "import type { Shape } from '@ci/shape';\nexport declare function make(): { shape: Shape };\n"),
     );
-    h.write(
-        "comp1/index.ts",
-        "import { make } from '@ci/maker';\n\nexport const made = make();\n",
-    );
+    h.write("comp1/index.ts", "import { make } from '@ci/maker';\n\nexport const made = make();\n");
     h.bit("add comp1");
     h.bit("install @ci/maker @ci/shape");
     h
@@ -53,10 +50,7 @@ fn build_names_an_inferred_type_from_a_package_reached_through_another() {
     let _ = fs::remove_dir_all(h.path("build"));
     let again = h.run("build --dir build");
     assert!(again.ok, "{}", again.out);
-    assert_eq!(
-        fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap(),
-        dts
-    );
+    assert_eq!(fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap(), dts);
 }
 
 /// A workspace component the build doesn't cover (`build comp1`: its dependency comp2 isn't built) resolves inside
@@ -87,22 +81,10 @@ fn dependency_outside_the_build(hoisted: bool) {
     }
     let reg = h.npm_registry(&["@ci"]);
     for v in ["1.0.0", "2.0.0"] {
-        reg.publish(
-            &h,
-            &Package::new("@ci/single", v).file(
-                "index.js",
-                &format!("module.exports = {{ version: '{v}', instance: Symbol('single') }};\n"),
-            ),
-        );
+        reg.publish(&h, &Package::new("@ci/single", v).file("index.js", &format!("module.exports = {{ version: '{v}', instance: Symbol('single') }};\n")));
     }
-    h.write(
-        "comp2/index.js",
-        "const single = require('@ci/single');\nmodule.exports = { single };\n",
-    );
-    h.write(
-        "comp1/index.js",
-        "const { single } = require('@remote-scope/comp2');\nmodule.exports = { single };\n",
-    );
+    h.write("comp2/index.js", "const single = require('@ci/single');\nmodule.exports = { single };\n");
+    h.write("comp1/index.js", "const { single } = require('@remote-scope/comp2');\nmodule.exports = { single };\n");
     h.write(
         "comp1/comp1.spec.js",
         &format!("const single = require('@ci/single');\nconst fromSource = require('@remote-scope/comp2/index.js');\nconst {{ single: fromDist }} = require('./index');\n\ndescribe('comp1', () => {{\n  it('loads one instance of a package', () => {{\n    expect(single.version).toBe('{}');\n    expect(fromDist).toBe(single);\n    expect(fromSource.single).toBe(single);\n  }});\n}});\n", if hoisted { "1.0.0" } else { "2.0.0" }),
@@ -119,21 +101,12 @@ fn dependency_outside_the_build(hoisted: bool) {
     h.bit("compile");
     let out = h.run("build comp1");
     assert!(out.ok, "{}", out.out);
-    assert!(
-        jest_has(&out.out, "✓ loads one instance of a package"),
-        "{}",
-        out.out
-    );
+    assert!(jest_has(&out.out, "✓ loads one instance of a package"), "{}", out.out);
     if hoisted {
         assert!(!h.path("node_modules/.pnpm").exists(), "a hoisted install");
     }
     // the workspace's own package dir keeps its links to the sources
-    assert!(
-        fs::symlink_metadata(h.path("node_modules/@remote-scope/comp2/index.js"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(fs::symlink_metadata(h.path("node_modules/@remote-scope/comp2/index.js")).unwrap().file_type().is_symlink());
 }
 
 /// legacy's `excluded-fixtures/extensions/node-env`: an env composing Bit's node env.
@@ -157,13 +130,7 @@ export class NodeEnv {
 /// The component `name`'s .bitmap config set to `config`.
 fn set_bitmap_config(h: &Helper, name: &str, config: Value) {
     let mut bitmap = h.bitmap();
-    let key = bitmap
-        .as_object()
-        .unwrap()
-        .keys()
-        .find(|k| k.ends_with(name))
-        .unwrap()
-        .clone();
+    let key = bitmap.as_object().unwrap().keys().find(|k| k.ends_with(name)).unwrap().clone();
     bitmap[&key]["config"] = config;
     h.write(".bitmap", &serde_json::to_string_pretty(&bitmap).unwrap());
 }
@@ -176,22 +143,13 @@ fn build_warns_about_an_env_bit_cannot_load() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
     h.write("node-env/index.ts", NODE_ENV_INDEX);
-    h.write(
-        "node-env/node-env.extension.ts",
-        &format!("{NODE_ENV_EXT}\nthrow new Error('a dependency of the env is missing');\n"),
-    );
+    h.write("node-env/node-env.extension.ts", &format!("{NODE_ENV_EXT}\nthrow new Error('a dependency of the env is missing');\n"));
     h.bit("add node-env");
     set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit("install");
     let out = h.run("build --dir build");
-    assert!(
-        out.out
-            .contains(&format!("couldn't load the env {R}/node-env"))
-            && out.out.contains("bitx install"),
-        "{}",
-        out.out
-    );
+    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
 }
 
 /// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's
@@ -202,16 +160,9 @@ fn build_warns_about_an_env_bit_cannot_load() {
 fn a_published_dependency_outside_the_build_brings_its_declarations() {
     let h = Helper::with_remote(R);
     h.write("comp2/src/shape.ts", "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n");
-    h.write(
-        "comp2/src/index.ts",
-        "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n",
-    );
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
     h.bit("add comp2 --main src/index.ts");
-    set_bitmap_config(
-        &h,
-        "comp2",
-        json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }),
-    );
+    set_bitmap_config(&h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
     h.bit("install");
     // tagged (a file scope's tag builds it: its package with the env's declarations), exported
     h.bit("tag comp2");
@@ -224,11 +175,7 @@ fn a_published_dependency_outside_the_build_brings_its_declarations() {
     let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts"));
     let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/shape.d.ts"));
     let out = h.run("build comp1");
-    assert!(
-        out.ok && !out.out.contains("TS2305") && !out.out.contains("TS7016"),
-        "{}",
-        out.out
-    );
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS7016"), "{}", out.out);
 }
 
 /// The packages taken from the registry are dependency-closed, as legacy's enforceDependencyClosedPackageSet keeps
@@ -238,33 +185,19 @@ fn a_published_dependency_outside_the_build_brings_its_declarations() {
 fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
     let h = Helper::with_remote(R);
     h.write("comp2/index.ts", "export const two = 2;\n");
-    h.write(
-        "comp3/index.ts",
-        "import { two } from '@remote-scope/comp2';\n\nexport const three = two + 1;\n",
-    );
+    h.write("comp3/index.ts", "import { two } from '@remote-scope/comp2';\n\nexport const three = two + 1;\n");
     h.bit("add comp2");
     h.bit("add comp3");
     h.bit("install");
     h.bit("tag");
     h.bit("export");
-    h.write(
-        "comp2/index.ts",
-        "export const two = 2;\nexport const alsoTwo = 2;\n",
-    );
-    h.write(
-        "comp1/index.ts",
-        "import { three } from '@remote-scope/comp3';\n\nexport const four = three + 1;\n",
-    );
+    h.write("comp2/index.ts", "export const two = 2;\nexport const alsoTwo = 2;\n");
+    h.write("comp1/index.ts", "import { three } from '@remote-scope/comp3';\n\nexport const four = three + 1;\n");
     h.bit("add comp1");
     h.bit("install");
     h.bit("compile");
     let out = h.run("build comp1 --log");
     assert!(out.ok, "{}", out.out);
     assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
-    assert!(
-        !out.out
-            .contains("@remote-scope/comp2@0.0.1 as its published package"),
-        "{}",
-        out.out
-    );
+    assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
 }

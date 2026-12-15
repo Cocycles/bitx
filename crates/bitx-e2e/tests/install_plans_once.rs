@@ -21,21 +21,12 @@ fn exported() -> (Helper, Helper, NpmRegistry) {
     reg.publish(&h, &Package::new("@ci/env-peer", "1.0.0"));
     reg.publish(&h, &Package::new("@ci/comp2-dep", "1.0.0"));
     h.write("my-env/my-env.bit-env.ts", MY_ENV);
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';\n",
-    );
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
     h.write("my-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "peers": [{ "name": "@ci/env-peer", "version": "1.0.0", "supportedRange": "^1.0.0" }] } })).unwrap());
     h.bit("add my-env");
     h.bit("env set my-env teambit.envs/env");
-    h.write(
-        "comp2/index.js",
-        "module.exports = require('@ci/comp2-dep');\n",
-    );
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = require('@{R}/comp2');\n"),
-    );
+    h.write("comp2/index.js", "module.exports = require('@ci/comp2-dep');\n");
+    h.write("comp1/index.js", &format!("module.exports = require('@{R}/comp2');\n"));
     h.bit("add comp2");
     h.bit("add comp1");
     h.bit("install @ci/comp2-dep@1.0.0");
@@ -54,34 +45,12 @@ fn a_first_install_plans_the_envs_peers_with_everything_else() {
     let (_h, h2, _reg) = exported();
     let r = h2.run("install --log=info");
     assert!(r.ok, "{}", r.out);
-    let links: Vec<&str> = r
-        .out
-        .lines()
-        .filter(|l| l.starts_with("linking "))
-        .collect();
-    assert_eq!(
-        links.len(),
-        1,
-        "one install lays out node_modules, once:\n{}",
-        r.out
-    );
+    let links: Vec<&str> = r.out.lines().filter(|l| l.starts_with("linking ")).collect();
+    assert_eq!(links.len(), 1, "one install lays out node_modules, once:\n{}", r.out);
     assert!(!r.out.contains("planned without"), "{}", r.out);
-    assert!(
-        h2.path("node_modules/@ci/env-peer/package.json").exists(),
-        "the env's peer isn't installed:\n{}",
-        r.out
-    );
-    assert!(
-        h2.path(&format!("node_modules/@{R}/my-env/package.json"))
-            .exists(),
-        "the env isn't installed:\n{}",
-        r.out
-    );
+    assert!(h2.path("node_modules/@ci/env-peer/package.json").exists(), "the env's peer isn't installed:\n{}", r.out);
+    assert!(h2.path(&format!("node_modules/@{R}/my-env/package.json")).exists(), "the env isn't installed:\n{}", r.out);
     // nothing left for the next install
     let again = h2.run("install --log=info");
-    assert!(
-        again.ok && !again.out.lines().any(|l| l.starts_with("linking ")),
-        "{}",
-        again.out
-    );
+    assert!(again.ok && !again.out.lines().any(|l| l.starts_with("linking ")), "{}", again.out);
 }

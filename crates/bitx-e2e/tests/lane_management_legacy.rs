@@ -50,12 +50,7 @@ fn status_does_not_throw() {
 #[test]
 fn bitmap_has_the_new_name() {
     let h = renamed();
-    assert_eq!(
-        h.bitmap()["_bit_lane"]["id"]["name"],
-        "new-lane",
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(h.bitmap()["_bit_lane"]["id"]["name"], "new-lane", "{}", h.bitmap());
 }
 
 /// … › should not change the remote lane name before export

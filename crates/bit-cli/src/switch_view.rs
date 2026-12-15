@@ -7,13 +7,7 @@ use serde_json::json;
 
 use crate::pretty::Style;
 
-pub fn switch(
-    opts: &bit_core::switch::SwitchOptions,
-    verbose: bool,
-    skip_install: bool,
-    as_json: bool,
-    branch: bool,
-) -> Result<()> {
+pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_install: bool, as_json: bool, branch: bool) -> Result<()> {
     if branch {
         git_branch_for_lane(&opts.lane, as_json)?;
     }
@@ -54,20 +48,11 @@ pub(crate) fn git_branch_for_lane(name: &str, quiet: bool) -> Result<()> {
         warn("Git repository not found. Skipping git branch creation.".into());
         return Ok(());
     }
-    let out = std::process::Command::new("git")
-        .args(["checkout", "-b", name])
-        .current_dir(&ws.root)
-        .output()?;
+    let out = std::process::Command::new("git").args(["checkout", "-b", name]).current_dir(&ws.root).output()?;
     if !out.status.success() {
-        warn(format!(
-            "Failed to create git branch \"{name}\": {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        warn(format!("Failed to create git branch \"{name}\": {}", String::from_utf8_lossy(&out.stderr).trim()));
     } else if !quiet {
-        println!(
-            " {} created and checked out git branch {name}",
-            st.green("✓")
-        );
+        println!(" {} created and checked out git branch {name}", st.green("✓"));
     }
     Ok(())
 }

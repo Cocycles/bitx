@@ -74,9 +74,7 @@ fn all_shows_the_files() {
 fn json_has_id_version_and_files() {
     let j = basic().json("cat bar/foo");
     assert!(j.get("id").is_some() && j.get("version").is_some(), "{j}");
-    let files = j["files"]
-        .as_array()
-        .unwrap_or_else(|| panic!("files array: {j}"));
+    let files = j["files"].as_array().unwrap_or_else(|| panic!("files array: {j}"));
     assert_eq!(files[0]["path"], "foo.js", "{j}");
     assert!(files[0].get("content").is_some(), "{j}");
 }
@@ -105,21 +103,12 @@ fn cat_object_of_another_scope_leaves_the_workspace_alone() {
     h.bit("add bar -i bar/foo");
     h.bit("tag");
     h.bit("export");
-    let head = h.json("cat-component remote-scope/bar/foo")["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = h.json("cat-component remote-scope/bar/foo")["head"].as_str().unwrap().to_string();
     std::fs::remove_dir_all(h.ws.join(".bit")).unwrap();
     let remote = h.root.join("remote-scope");
     let out = h.bit(&format!("cat-object {head} --scope {}", remote.display()));
     assert!(out.contains("bar/foo") || out.contains("foo.js"), "{out}");
-    assert!(
-        !h.ws.join(".bit").exists(),
-        "the workspace's local scope was rebuilt by a command reading another scope"
-    );
+    assert!(!h.ws.join(".bit").exists(), "the workspace's local scope was rebuilt by a command reading another scope");
     h.bit("status");
-    assert!(
-        h.ws.join(".bit").join("scope.json").is_file(),
-        "a command loading the workspace rebuilds its scope"
-    );
+    assert!(h.ws.join(".bit").join("scope.json").is_file(), "a command loading the workspace rebuilds its scope");
 }

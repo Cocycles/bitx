@@ -23,23 +23,13 @@ fn run_in(h: &Helper, cwd: &Path, args: &[&str]) -> (bool, String) {
         .args(args)
         .env("HOME", h.root.join("home"))
         .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env("BITX_RUNTIME", "lazy")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    (
-        o.status.success(),
-        strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )),
-    )
+    (o.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
 }
 
 fn ok_in(h: &Helper, cwd: &Path, args: &[&str]) -> String {
@@ -49,20 +39,13 @@ fn ok_in(h: &Helper, cwd: &Path, args: &[&str]) -> String {
 }
 
 fn bitmap_at(dir: &Path) -> Value {
-    let s = fs::read_to_string(dir.join(".bitmap"))
-        .unwrap_or_else(|e| panic!("no .bitmap in {}: {e}", dir.display()));
+    let s = fs::read_to_string(dir.join(".bitmap")).unwrap_or_else(|e| panic!("no .bitmap in {}: {e}", dir.display()));
     serde_json::from_str(&s[s.find('{').unwrap()..]).unwrap()
 }
 
 /// The component entries of a .bitmap (meta keys left out), by name.
 fn bitmap_components(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = bitmap_at(dir)
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| !k.starts_with('_') && !k.starts_with('$'))
-        .cloned()
-        .collect();
+    let mut v: Vec<String> = bitmap_at(dir).as_object().unwrap().keys().filter(|k| !k.starts_with('_') && !k.starts_with('$')).cloned().collect();
     v.sort();
     v
 }
@@ -70,16 +53,7 @@ fn bitmap_components(dir: &Path) -> Vec<String> {
 /// Every scope directory of the case registered as a global remote (no workspace to register them in).
 fn global_remotes(h: &Helper, names: &[&str]) {
     for n in names {
-        ok_in(
-            h,
-            &h.root,
-            &[
-                "remote",
-                "add",
-                &format!("file://{}", h.root.join(n).display()),
-                "-g",
-            ],
-        );
+        ok_in(h, &h.root, &["remote", "add", &format!("file://{}", h.root.join(n).display()), "-g"]);
     }
 }
 
@@ -87,17 +61,8 @@ fn global_remotes(h: &Helper, names: &[&str]) {
 /// exported. (helper, comp1's first snap, comp1's head)
 fn exported_scope() -> (Helper, String, String) {
     let h = Helper::with_remote(REMOTE);
-    for (dir, id) in [
-        ("comp1", "comp1"),
-        ("comp2", "comp2"),
-        ("ui/button", "ui/button"),
-        ("ui/card", "ui/card"),
-        ("utils/format", "utils/format"),
-    ] {
-        h.write(
-            &format!("{dir}/index.js"),
-            &format!("module.exports = () => \"{id}\";\n"),
-        );
+    for (dir, id) in [("comp1", "comp1"), ("comp2", "comp2"), ("ui/button", "ui/button"), ("ui/card", "ui/card"), ("utils/format", "utils/format")] {
+        h.write(&format!("{dir}/index.js"), &format!("module.exports = () => \"{id}\";\n"));
         h.bit(&format!("add {dir} -i {id}"));
     }
     h.bit("snap --ignore-issues *");
@@ -120,24 +85,13 @@ fn clone_a_component() {
     assert_eq!(bitmap_components(&dir), vec!["comp1"], "{out}");
     assert_eq!(bitmap_at(&dir)["comp1"]["version"], head.as_str());
     let ws = fs::read_to_string(dir.join("workspace.jsonc")).unwrap();
-    assert!(
-        ws.contains(&format!("\"defaultScope\": \"{REMOTE}\"")),
-        "{ws}"
-    );
-    assert!(
-        out.contains("cloned component remote-scope/comp1@")
-            && out.contains("1 component from 1 scope"),
-        "{out}"
-    );
+    assert!(ws.contains(&format!("\"defaultScope\": \"{REMOTE}\"")), "{ws}");
+    assert!(out.contains("cloned component remote-scope/comp1@") && out.contains("1 component from 1 scope"), "{out}");
     for step in ["cd comp1", "bitx status", "bitx start"] {
         assert!(out.contains(step), "no \"{step}\" in:\n{out}");
     }
     // a nested name: the directory is its last segment
-    ok_in(
-        &h,
-        &h.root,
-        &["clone", &format!("{REMOTE}/ui/button"), "-x"],
-    );
+    ok_in(&h, &h.root, &["clone", &format!("{REMOTE}/ui/button"), "-x"]);
     assert_eq!(bitmap_components(&h.root.join("button")), vec!["ui/button"]);
 }
 
@@ -147,16 +101,7 @@ fn clone_a_component_at_a_version() {
     let (h, first, head) = exported_scope();
     assert_ne!(first, head);
     let dir = h.root.join("pinned");
-    ok_in(
-        &h,
-        &h.root,
-        &[
-            "clone",
-            &format!("{REMOTE}/comp1@{first}"),
-            dir.to_str().unwrap(),
-            "-x",
-        ],
-    );
+    ok_in(&h, &h.root, &["clone", &format!("{REMOTE}/comp1@{first}"), dir.to_str().unwrap(), "-x"]);
     assert_eq!(bitmap_at(&dir)["comp1"]["version"], first.as_str());
 }
 
@@ -178,16 +123,9 @@ fn clone_a_scope() {
     let (h, _, head) = exported_scope();
     let dir = h.root.join("scope-copy");
     let out = ok_in(&h, &h.root, &["clone", REMOTE, dir.to_str().unwrap(), "-x"]);
-    assert_eq!(
-        bitmap_components(&dir),
-        vec!["comp1", "comp2", "ui/button", "ui/card", "utils/format"],
-        "{out}"
-    );
+    assert_eq!(bitmap_components(&dir), vec!["comp1", "comp2", "ui/button", "ui/card", "utils/format"], "{out}");
     assert_eq!(bitmap_at(&dir)["comp1"]["version"], head.as_str());
-    assert!(
-        out.contains("cloned scope remote-scope") && out.contains("5 components from 1 scope"),
-        "{out}"
-    );
+    assert!(out.contains("cloned scope remote-scope") && out.contains("5 components from 1 scope"), "{out}");
 }
 
 /// a scope with --pattern › only the components it matches
@@ -195,37 +133,11 @@ fn clone_a_scope() {
 fn clone_a_scope_with_a_pattern() {
     let (h, _, _) = exported_scope();
     let dir = h.root.join("ui-only");
-    let out = ok_in(
-        &h,
-        &h.root,
-        &[
-            "clone",
-            REMOTE,
-            dir.to_str().unwrap(),
-            "--pattern",
-            "ui/**",
-            "-x",
-        ],
-    );
-    assert_eq!(
-        bitmap_components(&dir),
-        vec!["ui/button", "ui/card"],
-        "{out}"
-    );
+    let out = ok_in(&h, &h.root, &["clone", REMOTE, dir.to_str().unwrap(), "--pattern", "ui/**", "-x"]);
+    assert_eq!(bitmap_components(&dir), vec!["ui/button", "ui/card"], "{out}");
     // nothing matching: refused, no directory left
     let none = h.root.join("none");
-    let (ok, out) = run_in(
-        &h,
-        &h.root,
-        &[
-            "clone",
-            REMOTE,
-            none.to_str().unwrap(),
-            "--pattern",
-            "nothing/**",
-            "-x",
-        ],
-    );
+    let (ok, out) = run_in(&h, &h.root, &["clone", REMOTE, none.to_str().unwrap(), "--pattern", "nothing/**", "-x"]);
     assert!(!ok && out.contains("no components matching"), "{out}");
     assert!(!none.exists());
 }
@@ -252,9 +164,7 @@ fn org_api(scopes: &[&str]) -> (String, Arc<Mutex<Vec<String>>>) {
             }
             let mut req = vec![0; len];
             let _ = reader.read_exact(&mut req);
-            kept.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&req).to_string());
+            kept.lock().unwrap().push(String::from_utf8_lossy(&req).to_string());
             let mut s = stream;
             let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
@@ -288,36 +198,14 @@ fn clone_an_org() {
     let bm = bitmap_at(&dir);
     assert_eq!(bitmap_components(&dir), vec!["a1", "b1", "ui/a2"], "{out}");
     assert_eq!(bm["b1"]["scope"], "my-org.beta");
-    assert!(
-        out.contains("org my-org: 3 components in 2 scopes"),
-        "{out}"
-    );
-    assert!(
-        out.contains("my-org.alpha  2 components") && out.contains("my-org.beta  1 component"),
-        "{out}"
-    );
+    assert!(out.contains("org my-org: 3 components in 2 scopes"), "{out}");
+    assert!(out.contains("my-org.alpha  2 components") && out.contains("my-org.beta  1 component"), "{out}");
     assert!(out.contains("3 components from 2 scopes"), "{out}");
     let asked = seen.lock().unwrap().clone();
-    assert!(
-        asked
-            .iter()
-            .any(|b| b.contains("listScopes") && b.contains("\"my-org\"")),
-        "{asked:?}"
-    );
+    assert!(asked.iter().any(|b| b.contains("listScopes") && b.contains("\"my-org\"")), "{asked:?}");
 
     let ui = h.root.join("org-ui");
-    ok_in(
-        &h,
-        &h.root,
-        &[
-            "clone",
-            "my-org",
-            ui.to_str().unwrap(),
-            "--pattern",
-            "ui/**",
-            "-x",
-        ],
-    );
+    ok_in(&h, &h.root, &["clone", "my-org", ui.to_str().unwrap(), "--pattern", "ui/**", "-x"]);
     assert_eq!(bitmap_components(&ui), vec!["ui/a2"]);
 }
 
@@ -327,79 +215,39 @@ fn clone_an_org() {
 fn clone_a_lane() {
     let h = Helper::with_remote(REMOTE);
     for c in ["comp1", "comp2"] {
-        h.write(
-            &format!("{c}/index.js"),
-            &format!("module.exports = \"{c}\";\n"),
-        );
+        h.write(&format!("{c}/index.js"), &format!("module.exports = \"{c}\";\n"));
         h.bit(&format!("add {c} -i {c}"));
     }
     h.bit("snap --ignore-issues *");
     h.bit("export");
     let comp1_main = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
     h.bit("lane create dev");
-    h.write(
-        "comp1/index.js",
-        "module.exports = \"comp1 on the lane\";\n",
-    );
+    h.write("comp1/index.js", "module.exports = \"comp1 on the lane\";\n");
     h.write("comp3/index.js", "module.exports = \"comp3\";\n");
     h.bit("add comp3 -i comp3");
     h.bit("snap --ignore-issues *");
     h.bit("export");
     let lane = h.json("cat-lane dev");
     let lane_head = |name: &str| -> String {
-        lane["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"]["name"] == name)
-            .and_then(|c| c["head"].as_str())
-            .unwrap_or_else(|| panic!("{name} not on the lane: {lane}"))
-            .to_string()
+        lane["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == name).and_then(|c| c["head"].as_str()).unwrap_or_else(|| panic!("{name} not on the lane: {lane}")).to_string()
     };
     global_remotes(&h, &[REMOTE]);
 
-    let out = ok_in(
-        &h,
-        &h.root,
-        &["clone", "--lane", &format!("{REMOTE}/dev"), "-x"],
-    );
+    let out = ok_in(&h, &h.root, &["clone", "--lane", &format!("{REMOTE}/dev"), "-x"]);
     let dir = h.root.join("dev");
     let bm = bitmap_at(&dir);
-    assert_eq!(
-        bm["_bit_lane"]["id"],
-        json!({ "name": "dev", "scope": REMOTE }),
-        "{out}"
-    );
+    assert_eq!(bm["_bit_lane"]["id"], json!({ "name": "dev", "scope": REMOTE }), "{out}");
     assert_eq!(bitmap_components(&dir), vec!["comp1", "comp3"], "{out}");
     assert_ne!(lane_head("comp1"), comp1_main);
     assert_eq!(bm["comp1"]["version"], lane_head("comp1").as_str());
     assert_eq!(bm["comp3"]["version"], lane_head("comp3").as_str());
-    assert!(
-        out.contains("cloned lane remote-scope/dev") && out.contains("on lane remote-scope/dev"),
-        "{out}"
-    );
+    assert!(out.contains("cloned lane remote-scope/dev") && out.contains("on lane remote-scope/dev"), "{out}");
     let lanes = ok_in(&h, &dir, &["lane", "list"]);
-    assert!(
-        lanes
-            .lines()
-            .any(|l| l.contains("dev")
-                && (l.contains('*') || l.contains("current") || l.contains('●'))),
-        "dev is not the current lane:\n{lanes}"
-    );
+    assert!(lanes.lines().any(|l| l.contains("dev") && (l.contains('*') || l.contains("current") || l.contains('●'))), "dev is not the current lane:\n{lanes}");
 
     // into a directory given after the lane
     let named = h.root.join("lane-copy");
-    ok_in(
-        &h,
-        &h.root,
-        &[
-            "clone",
-            "--lane",
-            &format!("{REMOTE}/dev"),
-            named.to_str().unwrap(),
-            "-x",
-        ],
-    );
+    ok_in(&h, &h.root, &["clone", "--lane", &format!("{REMOTE}/dev"), named.to_str().unwrap(), "-x"]);
     assert_eq!(bitmap_components(&named), vec!["comp1", "comp3"]);
 }
 
@@ -407,19 +255,8 @@ fn clone_a_lane() {
 #[test]
 fn clone_refuses_git_urls_and_paths() {
     let h = Helper::new();
-    let before: Vec<PathBuf> = fs::read_dir(&h.root)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    for arg in [
-        "https://github.com/some-org/some-repo.git",
-        "git@github.com:some-org/some-repo.git",
-        "some-org/some-repo.git",
-        "./some-dir",
-        "../other",
-        "/tmp/x",
-    ] {
+    let before: Vec<PathBuf> = fs::read_dir(&h.root).unwrap().flatten().map(|e| e.path()).collect();
+    for arg in ["https://github.com/some-org/some-repo.git", "git@github.com:some-org/some-repo.git", "some-org/some-repo.git", "./some-dir", "../other", "/tmp/x"] {
         let (ok, out) = run_in(&h, &h.root, &["clone", arg]);
         assert!(!ok, "clone {arg} succeeded:\n{out}");
         assert!(
@@ -427,16 +264,8 @@ fn clone_refuses_git_urls_and_paths() {
             "{arg}:\n{out}"
         );
     }
-    let after: Vec<PathBuf> = fs::read_dir(&h.root)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    assert_eq!(
-        before.len(),
-        after.len(),
-        "a refused clone created something"
-    );
+    let after: Vec<PathBuf> = fs::read_dir(&h.root).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(before.len(), after.len(), "a refused clone created something");
     // git's own clone, explicitly
     let (ok, out) = run_in(&h, &h.root, &["git", "clone"]);
     assert!(!ok && out.contains("git clone"), "{out}");

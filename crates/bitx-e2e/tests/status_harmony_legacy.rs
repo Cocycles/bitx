@@ -18,20 +18,7 @@ use common::*;
 
 /// The exit code of `bit <args>` in the workspace (the harness's `run` only says success or failure).
 fn exit_code(h: &Helper, args: &[&str]) -> Option<i32> {
-    std::process::Command::new(bin())
-        .current_dir(&h.ws)
-        .args(args)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .output()
-        .unwrap()
-        .status
-        .code()
+    std::process::Command::new(bin()).current_dir(&h.ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap().status.code()
 }
 
 /// dists dir is deleted after caching the components › should exit with non zero exit-code if --strict flag is used

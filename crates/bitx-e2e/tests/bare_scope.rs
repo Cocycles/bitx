@@ -15,26 +15,8 @@ fn init_bare(h: &Helper, dir: &Path, name: Option<&str>) -> (bool, String) {
     fs::create_dir_all(dir).unwrap();
     let mut args = vec!["init", "--bare"];
     args.extend(name);
-    let o = Command::new(bin())
-        .current_dir(dir)
-        .args(&args)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .output()
-        .unwrap();
-    (
-        o.status.success(),
-        strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )),
-    )
+    let o = Command::new(bin()).current_dir(dir).args(&args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+    (o.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
 }
 
 fn scope_json(dir: &Path) -> Value {
@@ -91,25 +73,17 @@ fn a_bare_scope_is_a_remote_for_export_and_import() {
     a.bit("add comp1");
     a.bit("tag");
     a.bit("export");
-    assert!(fs::read_to_string(dir.join("index.json"))
-        .unwrap()
-        .contains("comp1"));
+    assert!(fs::read_to_string(dir.join("index.json")).unwrap().contains("comp1"));
 
     let b = a.another_workspace("ws2", "shared");
     b.bit("import shared/comp1 -x");
-    assert_eq!(
-        b.read("shared/comp1/index.js"),
-        "module.exports = () => 'v1';\n"
-    );
+    assert_eq!(b.read("shared/comp1/index.js"), "module.exports = () => 'v1';\n");
 
     a.write("comp1/index.js", "module.exports = () => 'v2';\n");
     a.bit("tag");
     a.bit("export");
     b.bit("import");
     b.bit("checkout head -x");
-    assert_eq!(
-        b.read("shared/comp1/index.js"),
-        "module.exports = () => 'v2';\n"
-    );
+    assert_eq!(b.read("shared/comp1/index.js"), "module.exports = () => 'v2';\n");
     assert_eq!(b.bitmap()["comp1"]["version"], "0.0.2");
 }

@@ -27,10 +27,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::registry::Store;
-use super::{
-    configured_env, env_peer_policy, hoisted, node_dir, parse_node_id, peers, range,
-    symlink_relative, WsComponent,
-};
+use super::{configured_env, env_peer_policy, hoisted, node_dir, parse_node_id, peers, range, symlink_relative, WsComponent};
 use crate::deps::detect::component_package_name;
 use crate::models::ComponentId;
 use crate::status::StatusReport;
@@ -47,11 +44,7 @@ pub fn configured(cfg: Option<&Value>) -> bool {
 /// Where the roots go: `<rootComponentsDirectory>/.bit_roots` when the workspace sets one (legacy's
 /// `workspace.rootComponentsPath`), else `node_modules/.bit_roots`.
 pub fn roots_dir(ws: &Workspace) -> PathBuf {
-    let custom = ws.config().ok().flatten().and_then(|c| {
-        c["teambit.workspace/workspace"]["rootComponentsDirectory"]
-            .as_str()
-            .map(String::from)
-    });
+    let custom = ws.config().ok().flatten().and_then(|c| c["teambit.workspace/workspace"]["rootComponentsDirectory"].as_str().map(String::from));
     match custom {
         Some(d) => ws.root.join(d).join(".bit_roots"),
         None => ws.root.join("node_modules").join(".bit_roots"),
@@ -92,32 +85,13 @@ impl Layout<'_> {
     }
 
     fn ws_packages(&self) -> HashMap<&str, &WsComponent> {
-        self.comps
-            .iter()
-            .map(|c| (c.package_name.as_str(), c))
-            .collect()
+        self.comps.iter().map(|c| (c.package_name.as_str(), c)).collect()
     }
 
     /// The component's peers (resolved from the root it's injected into, not its own node_modules).
     fn peers_of(&self, c: &WsComponent) -> HashSet<String> {
-        let Some(st) = self.status_of(c) else {
-            return HashSet::new();
-        };
-        st.issues
-            .ordered
-            .packages
-            .iter()
-            .filter(|p| p.lifecycle == "peer")
-            .map(|p| p.name.clone())
-            .chain(
-                st.issues
-                    .ordered
-                    .components
-                    .iter()
-                    .filter(|d| d.peer_range.is_some())
-                    .map(|d| d.package_name.clone()),
-            )
-            .collect()
+        let Some(st) = self.status_of(c) else { return HashSet::new() };
+        st.issues.ordered.packages.iter().filter(|p| p.lifecycle == "peer").map(|p| p.name.clone()).chain(st.issues.ordered.components.iter().filter(|d| d.peer_range.is_some()).map(|d| d.package_name.clone())).collect()
     }
 
     /// The component and every workspace component it reaches through its dependencies.
@@ -129,11 +103,7 @@ impl Layout<'_> {
             if !seen.insert(c.package_name.clone()) {
                 continue;
             }
-            for d in self
-                .status_of(c)
-                .into_iter()
-                .flat_map(|st| st.issues.ordered.components.iter())
-            {
+            for d in self.status_of(c).into_iter().flat_map(|st| st.issues.ordered.components.iter()) {
                 if let Some(dep) = ws.get(d.package_name.as_str()) {
                     stack.push(dep);
                 }
@@ -146,15 +116,8 @@ impl Layout<'_> {
     /// else the newest planned version that fits (what the component's own node_modules has).
     fn pick(&self, name: &str, spec: &str) -> Option<String> {
         let root = self.root_choice.get(name).map(|s| s.to_string());
-        let Some(r) = range::Range::parse(spec) else {
-            return root;
-        };
-        let fits = |id: &str| {
-            parse_node_id(peers::split_node_id(id).0)
-                .and_then(|(n, v)| (n == name).then_some(v))
-                .and_then(|v| crate::semver::Semver::parse(&v))
-                .filter(|v| r.satisfies(v))
-        };
+        let Some(r) = range::Range::parse(spec) else { return root };
+        let fits = |id: &str| parse_node_id(peers::split_node_id(id).0).and_then(|(n, v)| (n == name).then_some(v)).and_then(|v| crate::semver::Semver::parse(&v)).filter(|v| r.satisfies(v));
         if root.as_deref().is_some_and(|id| fits(id).is_some()) {
             return root;
         }
@@ -162,11 +125,7 @@ impl Layout<'_> {
             .iter()
             .filter(|id| !self.foreign.contains(peers::split_node_id(id).0))
             .filter_map(|id| fits(id).map(|v| (v, id)))
-            .max_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then(b.1.len().cmp(&a.1.len()))
-                    .then(b.1.cmp(a.1))
-            })
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())).then(b.1.cmp(a.1)))
             .map(|(_, id)| id.clone())
             .or(root)
     }
@@ -175,11 +134,7 @@ impl Layout<'_> {
     fn declared(&self, c: &WsComponent) -> BTreeMap<String, String> {
         let ws = self.ws_packages();
         let mut out = BTreeMap::new();
-        for p in self
-            .status_of(c)
-            .into_iter()
-            .flat_map(|st| st.issues.ordered.packages.iter())
-        {
+        for p in self.status_of(c).into_iter().flat_map(|st| st.issues.ordered.packages.iter()) {
             if ws.contains_key(p.name.as_str()) {
                 continue;
             }
@@ -204,19 +159,9 @@ impl Layout<'_> {
     /// The env's forced peers (env.jsonc / core env policy), each at the node the root gets.
     fn env_peers(&self, env: &str, ver: Option<&str>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        let Some(policy) = env_peer_policy(
-            self.ws,
-            self.nm,
-            env,
-            ver.unwrap_or_default(),
-            self.integrity,
-        ) else {
-            return out;
-        };
+        let Some(policy) = env_peer_policy(self.ws, self.nm, env, ver.unwrap_or_default(), self.integrity) else { return out };
         for p in policy["peers"].as_array().into_iter().flatten() {
-            let (Some(name), Some(spec)) = (p["name"].as_str(), p["version"].as_str()) else {
-                continue;
-            };
+            let (Some(name), Some(spec)) = (p["name"].as_str(), p["version"].as_str()) else { continue };
             if spec == "-" || spec.starts_with('+') {
                 continue;
             }
@@ -231,13 +176,10 @@ impl Layout<'_> {
     fn plan(&self) -> Result<Vec<Root>> {
         let ws = self.ws_packages();
         let all: BTreeSet<String> = self.comps.iter().map(|c| c.package_name.clone()).collect();
-        let graph_of: HashMap<&ComponentId, &Value> =
-            self.graphs.iter().map(|(id, g)| (id, g)).collect();
+        let graph_of: HashMap<&ComponentId, &Value> = self.graphs.iter().map(|(id, g)| (id, g)).collect();
         let mut roots: BTreeMap<String, Root> = BTreeMap::new();
         for c in self.comps {
-            let Some((env, ver)) = self.env_of(c) else {
-                continue;
-            };
+            let Some((env, ver)) = self.env_of(c) else { continue };
             let (env_id, _) = ComponentId::parse_scoped(&env);
             let pkg = component_package_name(&env_id);
             // core envs and workspace envs: no version in the directory (legacy keeps the lockfile stable across tags)
@@ -249,56 +191,28 @@ impl Layout<'_> {
             if roots.contains_key(&dir) {
                 continue;
             }
-            let mut root = Root {
-                dir: dir.clone(),
-                injected: all.clone(),
-                direct: self.env_peers(&env, ver.as_deref()),
-                env_pkg: None,
-            };
+            let mut root = Root { dir: dir.clone(), injected: all.clone(), direct: self.env_peers(&env, ver.as_deref()), env_pkg: None };
             if let (true, Some(ver)) = (external, &ver) {
                 // the env's node: the peer variant this component's graph recorded, else any of that version
-                let matches =
-                    |n: &str| parse_node_id(n).is_some_and(|(name, v)| name == pkg && v == *ver);
-                let from_graph = graph_of.get(&c.id).and_then(|g| {
-                    g["edges"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(|e| e["id"].as_str())
-                        .find(|n| matches(n) && self.nodes.contains(*n))
-                        .map(String::from)
-                });
-                if let Some(node) =
-                    from_graph.or_else(|| self.nodes.iter().find(|n| matches(n)).cloned())
-                {
+                let matches = |n: &str| parse_node_id(n).is_some_and(|(name, v)| name == pkg && v == *ver);
+                let from_graph = graph_of.get(&c.id).and_then(|g| g["edges"].as_array()?.iter().filter_map(|e| e["id"].as_str()).find(|n| matches(n) && self.nodes.contains(*n)).map(String::from));
+                if let Some(node) = from_graph.or_else(|| self.nodes.iter().find(|n| matches(n)).cloned()) {
                     root.env_pkg = Some((pkg.clone(), node));
                 }
             }
             roots.insert(dir, root);
         }
         for app in crate::apps::legacy_apps(self.ws)? {
-            let Some(c) = self.comps.iter().find(|c| c.id == app.id) else {
-                continue;
-            };
+            let Some(c) = self.comps.iter().find(|c| c.id == app.id) else { continue };
             let dir = app.id.to_string().replace('/', "_");
             if roots.contains_key(&dir) {
                 continue;
             }
-            let mut direct = self
-                .env_of(c)
-                .map(|(env, ver)| self.env_peers(&env, ver.as_deref()))
-                .unwrap_or_default();
+            let mut direct = self.env_of(c).map(|(env, ver)| self.env_peers(&env, ver.as_deref())).unwrap_or_default();
             direct.extend(self.declared(c));
             // every workspace component, like legacy's `linkPkgsToRootComponents` (the app's own ones resolve
             // through its root as any other: one copy each)
-            roots.insert(
-                dir.clone(),
-                Root {
-                    dir,
-                    injected: all.clone(),
-                    direct,
-                    env_pkg: None,
-                },
-            );
+            roots.insert(dir.clone(), Root { dir, injected: all.clone(), direct, env_pkg: None });
         }
         Ok(roots.into_values().collect())
     }
@@ -329,50 +243,24 @@ pub(super) fn link(l: &Layout, base: &Path) -> Result<usize> {
         let rnm = dir.join("node_modules");
         fs::create_dir_all(&rnm)?;
         for pkg in &root.injected {
-            let Some(c) = by_pkg.get(pkg.as_str()) else {
-                continue;
-            };
-            inject(
-                &l.nm.join(pkg),
-                &rnm.join(pkg),
-                &ws_canon,
-                &nm_canon.join(pkg),
-                &l.peers_of(c),
-            )?;
+            let Some(c) = by_pkg.get(pkg.as_str()) else { continue };
+            inject(&l.nm.join(pkg), &rnm.join(pkg), &ws_canon, &nm_canon.join(pkg), &l.peers_of(c))?;
         }
         if let Some((pkg, node)) = &root.env_pkg {
-            let target = if l.hoisted {
-                l.nm.join(pkg)
-            } else {
-                pnpm.join(node_dir(node)).join("node_modules").join(pkg)
-            };
+            let target = if l.hoisted { l.nm.join(pkg) } else { pnpm.join(node_dir(node)).join("node_modules").join(pkg) };
             symlink_relative(&target, &rnm.join(pkg))?;
         }
         // only what differs from the workspace root: the rest resolves from there
-        let own: BTreeMap<String, String> = root
-            .direct
-            .iter()
-            .filter(|(n, node)| {
-                l.root_node(n) != Some(node.as_str()) && !root.injected.contains(*n)
-            })
-            .map(|(n, node)| (n.clone(), node.clone()))
-            .collect();
+        let own: BTreeMap<String, String> = root.direct.iter().filter(|(n, node)| l.root_node(n) != Some(node.as_str()) && !root.injected.contains(*n)).map(|(n, node)| (n.clone(), node.clone())).collect();
         if l.hoisted {
             let mut skip: HashSet<String> = root.injected.iter().cloned().collect();
             skip.extend(root.env_pkg.iter().map(|(p, _)| p.clone()));
-            hoisted::link(
-                &rnm, l.nodes, l.edges, &own, l.versions, l.store, l.aliases, l.foreign, &skip,
-            )?;
+            hoisted::link(&rnm, l.nodes, l.edges, &own, l.versions, l.store, l.aliases, l.foreign, &skip)?;
         } else {
             for (name, node) in &own {
                 // (an npm alias is linked under its name, to the node's package under its real name)
-                let real = super::parse_node_id(node)
-                    .map(|(real, _)| real)
-                    .unwrap_or_else(|| name.clone());
-                symlink_relative(
-                    &pnpm.join(node_dir(node)).join("node_modules").join(&real),
-                    &rnm.join(name),
-                )?;
+                let real = super::parse_node_id(node).map(|(real, _)| real).unwrap_or_else(|| name.clone());
+                symlink_relative(&pnpm.join(node_dir(node)).join("node_modules").join(&real), &rnm.join(name))?;
             }
         }
     }
@@ -382,59 +270,39 @@ pub(super) fn link(l: &Layout, base: &Path) -> Result<usize> {
 /// Whether workspace.jsonc has legacy load envs from their roots (workspace `resolveEnvsFromRoots`, or dependency-resolver
 /// `rootComponents`): Bit's runtime (`bitx run`) then loads each env from `.bit_roots/<env id with / → _>@<ver>`.
 pub fn env_roots_configured(cfg: Option<&Value>) -> bool {
-    cfg.is_some_and(|c| {
-        c["teambit.workspace/workspace"]["resolveEnvsFromRoots"] == true
-            || c["teambit.dependencies/dependency-resolver"]["rootComponents"] == true
-    })
+    cfg.is_some_and(|c| c["teambit.workspace/workspace"]["resolveEnvsFromRoots"] == true || c["teambit.dependencies/dependency-resolver"]["rootComponents"] == true)
 }
 
 /// The env roots a workspace that loads envs from roots needs: root dir → (env package, the env's version, the
 /// workspace components using it). Per env version not in the workspace (workspace and core envs load from the
 /// workspace and the runtime).
-fn env_roots_wanted<'a>(
-    comps: &'a [WsComponent],
-    status: &StatusReport,
-) -> BTreeMap<String, (String, String, Vec<&'a WsComponent>)> {
+fn env_roots_wanted<'a>(comps: &'a [WsComponent], status: &StatusReport) -> BTreeMap<String, (String, String, Vec<&'a WsComponent>)> {
     let ws: HashSet<&str> = comps.iter().map(|c| c.package_name.as_str()).collect();
     let mut roots: BTreeMap<String, (String, String, Vec<&WsComponent>)> = BTreeMap::new();
     for c in comps {
         // the env version as configured now (`bitx env set x env@<another version>`, not snapped yet): Bit's runtime
         // loads that version, from its own root - the stored Version's root would leave it on teambit.harmony/node
         let st = status.components.iter().find(|st| st.id == c.id);
-        let Some((env, Some(ver))) = configured_env(c, st) else {
-            continue;
-        };
+        let Some((env, Some(ver))) = configured_env(c, st) else { continue };
         let pkg = component_package_name(&ComponentId::parse_scoped(&env).0);
         if ws.contains(pkg.as_str()) || crate::env_policy::is_core_env(&env) {
             continue;
         }
-        roots
-            .entry(format!("{}@{ver}", env.replace('/', "_")))
-            .or_insert_with(|| (pkg, ver, Vec::new()))
-            .2
-            .push(c);
+        roots.entry(format!("{}@{ver}", env.replace('/', "_"))).or_insert_with(|| (pkg, ver, Vec::new())).2.push(c);
     }
     roots
 }
 
 /// Whether every env root the workspace needs is there (`link_env_roots`): an install with nothing else to do still
 /// writes missing ones (e.g. after a switch brought a component on another env version).
-pub(super) fn env_roots_intact(
-    ws: &Workspace,
-    comps: &[WsComponent],
-    status: &StatusReport,
-) -> bool {
+pub(super) fn env_roots_intact(ws: &Workspace, comps: &[WsComponent], status: &StatusReport) -> bool {
     let base = roots_dir(ws);
     // (the components' links: the env's own is there only when the plan has the env, and one it lacks isn't asked for
     // again by every install)
-    env_roots_wanted(comps, status)
-        .iter()
-        .all(|(dir, (_, _, users))| {
-            let rnm = base.join(dir).join("node_modules");
-            users
-                .iter()
-                .all(|c| fs::symlink_metadata(rnm.join(&c.package_name)).is_ok())
-        })
+    env_roots_wanted(comps, status).iter().all(|(dir, (_, _, users))| {
+        let rnm = base.join(dir).join("node_modules");
+        users.iter().all(|c| fs::symlink_metadata(rnm.join(&c.package_name)).is_ok())
+    })
 }
 
 /// The env roots alone, as links (a plain install of a workspace that loads envs from roots): per env version not in
@@ -450,21 +318,10 @@ pub(super) fn link_env_roots(l: &Layout, base: &Path) -> Result<usize> {
     for (dir, (pkg, ver, users)) in &env_roots_wanted(l.comps, l.status) {
         // the peer variant a user's graph recorded, else any planned node of that version
         let matches = |n: &str| parse_node_id(n).is_some_and(|(name, v)| name == *pkg && v == *ver);
-        let from_graph = users.iter().find_map(|c| {
-            graph_of.get(&c.id)?["edges"]
-                .as_array()?
-                .iter()
-                .filter_map(|e| e["id"].as_str())
-                .find(|n| matches(n) && l.nodes.contains(*n))
-                .map(String::from)
-        });
+        let from_graph = users.iter().find_map(|c| graph_of.get(&c.id)?["edges"].as_array()?.iter().filter_map(|e| e["id"].as_str()).find(|n| matches(n) && l.nodes.contains(*n)).map(String::from));
         let rnm = base.join(dir).join("node_modules");
         if let Some(node) = from_graph.or_else(|| l.nodes.iter().find(|n| matches(n)).cloned()) {
-            let target = if l.hoisted {
-                l.nm.join(pkg)
-            } else {
-                pnpm.join(node_dir(&node)).join("node_modules").join(pkg)
-            };
+            let target = if l.hoisted { l.nm.join(pkg) } else { pnpm.join(node_dir(&node)).join("node_modules").join(pkg) };
             if !is_copy(&rnm.join(pkg)) {
                 symlink_relative(&target, &rnm.join(pkg))?;
             }
@@ -496,12 +353,11 @@ pub(super) fn hint(l: &Layout) -> Result<Option<String>> {
     if !l.comps.iter().any(|c| !l.peers_of(c).is_empty()) {
         return Ok(None);
     }
-    let apps: Vec<(&WsComponent, BTreeSet<String>, BTreeMap<String, String>)> =
-        crate::apps::legacy_apps(l.ws)?
-            .iter()
-            .filter_map(|a| l.comps.iter().find(|c| c.id == a.id))
-            .map(|c| (c, l.closure(c), l.declared(c)))
-            .collect();
+    let apps: Vec<(&WsComponent, BTreeSet<String>, BTreeMap<String, String>)> = crate::apps::legacy_apps(l.ws)?
+        .iter()
+        .filter_map(|a| l.comps.iter().find(|c| c.id == a.id))
+        .map(|c| (c, l.closure(c), l.declared(c)))
+        .collect();
     let by_pkg = l.ws_packages();
     let version = |node: &str| parse_node_id(peers::split_node_id(node).0).map(|(_, v)| v);
     for (i, (a, a_comps, a_decl)) in apps.iter().enumerate() {
@@ -510,24 +366,11 @@ pub(super) fn hint(l: &Layout) -> Result<Option<String>> {
                 continue;
             }
             let mut names: BTreeSet<String> = BTreeSet::new();
-            for shared in a_comps
-                .intersection(b_comps)
-                .filter(|p| **p != a.package_name && **p != b.package_name)
-            {
-                names.extend(
-                    by_pkg
-                        .get(shared.as_str())
-                        .map(|c| l.peers_of(c))
-                        .unwrap_or_default(),
-                );
+            for shared in a_comps.intersection(b_comps).filter(|p| **p != a.package_name && **p != b.package_name) {
+                names.extend(by_pkg.get(shared.as_str()).map(|c| l.peers_of(c)).unwrap_or_default());
             }
             for name in names {
-                let get = |decl: &BTreeMap<String, String>| {
-                    decl.get(&name)
-                        .cloned()
-                        .or_else(|| l.root_node(&name).map(String::from))
-                        .and_then(|n| version(&n))
-                };
+                let get = |decl: &BTreeMap<String, String>| decl.get(&name).cloned().or_else(|| l.root_node(&name).map(String::from)).and_then(|n| version(&n));
                 if let (Some(va), Some(vb)) = (get(a_decl), get(b_decl)) {
                     if va != vb {
                         return Ok(Some(format!(
@@ -573,13 +416,7 @@ pub fn refresh_dists(ws: &Workspace, package_names: &[String]) -> Result<()> {
 
 /// The injected copy of a component at `dest`: its linked package `src` mirrored (see `mirror`), and its own
 /// `node_modules` links, except its peers.
-fn inject(
-    src: &Path,
-    dest: &Path,
-    ws_canon: &Path,
-    pkg_canon: &Path,
-    peers: &HashSet<String>,
-) -> Result<()> {
+fn inject(src: &Path, dest: &Path, ws_canon: &Path, pkg_canon: &Path, peers: &HashSet<String>) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
     }
@@ -606,9 +443,7 @@ fn inject(
 /// files (its sources in the workspace, its dist in its linked package), copies of anything else and of package.json
 /// - never a hard link into the package store. Dangling links are skipped.
 fn mirror(src: &Path, dest: &Path, ws_canon: &Path, pkg_canon: &Path) -> Result<()> {
-    let Ok(real) = crate::platform::canonicalize(src) else {
-        return Ok(());
-    };
+    let Ok(real) = crate::platform::canonicalize(src) else { return Ok(()) };
     if real.is_dir() {
         fs::create_dir_all(dest)?;
         for e in fs::read_dir(&real)?.flatten() {
@@ -620,8 +455,7 @@ fn mirror(src: &Path, dest: &Path, ws_canon: &Path, pkg_canon: &Path) -> Result<
         fs::create_dir_all(p)?;
     }
     let nm_canon = ws_canon.join("node_modules");
-    let own =
-        real.starts_with(ws_canon) && (!real.starts_with(&nm_canon) || real.starts_with(pkg_canon));
+    let own = real.starts_with(ws_canon) && (!real.starts_with(&nm_canon) || real.starts_with(pkg_canon));
     let linkable = own && real.file_name().is_some_and(|n| n != "package.json");
     if !linkable || fs::hard_link(&real, dest).is_err() {
         fs::copy(&real, dest)?;
@@ -639,10 +473,7 @@ fn package_links(dir: &Path) -> Vec<(String, PathBuf)> {
         }
         if name.starts_with('@') && !e.path().is_symlink() {
             for s in fs::read_dir(e.path()).into_iter().flatten().flatten() {
-                out.push((
-                    format!("{name}/{}", s.file_name().to_string_lossy()),
-                    s.path(),
-                ));
+                out.push((format!("{name}/{}", s.file_name().to_string_lossy()), s.path()));
             }
         } else {
             out.push((name, e.path()));

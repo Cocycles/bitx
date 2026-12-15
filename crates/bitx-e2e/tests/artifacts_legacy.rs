@@ -39,9 +39,6 @@ fn artifacts_by_full_id_of_a_never_exported_staged_component() {
 fn artifacts_of_a_snap() {
     let h = ws();
     h.bit("snap");
-    let head = h.json("cat-component comp1")["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = h.json("cat-component comp1")["head"].as_str().unwrap().to_string();
     h.bit(&format!("artifacts comp1@{head}"));
 }

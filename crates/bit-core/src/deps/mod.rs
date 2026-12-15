@@ -20,40 +20,27 @@ impl ScanCache {
         if crate::workspace::stat_cache::no_cache() {
             return None;
         }
-        let v: serde_json::Value = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let entries = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
             serde_json::from_value(v["entries"].clone()).unwrap_or_default()
         } else {
             Default::default()
         };
-        Some(Self {
-            path,
-            entries,
-            used: Default::default(),
-        })
+        Some(Self { path, entries, used: Default::default() })
     }
 
     /// `scan_file` of the file at `abs` (`path` relative to its component), whose content hash is `hash`: from the
     /// cache when a file with that content and extension was scanned before. None: not read (unreadable as text, or
     /// no scanner for its kind).
     pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Vec<String>> {
-        let ext = path
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
         let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(u64::MAX);
         let key = format!("{hash}:{size}:{ext}");
         if let Some(hit) = self.entries.get(&key) {
             self.used.lock().unwrap().insert(key, hit.clone());
             return hit.clone();
         }
-        let found = std::fs::read_to_string(abs)
-            .ok()
-            .and_then(|src| scan_file(path, &src));
+        let found = std::fs::read_to_string(abs).ok().and_then(|src| scan_file(path, &src));
         self.used.lock().unwrap().insert(key, found.clone());
         found
     }
@@ -70,9 +57,7 @@ impl ScanCache {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let tmp = self
-            .path
-            .with_extension(format!("tmp{}", std::process::id()));
+        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
         if std::fs::write(&tmp, out.to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, &self.path);
         }
@@ -85,15 +70,9 @@ pub fn scan_file(path: &str, src: &str) -> Option<Vec<String>> {
     if src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
         return Some(Vec::new());
     }
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     match ext.as_str() {
-        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => {
-            Some(scan_js::scan_js(&without_bit_ignored(src)))
-        }
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Some(scan_js::scan_js(&without_bit_ignored(src))),
         // the detectors the frameworks' envs register (detectors()): a file's code blocks, not its template
         "vue" => Some(vue_deps(src)),
         "svelte" => Some(svelte_deps(src)),
@@ -114,10 +93,7 @@ fn without_bit_ignored(src: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(src);
     }
     // a comment on `line` holding @bit-ignore: the marker preceded on the line by a comment opener
-    let ignores_next = |line: &str| {
-        line.match_indices("@bit-ignore")
-            .any(|(k, _)| line[..k].contains("//") || line[..k].contains("/*"))
-    };
+    let ignores_next = |line: &str| line.match_indices("@bit-ignore").any(|(k, _)| line[..k].contains("//") || line[..k].contains("/*"));
     let mut out = String::with_capacity(src.len());
     let mut skipping = false;
     let mut armed = false;
@@ -167,12 +143,7 @@ fn mdx_esm(src: &str) -> String {
                 continue;
             }
         }
-        if !in_stmt
-            && !expr.open()
-            && (line.starts_with("import ")
-                || line.starts_with("import{")
-                || line.starts_with("export "))
-        {
+        if !in_stmt && !expr.open() && (line.starts_with("import ") || line.starts_with("import{") || line.starts_with("export ")) {
             in_stmt = true;
         }
         if !in_stmt {
@@ -236,13 +207,7 @@ impl MdxExpr {
             } else if self.stack.is_empty() {
                 // markdown: an inline code span is text, `{` opens an expression
                 match c {
-                    b'`' => {
-                        i = b[i + 1..]
-                            .iter()
-                            .position(|x| *x == b'`')
-                            .map(|p| i + 1 + p)
-                            .unwrap_or(i)
-                    }
+                    b'`' => i = b[i + 1..].iter().position(|x| *x == b'`').map(|p| i + 1 + p).unwrap_or(i),
                     b'\\' => i += 1,
                     b'{' => self.stack.push(false),
                     _ => {}
@@ -288,17 +253,11 @@ fn tag_blocks<'a>(src: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
     while let Some(p) = lower[i..].find(['<']) {
         let at = i + p;
         if lower[at..].starts_with("<!--") {
-            i = lower[at..]
-                .find("-->")
-                .map(|e| at + e + 3)
-                .unwrap_or(src.len());
+            i = lower[at..].find("-->").map(|e| at + e + 3).unwrap_or(src.len());
             continue;
         }
         i = at + 1;
-        if !lower[at..].starts_with(&open)
-            || !lower[at + open.len()..]
-                .starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace())
-        {
+        if !lower[at..].starts_with(&open) || !lower[at + open.len()..].starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace()) {
             continue;
         }
         // the opening tag's end, past quoted attribute values
@@ -322,9 +281,7 @@ fn tag_blocks<'a>(src: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
             i = j + 1;
             continue;
         }
-        let Some(end) = lower[j + 1..].find(&close).map(|e| j + 1 + e) else {
-            break;
-        };
+        let Some(end) = lower[j + 1..].find(&close).map(|e| j + 1 + e) else { break };
         out.push((attrs, &src[j + 1..end]));
         i = end + close.len();
     }
@@ -387,10 +344,7 @@ fn astro_deps(src: &str) -> Vec<String> {
             offset += line.len();
         }
         if let Some(e) = end {
-            push_new(
-                &mut out,
-                scan_js::scan_js(&without_bit_ignored(&after[..e])),
-            );
+            push_new(&mut out, scan_js::scan_js(&without_bit_ignored(&after[..e])));
             body = &after[e..];
             body = body.split_once('\n').map(|(_, b)| b).unwrap_or("");
         }
@@ -427,63 +381,15 @@ pub fn is_builtin(spec: &str) -> bool {
         return true;
     }
     const BUILTINS: &[&str] = &[
-        "assert",
-        "async_hooks",
-        "buffer",
-        "child_process",
-        "cluster",
-        "console",
-        "constants",
-        "crypto",
-        "dgram",
-        "diagnostics_channel",
-        "dns",
-        "domain",
-        "events",
-        "fs",
-        "http",
-        "http2",
-        "https",
-        "inspector",
-        "module",
-        "net",
-        "os",
-        "path",
-        "perf_hooks",
-        "process",
-        "punycode",
-        "querystring",
-        "readline",
-        "repl",
-        "stream",
-        "string_decoder",
-        "sys",
-        "timers",
-        "tls",
-        "trace_events",
-        "tty",
-        "url",
-        "util",
-        "v8",
-        "vm",
-        "wasi",
-        "worker_threads",
-        "zlib",
+        "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+        "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+        "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+        "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
     ];
     // exact, like node's module.isBuiltin: `buffer/` and `process/browser` are the polyfill packages
     const SUBPATHS: &[&str] = &[
-        "assert/strict",
-        "dns/promises",
-        "fs/promises",
-        "inspector/promises",
-        "path/posix",
-        "path/win32",
-        "readline/promises",
-        "stream/consumers",
-        "stream/promises",
-        "stream/web",
-        "timers/promises",
-        "util/types",
+        "assert/strict", "dns/promises", "fs/promises", "inspector/promises", "path/posix", "path/win32",
+        "readline/promises", "stream/consumers", "stream/promises", "stream/web", "timers/promises", "util/types",
     ];
     BUILTINS.contains(&spec) || SUBPATHS.contains(&spec)
 }
@@ -493,14 +399,8 @@ mod tests {
     #[test]
     fn mdx_export_inside_a_jsx_expression_is_not_esm() {
         let src = "import a from 'a';\n\n<code>\n  {\n`// ...\nexport class X extends Y {\n  mounter: require.resolve('./preview/mounter'),\n}\n  }`\n  }\n</code>\n\n<p>{`${b}`}</p>\nexport { c } from 'c';\n";
-        assert_eq!(
-            super::mdx_esm(src),
-            "import a from 'a';\nexport { c } from 'c';\n"
-        );
-        assert_eq!(
-            super::scan_file("x.mdx", src).unwrap(),
-            vec!["a".to_string(), "c".to_string()]
-        );
+        assert_eq!(super::mdx_esm(src), "import a from 'a';\nexport { c } from 'c';\n");
+        assert_eq!(super::scan_file("x.mdx", src).unwrap(), vec!["a".to_string(), "c".to_string()]);
         // an inline code span's brace isn't an expression
         let src = "Use `{` to open.\nimport d from 'd';\n";
         assert_eq!(super::mdx_esm(src), "import d from 'd';\n");
@@ -509,48 +409,25 @@ mod tests {
     #[test]
     fn astro_frontmatter_and_scripts() {
         let src = "---\nimport Button from '@acme/ui.button';\nimport { getCollection } from 'astro:content';\nconst x = 1;\n---\n<html><body>import nope from 'nope';\n<Button />\n<!-- <script>import gone from 'gone';</script> -->\n<script>\n  import { track } from '@acme/analytics';\n</script>\n<script is:inline src=\"/x.js\"></script>\n</body></html>\n";
-        assert_eq!(
-            super::scan_file("Welcome.astro", src).unwrap(),
-            vec!["@acme/ui.button".to_string(), "@acme/analytics".to_string()]
-        );
+        assert_eq!(super::scan_file("Welcome.astro", src).unwrap(), vec!["@acme/ui.button".to_string(), "@acme/analytics".to_string()]);
         // no frontmatter
-        assert_eq!(
-            super::scan_file("a.astro", "<div/>\n<script>import 'side';</script>").unwrap(),
-            vec!["side".to_string()]
-        );
+        assert_eq!(super::scan_file("a.astro", "<div/>\n<script>import 'side';</script>").unwrap(), vec!["side".to_string()]);
     }
 
     #[test]
     fn vue_and_svelte_blocks() {
         let vue = "<template><div>import fake from 'fake'</div></template>\n<script setup lang=\"ts\">\nimport { ref } from 'vue';\n</script>\n<script>\nexport default {};\nimport b from './b';\n</script>\n<style lang=\"scss\">\n@import './theme.scss';\n</style>\n";
-        assert_eq!(
-            super::scan_file("x.vue", vue).unwrap(),
-            vec![
-                "vue".to_string(),
-                "./b".to_string(),
-                "./theme.scss".to_string()
-            ]
-        );
+        assert_eq!(super::scan_file("x.vue", vue).unwrap(), vec!["vue".to_string(), "./b".to_string(), "./theme.scss".to_string()]);
         let svelte = "<script lang=\"ts\">\nimport { onMount } from 'svelte';\n</script>\n<p>import x from 'x'</p>\n<style>@import './s.css';</style>\n";
-        assert_eq!(
-            super::scan_file("x.svelte", svelte).unwrap(),
-            vec!["svelte".to_string(), "./s.css".to_string()]
-        );
+        assert_eq!(super::scan_file("x.svelte", svelte).unwrap(), vec!["svelte".to_string(), "./s.css".to_string()]);
         // styles alone aren't read (the detector looks at a component with a script)
-        assert!(
-            super::scan_file("y.svelte", "<style>@import './s.css';</style>")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(super::scan_file("y.svelte", "<style>@import './s.css';</style>").unwrap().is_empty());
     }
 
     #[test]
     fn mdx_nested_fences() {
         let src = "import a from 'a';\n````md\n```vue\nimport b from 'b';\n```\nimport c from 'c';\n````\nimport d from 'd';\n";
-        assert_eq!(
-            super::mdx_esm(src),
-            "import a from 'a';\nimport d from 'd';\n"
-        );
+        assert_eq!(super::mdx_esm(src), "import a from 'a';\nimport d from 'd';\n");
     }
 
     use super::*;
@@ -566,39 +443,14 @@ mod tests {
         assert!(is_builtin("node:path"));
         assert!(!is_builtin("react"));
         let md = "# Babel\nimport JSONFormatter from 'json-formatter-js';\nimport {\n  A,\n} from '@acme/a';\n\n```ts\nimport { Example } from '@acme/example';\n```\nyou can import x from 'y' in prose\n";
-        assert!(scan_file(
-            "f.js",
-            "// @bit-no-check\nvar c = require('filing-cabinet');"
-        )
-        .unwrap()
-        .is_empty());
-        assert_eq!(
-            scan_file(
-                "f.ts",
-                "// @bit-ignore\nimport lodash from 'lodash';\nimport r from 'ramda';"
-            )
-            .unwrap(),
-            vec!["ramda".to_string()]
-        );
+        assert!(scan_file("f.js", "// @bit-no-check\nvar c = require('filing-cabinet');").unwrap().is_empty());
+        assert_eq!(scan_file("f.ts", "// @bit-ignore\nimport lodash from 'lodash';\nimport r from 'ramda';").unwrap(), vec!["ramda".to_string()]);
         // after another directive, in a block comment; only the line right below (legacy's TypeScript detective)
         assert_eq!(scan_file("f.tsx", "// @ts-ignore @bit-ignore\nimport { Button } from 'producer/button';\nimport r from 'ramda';").unwrap(), vec!["ramda".to_string()]);
-        assert_eq!(
-            scan_file(
-                "f.ts",
-                "/* @bit-ignore */\nconst x = require('a');\nrequire('b');"
-            )
-            .unwrap(),
-            vec!["b".to_string()]
-        );
-        assert_eq!(
-            scan_file("f.ts", "// @bit-ignore\n\nimport a from 'a';").unwrap(),
-            vec!["a".to_string()]
-        );
+        assert_eq!(scan_file("f.ts", "/* @bit-ignore */\nconst x = require('a');\nrequire('b');").unwrap(), vec!["b".to_string()]);
+        assert_eq!(scan_file("f.ts", "// @bit-ignore\n\nimport a from 'a';").unwrap(), vec!["a".to_string()]);
         let deps = scan_file("x.docs.md", md).unwrap();
-        assert!(
-            deps.contains(&"json-formatter-js".to_string())
-                && deps.contains(&"@acme/a".to_string())
-        );
+        assert!(deps.contains(&"json-formatter-js".to_string()) && deps.contains(&"@acme/a".to_string()));
         assert!(!deps.contains(&"@acme/example".to_string()) && !deps.contains(&"y".to_string()));
     }
 }

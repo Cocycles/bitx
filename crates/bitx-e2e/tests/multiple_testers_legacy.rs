@@ -190,10 +190,7 @@ fn strip_jsonc(s: &str) -> String {
 fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 fn workspace_jsonc(h: &Helper) -> Value {
@@ -203,12 +200,8 @@ fn workspace_jsonc(h: &Helper) -> Value {
 /// `env.setCustomNewEnv('multi-jest-testers-env', [...])`: returns the env id.
 fn setup_env(h: &Helper) -> String {
     let mut v = workspace_jsonc(h);
-    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
-        ["@teambit/react.react-env"] = json!("1.3.5");
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]["@teambit/react.react-env"] = json!("1.3.5");
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
     h.write(&format!("{ENV}/index.ts"), ENV_INDEX);
     h.write(&format!("{ENV}/multi-jest-tester-env.bit-env.ts"), ENV_FILE);
     h.write(&format!("{ENV}/config/jest.config.js"), JEST_CONFIG);
@@ -222,16 +215,10 @@ fn setup_env(h: &Helper) -> String {
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(
-        &format!("{ENV}/env.jsonc"),
-        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
-    );
+    h.write(&format!("{ENV}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
     let mut v = workspace_jsonc(h);
     v["teambit.workspace/variants"][ENV]["teambit.envs/env"] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
     h.bit(&format!("envs set {ENV} teambit.envs/env"));
     h.bit("link");
     h.serve_standins();
@@ -249,14 +236,8 @@ fn two_jest_testers() -> Helper {
     let h = Helper::with_remote(R);
     h.populate_in(R, 1);
     h.write("comp1/comp1.spec.ts", &spec("test", "should pass"));
-    h.write(
-        "comp1/comp1.custom-pattern-1.spec.ts",
-        &spec("custom-pattern-1 describe text", "custom-pattern-1 it text"),
-    );
-    h.write(
-        "comp1/comp1.custom-pattern-2.spec.ts",
-        &spec("custom-pattern-2 describe text", "custom-pattern-2 it text"),
-    );
+    h.write("comp1/comp1.custom-pattern-1.spec.ts", &spec("custom-pattern-1 describe text", "custom-pattern-1 it text"));
+    h.write("comp1/comp1.custom-pattern-2.spec.ts", &spec("custom-pattern-2 describe text", "custom-pattern-2 it text"));
     let env = setup_env(&h);
     h.bit(&format!("envs set comp1 {env}"));
     h.bit("install");

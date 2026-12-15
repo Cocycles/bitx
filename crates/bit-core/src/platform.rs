@@ -21,12 +21,7 @@ pub fn canonicalize(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     {
         if let Some(s) = c.to_str() {
             let b = s.as_bytes();
-            if s.starts_with(r"\\?\")
-                && b.len() > 6
-                && b[4].is_ascii_alphabetic()
-                && b[5] == b':'
-                && b[6] == b'\\'
-            {
+            if s.starts_with(r"\\?\") && b.len() > 6 && b[4].is_ascii_alphabetic() && b[5] == b':' && b[6] == b'\\' {
                 return Ok(PathBuf::from(&s[4..]));
             }
         }
@@ -58,13 +53,7 @@ pub fn store_dir() -> PathBuf {
     }
     static CONFIGURED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     CONFIGURED
-        .get_or_init(|| {
-            crate::remote::GlobalConfig::load()
-                .get("package-manager.cache")
-                .map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .get_or_init(|| crate::remote::GlobalConfig::load().get("package-manager.cache").map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string()).filter(|v| !v.is_empty()).map(PathBuf::from))
         .clone()
         .unwrap_or_else(|| bitx_dir().join("store"))
 }
@@ -133,21 +122,12 @@ pub fn link_file(target: &Path, link: &Path) -> Result<()> {
         // Unix: two linkers of one path at once (an import and a watcher's compile) never find it half-replaced
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let name = link
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let name = link.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if fs::symlink_metadata(link).is_ok_and(|m| m.is_dir()) {
             remove_link(link);
         }
-        let tmp = link.with_file_name(format!(
-            ".{name}.bitx-link-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        if std::os::windows::fs::symlink_file(target, &tmp).is_err()
-            && fs::hard_link(target, &tmp).is_err()
-        {
+        let tmp = link.with_file_name(format!(".{name}.bitx-link-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+        if std::os::windows::fs::symlink_file(target, &tmp).is_err() && fs::hard_link(target, &tmp).is_err() {
             fs::copy(target, &tmp).with_context(|| format!("copying {}", link.display()))?;
         }
         if let Err(e) = fs::rename(&tmp, link) {
@@ -164,10 +144,7 @@ pub fn set_dir_mtime(dir: &Path, mtime: std::time::SystemTime) -> std::io::Resul
     let f = {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_WRITE_ATTRIBUTES on a directory handle (FILE_FLAG_BACKUP_SEMANTICS)
-        fs::OpenOptions::new()
-            .access_mode(0x0100)
-            .custom_flags(0x0200_0000)
-            .open(dir)?
+        fs::OpenOptions::new().access_mode(0x0100).custom_flags(0x0200_0000).open(dir)?
     };
     #[cfg(not(windows))]
     let f = fs::File::open(dir)?;
@@ -179,15 +156,8 @@ pub fn set_dir_mtime(dir: &Path, mtime: std::time::SystemTime) -> std::io::Resul
 pub fn write_replacing(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{name}.bitx-write-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.bitx-write-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -226,12 +196,7 @@ pub fn remove_symlink(path: &Path) -> std::io::Result<()> {
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
-        std::env::var("PATHEXT")
-            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
-            .split(';')
-            .filter(|e| !e.is_empty())
-            .map(|e| e.to_ascii_lowercase())
-            .collect()
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into()).split(';').filter(|e| !e.is_empty()).map(|e| e.to_ascii_lowercase()).collect()
     } else {
         vec![String::new()]
     };
@@ -295,11 +260,7 @@ pub fn keep_std_handles_from_children() {
 
 /// The executable file name of a program (`node` → `node.exe` on Windows).
 pub fn exe(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    }
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
 }
 
 /// `node_modules/.bin/<cmd>` for a package's bin: a symlink on Unix; `.cmd`, `.ps1` and sh shims on
@@ -321,21 +282,10 @@ pub fn link_bin(target: &Path, bin_dir: &Path, cmd: &str) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let rel = relative(bin_dir, target)
-            .to_string_lossy()
-            .replace('/', "\\");
-        fs::write(
-            bin_dir.join(format!("{cmd}.cmd")),
-            format!("@ECHO off\r\nnode \"%~dp0\\{rel}\" %*\r\n"),
-        )?;
+        let rel = relative(bin_dir, target).to_string_lossy().replace('/', "\\");
+        fs::write(bin_dir.join(format!("{cmd}.cmd")), format!("@ECHO off\r\nnode \"%~dp0\\{rel}\" %*\r\n"))?;
         fs::write(bin_dir.join(format!("{cmd}.ps1")), format!("#!/usr/bin/env pwsh\r\n& node \"$PSScriptRoot\\{rel}\" $args\r\nexit $LASTEXITCODE\r\n"))?;
-        fs::write(
-            bin_dir.join(cmd),
-            format!(
-                "#!/bin/sh\nexec node \"$(dirname \"$0\")/{}\" \"$@\"\n",
-                rel.replace('\\', "/")
-            ),
-        )?;
+        fs::write(bin_dir.join(cmd), format!("#!/bin/sh\nexec node \"$(dirname \"$0\")/{}\" \"$@\"\n", rel.replace('\\', "/")))?;
     }
     Ok(())
 }
@@ -355,32 +305,23 @@ fn link_dir_or_file_rel(target: &Path, link: &Path) -> Result<()> {
 fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = link
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let name = link.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut attempt = 0;
     loop {
         match fs::read_link(link) {
             Ok(t) if t == target => return Ok(()),
             // nothing there (the common case: a fresh node_modules): made in place, one call; a link that lands
             // meanwhile ("File exists") is replaced below
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match std::os::unix::fs::symlink(target, link) {
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    made => return made.with_context(|| format!("linking {}", link.display())),
-                }
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::os::unix::fs::symlink(target, link) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                made => return made.with_context(|| format!("linking {}", link.display())),
+            },
             _ => {}
         }
         if fs::symlink_metadata(link).is_ok_and(|m| m.is_dir()) {
             let _ = fs::remove_dir_all(link);
         }
-        let tmp = link.with_file_name(format!(
-            ".{name}.bitx-link-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = link.with_file_name(format!(".{name}.bitx-link-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         let made = std::os::unix::fs::symlink(target, &tmp).and_then(|()| fs::rename(&tmp, link));
         let Err(e) = made else { return Ok(()) };
         let _ = fs::remove_file(&tmp);
@@ -434,15 +375,11 @@ mod tests {
     use super::*;
     #[test]
     fn links_directories_and_files() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-platform-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-platform-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("pkg")).unwrap();
         fs::write(dir.join("pkg/index.js"), "x").unwrap();
         link_dir(&dir.join("pkg"), &dir.join("nm/pkg")).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.join("nm/pkg/index.js")).unwrap(),
-            "x"
-        );
+        assert_eq!(fs::read_to_string(dir.join("nm/pkg/index.js")).unwrap(), "x");
         link_dir(&dir.join("pkg"), &dir.join("nm/pkg")).unwrap(); // idempotent
         link_file(&dir.join("pkg/index.js"), &dir.join("copy/index.js")).unwrap();
         assert_eq!(fs::read_to_string(dir.join("copy/index.js")).unwrap(), "x");
@@ -452,8 +389,7 @@ mod tests {
     /// Two linkers of the same paths at once (an import and a watcher's compile) both succeed: no "File exists".
     #[test]
     fn concurrent_links_of_one_path_all_succeed() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-platform-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-platform-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.js"), "a").unwrap();
         fs::write(dir.join("b.js"), "b").unwrap();
@@ -462,16 +398,10 @@ mod tests {
             std::thread::scope(|s| {
                 for i in 0..8 {
                     let (dir, link) = (&dir, &link);
-                    s.spawn(move || {
-                        link_file(&dir.join(if i % 2 == 0 { "a.js" } else { "b.js" }), link)
-                            .unwrap()
-                    });
+                    s.spawn(move || link_file(&dir.join(if i % 2 == 0 { "a.js" } else { "b.js" }), link).unwrap());
                 }
             });
-            assert!(fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink());
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -482,11 +412,6 @@ pub use crate::net::HttpAgent;
 /// The HTTP client every non-install request uses (scope servers, bit.cloud, its APIs): Bit's proxy, no-proxy and
 /// TLS settings as legacy's scope requests honor them ([`crate::net`]), `configure` adding timeouts and status
 /// handling. `purpose` labels its requests ("scope", "bit-cloud", ...).
-pub fn http_agent(
-    purpose: &'static str,
-    configure: impl Fn(
-        ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
-    ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
-) -> HttpAgent {
+pub fn http_agent(purpose: &'static str, configure: impl Fn(ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> HttpAgent {
     crate::net::http_agent(purpose, configure)
 }

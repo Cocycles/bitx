@@ -64,14 +64,7 @@ fn git_at(dir: &Path, args: &[&str]) -> Run {
         .env_remove("CIRCLE_BRANCH")
         .output()
         .unwrap();
-    Run {
-        out: format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-        ok: out.status.success(),
-    }
+    Run { out: format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)), ok: out.status.success() }
 }
 
 fn git(h: &Helper, args: &[&str]) -> String {
@@ -85,47 +78,26 @@ fn bit_at(h: &Helper, dir: &Path, args: &[&str]) -> Run {
     let out = Command::new(bin())
         .args(args)
         .current_dir(dir)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env_remove("BITX_DEBUG")
         .env_remove("GITHUB_HEAD_REF")
         .env_remove("CIRCLE_BRANCH")
         .output()
         .unwrap();
-    Run {
-        out: strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )),
-        ok: out.status.success(),
-    }
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))), ok: out.status.success() }
 }
 
 fn bit_ok(h: &Helper, dir: &Path, args: &[&str]) -> String {
     let r = bit_at(h, dir, args);
-    assert!(
-        r.ok,
-        "bit {} (in {}) failed:\n{}",
-        args.join(" "),
-        dir.display(),
-        r.out
-    );
+    assert!(r.ok, "bit {} (in {}) failed:\n{}", args.join(" "), dir.display(), r.out);
     r.out
 }
 
 /// `setupGitRemote()`: a bare git repository as `origin`, the workspace a git repository.
 fn setup_git_remote(h: &Helper) -> PathBuf {
     let bare = h.root.join("origin.git");
-    let r = git_at(
-        &h.root,
-        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
-    );
+    let r = git_at(&h.root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
     assert!(r.ok, "{}", r.out);
     git(h, &["init", "-q", "-b", "main"]);
     git(h, &["remote", "add", "origin", bare.to_str().unwrap()]);
@@ -166,19 +138,11 @@ fn lanes(h: &Helper) -> Value {
 }
 
 fn current_lane(h: &Helper) -> String {
-    lanes(h)["currentLane"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    lanes(h)["currentLane"].as_str().unwrap_or_default().to_string()
 }
 
 fn lane_named(list: &Value, name: &str) -> Option<Value> {
-    list["lanes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|l| l["name"] == name || l["id"]["name"] == name)
-        .cloned()
+    list["lanes"].as_array().into_iter().flatten().find(|l| l["name"] == name || l["id"]["name"] == name).cloned()
 }
 
 fn remote_lanes(h: &Helper) -> Value {
@@ -186,12 +150,7 @@ fn remote_lanes(h: &Helper) -> Value {
 }
 
 fn remote_lane_names(h: &Helper) -> Vec<String> {
-    remote_lanes(h)["lanes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l["name"].as_str().map(String::from))
-        .collect()
+    remote_lanes(h)["lanes"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().map(String::from)).collect()
 }
 
 fn components_len(lane: &Value) -> usize {
@@ -200,10 +159,7 @@ fn components_len(lane: &Value) -> usize {
 
 /// `listParsed()` `currentVersion` of `<R>/<name>`.
 fn current_version(h: &Helper, name: &str) -> String {
-    h.listed(&format!("{R}/{name}"))["currentVersion"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    h.listed(&format!("{R}/{name}"))["currentVersion"].as_str().unwrap_or_default().to_string()
 }
 
 /// `listRemoteScopeParsed()` `localVersion`: the version a fresh workspace imports of `<R>/<name>`.
@@ -214,10 +170,7 @@ fn remote_version(h: &Helper, name: &str) -> String {
     if !r.ok {
         return format!("<not importable: {}>", r.out);
     }
-    other.bitmap()[name]["version"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    other.bitmap()[name]["version"].as_str().unwrap_or_default().to_string()
 }
 
 static NEXT_WS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -229,20 +182,12 @@ fn newest_log(h: &Helper, id: &str) -> Value {
 
 fn newest_log_at(h: &Helper, dir: &Path, id: &str) -> Value {
     let log = log_at(h, dir, id);
-    log.into_iter()
-        .max_by_key(|e| {
-            e["date"]
-                .as_str()
-                .and_then(|d| d.parse::<u64>().ok())
-                .unwrap_or(0)
-        })
-        .unwrap_or(Value::Null)
+    log.into_iter().max_by_key(|e| e["date"].as_str().and_then(|d| d.parse::<u64>().ok()).unwrap_or(0)).unwrap_or(Value::Null)
 }
 
 fn log_at(h: &Helper, dir: &Path, id: &str) -> Vec<Value> {
     let out = bit_ok(h, dir, &["log", id, "--json"]);
-    let v: Value = serde_json::from_str(&out[out.find('[').unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("log {id} --json: {e}\n{out}"));
+    let v: Value = serde_json::from_str(&out[out.find('[').unwrap_or(0)..]).unwrap_or_else(|e| panic!("log {id} --json: {e}\n{out}"));
     v.as_array().cloned().unwrap_or_default()
 }
 
@@ -273,10 +218,7 @@ fn assert_status_clean_except(h: &Helper, except: &[&str]) {
         if except.contains(&k) {
             continue;
         }
-        assert!(
-            s[k].as_array().map_or(true, Vec::is_empty),
-            "status.{k} should be empty: {s}"
-        );
+        assert!(s[k].as_array().map_or(true, Vec::is_empty), "status.{k} should be empty: {s}");
     }
 }
 
@@ -286,14 +228,8 @@ fn assert_status_clean(h: &Helper) {
 
 /// `npm.addFakeNpmPackage(name, version)`.
 fn fake_npm_package(h: &Helper, name: &str, version: &str) {
-    h.write(
-        &format!("node_modules/{name}/package.json"),
-        &format!(r#"{{"name": "{name}", "version": "{version}"}}"#),
-    );
-    h.write(
-        &format!("node_modules/{name}/index.js"),
-        "module.exports = {};",
-    );
+    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}"}}"#));
+    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
 }
 
 /// `//` and `/* */` comments and trailing commas out of JSONC (not inside strings).
@@ -335,12 +271,7 @@ fn strip_jsonc(s: &str) -> String {
     let re: Vec<char> = out.chars().collect();
     let mut cleaned = String::new();
     for (i, c) in re.iter().enumerate() {
-        if *c == ','
-            && matches!(
-                re[i + 1..].iter().find(|c| !c.is_whitespace()),
-                Some('}') | Some(']')
-            )
-        {
+        if *c == ',' && matches!(re[i + 1..].iter().find(|c| !c.is_whitespace()), Some('}') | Some(']')) {
             continue;
         }
         cleaned.push(*c);
@@ -350,8 +281,7 @@ fn strip_jsonc(s: &str) -> String {
 
 fn read_ws_jsonc(h: &Helper) -> Value {
     let text = h.read("workspace.jsonc");
-    serde_json::from_str(&text)
-        .unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
 }
 
 /// `workspaceJsonc.addPolicyToDependencyResolver({ dependencies: { name: version } })`.
@@ -368,39 +298,20 @@ fn add_policy_dep(h: &Helper, name: &str, version: &str) {
         dr["policy"]["dependencies"] = json!({});
     }
     dr["policy"]["dependencies"][name] = Value::String(version.to_string());
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `showAspectConfig(id, aspect)`.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let s = h.json(&format!("show {id}"));
-    let conf = s
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["title"] == "configuration")
-        .map(|f| f["json"].clone())
-        .unwrap_or(Value::Null);
-    conf.as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["id"] == aspect)
-        .cloned()
-        .unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
+    let conf = s.as_array().into_iter().flatten().find(|f| f["title"] == "configuration").map(|f| f["json"].clone()).unwrap_or(Value::Null);
+    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
 }
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies` entry `dep`, if any.
 fn dr_dep(h: &Helper, id: &str, dep: &str) -> Option<Value> {
     let c = aspect_config(h, id, DR);
-    c["data"]["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| d["id"] == dep)
-        .cloned()
+    c["data"]["dependencies"].as_array().into_iter().flatten().find(|d| d["id"] == dep).cloned()
 }
 
 /// A copy of `from` at `to`, once bitx's background remote refresh in `from` (`.bit/.bitx-refresh.pid`) is done.
@@ -412,19 +323,8 @@ fn copy_dir(from: &Path, to: &Path) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let _ = fs::remove_dir_all(to);
-    let out = Command::new(posix_tool("cp"))
-        .arg("-R")
-        .arg(from)
-        .arg(to)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "cp -R {} {}: {}",
-        from.display(),
-        to.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = Command::new(posix_tool("cp")).arg("-R").arg(from).arg(to).output().unwrap();
+    assert!(out.status.success(), "cp -R {} {}: {}", from.display(), to.display(), String::from_utf8_lossy(&out.stderr));
 }
 
 /// `scopeHelper.cloneWorkspace()`: a copy of the workspace directory.
@@ -448,12 +348,7 @@ fn switch_local_lane(h: &Helper, lane: &str) {
 fn ci_pr_workflow() -> (Helper, Run) {
     let (h, _) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/test-pr"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"updated component\");",
-        "feat: update component",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"updated component\");", "feat: update component");
     let pr = h.run("ci pr --message \"test pr message\"");
     (h, pr)
 }
@@ -471,13 +366,8 @@ fn pr_workflow_uses_a_random_suffix_temporary_lane() {
     let (_h, pr) = ci_pr_workflow();
     let out = lower(&pr.out);
     let marker = format!("created temporary lane {R}/feature-test-pr-");
-    let at = out
-        .find(&marker)
-        .unwrap_or_else(|| panic!("no temporary lane in:\n{}", pr.out));
-    let suffix: String = out[at + marker.len()..]
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
+    let at = out.find(&marker).unwrap_or_else(|| panic!("no temporary lane in:\n{}", pr.out));
+    let suffix: String = out[at + marker.len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
     assert!(!suffix.is_empty(), "{}", pr.out);
 }
 
@@ -489,8 +379,7 @@ fn pr_workflow_creates_a_lane_and_switches_back_to_main() {
     let l = lanes(&h);
     assert_eq!(l["currentLane"], "main", "{l}");
     assert_eq!(l["lanes"].as_array().map_or(0, Vec::len), 2, "{l}");
-    let lane =
-        lane_named(&l, "feature-test-pr").unwrap_or_else(|| panic!("no feature-test-pr: {l}"));
+    let lane = lane_named(&l, "feature-test-pr").unwrap_or_else(|| panic!("no feature-test-pr: {l}"));
     assert_eq!(components_len(&lane), 1, "{lane}");
 }
 
@@ -524,13 +413,7 @@ fn pr_workflow_lane_imports_into_a_new_workspace() {
 fn pr_workflow_saves_the_message_into_the_snap() {
     let (_h, other) = ci_pr_workflow_imported();
     let last = newest_log(&other, "comp1");
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("test pr message"),
-        "{last}"
-    );
+    assert!(last["message"].as_str().unwrap_or_default().contains("test pr message"), "{last}");
 }
 
 // ---------------------------------------------------------------- --skip-cleanup (temp-lane flow)
@@ -538,12 +421,7 @@ fn pr_workflow_saves_the_message_into_the_snap() {
 fn skip_cleanup_temp() -> (Helper, Run) {
     let (h, _) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/skip-cleanup-temp"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"updated component\");",
-        "feat: update component",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"updated component\");", "feat: update component");
     let pr = h.run("ci pr --skip-cleanup --message \"skip cleanup pr\"");
     (h, pr)
 }
@@ -560,11 +438,7 @@ fn skip_cleanup_temp_completes_successfully() {
 #[test]
 fn skip_cleanup_temp_reports_skipping_the_restore() {
     let (_h, pr) = skip_cleanup_temp();
-    assert!(
-        lower(&pr.out).contains("skipping workspace restore"),
-        "{}",
-        pr.out
-    );
+    assert!(lower(&pr.out).contains("skipping workspace restore"), "{}", pr.out);
 }
 
 /// … (default/temp-lane flow) › should leave the workspace on the PR lane instead of switching back to main.
@@ -580,11 +454,7 @@ fn skip_cleanup_temp_leaves_the_workspace_on_the_pr_lane() {
 fn skip_cleanup_temp_still_exports_the_lane() {
     let (h, pr) = skip_cleanup_temp();
     assert!(pr.ok, "{}", pr.out);
-    assert!(
-        remote_lane_names(&h).contains(&"feature-skip-cleanup-temp".to_string()),
-        "{}",
-        remote_lanes(&h)
-    );
+    assert!(remote_lane_names(&h).contains(&"feature-skip-cleanup-temp".to_string()), "{}", remote_lanes(&h));
 }
 
 // ---------------------------------------------------------------- --keep-lane --skip-cleanup
@@ -592,12 +462,7 @@ fn skip_cleanup_temp_still_exports_the_lane() {
 fn skip_cleanup_keep() -> (Helper, Run) {
     let (h, _) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/skip-cleanup-keep"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"updated component\");",
-        "feat: update component",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"updated component\");", "feat: update component");
     let pr = h.run("ci pr --keep-lane --skip-cleanup --message \"skip cleanup pr\"");
     (h, pr)
 }
@@ -608,11 +473,7 @@ fn skip_cleanup_keep() -> (Helper, Run) {
 fn skip_cleanup_keep_completes_and_reports_skipping_the_restore() {
     let (_h, pr) = skip_cleanup_keep();
     assert!(pr.ok, "{}", pr.out);
-    assert!(
-        lower(&pr.out).contains("skipping workspace restore"),
-        "{}",
-        pr.out
-    );
+    assert!(lower(&pr.out).contains("skipping workspace restore"), "{}", pr.out);
 }
 
 /// bit ci pr --keep-lane --skip-cleanup … › should leave the workspace on the PR lane instead of switching back to
@@ -637,12 +498,7 @@ fn skip_tasks_run(branch: &str, content: &str, msg: &str, flags: &str) -> (Helpe
 }
 
 fn skip_tasks_control() -> (Helper, Run) {
-    skip_tasks_run(
-        "feature/skip-tasks-control",
-        "console.log(\"control\");",
-        "feat: control",
-        "--message \"control pr\"",
-    )
+    skip_tasks_run("feature/skip-tasks-control", "console.log(\"control\");", "feat: control", "--message \"control pr\"")
 }
 
 fn skip_tasks_skip() -> (Helper, Run) {
@@ -688,12 +544,7 @@ fn skip_tasks_still_runs_pack() {
 // ---------------------------------------------------------------- [skip-tasks: …] commit-message token
 
 fn skip_tasks_token() -> (Helper, Run) {
-    skip_tasks_run(
-        "feature/skip-tasks-token",
-        "console.log(\"token\");",
-        "feat: ui change [skip-tasks: ExtractSchema,PublishComponents]",
-        "",
-    )
+    skip_tasks_run("feature/skip-tasks-token", "console.log(\"token\");", "feat: ui change [skip-tasks: ExtractSchema,PublishComponents]", "")
 }
 
 /// bit ci pr skips tasks named by a [skip-tasks: ...] commit-message token › reports it is skipping tasks from the
@@ -701,11 +552,7 @@ fn skip_tasks_token() -> (Helper, Run) {
 #[test]
 fn skip_tasks_token_reports_skipping_from_the_commit_message() {
     let (_h, pr) = skip_tasks_token();
-    assert!(
-        lower(&pr.out).contains("skipping tasks from commit message"),
-        "{}",
-        pr.out
-    );
+    assert!(lower(&pr.out).contains("skipping tasks from commit message"), "{}", pr.out);
 }
 
 /// … [skip-tasks: ...] commit-message token › does not run the tasks named by the token.
@@ -746,11 +593,7 @@ fn comp3_remote_lane_head(h: &Helper) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|i| i.ends_with("/comp3") || i.contains("/comp3@"))
-        })
+        .find(|c| c["id"].as_str().is_some_and(|i| i.ends_with("/comp3") || i.contains("/comp3@")))
         .unwrap_or_else(|| panic!("comp3 was not found on the reused lane: {lane}"));
     c["head"].as_str().unwrap_or_default().to_string()
 }
@@ -758,31 +601,15 @@ fn comp3_remote_lane_head(h: &Helper) -> String {
 fn reuse() -> Reuse {
     let (h, _) = repo(3);
     git(&h, &["checkout", "-q", "-b", "feature/reuse-lane-test"]);
-    commit_file(
-        &h,
-        "comp3/comp3.js",
-        "console.log(\"first commit\");",
-        "feat: first commit",
-    );
+    commit_file(&h, "comp3/comp3.js", "console.log(\"first commit\");", "feat: first commit");
     let first = h.run("ci pr --keep-lane --message first");
     assert!(first.ok, "{}", first.out);
     let comp3_head_first = comp3_remote_lane_head(&h);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"second commit\");",
-        "feat: second commit",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"second commit\");", "feat: second commit");
     let second = h.run("ci pr --keep-lane --message second");
     assert!(second.ok, "{}", second.out);
     let comp3_head_second = comp3_remote_lane_head(&h);
-    Reuse {
-        h,
-        first,
-        second,
-        comp3_head_first,
-        comp3_head_second,
-    }
+    Reuse { h, first, second, comp3_head_first, comp3_head_second }
 }
 
 /// bit ci pr reuses the existing remote lane across subsequent PR commits › should report that the lane was reused
@@ -792,44 +619,23 @@ fn reuse_reports_the_lane_was_reused() {
     let r = reuse();
     let out = lower(&r.second.out);
     // legacy: /Lane .+\/feature-reuse-lane-test exists on remote, reusing it/ (bitx: "exists on the remote")
-    let at = out
-        .find(&format!("lane {R}/feature-reuse-lane-test exists on"))
-        .unwrap_or_else(|| panic!("{}", r.second.out));
-    assert!(
-        out[at..]
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .contains("reusing it"),
-        "{}",
-        r.second.out
-    );
+    let at = out.find(&format!("lane {R}/feature-reuse-lane-test exists on")).unwrap_or_else(|| panic!("{}", r.second.out));
+    assert!(out[at..].lines().next().unwrap_or_default().contains("reusing it"), "{}", r.second.out);
 }
 
 /// … reuses the existing remote lane … › should not log any temp-lane creation in either run.
 #[test]
 fn reuse_creates_no_temporary_lane() {
     let r = reuse();
-    assert!(
-        !lower(&r.first.out).contains("created temporary lane"),
-        "{}",
-        r.first.out
-    );
-    assert!(
-        !lower(&r.second.out).contains("created temporary lane"),
-        "{}",
-        r.second.out
-    );
+    assert!(!lower(&r.first.out).contains("created temporary lane"), "{}", r.first.out);
+    assert!(!lower(&r.second.out).contains("created temporary lane"), "{}", r.second.out);
 }
 
 /// … reuses the existing remote lane … › should leave exactly one lane on the remote with that name.
 #[test]
 fn reuse_leaves_exactly_one_remote_lane() {
     let r = reuse();
-    let n = remote_lane_names(&r.h)
-        .iter()
-        .filter(|l| *l == "feature-reuse-lane-test")
-        .count();
+    let n = remote_lane_names(&r.h).iter().filter(|l| *l == "feature-reuse-lane-test").count();
     assert_eq!(n, 1, "{}", remote_lanes(&r.h));
 }
 
@@ -859,22 +665,12 @@ fn main_sets_dep(h: &Helper, branch: &str) {
 fn main_merge_into_lane() -> Helper {
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/main-merge-test"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"pr commit 1\");",
-        "feat: pr commit 1",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
     main_sets_dep(&h, &branch);
     git(&h, &["checkout", "-q", "feature/main-merge-test"]);
     git(&h, &["merge", "-q", "--no-edit", &branch]);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"pr commit 2\");",
-        "feat: pr commit 2",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
     h.bit("ci pr --keep-lane --message \"second pr commit\"");
     h
 }
@@ -885,51 +681,30 @@ fn main_merge_into_lane() -> Helper {
 fn main_deps_set_propagates_to_the_lane() {
     let h = main_merge_into_lane();
     switch_local_lane(&h, "feature-main-merge-test");
-    let dep = dr_dep(&h, "comp1", "is-positive")
-        .unwrap_or_else(|| panic!("expected 'is-positive' on comp1's deps after merging main"));
+    let dep = dr_dep(&h, "comp1", "is-positive").unwrap_or_else(|| panic!("expected 'is-positive' on comp1's deps after merging main"));
     assert_eq!(dep["version"], "1.0.0", "{dep}");
 }
 
 /// The object file of `hash` in the workspace's local scope.
 fn object_path(h: &Helper, hash: &str) -> PathBuf {
-    h.ws.join(".bit")
-        .join("objects")
-        .join(&hash[..2])
-        .join(&hash[2..])
+    h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..])
 }
 
 fn fork_point_missing() -> (Helper, Run) {
     let (h, branch) = repo(2);
-    let fork_point = h.json(&format!("cat-component {R}/comp1"))["versions"]["0.0.1"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let fork_point = h.json(&format!("cat-component {R}/comp1"))["versions"]["0.0.1"].as_str().unwrap_or_default().to_string();
     assert!(!fork_point.is_empty());
     git(&h, &["checkout", "-q", "-b", "feature/fork-point-test"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"pr commit 1\");",
-        "feat: pr commit 1",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
     main_sets_dep(&h, &branch);
     // the fresh CI runner never fetched the fork-point Version object
     let p = object_path(&h, &fork_point);
-    assert!(
-        p.is_file(),
-        "the fork point object {} should exist",
-        p.display()
-    );
+    assert!(p.is_file(), "the fork point object {} should exist", p.display());
     fs::remove_file(&p).unwrap();
     git(&h, &["checkout", "-q", "feature/fork-point-test"]);
     git(&h, &["merge", "-q", "--no-edit", &branch]);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"pr commit 2\");",
-        "feat: pr commit 2",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
     let second = h.run("ci pr --keep-lane --message \"second pr commit\"");
     (h, second)
 }
@@ -940,11 +715,7 @@ fn fork_point_missing() -> (Helper, Run) {
 fn fork_point_missing_no_not_found_error() {
     let (_h, second) = fork_point_missing();
     assert!(second.ok, "{}", second.out);
-    assert!(
-        !second.out.contains("was not found on the filesystem"),
-        "{}",
-        second.out
-    );
+    assert!(!second.out.contains("was not found on the filesystem"), "{}", second.out);
 }
 
 /// … fork-point object is not on the filesystem › should still propagate main's deps-set config change to comp1 on
@@ -954,8 +725,7 @@ fn fork_point_missing_still_propagates_deps_set() {
     let (h, second) = fork_point_missing();
     assert!(second.ok, "{}", second.out);
     switch_local_lane(&h, "feature-fork-point-test");
-    let dep = dr_dep(&h, "comp1", "is-positive")
-        .unwrap_or_else(|| panic!("expected 'is-positive' on comp1's deps after merging main"));
+    let dep = dr_dep(&h, "comp1", "is-positive").unwrap_or_else(|| panic!("expected 'is-positive' on comp1's deps after merging main"));
     assert_eq!(dep["version"], "1.0.0", "{dep}");
 }
 
@@ -965,31 +735,18 @@ fn fork_point_missing_still_propagates_deps_set() {
 fn main_env_set_propagates_to_the_lane() {
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/main-env-test"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"pr commit 1\");",
-        "feat: pr commit 1",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
     git(&h, &["checkout", "-q", &branch]);
     h.bit("env set comp1 teambit.harmony/aspect");
     h.bit("tag -m tag-message");
     h.bit("export");
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &["commit", "-q", "-m", "chore: change comp1 env on main"],
-    );
+    git(&h, &["commit", "-q", "-m", "chore: change comp1 env on main"]);
     git(&h, &["push", "-q", "origin", &branch]);
     git(&h, &["checkout", "-q", "feature/main-env-test"]);
     git(&h, &["merge", "-q", "--no-edit", &branch]);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"pr commit 2\");",
-        "feat: pr commit 2",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
     h.bit("ci pr --keep-lane --message \"second pr commit\"");
 
     switch_local_lane(&h, "feature-main-env-test");
@@ -1000,22 +757,12 @@ fn main_env_set_propagates_to_the_lane() {
 fn behind_main() -> (Helper, Run) {
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/behind-main-test"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"pr commit 1\");",
-        "feat: pr commit 1",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
     main_sets_dep(&h, &branch);
     // the PR branch is NOT brought up to date with main
     git(&h, &["checkout", "-q", "feature/behind-main-test"]);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"pr commit 2\");",
-        "feat: pr commit 2",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
     let second = h.run("ci pr --keep-lane --message \"second pr commit\"");
     (h, second)
 }
@@ -1025,11 +772,7 @@ fn behind_main() -> (Helper, Run) {
 #[test]
 fn behind_main_reports_skipping_the_merge() {
     let (_h, second) = behind_main();
-    assert!(
-        lower(&second.out).contains("pr branch is behind the default branch"),
-        "{}",
-        second.out
-    );
+    assert!(lower(&second.out).contains("pr branch is behind the default branch"), "{}", second.out);
 }
 
 /// bitx: the note names what isn't synced - and a branch behind a main with no newer config (main's code moved, a
@@ -1037,45 +780,20 @@ fn behind_main_reports_skipping_the_merge() {
 #[test]
 fn behind_main_names_the_config_and_says_nothing_without_any() {
     let (_h, second) = behind_main();
-    assert!(
-        second
-            .out
-            .contains("main's newer config of remote-scope/comp1 isn't synced onto the lane"),
-        "{}",
-        second.out
-    );
+    assert!(second.out.contains("main's newer config of remote-scope/comp1 isn't synced onto the lane"), "{}", second.out);
 
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/behind-code-only"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"pr commit 1\");",
-        "feat: pr commit 1",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
     git(&h, &["checkout", "-q", &branch]);
-    commit_file(
-        &h,
-        "README.md",
-        "# the repository\n",
-        "docs: readme on main",
-    );
+    commit_file(&h, "README.md", "# the repository\n", "docs: readme on main");
     git(&h, &["push", "-q", "origin", &branch]);
     git(&h, &["checkout", "-q", "feature/behind-code-only"]);
-    commit_file(
-        &h,
-        "comp2/comp2.js",
-        "console.log(\"pr commit 2\");",
-        "feat: pr commit 2",
-    );
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
     let r = h.run("ci pr --keep-lane --message \"second pr commit\"");
     assert!(r.ok, "{}", r.out);
-    assert!(
-        !lower(&r.out).contains("behind the default branch"),
-        "{}",
-        r.out
-    );
+    assert!(!lower(&r.out).contains("behind the default branch"), "{}", r.out);
 }
 
 /// … when the PR branch is behind › should NOT propagate main's deps-set change to comp1 on the lane.
@@ -1085,10 +803,7 @@ fn behind_main_does_not_propagate_deps_set() {
     assert!(second.ok, "{}", second.out);
     switch_local_lane(&h, "feature-behind-main-test");
     let dep = dr_dep(&h, "comp1", "is-positive");
-    assert!(
-        dep.is_none(),
-        "expected 'is-positive' to be absent on a behind PR, got: {dep:?}"
-    );
+    assert!(dep.is_none(), "expected 'is-positive' to be absent on a behind PR, got: {dep:?}");
 }
 
 /// bit ci pr keeps the PR's content when main and lane both modified the same component › lane's comp1 should still
@@ -1096,16 +811,8 @@ fn behind_main_does_not_propagate_deps_set() {
 #[test]
 fn conflict_keeps_the_pr_content() {
     let (h, branch) = repo(2);
-    git(
-        &h,
-        &["checkout", "-q", "-b", "feature/conflict-resolution-test"],
-    );
-    commit_file(
-        &h,
-        "comp1/index.js",
-        "module.exports = () => 'PR-VERSION';",
-        "feat: PR changes comp1",
-    );
+    git(&h, &["checkout", "-q", "-b", "feature/conflict-resolution-test"]);
+    commit_file(&h, "comp1/index.js", "module.exports = () => 'PR-VERSION';", "feat: PR changes comp1");
     h.bit("ci pr --keep-lane --message \"first pr commit\"");
 
     git(&h, &["checkout", "-q", &branch]);
@@ -1118,20 +825,12 @@ fn conflict_keeps_the_pr_content() {
 
     git(&h, &["checkout", "-q", "feature/conflict-resolution-test"]);
     git(&h, &["merge", "-q", &branch, "-X", "ours", "--no-edit"]);
-    commit_file(
-        &h,
-        "comp2/index.js",
-        "module.exports = () => 'pr-comp2';",
-        "feat: more pr changes",
-    );
+    commit_file(&h, "comp2/index.js", "module.exports = () => 'pr-comp2';", "feat: more pr changes");
     h.bit("ci pr --keep-lane --message \"second pr commit\"");
 
     switch_local_lane(&h, "feature-conflict-resolution-test");
     let content = h.read("comp1/index.js");
-    assert!(
-        content.contains("PR-VERSION"),
-        "expected PR's content on comp1, got: {content}"
-    );
+    assert!(content.contains("PR-VERSION"), "expected PR's content on comp1, got: {content}");
     assert!(!content.contains("MAIN-VERSION"), "{content}");
 }
 
@@ -1140,12 +839,7 @@ fn conflict_keeps_the_pr_content() {
 fn merge_workflow() -> (Helper, Run) {
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/test-merge"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"merge test\");",
-        "fix: component update for merge",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"merge test\");", "fix: component update for merge");
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/test-merge"]);
     let out = h.run("ci merge --message \"test merge message\"");
@@ -1189,13 +883,7 @@ fn merge_workflow_saves_the_message_into_the_tag() {
     let (h, out) = merge_workflow();
     assert!(out.ok, "{}", out.out);
     let last = newest_log(&h, "comp1");
-    assert!(
-        last["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("test merge message"),
-        "{last}"
-    );
+    assert!(last["message"].as_str().unwrap_or_default().contains("test merge message"), "{last}");
 }
 
 // ---------------------------------------------------------------- bit ci merge --skip-push
@@ -1211,24 +899,13 @@ struct SkipPush {
 fn skip_push() -> SkipPush {
     let (h, branch) = repo(2);
     git(&h, &["checkout", "-q", "-b", "feature/test-skip-push"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"skip push test\");",
-        "fix: component update for skip-push test",
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"skip push test\");", "fix: component update for skip-push test");
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/test-skip-push"]);
     let remote_sha = git(&h, &["rev-parse", &format!("origin/{branch}")]);
     let out = h.run("ci merge --skip-push --message \"test skip-push message\"");
     let local_sha = git(&h, &["rev-parse", "HEAD"]);
-    SkipPush {
-        h,
-        out,
-        branch,
-        local_sha,
-        remote_sha,
-    }
+    SkipPush { h, out, branch, local_sha, remote_sha }
 }
 
 /// bit ci merge with --skip-push flag › should complete successfully.
@@ -1242,11 +919,7 @@ fn skip_push_completes_successfully() {
 #[test]
 fn skip_push_reports_skipping_the_push() {
     let s = skip_push();
-    assert!(
-        lower(&s.out.out).contains("skipping git push"),
-        "{}",
-        s.out.out
-    );
+    assert!(lower(&s.out.out).contains("skipping git push"), "{}", s.out.out);
 }
 
 /// bit ci merge with --skip-push flag › should tag the component.
@@ -1271,10 +944,7 @@ fn skip_push_commits_locally_without_pushing() {
     let s = skip_push();
     assert!(s.out.ok, "{}", s.out.out);
     assert_ne!(s.local_sha, s.remote_sha);
-    assert_eq!(
-        git(&s.h, &["rev-parse", &format!("origin/{}", s.branch)]),
-        s.remote_sha
-    );
+    assert_eq!(git(&s.h, &["rev-parse", &format!("origin/{}", s.branch)]), s.remote_sha);
 }
 
 /// bit ci merge with --skip-push flag › should allow manual push after ci merge.
@@ -1283,10 +953,7 @@ fn skip_push_allows_a_manual_push() {
     let s = skip_push();
     assert!(s.out.ok, "{}", s.out.out);
     git(&s.h, &["push", "-q", "origin", &s.branch]);
-    assert_eq!(
-        git(&s.h, &["rev-parse", &format!("origin/{}", s.branch)]),
-        s.local_sha
-    );
+    assert_eq!(git(&s.h, &["rev-parse", &format!("origin/{}", s.branch)]), s.local_sha);
 }
 
 // ---------------------------------------------------------------- multi-workspace scenario
@@ -1294,16 +961,8 @@ fn skip_push_allows_a_manual_push() {
 fn multi_workspace() -> (Helper, Run) {
     let (h, _) = repo(1);
     git(&h, &["checkout", "-q", "-b", "feature/multi-workspace"]);
-    commit_file(
-        &h,
-        "comp1/comp1.js",
-        "console.log(\"multi workspace test\");",
-        "feat: multi workspace changes",
-    );
-    git(
-        &h,
-        &["push", "-q", "-u", "origin", "feature/multi-workspace"],
-    );
+    commit_file(&h, "comp1/comp1.js", "console.log(\"multi workspace test\");", "feat: multi workspace changes");
+    git(&h, &["push", "-q", "-u", "origin", "feature/multi-workspace"]);
     // mimicGitCloneLocalProjectHarmony: .bit and node_modules gone, `bit init` again
     h.remove(".bit");
     if h.path("node_modules").exists() {
@@ -1336,8 +995,7 @@ fn multi_workspace_creates_the_specified_lane() {
     let l = lanes(&h);
     assert_eq!(l["currentLane"], "main", "{l}");
     assert_eq!(l["lanes"].as_array().map_or(0, Vec::len), 2, "{l}");
-    let lane =
-        lane_named(&l, "test-clone-lane").unwrap_or_else(|| panic!("no test-clone-lane: {l}"));
+    let lane = lane_named(&l, "test-clone-lane").unwrap_or_else(|| panic!("no test-clone-lane: {l}"));
     assert_eq!(components_len(&lane), 1, "{lane}");
 }
 
@@ -1360,15 +1018,7 @@ fn versions_file() -> (Helper, Run) {
     h.write("comp2/comp2.js", "console.log(\"versions file test 2\");");
     h.write("comp3/comp3.js", "console.log(\"versions file test 3\");");
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &[
-            "commit",
-            "-q",
-            "-m",
-            "feat: update components for versions file test",
-        ],
-    );
+    git(&h, &["commit", "-q", "-m", "feat: update components for versions file test"]);
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/test-versions-file"]);
     commit_file(
@@ -1434,8 +1084,7 @@ fn auto_tag_increment_with_status() -> (Helper, Run, Value) {
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/auto-tag-increment"]);
     let status = h.status();
-    let out =
-        h.run("ci merge --major --auto-tag-increment major --message \"test auto-tag-increment\"");
+    let out = h.run("ci merge --major --auto-tag-increment major --message \"test auto-tag-increment\"");
     (h, out, status)
 }
 
@@ -1455,29 +1104,12 @@ fn auto_tag_increment_reaches_dependents_via_auto_tag() {
     let (_h, out, status) = auto_tag_increment_with_status();
     assert!(out.ok, "{}", out.out);
     let names = |k: &str| -> Vec<String> {
-        let mut v: Vec<String> = status[k]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                c.as_str()
-                    .or(c["id"].as_str())
-                    .map(|s| s.split('@').next().unwrap().to_string())
-            })
-            .collect();
+        let mut v: Vec<String> = status[k].as_array().into_iter().flatten().filter_map(|c| c.as_str().or(c["id"].as_str()).map(|s| s.split('@').next().unwrap().to_string())).collect();
         v.sort();
         v
     };
-    assert_eq!(
-        names("modifiedComponents"),
-        vec![format!("{R}/comp3")],
-        "{status}"
-    );
-    assert_eq!(
-        names("autoTagPendingComponents"),
-        vec![format!("{R}/comp1"), format!("{R}/comp2")],
-        "{status}"
-    );
+    assert_eq!(names("modifiedComponents"), vec![format!("{R}/comp3")], "{status}");
+    assert_eq!(names("autoTagPendingComponents"), vec![format!("{R}/comp1"), format!("{R}/comp2")], "{status}");
 }
 
 /// bit ci merge with --auto-tag-increment › should bump the modified component and its auto-tagged dependents by
@@ -1511,10 +1143,7 @@ fn merge_on_lane() -> (Helper, Run) {
     h.bit("export");
     git(&h, &["checkout", "-q", "-b", "feature/test-merge"]);
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &["commit", "-q", "-m", "fix: component update for merge"],
-    );
+    git(&h, &["commit", "-q", "-m", "fix: component update for merge"]);
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/test-merge"]);
     let out = h.run("ci merge");
@@ -1585,11 +1214,7 @@ fn no_change_lane() -> (Helper, Run, PathBuf, String) {
 fn no_change_lane_tags_nothing() {
     let (h, out, _, _) = no_change_lane();
     assert!(out.ok, "{}", out.out);
-    assert!(
-        lower(&out.out).contains("no components were tagged"),
-        "{}",
-        out.out
-    );
+    assert!(lower(&out.out).contains("no components were tagged"), "{}", out.out);
     assert_eq!(current_version(&h, "comp1"), "0.0.1");
 }
 
@@ -1623,10 +1248,7 @@ fn lane_env_set() -> (Helper, Run) {
     h.bit("export");
     git(&h, &["checkout", "-q", "-b", "feature/config-change"]);
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &["commit", "-q", "-m", "feat: env config change on lane"],
-    );
+    git(&h, &["commit", "-q", "-m", "feat: env config change on lane"]);
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/config-change"]);
     let out = h.run("ci merge");
@@ -1690,10 +1312,7 @@ fn new_comps_lane() -> (Helper, Run) {
     h.bit("export");
     git(&h, &["checkout", "-q", "-b", "feature/new-comps"]);
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &["commit", "-q", "-m", "feat: add new components on lane"],
-    );
+    git(&h, &["commit", "-q", "-m", "feat: add new components on lane"]);
     git(&h, &["checkout", "-q", &branch]);
     git(&h, &["merge", "-q", "feature/new-comps"]);
     let out = h.run("ci merge --message \"merge new lane components\"");
@@ -1753,10 +1372,7 @@ fn cross_scope_lane_tags_only_the_tracked_component() {
     setup_git_remote(&h);
     let branch = setup_components_and_initial_commit(&h, 1);
     h.bit("lane create cross-scope-lane");
-    h.write(
-        "comp1/index.js",
-        "module.exports = () => \"comp1 on the lane\";",
-    );
+    h.write("comp1/index.js", "module.exports = () => \"comp1 on the lane\";");
     h.bit("snap -m snap-message");
     h.bit("export");
     git(&h, &["checkout", "-q", "-b", "feature/cross-scope"]);
@@ -1766,11 +1382,7 @@ fn cross_scope_lane_tags_only_the_tracked_component() {
     // another repository adds a NEW component of the other scope, with its own config, to the lane
     let dev = clone_workspace(&h, "dev");
     fs::create_dir_all(dev.join("comp2")).unwrap();
-    fs::write(
-        dev.join("comp2/index.js"),
-        "module.exports = () => \"comp2\";",
-    )
-    .unwrap();
+    fs::write(dev.join("comp2/index.js"), "module.exports = () => \"comp2\";").unwrap();
     bit_ok(&h, &dev, &["add", "comp2", "--scope", other]);
     bit_ok(&h, &dev, &["env", "set", "comp2", "teambit.harmony/node"]);
     bit_ok(&h, &dev, &["snap", "--message", "comp2 on the lane"]);
@@ -1806,14 +1418,8 @@ fn after_lane_import_branch_tags_the_lane_components() {
     git(&w, &["commit", "-q", "-m", "initial commit"]);
     w.bit("lane import test-merge-lane --branch -x");
     let branch_name = format!("{R}/test-merge-lane");
-    w.write(
-        &format!("{R}/comp1/comp1.js"),
-        "console.log(\"merge test\");",
-    );
-    git(
-        &w,
-        &["commit", "-q", "-am", "fix: component update for merge"],
-    );
+    w.write(&format!("{R}/comp1/comp1.js"), "console.log(\"merge test\");");
+    git(&w, &["commit", "-q", "-am", "fix: component update for merge"]);
     git(&w, &["push", "-q", "-u", "origin", &branch_name]);
     w.bit("ci pr");
     git(&w, &["checkout", "-q", &main_branch]);
@@ -1833,23 +1439,12 @@ fn workspace_jsonc_conflict_fails_clearly() {
     let h = Helper::with_remote(R);
     setup_git_remote(&h);
     fake_npm_package(&h, "is-positive", "1.0.0");
-    h.write(
-        "comp-a/comp-a.js",
-        "const isPositive = require('is-positive');\nmodule.exports = { isPositive };",
-    );
+    h.write("comp-a/comp-a.js", "const isPositive = require('is-positive');\nmodule.exports = { isPositive };");
     h.bit("add comp-a");
     add_policy_dep(&h, "is-positive", "1.0.0");
     h.write(".gitignore", "node_modules/\n.bit/\n");
     git(&h, &["add", "."]);
-    git(
-        &h,
-        &[
-            "commit",
-            "-q",
-            "-m",
-            "initial commit with is-positive@1.0.0",
-        ],
-    );
+    git(&h, &["commit", "-q", "-m", "initial commit with is-positive@1.0.0"]);
     let branch = git(&h, &["branch", "--show-current"]);
     git(&h, &["push", "-q", "-u", "origin", &branch]);
     h.bit("tag -m tag-message");
@@ -1867,10 +1462,7 @@ fn workspace_jsonc_conflict_fails_clearly() {
     let err = h.fails("ci merge --auto-merge-resolve manual");
     assert!(err.contains("workspace.jsonc conflicts"), "{err}");
     // legacy names `bit checkout head`; bitx names its own binary (`bitx checkout head`)
-    assert!(
-        err.contains("bit checkout head") || err.contains("bitx checkout head"),
-        "{err}"
-    );
+    assert!(err.contains("bit checkout head") || err.contains("bitx checkout head"), "{err}");
 }
 
 // ---------------------------------------------------------------- concurrent runners
@@ -1898,11 +1490,7 @@ fn append(path: &Path, text: &str) {
 }
 
 fn sha1(s: &str) -> String {
-    let mut child = Command::new(sha1_tool())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = Command::new(sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     use std::io::Write;
     child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
@@ -1912,10 +1500,7 @@ fn sha1(s: &str) -> String {
 /// `catVersionHistory(id)` `versions`: the local VersionHistory object (hash `sha1("<id>:VersionHistory")`, as
 /// legacy's `VersionHistory.hash()`), read with `cat-object`.
 fn version_history(h: &Helper, id: &str) -> Vec<Value> {
-    let out = h.bit(&format!(
-        "cat-object {}",
-        sha1(&format!("{id}:VersionHistory"))
-    ));
+    let out = h.bit(&format!("cat-object {}", sha1(&format!("{id}:VersionHistory"))));
     let v: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
     v["versions"].as_array().cloned().unwrap_or_default()
 }
@@ -1927,17 +1512,7 @@ fn lane_component_names(h: &Helper, lane: &str) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|c| {
-            c["id"]["name"].as_str().or(c["id"].as_str()).map(|s| {
-                s.rsplit('/')
-                    .next()
-                    .unwrap_or(s)
-                    .split('@')
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-        })
+        .filter_map(|c| c["id"]["name"].as_str().or(c["id"].as_str()).map(|s| s.rsplit('/').next().unwrap_or(s).split('@').next().unwrap().to_string()))
         .collect()
 }
 
@@ -1962,25 +1537,14 @@ fn concurrent_empty_remote() -> Race {
     let branch = git(&h, &["branch", "--show-current"]);
     git(&h, &["push", "-q", "-u", "origin", &branch]);
     git(&h, &["checkout", "-q", "-b", "feature/concurrent-ci-pr"]);
-    append(
-        &h.path("comp1/index.js"),
-        "\n// concurrent test - commit A\n",
-    );
+    append(&h.path("comp1/index.js"), "\n// concurrent test - commit A\n");
     git_commit_in(&h.ws, "feat: concurrent commit A");
     let b = clone_workspace(&h, "runner-b");
-    append(
-        &b.join("comp2/index.js"),
-        "\n// concurrent test - commit B\n",
-    );
+    append(&b.join("comp2/index.js"), "\n// concurrent test - commit B\n");
     git_commit_in(&b, "feat: concurrent commit B");
     let ws = h.ws.clone();
     let (ra, rb) = race(&h, &ws, "commit-A", &b, "commit-B");
-    Race {
-        h,
-        a: ra,
-        b: rb,
-        _server: server,
-    }
+    Race { h, a: ra, b: rb, _server: server }
 }
 
 fn imported_lane(h: &Helper, lane: &str, name: &str) -> Helper {
@@ -2003,28 +1567,16 @@ fn concurrent_both_runners_succeed() {
 fn concurrent_handled_by_rebase_or_reuse() {
     let r = concurrent_empty_remote();
     let (a, b) = (lower(&r.a.out), lower(&r.b.out));
-    let rebased = a.contains("adopting the remote lane and rebasing local snaps")
-        || b.contains("adopting the remote lane and rebasing local snaps");
-    let reused = [&a, &b].iter().any(|o| {
-        o.lines()
-            .any(|l| l.contains("exists on") && l.contains("reusing it"))
-    });
-    assert!(
-        rebased || reused,
-        "runner A:\n{}\nrunner B:\n{}",
-        r.a.out,
-        r.b.out
-    );
+    let rebased = a.contains("adopting the remote lane and rebasing local snaps") || b.contains("adopting the remote lane and rebasing local snaps");
+    let reused = [&a, &b].iter().any(|o| o.lines().any(|l| l.contains("exists on") && l.contains("reusing it")));
+    assert!(rebased || reused, "runner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out);
 }
 
 /// … on the same PR branch › should leave exactly one final-named lane on the remote.
 #[test]
 fn concurrent_leaves_one_remote_lane() {
     let r = concurrent_empty_remote();
-    let n = remote_lane_names(&r.h)
-        .iter()
-        .filter(|l| *l == "feature-concurrent-ci-pr")
-        .count();
+    let n = remote_lane_names(&r.h).iter().filter(|l| *l == "feature-concurrent-ci-pr").count();
     assert_eq!(n, 1, "{}", remote_lanes(&r.h));
 }
 
@@ -2034,21 +1586,9 @@ fn concurrent_leaves_one_remote_lane() {
 fn concurrent_lane_preserves_both_snaps() {
     let r = concurrent_empty_remote();
     let w = imported_lane(&r.h, "feature-concurrent-ci-pr", "fresh");
-    let has = |id: &str, m: &str| {
-        log_at(&w, &w.ws, id)
-            .iter()
-            .any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)))
-    };
-    assert!(
-        has(&format!("{R}/comp1"), "commit-A"),
-        "{:?}",
-        log_at(&w, &w.ws, &format!("{R}/comp1"))
-    );
-    assert!(
-        has(&format!("{R}/comp2"), "commit-B"),
-        "{:?}",
-        log_at(&w, &w.ws, &format!("{R}/comp2"))
-    );
+    let has = |id: &str, m: &str| log_at(&w, &w.ws, id).iter().any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)));
+    assert!(has(&format!("{R}/comp1"), "commit-A"), "{:?}", log_at(&w, &w.ws, &format!("{R}/comp1")));
+    assert!(has(&format!("{R}/comp2"), "commit-B"), "{:?}", log_at(&w, &w.ws, &format!("{R}/comp2")));
 }
 
 /// … after the race … › should have no staged or orphaned components after import.
@@ -2065,19 +1605,13 @@ fn concurrent_lane_object_has_both_components() {
     let r = concurrent_empty_remote();
     let w = imported_lane(&r.h, "feature-concurrent-ci-pr", "fresh");
     let names = lane_component_names(&w, &format!("{R}/feature-concurrent-ci-pr"));
-    assert!(
-        names.contains(&"comp1".to_string()) && names.contains(&"comp2".to_string()),
-        "{names:?}"
-    );
+    assert!(names.contains(&"comp1".to_string()) && names.contains(&"comp2".to_string()), "{names:?}");
 }
 
 fn assert_history_well_formed(versions: &[Value], comp: &str) {
     for v in versions {
         assert!(v.get("hash").is_some(), "{comp} entry missing 'hash': {v}");
-        assert!(
-            v["parents"].is_array(),
-            "{comp} entry {v}: 'parents' should be an array"
-        );
+        assert!(v["parents"].is_array(), "{comp} entry {v}: 'parents' should be an array");
     }
 }
 
@@ -2097,20 +1631,12 @@ fn concurrent_lane_version_histories_are_well_formed() {
 /// Independent comp1..compN (no dependency chain) tagged, exported, committed and pushed; a PR branch whose first
 /// `ci pr --build --keep-lane` created the lane on the remote (`first_file` changed). The remote is served over
 /// HTTP.
-fn existing_lane_setup(
-    n: usize,
-    lane_branch: &str,
-    first_file: &str,
-    first_content: &str,
-) -> (Helper, ScopeServer) {
+fn existing_lane_setup(n: usize, lane_branch: &str, first_file: &str, first_content: &str) -> (Helper, ScopeServer) {
     let h = Helper::with_remote(R);
     let server = h.serve_remote(R);
     setup_git_remote(&h);
     for i in 1..=n {
-        h.write(
-            &format!("comp{i}/index.js"),
-            &format!("module.exports = () => \"comp{i}\";"),
-        );
+        h.write(&format!("comp{i}/index.js"), &format!("module.exports = () => \"comp{i}\";"));
         h.bit(&format!("add comp{i}"));
     }
     h.bit("tag -m tag-message");
@@ -2127,33 +1653,15 @@ fn existing_lane_setup(
 }
 
 fn concurrent_existing_lane() -> Race {
-    let (h, server) = existing_lane_setup(
-        3,
-        "feature/concurrent-existing-lane",
-        "comp3/index.js",
-        "module.exports = () => \"comp3 - initial pr commit\";",
-    );
+    let (h, server) = existing_lane_setup(3, "feature/concurrent-existing-lane", "comp3/index.js", "module.exports = () => \"comp3 - initial pr commit\";");
     let b = clone_workspace(&h, "runner-b");
-    fs::write(
-        h.path("comp1/index.js"),
-        "module.exports = () => \"comp1 - existing-lane commit A\";",
-    )
-    .unwrap();
+    fs::write(h.path("comp1/index.js"), "module.exports = () => \"comp1 - existing-lane commit A\";").unwrap();
     git_commit_in(&h.ws, "feat: existing-lane commit A");
-    fs::write(
-        b.join("comp2/index.js"),
-        "module.exports = () => \"comp2 - existing-lane commit B\";",
-    )
-    .unwrap();
+    fs::write(b.join("comp2/index.js"), "module.exports = () => \"comp2 - existing-lane commit B\";").unwrap();
     git_commit_in(&b, "feat: existing-lane commit B");
     let ws = h.ws.clone();
     let (ra, rb) = race(&h, &ws, "existing-A", &b, "existing-B");
-    Race {
-        h,
-        a: ra,
-        b: rb,
-        _server: server,
-    }
+    Race { h, a: ra, b: rb, _server: server }
 }
 
 /// bit ci pr with concurrent runners adding snaps to an already-existing remote lane › both runners should complete
@@ -2170,11 +1678,7 @@ fn existing_lane_both_runners_succeed() {
 fn existing_lane_both_runners_reuse_the_lane() {
     let r = concurrent_existing_lane();
     let marker = format!("lane {R}/feature-concurrent-existing-lane exists on");
-    let reused = |o: &str| {
-        lower(o)
-            .lines()
-            .any(|l| l.contains(&marker) && l.contains("reusing it"))
-    };
+    let reused = |o: &str| lower(o).lines().any(|l| l.contains(&marker) && l.contains("reusing it"));
     assert!(reused(&r.a.out), "{}", r.a.out);
     assert!(reused(&r.b.out), "{}", r.b.out);
 }
@@ -2183,10 +1687,7 @@ fn existing_lane_both_runners_reuse_the_lane() {
 #[test]
 fn existing_lane_leaves_one_remote_lane() {
     let r = concurrent_existing_lane();
-    let n = remote_lane_names(&r.h)
-        .iter()
-        .filter(|l| *l == "feature-concurrent-existing-lane")
-        .count();
+    let n = remote_lane_names(&r.h).iter().filter(|l| *l == "feature-concurrent-existing-lane").count();
     assert_eq!(n, 1, "{}", remote_lanes(&r.h));
 }
 
@@ -2196,21 +1697,9 @@ fn existing_lane_leaves_one_remote_lane() {
 fn existing_lane_lands_both_snaps() {
     let r = concurrent_existing_lane();
     let w = imported_lane(&r.h, "feature-concurrent-existing-lane", "fresh");
-    let has = |id: &str, m: &str| {
-        log_at(&w, &w.ws, id)
-            .iter()
-            .any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)))
-    };
-    assert!(
-        has(&format!("{R}/comp1"), "existing-A"),
-        "{:?}",
-        log_at(&w, &w.ws, &format!("{R}/comp1"))
-    );
-    assert!(
-        has(&format!("{R}/comp2"), "existing-B"),
-        "{:?}",
-        log_at(&w, &w.ws, &format!("{R}/comp2"))
-    );
+    let has = |id: &str, m: &str| log_at(&w, &w.ws, id).iter().any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)));
+    assert!(has(&format!("{R}/comp1"), "existing-A"), "{:?}", log_at(&w, &w.ws, &format!("{R}/comp1")));
+    assert!(has(&format!("{R}/comp2"), "existing-B"), "{:?}", log_at(&w, &w.ws, &format!("{R}/comp2")));
 }
 
 /// … already-existing remote lane › after the race … › should have a clean workspace status.
@@ -2247,33 +1736,15 @@ fn existing_lane_version_histories_are_well_formed() {
 }
 
 fn concurrent_same_component() -> Race {
-    let (h, server) = existing_lane_setup(
-        2,
-        "feature/concurrent-same-component",
-        "comp2/index.js",
-        "module.exports = () => \"comp2 - initial pr commit\";",
-    );
+    let (h, server) = existing_lane_setup(2, "feature/concurrent-same-component", "comp2/index.js", "module.exports = () => \"comp2 - initial pr commit\";");
     let b = clone_workspace(&h, "runner-b");
-    fs::write(
-        h.path("comp1/index.js"),
-        "module.exports = () => \"comp1 - same-component commit A\";",
-    )
-    .unwrap();
+    fs::write(h.path("comp1/index.js"), "module.exports = () => \"comp1 - same-component commit A\";").unwrap();
     git_commit_in(&h.ws, "feat: same-component commit A");
-    fs::write(
-        b.join("comp1/index.js"),
-        "module.exports = () => \"comp1 - same-component commit B\";",
-    )
-    .unwrap();
+    fs::write(b.join("comp1/index.js"), "module.exports = () => \"comp1 - same-component commit B\";").unwrap();
     git_commit_in(&b, "feat: same-component commit B");
     let ws = h.ws.clone();
     let (ra, rb) = race(&h, &ws, "same-A", &b, "same-B");
-    Race {
-        h,
-        a: ra,
-        b: rb,
-        _server: server,
-    }
+    Race { h, a: ra, b: rb, _server: server }
 }
 
 /// bit ci pr with concurrent runners snapping the SAME component on an existing remote lane › both runners should
@@ -2297,27 +1768,11 @@ fn same_component_loser_rebases() {
     }
     let w = imported_lane(&r.h, "feature-concurrent-same-component", "fresh");
     let log = log_at(&w, &w.ws, &format!("{R}/comp1"));
-    let entry = |m: &str| {
-        log.iter()
-            .find(|e| e["message"].as_str().is_some_and(|s| s.contains(m)))
-            .cloned()
-    };
+    let entry = |m: &str| log.iter().find(|e| e["message"].as_str().is_some_and(|s| s.contains(m))).cloned();
     let (a, b) = (entry("same-A"), entry("same-B"));
-    let (Some(a), Some(b)) = (a, b) else {
-        panic!(
-            "both snaps in the lane's history: {log:?}\nrunner A:\n{}\nrunner B:\n{}",
-            r.a.out, r.b.out
-        )
-    };
-    let on_top = |x: &Value, y: &Value| {
-        x["parents"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|h| h == &y["hash"]))
-    };
-    assert!(
-        on_top(&a, &b) || on_top(&b, &a),
-        "the later snap builds on the earlier one: {log:?}"
-    );
+    let (Some(a), Some(b)) = (a, b) else { panic!("both snaps in the lane's history: {log:?}\nrunner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out) };
+    let on_top = |x: &Value, y: &Value| x["parents"].as_array().is_some_and(|p| p.iter().any(|h| h == &y["hash"]));
+    assert!(on_top(&a, &b) || on_top(&b, &a), "the later snap builds on the earlier one: {log:?}");
 }
 
 /// … SAME component … › after the race … › should preserve BOTH conflicting snaps of comp1 (winner in history, loser
@@ -2327,10 +1782,7 @@ fn same_component_preserves_both_snaps() {
     let r = concurrent_same_component();
     let w = imported_lane(&r.h, "feature-concurrent-same-component", "fresh");
     let log = log_at(&w, &w.ws, &format!("{R}/comp1"));
-    let has = |m: &str| {
-        log.iter()
-            .any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)))
-    };
+    let has = |m: &str| log.iter().any(|e| e["message"].as_str().is_some_and(|s| s.contains(m)));
     assert!(has("same-A"), "{log:?}");
     assert!(has("same-B"), "{log:?}");
 }

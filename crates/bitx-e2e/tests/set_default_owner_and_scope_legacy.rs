@@ -34,14 +34,8 @@ fn authored() -> Helper {
 }
 
 fn remote_has(dir: &Path, name: &str) -> bool {
-    let idx: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("index.json")).unwrap_or_default())
-            .unwrap_or(Value::Null);
-    idx["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| c["id"]["name"] == name && c["id"]["scope"] == R)
+    let idx: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("index.json")).unwrap_or_default()).unwrap_or(Value::Null);
+    idx["components"].as_array().into_iter().flatten().any(|c| c["id"]["name"] == name && c["id"]["scope"] == R)
 }
 
 /// author components › should create link with default owner as prefix
@@ -105,26 +99,11 @@ fn import_links_the_owner_prefixed_package() {
 fn packed() -> Value {
     let (_h, w) = imported();
     let dir = w.path("pack");
-    let res = w.json(&format!(
-        "pack {R}/utils/is-type@0.0.1 -d {}",
-        dir.display()
-    ));
-    let tar = res["metadata"]["tarPath"]
-        .as_str()
-        .unwrap_or_else(|| panic!("tarPath: {res}"))
-        .to_string();
-    let out = std::process::Command::new("tar")
-        .args(["-xzf", &tar, "-C"])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "tar: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_str(&std::fs::read_to_string(dir.join("package/package.json")).unwrap())
-        .unwrap()
+    let res = w.json(&format!("pack {R}/utils/is-type@0.0.1 -d {}", dir.display()));
+    let tar = res["metadata"]["tarPath"].as_str().unwrap_or_else(|| panic!("tarPath: {res}")).to_string();
+    let out = std::process::Command::new("tar").args(["-xzf", &tar, "-C"]).arg(&dir).output().unwrap();
+    assert!(out.status.success(), "tar: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_str(&std::fs::read_to_string(dir.join("package/package.json")).unwrap()).unwrap()
 }
 
 /// author components › after export › post import › pack component › should create package.json with correct name

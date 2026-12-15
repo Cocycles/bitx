@@ -29,14 +29,7 @@ fn fresh(h: &Helper, name: &str) -> Helper {
 }
 
 fn bitmap_names(h: &Helper) -> Vec<String> {
-    let mut v: Vec<String> = h
-        .bitmap()
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| !k.starts_with('_') && !k.starts_with('$'))
-        .cloned()
-        .collect();
+    let mut v: Vec<String> = h.bitmap().as_object().unwrap().keys().filter(|k| !k.starts_with('_') && !k.starts_with('$')).cloned().collect();
     v.sort();
     v
 }
@@ -48,22 +41,13 @@ fn component_package(h: &Helper, scope: &str, name: &str, version: &str) {
         &format!("node_modules/{p}/package.json"),
         &format!(r#"{{"name": "{p}", "version": "{version}", "main": "index.js", "componentId": {{"scope": "{scope}", "name": "{name}", "version": "{version}"}}}}"#),
     );
-    h.write(
-        &format!("node_modules/{p}/index.js"),
-        "module.exports = () => 'from the package';",
-    );
+    h.write(&format!("node_modules/{p}/index.js"), "module.exports = () => 'from the package';");
 }
 
 /// `npm.addFakeNpmPackage(name, version)`.
 fn fake_npm_package(h: &Helper, name: &str, version: &str) {
-    h.write(
-        &format!("node_modules/{name}/package.json"),
-        &format!(r#"{{"name": "{name}", "version": "{version}"}}"#),
-    );
-    h.write(
-        &format!("node_modules/{name}/index.js"),
-        "module.exports = {};",
-    );
+    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}"}}"#));
+    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
 }
 
 /// `expectStatusToBeClean()`: every status array empty, except componentsWithIssues.
@@ -118,12 +102,7 @@ fn strip_jsonc(s: &str) -> String {
     let re: Vec<char> = out.chars().collect();
     let mut cleaned = String::new();
     for (i, c) in re.iter().enumerate() {
-        if *c == ','
-            && matches!(
-                re[i + 1..].iter().find(|c| !c.is_whitespace()),
-                Some('}') | Some(']')
-            )
-        {
+        if *c == ',' && matches!(re[i + 1..].iter().find(|c| !c.is_whitespace()), Some('}') | Some(']')) {
             continue;
         }
         cleaned.push(*c);
@@ -133,8 +112,7 @@ fn strip_jsonc(s: &str) -> String {
 
 fn read_ws_jsonc(h: &Helper) -> Value {
     let text = h.read("workspace.jsonc");
-    serde_json::from_str(&text)
-        .unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
+    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
 }
 
 fn write_ws_jsonc(h: &Helper, v: &Value) {
@@ -169,8 +147,7 @@ fn add_policy_deps(h: &Helper, deps: &[(&str, &str)]) {
 
 /// `workspaceJsonc.getPolicyFromDependencyResolver().dependencies` (an empty object when absent).
 fn policy_deps(h: &Helper) -> Value {
-    let d = read_ws_jsonc(h)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
-        .clone();
+    let d = read_ws_jsonc(h)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"].clone();
     if d.is_null() {
         json!({})
     } else {
@@ -185,19 +162,12 @@ fn cat_component(h: &Helper, id: &str, scope: Option<&Path>) -> Value {
         None => format!("cat-component {id}"),
     };
     let out = h.bit(&line);
-    serde_json::from_str(&out[out.find('{').unwrap()..])
-        .unwrap_or_else(|e| panic!("{line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("{line}: {e}\n{out}"))
 }
 
 fn copy_dir(from: &Path, to: &Path) {
     let _ = fs::remove_dir_all(to);
-    let ok = std::process::Command::new(posix_tool("cp"))
-        .arg("-R")
-        .arg(from)
-        .arg(to)
-        .status()
-        .unwrap()
-        .success();
+    let ok = std::process::Command::new(posix_tool("cp")).arg("-R").arg(from).arg(to).status().unwrap().success();
     assert!(ok, "cp -R {} {}", from.display(), to.display());
 }
 
@@ -228,10 +198,7 @@ fn installed_packages_build_one_graph_fills_the_scope() {
     for n in 1..=3 {
         component_package(&b, R, &format!("comp{n}"), "0.0.1");
     }
-    b.write(
-        "bar/app.js",
-        &format!("const comp1 = require('@{R}/comp1');\nconsole.log(comp1())"),
-    );
+    b.write("bar/app.js", &format!("const comp1 = require('@{R}/comp1');\nconsole.log(comp1())"));
     b.bit("add bar");
     b.bit("insights");
     for n in 1..=3 {
@@ -296,15 +263,8 @@ fn importing_a_dependent_of_a_modified_component_succeeds() {
     let modified = format!("{}\n// modified", b.read(&file));
     b.write(&file, &modified);
     b.bit(&format!("import {R}/comp1 -x"));
-    assert_eq!(
-        bitmap_names(&b),
-        vec!["comp1".to_string(), "comp2".to_string()]
-    );
-    assert_eq!(
-        b.read(&file),
-        modified,
-        "the modified dependency is left alone"
-    );
+    assert_eq!(bitmap_names(&b), vec!["comp1".to_string(), "comp2".to_string()]);
+    assert_eq!(b.read(&file), modified, "the modified dependency is left alone");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -394,13 +354,8 @@ fn a_non_empty_untracked_directory_refuses_the_import() {
 #[test]
 fn write_to_empty_dir_with_override_fails() {
     let (_a, b, _dir) = untracked_default_dir();
-    let out = b.fails(&format!(
-        "import {R}/comp1 -x --write-to-empty-dir --override"
-    ));
-    assert!(
-        out.contains("--override") && out.contains("--write-to-empty-dir"),
-        "{out}"
-    );
+    let out = b.fails(&format!("import {R}/comp1 -x --write-to-empty-dir --override"));
+    assert!(out.contains("--override") && out.contains("--write-to-empty-dir"), "{out}");
     assert!(b.bitmap().get("comp1").is_none());
 }
 
@@ -408,13 +363,8 @@ fn write_to_empty_dir_with_override_fails() {
 #[test]
 fn write_to_empty_dir_with_path_fails() {
     let (_a, b, _dir) = untracked_default_dir();
-    let out = b.fails(&format!(
-        "import {R}/comp1 -x --write-to-empty-dir --path some-dir"
-    ));
-    assert!(
-        out.contains("--path") && out.contains("--write-to-empty-dir"),
-        "{out}"
-    );
+    let out = b.fails(&format!("import {R}/comp1 -x --write-to-empty-dir --path some-dir"));
+    assert!(out.contains("--path") && out.contains("--write-to-empty-dir"), "{out}");
     assert!(!b.path("some-dir").exists());
 }
 
@@ -425,10 +375,7 @@ fn write_to_empty_dir_imports_into_an_incremented_dir() {
     let (_a, b, dir) = untracked_default_dir();
     b.bit(&format!("import {R}/comp1 -x --write-to-empty-dir"));
     assert_eq!(b.bitmap()["comp1"]["rootDir"], format!("{dir}_1"));
-    assert!(
-        fs::read_dir(b.path(&dir)).unwrap().next().is_some(),
-        "the original directory is untouched"
-    );
+    assert!(fs::read_dir(b.path(&dir)).unwrap().next().is_some(), "the original directory is untouched");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -453,10 +400,7 @@ fn nested_components() -> (Helper, Helper) {
 fn nested_components_imported_together() {
     let (_a, b) = nested_components();
     b.bit(&format!("import {R}/* -x"));
-    assert_eq!(
-        bitmap_names(&b),
-        vec!["foo".to_string(), "foo/bar".to_string()]
-    );
+    assert_eq!(bitmap_names(&b), vec!["foo".to_string(), "foo/bar".to_string()]);
     assert!(b.path(&format!("{R}/foo_1")).is_dir());
     assert!(b.path(&format!("{R}/foo")).is_dir());
     // the parent moves, the child keeps its default dir - whichever is written first (fixDirsIfNested)
@@ -470,10 +414,7 @@ fn nested_components_imported_together() {
 fn nested_components_imported_together_double_star() {
     let (_a, b) = nested_components();
     b.bit(&format!("import {R}/** -x"));
-    assert_eq!(
-        bitmap_names(&b),
-        vec!["foo".to_string(), "foo/bar".to_string()]
-    );
+    assert_eq!(bitmap_names(&b), vec!["foo".to_string(), "foo/bar".to_string()]);
     assert!(b.path(&format!("{R}/foo_1")).is_dir());
     assert!(b.path(&format!("{R}/foo")).is_dir());
     // the parent moves, the child keeps its default dir - whichever is written first (fixDirsIfNested)
@@ -583,11 +524,7 @@ fn imported_with_types() -> (Helper, Helper) {
     fake_npm_package(&a, "cors", "2.8.5");
     fake_npm_package(&a, "@types/cors", "2.8.10");
     let show = a.json("show bar");
-    assert_eq!(
-        dev_package(&show, "@types/cors").as_deref(),
-        Some("^2.8.10"),
-        "{show}"
-    );
+    assert_eq!(dev_package(&show, "@types/cors").as_deref(), Some("^2.8.10"), "{show}");
     a.bit("tag");
     a.bit("export");
     let b = fresh(&a, "ws2");
@@ -600,12 +537,7 @@ fn imported_with_types() -> (Helper, Helper) {
 /// The version of `name` among `show --json`'s dev package dependencies (the "dependencies" section, lifecycle dev,
 /// a package).
 fn dev_package(show: &Value, name: &str) -> Option<String> {
-    let deps = show
-        .as_array()?
-        .iter()
-        .find(|s| s["title"] == "dependencies")?["json"]
-        .as_array()?
-        .clone();
+    let deps = show.as_array()?.iter().find(|s| s["title"] == "dependencies")?["json"].as_array()?.clone();
     deps.iter()
         .find(|d| d["id"] == name && d["lifecycle"] == "dev" && d["__type"] == "package")
         .and_then(|d| d["version"].as_str().map(String::from))
@@ -623,11 +555,7 @@ fn an_imported_component_with_types_is_not_modified() {
 fn an_imported_component_keeps_its_types_dependency() {
     let (_a, b) = imported_with_types();
     let show = b.json("show bar");
-    assert_eq!(
-        dev_package(&show, "@types/cors").as_deref(),
-        Some("^2.8.10"),
-        "{show}"
-    );
+    assert_eq!(dev_package(&show, "@types/cors").as_deref(), Some("^2.8.10"), "{show}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -654,10 +582,7 @@ fn track_only_adds_bitmap_entries_without_writing_files() {
 fn exported_with_lodash() -> Helper {
     let a = Helper::with_remote(R);
     a.populate_in(R, 1);
-    a.write(
-        "comp1/foo.js",
-        "const get = require('lodash.get'); console.log(get);",
-    );
+    a.write("comp1/foo.js", "const get = require('lodash.get'); console.log(get);");
     add_policy_deps(&a, &[("lodash.get", "^4.4.2")]);
     fake_npm_package(&a, "lodash.get", "4.4.2");
     a.bit("tag");
@@ -719,12 +644,7 @@ fn dependents_graph() -> (Helper, Helper) {
     a.bit("add comp-a2");
     a.bit("link");
     let c1 = a.read("comp1/index.js");
-    a.write(
-        "comp1/index.js",
-        &format!(
-            "{c1}\nrequire('@{R}/comp-a');\nrequire('@{R}/comp-a2');\nrequire('@{R}/comp-b');"
-        ),
-    );
+    a.write("comp1/index.js", &format!("{c1}\nrequire('@{R}/comp-a');\nrequire('@{R}/comp-a2');\nrequire('@{R}/comp-b');"));
     a.bit("tag");
     a.bit("export");
     let b = fresh(&a, "ws2");
@@ -748,9 +668,7 @@ fn dependents_imports_every_graph_to_the_workspace() {
 #[test]
 fn dependents_via_limits_the_graph() {
     let (_a, b) = dependents_graph();
-    b.bit(&format!(
-        "import {R}/comp4 --dependents-via {R}/comp2 -x --silent"
-    ));
+    b.bit(&format!("import {R}/comp4 --dependents-via {R}/comp2 -x --silent"));
     let names = bitmap_names(&b);
     for n in ["comp2", "comp3", "comp4"] {
         assert!(names.contains(&n.to_string()), "{n}: {names:?}");
@@ -789,10 +707,7 @@ fn a_local_env_in_component_json_is_kept_without_a_version() {
     let full = format!("{R}/node-env");
     let cj: Value = serde_json::from_str(&h.read("comp1/component.json")).unwrap();
     assert!(cj["extensions"].get(&full).is_some(), "{cj}");
-    assert!(
-        cj["extensions"].get(format!("{full}@0.0.1")).is_none(),
-        "{cj}"
-    );
+    assert!(cj["extensions"].get(format!("{full}@0.0.1")).is_none(), "{cj}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -803,22 +718,12 @@ fn bit_with_features(h: &Helper, line: &str, features: &str) {
     let out = std::process::Command::new(bin())
         .current_dir(&h.ws)
         .args(line.split_whitespace())
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env("BIT_FEATURES", features)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "bit {line}: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "bit {line}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 fn flattened_in_source() -> (Helper, Helper) {
@@ -852,10 +757,7 @@ fn flattened_deps_the_object_is_imported() {
     let (_a, b) = flattened_in_source();
     let model = cat_component(&b, &format!("{R}/comp1"), None);
     let v = cat_object(&b, model["versions"]["0.0.1"].as_str().unwrap(), None);
-    let r = v["flattenedDependenciesRef"]
-        .as_str()
-        .expect("flattenedDependenciesRef")
-        .to_string();
+    let r = v["flattenedDependenciesRef"].as_str().expect("flattenedDependenciesRef").to_string();
     let flat = cat_object(&b, &r, None).to_string();
     assert!(flat.contains("comp2") && flat.contains("comp3"), "{flat}");
 }

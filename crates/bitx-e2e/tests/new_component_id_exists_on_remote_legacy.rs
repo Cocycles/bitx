@@ -52,12 +52,7 @@ fn collision_suggests_bit_rename() {
 fn collision_still_tracks_the_component() {
     let (_h, fresh, _out) = collision();
     let bitmap = fresh.bitmap();
-    let comps: Vec<_> = bitmap
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| !k.starts_with('$'))
-        .collect();
+    let comps: Vec<_> = bitmap.as_object().unwrap().keys().filter(|k| !k.starts_with('$')).collect();
     assert_eq!(comps.len(), 1, "{bitmap}");
 }
 

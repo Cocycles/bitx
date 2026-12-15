@@ -78,10 +78,7 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `addExtensionToVariant(variant, ext, {})`.
@@ -99,15 +96,11 @@ fn add_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
 
 /// A local npm CI registry (Verdaccio) to publish the aspects as packages: not part of this harness.
 fn needs_registry() -> ! {
-    panic!(
-        "needs a local npm CI registry (Verdaccio) to publish and install the aspects as packages"
-    )
+    panic!("needs a local npm CI registry (Verdaccio) to publish and install the aspects as packages")
 }
 
 fn pascal(name: &str) -> String {
-    name.split('-')
-        .map(|p| p[..1].to_uppercase() + &p[1..])
-        .collect()
+    name.split('-').map(|p| p[..1].to_uppercase() + &p[1..]).collect()
 }
 
 /// `fixtures.createAspect(name)`: `<scope>/<name>/` with index.ts, `<name>.aspect.ts`, `<name>.main.runtime.ts`,
@@ -179,10 +172,7 @@ fn regular_dep_setup() -> Helper {
     populate_extensions(&h, 2);
     add_to_variant(&h, "extensions", "teambit.harmony/aspect", json!({}));
     create_aspect(&h, R, "main-aspect");
-    h.write(
-        &format!("{R}/main-aspect/main-aspect.main.runtime.ts"),
-        &main_aspect_with_regular_dep(R),
-    );
+    h.write(&format!("{R}/main-aspect/main-aspect.main.runtime.ts"), &main_aspect_with_regular_dep(R));
     for (i, msg) in [(1, LOADING_MSG_1), (2, LOADING_MSG_2)] {
         let p = format!("extensions/ext{i}/ext{i}.main.runtime.ts");
         let body = h.read(&p);
@@ -262,9 +252,7 @@ fn bit_use_saves_the_external_aspect_with_a_version() {
     {
         let h = Helper::with_remote(R);
         h.bit(&format!("use {R}/my-aspect"));
-        assert!(workspace_jsonc(&h)
-            .get(format!("{R}/my-aspect@0.0.1"))
-            .is_some());
+        assert!(workspace_jsonc(&h).get(format!("{R}/my-aspect@0.0.1")).is_some());
     }
 }
 
@@ -304,11 +292,6 @@ fn a_configured_aspects_command_runs() {
     assert!(h.fails("hello world").contains("unknown command"));
     h.bit("use greeter");
     assert_eq!(h.bit("hello world").trim(), "hello world");
-    edit_workspace_jsonc(&h, |v| {
-        v[format!("{R}/greeter")] = json!({ "greeting": "hi" })
-    });
-    assert_eq!(
-        h.bit("hello world --loud --times 2").trim(),
-        "HI WORLDHI WORLD"
-    );
+    edit_workspace_jsonc(&h, |v| v[format!("{R}/greeter")] = json!({ "greeting": "hi" }));
+    assert_eq!(h.bit("hello world --loud --times 2").trim(), "HI WORLDHI WORLD");
 }

@@ -25,10 +25,7 @@ fn behind_the_remote() -> Helper {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 -x"));
     let dir = b.bitmap()["comp1"]["rootDir"].as_str().unwrap().to_string();
-    b.write(
-        &format!("{dir}/index.js"),
-        "module.exports = () => 'comp1 v2';",
-    );
+    b.write(&format!("{dir}/index.js"), "module.exports = () => 'comp1 v2';");
     b.bit("tag -m second");
     b.bit("export");
     h
@@ -50,10 +47,7 @@ fn status_does_not_fetch() {
 fn after_import_status_lists_it_outdated() {
     let h = behind_the_remote();
     h.bit("import");
-    assert_eq!(
-        outdated(&h),
-        json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }])
-    );
+    assert_eq!(outdated(&h), json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }]));
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1");
 }
 
@@ -63,10 +57,7 @@ fn after_import_status_lists_it_outdated() {
 fn after_install_status_lists_it_outdated() {
     let h = behind_the_remote();
     let _ = h.run("install --skip-compile");
-    assert_eq!(
-        outdated(&h),
-        json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }])
-    );
+    assert_eq!(outdated(&h), json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }]));
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1");
 }
 
@@ -83,28 +74,12 @@ fn install_skip_import_fetches_nothing() {
 fn snap_on_the_old_version_is_refused() {
     let h = behind_the_remote();
     h.bit("import");
-    let head = h.json(&format!("cat-component {R}/comp1"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = h.json(&format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     h.write("comp1/index.js", "module.exports = () => 'comp1 v3';");
     let out = h.fails("snap -m x");
-    assert!(
-        out.contains(&format!(
-            "unable to add a new version for \"{R}/comp1\" on main."
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains(&format!(
-            "this version started from an older version (0.0.1), and not from the head ({head})."
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains("checkout head\" to be up to date, then snap/tag your changes."),
-        "{out}"
-    );
+    assert!(out.contains(&format!("unable to add a new version for \"{R}/comp1\" on main.")), "{out}");
+    assert!(out.contains(&format!("this version started from an older version (0.0.1), and not from the head ({head}).")), "{out}");
+    assert!(out.contains("checkout head\" to be up to date, then snap/tag your changes."), "{out}");
     assert!(out.contains("--detach-head"), "{out}");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1");
     assert_eq!(h.status()["stagedComponents"], json!([]));
@@ -117,12 +92,7 @@ fn tag_on_the_old_version_is_refused() {
     h.bit("import");
     h.write("comp1/index.js", "module.exports = () => 'comp1 v3';");
     let out = h.fails("tag -m x");
-    assert!(
-        out.contains(&format!(
-            "unable to tag {R}/comp1\ncurrent version 0.0.1 is older than the latest 0.0.2."
-        )),
-        "{out}"
-    );
+    assert!(out.contains(&format!("unable to tag {R}/comp1\ncurrent version 0.0.1 is older than the latest 0.0.2.")), "{out}");
     assert!(out.contains("use checkout to merge latest versions with current changes. you can also tag current changes as a newer version with the --ignore-newest-version flag"), "{out}");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1");
     h.bit("tag -m x --ignore-newest-version");

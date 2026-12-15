@@ -14,20 +14,14 @@ use common::*;
 const R: &str = "untag-remote";
 
 fn populate_with(h: &Helper, additional: &str) {
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = () => 'comp1{additional}';"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{additional}';"));
     if !h.bitmap().as_object().unwrap().contains_key("comp1") {
         h.bit("add comp1");
     }
 }
 
 fn head(h: &Helper, id: &str) -> String {
-    h.json(&format!("cat-component {id}"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    h.json(&format!("cat-component {id}"))["head"].as_str().unwrap().to_string()
 }
 
 /// `expectStatusToBeClean(exclude)`.
@@ -57,10 +51,7 @@ fn assert_status_clean(h: &Helper, exclude: &[&str]) {
         if exclude.contains(&k) {
             continue;
         }
-        assert!(
-            s[k].as_array().map_or(true, Vec::is_empty),
-            "status.{k} should be empty: {s}"
-        );
+        assert!(s[k].as_array().map_or(true, Vec::is_empty), "status.{k} should be empty: {s}");
     }
 }
 

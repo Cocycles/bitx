@@ -27,10 +27,7 @@ fn index(h: &Helper) -> Vec<Value> {
 }
 
 fn write_index(h: &Helper, components: Vec<Value>) {
-    h.write(
-        ".bit/index.json",
-        &serde_json::to_string_pretty(&json!({ "components": components, "lanes": [] })).unwrap(),
-    );
+    h.write(".bit/index.json", &serde_json::to_string_pretty(&json!({ "components": components, "lanes": [] })).unwrap());
 }
 
 fn list(h: &Helper) -> Vec<Value> {

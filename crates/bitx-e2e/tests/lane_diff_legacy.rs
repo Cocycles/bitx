@@ -34,13 +34,7 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -71,12 +65,7 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["id"]["name"] == name)
-        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -90,10 +79,7 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -116,10 +102,7 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count)
-        .map(|i| format!("comp{i}{suffix}"))
-        .collect::<Vec<_>>()
-        .join(" and ")
+    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
 }
 
 const FOO_V2: &str = "module.exports = function foo() { return 'got foo v2'; }";
@@ -128,27 +111,12 @@ const FOO_V3: &str = "module.exports = function foo() { return 'got foo v3'; }";
 /// `expect(diff)` to show foo.js going from `from` (with `old`) to `to` (with `new`).
 fn expect_diff(diff: &str, from: &str, to: &str, old: &str, new: &str) {
     assert!(diff.contains("foo.js"), "{diff}");
-    let header = diff
-        .lines()
-        .find(|l| l.contains("bar/foo") && l.contains('→'))
-        .unwrap_or_else(|| panic!("no bar/foo header: {diff}"));
+    let header = diff.lines().find(|l| l.contains("bar/foo") && l.contains('→')).unwrap_or_else(|| panic!("no bar/foo header: {diff}"));
     let (left, right) = header.split_once('→').unwrap();
-    assert!(
-        left.split_whitespace().any(|w| w == from),
-        "{from} isn't the from side: {header}"
-    );
-    assert!(
-        right.split_whitespace().any(|w| w == to),
-        "{to} isn't the to side: {header}"
-    );
-    assert!(
-        diff.lines().any(|l| l.trim() == format!("-{old}")),
-        "-{old}: {diff}"
-    );
-    assert!(
-        diff.lines().any(|l| l.trim() == format!("+{new}")),
-        "+{new}: {diff}"
-    );
+    assert!(left.split_whitespace().any(|w| w == from), "{from} isn't the from side: {header}");
+    assert!(right.split_whitespace().any(|w| w == to), "{to} isn't the to side: {header}");
+    assert!(diff.lines().any(|l| l.trim() == format!("-{old}")), "-{old}: {diff}");
+    assert!(diff.lines().any(|l| l.trim() == format!("+{new}")), "+{new}: {diff}");
 }
 
 fn expect_main_to_dev(diff: &str) {
@@ -180,10 +148,7 @@ fn no_args_shows_the_diff() {
 fn no_args_does_not_diff_the_id_field() {
     let h = dev_against_main();
     let diff = h.bit("lane diff");
-    assert!(
-        !diff.contains("--- Id") && !diff.contains("+++ Id"),
-        "{diff}"
-    );
+    assert!(!diff.contains("--- Id") && !diff.contains("+++ Id"), "{diff}");
 }
 
 /// bit lane diff operations › diffing the current lane against main › with {toLane} being the default lane › should
@@ -208,23 +173,8 @@ fn from_lane_to_lane_shows_the_diff() {
 fn on_the_scope_after_export_shows_the_diff() {
     let h = dev_against_main();
     h.bit("export");
-    let out = Command::new(bin())
-        .current_dir(h.root.join(R))
-        .args(["lane", "diff", "dev"])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .output()
-        .unwrap();
-    let diff = strip_ansi(&format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    ));
+    let out = Command::new(bin()).current_dir(h.root.join(R)).args(["lane", "diff", "dev"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+    let diff = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     assert!(out.status.success(), "{diff}");
     expect_main_to_dev(&diff);
 }
@@ -258,8 +208,5 @@ fn non_default_to_lane_shows_the_diff() {
 #[test]
 fn non_default_to_lane_does_not_diff_the_id_field() {
     let diff = stage_against_dev();
-    assert!(
-        !diff.contains("--- Id") && !diff.contains("+++ Id"),
-        "{diff}"
-    );
+    assert!(!diff.contains("--- Id") && !diff.contains("+++ Id"), "{diff}");
 }

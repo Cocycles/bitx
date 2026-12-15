@@ -11,28 +11,16 @@ use serde_json::Value;
 /// The package.json's script `name`, when it has one
 pub fn script(dir: &Path, name: &str) -> Option<String> {
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
-    pj["scripts"][name]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from)
+    pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
 /// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
 /// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
 pub fn user_agent(root: &Path) -> String {
-    let pj: Value = std::fs::read(root.join("package.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
-    let declared = pj["packageManager"]
-        .as_str()
-        .and_then(|s| s.split('+').next())
-        .and_then(|s| s.split_once('@'))
-        .map(|(n, v)| (n.to_string(), v.to_string()));
+    let pj: Value = std::fs::read(root.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let declared = pj["packageManager"].as_str().and_then(|s| s.split('+').next()).and_then(|s| s.split_once('@')).map(|(n, v)| (n.to_string(), v.to_string()));
     let (pm, version) = declared.unwrap_or_else(|| {
-        let pm = if root.join("pnpm-lock.yaml").is_file()
-            || root.join("pnpm-workspace.yaml").is_file()
-        {
+        let pm = if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
             "pnpm"
         } else if root.join("yarn.lock").is_file() {
             "yarn"
@@ -43,12 +31,7 @@ pub fn user_agent(root: &Path) -> String {
         };
         (pm.to_string(), "0.0.0".to_string())
     });
-    format!(
-        "{pm}/{version} bitx/{} {} {}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )
+    format!("{pm}/{version} bitx/{} {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// One script run: whether it passed, its output (stdout then stderr, per step), how long it took
@@ -66,31 +49,14 @@ pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
 
 /// [`run`], each step given at most `timeout`: one still running then is stopped with everything it started (a dev
 /// server, a watcher), and the run fails saying so
-pub fn run_within(
-    root: &Path,
-    dir: &Path,
-    name: &str,
-    timeout: Option<Duration>,
-) -> Result<ScriptRun> {
+pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>) -> Result<ScriptRun> {
     let started = Instant::now();
-    let pj: Value = std::fs::read(dir.join("package.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
+    let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let path = crate::test_runner::script_path(root, dir)?;
     let mut output = String::new();
     let mut ok = true;
-    for step in [
-        format!("pre{name}"),
-        name.to_string(),
-        format!("post{name}"),
-    ] {
-        let Some(line) = pj["scripts"][&step]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            continue;
-        };
+    for step in [format!("pre{name}"), name.to_string(), format!("post{name}")] {
+        let Some(line) = pj["scripts"][&step].as_str().filter(|s| !s.trim().is_empty()) else { continue };
         output.push_str(&format!("> {step}: {line}\n"));
         let mut cmd = crate::platform::shell(line);
         cmd.current_dir(dir)
@@ -125,19 +91,12 @@ pub fn run_within(
             }
         }
     }
-    Ok(ScriptRun {
-        ok,
-        output,
-        took: started.elapsed(),
-    })
+    Ok(ScriptRun { ok, output, took: started.elapsed() })
 }
 
 /// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
 /// it started (its process group, on Unix) are killed then
-pub(crate) fn output_within(
-    cmd: &mut std::process::Command,
-    timeout: Option<Duration>,
-) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
     // (Windows: a process the script leaves running doesn't get bitx's own output, and hold its reader past bitx's exit)
     crate::platform::keep_std_handles_from_children();
@@ -147,8 +106,7 @@ pub(crate) fn output_within(
     };
     // (its own tree: killed whole at the limit, and with bitx when a Ctrl-C or a kill ends bitx meanwhile)
     crate::children::own_tree(cmd);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = crate::diag::proc::spawn(cmd)?;
     crate::children::register_tree(&child);
     let tracked = crate::diag::proc::track(cmd, child.id());
@@ -186,29 +144,15 @@ pub(crate) fn output_within(
     // a process the script left running (a daemon it started) can hold the pipes open: what's been read within a
     // moment is the output - the install never waits on it
     let grace = Instant::now();
-    while [&out, &err]
-        .iter()
-        .any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished()))
-        && grace.elapsed() < Duration::from_secs(2)
-    {
+    while [&out, &err].iter().any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished())) && grace.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let take = |r: &Option<(
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-        std::thread::JoinHandle<()>,
-    )>| {
-        r.as_ref()
-            .map(|(b, _)| b.lock().unwrap().clone())
-            .unwrap_or_default()
-    };
+    let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
     let (out, err) = (take(&out), take(&err));
     match &status {
         Some(st) => tracked.finish_output(st, &err),
         None => {
-            crate::progress::log_file(&format!(
-                "process: timed out after {}s: killed",
-                limit.as_secs()
-            ));
+            crate::progress::log_file(&format!("process: timed out after {}s: killed", limit.as_secs()));
             tracked.stopped();
         }
     }
@@ -218,30 +162,16 @@ pub(crate) fn output_within(
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
 /// dependency field)
 fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
-    let read = |d: &std::path::PathBuf| {
-        std::fs::read(d.join("package.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or(Value::Null)
-    };
+    let read = |d: &std::path::PathBuf| std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
     let pjs: Vec<Value> = dirs.iter().map(read).collect();
     let names: Vec<Option<&str>> = pjs.iter().map(|p| p["name"].as_str()).collect();
     pjs.iter()
         .enumerate()
         .map(|(i, pj)| {
             let mut d: Vec<usize> = Vec::new();
-            for f in [
-                "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
-            ] {
+            for f in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
                 for k in pj[f].as_object().into_iter().flat_map(|o| o.keys()) {
-                    if let Some(j) = names
-                        .iter()
-                        .position(|n| *n == Some(k.as_str()))
-                        .filter(|j| *j != i && !d.contains(j))
-                    {
+                    if let Some(j) = names.iter().position(|n| *n == Some(k.as_str())).filter(|j| *j != i && !d.contains(j)) {
                         d.push(j);
                     }
                 }
@@ -253,25 +183,14 @@ fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
 
 /// How many package scripts run at once: `BITX_BUILD_JOBS`, else 4 (pnpm's workspace concurrency), at most the CPUs
 pub fn jobs() -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    std::env::var("BITX_BUILD_JOBS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| 4.min(cpus))
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::env::var("BITX_BUILD_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or_else(|| 4.min(cpus))
 }
 
 /// Runs `work` for each of `dirs`, up to `jobs` at once, a package starting once the workspace packages it depends on
 /// are done (a failure doesn't hold back the others: their own build reports what's missing); `done` gets each result
 /// as it finishes, in this thread
-pub fn run_parallel<T: Send>(
-    dirs: &[std::path::PathBuf],
-    jobs: usize,
-    work: impl Fn(&std::path::Path) -> T + Sync,
-    mut done: impl FnMut(&std::path::Path, T),
-) {
+pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
     let deps = workspace_deps(dirs);
     let n = dirs.len();
     let mut finished = vec![false; n];
@@ -282,9 +201,7 @@ pub fn run_parallel<T: Send>(
         let mut finished_count = 0usize;
         while finished_count < n {
             // what's ready - all its dependencies finished; a cycle: the first one left
-            let mut ready: Vec<usize> = (0..n)
-                .filter(|i| !started[*i] && deps[*i].iter().all(|j| finished[*j]))
-                .collect();
+            let mut ready: Vec<usize> = (0..n).filter(|i| !started[*i] && deps[*i].iter().all(|j| finished[*j])).collect();
             if ready.is_empty() && running == 0 {
                 ready = (0..n).filter(|i| !started[*i]).take(1).collect();
             }
@@ -318,15 +235,9 @@ pub fn dependency_order(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> 
     let mut done = vec![false; dirs.len()];
     let mut out = Vec::new();
     while out.len() < dirs.len() {
-        let ready: Vec<usize> = (0..dirs.len())
-            .filter(|i| !done[*i] && deps[*i].iter().all(|j| done[*j]))
-            .collect();
+        let ready: Vec<usize> = (0..dirs.len()).filter(|i| !done[*i] && deps[*i].iter().all(|j| done[*j])).collect();
         // a cycle: the first one left goes next
-        let next = if ready.is_empty() {
-            (0..dirs.len()).filter(|i| !done[*i]).take(1).collect()
-        } else {
-            ready
-        };
+        let next = if ready.is_empty() { (0..dirs.len()).filter(|i| !done[*i]).take(1).collect() } else { ready };
         for i in next {
             done[i] = true;
             out.push(dirs[i].clone());
@@ -343,16 +254,8 @@ mod tests {
     fn scripts_see_the_repos_own_package_manager() {
         let tmp = std::env::temp_dir().join(format!("bitx-ua-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(
-            tmp.join("package.json"),
-            r#"{ "packageManager": "pnpm@11.5.2+sha512.abc" }"#,
-        )
-        .unwrap();
-        assert!(
-            user_agent(&tmp).starts_with("pnpm/11.5.2 bitx/"),
-            "{}",
-            user_agent(&tmp)
-        );
+        std::fs::write(tmp.join("package.json"), r#"{ "packageManager": "pnpm@11.5.2+sha512.abc" }"#).unwrap();
+        assert!(user_agent(&tmp).starts_with("pnpm/11.5.2 bitx/"), "{}", user_agent(&tmp));
         std::fs::write(tmp.join("package.json"), "{}").unwrap();
         std::fs::write(tmp.join("yarn.lock"), "").unwrap();
         assert!(user_agent(&tmp).starts_with("yarn/0.0.0 bitx/"));
@@ -366,20 +269,11 @@ mod tests {
             std::fs::create_dir_all(tmp.join(d)).unwrap();
             std::fs::write(tmp.join(d).join("package.json"), pj).unwrap();
         };
-        w(
-            "app",
-            r#"{ "name": "app", "dependencies": { "ui": "workspace:*", "react": "^19" } }"#,
-        );
-        w(
-            "ui",
-            r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#,
-        );
+        w("app", r#"{ "name": "app", "dependencies": { "ui": "workspace:*", "react": "^19" } }"#);
+        w("ui", r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#);
         w("core", r#"{ "name": "core" }"#);
         let order = dependency_order(&[tmp.join("app"), tmp.join("ui"), tmp.join("core")]);
-        let names: Vec<String> = order
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
+        let names: Vec<String> = order.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["core", "ui", "app"]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -391,37 +285,15 @@ mod tests {
             std::fs::create_dir_all(tmp.join(d)).unwrap();
             std::fs::write(tmp.join(d).join("package.json"), pj).unwrap();
         };
-        w(
-            "app",
-            r#"{ "name": "app", "dependencies": { "ui": "workspace:*" } }"#,
-        );
-        w(
-            "ui",
-            r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#,
-        );
+        w("app", r#"{ "name": "app", "dependencies": { "ui": "workspace:*" } }"#);
+        w("ui", r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#);
         w("core", r#"{ "name": "core" }"#);
         w("other", r#"{ "name": "other" }"#);
-        let dirs = [
-            tmp.join("app"),
-            tmp.join("ui"),
-            tmp.join("core"),
-            tmp.join("other"),
-        ];
+        let dirs = [tmp.join("app"), tmp.join("ui"), tmp.join("core"), tmp.join("other")];
         let mut order = Vec::new();
-        run_parallel(
-            &dirs,
-            4,
-            |d| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                d.file_name().unwrap().to_string_lossy().into_owned()
-            },
-            |_, name| order.push(name),
-        );
+        run_parallel(&dirs, 4, |d| { std::thread::sleep(std::time::Duration::from_millis(20)); d.file_name().unwrap().to_string_lossy().into_owned() }, |_, name| order.push(name));
         let pos = |n: &str| order.iter().position(|x| x == n).unwrap();
-        assert!(
-            pos("core") < pos("ui") && pos("ui") < pos("app"),
-            "{order:?}"
-        );
+        assert!(pos("core") < pos("ui") && pos("ui") < pos("app"), "{order:?}");
         assert_eq!(order.len(), 4);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -433,11 +305,7 @@ mod tests {
         std::fs::write(tmp.join("package.json"), r#"{ "name": "p", "scripts": { "prebuild": "echo one", "build": "echo two && exit 3", "postbuild": "echo three" } }"#).unwrap();
         let r = run(&tmp, &tmp, "build").unwrap();
         assert!(!r.ok);
-        assert!(
-            r.output.contains("one") && r.output.contains("two") && !r.output.contains("three\n"),
-            "{}",
-            r.output
-        );
+        assert!(r.output.contains("one") && r.output.contains("two") && !r.output.contains("three\n"), "{}", r.output);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -18,18 +18,11 @@ pub fn show(id: &str, json: bool, remote: bool, classic: bool, legacy: bool) -> 
         if !json || remote {
             anyhow::bail!("--legacy is legacy's ConsumerComponent JSON of a workspace component: use it with --json (and without --remote)");
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&bit_core::show::show_legacy(&ws, id)?)?
-        );
+        println!("{}", serde_json::to_string_pretty(&bit_core::show::show_legacy(&ws, id)?)?);
         return Ok(());
     }
     load_configured_aspects(&ws, json);
-    let r = if remote {
-        bit_core::show::show_remote(&ws, &bit_core::remote::Remote::new(), id)?
-    } else {
-        bit_core::show::show(&ws, id)?
-    };
+    let r = if remote { bit_core::show::show_remote(&ws, &bit_core::remote::Remote::new(), id)? } else { bit_core::show::show(&ws, id)? };
     if json {
         println!("{}", serde_json::to_string_pretty(&r.to_json())?);
         return Ok(());
@@ -83,37 +76,19 @@ fn render(st: &Style, r: &ShowReport, ms: u128) {
     }
     let left = format!(" {} {}", st.bold(&short_hash(&r.id)), flags.join(" "));
     let right = st.dim(&format!("{ms} ms"));
-    let pad = st
-        .width
-        .saturating_sub(vlen(&left) + vlen(&right) + 1)
-        .max(2);
+    let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
     println!("{left}{}{right}", " ".repeat(pad));
-    let env = r
-        .env
-        .as_deref()
-        .map(|e| format!(" · env {}", short_hash(&short_id(e))))
-        .unwrap_or_default();
+    let env = r.env.as_deref().map(|e| format!(" · env {}", short_hash(&short_id(e)))).unwrap_or_default();
     println!(" {}{}", st.cyan(&r.package_name), st.dim(&env));
     println!();
 
     // why it's marked: deprecation's new id / ranges, origins
     if let Some(n) = r.deprecated["newId"].as_str() {
-        println!(
-            "   {} {}",
-            label("deprecated"),
-            format!("use {} instead", st.bold(n))
-        );
+        println!("   {} {}", label("deprecated"), format!("use {} instead", st.bold(n)));
     }
-    for (what, v) in [
-        ("deprecated", &r.deprecated["range"]),
-        ("removed", &r.removed["range"]),
-    ] {
+    for (what, v) in [("deprecated", &r.deprecated["range"]), ("removed", &r.removed["range"])] {
         if let Some(range) = v.as_str() {
-            println!(
-                "   {} {}",
-                label(what),
-                st.dim(&format!("versions {range}"))
-            );
+            println!("   {} {}", label(what), st.dim(&format!("versions {range}")));
         }
     }
     if let Some(f) = &r.renamed_from {
@@ -124,17 +99,8 @@ fn render(st: &Style, r: &ShowReport, ms: u128) {
     }
 
     // files: the count and main file, then the files (dev files marked with what they're for)
-    let dev_of: std::collections::HashMap<&str, &str> = r
-        .dev_files
-        .iter()
-        .flat_map(|(a, fs)| fs.iter().map(move |f| (f.as_str(), short_aspect(a))))
-        .collect();
-    println!(
-        "   {} {} {}",
-        label("files"),
-        r.files.len(),
-        st.dim(&format!("· main {}", r.main_file))
-    );
+    let dev_of: std::collections::HashMap<&str, &str> = r.dev_files.iter().flat_map(|(a, fs)| fs.iter().map(move |f| (f.as_str(), short_aspect(a)))).collect();
+    println!("   {} {} {}", label("files"), r.files.len(), st.dim(&format!("· main {}", r.main_file)));
     let items: Vec<String> = r
         .files
         .iter()
@@ -149,69 +115,36 @@ fn render(st: &Style, r: &ShowReport, ms: u128) {
     }
 
     // aspects: short names, the env first
-    let mut aspects: Vec<String> = r
-        .aspects
-        .iter()
-        .filter_map(|a| a["id"].as_str())
-        .map(|a| short_hash(&short_id(a)))
-        .collect();
+    let mut aspects: Vec<String> = r.aspects.iter().filter_map(|a| a["id"].as_str()).map(|a| short_hash(&short_id(a))).collect();
     aspects.sort();
     println!("   {} {}", label("aspects"), aspects.len());
-    for line in wrap(
-        &aspects.iter().map(|a| st.dim(a)).collect::<Vec<_>>(),
-        wrap_width,
-    ) {
+    for line in wrap(&aspects.iter().map(|a| st.dim(a)).collect::<Vec<_>>(), wrap_width) {
         println!("{indent}{line}");
     }
 
     // dependencies by lifecycle: packages, then components; name and version aligned
-    for (title, lifecycle) in [
-        ("dependencies", "runtime"),
-        ("dev", "dev"),
-        ("peer", "peer"),
-    ] {
+    for (title, lifecycle) in [("dependencies", "runtime"), ("dev", "dev"), ("peer", "peer")] {
         // (hidden ones aren't shown, like legacy's getDependencies)
-        let mut deps: Vec<&Value> = r
-            .dependencies
-            .iter()
-            .filter(|d| d["lifecycle"].as_str() == Some(lifecycle) && d["hidden"] != true)
-            .collect();
+        let mut deps: Vec<&Value> = r.dependencies.iter().filter(|d| d["lifecycle"].as_str() == Some(lifecycle) && d["hidden"] != true).collect();
         if deps.is_empty() {
             continue;
         }
         deps.sort_by_key(|d| (d["__type"].as_str() == Some("component"), dep_name(d)));
-        let comps = deps
-            .iter()
-            .filter(|d| d["__type"].as_str() == Some("component"))
-            .count();
+        let comps = deps.iter().filter(|d| d["__type"].as_str() == Some("component")).count();
         let pkgs = deps.len() - comps;
         let mut counts = Vec::new();
         if pkgs > 0 {
-            counts.push(format!(
-                "{pkgs} {}",
-                if pkgs == 1 { "package" } else { "packages" }
-            ));
+            counts.push(format!("{pkgs} {}", if pkgs == 1 { "package" } else { "packages" }));
         }
         if comps > 0 {
-            counts.push(format!(
-                "{comps} {}",
-                if comps == 1 {
-                    "component"
-                } else {
-                    "components"
-                }
-            ));
+            counts.push(format!("{comps} {}", if comps == 1 { "component" } else { "components" }));
         }
         println!();
         println!("   {} {}", label(title), st.dim(&counts.join(" · ")));
         let width = deps.iter().map(|d| dep_name(d).len()).max().unwrap_or(0);
         let short_ver = |d: &Value| -> String {
             let v = d["version"].as_str().unwrap_or_default();
-            if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                v[..7].to_string()
-            } else {
-                v.to_string()
-            }
+            if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) { v[..7].to_string() } else { v.to_string() }
         };
         let vwidth = deps.iter().map(|d| short_ver(d).len()).max().unwrap_or(0);
         for d in deps {
@@ -227,16 +160,8 @@ fn render(st: &Style, r: &ShowReport, ms: u128) {
             if let Some(src) = d["source"].as_str().filter(|s| *s != "auto") {
                 notes.push(format!("from {src}"));
             }
-            let painted = if d["__type"].as_str() == Some("component") {
-                st.cyan(&name)
-            } else {
-                name.clone()
-            };
-            let line = format!(
-                "{indent}{painted}{}  {version:<vwidth$}  {}",
-                " ".repeat(width - name.len()),
-                st.dim(&notes.join(" · "))
-            );
+            let painted = if d["__type"].as_str() == Some("component") { st.cyan(&name) } else { name.clone() };
+            let line = format!("{indent}{painted}{}  {version:<vwidth$}  {}", " ".repeat(width - name.len()), st.dim(&notes.join(" · ")));
             println!("{}", line.trim_end());
         }
     }
@@ -245,26 +170,18 @@ fn render(st: &Style, r: &ShowReport, ms: u128) {
 /// `x@<40-char snap hash>` → `x@<7 chars>` (git's short form); tags as they are.
 fn short_hash(id: &str) -> String {
     match id.rsplit_once('@') {
-        Some((base, v)) if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) => {
-            format!("{base}@{}", &v[..7])
-        }
+        Some((base, v)) if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) => format!("{base}@{}", &v[..7]),
         _ => id.to_string(),
     }
 }
 
 fn dep_name(d: &Value) -> String {
-    d["packageName"]
-        .as_str()
-        .or(d["id"].as_str())
-        .unwrap_or_default()
-        .to_string()
+    d["packageName"].as_str().or(d["id"].as_str()).unwrap_or_default().to_string()
 }
 
 /// `teambit.harmony/envs/core-aspect-env@2.1.2` → `envs/core-aspect-env@2.1.2`: the scope is noise here.
 fn short_id(id: &str) -> String {
-    id.split_once('/')
-        .map(|(_, rest)| rest.to_string())
-        .unwrap_or_else(|| id.to_string())
+    id.split_once('/').map(|(_, rest)| rest.to_string()).unwrap_or_else(|| id.to_string())
 }
 
 /// `teambit.defender/tester` → `tester`
@@ -293,21 +210,9 @@ fn wrap(items: &[String], width: usize) -> Vec<String> {
 
 /// Legacy's CLITable: a two-column box table, titles in cyan, grey borders.
 fn classic_table(st: &Style, rows: &[(&'static str, String)]) -> String {
-    let w0 = rows
-        .iter()
-        .map(|(t, _)| t.chars().count())
-        .max()
-        .unwrap_or(0)
-        + 2;
-    let w1 = rows
-        .iter()
-        .flat_map(|(_, c)| c.lines().map(|l| l.chars().count()))
-        .max()
-        .unwrap_or(0)
-        + 2;
-    let line = |l: &str, m: &str, r: &str| {
-        st.dim(&format!("{l}{}{m}{}{r}", "─".repeat(w0), "─".repeat(w1)))
-    };
+    let w0 = rows.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(0) + 2;
+    let w1 = rows.iter().flat_map(|(_, c)| c.lines().map(|l| l.chars().count())).max().unwrap_or(0) + 2;
+    let line = |l: &str, m: &str, r: &str| st.dim(&format!("{l}{}{m}{}{r}", "─".repeat(w0), "─".repeat(w1)));
     let bar = st.dim("│");
     let mut out = String::new();
     out.push_str(&line("┌", "┬", "┐"));

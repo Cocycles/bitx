@@ -73,34 +73,15 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 fn set_default_scope(h: &Helper, scope: &str) {
-    edit_workspace_jsonc(h, |v| {
-        v["teambit.workspace/workspace"]["defaultScope"] = json!(scope)
-    });
+    edit_workspace_jsonc(h, |v| v["teambit.workspace/workspace"]["defaultScope"] = json!(scope));
 }
 
 fn ids(h: &Helper) -> Vec<String> {
-    let mut v: Vec<String> = h
-        .json("list")
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            c["id"]
-                .as_str()
-                .unwrap()
-                .split('@')
-                .next()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
+    let mut v: Vec<String> = h.json("list").as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().split('@').next().unwrap().to_string()).collect();
     v.sort();
     v
 }
@@ -108,17 +89,9 @@ fn ids(h: &Helper) -> Vec<String> {
 /// `showAspectConfig`: the config of `aspect` on `id` - from `show --json`'s extensions, else `.bitmap`'s config.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    let ext = show
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["title"] == "extensions" || s["title"] == "configuration")
-        .map(|s| s["json"].clone());
+    let ext = show.as_array().into_iter().flatten().find(|s| s["title"] == "extensions" || s["title"] == "configuration").map(|s| s["json"].clone());
     if let Some(list) = ext.as_ref().and_then(|e| e.as_array()) {
-        if let Some(e) = list
-            .iter()
-            .find(|e| e["name"] == aspect || e["id"] == aspect || e["extensionId"] == aspect)
-        {
+        if let Some(e) = list.iter().find(|e| e["name"] == aspect || e["id"] == aspect || e["extensionId"] == aspect) {
             return e["config"].clone();
         }
     }
@@ -243,12 +216,7 @@ fn scope_rename_deprecates_the_exported_one() {
 #[test]
 fn scope_rename_renames_the_new_ones() {
     let h = renamed_some_exported();
-    let mut want = vec![
-        "my-scope/comp1".to_string(),
-        "my-scope/comp2".into(),
-        "my-scope/comp3".into(),
-        format!("{R}/comp3"),
-    ];
+    let mut want = vec!["my-scope/comp1".to_string(), "my-scope/comp2".into(), "my-scope/comp3".into(), format!("{R}/comp3")];
     want.sort();
     assert_eq!(ids(&h), want);
 }
@@ -258,12 +226,7 @@ fn scope_rename_renames_the_new_ones() {
 fn scope_rename_leaves_no_issues() {
     let h = renamed_some_exported();
     let s = h.status();
-    assert!(
-        s["componentsWithIssues"]
-            .as_array()
-            .map_or(true, Vec::is_empty),
-        "{s}"
-    );
+    assert!(s["componentsWithIssues"].as_array().map_or(true, Vec::is_empty), "{s}");
 }
 
 /// bit scope rename, some components are exported some are new › bit status should show 3 new components and one
@@ -273,11 +236,7 @@ fn scope_rename_three_new_one_modified() {
     let h = renamed_some_exported();
     let s = h.status();
     assert_eq!(s["newComponents"].as_array().map(Vec::len), Some(3), "{s}");
-    assert_eq!(
-        s["modifiedComponents"].as_array().map(Vec::len),
-        Some(1),
-        "{s}"
-    );
+    assert_eq!(s["modifiedComponents"].as_array().map(Vec::len), Some(1), "{s}");
 }
 
 fn renamed_owner() -> Helper {
@@ -294,23 +253,14 @@ fn renamed_owner() -> Helper {
 #[test]
 fn rename_owner_renames_the_default_scope() {
     let h = renamed_owner();
-    assert_eq!(
-        workspace_jsonc(&h)["teambit.workspace/workspace"]["defaultScope"],
-        "new-org.my-scope"
-    );
+    assert_eq!(workspace_jsonc(&h)["teambit.workspace/workspace"]["defaultScope"], "new-org.my-scope");
 }
 
 /// bit scope rename-owner › should rename the scope of the components
 #[test]
 fn rename_owner_renames_the_components_scopes() {
     let h = renamed_owner();
-    assert_eq!(
-        ids(&h),
-        vec![
-            "new-org.my-scope1/comp1".to_string(),
-            "new-org.my-scope2/comp2".into()
-        ]
-    );
+    assert_eq!(ids(&h), vec!["new-org.my-scope1/comp1".to_string(), "new-org.my-scope2/comp2".into()]);
 }
 
 /// bit scope rename-owner › should delete the old link to node_modules
@@ -333,9 +283,7 @@ fn rename_owner_creates_the_new_links() {
 #[test]
 fn rename_owner_compiles_the_renamed_components() {
     let h = renamed_owner();
-    assert!(h
-        .path("node_modules/@new-org/my-scope1.comp1/dist")
-        .is_dir());
+    assert!(h.path("node_modules/@new-org/my-scope1.comp1/dist").is_dir());
 }
 
 /// bit scope fork when the paths of two components conflicting › should not throw an error about a component is

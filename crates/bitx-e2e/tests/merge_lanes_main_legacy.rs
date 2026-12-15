@@ -41,10 +41,7 @@ fn merging_main_into_a_new_local_lane() {
     populate(&h, 1, "");
     h.bit("snap -m s1");
     let out = sw(&h, &format!("lane merge {R}/main -x"));
-    assert!(
-        !out.contains("unable to switch to \"main\", the lane was not found"),
-        "{out}"
-    );
+    assert!(!out.contains("unable to switch to \"main\", the lane was not found"), "{out}");
 }
 
 /// merge main into a lane when it is locally deleted on the lane › should show a descriptive error explaining why it
@@ -75,10 +72,7 @@ fn merging_main_with_tags_into_a_lane() {
     populate(&h, 1, "version2");
     h.bit("snap -m s1");
     let out = sw(&h, &format!("lane merge {R}/main -x"));
-    assert!(
-        !out.contains("getDivergeData: unable to find Version 0.0.1 of comp1"),
-        "{out}"
-    );
+    assert!(!out.contains("getDivergeData: unable to find Version 0.0.1 of comp1"), "{out}");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -113,16 +107,7 @@ fn mixed() -> Mixed {
     h.bit("tag --unmodified");
     let comp1_head = head(&h, "comp1");
     h.bit("export");
-    Mixed {
-        h,
-        lane_ws,
-        head_comp1_on_lane,
-        comp1_tag2,
-        comp1_tag3,
-        comp1_head,
-        comp2_tag2,
-        comp2_tag3,
-    }
+    Mixed { h, lane_ws, head_comp1_on_lane, comp1_tag2, comp1_tag3, comp1_head, comp2_tag2, comp2_tag3 }
 }
 
 fn mixed_merged(flags: &str) -> Mixed {
@@ -131,6 +116,7 @@ fn mixed_merged(flags: &str) -> Mixed {
     sw(&m.h, &format!("lane merge {R}/main {flags} -x"));
     m
 }
+
 
 /// … › with --exclude-non-lane-comps flag › should not add non-lane components into the lane
 #[test]
@@ -180,28 +166,15 @@ fn without_exclude_the_lane_component_is_updated() {
 #[test]
 fn without_exclude_non_lane_components_move_to_main_head_in_bitmap() {
     let m = mixed_merged("");
-    assert_eq!(
-        m.h.bitmap()["comp2"]["version"],
-        "0.0.4",
-        "{}",
-        m.h.bitmap()
-    );
+    assert_eq!(m.h.bitmap()["comp2"]["version"], "0.0.4", "{}", m.h.bitmap());
 }
 
 /// … › without --exclude-non-lane-comps flag › should update the component files in the filesystem for all of them
 #[test]
 fn without_exclude_all_component_files_are_updated() {
     let m = mixed_merged("");
-    assert!(
-        m.h.read("comp1/index.js").contains("version2"),
-        "{}",
-        m.h.read("comp1/index.js")
-    );
-    assert!(
-        m.h.read("comp2/index.js").contains("version2"),
-        "{}",
-        m.h.read("comp2/index.js")
-    );
+    assert!(m.h.read("comp1/index.js").contains("version2"), "{}", m.h.read("comp1/index.js"));
+    assert!(m.h.read("comp2/index.js").contains("version2"), "{}", m.h.read("comp2/index.js"));
 }
 
 /// … › without --exclude-non-lane-comps flag › should import the head of main
@@ -216,14 +189,8 @@ fn without_exclude_the_head_of_main_is_imported() {
 #[test]
 fn without_exclude_the_main_history_gap_is_not_imported() {
     let m = mixed_merged("");
-    assert!(
-        !has_object(&m.h, &m.comp1_tag2),
-        "0.0.2 of comp1 was fetched"
-    );
-    assert!(
-        !has_object(&m.h, &m.comp1_tag3),
-        "0.0.3 of comp1 was fetched"
-    );
+    assert!(!has_object(&m.h, &m.comp1_tag2), "0.0.2 of comp1 was fetched");
+    assert!(!has_object(&m.h, &m.comp1_tag3), "0.0.3 of comp1 was fetched");
 }
 
 /// … › without --exclude-non-lane-comps flag › should not import the history of workspace components that are not on
@@ -231,14 +198,8 @@ fn without_exclude_the_main_history_gap_is_not_imported() {
 #[test]
 fn without_exclude_non_lane_history_is_not_imported() {
     let m = mixed_merged("");
-    assert!(
-        !has_object(&m.h, &m.comp2_tag2),
-        "0.0.2 of comp2 was fetched"
-    );
-    assert!(
-        !has_object(&m.h, &m.comp2_tag3),
-        "0.0.3 of comp2 was fetched"
-    );
+    assert!(!has_object(&m.h, &m.comp2_tag2), "0.0.2 of comp2 was fetched");
+    assert!(!has_object(&m.h, &m.comp2_tag3), "0.0.3 of comp2 was fetched");
 }
 
 /// … › without --exclude-non-lane-comps flag › should export the lane successfully after the merge
@@ -257,10 +218,7 @@ fn merging_main_into_a_lane_with_nothing_snapped() {
     populate(&h, 1, "");
     h.bit("lane create dev");
     let out = sw(&h, &format!("lane merge {R}/main -x"));
-    assert!(
-        !out.contains("is on the lane but its objects were not found"),
-        "{out}"
-    );
+    assert!(!out.contains("is on the lane but its objects were not found"), "{out}");
 }
 
 fn lane_into_empty_main() -> (Helper, String) {
@@ -305,10 +263,7 @@ fn deps_unset_merged() -> (Helper, Value) {
     h.bit("tag --unmodified -m \"second tag on main\"");
     h.bit("export");
     sw(&h, "switch dev -x");
-    sw(
-        &h,
-        &format!("lane merge {R}/main -x --ignore-config-changes"),
-    );
+    sw(&h, &format!("lane merge {R}/main -x --ignore-config-changes"));
     let head = head_of_lane(&h, &format!("{R}/dev"), "comp1");
     let obj = cat(&h, &format!("comp1@{head}"));
     (h, obj)
@@ -330,13 +285,7 @@ fn deps_unset_merge_updates_the_dependencies_to_main() {
     assert_eq!(obj["dependencies"][0]["id"]["version"], "0.0.2", "{obj}");
     assert_eq!(obj["flattenedDependencies"][0]["version"], "0.0.2", "{obj}");
     let dr = dr_ext(&obj);
-    let comp2 = dr["data"]["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["id"].as_str().unwrap_or_default().contains("comp2"))
-        .cloned()
-        .unwrap_or_else(|| panic!("{dr}"));
+    let comp2 = dr["data"]["dependencies"].as_array().unwrap().iter().find(|d| d["id"].as_str().unwrap_or_default().contains("comp2")).cloned().unwrap_or_else(|| panic!("{dr}"));
     assert_eq!(comp2["version"], "0.0.2", "{comp2}");
 }
 
@@ -344,11 +293,7 @@ fn deps_unset_merge_updates_the_dependencies_to_main() {
 #[test]
 fn deps_unset_merge_keeps_the_package_name() {
     let (_h, obj) = deps_unset_merged();
-    assert_eq!(
-        dr_ext(&obj)["data"]["packageName"],
-        format!("@{R}/comp1"),
-        "{obj}"
-    );
+    assert_eq!(dr_ext(&obj)["data"]["packageName"], format!("@{R}/comp1"), "{obj}");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -375,11 +320,7 @@ fn diverged() -> Diverged {
     h.bit("snap --unmodified -m local");
     h.bit(&format!("import {R}/comp1 --objects"));
     h.bit("merge comp1 --auto-merge-resolve theirs");
-    Diverged {
-        h,
-        gap_snap,
-        remote_head,
-    }
+    Diverged { h, gap_snap, remote_head }
 }
 
 /// … › should generate a snap-merge snap with two parents, the local and the remote
@@ -410,10 +351,7 @@ fn bit_merge_snap_exports() {
 #[test]
 fn bit_merge_log_shows_the_full_history() {
     let d = diverged();
-    let hashes: Vec<String> = log(&d.h, "comp1")
-        .iter()
-        .map(|e| e["hash"].as_str().unwrap().to_string())
-        .collect();
+    let hashes: Vec<String> = log(&d.h, "comp1").iter().map(|e| e["hash"].as_str().unwrap().to_string()).collect();
     assert!(hashes.contains(&d.gap_snap), "{hashes:?}");
     assert!(hashes.contains(&d.remote_head), "{hashes:?}");
 }
@@ -439,10 +377,7 @@ fn new_package_on_main() -> (Helper, String) {
     let lane_ws = snapshot(&h, "lane");
     sw(&h, "switch main -x");
     h.bit("install is-positive@3.1.0");
-    h.write(
-        "comp1/index.js",
-        &format!("const isPositive = require('is-positive');\n{base}"),
-    );
+    h.write("comp1/index.js", &format!("const isPositive = require('is-positive');\n{base}"));
     h.bit("tag");
     h.bit("export");
     restore(&h, &lane_ws);
@@ -457,12 +392,7 @@ fn new_package_on_main_is_installed_and_the_merge_snapped() {
     let (h, out) = new_package_on_main();
     assert!(!out.contains("snap error"), "{out}");
     assert!(!out.contains("missing packages"), "{out}");
-    assert_eq!(
-        status_len(&h, "stagedComponents"),
-        1,
-        "the merge snap: {}",
-        h.status()
-    );
+    assert_eq!(status_len(&h, "stagedComponents"), 1, "the merge snap: {}", h.status());
 }
 
 /// … › should have the new dependency in node_modules
@@ -479,10 +409,7 @@ fn new_package_on_main_is_in_node_modules() {
 fn types_package_added_on_main_is_kept_in_the_merge_snap() {
     let h = Helper::with_remote(R);
     add_fake_npm_package(&h, "foo", "1.0.0");
-    h.write(
-        "comp1/index.ts",
-        "import foo from 'foo';\nexport default foo;\n",
-    );
+    h.write("comp1/index.ts", "import foo from 'foo';\nexport default foo;\n");
     h.bit("add comp1");
     h.bit("tag");
     h.bit("export");

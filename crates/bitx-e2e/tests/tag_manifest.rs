@@ -19,12 +19,7 @@ fn git(h: &Helper, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
@@ -37,22 +32,13 @@ fn pretty(v: &Value) -> String {
 fn npm_workspace(release_tag: bool) -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write(
-        "package.json",
-        &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })),
-    );
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
     h.write("packages/a/package.json", &pretty(&json!({ "name": "a", "version": "1.4.2", "description": "keeps its formatting", "main": "index.ts" })));
     h.write("packages/a/index.ts", "export interface PaymentError { code: string }\nexport function retry(id: string): boolean { return id.length > 0; }\n");
     h.write("packages/b/package.json", &pretty(&json!({ "name": "b", "version": "2.0.0", "main": "index.ts", "dependencies": { "a": "^1.4.2" } })));
-    h.write(
-        "packages/b/index.ts",
-        "import { retry } from 'a';\nexport const b = () => retry('b');\n",
-    );
+    h.write("packages/b/index.ts", "import { retry } from 'a';\nexport const b = () => retry('b');\n");
     h.write("packages/c/package.json", &pretty(&json!({ "name": "c", "version": "2.0.0", "main": "index.ts", "dependencies": { "a": "workspace:*" } })));
-    h.write(
-        "packages/c/index.ts",
-        "import type { PaymentError } from 'a';\nexport const c = (e: PaymentError) => e.code;\n",
-    );
+    h.write("packages/c/index.ts", "import type { PaymentError } from 'a';\nexport const c = (e: PaymentError) => e.code;\n");
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
@@ -69,10 +55,7 @@ fn pj(h: &Helper, dir: &str) -> Value {
 fn lock_version(h: &Helper, dir: &str) -> String {
     let lock = h.read("bit.lock");
     let v: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
-    v["components"][dir]["version"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    v["components"][dir]["version"].as_str().unwrap_or_default().to_string()
 }
 
 #[test]
@@ -92,12 +75,7 @@ fn a_first_tag_continues_the_package_json_version_and_bumps_by_the_api_since_the
     assert_eq!(lock_version(&h, "packages/b"), "2.0.1");
     // only the version changed: the file is as it was written otherwise
     let a = h.read("packages/a/package.json");
-    assert_eq!(
-        a,
-        pretty(
-            &json!({ "name": "a", "version": "2.0.0", "description": "keeps its formatting", "main": "index.ts" })
-        )
-    );
+    assert_eq!(a, pretty(&json!({ "name": "a", "version": "2.0.0", "description": "keeps its formatting", "main": "index.ts" })));
     assert!(out.contains("versions written to"), "{out}");
 }
 
@@ -111,10 +89,7 @@ fn with_api_bump_off_a_tag_without_a_release_type_is_a_patch() {
     let out = h.bit("tag -m retry");
     assert!(out.contains("1.4.2 → 1.4.3"), "{out}");
     assert_eq!(pj(&h, "packages/a")["version"], "1.4.3");
-    h.write(
-        "packages/a/index.ts",
-        "export function retry(id: string): boolean { return id.length > 0; }\n",
-    );
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     let out = h.bit("tag -m retry --major");
     assert!(out.contains("1.4.3 → 2.0.0"), "{out}");
 }
@@ -122,10 +97,7 @@ fn with_api_bump_off_a_tag_without_a_release_type_is_a_patch() {
 #[test]
 fn the_next_tag_bumps_from_the_last_one_and_writes_it_too() {
     let h = npm_workspace(true);
-    h.write(
-        "packages/a/index.ts",
-        "export function retry(id: string): boolean { return id.length > 0; }\n",
-    );
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     h.bit("tag -m first");
     assert_eq!(pj(&h, "packages/a")["version"], "2.0.0");
     // a feature: an export added
@@ -141,10 +113,7 @@ fn the_next_tag_bumps_from_the_last_one_and_writes_it_too() {
 #[test]
 fn without_a_release_tag_the_first_tag_is_a_patch_and_says_why() {
     let h = npm_workspace(false);
-    h.write(
-        "packages/a/index.ts",
-        "export function retry(id: string): boolean { return id.length > 0; }\n",
-    );
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     let out = h.bit("tag -m retry");
     assert!(out.contains("1.4.2 → 1.4.3"), "{out}");
     assert!(out.contains("no release to compare the API with"), "{out}");
@@ -156,16 +125,10 @@ fn without_a_release_tag_the_first_tag_is_a_patch_and_says_why() {
 #[test]
 fn an_explicit_release_type_wins_and_is_written() {
     let h = npm_workspace(false);
-    h.write(
-        "packages/a/index.ts",
-        "export function retry(id: string): boolean { return id.length > 0; }\n",
-    );
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     let out = h.bit("tag a --major -m retry");
     assert!(out.contains("1.4.2 → 2.0.0"), "{out}");
-    assert!(
-        !out.contains("no release to compare"),
-        "a release type was given: {out}"
-    );
+    assert!(!out.contains("no release to compare"), "a release type was given: {out}");
     assert_eq!(pj(&h, "packages/a")["version"], "2.0.0");
     assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^2.0.0");
 }
@@ -176,21 +139,14 @@ fn a_package_without_a_version_stays_without_one() {
     h.write("packages/app/package.json", &pretty(&json!({ "name": "app", "private": true, "main": "index.ts", "dependencies": { "a": "workspace:*" } })));
     h.write("packages/app/index.ts", "export const app = 1;\n");
     h.bit("tag -m app");
-    assert!(
-        pj(&h, "packages/app").get("version").is_none(),
-        "{}",
-        h.read("packages/app/package.json")
-    );
+    assert!(pj(&h, "packages/app").get("version").is_none(), "{}", h.read("packages/app/package.json"));
     assert_eq!(lock_version(&h, "packages/app"), "0.0.1");
 }
 
 #[test]
 fn a_snap_leaves_the_manifests_alone() {
     let h = npm_workspace(true);
-    h.write(
-        "packages/a/index.ts",
-        "export function retry(id: string): boolean { return id.length > 0; }\n",
-    );
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     h.bit("snap -m wip");
     assert_eq!(pj(&h, "packages/a")["version"], "1.4.2");
     assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^1.4.2");
@@ -200,41 +156,23 @@ fn a_snap_leaves_the_manifests_alone() {
 fn cargo_crates_get_their_versions_and_the_requirements_on_them_follow() {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
-    );
-    h.write(
-        "crates/x/Cargo.toml",
-        "[package]\nname = \"x\"\nversion = \"0.3.1\" # the release\nedition = \"2021\"\n",
-    );
-    h.write(
-        "crates/x/src/lib.rs",
-        "pub fn parse(s: &str) -> usize { s.len() }\npub fn old() {}\n",
-    );
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.3.1\" # the release\nedition = \"2021\"\n");
+    h.write("crates/x/src/lib.rs", "pub fn parse(s: &str) -> usize { s.len() }\npub fn old() {}\n");
     h.write("crates/y/Cargo.toml", "[package]\nname = \"y\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nx = { path = \"../x\", version = \"0.3\" }\n");
-    h.write(
-        "crates/y/src/lib.rs",
-        "pub fn y() -> usize { x::parse(\"y\") }\n",
-    );
+    h.write("crates/y/src/lib.rs", "pub fn y() -> usize { x::parse(\"y\") }\n");
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
     git(&h, &["tag", "x-v0.3.1"]);
     // breaking below 1.0: a minor
-    h.write(
-        "crates/x/src/lib.rs",
-        "pub fn parse(s: &str) -> usize { s.len() }\n",
-    );
+    h.write("crates/x/src/lib.rs", "pub fn parse(s: &str) -> usize { s.len() }\n");
     let out = h.bit("tag -m parse");
     assert!(out.contains("0.3.1 → 0.4.0"), "{out}");
     let x = h.read("crates/x/Cargo.toml");
     assert!(x.contains("version = \"0.4.0\" # the release"), "{x}");
     let y = h.read("crates/y/Cargo.toml");
-    assert!(
-        y.contains("x = { path = \"../x\", version = \"0.4\" }"),
-        "{y}"
-    );
+    assert!(y.contains("x = { path = \"../x\", version = \"0.4\" }"), "{y}");
     assert!(y.contains("version = \"1.0.1\""), "{y}");
     assert_eq!(lock_version(&h, "crates/x"), "0.4.0");
 }
@@ -247,14 +185,8 @@ fn tag_after_a_release_elsewhere(api: &str) -> (Helper, Helper, String) {
     let h = Helper::with_remote("acme");
     h.remove(".bitmap");
     let files = |w: &Helper, version: &str, src: &str| {
-        w.write(
-            "package.json",
-            &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })),
-        );
-        w.write(
-            "packages/a/package.json",
-            &pretty(&json!({ "name": "@acme/a", "version": version, "main": "index.ts" })),
-        );
+        w.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+        w.write("packages/a/package.json", &pretty(&json!({ "name": "@acme/a", "version": version, "main": "index.ts" })));
         w.write("packages/a/index.ts", src);
     };
     let v1 = "export function oven(t: number): number { return t; }\nexport const other = 1;\n";
@@ -286,30 +218,17 @@ fn without_a_git_tag_the_api_is_compared_with_the_version_released_to_the_scope(
 
 #[test]
 fn without_a_git_tag_a_removed_export_since_the_scopes_release_is_a_major() {
-    let (_h, ci, out) =
-        tag_after_a_release_elsewhere("export function oven(t: number): number { return t; }\n");
+    let (_h, ci, out) = tag_after_a_release_elsewhere("export function oven(t: number): number { return t; }\n");
     assert!(out.contains("2.3.2 → 3.0.0"), "{out}");
     assert_eq!(pj(&ci, "packages/a")["version"], "3.0.0");
 }
 
 /// The dependency-resolver `packageName` the component's version `version` records in the scope.
 fn recorded_package_name(h: &Helper, id: &str, version: &str) -> String {
-    let hash = h.json(&format!("cat-component {id}"))["versions"][version]
-        .as_str()
-        .unwrap_or_else(|| panic!("no {id}@{version}"))
-        .to_string();
+    let hash = h.json(&format!("cat-component {id}"))["versions"][version].as_str().unwrap_or_else(|| panic!("no {id}@{version}")).to_string();
     let v: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap();
-    let dr = v["extensions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == "teambit.dependencies/dependency-resolver")
-        .cloned()
-        .unwrap();
-    dr["data"]["packageName"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").cloned().unwrap();
+    dr["data"]["packageName"].as_str().unwrap_or_default().to_string()
 }
 
 /// Default scope `acme.pizza`: `oven` named `@pizza/oven` (an owner-less package name, kept as the scope's
@@ -317,23 +236,11 @@ fn recorded_package_name(h: &Helper, id: &str, version: &str) -> String {
 fn pizza_workspace() -> Helper {
     let h = Helper::new_with_scope("acme.pizza");
     h.remove(".bitmap");
-    h.write(
-        "package.json",
-        &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })),
-    );
-    h.write(
-        "packages/oven/package.json",
-        &pretty(&json!({ "name": "@pizza/oven", "version": "1.0.0", "main": "index.ts" })),
-    );
-    h.write(
-        "packages/oven/index.ts",
-        "export const bake = (s: string) => `baked ${s}`;\n",
-    );
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+    h.write("packages/oven/package.json", &pretty(&json!({ "name": "@pizza/oven", "version": "1.0.0", "main": "index.ts" })));
+    h.write("packages/oven/index.ts", "export const bake = (s: string) => `baked ${s}`;\n");
     h.write("packages/menu/package.json", &pretty(&json!({ "name": "@pizza/menu", "version": "1.0.0", "main": "index.ts", "dependencies": { "@pizza/oven": "workspace:^" } })));
-    h.write(
-        "packages/menu/index.ts",
-        "import { bake } from '@pizza/oven';\nexport const menu = () => bake('margherita');\n",
-    );
+    h.write("packages/menu/index.ts", "import { bake } from '@pizza/oven';\nexport const menu = () => bake('margherita');\n");
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
@@ -343,11 +250,7 @@ fn pizza_workspace() -> Helper {
 /// Renames the workspace's packages from `@pizza/<name>` to `@acme/pizza.<name>` (Bit Cloud's names for the same
 /// components), in the package.json files and the import.
 fn rename_to_owned_names(h: &Helper) {
-    for f in [
-        "packages/oven/package.json",
-        "packages/menu/package.json",
-        "packages/menu/index.ts",
-    ] {
+    for f in ["packages/oven/package.json", "packages/menu/package.json", "packages/menu/index.ts"] {
         let renamed = h.read(f).replace("@pizza/", "@acme/pizza.");
         h.write(f, &renamed);
     }
@@ -357,32 +260,17 @@ fn rename_to_owned_names(h: &Helper) {
 fn a_renamed_package_records_its_new_name_and_installs_under_it() {
     let h = pizza_workspace();
     h.bit("tag -m first");
-    assert_eq!(
-        recorded_package_name(&h, "acme.pizza/oven", "1.0.1"),
-        "@pizza/oven"
-    );
+    assert_eq!(recorded_package_name(&h, "acme.pizza/oven", "1.0.1"), "@pizza/oven");
     // renamed and released again: the next version records the new name (legacy computes it on every snap), never
     // the one before it
     rename_to_owned_names(&h);
     h.bit("tag -m renamed");
-    let oven = pj(&h, "packages/oven")["version"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        recorded_package_name(&h, "acme.pizza/oven", &oven),
-        "@acme/pizza.oven"
-    );
+    let oven = pj(&h, "packages/oven")["version"].as_str().unwrap().to_string();
+    assert_eq!(recorded_package_name(&h, "acme.pizza/oven", &oven), "@acme/pizza.oven");
     // installed under it, and what depends on it finds it in the workspace (not in the registry)
     h.bit("install");
-    assert!(
-        h.path("node_modules/@acme/pizza.oven/index.ts").exists(),
-        "not linked under its new name"
-    );
-    assert!(
-        !h.path("node_modules/@pizza/oven").exists(),
-        "still linked under its old name"
-    );
+    assert!(h.path("node_modules/@acme/pizza.oven/index.ts").exists(), "not linked under its new name");
+    assert!(!h.path("node_modules/@pizza/oven").exists(), "still linked under its old name");
 }
 
 #[test]
@@ -391,36 +279,21 @@ fn a_renamed_package_installs_under_its_new_name_before_it_is_tagged_again() {
     h.bit("tag -m first");
     rename_to_owned_names(&h);
     h.bit("install");
-    assert!(
-        h.path("node_modules/@acme/pizza.oven/index.ts").exists(),
-        "not linked under its new name"
-    );
-    assert!(
-        !h.path("node_modules/@pizza").exists(),
-        "still linked under its old name"
-    );
+    assert!(h.path("node_modules/@acme/pizza.oven/index.ts").exists(), "not linked under its new name");
+    assert!(!h.path("node_modules/@pizza").exists(), "still linked under its old name");
 }
 
 #[test]
 fn an_unchanged_subpath_export_is_no_api_change_against_the_released_version() {
     let h = npm_workspace(false);
     h.write("packages/m/package.json", &pretty(&json!({ "name": "m", "version": "1.0.0", "main": "src/index.ts", "exports": { ".": "./src/index.ts", "./menu": "./src/menu.ts" } })));
-    h.write(
-        "packages/m/src/index.ts",
-        "export const pizza = () => 'margherita';\n",
-    );
-    h.write(
-        "packages/m/src/menu.ts",
-        "export function menu(): string[] { return ['margherita']; }\n",
-    );
+    h.write("packages/m/src/index.ts", "export const pizza = () => 'margherita';\n");
+    h.write("packages/m/src/menu.ts", "export function menu(): string[] { return ['margherita']; }\n");
     h.bit("tag m -m first");
     assert_eq!(pj(&h, "packages/m")["version"], "1.0.1");
     // a body change only, twice: patches - the `./menu` entry point was there in the released version too
     for (body, next) in [("'marinara'", "1.0.2"), ("'diavola'", "1.0.3")] {
-        h.write(
-            "packages/m/src/index.ts",
-            &format!("export const pizza = () => {body};\n"),
-        );
+        h.write("packages/m/src/index.ts", &format!("export const pizza = () => {body};\n"));
         let out = h.bit("tag m -m body");
         assert!(!out.contains("entry point added"), "{out}");
         assert_eq!(pj(&h, "packages/m")["version"], next, "{out}");

@@ -44,13 +44,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -59,13 +53,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -76,17 +64,13 @@ fn cat(h: &Helper, id: &str) -> Value {
 
 /// `getHead(id)`.
 fn head(h: &Helper, id: &str) -> String {
-    cat(h, id)["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head for {id}"))
-        .to_string()
+    cat(h, id)["head"].as_str().unwrap_or_else(|| panic!("no head for {id}")).to_string()
 }
 
 /// `catLane(lane)`.
 fn cat_lane(h: &Helper, lane: &str) -> Value {
     let out = h.bit(&format!("cat-lane {lane}"));
-    serde_json::from_str(&out[out.find('{').unwrap()..])
-        .unwrap_or_else(|e| panic!("cat-lane {lane}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("cat-lane {lane}: {e}\n{out}"))
 }
 
 /// `getHeadOfLane(lane, name)`.
@@ -148,10 +132,7 @@ fn auto_snap_during_merge_when_the_snap_is_failing() {
     h.bit("tag --unmodified");
     // this will fail the build
     h.bit("deps set comp1 non-exist-pkg@123.123.123");
-    sw(
-        &h,
-        &format!("lane merge {R}/dev --no-squash --ignore-config-changes --build"),
-    );
+    sw(&h, &format!("lane merge {R}/dev --no-squash --ignore-config-changes --build"));
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2");
 }
 
@@ -218,10 +199,7 @@ fn deleted_on_lane_modified_on_main() -> (Helper, PathBuf) {
 #[test]
 fn deleted_on_lane_modified_on_main_merge_lane_to_main() {
     let (h, _) = deleted_on_lane_modified_on_main();
-    sw(
-        &h,
-        &format!("lane merge {R}/dev --no-squash --no-auto-snap -x"),
-    );
+    sw(&h, &format!("lane merge {R}/dev --no-squash --no-auto-snap -x"));
     assert!(h.path(CONFLICTED).is_file());
 }
 
@@ -323,11 +301,7 @@ fn merge_introduces_a_new_component_to_a_lane() {
     sw(&h, &format!("lane merge {R}/lane-b -x"));
     sw(&h, "export");
     let lane = h.json(&format!("lane show {R}/lane-a --remote"));
-    let comps = if lane["components"].is_array() {
-        lane["components"].clone()
-    } else {
-        lane[0]["components"].clone()
-    };
+    let comps = if lane["components"].is_array() { lane["components"].clone() } else { lane[0]["components"].clone() };
     assert_eq!(len(&comps), 2, "{lane}");
 }
 
@@ -344,16 +318,11 @@ fn connect_bare(scope_dir: &PathBuf, name: &str, dir: &PathBuf) {
 /// `workspaceJsonc.addDefaultScope(scope)`.
 fn set_default_scope(h: &Helper, scope: &str) {
     let text = h.read("workspace.jsonc");
-    let i = text
-        .find("\"defaultScope\"")
-        .expect("defaultScope in workspace.jsonc");
+    let i = text.find("\"defaultScope\"").expect("defaultScope in workspace.jsonc");
     let start = i + text[i..].find(':').unwrap() + 1;
     let q1 = start + text[start..].find('"').unwrap();
     let q2 = q1 + 1 + text[q1 + 1..].find('"').unwrap();
-    h.write(
-        "workspace.jsonc",
-        &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]),
-    );
+    h.write("workspace.jsonc", &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]));
 }
 
 /// merge lanes - edge cases › merge from main when on a forked-new-lane from another scope › should not throw
@@ -414,12 +383,7 @@ fn merge_an_out_of_date_component_from_another_lane() {
     w.bit("lane create lane-b");
     sw(&w, &format!("lane merge {R}/lane-a -x"));
     w.bit(&format!("import {R}/comp1 --all-history --objects"));
-    assert_eq!(
-        len(&w.status()["mergePendingComponents"]),
-        0,
-        "{}",
-        w.status()
-    );
+    assert_eq!(len(&w.status()["mergePendingComponents"]), 0, "{}", w.status());
 }
 
 // ---------------------------------------------------------------- --squash from one lane to another
@@ -451,11 +415,7 @@ fn merge_lane_to_lane_with_squash() {
     assert!(v.get("squashed").is_some(), "{v}");
     assert_eq!(v["squashed"]["laneId"]["name"], "lane-b", "{v}");
     assert_eq!(len(&v["squashed"]["previousParents"]), 1, "{v}");
-    assert_eq!(
-        v["squashed"]["previousParents"][0],
-        previous_snap_lane_b.as_str(),
-        "{v}"
-    );
+    assert_eq!(v["squashed"]["previousParents"][0], previous_snap_lane_b.as_str(), "{v}");
 }
 
 // ---------------------------------------------------------------- --squash lane to lane when it has history in main
@@ -486,11 +446,7 @@ fn merge_lane_to_lane_with_squash_with_history_in_main() {
     assert_eq!(v["parents"][0], main_head.as_str(), "{v}");
     assert_eq!(v["squashed"]["laneId"]["name"], "lane-a", "{v}");
     assert_eq!(len(&v["squashed"]["previousParents"]), 1, "{v}");
-    assert_eq!(
-        v["squashed"]["previousParents"][0],
-        previous_snap_lane_a.as_str(),
-        "{v}"
-    );
+    assert_eq!(v["squashed"]["previousParents"][0], previous_snap_lane_a.as_str(), "{v}");
 }
 
 // ---------------------------------------------------------------- file deleted on the other lane, exists current + base
@@ -527,9 +483,6 @@ fn deleted_on_other_lane_diverged() {
     restore(&h, &before);
     h.bit("tag --unmodified");
     sw(&h, "export");
-    sw(
-        &h,
-        &format!("lane merge {R}/lane-a -x --no-auto-snap --no-squash"),
-    );
+    sw(&h, &format!("lane merge {R}/lane-a -x --no-auto-snap --no-squash"));
     assert!(!h.path("comp1/foo.js").exists());
 }

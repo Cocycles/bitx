@@ -14,8 +14,8 @@
 //! - `bit switch <lane> --get-all`: kept as written (bitx accepts `--get-all`).
 //! - `bit fetch --lanes` before reading a lane's tip: `lane fetch` (see `lane_tip_file` in common/ci_sync.rs).
 
-use crate::ci_sync;
 use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;
@@ -31,19 +31,11 @@ fn assert_fails(r: &Res, what: &str) {
 }
 
 fn has(r: &Res, needle: &str) {
-    assert!(
-        r.output.contains(needle),
-        "expected {needle:?} in the output:\n{}",
-        r.output
-    );
+    assert!(r.output.contains(needle), "expected {needle:?} in the output:\n{}", r.output);
 }
 
 fn lacks(r: &Res, needle: &str) {
-    assert!(
-        !r.output.contains(needle),
-        "unexpected {needle:?} in the output:\n{}",
-        r.output
-    );
+    assert!(!r.output.contains(needle), "unexpected {needle:?} in the output:\n{}", r.output);
 }
 
 /// A plain git-native branch `branch` off the current checkout with comp1 at `marker`, pushed with upstream.
@@ -71,12 +63,7 @@ struct Ownership {
 fn ownership_fixture() -> Ownership {
     let c = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
     let db = c.default_branch.clone();
-    c.create_lane_with_snap(
-        OWN_LANE,
-        &[("comp1/index.js", &comp1_src("own-lane-snap"))],
-        "own lane snap",
-        "",
-    );
+    c.create_lane_with_snap(OWN_LANE, &[("comp1/index.js", &comp1_src("own-lane-snap"))], "own lane snap", "");
     // Give the lane a real branch with a real sync commit of its own, before anything else happens.
     c.seed_sync(OWN_LANE);
 
@@ -91,20 +78,14 @@ fn ownership_fixture() -> Ownership {
 
     // The developer branch is cut from THAT tip, so it inherits the trailer.
     c.sh(&format!("git checkout -b {PLAIN_BRANCH}"));
-    c.h.write(
-        "docs/plan.md",
-        "unmerged developer work that must not be destroyed\n",
-    );
+    c.h.write("docs/plan.md", "unmerged developer work that must not be destroyed\n");
     c.sh("git add -A");
     c.sh("git commit -m \"docs: unmerged developer work\"");
     c.sh(&format!("git push origin {PLAIN_BRANCH}"));
     let plain_branch_sha = c.sh("git rev-parse HEAD").trim().to_string();
     c.sh(&format!("git checkout -f {db}"));
     c.git_fetch();
-    Ownership {
-        c,
-        plain_branch_sha,
-    }
+    Ownership { c, plain_branch_sha }
 }
 
 /// put `origin/<defaultBranch>` ancestrally ahead of the lane branch without changing its content
@@ -124,28 +105,16 @@ fn ownership_1(x: &Ownership) {
     let c = &x.c;
     let r = c.sync_run("--all");
     assert_ok(&r, "bit ci sync");
-    has(
-        &r,
-        &format!("{PLAIN_BRANCH} -> noop (branch maps to no lane and has no sync history"),
-    );
-    assert!(
-        c.remote_branch_exists(PLAIN_BRANCH),
-        "origin/{PLAIN_BRANCH} must still exist"
-    );
+    has(&r, &format!("{PLAIN_BRANCH} -> noop (branch maps to no lane and has no sync history"));
+    assert!(c.remote_branch_exists(PLAIN_BRANCH), "origin/{PLAIN_BRANCH} must still exist");
     assert_eq!(c.branch_tip_sha(PLAIN_BRANCH), x.plain_branch_sha);
-    assert!(c
-        .file_on_branch(PLAIN_BRANCH, "docs/plan.md")
-        .contains("must not be destroyed"));
+    assert!(c.file_on_branch(PLAIN_BRANCH, "docs/plan.md").contains("must not be destroyed"));
     // non-vacuous: the branch really does carry the inherited trailer it is ignored despite
-    let log = c.sh(&format!(
-        "git log origin/{PLAIN_BRANCH} --first-parent --format=%B"
-    ));
+    let log = c.sh(&format!("git log origin/{PLAIN_BRANCH} --first-parent --format=%B"));
     assert!(log.contains("Bit-Lane-Head:"), "{log}");
     assert!(log.contains(&format!("sync lane {R}/other-lane")), "{log}");
     // the structural evidence that decides it: its `.bitmap` points at no lane
-    assert!(!c
-        .file_on_branch(PLAIN_BRANCH, ".bitmap")
-        .contains("_bit_lane"));
+    assert!(!c.file_on_branch(PLAIN_BRANCH, ".bitmap").contains("_bit_lane"));
     let rerun = c.sync_run("--all");
     assert_ok(&rerun, "bit ci sync");
     has(&rerun, &format!("{PLAIN_BRANCH} -> noop"));
@@ -159,32 +128,18 @@ fn ownership_2(x: &Ownership) {
     // 1. the sync commit lands in the default branch (the PR was merged) ...
     merge_lane_branch_into_default(c, OWN_LANE);
     // 2. ... and then work continues on the branch, so the tip is ahead of the default branch again.
-    c.branch_side_commit(
-        OWN_LANE,
-        &c.default_branch,
-        "comp2/index.js",
-        &comp2_src("after-the-merge"),
-        "feat: more work",
-    );
+    c.branch_side_commit(OWN_LANE, &c.default_branch, "comp2/index.js", &comp2_src("after-the-merge"), "feat: more work");
     c.git_fetch();
     let tip_before = c.branch_tip_sha(OWN_LANE);
     // 3. the lane is retired on bit.cloud.
     remove_remote_lane(&c.h, OWN_LANE, "--force");
     let r = c.sync_run("--all");
     assert_ok(&r, "bit ci sync");
-    has(
-        &r,
-        "lane removed remotely but branch carries unmerged commits; keeping branch",
-    );
+    has(&r, "lane removed remotely but branch carries unmerged commits; keeping branch");
     has(&r, &format!("branch {OWN_LANE} kept"));
-    assert!(
-        c.remote_branch_exists(OWN_LANE),
-        "origin/{OWN_LANE} must survive — its commits exist nowhere else"
-    );
+    assert!(c.remote_branch_exists(OWN_LANE), "origin/{OWN_LANE} must survive — its commits exist nowhere else");
     assert_eq!(c.branch_tip_sha(OWN_LANE), tip_before);
-    assert!(c
-        .file_on_branch(OWN_LANE, "comp2/index.js")
-        .contains("after-the-merge"));
+    assert!(c.file_on_branch(OWN_LANE, "comp2/index.js").contains("after-the-merge"));
 }
 
 /// it: own-merged (fully merged into the default branch): should close the PR and delete the branch. Also the
@@ -234,12 +189,7 @@ fn race_a_branch_advancing_before_the_delete_lands_is_kept_with_the_racing_commi
     const LANE: &str = "race-lane";
     let c = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
     let db = c.default_branch.clone();
-    c.create_lane_with_snap(
-        LANE,
-        &[("comp1/index.js", &comp1_src("race-lane-snap"))],
-        "race lane snap",
-        "",
-    );
+    c.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("race-lane-snap"))], "race lane snap", "");
     c.seed_sync(LANE);
     // own-merged, so the plan really is a delete: `-s ours` records the merge without moving the tree.
     c.git_fetch();
@@ -254,10 +204,7 @@ fn race_a_branch_advancing_before_the_delete_lands_is_kept_with_the_racing_commi
     // Runs while the delete push is in flight — after the command re-read the tip, before it lands.
     let hook = arm_pre_push_hook(
         &c.h,
-        &format!(
-            "git --git-dir='{}' update-ref refs/heads/{LANE} {raced_to}",
-            shell_path(&c.bare_repo_path)
-        ),
+        &format!("git --git-dir='{}' update-ref refs/heads/{LANE} {raced_to}", shell_path(&c.bare_repo_path)),
     );
     let r = c.sync_run("--all");
     let (exists, tip) = (c.remote_branch_exists(LANE), c.branch_tip_sha(LANE));
@@ -285,12 +232,7 @@ struct Adopt {
 fn adopt_fixture() -> Adopt {
     let c = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
     // A plain git-native branch — no bit lane involved yet.
-    push_feature_branch(
-        &c,
-        ADOPT_BRANCH,
-        "adopt-feature-v1",
-        "feat: adopt-feature work",
-    );
+    push_feature_branch(&c, ADOPT_BRANCH, "adopt-feature-v1", "feat: adopt-feature work");
     // Creates the cloud lane from this branch's content without committing the pointer back to it.
     c.sh("bit ci pr --keep-lane --message \"adopt via keep-lane\"");
     c.sh(&format!("git checkout -f {}", c.default_branch));
@@ -316,9 +258,7 @@ fn adopt_2(x: &Adopt) {
     let bitmap_at_tip = c.file_on_branch(ADOPT_BRANCH, ".bitmap");
     assert!(bitmap_at_tip.contains("\"_bit_lane\""), "{bitmap_at_tip}");
     // Not just the branch's pointer — the LANE itself carries the adopted content.
-    assert!(c
-        .lane_tip_file(&x.dev, "comp1/index.js")
-        .contains("adopt-feature-v1"));
+    assert!(c.lane_tip_file(&x.dev, "comp1/index.js").contains("adopt-feature-v1"));
 }
 
 /// it: a second run sees the pair as converged and does nothing further
@@ -365,12 +305,7 @@ struct Conflict {
 
 fn conflict_fixture() -> Conflict {
     let c = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-    push_feature_branch(
-        &c,
-        CONFLICT_BRANCH,
-        "adopt-conflict-v1",
-        "feat: adopt-conflict work",
-    );
+    push_feature_branch(&c, CONFLICT_BRANCH, "adopt-conflict-v1", "feat: adopt-conflict work");
     // Creates the cloud lane from the branch's v1 content, same as the adoption block.
     c.sh("bit ci pr --keep-lane --message \"adopt via keep-lane\"");
     // A second commit lands without another `ci pr` run: the lane holds v1, the branch v2.
@@ -381,16 +316,9 @@ fn conflict_fixture() -> Conflict {
     c.sh(&format!("git checkout -f {}", c.default_branch));
 
     let dev = c.clone_workspace();
-    c.sh_in(
-        &dev.ws,
-        &format!("bit switch {R}/{CONFLICT_BRANCH} --get-all"),
-    );
+    c.sh_in(&dev.ws, &format!("bit switch {R}/{CONFLICT_BRANCH} --get-all"));
     let lane_fingerprint_before_run = c.remote_lane_fingerprint(CONFLICT_BRANCH);
-    Conflict {
-        c,
-        dev,
-        lane_fingerprint_before_run,
-    }
+    Conflict { c, dev, lane_fingerprint_before_run }
 }
 
 /// it: halts instead of adopting, and leaves the lane content untouched
@@ -402,13 +330,8 @@ fn conflict_1(x: &Conflict) {
     has(&r, "cannot tell which side is newer");
     has(&r, "adopting would change");
     // Nothing was exported: the lane's content is exactly what it was before this run.
-    assert_eq!(
-        c.remote_lane_fingerprint(CONFLICT_BRANCH),
-        x.lane_fingerprint_before_run
-    );
-    assert!(c
-        .lane_tip_file(&x.dev, "comp1/index.js")
-        .contains("adopt-conflict-v1"));
+    assert_eq!(c.remote_lane_fingerprint(CONFLICT_BRANCH), x.lane_fingerprint_before_run);
+    assert!(c.lane_tip_file(&x.dev, "comp1/index.js").contains("adopt-conflict-v1"));
 }
 
 /// it: leaves the local scope byte-clean — a repeat halt attempt creates no additional objects (a snap-based probe
@@ -419,11 +342,7 @@ fn conflict_2(x: &Conflict) {
     let r = c.sync_run(CONFLICT_BRANCH);
     assert_fails(&r, "bit ci sync");
     has(&r, "HALTED");
-    assert_eq!(
-        c.scope_object_count(),
-        after_first_halt,
-        "a residue-free halt must not grow the local scope on a repeat attempt"
-    );
+    assert_eq!(c.scope_object_count(), after_first_halt, "a residue-free halt must not grow the local scope on a repeat attempt");
 }
 
 const CONFLICT_CELLS: [fn(&Conflict); 2] = [conflict_1, conflict_2];
@@ -462,12 +381,7 @@ fn blast_fixture() -> SyncCase {
     c.sh(&format!("git checkout -f {}", c.default_branch));
 
     // The healthy lane: created and moved independently — an ordinary import-lane target.
-    c.create_lane_with_snap(
-        HEALTHY_LANE,
-        &[("comp2/index.js", &comp2_src("healthy-v1"))],
-        "healthy v1",
-        "",
-    );
+    c.create_lane_with_snap(HEALTHY_LANE, &[("comp2/index.js", &comp2_src("healthy-v1"))], "healthy v1", "");
     c
 }
 
@@ -478,9 +392,7 @@ fn blast_1(c: &SyncCase) {
     has(&r, &format!("HALTED {HALTING_LANE}"));
     has(&r, "adopting would change");
     has(&r, &format!("{HEALTHY_LANE} -> import-lane"));
-    assert!(c
-        .file_on_branch(HEALTHY_LANE, "comp2/index.js")
-        .contains("healthy-v1"));
+    assert!(c.file_on_branch(HEALTHY_LANE, "comp2/index.js").contains("healthy-v1"));
 }
 
 /// it: a follow-up targeted run confirms the healthy lane converged cleanly — no residue tripped it

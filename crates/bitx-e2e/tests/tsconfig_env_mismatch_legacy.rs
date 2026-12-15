@@ -95,18 +95,10 @@ export function getTheme(mode: ThemeMode): ThemeSchema {
 /// The `component with permissive tsconfig imported by env with strict tsconfig` fixture.
 fn mismatch() -> Helper {
     let h = Helper::with_remote(R);
-    h.bit(
-        "install @teambit/typescript.typescript-compiler@3.0.0 @teambit/compiler @teambit/builder",
-    );
-    for (dir, class, strict) in [
-        ("permissive-env", "PermissiveEnv", false),
-        ("strict-env", "StrictEnv", true),
-    ] {
+    h.bit("install @teambit/typescript.typescript-compiler@3.0.0 @teambit/compiler @teambit/builder");
+    for (dir, class, strict) in [("permissive-env", "PermissiveEnv", false), ("strict-env", "StrictEnv", true)] {
         h.write(&format!("{dir}/{dir}.bit-env.ts"), &env_code(class, dir));
-        h.write(
-            &format!("{dir}/index.ts"),
-            &format!("export {{ {class} }} from './{dir}.bit-env';"),
-        );
+        h.write(&format!("{dir}/index.ts"), &format!("export {{ {class} }} from './{dir}.bit-env';"));
         h.write(&format!("{dir}/config/tsconfig.json"), &tsconfig(strict));
         h.bit(&format!("add {dir}"));
         h.bit(&format!("envs set {dir} teambit.envs/env"));

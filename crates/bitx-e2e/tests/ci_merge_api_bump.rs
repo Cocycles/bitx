@@ -25,18 +25,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 const TOOLTIP: &str = "export interface TooltipProps { placement?: 'top' | 'right' | 'bottom' | 'left'; content?: string }\n";
-const TOOLTIP_NARROWED: &str =
-    "export interface TooltipProps { placement?: 'top' | 'right' | 'bottom'; content?: string }\n";
+const TOOLTIP_NARROWED: &str = "export interface TooltipProps { placement?: 'top' | 'right' | 'bottom'; content?: string }\n";
 
 /// A merged pull request narrowing the tooltip (the button's props name the tooltip's), merged into main, then
 /// `ci merge` in a GitHub job for that pull request's merge.
@@ -59,10 +53,7 @@ fn ci_merge_after_a_pull_request_bumps_by_the_api_since_the_last_versions() {
     h.bit("export");
     // the workspace in git, main pushed to a bare origin
     let bare = h.root.join("origin.git");
-    git(
-        &h.root,
-        &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
-    );
+    git(&h.root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
     git(&h.ws, &["init", "-q", "-b", "main"]);
     git(&h.ws, &["remote", "add", "origin", bare.to_str().unwrap()]);
     h.write(".gitignore", "node_modules/\n.bit/\n");
@@ -75,49 +66,18 @@ fn ci_merge_after_a_pull_request_bumps_by_the_api_since_the_last_versions() {
     git(&h.ws, &["commit", "-q", "-am", "narrow the tooltip"]);
     let head = git(&h.ws, &["rev-parse", "HEAD"]);
     git(&h.ws, &["checkout", "-q", "main"]);
-    git(
-        &h.ws,
-        &[
-            "merge",
-            "-q",
-            "--no-ff",
-            "-m",
-            "Merge pull request #7 from acme/feature/narrow",
-            "feature/narrow",
-        ],
-    );
+    git(&h.ws, &["merge", "-q", "--no-ff", "-m", "Merge pull request #7 from acme/feature/narrow", "feature/narrow"]);
     git(&h.ws, &["push", "-q", "origin", "main"]);
     let sha = git(&h.ws, &["rev-parse", "HEAD"]);
     let event = h.root.join("event.json");
     std::fs::write(&event, serde_json::json!({ "pull_request": { "number": 7, "merged": true, "head": { "ref": "feature/narrow", "sha": head }, "base": { "ref": "main" } } }).to_string()).unwrap();
     let out = h.run_with(
         "ci merge --skip-push",
-        &[
-            ("GITHUB_REPOSITORY", "acme/shop"),
-            ("GITHUB_EVENT_NAME", "pull_request"),
-            ("GITHUB_EVENT_PATH", event.to_str().unwrap()),
-            ("GITHUB_SHA", &sha),
-            ("GITHUB_SERVER_URL", "https://github.com"),
-            ("GITHUB_TOKEN", ""),
-        ],
+        &[("GITHUB_REPOSITORY", "acme/shop"), ("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_EVENT_PATH", event.to_str().unwrap()), ("GITHUB_SHA", &sha), ("GITHUB_SERVER_URL", "https://github.com"), ("GITHUB_TOKEN", "")],
     );
     assert!(out.ok, "{}", out.out);
     let b = h.bitmap();
-    assert_eq!(
-        b["tooltip"]["version"].as_str().unwrap_or_default(),
-        "2.0.0",
-        "breaking since its last version: {}",
-        out.out
-    );
-    assert_eq!(
-        b["button"]["version"].as_str().unwrap_or_default(),
-        "2.0.0",
-        "narrowed through the tooltip: {}",
-        out.out
-    );
-    assert!(
-        out.out.contains("API changed through its dependencies"),
-        "{}",
-        out.out
-    );
+    assert_eq!(b["tooltip"]["version"].as_str().unwrap_or_default(), "2.0.0", "breaking since its last version: {}", out.out);
+    assert_eq!(b["button"]["version"].as_str().unwrap_or_default(), "2.0.0", "narrowed through the tooltip: {}", out.out);
+    assert!(out.out.contains("API changed through its dependencies"), "{}", out.out);
 }

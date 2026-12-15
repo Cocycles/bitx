@@ -35,12 +35,7 @@ pub struct StatCache {
 
 impl StatCache {
     pub fn disabled() -> Self {
-        Self {
-            path: None,
-            written_ns: 0,
-            entries: Mutex::new(HashMap::new()),
-            dirty: Mutex::new(false),
-        }
+        Self { path: None, written_ns: 0, entries: Mutex::new(HashMap::new()), dirty: Mutex::new(false) }
     }
 
     pub fn load(path: PathBuf) -> Self {
@@ -55,34 +50,17 @@ impl StatCache {
                 written_ns = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
                 for line in lines {
                     let mut p = line.splitn(6, '\t');
-                    let (Some(m), Some(c), Some(sz), Some(ino), Some(h), Some(key)) =
-                        (p.next(), p.next(), p.next(), p.next(), p.next(), p.next())
+                    let (Some(m), Some(c), Some(sz), Some(ino), Some(h), Some(key)) = (p.next(), p.next(), p.next(), p.next(), p.next(), p.next())
                     else {
                         continue;
                     };
-                    if let (Ok(mtime_ns), Ok(ctime_ns), Ok(size), Ok(ino)) =
-                        (m.parse(), c.parse(), sz.parse(), ino.parse())
-                    {
-                        entries.insert(
-                            key.to_string(),
-                            Entry {
-                                mtime_ns,
-                                ctime_ns,
-                                size,
-                                ino,
-                                hash: h.to_string(),
-                            },
-                        );
+                    if let (Ok(mtime_ns), Ok(ctime_ns), Ok(size), Ok(ino)) = (m.parse(), c.parse(), sz.parse(), ino.parse()) {
+                        entries.insert(key.to_string(), Entry { mtime_ns, ctime_ns, size, ino, hash: h.to_string() });
                     }
                 }
             }
         }
-        Self {
-            path: Some(path),
-            written_ns,
-            entries: Mutex::new(entries),
-            dirty: Mutex::new(false),
-        }
+        Self { path: Some(path), written_ns, entries: Mutex::new(entries), dirty: Mutex::new(false) }
     }
 
     /// Bit file hash of `abs`, keyed by its workspace-relative path.
@@ -96,24 +74,12 @@ impl StatCache {
             .unwrap_or(0);
         let (size, ino, ctime_ns) = (meta.len(), file_id(&meta), ctime_ns(&meta));
         if let Some(e) = self.entries.lock().unwrap().get(key) {
-            if e.mtime_ns == mtime_ns
-                && e.ctime_ns == ctime_ns
-                && e.size == size
-                && e.ino == ino
-                && mtime_ns < self.written_ns
-                && ctime_ns < self.written_ns
-            {
+            if e.mtime_ns == mtime_ns && e.ctime_ns == ctime_ns && e.size == size && e.ino == ino && mtime_ns < self.written_ns && ctime_ns < self.written_ns {
                 return Ok(e.hash.clone());
             }
         }
         let hash = file_hash(abs)?;
-        let entry = Entry {
-            mtime_ns,
-            ctime_ns,
-            size,
-            ino,
-            hash: hash.clone(),
-        };
+        let entry = Entry { mtime_ns, ctime_ns, size, ino, hash: hash.clone() };
         let mut entries = self.entries.lock().unwrap();
         if entries.get(key) != Some(&entry) {
             entries.insert(key.to_string(), entry);
@@ -123,9 +89,7 @@ impl StatCache {
     }
 
     pub fn save(&self) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
+        let Some(path) = &self.path else { return Ok(()) };
         if crate::read_only::on() {
             return Ok(());
         }
@@ -140,10 +104,7 @@ impl StatCache {
         out.push_str(&now.to_string());
         out.push('\n');
         for (k, e) in entries.iter() {
-            out.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
-                e.mtime_ns, e.ctime_ns, e.size, e.ino, e.hash, k
-            ));
+            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.mtime_ns, e.ctime_ns, e.size, e.ino, e.hash, k));
         }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -180,20 +141,9 @@ pub fn no_cache() -> bool {
 pub fn build_stamp() -> &'static str {
     static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     STAMP.get_or_init(|| {
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| fs::metadata(p).ok());
-        let mtime = exe
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!(
-            "{}-{}-{mtime}",
-            env!("CARGO_PKG_VERSION"),
-            exe.map(|m| m.len()).unwrap_or(0)
-        )
+        let exe = std::env::current_exe().ok().and_then(|p| fs::metadata(p).ok());
+        let mtime = exe.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{}-{mtime}", env!("CARGO_PKG_VERSION"), exe.map(|m| m.len()).unwrap_or(0))
     })
 }
 

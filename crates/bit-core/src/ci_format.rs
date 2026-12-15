@@ -21,8 +21,8 @@
 //! Tests' structured channel on GitLab, Jenkins and CircleCI is JUnit: `bitx test --junit <file>` (the build's
 //! tester task doesn't write one). Bitbucket gets no report file: its Code Insights take reports through its API only.
 
-use crate::platform::Canonical;
 use std::io::Write;
+use crate::platform::Canonical;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -83,9 +83,7 @@ impl Provider {
             Provider::Azure => Format::Azure,
             Provider::TeamCity => Format::TeamCity,
             Provider::Buildkite => Format::Buildkite,
-            Provider::Bitbucket | Provider::CircleCi | Provider::Jenkins | Provider::Generic => {
-                Format::Plain
-            }
+            Provider::Bitbucket | Provider::CircleCi | Provider::Jenkins | Provider::Generic => Format::Plain,
         }
     }
 }
@@ -142,20 +140,10 @@ pub fn detect_from(var: impl Fn(&str) -> Option<String>, terminal: bool) -> Opti
         None
     };
     if let Some(format) = var("BITX_CI_FORMAT").as_deref().and_then(Format::parse) {
-        let provider = provider
-            .filter(|p| p.format() == format)
-            .unwrap_or(format.provider());
-        return Some(Ci {
-            provider,
-            format,
-            forced: true,
-        });
+        let provider = provider.filter(|p| p.format() == format).unwrap_or(format.provider());
+        return Some(Ci { provider, format, forced: true });
     }
-    provider.map(|provider| Ci {
-        provider,
-        format: provider.format(),
-        forced: false,
-    })
+    provider.map(|provider| Ci { provider, format: provider.format(), forced: false })
 }
 
 /// The CI this process runs in (None: a developer's terminal), detected once.
@@ -185,10 +173,7 @@ pub fn ansi() -> bool {
     if let Ok(v) = std::env::var("FORCE_COLOR") {
         return !matches!(v.as_str(), "0" | "false");
     }
-    matches!(
-        format(),
-        Some(Format::GitHub | Format::GitLab | Format::Azure | Format::Buildkite)
-    )
+    matches!(format(), Some(Format::GitHub | Format::GitLab | Format::Azure | Format::Buildkite))
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -223,10 +208,7 @@ struct State {
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-    STATE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// One line of CI output, on stdout (stderr after [`to_stderr`]): the markers and the lines they enclose share a
@@ -274,21 +256,13 @@ fn open_group(title: &str, timed: bool) {
     let name = format!("bitx_{}_{}", s.groups, slug(title));
     let out = match f {
         Format::GitHub => format!("::group::{}", gh_data(title)),
-        Format::GitLab => format!(
-            "\x1b[0Ksection_start:{}:{name}[collapsed=true]\r\x1b[0K{title}",
-            epoch()
-        ),
+        Format::GitLab => format!("\x1b[0Ksection_start:{}:{name}[collapsed=true]\r\x1b[0K{title}", epoch()),
         Format::Azure => format!("##[group]{}", one_line(title)),
         Format::TeamCity => format!("##teamcity[blockOpened name='{}']", tc(title)),
         Format::Buildkite => format!("--- {}", one_line(title)),
         Format::Plain => format!("==> {}", one_line(title)),
     };
-    s.group = Some(Open {
-        title: title.to_string(),
-        name,
-        started: Instant::now(),
-        timed,
-    });
+    s.group = Some(Open { title: title.to_string(), name, started: Instant::now(), timed });
     let to_stderr = s.stderr;
     drop(s);
     write_line(to_stderr, &out);
@@ -306,18 +280,12 @@ fn close(s: &mut State, f: Format) {
     let took = duration(g.started.elapsed());
     let out = match f {
         Format::GitHub => Some("::endgroup::".to_string()),
-        Format::GitLab => Some(format!(
-            "\x1b[0Ksection_end:{}:{}\r\x1b[0K",
-            epoch(),
-            g.name
-        )),
+        Format::GitLab => Some(format!("\x1b[0Ksection_end:{}:{}\r\x1b[0K", epoch(), g.name)),
         Format::Azure => Some("##[endgroup]".to_string()),
         Format::TeamCity => Some(format!("##teamcity[blockClosed name='{}']", tc(&g.title))),
         // (a Buildkite group runs to the next header)
         Format::Buildkite => None,
-        Format::Plain => g
-            .timed
-            .then(|| format!("==> {} · {took}", one_line(&g.title))),
+        Format::Plain => g.timed.then(|| format!("==> {} · {took}", one_line(&g.title))),
     };
     if let Some(out) = out {
         write_line(s.stderr, &out);
@@ -393,11 +361,7 @@ impl Annotation {
     /// The plain form: `path:line:col: error CODE: message`, or `error: title: message` without a file.
     pub fn plain(&self) -> String {
         let msg = first_lines(&self.message, 1);
-        let code = self
-            .code
-            .as_deref()
-            .map(|c| format!(" {c}"))
-            .unwrap_or_default();
+        let code = self.code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
         match &self.file {
             Some(f) => {
                 let mut at = f.clone();
@@ -414,10 +378,7 @@ impl Annotation {
     }
 
     fn key(&self) -> String {
-        format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{}",
-            self.level, self.file, self.line, self.col, self.code, self.message
-        )
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{}", self.level, self.file, self.line, self.col, self.code, self.message)
     }
 }
 
@@ -426,14 +387,7 @@ impl Annotation {
 /// An unrecognized CI or redirected output (not forced to plain) gets no lines: the command's own report has every
 /// problem already, and a log read by a person shouldn't say each twice.
 pub fn annotate(a: &Annotation) {
-    let Some(Ci {
-        provider,
-        format: f,
-        forced,
-    }) = ci()
-    else {
-        return;
-    };
+    let Some(Ci { provider, format: f, forced }) = ci() else { return };
     if provider == Provider::Generic && !forced {
         return;
     }
@@ -472,12 +426,7 @@ fn render(f: Format, a: &Annotation) -> String {
                 }
             }
             props.push(format!("title={}", gh_prop(&a.title)));
-            format!(
-                "::{} {}::{}",
-                a.level.word(),
-                props.join(","),
-                gh_data(&msg)
-            )
+            format!("::{} {}::{}", a.level.word(), props.join(","), gh_data(&msg))
         }
         Format::Azure => {
             let mut props = vec![format!("type={}", a.level.word())];
@@ -493,21 +442,9 @@ fn render(f: Format, a: &Annotation) -> String {
             if let Some(c) = &a.code {
                 props.push(format!("code={}", az_prop(c)));
             }
-            format!(
-                "##vso[task.logissue {}]{}",
-                props.join(";"),
-                az_data(&format!("{}: {msg}", a.title))
-            )
+            format!("##vso[task.logissue {}]{}", props.join(";"), az_data(&format!("{}: {msg}", a.title)))
         }
-        Format::TeamCity => format!(
-            "##teamcity[message text='{}' status='{}']",
-            tc(&a.plain()),
-            if a.level == Level::Error {
-                "ERROR"
-            } else {
-                "WARNING"
-            }
-        ),
+        Format::TeamCity => format!("##teamcity[message text='{}' status='{}']", tc(&a.plain()), if a.level == Level::Error { "ERROR" } else { "WARNING" }),
         Format::GitLab | Format::Buildkite | Format::Plain => a.plain(),
     }
 }
@@ -524,51 +461,24 @@ pub fn finish(command: &str) {
     let to_stderr = s.stderr;
     drop(s);
     if errors + warnings > 0 {
-        let what = [(errors, "error"), (warnings, "warning")]
-            .iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, w)| format!("{n} more {w}{}", if *n == 1 { "" } else { "s" }))
-            .collect::<Vec<_>>()
-            .join(" and ");
-        let note = format!(
-            "{what} not annotated: see the log above{}",
-            if f == Format::GitHub {
-                " and the job summary"
-            } else {
-                ""
-            }
-        );
+        let what = [(errors, "error"), (warnings, "warning")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} more {w}{}", if *n == 1 { "" } else { "s" })).collect::<Vec<_>>().join(" and ");
+        let note = format!("{what} not annotated: see the log above{}", if f == Format::GitHub { " and the job summary" } else { "" });
         let out = match f {
             Format::GitHub => format!("::notice title=bitx {command}::{}", gh_data(&note)),
             Format::Azure => format!("##vso[task.logissue type=warning]{}", az_data(&note)),
-            Format::TeamCity => {
-                format!("##teamcity[message text='{}' status='WARNING']", tc(&note))
-            }
+            Format::TeamCity => format!("##teamcity[message text='{}' status='WARNING']", tc(&note)),
             _ => format!("note: {note}"),
         };
         write_line(to_stderr, &out);
     }
     if f == Format::GitLab && !located.is_empty() {
         if let Err(e) = write_code_quality(&located) {
-            write_line(
-                to_stderr,
-                &format!("note: couldn't write the Code Quality report: {e}"),
-            );
+            write_line(to_stderr, &format!("note: couldn't write the Code Quality report: {e}"));
         }
     }
     if f == Format::TeamCity && shown_errors + errors > 0 {
         let n = shown_errors + errors;
-        write_line(
-            to_stderr,
-            &format!(
-                "##teamcity[buildProblem description='{}' identity='bitx-{}']",
-                tc(&format!(
-                    "bitx {command}: {n} error{}",
-                    if n == 1 { "" } else { "s" }
-                )),
-                slug(command)
-            ),
-        );
+        write_line(to_stderr, &format!("##teamcity[buildProblem description='{}' identity='bitx-{}']", tc(&format!("bitx {command}: {n} error{}", if n == 1 { "" } else { "s" })), slug(command)));
     }
 }
 
@@ -578,10 +488,7 @@ pub fn finish(command: &str) {
 /// Where GitLab's Code Quality report goes: `BITX_CODEQUALITY_REPORT`, else `gl-code-quality-report.json` in the
 /// current directory (the job's `artifacts:reports:codequality` names it).
 pub fn code_quality_path() -> PathBuf {
-    std::env::var_os("BITX_CODEQUALITY_REPORT")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("gl-code-quality-report.json"))
+    std::env::var_os("BITX_CODEQUALITY_REPORT").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("gl-code-quality-report.json"))
 }
 
 /// The report's entries for `located`: description, check name, fingerprint, severity and location, as GitLab's
@@ -591,13 +498,8 @@ pub fn code_quality(located: &[Annotation]) -> Vec<serde_json::Value> {
         .iter()
         .filter_map(|a| {
             let path = a.file.as_ref()?;
-            let check = a
-                .code
-                .clone()
-                .unwrap_or_else(|| a.title.split(" · ").next().unwrap_or("bitx").to_string());
-            let fingerprint = crate::hash::sha1_hex(
-                format!("{path}|{:?}|{check}|{}", a.line, a.message).as_bytes(),
-            );
+            let check = a.code.clone().unwrap_or_else(|| a.title.split(" · ").next().unwrap_or("bitx").to_string());
+            let fingerprint = crate::hash::sha1_hex(format!("{path}|{:?}|{check}|{}", a.line, a.message).as_bytes());
             Some(serde_json::json!({
                 "description": first_lines(&a.message, 1),
                 "check_name": check,
@@ -612,10 +514,7 @@ pub fn code_quality(located: &[Annotation]) -> Vec<serde_json::Value> {
 /// Writes the report, merged with the one an earlier bitx step of the job wrote (each fingerprint once).
 fn write_code_quality(located: &[Annotation]) -> std::io::Result<()> {
     let path = code_quality_path();
-    let mut entries: Vec<serde_json::Value> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut entries: Vec<serde_json::Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     for e in code_quality(located) {
         if !entries.iter().any(|x| x["fingerprint"] == e["fingerprint"]) {
             entries.push(e);
@@ -648,10 +547,7 @@ pub fn summary(markdown: &str) {
 }
 
 fn append(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(text.as_bytes())?;
     if !text.ends_with('\n') {
         f.write_all(b"\n")?;
@@ -662,15 +558,8 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
 /// Azure: the markdown in a file of the agent's temp directory, uploaded with the build.
 fn azure_summary(markdown: &str) -> std::io::Result<()> {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::var_os("AGENT_TEMPDIRECTORY")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let file = dir.join(format!(
-        "bitx-summary-{}-{}.md",
-        std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let dir = std::env::var_os("AGENT_TEMPDIRECTORY").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let file = dir.join(format!("bitx-summary-{}-{}.md", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&file, markdown)?;
     line(&format!("##vso[task.uploadsummary]{}", file.display()));
     Ok(())
@@ -678,9 +567,7 @@ fn azure_summary(markdown: &str) -> std::io::Result<()> {
 
 /// Buildkite: an annotation of the build, when the agent's CLI is on PATH.
 fn buildkite_annotate(markdown: &str) -> std::io::Result<()> {
-    let Some(agent) = crate::platform::which("buildkite-agent") else {
-        return Ok(());
-    };
+    let Some(agent) = crate::platform::which("buildkite-agent") else { return Ok(()) };
     let mut child = std::process::Command::new(agent)
         .args(["annotate", "--context", "bitx", "--append"])
         .stdin(std::process::Stdio::piped())
@@ -713,9 +600,7 @@ pub fn mask(secret: &str) {
 // escaping
 
 fn gh_data(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
+    s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
 }
 
 fn gh_prop(s: &str) -> String {
@@ -723,9 +608,7 @@ fn gh_prop(s: &str) -> String {
 }
 
 fn az_data(s: &str) -> String {
-    s.replace('%', "%AZP25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
+    s.replace('%', "%AZP25").replace('\r', "%0D").replace('\n', "%0A")
 }
 
 fn az_prop(s: &str) -> String {
@@ -753,16 +636,7 @@ fn one_line(s: &str) -> String {
 }
 
 fn slug(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let mut out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
     while out.contains("__") {
         out = out.replace("__", "_");
     }
@@ -771,19 +645,11 @@ fn slug(s: &str) -> String {
 
 /// The first `n` non-empty lines of `s`, trimmed at the end.
 fn first_lines(s: &str, n: usize) -> String {
-    s.lines()
-        .filter(|l| !l.trim().is_empty())
-        .take(n)
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
+    s.lines().filter(|l| !l.trim().is_empty()).take(n).map(str::trim_end).collect::<Vec<_>>().join("\n")
 }
 
 fn epoch() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// `0.4s`, `12s`, `2m 05s`
@@ -818,23 +684,13 @@ impl PathMap {
                 roots.push(real);
             }
         }
-        PathMap {
-            roots,
-            capsules: Vec::new(),
-        }
+        PathMap { roots, capsules: Vec::new() }
     }
 
     /// A capsule (`dir`, e.g. `…/capsules/<hash>/comp1`) of the component in `root_dir`.
     pub fn capsule(mut self, dir: &Path, root_dir: &str) -> PathMap {
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        self.capsules.push((
-            dir.to_path_buf(),
-            name,
-            root_dir.trim_end_matches('/').to_string(),
-        ));
+        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        self.capsules.push((dir.to_path_buf(), name, root_dir.trim_end_matches('/').to_string()));
         self
     }
 
@@ -847,21 +703,12 @@ impl PathMap {
             Some(url) => {
                 let url = percent_decoded(url);
                 let b = url.as_bytes();
-                if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-                    url[1..].to_string()
-                } else {
-                    url
-                }
+                if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { url[1..].to_string() } else { url }
             }
             None => path.to_string(),
         }
         .replace('\\', "/");
-        if p.is_empty()
-            || p.contains("/node_modules/")
-            || p.starts_with("node_modules/")
-            || p.starts_with("node:")
-            || p.starts_with("internal/")
-        {
+        if p.is_empty() || p.contains("/node_modules/") || p.starts_with("node_modules/") || p.starts_with("node:") || p.starts_with("internal/") {
             return None;
         }
         let absolute = p.starts_with('/') || p.as_bytes().get(1) == Some(&b':');
@@ -901,11 +748,7 @@ impl PathMap {
             return Some(mapped);
         }
         match component {
-            Some(root)
-                if !root.is_empty() && root != "." && !p.starts_with(&format!("{root}/")) =>
-            {
-                Some(join(root, p))
-            }
+            Some(root) if !root.is_empty() && root != "." && !p.starts_with(&format!("{root}/")) => Some(join(root, p)),
             _ => Some(p.to_string()),
         }
     }
@@ -913,10 +756,7 @@ impl PathMap {
     /// `<capsule name>/<rest>` as the component's `<rootDir>/<rest>`.
     fn from_capsules_root(&self, p: &str) -> Option<String> {
         let (first, rest) = p.split_once('/')?;
-        self.capsules
-            .iter()
-            .find(|(_, name, _)| name == first)
-            .map(|(_, _, root)| join(root, rest))
+        self.capsules.iter().find(|(_, name, _)| name == first).map(|(_, _, root)| join(root, rest))
     }
 }
 
@@ -978,12 +818,7 @@ pub fn parse_tsc(text: &str) -> Vec<Found> {
         }
         // a continuation: "  Type 'x' is missing the following properties …"
         match last {
-            Some(i)
-                if l.starts_with("  ")
-                    && !l.trim().is_empty()
-                    && !l.trim_start().starts_with(|c: char| c.is_ascii_digit())
-                    && !l.contains('~') =>
-            {
+            Some(i) if l.starts_with("  ") && !l.trim().is_empty() && !l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && !l.contains('~') => {
                 let m = &mut out[i].message;
                 m.push('\n');
                 m.push_str(l.trim());
@@ -1005,15 +840,7 @@ fn tsc_line(l: &str) -> Option<Found> {
             let (line, col) = pos.split_once(',')?;
             let rest = &l[i + 3 + sev.len() + 1..];
             let (code, message) = rest.split_once(": ")?;
-            return Some(Found {
-                level: level(sev),
-                file: Some(file.to_string()),
-                line: line.trim().parse().ok(),
-                col: col.trim().parse().ok(),
-                code: Some(code.to_string()),
-                test: None,
-                message: message.to_string(),
-            });
+            return Some(Found { level: level(sev), file: Some(file.to_string()), line: line.trim().parse().ok(), col: col.trim().parse().ok(), code: Some(code.to_string()), test: None, message: message.to_string() });
         }
         // `path:line:col - error TS1234: message`
         if let Some(i) = l.find(&format!(" - {sev} TS")) {
@@ -1024,26 +851,14 @@ fn tsc_line(l: &str) -> Option<Found> {
             let file = parts.next()?;
             let rest = &l[i + 3 + sev.len() + 1..];
             let (code, message) = rest.split_once(": ")?;
-            return Some(Found {
-                level: level(sev),
-                file: Some(file.to_string()),
-                line,
-                col,
-                code: Some(code.to_string()),
-                test: None,
-                message: message.to_string(),
-            });
+            return Some(Found { level: level(sev), file: Some(file.to_string()), line, col, code: Some(code.to_string()), test: None, message: message.to_string() });
         }
     }
     None
 }
 
 fn level(sev: &str) -> Level {
-    if sev == "warning" {
-        Level::Warning
-    } else {
-        Level::Error
-    }
+    if sev == "warning" { Level::Warning } else { Level::Error }
 }
 
 /// ESLint's (and oxlint's) stylish output: a file's path on its own line, then `  line:col  error  message  rule`.
@@ -1057,21 +872,14 @@ pub fn parse_eslint(text: &str) -> Vec<Found> {
         }
         if !l.starts_with(' ') && !l.starts_with('\t') {
             let t = l.trim();
-            file = (!t.starts_with('✖')
-                && !t.contains("problem")
-                && (t.contains('/') || t.contains('.')))
-            .then(|| t.to_string());
+            file = (!t.starts_with('✖') && !t.contains("problem") && (t.contains('/') || t.contains('.'))).then(|| t.to_string());
             continue;
         }
         let Some(f) = &file else { continue };
         let t = l.trim();
         let mut words = t.splitn(2, char::is_whitespace);
-        let Some((line, col)) = words.next().and_then(|p| p.split_once(':')) else {
-            continue;
-        };
-        let (Ok(line), Ok(col)) = (line.parse::<u64>(), col.parse::<u64>()) else {
-            continue;
-        };
+        let Some((line, col)) = words.next().and_then(|p| p.split_once(':')) else { continue };
+        let (Ok(line), Ok(col)) = (line.parse::<u64>(), col.parse::<u64>()) else { continue };
         let rest = words.next().unwrap_or("").trim_start();
         let (sev, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         if sev != "error" && sev != "warning" {
@@ -1083,15 +891,7 @@ pub fn parse_eslint(text: &str) -> Vec<Found> {
             Some(i) => (rest[..i].trim(), Some(rest[i..].trim().to_string())),
             None => (rest, None),
         };
-        out.push(Found {
-            level: level(sev),
-            file: Some(f.clone()),
-            line: Some(line),
-            col: Some(col),
-            code: rule.filter(|r| !r.is_empty()),
-            test: None,
-            message: message.to_string(),
-        });
+        out.push(Found { level: level(sev), file: Some(f.clone()), line: Some(line), col: Some(col), code: rule.filter(|r| !r.is_empty()), test: None, message: message.to_string() });
     }
     out
 }
@@ -1108,11 +908,7 @@ pub fn eslint_json(results: &serde_json::Value) -> Vec<Found> {
                 continue;
             }
             out.push(Found {
-                level: if sev >= 2 || m["fatal"] == true {
-                    Level::Error
-                } else {
-                    Level::Warning
-                },
+                level: if sev >= 2 || m["fatal"] == true { Level::Error } else { Level::Warning },
                 file: file.clone(),
                 line: m["line"].as_u64(),
                 col: m["column"].as_u64(),
@@ -1152,36 +948,15 @@ pub fn parse_test_failures(text: &str) -> Vec<Found> {
         let message = block
             .iter()
             .map(|l| l.trim())
-            .find(|l| {
-                !l.is_empty()
-                    && frame(l).is_none()
-                    && !l.starts_with('>')
-                    && !l.starts_with(|c: char| c.is_ascii_digit() && l.contains(" | "))
-                    && !l.ends_with(':')
-            })
+            .find(|l| !l.is_empty() && frame(l).is_none() && !l.starts_with('>') && !l.starts_with(|c: char| c.is_ascii_digit() && l.contains(" | ")) && !l.ends_with(':'))
             .unwrap_or("failed")
             .to_string();
-        let at = block
-            .iter()
-            .filter_map(|l| frame(l.trim()))
-            .find(|(f, _, _)| {
-                !f.contains("node_modules")
-                    && !f.starts_with("node:")
-                    && !f.starts_with("internal/")
-            });
+        let at = block.iter().filter_map(|l| frame(l.trim())).find(|(f, _, _)| !f.contains("node_modules") && !f.starts_with("node:") && !f.starts_with("internal/"));
         let (file, line, col) = match at {
             Some((f, l, c)) => (Some(f), Some(l), c),
             None => (None, None, None),
         };
-        out.push(Found {
-            level: Level::Error,
-            file,
-            line,
-            col,
-            code: None,
-            test: Some(name.clone()),
-            message,
-        });
+        out.push(Found { level: Level::Error, file, line, col, code: None, test: Some(name.clone()), message });
     }
     out
 }
@@ -1190,31 +965,13 @@ pub fn parse_test_failures(text: &str) -> Vec<Found> {
 /// first frame outside node_modules, else in its spec file.
 pub fn test_failure(name: &str, failure: &str, spec: &str) -> Found {
     let text = crate::ripple::strip_ansi(failure);
-    let at = text
-        .lines()
-        .filter_map(|l| frame(l.trim()))
-        .find(|(f, _, _)| {
-            !f.contains("node_modules") && !f.starts_with("node:") && !f.starts_with("internal/")
-        });
-    let message = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && frame(l).is_none())
-        .unwrap_or("failed")
-        .to_string();
+    let at = text.lines().filter_map(|l| frame(l.trim())).find(|(f, _, _)| !f.contains("node_modules") && !f.starts_with("node:") && !f.starts_with("internal/"));
+    let message = text.lines().map(str::trim).find(|l| !l.is_empty() && frame(l).is_none()).unwrap_or("failed").to_string();
     let (file, line, col) = match at {
         Some((f, l, c)) => (Some(f), Some(l), c),
         None => (Some(spec.to_string()), None, None),
     };
-    Found {
-        level: Level::Error,
-        file,
-        line,
-        col,
-        code: None,
-        test: Some(name.to_string()),
-        message,
-    }
+    Found { level: Level::Error, file, line, col, code: None, test: Some(name.to_string()), message }
 }
 
 /// A bundler's "Module build failed" errors (Rspack's / webpack's, as legacy's preview task reports them: `message:` with
@@ -1226,36 +983,13 @@ pub fn parse_module_build_errors(text: &str) -> Vec<Found> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        let Some(id) = l.trim().strip_prefix("moduleIdentifier:") else {
-            continue;
-        };
-        let Some(file) = id
-            .trim()
-            .rsplit('!')
-            .next()
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-        else {
-            continue;
-        };
+        let Some(id) = l.trim().strip_prefix("moduleIdentifier:") else { continue };
+        let Some(file) = id.trim().rsplit('!').next().map(str::trim).filter(|f| !f.is_empty()) else { continue };
         // the block's error: from its `message:` line up to this one
-        let start = lines[..i]
-            .iter()
-            .rposition(|l| l.trim_start().starts_with("message:"))
-            .unwrap_or(i);
+        let start = lines[..i].iter().rposition(|l| l.trim_start().starts_with("message:")).unwrap_or(i);
         let header = module_error_line(lines[start]);
-        let error = lines[start..i]
-            .iter()
-            .map(|l| module_error_line(l))
-            .find(|l| {
-                !l.is_empty()
-                    && !l.starts_with("Module build failed")
-                    && !l.starts_with("moduleName:")
-            });
-        let name = Path::new(file)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let error = lines[start..i].iter().map(|l| module_error_line(l)).find(|l| !l.is_empty() && !l.starts_with("Module build failed") && !l.starts_with("moduleName:"));
+        let name = Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // `<file>:<line>:<col>: <message>`, of the module's file (by its name)
         let at = error.as_deref().and_then(|e| {
             let (loc, msg) = e.split_once(": ")?;
@@ -1263,31 +997,18 @@ pub fn parse_module_build_errors(text: &str) -> Vec<Found> {
             let col: u64 = parts.next()?.parse().ok()?;
             let line: u64 = parts.next()?.parse().ok()?;
             let named = parts.next()?;
-            (Path::new(named)
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy() == name))
-            .then(|| (line, col, msg.trim().to_string()))
+            (Path::new(named).file_name().is_some_and(|n| n.to_string_lossy() == name)).then(|| (line, col, msg.trim().to_string()))
         });
         // a loader reports the source's line: the copy in dist/ is the source's (an MDX file the compiler copies as is)
         let file = match (&at, file.rfind("/dist/")) {
-            (Some(_), Some(d)) if file[d + "/dist/".len()..] == name => {
-                format!("{}/{name}", &file[..d])
-            }
+            (Some(_), Some(d)) if file[d + "/dist/".len()..] == name => format!("{}/{name}", &file[..d]),
             _ => file.to_string(),
         };
         let (line, col, message) = match at {
             Some((l, c, m)) => (Some(l), Some(c), m),
             None => (None, None, error.unwrap_or(header)),
         };
-        out.push(Found {
-            level: Level::Error,
-            file: Some(file),
-            line,
-            col,
-            code: None,
-            test: None,
-            message,
-        });
+        out.push(Found { level: Level::Error, file: Some(file), line, col, code: None, test: None, message });
     }
     out
 }
@@ -1296,11 +1017,7 @@ pub fn parse_module_build_errors(text: &str) -> Vec<Found> {
 fn module_error_line(l: &str) -> String {
     let t = l.trim();
     let t = t.strip_prefix("message:").unwrap_or(t).trim();
-    t.trim_start_matches(|c: char| {
-        c == '×' || c == '╰' || c == '─' || c == '▶' || c == '│' || c.is_whitespace()
-    })
-    .trim()
-    .to_string()
+    t.trim_start_matches(|c: char| c == '×' || c == '╰' || c == '─' || c == '▶' || c == '│' || c.is_whitespace()).trim().to_string()
 }
 
 /// A bundler's error text for a reader (the pull request's comment, the terminal; the full text is in the build's
@@ -1321,12 +1038,7 @@ fn readable_module_errors(text: &str, paths: &PathMap) -> String {
         if t.starts_with("moduleIdentifier:") {
             if let Some(f) = at.next() {
                 let path = f.file.as_deref().unwrap_or_default();
-                let file = paths.to_workspace(path, None).unwrap_or_else(|| {
-                    Path::new(path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                });
+                let file = paths.to_workspace(path, None).unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
                 let pos = match (f.line, f.col) {
                     (Some(l), Some(c)) => format!(":{l}:{c}"),
                     (Some(l), None) => format!(":{l}"),
@@ -1337,18 +1049,10 @@ fn readable_module_errors(text: &str, paths: &PathMap) -> String {
             continue;
         }
         const FROM: &str = "Module build failed (from ";
-        out.push(
-            match l
-                .find(FROM)
-                .map(|i| i + FROM.len())
-                .and_then(|from| l[from..].rfind(')').map(|end| (from, from + end)))
-            {
-                Some((from, end)) => {
-                    format!("{}{}{}", &l[..from], package_of(&l[from..end]), &l[end..])
-                }
-                None => l.to_string(),
-            },
-        );
+        out.push(match l.find(FROM).map(|i| i + FROM.len()).and_then(|from| l[from..].rfind(')').map(|end| (from, from + end))) {
+            Some((from, end)) => format!("{}{}{}", &l[..from], package_of(&l[from..end]), &l[end..]),
+            None => l.to_string(),
+        });
     }
     out.join("\n")
 }
@@ -1357,9 +1061,7 @@ fn readable_module_errors(text: &str, paths: &PathMap) -> String {
 /// another path as it is.
 fn package_of(path: &str) -> String {
     let p = path.replace('\\', "/");
-    let Some(i) = p.rfind("node_modules/") else {
-        return path.to_string();
-    };
+    let Some(i) = p.rfind("node_modules/") else { return path.to_string() };
     let mut parts = p[i + "node_modules/".len()..].split('/');
     match (parts.next(), parts.next()) {
         (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
@@ -1422,10 +1124,7 @@ pub fn parse_any(text: &str) -> Vec<Found> {
 
 /// The paths of a workspace's build: its capsules (bitx's capsules root, a dir per component) mapped to the
 /// components' rootDirs.
-pub fn build_paths(
-    ws: &crate::workspace::Workspace,
-    tasks: &[crate::local_build::TaskRun],
-) -> PathMap {
+pub fn build_paths(ws: &crate::workspace::Workspace, tasks: &[crate::local_build::TaskRun]) -> PathMap {
     let mut ids: Vec<crate::models::ComponentId> = Vec::new();
     for (id, _) in tasks.iter().flat_map(|t| &t.components) {
         if !ids.contains(id) {
@@ -1438,10 +1137,7 @@ pub fn build_paths(
     let bitmap = ws.bitmap().ok();
     let mut map = PathMap::new(&ws.root);
     for id in &ids {
-        let root_dir = bitmap
-            .as_ref()
-            .and_then(|b| b.entries.iter().find(|e| e.id() == *id))
-            .map(|e| e.root_dir().to_string());
+        let root_dir = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id() == *id)).map(|e| e.root_dir().to_string());
         if let (Some(root_dir), Some(name)) = (root_dir, names.get(id)) {
             map = map.capsule(&root.join(name), &root_dir);
         }
@@ -1450,28 +1146,13 @@ pub fn build_paths(
 }
 
 /// The component's rootDir, for its relative paths.
-fn root_dir_of(
-    ws: &crate::workspace::Workspace,
-    id: &crate::models::ComponentId,
-) -> Option<String> {
-    ws.bitmap()
-        .ok()?
-        .entries
-        .iter()
-        .find(|e| e.id() == *id)
-        .map(|e| e.root_dir().to_string())
+fn root_dir_of(ws: &crate::workspace::Workspace, id: &crate::models::ComponentId) -> Option<String> {
+    ws.bitmap().ok()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string())
 }
 
 /// The annotations of `found` problems of a component (`id`, in `root_dir`) reported by `source` (a task's label,
 /// `lint`, `check-types`).
-pub fn annotations(
-    found: &[Found],
-    paths: &PathMap,
-    id: &str,
-    root_dir: Option<&str>,
-    source: &str,
-    level: Option<Level>,
-) -> Vec<Annotation> {
+pub fn annotations(found: &[Found], paths: &PathMap, id: &str, root_dir: Option<&str>, source: &str, level: Option<Level>) -> Vec<Annotation> {
     found
         .iter()
         .map(|f| {
@@ -1482,10 +1163,7 @@ pub fn annotations(
             };
             Annotation {
                 level: level.unwrap_or(f.level),
-                file: f
-                    .file
-                    .as_deref()
-                    .and_then(|p| paths.to_workspace(p, root_dir)),
+                file: f.file.as_deref().and_then(|p| paths.to_workspace(p, root_dir)),
                 line: f.line,
                 col: f.col,
                 code: f.code.clone(),
@@ -1499,48 +1177,21 @@ pub fn annotations(
 /// The problems of a build's failed tasks as annotations: each TypeScript diagnostic, lint error and failed test on
 /// its source line (workspace-relative), else the component's first error line. A failure `--loose` lets through
 /// is a warning.
-pub fn build_annotations(
-    ws: &crate::workspace::Workspace,
-    tasks: &[crate::local_build::TaskRun],
-    loose: bool,
-) -> Vec<Annotation> {
+pub fn build_annotations(ws: &crate::workspace::Workspace, tasks: &[crate::local_build::TaskRun], loose: bool) -> Vec<Annotation> {
     let paths = build_paths(ws, tasks);
     let mut out = Vec::new();
     for t in tasks {
-        let level = if loose && t.is_loose_task() {
-            Level::Warning
-        } else {
-            Level::Error
-        };
+        let level = if loose && t.is_loose_task() { Level::Warning } else { Level::Error };
         for (id, errors) in t.failed() {
             let text = errors.join("\n");
             let root = root_dir_of(ws, id);
             let found = parse_any(&text);
             if found.is_empty() {
-                let first = text
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("failed");
-                out.push(Annotation {
-                    level,
-                    file: None,
-                    line: None,
-                    col: None,
-                    code: None,
-                    title: format!("{} · {id}", t.label()),
-                    message: map_paths(first, &paths, root.as_deref()),
-                });
+                let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
+                out.push(Annotation { level, file: None, line: None, col: None, code: None, title: format!("{} · {id}", t.label()), message: map_paths(first, &paths, root.as_deref()) });
                 continue;
             }
-            out.extend(annotations(
-                &found,
-                &paths,
-                &id.to_string(),
-                root.as_deref(),
-                &t.label(),
-                Some(level),
-            ));
+            out.extend(annotations(&found, &paths, &id.to_string(), root.as_deref(), &t.label(), Some(level)));
         }
     }
     out
@@ -1549,11 +1200,7 @@ pub fn build_annotations(
 /// A build's error text with the capsule paths in it workspace-relative (`…/capsules/<hash>/ui.button/button.tsx(3,1)`
 /// → `ui/button/button.tsx(3,1)`): a reader, and a problem matcher reading the log, find the file. A path outside
 /// the workspace and its capsules is left as it is.
-pub fn workspace_paths(
-    ws: &crate::workspace::Workspace,
-    tasks: &[crate::local_build::TaskRun],
-    text: &str,
-) -> String {
+pub fn workspace_paths(ws: &crate::workspace::Workspace, tasks: &[crate::local_build::TaskRun], text: &str) -> String {
     let paths = build_paths(ws, tasks);
     map_text(&readable_module_errors(text, &paths), &paths)
 }
@@ -1563,11 +1210,7 @@ fn map_text(text: &str, paths: &PathMap) -> String {
     text.lines()
         .map(|l| {
             let indent = &l[..l.len() - l.trim_start().len()];
-            let mapped: Vec<String> = l
-                .trim_start()
-                .split(' ')
-                .map(|w| map_word(w, paths, None).unwrap_or_else(|| w.to_string()))
-                .collect();
+            let mapped: Vec<String> = l.trim_start().split(' ').map(|w| map_word(w, paths, None).unwrap_or_else(|| w.to_string())).collect();
             format!("{indent}{}", mapped.join(" "))
         })
         .collect::<Vec<_>>()
@@ -1578,24 +1221,15 @@ fn map_text(text: &str, paths: &PathMap) -> String {
 /// the workspace's.
 fn map_word(w: &str, paths: &PathMap, root: Option<&str>) -> Option<String> {
     let (lead, p, tail) = split_path(w)?;
-    paths
-        .to_workspace(p, root)
-        .map(|mapped| format!("{lead}{mapped}{tail}"))
+    paths.to_workspace(p, root).map(|mapped| format!("{lead}{mapped}{tail}"))
 }
 
 /// `text` with each absolute path in it workspace-relative (or its file name, when it isn't the workspace's).
 fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
     text.split(' ')
         .map(|w| {
-            let Some((lead, p, tail)) = split_path(w) else {
-                return w.to_string();
-            };
-            let mapped = paths.to_workspace(p, root).unwrap_or_else(|| {
-                Path::new(&p.replace('\\', "/"))
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            });
+            let Some((lead, p, tail)) = split_path(w) else { return w.to_string() };
+            let mapped = paths.to_workspace(p, root).unwrap_or_else(|| Path::new(&p.replace('\\', "/")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             format!("{lead}{mapped}{tail}")
         })
         .collect::<Vec<_>>()
@@ -1608,11 +1242,7 @@ fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
 /// capsule (its dots dropped).
 fn split_path(w: &str) -> Option<(&str, &str, &str)> {
     let b = w.as_bytes();
-    let drive = |i: usize| {
-        b[i].is_ascii_alphabetic()
-            && b.get(i + 1) == Some(&b':')
-            && matches!(b.get(i + 2), Some(b'\\' | b'/'))
-    };
+    let drive = |i: usize| b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'\\' | b'/'));
     let start = (0..b.len()).find(|&i| b[i] == b'/' || drive(i))?;
     let (lead, rest) = w.split_at(start);
     if rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
@@ -1620,9 +1250,7 @@ fn split_path(w: &str) -> Option<(&str, &str, &str)> {
     }
     // (past a drive's `C:`: its colon isn't the end)
     let skip = if rest.starts_with('/') { 0 } else { 2 };
-    let end = rest[skip..]
-        .find(['(', ':', '\'', '"', ','])
-        .map_or(rest.len(), |e| e + skip);
+    let end = rest[skip..].find(['(', ':', '\'', '"', ',']).map_or(rest.len(), |e| e + skip);
     let (p, tail) = rest.split_at(end);
     let (lead, relative) = split_dots(lead);
     if relative && !p.replace('\\', "/").contains("/capsules/") {
@@ -1640,27 +1268,18 @@ fn split_dots(lead: &str) -> (&str, bool) {
 /// Legacy's closing count: `✔ Total 44 tasks. 44 succeeded. 0 failed. 0 skipped.` (`✖` when a task failed).
 pub fn legacy_total(tasks: &[crate::local_build::TaskRun]) -> String {
     let (total, failed, skipped) = counts(tasks);
-    format!(
-        "{} Total {total} tasks. {} succeeded. {failed} failed. {skipped} skipped.",
-        if failed > 0 { "✖" } else { "✔" },
-        total - failed - skipped
-    )
+    format!("{} Total {total} tasks. {} succeeded. {failed} failed. {skipped} skipped.", if failed > 0 { "✖" } else { "✔" }, total - failed - skipped)
 }
 
 /// (tasks, failed, skipped)
 fn counts(tasks: &[crate::local_build::TaskRun]) -> (usize, usize, usize) {
     let skipped = tasks.iter().filter(|t| t.skipped.is_some()).count();
-    let failed = tasks
-        .iter()
-        .filter(|t| t.skipped.is_none() && t.failed().next().is_some())
-        .count();
+    let failed = tasks.iter().filter(|t| t.skipped.is_none() && t.failed().next().is_some()).count();
     (tasks.len(), failed, skipped)
 }
 
 /// The envs of a build in their first-seen order, each with its tasks.
-pub fn by_env(
-    tasks: &[crate::local_build::TaskRun],
-) -> Vec<(String, Vec<&crate::local_build::TaskRun>)> {
+pub fn by_env(tasks: &[crate::local_build::TaskRun]) -> Vec<(String, Vec<&crate::local_build::TaskRun>)> {
     let mut envs: Vec<(String, Vec<&crate::local_build::TaskRun>)> = Vec::new();
     for t in tasks {
         let env = t.env.clone().unwrap_or_else(|| "(no env)".into());
@@ -1675,10 +1294,7 @@ pub fn by_env(
 /// An env's group title: `teambit.harmony/node · 2 components · 10 tasks: 9 passed, 1 failed · 17s`.
 pub fn env_title(env: &str, tasks: &[&crate::local_build::TaskRun]) -> String {
     let components = tasks.iter().map(|t| t.components.len()).max().unwrap_or(0);
-    let failed = tasks
-        .iter()
-        .filter(|t| t.skipped.is_none() && t.failed().next().is_some())
-        .count();
+    let failed = tasks.iter().filter(|t| t.skipped.is_none() && t.failed().next().is_some()).count();
     let skipped = tasks.iter().filter(|t| t.skipped.is_some()).count();
     let ms: u64 = tasks.iter().map(|t| t.ms()).sum();
     let mut result = vec![format!("{} passed", tasks.len() - failed - skipped)];
@@ -1700,27 +1316,14 @@ pub fn env_title(env: &str, tasks: &[&crate::local_build::TaskRun]) -> String {
 
 /// A build's results as markdown, for the job summary: per env its components and tasks passed, failed and skipped
 /// and its time; the failed components with their task and first error (located, workspace-relative).
-pub fn build_markdown(
-    tasks: &[crate::local_build::TaskRun],
-    annotations: &[Annotation],
-    loose: bool,
-) -> String {
-    let mut md = String::from(
-        "| Env | Components | Passed | Failed | Skipped | Time |\n|---|---:|---:|---:|---:|---:|\n",
-    );
+pub fn build_markdown(tasks: &[crate::local_build::TaskRun], annotations: &[Annotation], loose: bool) -> String {
+    let mut md = String::from("| Env | Components | Passed | Failed | Skipped | Time |\n|---|---:|---:|---:|---:|---:|\n");
     for (env, mine) in by_env(tasks) {
         let components = mine.iter().map(|t| t.components.len()).max().unwrap_or(0);
-        let failed = mine
-            .iter()
-            .filter(|t| t.skipped.is_none() && t.failed().next().is_some())
-            .count();
+        let failed = mine.iter().filter(|t| t.skipped.is_none() && t.failed().next().is_some()).count();
         let skipped = mine.iter().filter(|t| t.skipped.is_some()).count();
         let ms: u64 = mine.iter().map(|t| t.ms()).sum();
-        md.push_str(&format!(
-            "| `{env}` | {components} | {} | {failed} | {skipped} | {} |\n",
-            mine.len() - failed - skipped,
-            duration(std::time::Duration::from_millis(ms))
-        ));
+        md.push_str(&format!("| `{env}` | {components} | {} | {failed} | {skipped} | {} |\n", mine.len() - failed - skipped, duration(std::time::Duration::from_millis(ms))));
     }
     let mut rows: Vec<String> = Vec::new();
     for t in tasks {
@@ -1729,43 +1332,15 @@ pub fn build_markdown(
             let first = annotations
                 .iter()
                 .find(|a| a.title.ends_with(&format!(" · {id}")))
-                .map(|a| {
-                    if a.file.is_some() {
-                        a.plain()
-                    } else {
-                        first_lines(&a.message, 1)
-                    }
-                })
-                .unwrap_or_else(|| {
-                    errors
-                        .iter()
-                        .flat_map(|e| e.lines())
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("")
-                        .to_string()
-                });
-            let first: String = if first.chars().count() > 160 {
-                format!("{}…", first.chars().take(160).collect::<String>())
-            } else {
-                first
-            };
-            let allowed = if loose && t.is_loose_task() {
-                " (allowed by --loose)"
-            } else {
-                ""
-            };
-            rows.push(format!(
-                "| `{id}` | `{}`{allowed} | {} |",
-                t.label(),
-                md_cell(&first)
-            ));
+                .map(|a| if a.file.is_some() { a.plain() } else { first_lines(&a.message, 1) })
+                .unwrap_or_else(|| errors.iter().flat_map(|e| e.lines()).map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string());
+            let first: String = if first.chars().count() > 160 { format!("{}…", first.chars().take(160).collect::<String>()) } else { first };
+            let allowed = if loose && t.is_loose_task() { " (allowed by --loose)" } else { "" };
+            rows.push(format!("| `{id}` | `{}`{allowed} | {} |", t.label(), md_cell(&first)));
         }
     }
     if !rows.is_empty() {
-        md.push_str(
-            "\n**Failed components**\n\n| Component | Task | First error |\n|---|---|---|\n",
-        );
+        md.push_str("\n**Failed components**\n\n| Component | Task | First error |\n|---|---|---|\n");
         md.push_str(&rows.join("\n"));
         md.push('\n');
     }
@@ -1778,17 +1353,9 @@ fn md_cell(s: &str) -> String {
 }
 
 /// The job summary of a `bitx build`: its verdict, legacy's counts, the per-env table and the failures.
-pub fn build_summary(
-    tasks: &[crate::local_build::TaskRun],
-    annotations: &[Annotation],
-    components: usize,
-    loose: bool,
-    took: std::time::Duration,
-) -> String {
+pub fn build_summary(tasks: &[crate::local_build::TaskRun], annotations: &[Annotation], components: usize, loose: bool, took: std::time::Duration) -> String {
     let (total, failed, skipped) = counts(tasks);
-    let failing = tasks.iter().any(|t| {
-        t.skipped.is_none() && t.failed().next().is_some() && !(loose && t.is_loose_task())
-    });
+    let failing = tasks.iter().any(|t| t.skipped.is_none() && t.failed().next().is_some() && !(loose && t.is_loose_task()));
     let envs = by_env(tasks).len();
     format!(
         "### bitx build · {}\n\n{components} component{} · {envs} env{} · Total {total} tasks. {} succeeded. {failed} failed. {skipped} skipped. · {}\n\n{}\n",
@@ -1806,88 +1373,31 @@ mod tests {
     use super::*;
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| {
-            pairs
-                .iter()
-                .find(|(n, _)| *n == k)
-                .map(|(_, v)| v.to_string())
-        }
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
     }
 
     #[test]
     fn detects_the_provider_and_a_forced_format() {
-        let d = |pairs: &[(&str, &str)], terminal| {
-            detect_from(env(pairs), terminal).map(|c| (c.provider, c.format))
-        };
-        assert_eq!(
-            d(&[("GITHUB_ACTIONS", "true"), ("CI", "true")], false),
-            Some((Provider::GitHub, Format::GitHub))
-        );
-        assert_eq!(
-            d(&[("GITLAB_CI", "true")], false),
-            Some((Provider::GitLab, Format::GitLab))
-        );
-        assert_eq!(
-            d(&[("TF_BUILD", "True")], false),
-            Some((Provider::Azure, Format::Azure))
-        );
-        assert_eq!(
-            d(&[("TEAMCITY_VERSION", "2024.1")], false),
-            Some((Provider::TeamCity, Format::TeamCity))
-        );
-        assert_eq!(
-            d(&[("BUILDKITE", "true")], false),
-            Some((Provider::Buildkite, Format::Buildkite))
-        );
-        assert_eq!(
-            d(&[("BITBUCKET_BUILD_NUMBER", "7")], false),
-            Some((Provider::Bitbucket, Format::Plain))
-        );
-        assert_eq!(
-            d(&[("CIRCLECI", "true")], false),
-            Some((Provider::CircleCi, Format::Plain))
-        );
-        assert_eq!(
-            d(&[("JENKINS_URL", "http://ci")], false),
-            Some((Provider::Jenkins, Format::Plain))
-        );
-        assert_eq!(
-            d(&[("CI", "1")], true),
-            Some((Provider::Generic, Format::Plain))
-        );
+        let d = |pairs: &[(&str, &str)], terminal| detect_from(env(pairs), terminal).map(|c| (c.provider, c.format));
+        assert_eq!(d(&[("GITHUB_ACTIONS", "true"), ("CI", "true")], false), Some((Provider::GitHub, Format::GitHub)));
+        assert_eq!(d(&[("GITLAB_CI", "true")], false), Some((Provider::GitLab, Format::GitLab)));
+        assert_eq!(d(&[("TF_BUILD", "True")], false), Some((Provider::Azure, Format::Azure)));
+        assert_eq!(d(&[("TEAMCITY_VERSION", "2024.1")], false), Some((Provider::TeamCity, Format::TeamCity)));
+        assert_eq!(d(&[("BUILDKITE", "true")], false), Some((Provider::Buildkite, Format::Buildkite)));
+        assert_eq!(d(&[("BITBUCKET_BUILD_NUMBER", "7")], false), Some((Provider::Bitbucket, Format::Plain)));
+        assert_eq!(d(&[("CIRCLECI", "true")], false), Some((Provider::CircleCi, Format::Plain)));
+        assert_eq!(d(&[("JENKINS_URL", "http://ci")], false), Some((Provider::Jenkins, Format::Plain)));
+        assert_eq!(d(&[("CI", "1")], true), Some((Provider::Generic, Format::Plain)));
         // redirected output reads like CI; a developer's terminal is bitx's own
         assert_eq!(d(&[], false), Some((Provider::Generic, Format::Plain)));
         assert_eq!(d(&[("CI", "false")], true), None);
-        assert_eq!(
-            d(
-                &[("GITHUB_ACTIONS", "true"), ("BITX_CI_FORMAT", "plain")],
-                false
-            ),
-            Some((Provider::Generic, Format::Plain))
-        );
-        assert_eq!(
-            d(&[("BITX_CI_FORMAT", "github")], true),
-            Some((Provider::GitHub, Format::GitHub))
-        );
-        assert_eq!(
-            d(
-                &[("BITX_CI_FORMAT", "nonsense"), ("GITLAB_CI", "true")],
-                false
-            ),
-            Some((Provider::GitLab, Format::GitLab))
-        );
+        assert_eq!(d(&[("GITHUB_ACTIONS", "true"), ("BITX_CI_FORMAT", "plain")], false), Some((Provider::Generic, Format::Plain)));
+        assert_eq!(d(&[("BITX_CI_FORMAT", "github")], true), Some((Provider::GitHub, Format::GitHub)));
+        assert_eq!(d(&[("BITX_CI_FORMAT", "nonsense"), ("GITLAB_CI", "true")], false), Some((Provider::GitLab, Format::GitLab)));
     }
 
     fn ts_error() -> Annotation {
-        Annotation {
-            level: Level::Error,
-            file: Some("comp1/index.ts".into()),
-            line: Some(3),
-            col: Some(7),
-            code: Some("TS2322".into()),
-            title: "TS2322 · my-scope/comp1".into(),
-            message: "Type 'string' is not assignable to type 'number'.".into(),
-        }
+        Annotation { level: Level::Error, file: Some("comp1/index.ts".into()), line: Some(3), col: Some(7), code: Some("TS2322".into()), title: "TS2322 · my-scope/comp1".into(), message: "Type 'string' is not assignable to type 'number'.".into() }
     }
 
     #[test]
@@ -1896,27 +1406,17 @@ mod tests {
         assert_eq!(render(Format::GitHub, &a), "::error file=comp1/index.ts,line=3,col=7,title=TS2322 · my-scope/comp1::Type 'string' is not assignable to type 'number'.");
         assert_eq!(render(Format::Azure, &a), "##vso[task.logissue type=error;sourcepath=comp1/index.ts;linenumber=3;columnnumber=7;code=TS2322]TS2322 · my-scope/comp1: Type 'string' is not assignable to type 'number'.");
         assert_eq!(render(Format::TeamCity, &a), "##teamcity[message text='comp1/index.ts:3:7: error TS2322: Type |'string|' is not assignable to type |'number|'.' status='ERROR']");
-        assert_eq!(
-            render(Format::Plain, &a),
-            "comp1/index.ts:3:7: error TS2322: Type 'string' is not assignable to type 'number'."
-        );
+        assert_eq!(render(Format::Plain, &a), "comp1/index.ts:3:7: error TS2322: Type 'string' is not assignable to type 'number'.");
         let mut multi = a.clone();
         multi.message = "50% done\nnext: line".into();
         multi.title = "a, b: c".into();
-        assert!(
-            render(Format::GitHub, &multi).ends_with("title=a%2C b%3A c::50%25 done%0Anext: line"),
-            "{}",
-            render(Format::GitHub, &multi)
-        );
+        assert!(render(Format::GitHub, &multi).ends_with("title=a%2C b%3A c::50%25 done%0Anext: line"), "{}", render(Format::GitHub, &multi));
     }
 
     #[test]
     fn code_quality_entries_have_gitlabs_fields() {
         let e = &code_quality(&[ts_error()])[0];
-        assert_eq!(
-            e["description"],
-            "Type 'string' is not assignable to type 'number'."
-        );
+        assert_eq!(e["description"], "Type 'string' is not assignable to type 'number'.");
         assert_eq!(e["check_name"], "TS2322");
         assert_eq!(e["severity"], "major");
         assert_eq!(e["location"]["path"], "comp1/index.ts");
@@ -1932,41 +1432,11 @@ mod tests {
                     src/d.ts(2,3): error TS2741: Property 'a' is missing in type '{}'.\n  Property 'a' is declared here.\n";
         let f = parse_tsc(text);
         assert_eq!(f.len(), 4, "{f:?}");
-        assert_eq!(
-            (
-                f[0].file.as_deref(),
-                f[0].line,
-                f[0].col,
-                f[0].code.as_deref()
-            ),
-            (
-                Some("/tmp/caps/abc/comp1/index.ts"),
-                Some(1),
-                Some(14),
-                Some("TS2322")
-            )
-        );
-        assert_eq!(
-            f[0].message,
-            "Type 'string' is not assignable to type 'number'."
-        );
-        assert_eq!(
-            (
-                f[1].file.as_deref(),
-                f[1].line,
-                f[1].col,
-                f[1].code.as_deref()
-            ),
-            (Some("src/b.ts"), Some(4), Some(2), Some("TS2554"))
-        );
-        assert_eq!(
-            (f[2].file.as_deref(), f[2].level),
-            (Some("src/c.ts"), Level::Warning)
-        );
-        assert_eq!(
-            f[3].message,
-            "Property 'a' is missing in type '{}'.\nProperty 'a' is declared here."
-        );
+        assert_eq!((f[0].file.as_deref(), f[0].line, f[0].col, f[0].code.as_deref()), (Some("/tmp/caps/abc/comp1/index.ts"), Some(1), Some(14), Some("TS2322")));
+        assert_eq!(f[0].message, "Type 'string' is not assignable to type 'number'.");
+        assert_eq!((f[1].file.as_deref(), f[1].line, f[1].col, f[1].code.as_deref()), (Some("src/b.ts"), Some(4), Some(2), Some("TS2554")));
+        assert_eq!((f[2].file.as_deref(), f[2].level), (Some("src/c.ts"), Level::Warning));
+        assert_eq!(f[3].message, "Property 'a' is missing in type '{}'.\nProperty 'a' is declared here.");
     }
 
     #[test]
@@ -1974,27 +1444,12 @@ mod tests {
         let text = "\n/ws/comp1/index.ts\n  1:7   error    'unused' is assigned a value but never used  no-unused-vars\n  4:1   warning  Unexpected console statement                  no-console\n\n✖ 2 problems (1 error, 1 warning)\n";
         let f = parse_eslint(text);
         assert_eq!(f.len(), 2, "{f:?}");
-        assert_eq!(
-            (f[0].file.as_deref(), f[0].line, f[0].col, f[0].level),
-            (Some("/ws/comp1/index.ts"), Some(1), Some(7), Level::Error)
-        );
-        assert_eq!(
-            (f[0].message.as_str(), f[0].code.as_deref()),
-            (
-                "'unused' is assigned a value but never used",
-                Some("no-unused-vars")
-            )
-        );
-        assert_eq!(
-            (f[1].level, f[1].code.as_deref()),
-            (Level::Warning, Some("no-console"))
-        );
+        assert_eq!((f[0].file.as_deref(), f[0].line, f[0].col, f[0].level), (Some("/ws/comp1/index.ts"), Some(1), Some(7), Level::Error));
+        assert_eq!((f[0].message.as_str(), f[0].code.as_deref()), ("'unused' is assigned a value but never used", Some("no-unused-vars")));
+        assert_eq!((f[1].level, f[1].code.as_deref()), (Level::Warning, Some("no-console")));
         let json = serde_json::json!([{ "filePath": "/ws/comp1/index.ts", "messages": [{ "line": 2, "column": 3, "severity": 2, "message": "bad", "ruleId": "no-var" }, { "line": 5, "column": 1, "severity": 1, "message": "meh", "ruleId": null }] }]);
         let f = eslint_json(&json);
-        assert_eq!(
-            (f[0].line, f[0].col, f[0].level, f[0].code.as_deref()),
-            (Some(2), Some(3), Level::Error, Some("no-var"))
-        );
+        assert_eq!((f[0].line, f[0].col, f[0].level, f[0].code.as_deref()), (Some(2), Some(3), Level::Error, Some("no-var")));
         assert_eq!((f[1].level, f[1].code.as_deref()), (Level::Warning, None));
     }
 
@@ -2003,59 +1458,20 @@ mod tests {
         let jest = "  ● comp2 › adds\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 2\n    Received: 1\n\n    > 3 |     expect(1).toBe(2);\n        |               ^\n\n      at Object.toBe (comp2/comp2.spec.js:3:15)\n      at node_modules/jest-circus/build/utils.js:298:28\n";
         let f = parse_test_failures(jest);
         assert_eq!(f.len(), 1, "{f:?}");
-        assert_eq!(
-            (
-                f[0].test.as_deref(),
-                f[0].file.as_deref(),
-                f[0].line,
-                f[0].col
-            ),
-            (
-                Some("comp2 › adds"),
-                Some("comp2/comp2.spec.js"),
-                Some(3),
-                Some(15)
-            )
-        );
-        assert_eq!(
-            f[0].message,
-            "expect(received).toBe(expected) // Object.is equality"
-        );
+        assert_eq!((f[0].test.as_deref(), f[0].file.as_deref(), f[0].line, f[0].col), (Some("comp2 › adds"), Some("comp2/comp2.spec.js"), Some(3), Some(15)));
+        assert_eq!(f[0].message, "expect(received).toBe(expected) // Object.is equality");
         let mocha = "  1) comp3\n       fails:\n     AssertionError: expected 1 to equal 2\n      at Context.<anonymous> (/ws/comp3/comp3.spec.js:5:20)\n      at process.processImmediate (node:internal/timers:476:21)\n";
         let f = parse_test_failures(mocha);
-        assert_eq!(
-            (f[0].test.as_deref(), f[0].file.as_deref(), f[0].line),
-            (
-                Some("comp3 › fails"),
-                Some("/ws/comp3/comp3.spec.js"),
-                Some(5)
-            )
-        );
+        assert_eq!((f[0].test.as_deref(), f[0].file.as_deref(), f[0].line), (Some("comp3 › fails"), Some("/ws/comp3/comp3.spec.js"), Some(5)));
         assert_eq!(f[0].message, "AssertionError: expected 1 to equal 2");
         let vitest = " FAIL  comp4/comp4.spec.ts > comp4 > works\nAssertionError: expected 1 to be 2\n ❯ comp4/comp4.spec.ts:4:15\n";
         let f = parse_test_failures(vitest);
-        assert_eq!(
-            (
-                f[0].test.as_deref(),
-                f[0].file.as_deref(),
-                f[0].line,
-                f[0].col
-            ),
-            (
-                Some("comp4 › works"),
-                Some("comp4/comp4.spec.ts"),
-                Some(4),
-                Some(15)
-            )
-        );
+        assert_eq!((f[0].test.as_deref(), f[0].file.as_deref(), f[0].line, f[0].col), (Some("comp4 › works"), Some("comp4/comp4.spec.ts"), Some(4), Some(15)));
     }
 
     #[test]
     fn build_errors_name_workspace_files_not_capsules() {
-        let m = PathMap::new(Path::new("/ws")).capsule(
-            Path::new("/cache/capsules/abc/ui.price-tag"),
-            "shop/ui/price-tag",
-        );
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/ui.price-tag"), "shop/ui/price-tag");
         let text = "Failed task 1: \"compiler:TypescriptCompile\"\ncomponent: acme/ui/price-tag\n/home/runner/cache/capsules/de41/ui.price-tag/price-tag.tsx(16,39): error TS2322: Type 'number'\n  at (/cache/capsules/abc/ui.price-tag/x.ts:3:1)\nsee /etc/passwd and a/b/c";
         assert_eq!(
             map_text(text, &m),
@@ -2072,55 +1488,16 @@ mod tests {
         let f = parse_any(MDX_ERROR);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!((f[0].file.as_deref(), f[0].line, f[0].col), (Some("/home/u/Library/Caches/bitx/capsules/de41/utils.format-price/format-price.docs.mdx"), Some(12), Some(2)));
-        assert!(
-            f[0].message
-                .starts_with("Unexpected character `!` (U+0021) before name"),
-            "{}",
-            f[0].message
-        );
-        let m = PathMap::new(Path::new("/ws")).capsule(
-            Path::new("/home/u/Library/Caches/bitx/capsules/de41/utils.format-price"),
-            "shop/utils/format-price",
-        );
-        let a = annotations(
-            &f,
-            &m,
-            "acme/utils/format-price",
-            Some("shop/utils/format-price"),
-            "[Preview: GeneratePreview]",
-            None,
-        );
-        assert_eq!(
-            (a[0].file.as_deref(), a[0].line, a[0].col),
-            (
-                Some("shop/utils/format-price/format-price.docs.mdx"),
-                Some(12),
-                Some(2)
-            )
-        );
+        assert!(f[0].message.starts_with("Unexpected character `!` (U+0021) before name"), "{}", f[0].message);
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/home/u/Library/Caches/bitx/capsules/de41/utils.format-price"), "shop/utils/format-price");
+        let a = annotations(&f, &m, "acme/utils/format-price", Some("shop/utils/format-price"), "[Preview: GeneratePreview]", None);
+        assert_eq!((a[0].file.as_deref(), a[0].line, a[0].col), (Some("shop/utils/format-price/format-price.docs.mdx"), Some(12), Some(2)));
         // for a reader: the loader by its package, the module's file in the workspace at the line; no loader chain
         let text = map_text(&readable_module_errors(MDX_ERROR, &m), &m);
-        assert!(
-            text.contains(
-                "message:   × Module build failed (from @teambit/mdx.modules.mdx-pre-loader):\n"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("\nfile: shop/utils/format-price/format-price.docs.mdx:12:2\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("╰─▶   × format-price.docs.mdx:12:2: Unexpected character"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("moduleIdentifier")
-                && !text.contains("moduleName")
-                && !text.contains(".pnpm")
-                && !text.contains("capsules"),
-            "{text}"
-        );
+        assert!(text.contains("message:   × Module build failed (from @teambit/mdx.modules.mdx-pre-loader):\n"), "{text}");
+        assert!(text.contains("\nfile: shop/utils/format-price/format-price.docs.mdx:12:2\n"), "{text}");
+        assert!(text.contains("╰─▶   × format-price.docs.mdx:12:2: Unexpected character"), "{text}");
+        assert!(!text.contains("moduleIdentifier") && !text.contains("moduleName") && !text.contains(".pnpm") && !text.contains("capsules"), "{text}");
     }
 
     #[test]
@@ -2129,120 +1506,54 @@ mod tests {
         let f = parse_any(&text);
         assert_eq!(f.len(), 2, "{f:?}");
         assert_eq!((f[0].line, f[0].col), (Some(12), Some(2)));
-        assert_eq!(
-            (f[1].file.as_deref(), f[1].line, f[1].code.as_deref()),
-            (Some("/ws/comp1/index.ts"), Some(1), Some("TS2322"))
-        );
+        assert_eq!((f[1].file.as_deref(), f[1].line, f[1].code.as_deref()), (Some("/ws/comp1/index.ts"), Some(1), Some("TS2322")));
     }
 
     #[test]
     fn a_relative_path_is_not_read_as_an_absolute_one() {
-        let m = PathMap::new(Path::new("/ws")).capsule(
-            Path::new("/cache/capsules/abc/ui.button"),
-            "components/button",
-        );
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/ui.button"), "components/button");
         // (it was `.index.js` and `..components/…`)
-        assert_eq!(
-            map_paths("failed (from ./node_modules/x/index.js):", &m, None),
-            "failed (from ./node_modules/x/index.js):"
-        );
-        assert_eq!(
-            map_text("moduleName: ../../cache/capsules/abc/ui.button/a.mdx", &m),
-            "moduleName: components/button/a.mdx"
-        );
+        assert_eq!(map_paths("failed (from ./node_modules/x/index.js):", &m, None), "failed (from ./node_modules/x/index.js):");
+        assert_eq!(map_text("moduleName: ../../cache/capsules/abc/ui.button/a.mdx", &m), "moduleName: components/button/a.mdx");
         assert_eq!(map_text("see ./src/a.ts", &m), "see ./src/a.ts");
     }
 
     #[test]
     fn a_component_id_is_not_read_as_a_path() {
-        let m = PathMap::new(Path::new("/ws"))
-            .capsule(Path::new("/cache/capsules/abc/oven"), "packages/oven");
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/oven"), "packages/oven");
         let text = "not compiled: its dependency cocycles.slice/oven failed to compile, so there are no declarations to type-check it with";
         assert_eq!(map_paths(text, &m, None), text);
-        assert_eq!(
-            map_paths(
-                "see bitdev.node/node-env@6.0.29 (/cache/capsules/abc/oven/x.ts:3:1)",
-                &m,
-                None
-            ),
-            "see bitdev.node/node-env@6.0.29 (packages/oven/x.ts:3:1)"
-        );
+        assert_eq!(map_paths("see bitdev.node/node-env@6.0.29 (/cache/capsules/abc/oven/x.ts:3:1)", &m, None), "see bitdev.node/node-env@6.0.29 (packages/oven/x.ts:3:1)");
     }
 
     /// A Windows path - backslashes or forward slashes after its drive - is mapped too: its drive's colon isn't the
     /// end of it, and a word with a scheme (`https://…`) still isn't one.
     #[test]
     fn a_windows_path_is_mapped_to_the_workspace() {
-        let m =
-            PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/comp2"), "comp2");
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/comp2"), "comp2");
         let ts = r"C:\Users\me\AppData\Local\bitx\capsules\ee67\comp2\index.js(1,1): error TS2322: Type 'string' is not assignable to type 'number'.";
-        assert_eq!(
-            map_text(ts, &m),
-            "comp2/index.js(1,1): error TS2322: Type 'string' is not assignable to type 'number'."
-        );
-        assert_eq!(
-            map_text(
-                "at (C:/Users/me/AppData/Local/bitx/capsules/ee67/comp2/a.ts:3:15)",
-                &m
-            ),
-            "at (comp2/a.ts:3:15)"
-        );
-        assert_eq!(
-            map_paths(r"from C:\elsewhere\x.js:", &m, None),
-            "from x.js:"
-        );
-        assert_eq!(
-            map_text("see https://bit.dev/x", &m),
-            "see https://bit.dev/x"
-        );
+        assert_eq!(map_text(ts, &m), "comp2/index.js(1,1): error TS2322: Type 'string' is not assignable to type 'number'.");
+        assert_eq!(map_text("at (C:/Users/me/AppData/Local/bitx/capsules/ee67/comp2/a.ts:3:15)", &m), "at (comp2/a.ts:3:15)");
+        assert_eq!(map_paths(r"from C:\elsewhere\x.js:", &m, None), "from x.js:");
+        assert_eq!(map_text("see https://bit.dev/x", &m), "see https://bit.dev/x");
         // a frame's file URL (Node's ESM): its drive after a slash, an 8.3 name's `~` escaped
         let m = PathMap::new(Path::new("C:/Users/RUNNER~1/ws"));
-        assert_eq!(
-            m.to_workspace("file:///C:/Users/RUNNER%7E1/ws/comp1/comp1.spec.ts", None)
-                .as_deref(),
-            Some("comp1/comp1.spec.ts")
-        );
+        assert_eq!(m.to_workspace("file:///C:/Users/RUNNER%7E1/ws/comp1/comp1.spec.ts", None).as_deref(), Some("comp1/comp1.spec.ts"));
         assert_eq!(m.to_workspace("file:///home/u/x%zz.ts", None), None);
     }
 
     #[test]
     fn maps_capsule_and_absolute_paths_to_the_workspace() {
         let ws = Path::new("/home/u/ws");
-        let m = PathMap::new(ws).capsule(
-            Path::new("/cache/capsules/abc/ui.button"),
-            "components/button",
-        );
-        assert_eq!(
-            m.to_workspace("/cache/capsules/abc/ui.button/index.ts", None)
-                .as_deref(),
-            Some("components/button/index.ts")
-        );
-        assert_eq!(
-            m.to_workspace("/other/capsules/def/ui.button/src/a.ts", None)
-                .as_deref(),
-            Some("components/button/src/a.ts")
-        );
-        assert_eq!(
-            m.to_workspace("ui.button/button.spec.tsx", None).as_deref(),
-            Some("components/button/button.spec.tsx")
-        );
-        assert_eq!(
-            m.to_workspace("/home/u/ws/comp1/index.ts", None).as_deref(),
-            Some("comp1/index.ts")
-        );
-        assert_eq!(
-            m.to_workspace("index.ts", Some("comp1")).as_deref(),
-            Some("comp1/index.ts")
-        );
-        assert_eq!(
-            m.to_workspace("comp1/index.ts", Some("comp1")).as_deref(),
-            Some("comp1/index.ts")
-        );
+        let m = PathMap::new(ws).capsule(Path::new("/cache/capsules/abc/ui.button"), "components/button");
+        assert_eq!(m.to_workspace("/cache/capsules/abc/ui.button/index.ts", None).as_deref(), Some("components/button/index.ts"));
+        assert_eq!(m.to_workspace("/other/capsules/def/ui.button/src/a.ts", None).as_deref(), Some("components/button/src/a.ts"));
+        assert_eq!(m.to_workspace("ui.button/button.spec.tsx", None).as_deref(), Some("components/button/button.spec.tsx"));
+        assert_eq!(m.to_workspace("/home/u/ws/comp1/index.ts", None).as_deref(), Some("comp1/index.ts"));
+        assert_eq!(m.to_workspace("index.ts", Some("comp1")).as_deref(), Some("comp1/index.ts"));
+        assert_eq!(m.to_workspace("comp1/index.ts", Some("comp1")).as_deref(), Some("comp1/index.ts"));
         // never a machine's path, nor a dependency's
         assert_eq!(m.to_workspace("/usr/lib/node/x.js", None), None);
-        assert_eq!(
-            m.to_workspace("/home/u/ws/node_modules/x/index.d.ts", None),
-            None
-        );
+        assert_eq!(m.to_workspace("/home/u/ws/node_modules/x/index.d.ts", None), None);
     }
 }

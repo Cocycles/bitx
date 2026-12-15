@@ -48,9 +48,7 @@ impl Progress {
             // finished steps stay, above the live line
             let print_steps = |drawn: &mut bool| {
                 for (line, took) in progress::take_steps() {
-                    let took = took
-                        .map(|d| format!("  {}", duration(d)))
-                        .unwrap_or_default();
+                    let took = took.map(|d| format!("  {}", duration(d))).unwrap_or_default();
                     if tty {
                         eprintln!("\r\x1b[2K   \x1b[32m✓\x1b[0m {line}\x1b[2m{took}\x1b[0m");
                         *drawn = false;
@@ -73,8 +71,7 @@ impl Progress {
                     continue;
                 }
                 if tty {
-                    let mut line =
-                        format!("\x1b[36m{}\x1b[0m {command}", FRAMES[frame % FRAMES.len()]);
+                    let mut line = format!("\x1b[36m{}\x1b[0m {command}", FRAMES[frame % FRAMES.len()]);
                     if let Some(p) = &phase {
                         line.push_str(&format!(" \x1b[2m·\x1b[0m {p}"));
                         if total > 0 {
@@ -83,10 +80,7 @@ impl Progress {
                             line.push_str(&format!(" · {done}"));
                         }
                     }
-                    line.push_str(&format!(
-                        " \x1b[2m· {:.1}s\x1b[0m",
-                        started.elapsed().as_secs_f64()
-                    ));
+                    line.push_str(&format!(" \x1b[2m· {:.1}s\x1b[0m", started.elapsed().as_secs_f64()));
                     eprint!("\r\x1b[2K{line}");
                     let _ = std::io::stderr().flush();
                     drawn = true;
@@ -105,10 +99,7 @@ impl Progress {
             }
             print_steps(&mut drawn);
         });
-        Progress {
-            stop,
-            handle: Some(handle),
-        }
+        Progress { stop, handle: Some(handle) }
     }
 
     /// Stop drawing (before printing the result).

@@ -27,16 +27,8 @@ fn hoist_pattern_star() {
     h.bit("install is-positive is-odd@3.0.0");
     assert!(h.path("node_modules/.pnpm/node_modules/is-number").exists());
     // (pnpm's hoistGraph leaves out the root's own dependencies: the root links them)
-    assert!(
-        h.path("node_modules/is-positive").exists()
-            && !h
-                .path("node_modules/.pnpm/node_modules/is-positive")
-                .exists()
-    );
-    assert!(
-        !h.path("node_modules/is-number").exists(),
-        "a subdependency isn't publicly hoisted"
-    );
+    assert!(h.path("node_modules/is-positive").exists() && !h.path("node_modules/.pnpm/node_modules/is-positive").exists());
+    assert!(!h.path("node_modules/is-number").exists(), "a subdependency isn't publicly hoisted");
 }
 
 /// 'pnpm install with default settings' > 'should run pnpm with public-hoist-pattern set'

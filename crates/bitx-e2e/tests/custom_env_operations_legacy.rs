@@ -150,10 +150,7 @@ fn generate_env_jsonc(h: &Helper, dir: &str, policy: Value) {
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(
-        &format!("{dir}/env.jsonc"),
-        &serde_json::to_string_pretty(&content).unwrap(),
-    );
+    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&content).unwrap());
 }
 
 /// `workspaceJsonc.addPolicyToDependencyResolver({ dependencies: { ...existing, name: version } })`.
@@ -164,10 +161,7 @@ fn pin_workspace_dependency(h: &Helper, name: &str, version: &str) {
         v[dr]["policy"]["dependencies"] = json!({});
     }
     v[dr]["policy"]["dependencies"][name] = json!(version);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `env.setCustomNewEnv(folder)` with the default base package `@teambit/react.react-env@1.3.5` and `ENV_POLICY`.
@@ -194,6 +188,7 @@ fn env_id(name: &str) -> String {
 }
 
 // ---------------------------------------------------------------- helpers
+
 
 /// workspace.jsonc without its comments.
 fn strip_jsonc(s: &str) -> String {
@@ -254,10 +249,7 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, repla
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `env.getComponentEnv(id)`: the `env` fragment of `show --json`.
@@ -278,12 +270,7 @@ fn issue_types(h: &Helper) -> Vec<String> {
         .into_iter()
         .flatten()
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
-        .filter_map(|i| {
-            i["type"]
-                .as_str()
-                .map(String::from)
-                .or_else(|| i.as_str().map(String::from))
-        })
+        .filter_map(|i| i["type"].as_str().map(String::from).or_else(|| i.as_str().map(String::from)))
         .collect()
 }
 
@@ -304,36 +291,21 @@ fn populate(h: &Helper, n: usize, rewire: bool) {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write(
-        "app.js",
-        "const comp1 = require('./comp1');\nconsole.log(comp1())",
-    );
+    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
 }
 
 /// `createBitEnvPluginEnv`: an env defined solely by a `*.bit-env.*` plugin file (no env-of-env configured).
 fn create_bit_env_plugin_env(h: &Helper) {
-    h.write(
-        "my-env/my-env.bit-env.ts",
-        "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n",
-    );
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';",
-    );
+    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n");
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';");
     h.bit("add my-env");
     h.bit("compile");
 }
 
 /// `env.setEmptyEnv()`.
 fn set_empty_env(h: &Helper) {
-    h.write(
-        "empty-env/empty-env.bit-env.ts",
-        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
-    );
-    h.write(
-        "empty-env/index.ts",
-        "export { EmptyEnv } from './empty-env.bit-env';",
-    );
+    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
+    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
     h.bit("add empty-env");
     h.bit("envs set empty-env teambit.envs/env");
 }
@@ -348,10 +320,7 @@ fn env_in_workspace_jsonc_retag_with_build() {
     let name = set_custom_env(&h);
     let mut v = workspace_jsonc(&h);
     v[env_id(name)] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
     h.bit("tag");
     h.bit("tag --unmodified -m tag-message --build");
 }
@@ -395,10 +364,7 @@ fn env_newer_in_workspace_show_env() {
 fn env_newer_in_workspace_show_has_no_old_version() {
     let h = env_newer_in_workspace();
     let out = h.bit("show comp1");
-    assert!(
-        !out.contains(&format!("{}@0.0.1", env_id("node-env"))),
-        "{out}"
-    );
+    assert!(!out.contains(&format!("{}@0.0.1", env_id("node-env"))), "{out}");
 }
 
 // ---------------------------------------------------------------- rename custom env
@@ -427,11 +393,7 @@ fn tagged_custom_env_replaced_no_multiple_envs() {
     h.bit(&format!("envs set comp1 {}", env_id(name)));
     h.bit("tag");
     h.bit("envs set comp1 teambit.react/react-env@1.0.5");
-    assert!(
-        !issue_types(&h).contains(&"MultipleEnvs".to_string()),
-        "{}",
-        h.status()
-    );
+    assert!(!issue_types(&h).contains(&"MultipleEnvs".to_string()), "{}", h.status());
 }
 
 // ---------------------------------------------------------------- circular env <-> component (skipped in legacy)
@@ -500,12 +462,7 @@ fn eject_conf_writes_the_env_without_version() {
     h.bit("eject-conf comp1");
     let cj: Value = serde_json::from_str(&h.read("comp1/component.json")).unwrap();
     assert!(cj["extensions"].get(env_id("node-env")).is_some(), "{cj}");
-    assert!(
-        cj["extensions"]
-            .get(format!("{}@0.0.1", env_id("node-env")))
-            .is_none(),
-        "{cj}"
-    );
+    assert!(cj["extensions"].get(format!("{}@0.0.1", env_id("node-env"))).is_none(), "{cj}");
 }
 
 // ---------------------------------------------------------------- an empty env
@@ -583,10 +540,7 @@ export default new LintEnv();
 "
     );
     h.write("lint-env/lint-env.bit-env.ts", &env);
-    h.write(
-        "lint-env/index.ts",
-        "export { LintEnv } from './lint-env.bit-env';",
-    );
+    h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';");
     h.bit("add lint-env");
     h.bit("envs set lint-env teambit.envs/env");
     populate(&h, 1, false);
@@ -607,26 +561,9 @@ fn lint_marks_errors_of_an_env_whose_build_has_no_lint_task() {
     let r = h.run("lint");
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains("not allowed"), "{}", r.out);
-    assert!(
-        r.out.contains(&format!(
-            "not linted by its build: {}'s pipeline has no lint task",
-            env_id("lint-env")
-        )),
-        "{}",
-        r.out
-    );
-    assert!(
-        r.out
-            .contains("1 of the errors are in 1 component their build doesn't lint"),
-        "{}",
-        r.out
-    );
-    assert!(
-        r.out
-            .contains("0 components with errors would fail a build"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains(&format!("not linted by its build: {}'s pipeline has no lint task", env_id("lint-env"))), "{}", r.out);
+    assert!(r.out.contains("1 of the errors are in 1 component their build doesn't lint"), "{}", r.out);
+    assert!(r.out.contains("0 components with errors would fail a build"), "{}", r.out);
 }
 
 /// … and an env whose pipeline lints: its errors are a build's errors, nothing to mark.
@@ -679,10 +616,7 @@ fn invalid_env_jsonc() -> Helper {
 #[ignore = "bitx missing: env.jsonc policy validation (status succeeds)"]
 fn invalid_env_jsonc_entry_not_an_object() {
     let h = invalid_env_jsonc();
-    h.write(
-        "node-env/env.jsonc",
-        "{\n  \"policy\": {\n    \"dev\": [\n      \"lodash\"\n    ]\n  }\n}",
-    );
+    h.write("node-env/env.jsonc", "{\n  \"policy\": {\n    \"dev\": [\n      \"lodash\"\n    ]\n  }\n}");
     let out = h.fails("status");
     assert!(
         out.contains("failed validating the env.jsonc file. policy.dev entry must be an object, got type \"string\" value: \"lodash\""),

@@ -9,11 +9,7 @@ use crate::repo::Repository;
 const FILE: &str = "staged-cascades.json";
 
 fn load(repo: &Repository) -> Vec<Value> {
-    std::fs::read(repo.path.join(FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    std::fs::read(repo.path.join(FILE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
 fn save(repo: &Repository, entries: &[Value]) -> Result<()> {
@@ -28,11 +24,7 @@ fn save(repo: &Repository, entries: &[Value]) -> Result<()> {
 
 /// Records the cascade snaps a snap made: (component id, new hash, the hidden head it replaced), made because of
 /// the snaps `by`.
-pub fn record(
-    repo: &Repository,
-    cascades: &[(String, String, String)],
-    by: &[String],
-) -> Result<()> {
+pub fn record(repo: &Repository, cascades: &[(String, String, String)], by: &[String]) -> Result<()> {
     if cascades.is_empty() {
         return Ok(());
     }
@@ -57,19 +49,11 @@ pub fn clear(repo: &Repository) {
 /// it had before the earliest of them. The (id, head) pairs to restore.
 pub fn undo(repo: &Repository, removed: &[String]) -> Result<Vec<(String, String)>> {
     let entries = load(repo);
-    let (gone, kept): (Vec<Value>, Vec<Value>) = entries.into_iter().partition(|e| {
-        e["by"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|b| b.as_str().is_some_and(|b| removed.iter().any(|r| r == b)))
-    });
+    let (gone, kept): (Vec<Value>, Vec<Value>) = entries.into_iter().partition(|e| e["by"].as_array().into_iter().flatten().any(|b| b.as_str().is_some_and(|b| removed.iter().any(|r| r == b))));
     let mut restore: Vec<(String, String)> = Vec::new();
     // the earliest undone cascade of a component holds the head from before them all
     for e in &gone {
-        let (Some(id), Some(prev)) = (e["id"].as_str(), e["previous"].as_str()) else {
-            continue;
-        };
+        let (Some(id), Some(prev)) = (e["id"].as_str(), e["previous"].as_str()) else { continue };
         if !restore.iter().any(|(i, _)| i == id) {
             restore.push((id.to_string(), prev.to_string()));
         }

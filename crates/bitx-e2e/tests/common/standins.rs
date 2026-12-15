@@ -188,10 +188,7 @@ impl NpmRegistry {
 
     /// Publish one stand-in (another version a case pins), unless the registry has that version already.
     pub fn publish_standin(&self, h: &Helper, p: &Package) {
-        if !self
-            .packument(&p.name)
-            .is_some_and(|m| m["versions"].get(&p.version).is_some())
-        {
+        if !self.packument(&p.name).is_some_and(|m| m["versions"].get(&p.version).is_some()) {
             self.publish(h, p);
         }
     }

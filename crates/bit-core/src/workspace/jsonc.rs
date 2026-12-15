@@ -93,53 +93,25 @@ pub fn set_value(src: &str, path: &[&str], value: &Value) -> Result<String> {
         let last = depth == path.len() - 1;
         // `#<n>`: an array's existing element n
         if let Some(n) = key.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
-            anyhow::ensure!(
-                b.get(obj) == Some(&b'['),
-                "{} isn't an array",
-                path[..depth].join(".")
-            );
-            let (s, e) = *array_elements(b, obj)?
-                .get(n)
-                .ok_or_else(|| anyhow::anyhow!("{} has no element {n}", path[..depth].join(".")))?;
+            anyhow::ensure!(b.get(obj) == Some(&b'['), "{} isn't an array", path[..depth].join("."));
+            let (s, e) = *array_elements(b, obj)?.get(n).ok_or_else(|| anyhow::anyhow!("{} has no element {n}", path[..depth].join(".")))?;
             if last {
-                return Ok(format!(
-                    "{}{}{}",
-                    &src[..s],
-                    serde_json::to_string(value)?,
-                    &src[e..]
-                ));
+                return Ok(format!("{}{}{}", &src[..s], serde_json::to_string(value)?, &src[e..]));
             }
             obj = s;
             continue;
         }
-        anyhow::ensure!(
-            b.get(obj) == Some(&b'{'),
-            "{} isn't an object",
-            path[..depth].join(".")
-        );
+        anyhow::ensure!(b.get(obj) == Some(&b'{'), "{} isn't an object", path[..depth].join("."));
         let (members, close) = object_members(b, obj)?;
         match members.iter().find(|m| m.key == *key) {
             Some(m) if last => {
-                return Ok(format!(
-                    "{}{}{}",
-                    &src[..m.value.0],
-                    serde_json::to_string(value)?,
-                    &src[m.value.1..]
-                ));
+                return Ok(format!("{}{}{}", &src[..m.value.0], serde_json::to_string(value)?, &src[m.value.1..]));
             }
-            Some(m)
-                if b[m.value.0] == b'{'
-                    || (b[m.value.0] == b'[' && path[depth + 1].starts_with('#')) =>
-            {
-                obj = m.value.0
-            }
+            Some(m) if b[m.value.0] == b'{' || (b[m.value.0] == b'[' && path[depth + 1].starts_with('#')) => obj = m.value.0,
             Some(_) => anyhow::bail!("{} isn't an object", path[..=depth].join(".")),
             None => {
                 // indentation: an existing member's, else the object's own plus two spaces
-                let indent = members
-                    .first()
-                    .map(|m| line_indent(src, m.key_start))
-                    .unwrap_or_else(|| format!("{}  ", line_indent(src, obj)));
+                let indent = members.first().map(|m| line_indent(src, m.key_start)).unwrap_or_else(|| format!("{}  ", line_indent(src, obj)));
                 let mut v = serde_json::to_string(value)?;
                 for (i, k) in path[depth + 1..].iter().enumerate().rev() {
                     let inner = format!("{indent}{}", "  ".repeat(i + 1));
@@ -156,25 +128,12 @@ pub fn set_value(src: &str, path: &[&str], value: &Value) -> Result<String> {
                             rest.is_empty() || rest.starts_with("//")
                         });
                         let at = line_end.unwrap_or(after);
-                        let (comma, trailing) = if m.comma.is_some() {
-                            ("", ",")
-                        } else {
-                            (",", "")
-                        };
-                        format!(
-                            "{}{comma}{}\n{indent}{entry}{trailing}{}",
-                            &src[..m.value.1],
-                            &src[m.value.1..at],
-                            &src[at..]
-                        )
+                        let (comma, trailing) = if m.comma.is_some() { ("", ",") } else { (",", "") };
+                        format!("{}{comma}{}\n{indent}{entry}{trailing}{}", &src[..m.value.1], &src[m.value.1..at], &src[at..])
                     }
                     None => {
                         let close_indent = line_indent(src, obj);
-                        format!(
-                            "{}{{\n{indent}{entry}\n{close_indent}}}{}",
-                            &src[..obj],
-                            &src[close + 1..]
-                        )
+                        format!("{}{{\n{indent}{entry}\n{close_indent}}}{}", &src[..obj], &src[close + 1..])
                     }
                 });
             }
@@ -192,16 +151,10 @@ pub fn set_value_pretty(src: &str, path: &[&str], value: &Value) -> Result<Strin
     const MARK: &str = "\u{1}bitx-pretty\u{1}";
     let out = set_value(src, path, &Value::String(MARK.into()))?;
     let marked = serde_json::to_string(MARK)?;
-    let at = out
-        .find(&marked)
-        .ok_or_else(|| anyhow::anyhow!("placeholder lost"))?;
+    let at = out.find(&marked).ok_or_else(|| anyhow::anyhow!("placeholder lost"))?;
     let indent = line_indent(&out, at);
     let pretty = serde_json::to_string_pretty(value)?.replace('\n', &format!("\n{indent}"));
-    Ok(format!(
-        "{}{pretty}{}",
-        &out[..at],
-        &out[at + marked.len()..]
-    ))
+    Ok(format!("{}{pretty}{}", &out[..at], &out[at + marked.len()..]))
 }
 
 /// `src` without the member at `path` (and its comma; a last member takes the previous one's comma), the
@@ -212,9 +165,7 @@ pub fn remove_key(src: &str, path: &[&str]) -> Result<(String, bool)> {
     anyhow::ensure!(b.get(obj) == Some(&b'{'), "not a JSON object");
     for (depth, key) in path.iter().enumerate() {
         let (members, _) = object_members(b, obj)?;
-        let Some(idx) = members.iter().position(|m| m.key == *key) else {
-            return Ok((src.to_string(), false));
-        };
+        let Some(idx) = members.iter().position(|m| m.key == *key) else { return Ok((src.to_string(), false)) };
         let m = &members[idx];
         if depth < path.len() - 1 {
             if b[m.value.0] != b'{' {
@@ -225,26 +176,12 @@ pub fn remove_key(src: &str, path: &[&str]) -> Result<(String, bool)> {
         }
         // from the start of its line when the key opens it
         let line_start = src[..m.key_start].rfind('\n').map(|n| n + 1).unwrap_or(0);
-        let start = if src[line_start..m.key_start].trim().is_empty() {
-            line_start
-        } else {
-            m.key_start
-        };
+        let start = if src[line_start..m.key_start].trim().is_empty() { line_start } else { m.key_start };
         let (start, end) = match m.comma {
             Some(c) => {
                 let after = c + 1;
-                let eol = src[after..]
-                    .find('\n')
-                    .map(|n| after + n + 1)
-                    .unwrap_or(src.len());
-                (
-                    start,
-                    if src[after..eol].trim().is_empty() {
-                        eol
-                    } else {
-                        after
-                    },
-                )
+                let eol = src[after..].find('\n').map(|n| after + n + 1).unwrap_or(src.len());
+                (start, if src[after..eol].trim().is_empty() { eol } else { after })
             }
             None => match idx.checked_sub(1).and_then(|p| members[p].comma) {
                 Some(prev_comma) => (prev_comma, m.value.1),
@@ -272,9 +209,7 @@ pub fn rename_root_key(src: &str, old: &str, new: &str) -> Result<(String, bool)
         let renamed = if m.key == old {
             Some(new.to_string())
         } else {
-            m.key
-                .strip_prefix(&format!("{old}@"))
-                .map(|v| format!("{new}@{v}"))
+            m.key.strip_prefix(&format!("{old}@")).map(|v| format!("{new}@{v}"))
         };
         if let Some(k) = renamed {
             let end = value_end(b, m.key_start)?;
@@ -312,12 +247,7 @@ fn object_members(b: &[u8], open: usize) -> Result<(Vec<Member>, usize)> {
                 if comma.is_some() {
                     i = skip_trivia(b, i + 1);
                 }
-                out.push(Member {
-                    key,
-                    key_start,
-                    value: (vs, ve),
-                    comma,
-                });
+                out.push(Member { key, key_start, value: (vs, ve), comma });
             }
             _ => anyhow::bail!("unexpected input at byte {i}"),
         }
@@ -357,9 +287,7 @@ fn value_end(b: &[u8], i: usize) -> Result<usize> {
             while j < b.len() {
                 match b[j] {
                     b'"' => j = value_end(b, j)? - 1,
-                    b'/' if matches!(b.get(j + 1), Some(b'/') | Some(b'*')) => {
-                        j = skip_trivia(b, j) - 1
-                    }
+                    b'/' if matches!(b.get(j + 1), Some(b'/') | Some(b'*')) => j = skip_trivia(b, j) - 1,
                     b'{' | b'[' => depth += 1,
                     b'}' | b']' => {
                         depth -= 1;
@@ -373,10 +301,7 @@ fn value_end(b: &[u8], i: usize) -> Result<usize> {
             }
             anyhow::bail!("unterminated object")
         }
-        Some(_) => Ok(i + b[i..]
-            .iter()
-            .position(|c| matches!(c, b',' | b'}' | b']') || c.is_ascii_whitespace() || *c == b'/')
-            .unwrap_or(b.len() - i)),
+        Some(_) => Ok(i + b[i..].iter().position(|c| matches!(c, b',' | b'}' | b']') || c.is_ascii_whitespace() || *c == b'/').unwrap_or(b.len() - i)),
         None => anyhow::bail!("unexpected end"),
     }
 }
@@ -406,27 +331,17 @@ fn skip_trivia(b: &[u8], mut i: usize) -> usize {
 /// The whitespace a line starts with (the line holding byte `i`).
 fn line_indent(src: &str, i: usize) -> String {
     let start = src[..i].rfind('\n').map_or(0, |n| n + 1);
-    src[start..]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
+    src[start..].chars().take_while(|c| *c == ' ' || *c == '\t').collect()
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_byte_order_mark_is_kept() {
-        let out = super::set_value(
-            "\u{feff}{\"name\": \"a\"}",
-            &["version"],
-            &serde_json::json!("1.0.1"),
-        )
-        .unwrap();
-        assert!(
-            out.starts_with('\u{feff}') && out.contains("\"version\""),
-            "{out}"
-        );
+        let out = super::set_value("\u{feff}{\"name\": \"a\"}", &["version"], &serde_json::json!("1.0.1")).unwrap();
+        assert!(out.starts_with('\u{feff}') && out.contains("\"version\""), "{out}");
     }
+
 
     #[test]
     fn set_value_pretty_indents() {
@@ -460,10 +375,7 @@ mod tests {
         let src = "{\n  // envs\n  \"a.b/env@1.0.0\": {},\n  \"x\": 1\n}";
         let (out, changed) = super::rename_root_key(src, "a.b/env", "a.b/new-env").unwrap();
         assert!(changed);
-        assert_eq!(
-            out,
-            "{\n  // envs\n  \"a.b/new-env@1.0.0\": {},\n  \"x\": 1\n}"
-        );
+        assert_eq!(out, "{\n  // envs\n  \"a.b/new-env@1.0.0\": {},\n  \"x\": 1\n}");
         assert!(!super::rename_root_key(src, "nope", "x").unwrap().1);
     }
 
@@ -471,24 +383,15 @@ mod tests {
     fn set_string_keeps_everything_else() {
         let src = "/* ws */\n{\n  // the resolver\n  \"a/b\": {\n    \"policy\": {\n      \"dependencies\": {\n        \"x\": \"^1.0.0\" // pinned\n      }\n    }\n  }\n}\n";
         // a new key after the last member, its comment kept
-        let out =
-            super::set_string(src, &["a/b", "policy", "dependencies", "y"], "^2.0.0").unwrap();
+        let out = super::set_string(src, &["a/b", "policy", "dependencies", "y"], "^2.0.0").unwrap();
         assert_eq!(out, "/* ws */\n{\n  // the resolver\n  \"a/b\": {\n    \"policy\": {\n      \"dependencies\": {\n        \"x\": \"^1.0.0\", // pinned\n        \"y\": \"^2.0.0\"\n      }\n    }\n  }\n}\n");
         // an existing key replaced in place
-        let out =
-            super::set_string(src, &["a/b", "policy", "dependencies", "x"], "^1.2.0").unwrap();
+        let out = super::set_string(src, &["a/b", "policy", "dependencies", "x"], "^1.2.0").unwrap();
         assert!(out.contains("\"x\": \"^1.2.0\" // pinned"));
         // missing objects created
-        let out =
-            super::set_string(src, &["a/b", "policy", "peerDependencies", "r"], "^19").unwrap();
-        assert_eq!(
-            super::parse(&out).unwrap()["a/b"]["policy"]["peerDependencies"]["r"],
-            "^19"
-        );
-        assert_eq!(
-            super::parse(&out).unwrap()["a/b"]["policy"]["dependencies"]["x"],
-            "^1.0.0"
-        );
+        let out = super::set_string(src, &["a/b", "policy", "peerDependencies", "r"], "^19").unwrap();
+        assert_eq!(super::parse(&out).unwrap()["a/b"]["policy"]["peerDependencies"]["r"], "^19");
+        assert_eq!(super::parse(&out).unwrap()["a/b"]["policy"]["dependencies"]["x"], "^1.0.0");
         // trailing comma, empty object
         let out = super::set_string("{\"d\": {\"x\": \"1\",\n}}", &["d", "y"], "2").unwrap();
         assert_eq!(super::parse(&out).unwrap()["d"]["y"], "2");
@@ -498,8 +401,7 @@ mod tests {
 
     #[test]
     fn strips_comments_and_trailing_commas() {
-        let v = super::parse("/* a */ {\n // b\n \"x\": \"// not a comment\", \"y\": [1,2,],\n}")
-            .unwrap();
+        let v = super::parse("/* a */ {\n // b\n \"x\": \"// not a comment\", \"y\": [1,2,],\n}").unwrap();
         assert_eq!(v["x"], "// not a comment");
         assert_eq!(v["y"].as_array().unwrap().len(), 2);
     }

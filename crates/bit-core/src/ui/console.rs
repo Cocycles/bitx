@@ -62,16 +62,7 @@ impl Console {
     fn new(log: Option<PathBuf>) -> Console {
         let tty = std::io::stderr().is_terminal();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Console {
-            tty,
-            color,
-            log,
-            inner: Mutex::new(Inner {
-                servers: vec![],
-                drawn: 0,
-                frame: 0,
-            }),
-        }
+        Console { tty, color, log, inner: Mutex::new(Inner { servers: vec![], drawn: 0, frame: 0 }) }
     }
 
     pub fn log_path(&self) -> Option<&PathBuf> {
@@ -79,11 +70,7 @@ impl Console {
     }
 
     fn paint(&self, code: &str, s: &str) -> String {
-        if self.color {
-            format!("\x1b[{code}m{s}\x1b[0m")
-        } else {
-            s.to_string()
-        }
+        if self.color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
     }
     pub fn dim(&self, s: &str) -> String {
         self.paint("2", s)
@@ -116,11 +103,7 @@ impl Console {
     /// to the log file only (details the terminal doesn't need)
     pub fn detail(&self, s: &str) {
         if let Some(p) = &self.log {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-            {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{s}");
             }
         }
@@ -130,14 +113,7 @@ impl Console {
         let mut inner = self.inner.lock().unwrap();
         let mut err = std::io::stderr().lock();
         self.clear(&mut inner, &mut err);
-        inner.servers = list
-            .into_iter()
-            .map(|(name, components, state)| Server {
-                name,
-                components,
-                state,
-            })
-            .collect();
+        inner.servers = list.into_iter().map(|(name, components, state)| Server { name, components, state }).collect();
         self.draw(&mut inner, &mut err);
     }
 
@@ -147,11 +123,7 @@ impl Console {
         let mut err = std::io::stderr().lock();
         self.clear(&mut inner, &mut err);
         if !inner.servers.iter().any(|s| s.name == name) {
-            inner.servers.push(Server {
-                name: name.to_string(),
-                components,
-                state,
-            });
+            inner.servers.push(Server { name: name.to_string(), components, state });
         }
         self.draw(&mut inner, &mut err);
     }
@@ -165,14 +137,7 @@ impl Console {
             if s.state != state {
                 // piped: a line when a server is ready or fails; on a terminal the block shows it
                 if !self.tty && matches!(state, State::Ready(_) | State::Failed(_)) {
-                    line = Some(self.server_line(
-                        &Server {
-                            name: s.name.clone(),
-                            components: s.components,
-                            state: state.clone(),
-                        },
-                        0,
-                    ));
+                    line = Some(self.server_line(&Server { name: s.name.clone(), components: s.components, state: state.clone() }, 0));
                 }
                 s.state = state;
             }
@@ -185,11 +150,7 @@ impl Console {
 
     fn tick(&self) {
         let mut inner = self.inner.lock().unwrap();
-        if !inner
-            .servers
-            .iter()
-            .any(|s| matches!(s.state, State::Compiling(_)))
-        {
+        if !inner.servers.iter().any(|s| matches!(s.state, State::Compiling(_))) {
             return;
         }
         inner.frame += 1;
@@ -206,21 +167,11 @@ impl Console {
     }
 
     fn server_line(&self, s: &Server, frame: usize) -> String {
-        let comps = self.dim(&format!(
-            "{:>4} component{}",
-            s.components,
-            if s.components == 1 { " " } else { "s" }
-        ));
+        let comps = self.dim(&format!("{:>4} component{}", s.components, if s.components == 1 { " " } else { "s" }));
         let (mark, note) = match &s.state {
             State::Lazy => (self.dim("·"), self.dim("starts when viewed")),
-            State::Compiling(t) => (
-                self.cyan(SPINNER[frame % SPINNER.len()]),
-                self.dim(&format!("compiling {}s", t.elapsed().as_secs())),
-            ),
-            State::Ready(d) => (
-                self.green("✓"),
-                self.dim(&format!("{:.1}s", d.as_secs_f64())),
-            ),
+            State::Compiling(t) => (self.cyan(SPINNER[frame % SPINNER.len()]), self.dim(&format!("compiling {}s", t.elapsed().as_secs()))),
+            State::Ready(d) => (self.green("✓"), self.dim(&format!("{:.1}s", d.as_secs_f64()))),
             State::Failed(e) => (self.red("✗"), self.red(e.lines().next().unwrap_or(e))),
         };
         format!("   {mark} {:<40} {comps}   {note}", s.name)
@@ -230,26 +181,10 @@ impl Console {
         if !self.tty || inner.servers.is_empty() {
             return;
         }
-        let ready = inner
-            .servers
-            .iter()
-            .filter(|s| matches!(s.state, State::Ready(_)))
-            .count();
-        let compiling = inner
-            .servers
-            .iter()
-            .filter(|s| matches!(s.state, State::Compiling(_)))
-            .count();
-        let lazy = inner
-            .servers
-            .iter()
-            .filter(|s| s.state == State::Lazy)
-            .count();
-        let failed = inner
-            .servers
-            .iter()
-            .filter(|s| matches!(s.state, State::Failed(_)))
-            .count();
+        let ready = inner.servers.iter().filter(|s| matches!(s.state, State::Ready(_))).count();
+        let compiling = inner.servers.iter().filter(|s| matches!(s.state, State::Compiling(_))).count();
+        let lazy = inner.servers.iter().filter(|s| s.state == State::Lazy).count();
+        let failed = inner.servers.iter().filter(|s| matches!(s.state, State::Failed(_))).count();
         let mut parts = vec![format!("{} ready", ready)];
         if compiling > 0 {
             parts.push(format!("{compiling} compiling"));
@@ -260,10 +195,7 @@ impl Console {
         if lazy > 0 {
             parts.push(self.dim(&format!("{lazy} start when viewed")));
         }
-        let mut lines = vec![
-            String::new(),
-            format!(" {} {}", self.bold("previews"), parts.join(" · ")),
-        ];
+        let mut lines = vec![String::new(), format!(" {} {}", self.bold("previews"), parts.join(" · "))];
         // the active ones (and failures) in full; lazy ones only counted
         for s in inner.servers.iter().filter(|s| s.state != State::Lazy) {
             lines.push(self.server_line(s, inner.frame));
@@ -279,9 +211,7 @@ impl Console {
 /// `bitdev.node/node-env@f9791c88ae09…` → `bitdev.node/node-env@f9791c8`
 pub fn short_env(id: &str) -> String {
     match id.rsplit_once('@') {
-        Some((base, ver)) if ver.len() > 12 && ver.chars().all(|c| c.is_ascii_hexdigit()) => {
-            format!("{base}@{}", &ver[..7])
-        }
+        Some((base, ver)) if ver.len() > 12 && ver.chars().all(|c| c.is_ascii_hexdigit()) => format!("{base}@{}", &ver[..7]),
         _ => id.to_string(),
     }
 }

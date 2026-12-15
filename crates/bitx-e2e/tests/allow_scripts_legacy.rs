@@ -48,12 +48,7 @@ fn registry_packages() -> Vec<Pkg> {
             }),
             files: vec![],
         },
-        Pkg {
-            name: FAILING_PKG,
-            version: "1.0.0",
-            scripts: json!({ "postinstall": "exit 1" }),
-            files: vec![],
-        },
+        Pkg { name: FAILING_PKG, version: "1.0.0", scripts: json!({ "postinstall": "exit 1" }), files: vec![] },
     ]
 }
 
@@ -70,35 +65,19 @@ fn mock_registry(h: &Helper, packages: Vec<Pkg>) -> String {
         let src = dir.join(&flat).join("package");
         fs::create_dir_all(&src).unwrap();
         let manifest = json!({ "name": p.name, "version": p.version, "main": "index.js", "scripts": p.scripts });
-        fs::write(
-            src.join("package.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
+        fs::write(src.join("package.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
         fs::write(src.join("index.js"), "module.exports = {};\n").unwrap();
         for (file, content) in &p.files {
             fs::write(src.join(file), content).unwrap();
         }
         let tgz = dir.join(format!("{flat}-{}.tgz", p.version));
-        let ok = Command::new("tar")
-            .arg("-czf")
-            .arg(&tgz)
-            .arg("-C")
-            .arg(dir.join(&flat))
-            .arg("package")
-            .status()
-            .unwrap();
+        let ok = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(dir.join(&flat)).arg("package").status().unwrap();
         assert!(ok.success());
         let bytes = fs::read(&tgz).unwrap();
         let integrity = format!("sha512-{}", digest(&tgz, "-sha512", true));
         let shasum = digest(&tgz, "-sha1", false);
         // the npm layout (`<name>/-/<unscoped name>-<version>.tgz`): bitx builds the URL itself
-        let tarball_path = format!(
-            "/{}/-/{}-{}.tgz",
-            p.name,
-            p.name.rsplit('/').next().unwrap(),
-            p.version
-        );
+        let tarball_path = format!("/{}/-/{}-{}.tgz", p.name, p.name.rsplit('/').next().unwrap(), p.version);
         let mut version = manifest.clone();
         version["dist"] = json!({ "tarball": format!("{url}{tarball_path}"), "integrity": integrity, "shasum": shasum });
         let packument = json!({
@@ -107,10 +86,7 @@ fn mock_registry(h: &Helper, packages: Vec<Pkg>) -> String {
             "versions": { p.version: version },
             "time": { "created": "2020-01-01T00:00:00.000Z", "modified": "2020-01-01T00:00:00.000Z", p.version: "2020-01-01T00:00:00.000Z" },
         });
-        packuments.insert(
-            format!("/{}", p.name),
-            serde_json::to_vec(&packument).unwrap(),
-        );
+        packuments.insert(format!("/{}", p.name), serde_json::to_vec(&packument).unwrap());
         tarballs.insert(tarball_path, bytes);
     }
     std::thread::spawn(move || {
@@ -122,26 +98,13 @@ fn mock_registry(h: &Helper, packages: Vec<Pkg>) -> String {
             }
             loop {
                 let mut header = String::new();
-                if reader
-                    .read_line(&mut header)
-                    .map(|n| n == 0)
-                    .unwrap_or(true)
-                    || header == "\r\n"
-                {
+                if reader.read_line(&mut header).map(|n| n == 0).unwrap_or(true) || header == "\r\n" {
                     break;
                 }
             }
-            let path = line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .replace("%2f", "/")
-                .replace("%2F", "/")
-                .replace("%40", "@");
+            let path = line.split_whitespace().nth(1).unwrap_or("/").replace("%2f", "/").replace("%2F", "/").replace("%40", "@");
             let (status, body, kind) = match packuments.get(&path).or_else(|| tarballs.get(&path)) {
-                Some(b) if path.ends_with(".tgz") => {
-                    ("200 OK", b.clone(), "application/octet-stream")
-                }
+                Some(b) if path.ends_with(".tgz") => ("200 OK", b.clone(), "application/octet-stream"),
                 Some(b) => ("200 OK", b.clone(), "application/json"),
                 None => ("404 Not Found", b"{}".to_vec(), "application/json"),
             };
@@ -156,22 +119,11 @@ fn mock_registry(h: &Helper, packages: Vec<Pkg>) -> String {
 /// `openssl dgst <alg>` of a file: base64 of the binary digest, else hex.
 fn digest(file: &Path, alg: &str, base64: bool) -> String {
     if base64 {
-        let b = Command::new(posix_tool("sh"))
-            .arg("-c")
-            .arg(format!(
-                "openssl dgst {alg} -binary '{}' | openssl base64 -A",
-                file.display()
-            ))
-            .output()
-            .unwrap();
+        let b = Command::new(posix_tool("sh")).arg("-c").arg(format!("openssl dgst {alg} -binary '{}' | openssl base64 -A", file.display())).output().unwrap();
         assert!(b.status.success());
         return String::from_utf8(b.stdout).unwrap().trim().to_string();
     }
-    let out = Command::new(posix_tool("openssl"))
-        .args(["dgst", alg, "-binary"])
-        .arg(file)
-        .output()
-        .unwrap();
+    let out = Command::new(posix_tool("openssl")).args(["dgst", alg, "-binary"]).arg(file).output().unwrap();
     assert!(out.status.success());
     out.stdout.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -230,10 +182,7 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn add_dr_key(h: &Helper, key: &str, val: Value) {
     let mut v = workspace_jsonc(h);
     v[DR][key] = val;
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `setWorkspaceWithRemoteScope()` + `NpmCiRegistry.init()` + `setRegistry()`: a workspace installing from the mock
@@ -246,8 +195,7 @@ fn ws_with_registry() -> Helper {
 }
 
 fn installed(h: &Helper, file: &str) -> bool {
-    h.path(&format!("node_modules/{SCRIPTS_PKG}/{file}"))
-        .exists()
+    h.path(&format!("node_modules/{SCRIPTS_PKG}/{file}")).exists()
 }
 
 // ---------------------------------------------------------------- by default all scripts are blocked
@@ -267,11 +215,7 @@ fn by_default_the_dependency_is_not_built() {
 #[test]
 fn allow_scripts_in_workspace_jsonc_builds_the_allowed_dependency() {
     let h = ws_with_registry();
-    add_dr_key(
-        &h,
-        "allowScripts",
-        json!({ FAILING_PKG: false, SCRIPTS_PKG: true }),
-    );
+    add_dr_key(&h, "allowScripts", json!({ FAILING_PKG: false, SCRIPTS_PKG: true }));
     // would fail if @pnpm.e2e/failing-postinstall weren't explicitly disallowed
     h.bit(&format!("install {FAILING_PKG} {SCRIPTS_PKG}"));
     assert!(installed(&h, "package.json"));
@@ -290,10 +234,7 @@ fn allow_scripts_via_flags() -> Helper {
 #[test]
 fn allow_scripts_flags_update_workspace_jsonc() {
     let h = allow_scripts_via_flags();
-    assert_eq!(
-        workspace_jsonc(&h)[DR]["allowScripts"],
-        json!({ FAILING_PKG: false, SCRIPTS_PKG: true })
-    );
+    assert_eq!(workspace_jsonc(&h)[DR]["allowScripts"], json!({ FAILING_PKG: false, SCRIPTS_PKG: true }));
 }
 
 /// setting allow scripts via flags › should build the dependency that is allowed to run scripts
@@ -308,31 +249,17 @@ fn allow_scripts_flags_build_the_allowed_dependency() {
 
 fn allow_scripts_via_env_variable() -> Helper {
     let h = ws_with_registry();
-    add_dr_key(
-        &h,
-        "allowScripts",
-        json!({ FAILING_PKG: true, SCRIPTS_PKG: false }),
-    );
+    add_dr_key(&h, "allowScripts", json!({ FAILING_PKG: true, SCRIPTS_PKG: false }));
     let allow = json!({ FAILING_PKG: false, SCRIPTS_PKG: true }).to_string();
     let out = Command::new(bin())
         .current_dir(&h.ws)
         .args(["install", FAILING_PKG, SCRIPTS_PKG])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env("BIT_ALLOW_SCRIPTS", allow)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "install failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "install failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     h
 }
 
@@ -340,10 +267,7 @@ fn allow_scripts_via_env_variable() -> Helper {
 #[test]
 fn allow_scripts_env_variable_leaves_workspace_jsonc() {
     let h = allow_scripts_via_env_variable();
-    assert_eq!(
-        workspace_jsonc(&h)[DR]["allowScripts"],
-        json!({ FAILING_PKG: true, SCRIPTS_PKG: false })
-    );
+    assert_eq!(workspace_jsonc(&h)[DR]["allowScripts"], json!({ FAILING_PKG: true, SCRIPTS_PKG: false }));
 }
 
 /// setting allow scripts via env variable › should build the dependency that is allowed to run scripts

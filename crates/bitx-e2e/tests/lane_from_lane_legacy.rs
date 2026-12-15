@@ -48,13 +48,7 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -85,12 +79,7 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["id"]["name"] == name)
-        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -104,10 +93,7 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -130,10 +116,7 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count)
-        .map(|i| format!("comp{i}{suffix}"))
-        .collect::<Vec<_>>()
-        .join(" and ")
+    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
 }
 
 const IS_TYPE: &str = "module.exports = function isType() { return 'got is-type'; };";
@@ -197,13 +180,9 @@ fn strip_jsonc(s: &str) -> String {
 
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let s = h.read("workspace.jsonc");
-    let mut v: Value = serde_json::from_str(&strip_jsonc(&s))
-        .unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
+    let mut v: Value = serde_json::from_str(&strip_jsonc(&s)).unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -241,12 +220,7 @@ fn main_lane_a_lane_b() -> (Helper, PathBuf) {
 #[test]
 fn lane_a_has_no_main_components() {
     let (h, _) = main_lane_a_lane_b();
-    assert_eq!(
-        lane_components(&h, "lane-a"),
-        1,
-        "{}",
-        h.json("lane show lane-a")
-    );
+    assert_eq!(lane_components(&h, "lane-a"), 1, "{}", h.json("lane show lane-a"));
 }
 
 /// bit lane command › main => lane-a => lane-b, so laneB branched from laneA › laneB object should include components
@@ -254,12 +228,7 @@ fn lane_a_has_no_main_components() {
 #[test]
 fn lane_b_has_lane_a_components_but_not_main_ones() {
     let (h, _) = main_lane_a_lane_b();
-    assert_eq!(
-        lane_components(&h, "lane-b"),
-        2,
-        "{}",
-        h.json("lane show lane-b")
-    );
+    assert_eq!(lane_components(&h, "lane-b"), 2, "{}", h.json("lane show lane-b"));
 }
 
 /// bit lane command › main => lane-a => lane-b, so laneB branched from laneA › bit list should show all components
@@ -311,10 +280,7 @@ fn lane_b_to_main_status_has_no_lane_components() {
     sw(&h, "switch main -x");
     let s = h.status();
     assert_eq!(len(&s["stagedComponents"]), 0, "{s}");
-    assert!(
-        !s.to_string().contains("bar/foo") && !s.to_string().contains("utils/is-string"),
-        "{s}"
-    );
+    assert!(!s.to_string().contains("bar/foo") && !s.to_string().contains("utils/is-string"), "{s}");
 }
 
 /// bit lane command › main => lane-a => lane-b … › switching to lane-a then to main › bit list should only show main
@@ -338,10 +304,7 @@ fn lane_a_then_main_status_has_no_lane_components() {
     sw(&h, "switch main -x");
     let s = h.status();
     assert_eq!(len(&s["stagedComponents"]), 0, "{s}");
-    assert!(
-        !s.to_string().contains("bar/foo") && !s.to_string().contains("utils/is-string"),
-        "{s}"
-    );
+    assert!(!s.to_string().contains("bar/foo") && !s.to_string().contains("utils/is-string"), "{s}");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -421,10 +384,7 @@ fn lane_create_refused() -> (Helper, String) {
 #[test]
 fn lane_create_refuses_a_local_tag() {
     let (_, err) = lane_create_refused();
-    assert!(
-        err.contains("comp1 - has tags that were not exported (0.0.2)"),
-        "{err}"
-    );
+    assert!(err.contains("comp1 - has tags that were not exported (0.0.2)"), "{err}");
 }
 
 /// bit lane command › creating a lane from main when main has a local tag, … › should throw for the snap the workspace
@@ -432,10 +392,7 @@ fn lane_create_refuses_a_local_tag() {
 #[test]
 fn lane_create_refuses_a_snap_the_workspace_is_not_on() {
     let (_, err) = lane_create_refused();
-    assert!(
-        err.contains("bar/foo - the workspace is on 0.0.1, not on the main head"),
-        "{err}"
-    );
+    assert!(err.contains("bar/foo - the workspace is on 0.0.1, not on the main head"), "{err}");
 }
 
 /// bit lane command › creating a lane from main when main has a local tag, … › should throw for the detached head
@@ -443,10 +400,7 @@ fn lane_create_refuses_a_snap_the_workspace_is_not_on() {
 fn lane_create_refuses_an_unexported_detached_head() {
     let (_, err) = lane_create_refused();
     assert!(err.contains("utils/is-type - the workspace is on"), "{err}");
-    assert!(
-        err.contains("a detached head that was not exported"),
-        "{err}"
-    );
+    assert!(err.contains("a detached head that was not exported"), "{err}");
 }
 
 /// bit lane command › creating a lane from main when main has a local tag, … › should not create the lane
@@ -454,12 +408,7 @@ fn lane_create_refuses_an_unexported_detached_head() {
 fn lane_create_refused_creates_no_lane() {
     let (h, _) = lane_create_refused();
     let lanes = h.json("lane list");
-    let names: Vec<&str> = lanes["lanes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l["name"].as_str())
-        .collect();
+    let names: Vec<&str> = lanes["lanes"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str()).collect();
     assert!(!names.contains(&"dev"), "{lanes}");
     assert_ne!(lanes["currentLane"], "dev", "{lanes}");
 }
@@ -485,16 +434,9 @@ fn snap_on_lane_b_with_a_dependency_on_a_lane_a_snap_is_refused() {
     h.bit("lane create lane-b");
     h.bit(&format!("checkout {comp1} comp1 -x"));
     h.bit(&format!("checkout {comp2} comp2 -x"));
-    fs::OpenOptions::new()
-        .append(true)
-        .open(h.path("comp1/index.js"))
-        .and_then(|mut f| std::io::Write::write_all(&mut f, b"\n// modified on lane-b"))
-        .unwrap();
+    fs::OpenOptions::new().append(true).open(h.path("comp1/index.js")).and_then(|mut f| std::io::Write::write_all(&mut f, b"\n// modified on lane-b")).unwrap();
     let err = h.fails("snap comp1");
-    assert!(
-        err.contains("which is not part of current lane \"lane-b\" history"),
-        "{err}"
-    );
+    assert!(err.contains("which is not part of current lane \"lane-b\" history"), "{err}");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -519,11 +461,7 @@ fn lane_from_an_out_of_date_lane_takes_the_workspace_version() {
     restore(&h, &out_of_date);
     sw(&h, "import");
     let s = h.status();
-    assert_eq!(
-        len(&s["outdatedComponents"]),
-        1,
-        "intermediate step: the lane is out-of-date: {s}"
-    );
+    assert_eq!(len(&s["outdatedComponents"]), 1, "intermediate step: the lane is out-of-date: {s}");
     h.bit("lane create lane-b");
     let head_on_lane_b = head_of_lane(&h, "lane-b", "comp1");
     assert_eq!(head_on_lane_b, first_snap);
@@ -562,13 +500,7 @@ fn diverged_lane() -> (Helper, String) {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     sw(&b, &format!("switch {R}/dev -x"));
-    b.write(
-        &format!(
-            "{}/index.js",
-            b.bitmap()["comp1"]["rootDir"].as_str().unwrap()
-        ),
-        "module.exports = () => 'comp1v2-from-workspace2';",
-    );
+    b.write(&format!("{}/index.js", b.bitmap()["comp1"]["rootDir"].as_str().unwrap()), "module.exports = () => 'comp1v2-from-workspace2';");
     b.bit("snap");
     b.bit("export");
     populate(&h, 1, "v2-from-workspace1");
@@ -631,9 +563,7 @@ fn fork_keeps_the_original_lane_scope() {
     populate(&h, 1, "");
     h.bit("snap");
     h.bit("export");
-    edit_workspace_jsonc(&h, |v| {
-        v["teambit.workspace/workspace"]["defaultScope"] = json!("some-scope")
-    });
+    edit_workspace_jsonc(&h, |v| v["teambit.workspace/workspace"]["defaultScope"] = json!("some-scope"));
     h.bit("lane create lane-b");
     let show = h.json("lane show lane-b");
     assert_eq!(show["id"]["scope"], R, "{show}");

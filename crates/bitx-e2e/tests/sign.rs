@@ -22,10 +22,7 @@ fn exported_unbuilt() -> (Helper, String) {
     h.bit("snap --skip-build -m first");
     h.bit("export");
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
-    let head = comp["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head: {comp}"))
-        .to_string();
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/comp1@{head}"))
 }
 
@@ -44,54 +41,23 @@ fn signer(h: &Helper, name: &str) -> PathBuf {
 
 /// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
 fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
-    let out = Command::new(bin())
-        .current_dir(dir)
-        .args(line.split_whitespace())
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .envs(toolchain_env())
-        .env_remove("BITX_DEBUG")
-        .output()
-        .unwrap();
-    (
-        out.status.success(),
-        strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )),
-    )
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
+    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
 /// `bitx <line>` in `dir` whose output is JSON.
 fn cat(h: &Helper, dir: &Path, line: &str) -> Value {
     let (ok, out) = bitx(h, dir, line);
     assert!(ok, "bitx {line}:\n{out}");
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
 }
 
 fn version(h: &Helper, scope: &Path, id: &str) -> Value {
-    cat(
-        h,
-        scope,
-        &format!("cat-component {id} --scope {}", scope.display()),
-    )
+    cat(h, scope, &format!("cat-component {id} --scope {}", scope.display()))
 }
 
 fn builder_data(v: &Value) -> Value {
-    v["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["name"] == "teambit.pipelines/builder")
-        .map(|e| e["data"].clone())
-        .unwrap_or(Value::Null)
+    v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or(Value::Null)
 }
 
 /// Until every task of a pipeline runs natively, a sign refuses: it names the tasks and records nothing.
@@ -100,32 +66,13 @@ fn sign_refuses_a_pipeline_with_tasks_it_does_not_run() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
     let exit_file = h.root.join("exit-code.json");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!(
-            "sign {id} --save-locally --save-exit-code-file {}",
-            exit_file.display()
-        ),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --save-exit-code-file {}", exit_file.display()));
     // (the schema is extracted natively now: the preview is what bitx doesn't build yet)
-    assert!(
-        !ok && out.contains("can't build these components natively yet")
-            && out.contains("teambit.preview/preview:GeneratePreview"),
-        "{out}"
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(),
-        json!({ "exitCode": 1 })
-    );
+    assert!(!ok && out.contains("can't build these components natively yet") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 1 }));
     let v = version(&h, &scope, &id);
     assert_ne!(v["buildStatus"], "succeed", "{v}");
-    assert!(
-        builder_data(&v)["pipeline"]
-            .as_array()
-            .is_none_or(|p| p.is_empty()),
-        "{v}"
-    );
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
 }
 
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
@@ -134,71 +81,31 @@ fn sign_refuses_a_pipeline_with_tasks_it_does_not_run() {
 fn partial_sign_builds_what_it_can_and_records_a_failed_build() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --partial --always-succeed --save-locally --legacy-output"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-locally --legacy-output"));
     assert!(ok, "{out}");
-    assert!(
-        out.contains("--partial: these tasks were skipped")
-            && out.contains("teambit.preview/preview:GeneratePreview"),
-        "{out}"
-    );
-    assert!(
-        out.contains("the following 1 component(s) were signed with build-status \"failed\""),
-        "{out}"
-    );
+    assert!(out.contains("--partial: these tasks were skipped") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"failed\""), "{out}");
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "failed", "{v}");
-    let modified = v["modified"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no modified log: {v}"));
-    assert_eq!(
-        modified.last().unwrap()["message"],
-        "sign. buildStatus: failed"
-    );
+    let modified = v["modified"].as_array().unwrap_or_else(|| panic!("no modified log: {v}"));
+    assert_eq!(modified.last().unwrap()["message"], "sign. buildStatus: failed");
     let data = builder_data(&v);
-    let tasks: Vec<&str> = data["pipeline"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t["taskName"].as_str())
-        .collect();
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
     assert!(tasks.contains(&"PackComponents"), "{data}");
     // the build's workspace is gone
-    assert!(fs::read_dir(scope.join("tmp"))
-        .map(|d| d.flatten().all(|e| !{
-            let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("sign-") && !n.starts_with("sign-trash-")
-        }))
-        .unwrap_or(true));
+    assert!(fs::read_dir(scope.join("tmp")).map(|d| d.flatten().all(|e| !{ let n = e.file_name().to_string_lossy().to_string(); n.starts_with("sign-") && !n.starts_with("sign-trash-") })).unwrap_or(true));
 }
 
 #[test]
 fn without_save_locally_the_scope_keeps_its_versions() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --partial --always-succeed --legacy-output"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --legacy-output"));
     assert!(ok, "{out}");
     assert!(out.contains("build-status \"failed\""), "{out}");
     let v = version(&h, &scope, &id);
-    assert!(
-        v["modified"].as_array().is_none_or(|m| m
-            .iter()
-            .all(|e| !e["message"].as_str().unwrap_or("").starts_with("sign."))),
-        "{v}"
-    );
-    assert!(
-        builder_data(&v)["pipeline"]
-            .as_array()
-            .is_none_or(|p| p.is_empty()),
-        "{v}"
-    );
+    assert!(v["modified"].as_array().is_none_or(|m| m.iter().all(|e| !e["message"].as_str().unwrap_or("").starts_with("sign."))), "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
 }
 
 /// A version already built successfully (here: built on snap, a `file://` scope's default) is skipped; `--rebuild`
@@ -210,24 +117,13 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     h.bit("add comp1");
     h.bit("snap -m first");
     h.bit("export");
-    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let id = format!("{R}/comp1@{head}");
     let scope = signer(&h, "signer");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial"));
     assert!(ok, "{out}");
-    assert!(
-        out.contains("already signed successfully or marked as skipped")
-            && out.contains("no more components left to sign"),
-        "{out}"
-    );
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"),
-    );
+    assert!(out.contains("already signed successfully or marked as skipped") && out.contains("no more components left to sign"), "{out}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"));
     assert!(ok, "{out}");
     assert!(out.contains("were signed with build-status"), "{out}");
 }
@@ -236,10 +132,7 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
 fn sign_refuses_a_workspace() {
     let (h, id) = exported_unbuilt();
     let (ok, out) = bitx(&h, &h.ws, &format!("sign {id}"));
-    assert!(
-        !ok && out.contains("not available from a workspace"),
-        "{out}"
-    );
+    assert!(!ok && out.contains("not available from a workspace"), "{out}");
 }
 
 /// `--push`: the signed Version replaces the remote's copy (its build data only); the signer scope keeps its own.
@@ -247,28 +140,13 @@ fn sign_refuses_a_workspace() {
 fn push_records_the_build_on_the_remote() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --push --partial --always-succeed"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
     assert!(ok, "{out}");
     let remote = h.root.join(R);
     let v = version(&h, &remote, &id);
     assert_eq!(v["buildStatus"], "failed", "{v}");
-    assert_eq!(
-        v["modified"]
-            .as_array()
-            .and_then(|m| m.last())
-            .map(|e| e["message"].clone()),
-        Some(json!("sign. buildStatus: failed"))
-    );
-    assert!(
-        builder_data(&v)["pipeline"]
-            .as_array()
-            .is_some_and(|p| !p.is_empty()),
-        "{v}"
-    );
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")));
+    assert!(builder_data(&v)["pipeline"].as_array().is_some_and(|p| !p.is_empty()), "{v}");
     // the artifacts' files came with it: a workspace importing it gets the built version
     let other = h.another_workspace("ws2", R);
     other.bit(&format!("import {id}"));
@@ -283,32 +161,14 @@ fn push_records_the_build_on_the_remote() {
 fn import_brings_the_remote_build_of_an_exported_snap() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --push --partial --always-succeed"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
     assert!(ok, "{out}");
-    assert_ne!(
-        h.json(&format!("cat-component {id}"))["buildStatus"],
-        "failed"
-    );
+    assert_ne!(h.json(&format!("cat-component {id}"))["buildStatus"], "failed");
     h.bit(&format!("import {R}/comp1"));
     let v = h.json(&format!("cat-component {id}"));
     assert_eq!(v["buildStatus"], "failed", "{v}");
-    assert_eq!(
-        v["modified"]
-            .as_array()
-            .and_then(|m| m.last())
-            .map(|e| e["message"].clone()),
-        Some(json!("sign. buildStatus: failed"))
-    );
-    assert!(
-        builder_data(&v)["pipeline"]
-            .as_array()
-            .is_some_and(|p| !p.is_empty()),
-        "{v}"
-    );
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")));
+    assert!(builder_data(&v)["pipeline"].as_array().is_some_and(|p| !p.is_empty()), "{v}");
 }
 
 /// Bare `import` (all the workspace's components) brings the remote build too.
@@ -316,17 +176,10 @@ fn import_brings_the_remote_build_of_an_exported_snap() {
 fn bare_import_brings_the_remote_build_of_an_exported_snap() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --push --partial --always-succeed"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
     assert!(ok, "{out}");
     h.bit("import");
-    assert_eq!(
-        h.json(&format!("cat-component {id}"))["buildStatus"],
-        "failed"
-    );
+    assert_eq!(h.json(&format!("cat-component {id}"))["buildStatus"], "failed");
 }
 
 /// `--push` to a scope server (`bitx scope serve`): the put carries the sign, and the server replaces its Version.
@@ -339,11 +192,7 @@ fn push_over_http_records_the_build_on_the_scope_server() {
     let mut sj: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     sj["remotes"][R] = Value::String(server.url.clone());
     fs::write(&p, serde_json::to_string_pretty(&sj).unwrap()).unwrap();
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --push --partial --always-succeed"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
     assert!(ok, "{out}");
     let v = version(&h, &h.root.join(R), &id);
     assert_eq!(v["buildStatus"], "failed", "{v}");
@@ -356,55 +205,17 @@ fn the_default_view_the_legacy_lines_and_the_report() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
     let report = h.root.join("report.json");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!(
-            "sign {id} --partial --always-succeed --save-report-file {}",
-            report.display()
-        ),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));
     assert!(ok, "{out}");
-    assert!(
-        out.contains("bitx sign · 1 component · 1 env")
-            && out.contains("✓ compile")
-            && out.contains("✗ failed · 1 signed"),
-        "{out}"
-    );
+    assert!(out.contains("bitx sign · 1 component · 1 env") && out.contains("✓ compile") && out.contains("✗ failed · 1 signed"), "{out}");
     let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(r["buildStatus"], "failed");
-    assert!(
-        r["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["id"] == "teambit.compilation/compiler:TSCompiler"
-                && t["components"][0]["status"] == "succeed"),
-        "{r}"
-    );
-    assert!(
-        r["phases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["name"] == "install"),
-        "{r}"
-    );
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"),
-    );
+    assert!(r["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "teambit.compilation/compiler:TSCompiler" && t["components"][0]["status"] == "succeed"), "{r}");
+    assert!(r["phases"].as_array().unwrap().iter().any(|p| p["name"] == "install"), "{r}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"));
     assert!(ok, "{out}");
-    assert!(
-        out.contains("- (1/3) [Compiler: TSCompiler]")
-            && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"),
-        "{out}"
-    );
-    assert!(
-        out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."),
-        "{out}"
-    );
+    assert!(out.contains("- (1/3) [Compiler: TSCompiler]") && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"), "{out}");
+    assert!(out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."), "{out}");
 }
 
 /// A Python project snapped without its build and exported: (the case, its `id@hash`). The workspace takes Python
@@ -422,24 +233,13 @@ fn exported_unbuilt_python_locked(source: &str, lock: Option<&str>) -> (Helper, 
     exported_unbuilt_python_files(source, lock, &[])
 }
 
-fn exported_unbuilt_python_files(
-    source: &str,
-    lock: Option<&str>,
-    files: &[(&str, &str)],
-) -> (Helper, String) {
+fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&str, &str)]) -> (Helper, String) {
     let h = Helper::with_remote(R);
     for (p, c) in files {
         h.write(p, c);
     }
     let ws = h.read("workspace.jsonc");
-    h.write(
-        "workspace.jsonc",
-        &ws.replacen(
-            "\"teambit.workspace/workspace\": {",
-            "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],",
-            1,
-        ),
-    );
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
     h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
     h.write("money/src/acme_money/__init__.py", source);
     if let Some(lock) = lock {
@@ -449,20 +249,13 @@ fn exported_unbuilt_python_files(
     h.bit("snap --skip-build -m first");
     h.bit("export");
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
-    let head = comp["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head: {comp}"))
-        .to_string();
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/money@{head}"))
 }
 
 #[test]
 fn sign_builds_a_python_project_with_its_own_toolchain() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
@@ -473,114 +266,44 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
-    let tasks: Vec<String> = data["pipeline"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            format!(
-                "{}:{}",
-                t["taskId"].as_str().unwrap(),
-                t["taskName"].as_str().unwrap()
-            )
-        })
-        .collect();
-    assert_eq!(
-        tasks,
-        vec![
-            "python:install",
-            "python:compile",
-            "python:test",
-            "python:wheel"
-        ],
-        "{data}"
-    );
-    let wheel = data["artifacts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "wheel")
-        .unwrap_or_else(|| panic!("no wheel artifact: {data}"));
-    assert!(
-        wheel["files"][0]["relativePath"]
-            .as_str()
-            .unwrap()
-            .ends_with(".whl"),
-        "{wheel}"
-    );
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
+    assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
 #[test]
 fn sign_runs_only_the_tasks_asked_for() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
     // (a failing test: run, it would fail the build)
-    let (h, id) = exported_unbuilt_python_files(
-        "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n",
-        None,
-        &[(
-            "money/tests/test_fmt.py",
-            "def test_fails():\n    assert False\n",
-        )],
-    );
+    let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/tests/test_fmt.py", "def test_fails():\n    assert False\n")]);
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --save-locally --tasks python:install,python:compile,python:wheel"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --tasks python:install,python:compile,python:wheel"));
     assert!(ok, "{out}");
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
-    assert!(
-        data["artifacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["name"] == "wheel"),
-        "{data}"
-    );
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
 }
 
 #[test]
 fn a_python_project_that_doesnt_compile_records_a_failed_build() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
     let (h, id) = exported_unbuilt_python_with("def fmt(amount: int) -> str\n    return 1\n");
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --save-locally --always-succeed"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
     assert!(ok, "{out}");
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
-    let compile = builder_data(&v)["pipeline"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["taskName"] == "compile")
-        .cloned()
-        .unwrap();
-    assert!(
-        !compile["errors"].as_array().unwrap().is_empty(),
-        "{compile}"
-    );
+    let compile = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "compile").cloned().unwrap();
+    assert!(!compile["errors"].as_array().unwrap().is_empty(), "{compile}");
 }
 
 /// money requiring six 1.16.0, locked with six's real hashes (`six_hash`: its wheel's)
@@ -592,11 +315,7 @@ const SIX_WHEEL_SHA256: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b011117
 
 #[test]
 fn sign_installs_exactly_what_the_python_projects_version_recorded() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
@@ -607,54 +326,28 @@ fn sign_installs_exactly_what_the_python_projects_version_recorded() {
     assert!(ok, "{out}");
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
-    let install = builder_data(&v)["pipeline"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["taskName"] == "install")
-        .cloned()
-        .unwrap_or_else(|| panic!("no install task: {v}"));
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap_or_else(|| panic!("no install task: {v}"));
     assert_eq!(install["errors"], serde_json::json!([]), "{install}");
 }
 
 #[test]
 fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
     // the recorded hash isn't six's: pip's --require-hashes refuses the download
     let (h, id) = exported_unbuilt_python_locked("import six\n", Some(&six_lock(&"0".repeat(64))));
     let scope = signer(&h, "signer");
-    let (_, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --save-locally --always-succeed"),
-    );
+    let (_, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
-    let install = builder_data(&v)["pipeline"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["taskName"] == "install")
-        .cloned()
-        .unwrap();
-    assert!(
-        !install["errors"].as_array().unwrap().is_empty(),
-        "{install}"
-    );
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
+    assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
 }
 
 fn cargo_available() -> bool {
-    std::process::Command::new("cargo")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Two crates in a Cargo workspace (`cli` uses `core` through `[workspace.dependencies]`, and inherits its edition),
@@ -662,14 +355,8 @@ fn cargo_available() -> bool {
 fn exported_unbuilt_crates() -> (Helper, String) {
     let h = Helper::with_remote(R);
     h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
-    h.write(
-        "core/Cargo.toml",
-        "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n",
-    );
-    h.write(
-        "core/src/lib.rs",
-        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
-    );
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
     h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
     h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
     h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
@@ -678,10 +365,7 @@ fn exported_unbuilt_crates() -> (Helper, String) {
     h.bit("tag --skip-build -m first");
     h.bit("export");
     let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
-    let head = comp["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head: {comp}"))
-        .to_string();
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     (h, format!("{R}/cli@{head}"))
 }
 
@@ -699,36 +383,10 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     let v = version(&h, &scope, &id);
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
-    let tasks: Vec<String> = data["pipeline"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| {
-            format!(
-                "{}:{}",
-                t["taskId"].as_str().unwrap(),
-                t["taskName"].as_str().unwrap()
-            )
-        })
-        .collect();
-    assert_eq!(
-        tasks,
-        vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"],
-        "{data}"
-    );
-    let krate = data["artifacts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "crate")
-        .unwrap_or_else(|| panic!("no crate artifact: {data}"));
-    assert!(
-        krate["files"][0]["relativePath"]
-            .as_str()
-            .unwrap()
-            .ends_with(".crate"),
-        "{krate}"
-    );
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }
 
 #[test]
@@ -742,66 +400,25 @@ fn an_imported_crate_builds_in_the_importing_workspace() {
     // and cli's path dependency points at where core landed
     let b = h.another_workspace("consumer", "acme.consumer");
     let out = b.bit(&format!("import {R}/cli -x"));
-    assert!(
-        out.contains("Cargo.toml") && out.contains("imported what they build with"),
-        "{out}"
-    );
+    assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
     let root = b.read("Cargo.toml");
-    assert!(
-        root.contains("[workspace]")
-            && root.contains(&format!("{R}/cli"))
-            && root.contains(&format!("{R}/core")),
-        "{root}"
-    );
+    assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
     let cli = b.read(&format!("{R}/cli/Cargo.toml"));
-    assert!(
-        cli.contains("path = \"../core\"")
-            && cli.contains("edition = \"2021\"")
-            && !cli.contains("workspace = true"),
-        "{cli}"
-    );
-    let built = std::process::Command::new("cargo")
-        .args(["test", "-q"])
-        .current_dir(&b.ws)
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
+    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
+    assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }
 
 #[test]
 fn an_imported_python_project_joins_the_importing_uv_workspace() {
     let h = Helper::with_remote(R);
     let ws = h.read("workspace.jsonc");
-    h.write(
-        "workspace.jsonc",
-        &ws.replacen(
-            "\"teambit.workspace/workspace\": {",
-            "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],",
-            1,
-        ),
-    );
-    h.write(
-        "pyproject.toml",
-        "[tool.uv.workspace]\nmembers = [\"money\", \"billing\"]\n",
-    );
-    h.write(
-        "money/pyproject.toml",
-        "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n",
-    );
-    h.write(
-        "money/src/acme_money/__init__.py",
-        "def fmt(a):\n    return a\n",
-    );
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"money\", \"billing\"]\n");
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(a):\n    return a\n");
     h.write("billing/pyproject.toml", "[project]\nname = \"billing\"\nversion = \"0.1.0\"\ndependencies = [\"acme-money\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\n");
-    h.write(
-        "billing/src/billing/__init__.py",
-        "from acme_money import fmt\n",
-    );
+    h.write("billing/src/billing/__init__.py", "from acme_money import fmt\n");
     h.write("uv.lock", "version = 1\nrequires-python = \">=3.9\"\n\n[[package]]\nname = \"acme-money\"\nversion = \"1.2.0\"\nsource = { editable = \"money\" }\n\n[[package]]\nname = \"billing\"\nversion = \"0.1.0\"\nsource = { editable = \"billing\" }\ndependencies = [{ name = \"acme-money\" }]\n");
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add billing --main src/billing/__init__.py");
@@ -813,10 +430,7 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     let out = b.bit(&format!("import {R}/billing -x"));
     assert!(out.contains("imported what they build with"), "{out}");
     let root = b.read("pyproject.toml");
-    assert!(
-        root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")),
-        "{root}"
-    );
+    assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
 }
 
 /// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on
@@ -835,21 +449,12 @@ fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
     reg.publish(&h, &Package::new("@ci/env-peer", "1.0.0"));
     reg.publish(&h, &Package::new("@ci/comp2-dep", "1.0.0"));
     h.write("my-env/my-env.bit-env.ts", MY_ENV);
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';\n",
-    );
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
     h.write("my-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "peers": [{ "name": "@ci/env-peer", "version": "1.0.0", "supportedRange": "^1.0.0" }] } })).unwrap());
     h.bit("add my-env");
     h.bit("env set my-env teambit.envs/env");
-    h.write(
-        "comp2/index.js",
-        "module.exports = require('@ci/comp2-dep');\n",
-    );
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = require('@{R}/comp2');\n"),
-    );
+    h.write("comp2/index.js", "module.exports = require('@ci/comp2-dep');\n");
+    h.write("comp1/index.js", &format!("module.exports = require('@{R}/comp2');\n"));
     h.bit("add comp2");
     h.bit("add comp1");
     h.bit("install @ci/comp2-dep@1.0.0");
@@ -859,50 +464,17 @@ fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
     h.bit("install");
     h.bit("snap comp1 --skip-build -m first");
     h.bit("export");
-    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     let scope = signer(&h, "signer");
-    let (_, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"),
-    );
+    let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
     let links: Vec<&str> = out.lines().filter(|l| l.starts_with("linking ")).collect();
-    assert_eq!(
-        links.len(),
-        1,
-        "one install lays out node_modules, once:\n{out}"
-    );
+    assert_eq!(links.len(), 1, "one install lays out node_modules, once:\n{out}");
     assert!(!out.contains("planned without"), "{out}");
     // the build's workspace has the env's peer and comp1's component dependency, at its snap
     let tmp = scope.join("tmp");
-    let ws = fs::read_dir(&tmp)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("sign-")
-                && !p
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("sign-trash-")
-        })
-        .unwrap_or_else(|| panic!("no kept workspace:\n{out}"));
-    assert!(
-        ws.join("node_modules/@ci/env-peer/package.json").exists(),
-        "the env's peer isn't installed:\n{out}"
-    );
-    assert!(
-        ws.join(format!("node_modules/@{R}/comp2/package.json"))
-            .exists(),
-        "comp2 isn't installed:\n{out}"
-    );
+    let ws = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("sign-") && !p.file_name().unwrap().to_string_lossy().starts_with("sign-trash-")).unwrap_or_else(|| panic!("no kept workspace:\n{out}"));
+    assert!(ws.join("node_modules/@ci/env-peer/package.json").exists(), "the env's peer isn't installed:\n{out}");
+    assert!(ws.join(format!("node_modules/@{R}/comp2/package.json")).exists(), "comp2 isn't installed:\n{out}");
 }
 
 /// An aspect-based env written against the getter env API, as an older Bit env is: its provider builds its env class
@@ -968,10 +540,7 @@ fn on_getter_env() -> (Helper, String, NpmRegistry) {
     h.bit("env set comp1 ci.envs/aspect-env@0.0.1");
     h.bit("snap --skip-build -m first");
     h.bit("export");
-    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
     (h, format!("{R}/comp1@{head}"), reg)
 }
 
@@ -984,41 +553,15 @@ fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
     let scope = signer(&h, "signer");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info"));
     assert!(!ok, "{out}");
-    assert!(
-        !out.contains("can't be read") && !out.contains("getBuildPipe"),
-        "the env's pipeline isn't read:\n{out}"
-    );
-    assert!(
-        out.contains("teambit.preview/preview:GeneratePreview"),
-        "{out}"
-    );
-    assert_eq!(
-        out.lines()
-            .filter(|l| l.starts_with("error: bitx sign can't build"))
-            .count(),
-        1,
-        "the error is printed once:\n{out}"
-    );
+    assert!(!out.contains("can't be read") && !out.contains("getBuildPipe"), "the env's pipeline isn't read:\n{out}");
+    assert!(out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign can't build")).count(), 1, "the error is printed once:\n{out}");
     // --partial runs the env's pipeline: its tester is the React env's Jest
     let report = h.root.join("report.json");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!(
-            "sign {id} --partial --always-succeed --save-report-file {}",
-            report.display()
-        ),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));
     assert!(ok, "{out}");
     let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
-    assert!(
-        r["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["id"] == "teambit.defender/tester:JestTest"),
-        "{r}"
-    );
+    assert!(r["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "teambit.defender/tester:JestTest"), "{r}");
 }
 
 /// `--report-dir` (format bitx-sign-report/1, docs/sign-report.md): a report per component build - two Python
@@ -1027,145 +570,57 @@ fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
 /// both with the exit code `--save-exit-code-file` writes.
 #[test]
 fn report_dir_writes_a_report_per_component() {
-    if !python()
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
         eprintln!("skipped: no Python on this machine");
         return;
     }
     let h = Helper::with_remote(R);
     let ws = h.read("workspace.jsonc");
-    h.write(
-        "workspace.jsonc",
-        &ws.replacen(
-            "\"teambit.workspace/workspace\": {",
-            "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],",
-            1,
-        ),
-    );
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
     h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
-    h.write(
-        "money/src/acme_money/__init__.py",
-        "def fmt(amount: int) -> str\n    return 1\n",
-    );
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str\n    return 1\n");
     h.write("ledger/pyproject.toml", "[project]\nname = \"acme-ledger\"\nversion = \"0.3.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
-    h.write(
-        "ledger/src/acme_ledger/__init__.py",
-        "def total(xs: list) -> int:\n    return sum(xs)\n",
-    );
+    h.write("ledger/src/acme_ledger/__init__.py", "def total(xs: list) -> int:\n    return sum(xs)\n");
     h.bit("add money --main src/acme_money/__init__.py");
     h.bit("add ledger --main src/acme_ledger/__init__.py");
     h.bit("snap --skip-build -m first");
     h.bit("export");
-    let head = |name: &str| {
-        cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    let (money, ledger) = (
-        format!("{R}/money@{}", head("money")),
-        format!("{R}/ledger@{}", head("ledger")),
-    );
+    let head = |name: &str| cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
+    let (money, ledger) = (format!("{R}/money@{}", head("money")), format!("{R}/ledger@{}", head("ledger")));
     let scope = signer(&h, "signer");
     let dir = h.root.join("sign-report");
     let exit_file = h.root.join("exit-code.json");
-    let line = format!(
-        "sign {money} {ledger} --multiple --save-locally --report-dir {} --save-exit-code-file {}",
-        dir.display(),
-        exit_file.display()
-    );
+    let line = format!("sign {money} {ledger} --multiple --save-locally --report-dir {} --save-exit-code-file {}", dir.display(), exit_file.display());
     let (ok, out) = bitx(&h, &scope, &line);
     assert!(!ok, "a failed build exits 1: {out}");
-    let read = |p: &str| -> Value {
-        serde_json::from_str(
-            &fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}")),
-        )
-        .unwrap()
-    };
+    let read = |p: &str| -> Value { serde_json::from_str(&fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"))).unwrap() };
     let summary = read("summary.json");
     assert_eq!(summary["schema"], "bitx-sign-report/1");
     assert_eq!(summary["result"], "failed");
     assert_eq!(summary["exitCode"], 1);
-    assert_eq!(
-        serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap()
-            ["exitCode"],
-        summary["exitCode"]
-    );
-    let status_of = |id: &str| {
-        summary["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"] == id)
-            .map(|c| c["status"].clone())
-            .unwrap_or_else(|| panic!("{id} isn't in {summary}"))
-    };
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap()["exitCode"], summary["exitCode"]);
+    let status_of = |id: &str| summary["components"].as_array().unwrap().iter().find(|c| c["id"] == id).map(|c| c["status"].clone()).unwrap_or_else(|| panic!("{id} isn't in {summary}"));
     assert_eq!(status_of(&format!("{R}/money")), "failed");
     assert_eq!(status_of(&format!("{R}/ledger")), "succeeded");
     // the failing one: its compile task failed with its errors, in its JSON and its own log
     let m = read(&format!("components/{R}__money.json"));
     assert_eq!(m["status"], "failed");
-    let compile = m["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["name"] == "compile")
-        .unwrap_or_else(|| panic!("{m}"));
+    let compile = m["tasks"].as_array().unwrap().iter().find(|t| t["name"] == "compile").unwrap_or_else(|| panic!("{m}"));
     assert_eq!(compile["status"], "failed");
-    assert!(
-        !compile["errors"].as_array().unwrap().is_empty(),
-        "{compile}"
-    );
+    assert!(!compile["errors"].as_array().unwrap().is_empty(), "{compile}");
     let mlog = fs::read_to_string(dir.join(format!("components/{R}__money.log"))).unwrap();
-    assert!(
-        mlog.contains("compile") && mlog.contains("failed"),
-        "{mlog}"
-    );
+    assert!(mlog.contains("compile") && mlog.contains("failed"), "{mlog}");
     // the other one: every task it ran succeeded, its wheel recorded with the file's path and object hash; the
     // Version's status is the run's (legacy fails every Version of a failed run)
     let l = read(&format!("components/{R}__ledger.json"));
     assert_eq!(l["status"], "succeeded", "{l}");
     assert_eq!(l["buildStatus"], "failed");
-    assert!(
-        l["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["status"] != "failed"),
-        "{l}"
-    );
-    assert!(
-        l["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t["errors"].as_array().unwrap().is_empty()),
-        "{l}"
-    );
+    assert!(l["tasks"].as_array().unwrap().iter().all(|t| t["status"] != "failed"), "{l}");
+    assert!(l["tasks"].as_array().unwrap().iter().all(|t| t["errors"].as_array().unwrap().is_empty()), "{l}");
     let lname = fs::read_to_string(dir.join(format!("components/{R}__ledger.log"))).unwrap();
-    assert!(
-        !lname.contains("acme_money"),
-        "ledger's log has only its own lines: {lname}"
-    );
-    let wheel = l["artifacts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "wheel")
-        .unwrap_or_else(|| panic!("{l}"));
-    assert!(
-        wheel["files"][0]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with(".whl")
-            && wheel["files"][0]["hash"]
-                .as_str()
-                .is_some_and(|h| h.len() == 40),
-        "{wheel}"
-    );
+    assert!(!lname.contains("acme_money"), "ledger's log has only its own lines: {lname}");
+    let wheel = l["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("{l}"));
+    assert!(wheel["files"][0]["path"].as_str().unwrap().ends_with(".whl") && wheel["files"][0]["hash"].as_str().is_some_and(|h| h.len() == 40), "{wheel}");
     assert!(dir.join("sign.log").is_file());
 }
 
@@ -1179,55 +634,20 @@ fn ripples_config_keys_place_the_build_and_the_store() {
     let scope = signer(&h, "signer");
     let caps = h.root.join("capsules-root");
     // legacy's config file, as Ripple's executor writes it (bitx imports it once, having none yet)
-    let legacy_cfg = if cfg!(windows) {
-        h.root
-            .join("home")
-            .join("AppData")
-            .join("Local")
-            .join("Bit")
-            .join("config")
-    } else {
-        h.root
-            .join("home")
-            .join("Library")
-            .join("Caches")
-            .join("Bit")
-            .join("config")
-    };
+    let legacy_cfg = if cfg!(windows) { h.root.join("home").join("AppData").join("Local").join("Bit").join("config") } else { h.root.join("home").join("Library").join("Caches").join("Bit").join("config") };
     fs::create_dir_all(&legacy_cfg).unwrap();
     let cfg = json!({ "capsules_root_base_dir": caps.display().to_string(), "use_dated_capsules": "true", "capsules_scopes_aspects_base_dir": "_aspect_cache/scope-aspects", "cache_lock_only_capsules": "true", "interactive": "false" });
     fs::write(legacy_cfg.join("config.json"), cfg.to_string()).unwrap();
-    for (k, v) in [(
-        "capsules_build_components_base_dir",
-        "sign-capsules/2026-11-3/abc",
-    )] {
+    for (k, v) in [("capsules_build_components_base_dir", "sign-capsules/2026-11-3/abc")] {
         let (ok, out) = bitx(&h, &scope, &format!("config set {k} {v}"));
         assert!(ok, "{out}");
     }
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("sign {id} --partial --always-succeed --keep-workspace"),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --keep-workspace"));
     assert!(ok, "{out}");
     let expected = caps.join("sign-capsules/2026-11-3/abc");
-    assert!(
-        out.contains(&format!("the build's workspace: {}", expected.display()))
-            || out.contains(&format!(
-                "the build's workspace: {}",
-                expected
-                    .canonicalize()
-                    .unwrap_or(expected.clone())
-                    .display()
-            )),
-        "{out}"
-    );
+    assert!(out.contains(&format!("the build's workspace: {}", expected.display())) || out.contains(&format!("the build's workspace: {}", expected.canonicalize().unwrap_or(expected.clone()).display())), "{out}");
     let store = h.root.join("pm-cache");
-    let (ok, out) = bitx(
-        &h,
-        &scope,
-        &format!("config set package-manager.cache {}", store.display()),
-    );
+    let (ok, out) = bitx(&h, &scope, &format!("config set package-manager.cache {}", store.display()));
     assert!(ok, "{out}");
     let (ok, out) = bitx(&h, &scope, "globals --json");
     assert!(ok, "{out}");

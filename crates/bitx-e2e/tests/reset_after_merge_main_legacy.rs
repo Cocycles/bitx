@@ -35,13 +35,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -50,13 +44,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -76,26 +64,17 @@ fn head_of_lane(h: &Helper, lane: &str, comp: &str) -> String {
 /// The `parents` of `comp@hash`.
 fn parents(h: &Helper, comp: &str, hash: &str) -> usize {
     let v = h.json(&format!("cat-component {comp}@{hash}"));
-    v["parents"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or_else(|| panic!("no parents: {v}"))
+    v["parents"].as_array().map(|a| a.len()).unwrap_or_else(|| panic!("no parents: {v}"))
 }
 
 fn count(h: &Helper, key: &str) -> usize {
     let s = h.status();
-    s[key]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or_else(|| panic!("status has no {key}: {s}"))
+    s[key].as_array().map(|a| a.len()).unwrap_or_else(|| panic!("status has no {key}: {s}"))
 }
 
 /// `populateComponents(1, undefined, suffix)`.
 fn populate1(h: &Helper, suffix: &str) {
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = () => 'comp1{suffix}';"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{suffix}';"));
     if h.bitmap().get("comp1").is_none() {
         h.bit("add comp1");
     }
@@ -126,18 +105,10 @@ fn diverged() -> Merged {
     h.bit("tag");
     sw(&h, "export");
     sw(&h, "switch dev -x");
-    sw(
-        &h,
-        &format!("lane merge {MAIN} --auto-merge-resolve theirs"),
-    );
+    sw(&h, &format!("lane merge {MAIN} --auto-merge-resolve theirs"));
     let after = head_of_lane(&h, "dev", "comp1");
     let snap = snapshot(&h, "after-merge");
-    Merged {
-        h,
-        before,
-        after,
-        snap,
-    }
+    Merged { h, before, after, snap }
 }
 
 /// bit reset after merging main into a lane › diverged with no conflicts (auto-snap after merge) › merge should have
@@ -158,11 +129,7 @@ fn diverged_reset_reverts_the_lane_head_keeps_files() {
     restore(&m.h, &m.snap);
     m.h.bit("reset --silent");
     assert_eq!(head_of_lane(&m.h, "dev", "comp1"), m.before);
-    assert!(
-        m.h.read("comp1/index.js").contains("main-version"),
-        "{}",
-        m.h.read("comp1/index.js")
-    );
+    assert!(m.h.read("comp1/index.js").contains("main-version"), "{}", m.h.read("comp1/index.js"));
     assert_eq!(count(&m.h, "modifiedComponents"), 1, "{}", m.h.status());
     assert_eq!(count(&m.h, "stagedComponents"), 0, "{}", m.h.status());
 }
@@ -187,12 +154,7 @@ fn fast_forward() -> Merged {
     sw(&h, &format!("lane merge {MAIN}"));
     let after = head_of_lane(&h, "dev", "comp1");
     let snap = snapshot(&h, "after-merge");
-    Merged {
-        h,
-        before,
-        after,
-        snap,
-    }
+    Merged { h, before, after, snap }
 }
 
 /// bit reset after merging main into a lane › true fast-forward (component born on lane, merged to main, main
@@ -213,11 +175,7 @@ fn fast_forward_reset_reverts_the_lane_head_keeps_files() {
     restore(&m.h, &m.snap);
     m.h.bit("reset --silent");
     assert_eq!(head_of_lane(&m.h, "dev", "comp1"), m.before);
-    assert!(
-        m.h.read("comp1/index.js").contains("main-advanced"),
-        "{}",
-        m.h.read("comp1/index.js")
-    );
+    assert!(m.h.read("comp1/index.js").contains("main-advanced"), "{}", m.h.read("comp1/index.js"));
     assert_eq!(count(&m.h, "modifiedComponents"), 1, "{}", m.h.status());
     assert_eq!(count(&m.h, "stagedComponents"), 0, "{}", m.h.status());
 }
@@ -239,10 +197,7 @@ fn no_snap() -> (Helper, String) {
     h.bit("tag");
     sw(&h, "export");
     sw(&h, "switch dev -x");
-    sw(
-        &h,
-        &format!("lane merge {MAIN} --auto-merge-resolve theirs --no-snap"),
-    );
+    sw(&h, &format!("lane merge {MAIN} --auto-merge-resolve theirs --no-snap"));
     (h, before)
 }
 
@@ -252,11 +207,7 @@ fn no_snap() -> (Helper, String) {
 fn no_snap_keeps_the_lane_head_files_merged() {
     let (h, before) = no_snap();
     assert_eq!(head_of_lane(&h, "dev", "comp1"), before);
-    assert!(
-        h.read("comp1/index.js").contains("from-main"),
-        "{}",
-        h.read("comp1/index.js")
-    );
+    assert!(h.read("comp1/index.js").contains("from-main"), "{}", h.read("comp1/index.js"));
     assert_eq!(count(&h, "modifiedComponents"), 1, "{}", h.status());
 }
 

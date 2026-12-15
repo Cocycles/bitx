@@ -34,20 +34,9 @@ pub fn debug_load(id: &str, json_out: bool) -> Result<()> {
 
     let mut stages = vec![title("load stages (timings and cache hits)")];
     fn walk(st: &Style, span: &Value, depth: usize, out: &mut Vec<String>) {
-        let duration = span["durationMs"]
-            .as_f64()
-            .map(|ms| st.cyan(&format!("{ms}ms")))
-            .unwrap_or_else(|| st.dim("n/a"));
-        let attrs = span
-            .get("attributes")
-            .filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))
-            .map(|a| st.dim(&format!(" {a}")))
-            .unwrap_or_default();
-        out.push(format!(
-            "   {}{} {duration}{attrs}",
-            "  ".repeat(depth),
-            span["name"].as_str().unwrap_or_default()
-        ));
+        let duration = span["durationMs"].as_f64().map(|ms| st.cyan(&format!("{ms}ms"))).unwrap_or_else(|| st.dim("n/a"));
+        let attrs = span.get("attributes").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())).map(|a| st.dim(&format!(" {a}"))).unwrap_or_default();
+        out.push(format!("   {}{} {duration}{attrs}", "  ".repeat(depth), span["name"].as_str().unwrap_or_default()));
         for c in span["children"].as_array().into_iter().flatten() {
             walk(st, c, depth + 1, out);
         }
@@ -56,55 +45,26 @@ pub fn debug_load(id: &str, json_out: bool) -> Result<()> {
     sections.push(stages.join("\n"));
 
     if !d.extension_sources.is_empty() {
-        let mut lines = vec![title(&format!(
-            "extension sources ({})",
-            d.extension_sources.len()
-        ))];
+        let mut lines = vec![title(&format!("extension sources ({})", d.extension_sources.len()))];
         for s in &d.extension_sources {
-            let also = if s.also_in.is_empty() {
-                String::new()
-            } else {
-                st.dim(&format!(" (also in: {})", s.also_in.join(", ")))
-            };
-            lines.push(item(&format!(
-                "{} {} {}{also}",
-                s.extension_id,
-                st.dim("from"),
-                st.green(s.winner.unwrap_or("undefined"))
-            )));
+            let also = if s.also_in.is_empty() { String::new() } else { st.dim(&format!(" (also in: {})", s.also_in.join(", "))) };
+            lines.push(item(&format!("{} {} {}{also}", s.extension_id, st.dim("from"), st.green(s.winner.unwrap_or("undefined")))));
         }
         sections.push(lines.join("\n"));
     }
 
     let env_line = match &d.env_id {
-        Some(e) => item(&format!(
-            "{} {} {}",
-            st.cyan(e),
-            st.dim("determined by"),
-            st.green(
-                d.env_origin
-                    .unwrap_or("computed during load (not set in config)")
-            )
-        )),
+        Some(e) => item(&format!("{} {} {}", st.cyan(e), st.dim("determined by"), st.green(d.env_origin.unwrap_or("computed during load (not set in config)")))),
         None => item(&st.dim("no env configured")),
     };
     sections.push(format!("{}\n{env_line}", title("environment")));
 
     if issues.is_empty() {
-        sections.push(format!(
-            "{}\n{}",
-            title("load issues"),
-            item(&st.dim("none"))
-        ));
+        sections.push(format!("{}\n{}", title("load issues"), item(&st.dim("none"))));
     } else {
         let mut lines = vec![title(&format!("load issues ({})", issues.len()))];
         for i in &issues {
-            lines.push(item(&format!(
-                "{}: {} {}",
-                st.yellow(i["type"].as_str().unwrap_or_default()),
-                i["description"].as_str().unwrap_or_default(),
-                st.dim(&i["data"].to_string())
-            )));
+            lines.push(item(&format!("{}: {} {}", st.yellow(i["type"].as_str().unwrap_or_default()), i["description"].as_str().unwrap_or_default(), st.dim(&i["data"].to_string()))));
         }
         sections.push(lines.join("\n"));
     }

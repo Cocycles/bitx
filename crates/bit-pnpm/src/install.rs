@@ -2,13 +2,11 @@
 //! `pnpm/crates/napi` install (MIT, github.com/pnpm/pnpm, rev 6b5b8ac53a): the Rust behind the binding Bit
 //! uses, called directly - the same in-memory projects and options, without the Node layer, JS hooks or renderer.
 
-mod options;
 pub(super) mod overlay;
+mod options;
 mod validation;
 
-pub use options::{
-    InstallOptions, NetworkConfigInput, NodeApiProject, PackageExtensionInput, ProxyConfigInput,
-};
+pub use options::{InstallOptions, NetworkConfigInput, NodeApiProject, PackageExtensionInput, ProxyConfigInput};
 pub(crate) use overlay::install_http_client;
 
 use std::{
@@ -22,10 +20,7 @@ use indexmap::IndexMap;
 use pnpm_hooks::PnpmfileHooks;
 use pnpm_lockfile::{LazyLockfile, MaybeLazyLockfile};
 use pnpm_network::{NoProxySetting, ProxyConfig, ThrottledClient, TlsConfig};
-use pnpm_package_manager::{
-    DepsRequiringBuildSink, Install, ProjectMutation, RebuildOptions, ResolvedPackages,
-    UpdateSeedPolicy,
-};
+use pnpm_package_manager::{DepsRequiringBuildSink, Install, ProjectMutation, RebuildOptions, ResolvedPackages, UpdateSeedPolicy};
 use pnpm_package_manifest::{DependencyGroup, PackageManifest};
 use pnpm_tarball::MemCache;
 
@@ -45,9 +40,7 @@ pub fn install(options: InstallOptions) -> engine_error::Result<String> {
         .name("bitx-pnpm-install".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || run_install_inner(&options, None, EngineMode::Install(None)))
-        .map_err(|error| {
-            engine_error::Error::from_reason(format!("failed to spawn install thread: {error}"))
-        })?
+        .map_err(|error| engine_error::Error::from_reason(format!("failed to spawn install thread: {error}")))?
         .join()
         .map_err(|_| engine_error::Error::from_reason("install worker thread panicked"))
         .and_then(|r| r);
@@ -282,17 +275,13 @@ fn run_install_inner(
 ) -> engine_error::Result<String> {
     reject_non_object_manifests(&options.projects)?;
     let dir = PathBuf::from(&options.dir);
-    let manifest = PackageManifest::from_value(
-        dir.join("package.json"),
-        root_manifest_value(options, &dir)?,
-    );
+    let manifest =
+        PackageManifest::from_value(dir.join("package.json"), root_manifest_value(options, &dir)?);
 
     reject_unsupported_install_options(options)?;
-    let config = resolve_config(
-        &dir,
-        &build_overlay(options, ignores_package_manifest(options, &mode))?,
-    )
-    .map_err(|error| to_engine_error(&error))?;
+    let config =
+        resolve_config(&dir, &build_overlay(options, ignores_package_manifest(options, &mode))?)
+            .map_err(|error| to_engine_error(&error))?;
 
     let http_client = install_http_client(config)?;
     let lazy_lockfile = if config.lockfile {
@@ -321,28 +310,20 @@ fn run_install_inner(
                     install.run::<crate::log::LogReporter>().await
                 }
                 EngineMode::Rebuild(rebuild) => {
-                    install
-                        .run_rebuild::<crate::log::LogReporter>(rebuild)
-                        .await
+                    install.run_rebuild::<crate::log::LogReporter>(rebuild).await
                 }
             }
         })
         .map_err(|error| to_engine_error(&error))?;
 
-    Ok(PathBuf::from(config.store_dir.clone())
-        .display()
-        .to_string())
+    Ok(PathBuf::from(config.store_dir.clone()).display().to_string())
 }
 
 /// The root importer is the project at `dir`; any others are siblings. A
 /// lone project takes the plain (non-workspace) install path; multiple
 /// importers are handed to the engine via `workspace_projects_override`.
-fn root_manifest_value(
-    options: &InstallOptions,
-    dir: &Path,
-) -> engine_error::Result<serde_json::Value> {
-    options
-        .projects
+fn root_manifest_value(options: &InstallOptions, dir: &Path) -> engine_error::Result<serde_json::Value> {
+    options.projects
         .iter()
         .find(|project| Path::new(&project.root_dir) == dir)
         .map(|project| project.manifest.clone())
@@ -370,6 +351,7 @@ fn multi_thread_runtime() -> engine_error::Result<tokio::runtime::Runtime> {
             engine_error::Error::from_reason(format!("failed to build tokio runtime: {error}"))
         })
 }
+
 
 use overlay::{build_overlay, build_workspace_projects_override};
 use validation::{reject_non_object_manifests, reject_unsupported_install_options};

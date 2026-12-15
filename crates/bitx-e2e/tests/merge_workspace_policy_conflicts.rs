@@ -20,10 +20,7 @@ const DEP_RESOLVER: &str = "teambit.dependencies/dependency-resolver";
 /// `npm.addFakeNpmPackage(name, version)`: a package in node_modules, not installed.
 fn fake_package(h: &Helper, name: &str, version: &str) {
     h.write(&format!("node_modules/{name}/index.js"), "");
-    h.write(
-        &format!("node_modules/{name}/package.json"),
-        &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap(),
-    );
+    h.write(&format!("node_modules/{name}/package.json"), &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap());
 }
 
 /// workspace.jsonc without its comments.
@@ -76,22 +73,13 @@ fn ramda_at(h: &Helper, version: &str) {
     fake_package(h, "ramda", version);
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v[DEP_RESOLVER]["policy"]["dependencies"]["ramda"] = json!(version);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle_all();
     let dst = h.root.join(format!("snapshot-{name}"));
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok);
     dst
 }
@@ -99,13 +87,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle_all();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok);
 }
 
@@ -116,10 +98,7 @@ fn restore(h: &Helper, snap: &PathBuf) {
 fn both_updated_and_conflicted() -> (Helper, Helper) {
     let h = Helper::with_remote(R);
     for c in ["comp1", "comp2"] {
-        h.write(
-            &format!("{c}/index.js"),
-            &format!("const R = require('ramda');\nmodule.exports = () => '{c}';"),
-        );
+        h.write(&format!("{c}/index.js"), &format!("const R = require('ramda');\nmodule.exports = () => '{c}';"));
         h.bit(&format!("add {c}"));
     }
     ramda_at(&h, "0.0.19");
@@ -132,16 +111,10 @@ fn both_updated_and_conflicted() -> (Helper, Helper) {
     h.bit("export");
     restore(&h, &main_before);
     ramda_at(&h, "0.0.20");
-    h.write(
-        "comp2/index.js",
-        "const R = require('ramda');\nmodule.exports = () => 'comp2 on main';",
-    );
+    h.write("comp2/index.js", "const R = require('ramda');\nmodule.exports = () => 'comp2 on main';");
     h.bit("snap comp2");
     ramda_at(&h, "0.0.22");
-    h.write(
-        "comp1/index.js",
-        "const R = require('ramda');\nmodule.exports = () => 'comp1 on main';",
-    );
+    h.write("comp1/index.js", "const R = require('ramda');\nmodule.exports = () => 'comp1 on main';");
     h.bit("snap comp1");
     h.bit("export");
     let w = h.another_workspace("ws2", R);

@@ -29,34 +29,18 @@ fn dr_config(h: &Helper, id: &str) -> Value {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| {
-            f["json"]
-                .as_array()
-                .and_then(|a| a.iter().find(|e| e["id"] == DR))
-                .cloned()
-        })
+        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DR)).cloned())
         .unwrap_or_else(|| panic!("no {DR} config for {id}: {show}"))
 }
 
 /// The entry of `dep` in the aspect's `data.dependencies` (Null when absent).
 fn dep_data(h: &Helper, id: &str, dep: &str) -> Value {
-    dr_config(h, id)["data"]["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| d["id"] == dep)
-        .cloned()
-        .unwrap_or(Value::Null)
+    dr_config(h, id)["data"]["dependencies"].as_array().into_iter().flatten().find(|d| d["id"] == dep).cloned().unwrap_or(Value::Null)
 }
 
 /// `getCompDepsIdsFromData`.
 fn dep_ids(h: &Helper, id: &str) -> Vec<String> {
-    dr_config(h, id)["data"]["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|d| d["id"].as_str().map(str::to_string))
-        .collect()
+    dr_config(h, id)["data"]["dependencies"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_str().map(str::to_string)).collect()
 }
 
 /// `showComponentParsedHarmonyByTitle(id, 'dependencies')`: the ids.
@@ -85,10 +69,7 @@ fn all_issues(h: &Helper) -> Vec<String> {
 }
 
 fn modified(h: &Helper) -> usize {
-    h.status()["modifiedComponents"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0)
+    h.status()["modifiedComponents"].as_array().map(|a| a.len()).unwrap_or(0)
 }
 
 /// `bit deps get › running the command on a new component › should not throw an error saying the id is missing
@@ -131,11 +112,7 @@ fn set_dev_dep_after_prod_dep() {
     let h = prod_dep_setup();
     h.bit("deps set comp1 some-pkg@1.1.1 --dev");
     let dep = dep_data(&h, "comp1", "some-pkg");
-    assert!(
-        !dep.is_null(),
-        "some-pkg missing: {}",
-        dr_config(&h, "comp1")
-    );
+    assert!(!dep.is_null(), "some-pkg missing: {}", dr_config(&h, "comp1"));
     assert_eq!(dep["lifecycle"], "dev");
     assert!(!dep_data(&h, "comp1", "lodash").is_null());
 }
@@ -148,11 +125,7 @@ fn set_dev_dep_after_eject_conf_keeps_prod_dep() {
     h.bit("deps set comp1 some-pkg@1.1.1 --dev");
     h.bit("eject-conf comp1");
     h.bit("deps set comp1 some-pkg@1.1.2 --dev");
-    assert!(
-        !dep_data(&h, "comp1", "lodash").is_null(),
-        "{}",
-        dr_config(&h, "comp1")
-    );
+    assert!(!dep_data(&h, "comp1", "lodash").is_null(), "{}", dr_config(&h, "comp1"));
 }
 
 /// `bit deps set › adding multiple deps › should set them all`, then `› removing them with and without version ›
@@ -166,16 +139,8 @@ fn set_and_remove_multiple_deps() {
     assert_eq!(dep_data(&h, "comp1", "lodash")["version"], "3.3.1");
 
     h.bit("deps remove comp1 lodash@3.3.1 ramda");
-    assert!(
-        dep_data(&h, "comp1", "ramda").is_null(),
-        "{}",
-        dr_config(&h, "comp1")
-    );
-    assert!(
-        dep_data(&h, "comp1", "lodash").is_null(),
-        "{}",
-        dr_config(&h, "comp1")
-    );
+    assert!(dep_data(&h, "comp1", "ramda").is_null(), "{}", dr_config(&h, "comp1"));
+    assert!(dep_data(&h, "comp1", "lodash").is_null(), "{}", dr_config(&h, "comp1"));
 }
 
 /// `bit deps set › adding scoped package › should set it correctly`
@@ -184,12 +149,7 @@ fn set_scoped_package() {
     let h = Helper::with_remote(REMOTE);
     h.populate_in(REMOTE, 1);
     h.bit("deps set comp1 @scoped/button@3.3.1");
-    assert_eq!(
-        dep_data(&h, "comp1", "@scoped/button")["version"],
-        "3.3.1",
-        "{}",
-        dr_config(&h, "comp1")
-    );
+    assert_eq!(dep_data(&h, "comp1", "@scoped/button")["version"], "3.3.1", "{}", dr_config(&h, "comp1"));
 }
 
 /// `bit deps set › adding prod dep, tagging then adding devDep › should not remove the previously added
@@ -201,11 +161,7 @@ fn set_dev_dep_after_tag_keeps_prod_dep() {
     h.bit("deps set comp1 lodash@3.3.1");
     h.bit("tag");
     h.bit("deps set comp1 ramda@0.0.20 --dev");
-    assert!(
-        !dep_data(&h, "comp1", "lodash").is_null(),
-        "{}",
-        dr_config(&h, "comp1")
-    );
+    assert!(!dep_data(&h, "comp1", "lodash").is_null(), "{}", dr_config(&h, "comp1"));
     assert!(shown_dep_ids(&h, "comp1").contains(&"lodash".to_string()));
 }
 
@@ -218,11 +174,7 @@ fn set_itself_as_dep_is_ignored() {
     h.bit(&format!("deps set comp1 @{REMOTE}/comp1@0.0.1"));
     let ids = dep_ids(&h, "comp1");
     assert!(!ids.contains(&format!("{REMOTE}/comp1@0.0.1")), "{ids:?}");
-    assert!(
-        !ids.iter()
-            .any(|i| i.starts_with(&format!("{REMOTE}/comp1"))),
-        "{ids:?}"
-    );
+    assert!(!ids.iter().any(|i| i.starts_with(&format!("{REMOTE}/comp1"))), "{ids:?}");
 }
 
 /// `populateComponents(2)`, tag, `deps set comp1 <comp2-pkg>@0.0.1`, `tag --unmodified`.
@@ -241,11 +193,7 @@ fn old_version_setup() -> Helper {
 fn set_old_version_of_workspace_component_is_kept_on_tag() {
     let h = old_version_setup();
     let cat = h.json("cat-component comp1@latest");
-    assert_eq!(
-        cat["dependencies"][0]["id"]["version"], "0.0.1",
-        "{}",
-        cat["dependencies"]
-    );
+    assert_eq!(cat["dependencies"][0]["id"]["version"], "0.0.1", "{}", cat["dependencies"]);
     assert_eq!(modified(&h), 0);
 }
 
@@ -254,11 +202,7 @@ fn set_old_version_of_workspace_component_is_kept_on_tag() {
 #[test]
 fn set_old_version_of_workspace_component_is_a_pinned_issue() {
     let h = old_version_setup();
-    assert!(
-        all_issues(&h).contains(&"PinnedDependencies".to_string()),
-        "{}",
-        h.status()
-    );
+    assert!(all_issues(&h).contains(&"PinnedDependencies".to_string()), "{}", h.status());
 }
 
 /// `bit deps set › setting an old version of a workspace component › tagging the dependency › should not auto-tag
@@ -268,17 +212,10 @@ fn tagging_pinned_dependency_does_not_auto_tag_dependent() {
     let h = old_version_setup();
     let before = h.json("cat-component comp1")["head"].clone();
     h.bit("tag comp2 --unmodified");
-    assert_eq!(
-        h.json("cat-component comp1")["head"],
-        before,
-        "comp1 was auto-tagged"
-    );
+    assert_eq!(h.json("cat-component comp1")["head"], before, "comp1 was auto-tagged");
     let list = h.listed(&format!("{REMOTE}/comp2"));
     assert_eq!(list["localVersion"], "0.0.3", "{list}");
-    assert_eq!(
-        h.listed(&format!("{REMOTE}/comp1"))["localVersion"],
-        "0.0.2"
-    );
+    assert_eq!(h.listed(&format!("{REMOTE}/comp1"))["localVersion"], "0.0.2");
     assert_eq!(modified(&h), 0);
 }
 
@@ -329,10 +266,7 @@ fn unset_setup() -> Helper {
     let h = Helper::with_remote(REMOTE);
     h.populate_in(REMOTE, 1);
     h.write("comp1/index.js", "import lodash from 'lodash';");
-    h.write(
-        "node_modules/lodash/package.json",
-        r#"{ "name": "lodash", "version": "3.3.1" }"#,
-    );
+    h.write("node_modules/lodash/package.json", r#"{ "name": "lodash", "version": "3.3.1" }"#);
     h.write("node_modules/lodash/index.js", "module.exports = {};");
     h.bit("deps set comp1 ramda@0.20.0");
     h.bit("tag");

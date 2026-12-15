@@ -13,66 +13,36 @@ use crate::api::ApiItem;
 /// The interpreter: a `.venv` in `dir` or above it (the workspace's), else the machine's Python.
 fn interpreter(dir: &Path) -> Option<PathBuf> {
     let venv = |d: &Path| {
-        let p = if cfg!(windows) {
-            d.join(".venv").join("Scripts").join("python.exe")
-        } else {
-            d.join(".venv").join("bin").join("python")
-        };
+        let p = if cfg!(windows) { d.join(".venv").join("Scripts").join("python.exe") } else { d.join(".venv").join("bin").join("python") };
         p.is_file().then_some(p)
     };
     dir.ancestors().find_map(venv).or_else(|| {
-        let order = if cfg!(windows) {
-            ["python", "python3"]
-        } else {
-            ["python3", "python"]
-        };
+        let order = if cfg!(windows) { ["python", "python3"] } else { ["python3", "python"] };
         order.iter().find_map(|n| crate::platform::which(n))
     })
 }
 
 /// The API of the project in `dir`, whose entry is `main_file`; what couldn't be read goes to `problems`.
-pub fn project_api(
-    dir: &Path,
-    main_file: &str,
-    problems: &mut Vec<(String, String)>,
-) -> Vec<ApiItem> {
+pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
     let Some(python) = interpreter(dir) else {
-        problems.push((
-            main_file.to_string(),
-            "Python isn't installed: its API wasn't read".into(),
-        ));
+        problems.push((main_file.to_string(), "Python isn't installed: its API wasn't read".into()));
         return Vec::new();
     };
     let script = crate::platform::bitx_dir().join("api-python.py");
     if std::fs::read_to_string(&script).ok().as_deref() != Some(include_str!("api_python.py")) {
         let _ = std::fs::create_dir_all(script.parent().unwrap());
         if let Err(e) = std::fs::write(&script, include_str!("api_python.py")) {
-            problems.push((
-                main_file.to_string(),
-                format!("writing the API reader: {e}"),
-            ));
+            problems.push((main_file.to_string(), format!("writing the API reader: {e}")));
             return Vec::new();
         }
     }
     // (-I: isolated - the project's own modules can't shadow the standard library's; -B: no bytecode written)
-    let out = Command::new(&python)
-        .args(["-I", "-B"])
-        .arg(&script)
-        .arg(dir)
-        .arg(main_file)
-        .stdin(Stdio::null())
-        .output();
+    let out = Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).output();
     let out = match out {
         Ok(o) if o.status.success() => o,
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
-            problems.push((
-                main_file.to_string(),
-                format!(
-                    "reading its API failed: {}",
-                    err.lines().last().unwrap_or("python exited with an error")
-                ),
-            ));
+            problems.push((main_file.to_string(), format!("reading its API failed: {}", err.lines().last().unwrap_or("python exited with an error"))));
             return Vec::new();
         }
         Err(e) => {
@@ -88,10 +58,7 @@ pub fn project_api(
         }
     };
     for p in v["problems"].as_array().into_iter().flatten() {
-        problems.push((
-            p[0].as_str().unwrap_or(main_file).to_string(),
-            p[1].as_str().unwrap_or("").to_string(),
-        ));
+        problems.push((p[0].as_str().unwrap_or(main_file).to_string(), p[1].as_str().unwrap_or("").to_string()));
     }
     serde_json::from_value(v["items"].clone()).unwrap_or_else(|e| {
         problems.push((main_file.to_string(), format!("reading its API: {e}")));
@@ -106,8 +73,7 @@ mod tests {
 
     fn api(files: &[(&str, &str)]) -> Option<Vec<ApiItem>> {
         interpreter(&std::env::temp_dir())?;
-        let dir =
-            std::env::temp_dir().join(format!("bitx-api-py-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-api-py-{}", uuid::Uuid::new_v4().simple()));
         for (f, src) in files {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -141,53 +107,23 @@ mod tests {
         let money = items.iter().find(|i| i.name == "Money").unwrap();
         // (its own name, not its last method's)
         assert_eq!(money.signature, "class Money");
-        let ctor = money
-            .members
-            .iter()
-            .find(|m| m.kind == "constructor")
-            .unwrap();
+        let ctor = money.members.iter().find(|m| m.kind == "constructor").unwrap();
         assert_eq!(ctor.signature, "constructor(cents: int, currency?: str)");
         assert!(money.members.iter().any(|m| m.name == "_raw" && m.internal));
-        assert_eq!(
-            items.iter().find(|i| i.name == "fmt").unwrap().signature,
-            "fmt(amount: int, sep?: str): str"
-        );
-        assert!(
-            items
-                .iter()
-                .find(|i| i.name == "Pricing")
-                .unwrap()
-                .consumer_implemented
-        );
+        assert_eq!(items.iter().find(|i| i.name == "fmt").unwrap().signature, "fmt(amount: int, sep?: str): str");
+        assert!(items.iter().find(|i| i.name == "Pricing").unwrap().consumer_implemented);
 
         let v = |old: &str, new: &str| {
             let a = api(&[("src/money/__init__.py", old)]).unwrap();
             let b = api(&[("src/money/__init__.py", new)]).unwrap();
-            diff(&a, &b)
-                .into_iter()
-                .map(|c| (c.name, c.verdict))
-                .collect::<Vec<_>>()
+            diff(&a, &b).into_iter().map(|c| (c.name, c.verdict)).collect::<Vec<_>>()
         };
         // a required parameter added breaks callers; an optional one doesn't
-        assert_eq!(
-            v("def f(a): ...\n", "def f(a, b): ...\n"),
-            vec![("f".to_string(), BREAKING.to_string())]
-        );
-        assert_eq!(
-            v("def f(a): ...\n", "def f(a, b=1): ...\n"),
-            vec![("f".to_string(), FEATURE.to_string())]
-        );
+        assert_eq!(v("def f(a): ...\n", "def f(a, b): ...\n"), vec![("f".to_string(), BREAKING.to_string())]);
+        assert_eq!(v("def f(a): ...\n", "def f(a, b=1): ...\n"), vec![("f".to_string(), FEATURE.to_string())]);
         // a function removed: breaking; added: a feature; a private one: nothing
-        assert_eq!(
-            v("def f(): ...\ndef g(): ...\n", "def f(): ...\n"),
-            vec![("g".to_string(), BREAKING.to_string())]
-        );
-        assert_eq!(
-            v("def f(): ...\n", "def f(): ...\ndef g(): ...\n"),
-            vec![("g".to_string(), FEATURE.to_string())]
-        );
-        assert!(v("def _f(a): ...\n", "def _f(a, b): ...\n")
-            .iter()
-            .all(|(_, v)| v != BREAKING));
+        assert_eq!(v("def f(): ...\ndef g(): ...\n", "def f(): ...\n"), vec![("g".to_string(), BREAKING.to_string())]);
+        assert_eq!(v("def f(): ...\n", "def f(): ...\ndef g(): ...\n"), vec![("g".to_string(), FEATURE.to_string())]);
+        assert!(v("def _f(a): ...\n", "def _f(a, b): ...\n").iter().all(|(_, v)| v != BREAKING));
     }
 }

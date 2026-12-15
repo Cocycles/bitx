@@ -54,14 +54,11 @@ pub struct Pom {
 }
 
 fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::Node<'a, 'i>> {
-    n.children()
-        .find(|c| c.is_element() && c.tag_name().name() == name)
+    n.children().find(|c| c.is_element() && c.tag_name().name() == name)
 }
 
 fn text_of(n: Option<roxmltree::Node>) -> Option<String> {
-    n.and_then(|n| n.text())
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+    n.and_then(|n| n.text()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
 /// The span of an element's text (its first text node), trimmed.
@@ -71,21 +68,12 @@ fn spanned(n: Option<roxmltree::Node>, src: &str) -> Option<Spanned> {
     let raw = &src[r.clone()];
     let lead = raw.len() - raw.trim_start().len();
     let value = raw.trim();
-    (!value.is_empty()).then(|| Spanned {
-        value: value.to_string(),
-        span: (r.start + lead, r.start + lead + value.len()),
-    })
+    (!value.is_empty()).then(|| Spanned { value: value.to_string(), span: (r.start + lead, r.start + lead + value.len()) })
 }
 
 /// The `<dependency>` elements of a node's `<dependencies>`.
 fn deps_of<'a, 'i>(n: Option<roxmltree::Node<'a, 'i>>) -> Vec<roxmltree::Node<'a, 'i>> {
-    n.and_then(|n| child(n, "dependencies"))
-        .map(|ds| {
-            ds.children()
-                .filter(|c| c.is_element() && c.tag_name().name() == "dependency")
-                .collect()
-        })
-        .unwrap_or_default()
+    n.and_then(|n| child(n, "dependencies")).map(|ds| ds.children().filter(|c| c.is_element() && c.tag_name().name() == "dependency").collect()).unwrap_or_default()
 }
 
 pub fn parse_pom(src: &str) -> Option<Pom> {
@@ -95,8 +83,7 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         return None;
     }
     let mut pom = Pom {
-        group_id: text_of(child(project, "groupId"))
-            .or_else(|| text_of(child(project, "parent").and_then(|p| child(p, "groupId")))),
+        group_id: text_of(child(project, "groupId")).or_else(|| text_of(child(project, "parent").and_then(|p| child(p, "groupId")))),
         artifact_id: text_of(child(project, "artifactId")),
         version: spanned(child(project, "version"), src),
         parent_version: text_of(child(project, "parent").and_then(|p| child(p, "version"))),
@@ -104,45 +91,24 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         ..Default::default()
     };
     if let Some(m) = child(project, "modules") {
-        pom.modules = m
-            .children()
-            .filter(|c| c.is_element() && c.tag_name().name() == "module")
-            .filter_map(|c| text_of(Some(c)))
-            .collect();
+        pom.modules = m.children().filter(|c| c.is_element() && c.tag_name().name() == "module").filter_map(|c| text_of(Some(c))).collect();
     }
     if let Some(p) = child(project, "properties") {
-        pom.properties = p
-            .children()
-            .filter(|c| c.is_element())
-            .map(|c| {
-                (
-                    c.tag_name().name().to_string(),
-                    text_of(Some(c)).unwrap_or_default(),
-                )
-            })
-            .collect();
+        pom.properties = p.children().filter(|c| c.is_element()).map(|c| (c.tag_name().name().to_string(), text_of(Some(c)).unwrap_or_default())).collect();
     }
     let own = deps_of(Some(project));
     let managed = deps_of(child(project, "dependencyManagement"));
     for d in own.iter().chain(managed.iter()) {
         if let Some(a) = text_of(child(*d, "artifactId")) {
-            pom.dependencies.push((
-                a,
-                spanned(child(*d, "version"), src).filter(|v| !v.value.contains("${")),
-            ));
+            pom.dependencies.push((a, spanned(child(*d, "version"), src).filter(|v| !v.value.contains("${"))));
         }
     }
     for d in &own {
         if let Some(a) = text_of(child(*d, "artifactId")) {
-            pom.depends_on
-                .push((a, text_of(child(*d, "scope")).as_deref() == Some("test")));
+            pom.depends_on.push((a, text_of(child(*d, "scope")).as_deref() == Some("test")));
         }
     }
-    pom.plugins = project
-        .descendants()
-        .filter(|d| d.is_element() && d.tag_name().name() == "plugin")
-        .filter_map(|p| text_of(child(p, "artifactId")))
-        .collect();
+    pom.plugins = project.descendants().filter(|d| d.is_element() && d.tag_name().name() == "plugin").filter_map(|p| text_of(child(p, "artifactId"))).collect();
     Some(pom)
 }
 
@@ -153,26 +119,18 @@ pub fn read_pom(dir: &Path) -> Option<Pom> {
 // ---- Gradle ----------------------------------------------------------------------------------------------------
 
 pub fn gradle_build_file(dir: &Path) -> Option<PathBuf> {
-    GRADLE_BUILD
-        .iter()
-        .map(|f| dir.join(f))
-        .find(|p| p.is_file())
+    GRADLE_BUILD.iter().map(|f| dir.join(f)).find(|p| p.is_file())
 }
 
 fn gradle_settings(dir: &Path) -> Option<String> {
-    GRADLE_SETTINGS
-        .iter()
-        .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+    GRADLE_SETTINGS.iter().find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
 }
 
 /// The projects a settings.gradle(.kts) includes, as directories: `include("app", ":libs:money")` → `app`,
 /// `libs/money` (the default project directories, or the `projectDir` the settings give them). An `include` inside
 /// an `if` / `else` block depends on the build's environment and isn't counted (`components` globs add them).
 pub fn gradle_includes(settings: &str) -> Vec<String> {
-    gradle_projects(settings)
-        .into_iter()
-        .map(|p| p.dir)
-        .collect()
+    gradle_projects(settings).into_iter().map(|p| p.dir).collect()
 }
 
 /// A project a Gradle build includes: its path (`libs/money` for `:libs:money`, after the settings rename it) and
@@ -190,11 +148,7 @@ pub fn gradle_projects(settings: &str) -> Vec<GradleProject> {
     let mut out: Vec<GradleProject> = Vec::new();
     let mut rest = code.as_str();
     while let Some(i) = rest.find("include") {
-        let before_ok = i == 0
-            || !rest[..i]
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+        let before_ok = i == 0 || !rest[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
         let after = &rest[i + "include".len()..];
         rest = after;
         let after_ok = after.starts_with(['(', ' ', '\t']);
@@ -219,18 +173,13 @@ pub fn gradle_projects(settings: &str) -> Vec<GradleProject> {
         for p in quoted(&args) {
             let p = p.trim_start_matches(':').replace(':', "/");
             if !p.is_empty() && !out.iter().any(|x| x.path == p) {
-                out.push(GradleProject {
-                    dir: p.clone(),
-                    path: p,
-                });
+                out.push(GradleProject { dir: p.clone(), path: p });
             }
         }
     }
     // `project(":x").projectDir = file("dir")` / `new File(...)`, then `project(":x").name = "y"`
     for (target, prop, value) in project_assignments(&code) {
-        let Some(proj) = out.iter_mut().find(|x| x.path == target) else {
-            continue;
-        };
+        let Some(proj) = out.iter_mut().find(|x| x.path == target) else { continue };
         match prop.as_str() {
             "projectDir" => {
                 if let Some(d) = quoted(&value).into_iter().next() {
@@ -308,8 +257,7 @@ fn unconditional(code: &str) -> String {
         match b[i] {
             b'{' => {
                 let head = &code[..i];
-                let conditional =
-                    stack.last().copied().unwrap_or(false) || block_is_conditional(head);
+                let conditional = stack.last().copied().unwrap_or(false) || block_is_conditional(head);
                 stack.push(conditional);
             }
             b'}' => {
@@ -329,9 +277,7 @@ fn block_is_conditional(head: &str) -> bool {
         return true;
     }
     // `if (…)`: back over the balanced parentheses, then the keyword
-    let Some(stripped) = h.strip_suffix(')') else {
-        return false;
-    };
+    let Some(stripped) = h.strip_suffix(')') else { return false };
     let mut depth = 1;
     let mut start = None;
     for (i, c) in stripped.char_indices().rev() {
@@ -349,11 +295,7 @@ fn block_is_conditional(head: &str) -> bool {
     }
     let Some(start) = start else { return false };
     let before = stripped[..start].trim_end();
-    before.ends_with("if")
-        && !before[..before.len() - 2]
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    before.ends_with("if") && !before[..before.len() - 2].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// The `{ … }` blocks of Gradle source: (open, close, the header before the brace - from the statement's start).
@@ -373,10 +315,7 @@ fn gradle_blocks(src: &str) -> Vec<(usize, usize, String)> {
         match c {
             b'"' | b'\'' => quote = Some(c),
             b'{' => {
-                let start = src[..i]
-                    .rfind(['\n', ';', '{', '}'])
-                    .map(|j| j + 1)
-                    .unwrap_or(0);
+                let start = src[..i].rfind(['\n', ';', '{', '}']).map(|j| j + 1).unwrap_or(0);
                 stack.push((i, src[start..i].trim().to_string()));
             }
             b'}' => {
@@ -396,9 +335,7 @@ fn quoted(s: &str) -> Vec<String> {
     let mut s = s;
     while let Some(q) = s.find(['"', '\'']) {
         let quote = s.as_bytes()[q] as char;
-        let Some(len) = s[q + 1..].find(quote) else {
-            break;
-        };
+        let Some(len) = s[q + 1..].find(quote) else { break };
         out.push(s[q + 1..q + 1 + len].to_string());
         s = &s[q + len + 2..];
     }
@@ -414,22 +351,12 @@ fn project_assignments(code: &str) -> Vec<(String, String, String)> {
             let after = &rest[i + "project(".len()..];
             rest = after;
             let Some(close) = after.find(')') else { break };
-            let Some(target) = quoted(&after[..close]).into_iter().next() else {
-                continue;
-            };
+            let Some(target) = quoted(&after[..close]).into_iter().next() else { continue };
             let tail = after[close + 1..].trim_start();
-            let Some(tail) = tail.strip_prefix('.') else {
-                continue;
-            };
+            let Some(tail) = tail.strip_prefix('.') else { continue };
             let prop: String = tail.chars().take_while(|c| c.is_alphanumeric()).collect();
-            let Some(value) = tail[prop.len()..].trim_start().strip_prefix('=') else {
-                continue;
-            };
-            out.push((
-                target.trim_start_matches(':').replace(':', "/"),
-                prop,
-                value.trim().to_string(),
-            ));
+            let Some(value) = tail[prop.len()..].trim_start().strip_prefix('=') else { continue };
+            out.push((target.trim_start_matches(':').replace(':', "/"), prop, value.trim().to_string()));
         }
     }
     out
@@ -440,34 +367,18 @@ fn project_assignments(code: &str) -> Vec<(String, String, String)> {
 /// settings' renames and project directories. A project the root build configures (`project(':clients') { … }`,
 /// Kafka's) depends on what that block names too.
 pub fn gradle_project_refs(dir: &Path) -> Vec<(String, bool)> {
-    let own = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| strip_comments(&s));
-    let settings_dir =
-        std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some());
-    let projects = settings_dir
-        .and_then(gradle_settings)
-        .map(|s| gradle_projects(&s))
-        .unwrap_or_default();
+    let own = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s));
+    let settings_dir = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some());
+    let projects = settings_dir.and_then(gradle_settings).map(|s| gradle_projects(&s)).unwrap_or_default();
     let mut out: Vec<(String, bool)> = Vec::new();
     if let Some(src) = &own {
         project_refs_in(src, &projects, &mut out);
     }
     // the block the root build file configures this project in
     if let Some(root) = settings_dir.filter(|r| !same_path(r, dir)) {
-        let rel = dir
-            .strip_prefix(root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let path = projects
-            .iter()
-            .find(|p| p.dir == rel)
-            .map(|p| p.path.clone())
-            .unwrap_or(rel);
-        if let Some(root_src) = gradle_build_file(root)
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| strip_comments(&s))
-        {
+        let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let path = projects.iter().find(|p| p.dir == rel).map(|p| p.path.clone()).unwrap_or(rel);
+        if let Some(root_src) = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
             for block in project_blocks(&root_src, &path) {
                 project_refs_in(block, &projects, &mut out);
             }
@@ -487,19 +398,13 @@ fn project_blocks<'a>(src: &'a str, path: &str) -> Vec<&'a str> {
     while let Some(i) = src[at..].find("project(") {
         let start = at + i + "project(".len();
         at = start;
-        let Some(close) = src[start..].find(')') else {
-            break;
-        };
-        let Some(target) = quoted(&src[start..start + close]).into_iter().next() else {
-            continue;
-        };
+        let Some(close) = src[start..].find(')') else { break };
+        let Some(target) = quoted(&src[start..start + close]).into_iter().next() else { continue };
         if target.trim_start_matches(':').replace(':', "/") != path {
             continue;
         }
         let after = &src[start + close + 1..];
-        let Some(body) = after.trim_start().strip_prefix('{') else {
-            continue;
-        };
+        let Some(body) = after.trim_start().strip_prefix('{') else { continue };
         let body_start = src.len() - body.len();
         let mut depth = 1;
         let mut end = None;
@@ -528,41 +433,15 @@ fn project_blocks<'a>(src: &'a str, path: &str) -> Vec<&'a str> {
 /// that release, not the workspace's modules. Coordinates written out (`"g:a:v"`) or through a catalog alias
 /// (`libs.kafkaStreams_22`, defined in gradle/libs.versions.toml or a Groovy map under gradle/).
 pub fn uses_own_published_artifact(dir: &Path) -> bool {
-    let Some(root) =
-        std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some())
-    else {
-        return false;
-    };
-    let Some(group) = gradle_group(root) else {
-        return false;
-    };
-    let mut srcs: Vec<String> = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| strip_comments(&s))
-        .into_iter()
-        .collect();
+    let Some(root) = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some()) else { return false };
+    let Some(group) = gradle_group(root) else { return false };
+    let mut srcs: Vec<String> = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)).into_iter().collect();
     if !same_path(root, dir) {
-        let rel = dir
-            .strip_prefix(root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let projects = gradle_settings(root)
-            .map(|s| gradle_projects(&s))
-            .unwrap_or_default();
-        let path = projects
-            .iter()
-            .find(|p| p.dir == rel)
-            .map(|p| p.path.clone())
-            .unwrap_or(rel);
-        if let Some(root_src) = gradle_build_file(root)
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| strip_comments(&s))
-        {
-            srcs.extend(
-                project_blocks(&root_src, &path)
-                    .into_iter()
-                    .map(String::from),
-            );
+        let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let projects = gradle_settings(root).map(|s| gradle_projects(&s)).unwrap_or_default();
+        let path = projects.iter().find(|p| p.dir == rel).map(|p| p.path.clone()).unwrap_or(rel);
+        if let Some(root_src) = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
+            srcs.extend(project_blocks(&root_src, &path).into_iter().map(String::from));
         }
     }
     let prefix = format!("{group}:");
@@ -570,122 +449,67 @@ pub fn uses_own_published_artifact(dir: &Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|x| x == "toml" || x == "gradle" || x == "kts")
-        })
+        .filter(|e| e.path().extension().is_some_and(|x| x == "toml" || x == "gradle" || x == "kts"))
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .collect();
     let alias_coordinate = |alias: &str| -> bool {
         // `kafkaStreams_22: "g:a:$v"`, `kafka-streams-22 = "g:a:v"`, `x = { module = "g:a" }`, `{ group = "g", … }`
-        let key = |s: &str| {
-            s.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase()
-        };
+        let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
         let wanted = key(alias);
         catalogs.iter().flat_map(|c| c.lines()).any(|l| {
             let t = l.trim_start();
-            let name: String = t
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                .collect();
-            !name.is_empty()
-                && key(&name) == wanted
-                && (t.contains(&format!("\"{prefix}"))
-                    || t.contains(&format!("'{prefix}"))
-                    || t.contains(&format!("group = \"{group}\"")))
+            let name: String = t.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')).collect();
+            !name.is_empty() && key(&name) == wanted && (t.contains(&format!("\"{prefix}")) || t.contains(&format!("'{prefix}")) || t.contains(&format!("group = \"{group}\"")))
         })
     };
     srcs.iter().any(|src| {
-        gradle_blocks(src)
-            .iter()
-            .filter(|(_, _, h)| h.ends_with("dependencies"))
-            .any(|(open, close, _)| {
-                let body = &src[open + 1..*close];
-                body.contains(&format!("\"{prefix}")) || body.contains(&format!("'{prefix}")) || {
-                    let mut found = false;
-                    let mut at = 0;
-                    while let Some(i) = body[at..].find("libs.") {
-                        let start = at + i + "libs.".len();
-                        at = start;
-                        let alias: String = body[start..]
-                            .chars()
-                            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-                            .collect();
-                        if alias_coordinate(&alias) {
-                            found = true;
-                            break;
-                        }
+        gradle_blocks(src).iter().filter(|(_, _, h)| h.ends_with("dependencies")).any(|(open, close, _)| {
+            let body = &src[open + 1..*close];
+            body.contains(&format!("\"{prefix}")) || body.contains(&format!("'{prefix}")) || {
+                let mut found = false;
+                let mut at = 0;
+                while let Some(i) = body[at..].find("libs.") {
+                    let start = at + i + "libs.".len();
+                    at = start;
+                    let alias: String = body[start..].chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.')).collect();
+                    if alias_coordinate(&alias) {
+                        found = true;
+                        break;
                     }
-                    found
                 }
-            })
+                found
+            }
+        })
     })
 }
 
 /// The build's group: gradle.properties' `group=`, else the root build file's `group = "…"` (a dotted one: not a
 /// task's group).
 fn gradle_group(root: &Path) -> Option<String> {
-    properties_file(root)
-        .into_iter()
-        .find(|(k, _)| k == "group")
-        .map(|(_, v)| v)
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            let src = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok())?;
-            src.lines()
-                .filter_map(|l| l.trim_start().strip_prefix("group"))
-                .filter_map(|r| quoted(r).into_iter().next())
-                .find(|g| g.contains('.'))
-        })
+    properties_file(root).into_iter().find(|(k, _)| k == "group").map(|(_, v)| v).filter(|v| !v.is_empty()).or_else(|| {
+        let src = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok())?;
+        src.lines().filter_map(|l| l.trim_start().strip_prefix("group")).filter_map(|r| quoted(r).into_iter().next()).find(|g| g.contains('.'))
+    })
 }
 
 /// The project references in Gradle source's `dependencies { … }` blocks (not a task's `from(project(':x').jar)`),
 /// as directories, added to `out` with whether only tests use them: a `test…` / `…Test…` configuration
 /// (`testImplementation`, `androidTestImplementation`, `testFixturesApi`) or source set (Kotlin's `jvmTest { … }`).
 fn project_refs_in(src: &str, projects: &[GradleProject], out: &mut Vec<(String, bool)>) {
-    let dir_of = |path: &str| {
-        projects
-            .iter()
-            .find(|p| p.path == path)
-            .map(|p| p.dir.clone())
-            .unwrap_or_else(|| path.to_string())
-    };
+    let dir_of = |path: &str| projects.iter().find(|p| p.path == path).map(|p| p.dir.clone()).unwrap_or_else(|| path.to_string());
     let blocks = gradle_blocks(src);
     let mut add = |dir: String, at: usize| {
         if dir.is_empty() {
             return;
         }
-        let enclosing: Vec<&str> = blocks
-            .iter()
-            .filter(|(open, close, _)| *open < at && at < *close)
-            .map(|(_, _, h)| h.as_str())
-            .collect();
-        if !enclosing.iter().any(|h| {
-            h.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .find(|w| !w.is_empty())
-                == Some("dependencies")
-        }) {
+        let enclosing: Vec<&str> = blocks.iter().filter(|(open, close, _)| *open < at && at < *close).map(|(_, _, h)| h.as_str()).collect();
+        if !enclosing.iter().any(|h| h.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).find(|w| !w.is_empty()) == Some("dependencies")) {
             return;
         }
         let line_start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let config: String = src[line_start..at]
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_alphanumeric())
-            .collect();
+        let config: String = src[line_start..at].trim_start().chars().take_while(|c| c.is_alphanumeric()).collect();
         // (a `project(':x') { … }` block's own header names the project, not a source set)
-        let dev = std::iter::once(config.as_str())
-            .chain(
-                enclosing
-                    .iter()
-                    .copied()
-                    .filter(|h| !h.trim_start().starts_with("project(")),
-            )
-            .any(|h| h.to_ascii_lowercase().contains("test"));
+        let dev = std::iter::once(config.as_str()).chain(enclosing.iter().copied().filter(|h| !h.trim_start().starts_with("project("))).any(|h| h.to_ascii_lowercase().contains("test"));
         match out.iter_mut().find(|(d, _)| *d == dir) {
             Some(e) => e.1 &= dev,
             None => out.push((dir, dev)),
@@ -696,37 +520,19 @@ fn project_refs_in(src: &str, projects: &[GradleProject], out: &mut Vec<(String,
         let ref_at = at + i;
         at = ref_at + "project(".len();
         let after = src[at..].trim_start();
-        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            continue;
-        };
-        let Some(end) = after[1..].find(quote) else {
-            continue;
-        };
-        add(
-            dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/")),
-            ref_at,
-        );
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        let Some(end) = after[1..].find(quote) else { continue };
+        add(dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/")), ref_at);
     }
     // `projects.libs.money` (Gradle's type-safe project accessors): resolved against the settings' projects
-    let key = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
     let mut at = 0;
     while let Some(i) = src[at..].find("projects.") {
         let ref_at = at + i;
         at = ref_at + "projects.".len();
-        let path: String = src[at..]
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
-            .collect();
+        let path: String = src[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_').collect();
         let wanted: Vec<String> = path.split('.').map(key).collect();
-        if let Some(p) = projects
-            .iter()
-            .find(|p| p.path.split('/').map(key).collect::<Vec<_>>() == wanted)
-        {
+        if let Some(p) = projects.iter().find(|p| p.path.split('/').map(key).collect::<Vec<_>>() == wanted) {
             add(p.dir.clone(), ref_at);
         }
     }
@@ -734,11 +540,7 @@ fn project_refs_in(src: &str, projects: &[GradleProject], out: &mut Vec<(String,
 
 /// The package a Java or Kotlin file declares (`package com.acme.money;`).
 pub fn declared_package(src: &str) -> Option<String> {
-    src.lines()
-        .map(str::trim)
-        .find_map(|l| l.strip_prefix("package "))
-        .map(|p| p.trim_end_matches(';').trim().to_string())
-        .filter(|p| !p.is_empty())
+    src.lines().map(str::trim).find_map(|l| l.strip_prefix("package ")).map(|p| p.trim_end_matches(';').trim().to_string()).filter(|p| !p.is_empty())
 }
 
 /// What a Java or Kotlin file imports: `import com.acme.money.Money;`, `import static a.B.c;` (→ `a.B.c`),
@@ -747,24 +549,14 @@ pub fn imported_names(src: &str) -> Vec<String> {
     src.lines()
         .map(str::trim)
         .filter_map(|l| l.strip_prefix("import "))
-        .map(|rest| {
-            rest.trim_start_matches("static ")
-                .split(" as ")
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(';')
-                .trim()
-                .to_string()
-        })
+        .map(|rest| rest.trim_start_matches("static ").split(" as ").next().unwrap_or("").trim_end_matches(';').trim().to_string())
         .filter(|n| !n.is_empty())
         .collect()
 }
 
 /// `rootProject.name = "x"` in a settings file
 fn gradle_root_name(settings: &str) -> Option<String> {
-    let line = settings
-        .lines()
-        .find(|l| l.trim_start().starts_with("rootProject.name"))?;
+    let line = settings.lines().find(|l| l.trim_start().starts_with("rootProject.name"))?;
     let q = line.find(['"', '\''])?;
     let quote = line.as_bytes()[q] as char;
     let end = line[q + 1..].find(quote)?;
@@ -777,10 +569,7 @@ fn properties_file(dir: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .filter_map(|l| {
-            l.split_once('=')
-                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        })
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
         .collect()
 }
 
@@ -790,9 +579,7 @@ pub fn gradle_version(src: &str) -> Option<Spanned> {
     for line in src.split_inclusive('\n') {
         let at = off;
         off += line.len();
-        let Some(rest) = line.strip_prefix("version") else {
-            continue;
-        };
+        let Some(rest) = line.strip_prefix("version") else { continue };
         if !rest.starts_with([' ', '=', '\t']) {
             continue;
         }
@@ -800,10 +587,7 @@ pub fn gradle_version(src: &str) -> Option<Spanned> {
         let quote = rest.as_bytes()[q] as char;
         let end = rest[q + 1..].find(quote)?;
         let start = at + "version".len() + q + 1;
-        return Some(Spanned {
-            value: rest[q + 1..q + 1 + end].to_string(),
-            span: (start, start + end),
-        });
+        return Some(Spanned { value: rest[q + 1..q + 1 + end].to_string(), span: (start, start + end) });
     }
     None
 }
@@ -837,32 +621,20 @@ pub fn is_module(dir: &Path) -> bool {
 fn included_by_gradle(dir: &Path) -> bool {
     type Cache = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<String>)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-    let Ok(abs) = std::fs::canonicalize(dir) else {
-        return false;
-    };
+    let Ok(abs) = std::fs::canonicalize(dir) else { return false };
     for anc in abs.ancestors().skip(1) {
-        let Some(file) = GRADLE_SETTINGS
-            .iter()
-            .map(|f| anc.join(f))
-            .find(|p| p.is_file())
-        else {
-            continue;
-        };
+        let Some(file) = GRADLE_SETTINGS.iter().map(|f| anc.join(f)).find(|p| p.is_file()) else { continue };
         let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
         let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
         let dirs = match cache.get(&file).filter(|(t, _)| *t == mtime) {
             Some((_, d)) => d.clone(),
             None => {
-                let d = std::fs::read_to_string(&file)
-                    .map(|s| gradle_includes(&s))
-                    .unwrap_or_default();
+                let d = std::fs::read_to_string(&file).map(|s| gradle_includes(&s)).unwrap_or_default();
                 cache.insert(file.clone(), (mtime, d.clone()));
                 d
             }
         };
-        let Ok(rel) = abs.strip_prefix(anc) else {
-            return false;
-        };
+        let Ok(rel) = abs.strip_prefix(anc) else { return false };
         let rel = rel.to_string_lossy().replace('\\', "/");
         return dirs.iter().any(|d| *d == rel);
     }
@@ -884,9 +656,7 @@ pub fn declared_modules(root: &Path) -> Option<Vec<String>> {
                 continue;
             }
             match read_pom(&root.join(&dir)) {
-                Some(p) if p.packaging == "pom" => {
-                    todo.extend(p.modules.iter().map(|c| format!("{dir}/{c}")))
-                }
+                Some(p) if p.packaging == "pom" => todo.extend(p.modules.iter().map(|c| format!("{dir}/{c}"))),
                 Some(_) => out.push(dir),
                 None => {}
             }
@@ -922,44 +692,21 @@ pub fn package_name_of(root: &Path, dir: &Path) -> Option<String> {
     if let Some(a) = read_pom(dir).and_then(|p| p.artifact_id) {
         return Some(a);
     }
-    let settings_dir =
-        std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some())?;
+    let settings_dir = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some())?;
     let settings = gradle_settings(settings_dir)?;
     if same_path(settings_dir, dir) {
         return gradle_root_name(&settings);
     }
-    let rel = dir
-        .strip_prefix(settings_dir)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let path = gradle_projects(&settings)
-        .into_iter()
-        .find(|p| p.dir == rel)
-        .map(|p| p.path)
-        .unwrap_or_else(|| rel.clone());
-    let mut srcs: Vec<String> = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| strip_comments(&s))
-        .into_iter()
-        .collect();
-    if let Some(root_src) = gradle_build_file(settings_dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| strip_comments(&s))
-    {
-        srcs.extend(
-            project_blocks(&root_src, &path)
-                .into_iter()
-                .map(String::from),
-        );
+    let rel = dir.strip_prefix(settings_dir).ok()?.to_string_lossy().replace('\\', "/");
+    let path = gradle_projects(&settings).into_iter().find(|p| p.dir == rel).map(|p| p.path).unwrap_or_else(|| rel.clone());
+    let mut srcs: Vec<String> = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)).into_iter().collect();
+    if let Some(root_src) = gradle_build_file(settings_dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
+        srcs.extend(project_blocks(&root_src, &path).into_iter().map(String::from));
     }
     let archives = srcs.iter().find_map(|s| {
         s.lines().find_map(|l| {
             let t = l.trim_start();
-            let rest = t
-                .strip_prefix("archivesName")
-                .or_else(|| t.strip_prefix("archivesBaseName"))
-                .or_else(|| t.strip_prefix("base.archivesName"))?;
+            let rest = t.strip_prefix("archivesName").or_else(|| t.strip_prefix("archivesBaseName")).or_else(|| t.strip_prefix("base.archivesName"))?;
             let rest = rest.trim_start();
             if !(rest.starts_with('=') || rest.starts_with(".set(") || rest.starts_with('(')) {
                 return None;
@@ -974,21 +721,10 @@ pub fn package_name_of(root: &Path, dir: &Path) -> Option<String> {
 /// A Gradle project's group: its build file's `group = "…"`, else the root's (gradle.properties `group=`, the root
 /// build file).
 pub fn gradle_group_of(root: &Path, dir: &Path) -> Option<String> {
-    let own = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|src| {
-            src.lines()
-                .filter_map(|l| l.trim_start().strip_prefix("group"))
-                .filter(|r| r.trim_start().starts_with('=') || r.starts_with(' '))
-                .find_map(|r| quoted(r).into_iter().next())
-        });
-    own.or_else(|| {
-        gradle_group(
-            std::iter::successors(Some(dir), |d| d.parent())
-                .find(|d| gradle_settings(d).is_some())
-                .unwrap_or(root),
-        )
-    })
+    let own = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|src| {
+        src.lines().filter_map(|l| l.trim_start().strip_prefix("group")).filter(|r| r.trim_start().starts_with('=') || r.starts_with(' ')).find_map(|r| quoted(r).into_iter().next())
+    });
+    own.or_else(|| gradle_group(std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some()).unwrap_or(root)))
 }
 
 /// The repositories a module deploys to: a pom's `distributionManagement` (`repository` and `snapshotRepository`,
@@ -997,15 +733,9 @@ pub fn deploy_repositories(root: &Path, dir: &Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     if read_pom(dir).is_some() {
         for d in dir.ancestors().take_while(|d| d.starts_with(root)) {
-            let Ok(src) = std::fs::read_to_string(d.join(POM)) else {
-                continue;
-            };
-            let Ok(doc) = roxmltree::Document::parse(&src) else {
-                continue;
-            };
-            let Some(dm) = child(doc.root_element(), "distributionManagement") else {
-                continue;
-            };
+            let Ok(src) = std::fs::read_to_string(d.join(POM)) else { continue };
+            let Ok(doc) = roxmltree::Document::parse(&src) else { continue };
+            let Some(dm) = child(doc.root_element(), "distributionManagement") else { continue };
             for kind in ["repository", "snapshotRepository"] {
                 if let Some(r) = child(dm, kind) {
                     if let Some(url) = text_of(child(r, "url")) {
@@ -1019,27 +749,14 @@ pub fn deploy_repositories(root: &Path, dir: &Path) -> Vec<serde_json::Value> {
         }
         return out;
     }
-    let Some(src) = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| strip_comments(&s))
-    else {
-        return out;
-    };
+    let Some(src) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) else { return out };
     for (open, close, header) in gradle_blocks(&src) {
-        if header.trim() != "repositories"
-            || !gradle_blocks(&src)
-                .iter()
-                .any(|(o, c, h)| *o < open && close < *c && h.trim() == "publishing")
-        {
+        if header.trim() != "repositories" || !gradle_blocks(&src).iter().any(|(o, c, h)| *o < open && close < *c && h.trim() == "publishing") {
             continue;
         }
         let body = &src[open + 1..close];
         for line in body.lines().filter(|l| l.contains("url")) {
-            if let Some(url) = quoted(line)
-                .into_iter()
-                .next()
-                .filter(|u| u.contains("://"))
-            {
+            if let Some(url) = quoted(line).into_iter().next().filter(|u| u.contains("://")) {
                 out.push(serde_json::json!({ "name": "", "url": url }));
             }
         }
@@ -1049,36 +766,21 @@ pub fn deploy_repositories(root: &Path, dir: &Path) -> Vec<serde_json::Value> {
 
 /// The module's name for its id: the root module's artifactId / rootProject.name; any other's, its directory.
 pub fn root_module_name(root: &Path) -> Option<String> {
-    read_pom(root)
-        .and_then(|p| p.artifact_id)
-        .or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))
+    read_pom(root).and_then(|p| p.artifact_id).or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))
 }
 
 /// Bit's settings for a module (`bit.name`, `bit.scope`, `bit.kind`): Maven `<properties>`, else gradle.properties.
 pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
     let key = format!("bit.{key}");
-    let props = read_pom(dir)
-        .map(|p| p.properties)
-        .unwrap_or_else(|| properties_file(dir));
-    props
-        .into_iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v)
-        .filter(|v| !v.is_empty())
+    let props = read_pom(dir).map(|p| p.properties).unwrap_or_else(|| properties_file(dir));
+    props.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
 }
 
 /// The module's entry file: the shallowest source under src/main (java, kotlin, scala), a class with `main` first
 /// among equals; else under src/test; else its build file.
 pub fn main_file(dir: &Path) -> String {
     // (Scala's too, and a module of only tests - an integration-tests project - is its tests)
-    let roots = [
-        ("src/main/java", "java"),
-        ("src/main/kotlin", "kt"),
-        ("src/main/scala", "scala"),
-        ("src/test/java", "java"),
-        ("src/test/kotlin", "kt"),
-        ("src/test/scala", "scala"),
-    ];
+    let roots = [("src/main/java", "java"), ("src/main/kotlin", "kt"), ("src/main/scala", "scala"), ("src/test/java", "java"), ("src/test/kotlin", "kt"), ("src/test/scala", "scala")];
     for (base, ext) in roots {
         let mut found: Vec<(usize, bool, String)> = ignore::WalkBuilder::new(dir.join(base))
             .max_depth(Some(12))
@@ -1086,14 +788,8 @@ pub fn main_file(dir: &Path) -> String {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == ext))
             .filter_map(|e| {
-                let rel = e
-                    .path()
-                    .strip_prefix(dir)
-                    .ok()?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let has_main = std::fs::read_to_string(e.path())
-                    .is_ok_and(|s| s.contains("static void main") || s.contains("fun main("));
+                let rel = e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+                let has_main = std::fs::read_to_string(e.path()).is_ok_and(|s| s.contains("static void main") || s.contains("fun main("));
                 Some((rel.matches('/').count(), !has_main, rel))
             })
             .collect();
@@ -1105,9 +801,7 @@ pub fn main_file(dir: &Path) -> String {
     if dir.join(POM).is_file() {
         return POM.into();
     }
-    gradle_build_file(dir)
-        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
-        .unwrap_or_else(|| POM.into())
+    gradle_build_file(dir).and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_else(|| POM.into())
 }
 
 /// The version a module declares: its pom's own `<version>`, its Gradle build file's `version`, its
@@ -1117,16 +811,9 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
         let v = pom.version.map(|v| v.value).or(pom.parent_version)?;
         return Some(interpolate(&v, root, dir)).filter(|v| !v.contains("${"));
     }
-    let build = gradle_build_file(dir)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    let build = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     gradle_version(&build).map(|v| v.value).or_else(|| {
-        let prop = |d: &Path| {
-            properties_file(d)
-                .into_iter()
-                .find(|(k, _)| k == "version")
-                .map(|(_, v)| v)
-        };
+        let prop = |d: &Path| properties_file(d).into_iter().find(|(k, _)| k == "version").map(|(_, v)| v);
         prop(dir).or_else(|| prop(root))
     })
 }
@@ -1134,27 +821,16 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
 /// A pom value with its `${property}`s from the module's pom and the poms above it to the workspace root (Maven's
 /// CI-friendly `${revision}${changelist}`, Jenkins'); one no pom sets stays.
 fn interpolate(value: &str, root: &Path, dir: &Path) -> String {
-    let poms: Vec<Pom> = dir
-        .ancestors()
-        .take_while(|d| d.starts_with(root))
-        .filter_map(read_pom)
-        .collect();
+    let poms: Vec<Pom> = dir.ancestors().take_while(|d| d.starts_with(root)).filter_map(read_pom).collect();
     let mut out = value.to_string();
     // (a property's value may name another)
     for _ in 0..5 {
         let Some(start) = out.find("${") else { break };
-        let Some(len) = out[start..].find('}') else {
-            break;
-        };
+        let Some(len) = out[start..].find('}') else { break };
         let key = out[start + 2..start + len].to_string();
         let found = match key.as_str() {
             "project.version" | "pom.version" => None,
-            k => poms.iter().find_map(|p| {
-                p.properties
-                    .iter()
-                    .find(|(n, _)| n == k)
-                    .map(|(_, v)| v.clone())
-            }),
+            k => poms.iter().find_map(|p| p.properties.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())),
         };
         let Some(v) = found else { break };
         out.replace_range(start..start + len + 1, &v);
@@ -1169,51 +845,22 @@ pub fn generated_dir(name: &str) -> bool {
 
 /// The service frameworks and packaging that make a module a service or an app (for its kind)
 pub const JAVA_SERVERS: &[&str] = &[
-    "spring-boot-starter-web",
-    "spring-boot-starter-webflux",
-    "quarkus-rest",
-    "quarkus-resteasy",
-    "quarkus-resteasy-reactive",
-    "micronaut-http-server-netty",
-    "ktor-server-core",
-    "ktor-server-netty",
-    "dropwizard-core",
-    "javalin",
-    "helidon-webserver",
-    "vertx-web",
-    "grpc-netty",
-    "grpc-netty-shaded",
+    "spring-boot-starter-web", "spring-boot-starter-webflux", "quarkus-rest", "quarkus-resteasy", "quarkus-resteasy-reactive", "micronaut-http-server-netty", "ktor-server-core",
+    "ktor-server-netty", "dropwizard-core", "javalin", "helidon-webserver", "vertx-web", "grpc-netty", "grpc-netty-shaded",
 ];
-const APP_PLUGINS: &[&str] = &[
-    "spring-boot-maven-plugin",
-    "maven-shade-plugin",
-    "maven-assembly-plugin",
-    "exec-maven-plugin",
-    "jib-maven-plugin",
-];
+const APP_PLUGINS: &[&str] = &["spring-boot-maven-plugin", "maven-shade-plugin", "maven-assembly-plugin", "exec-maven-plugin", "jib-maven-plugin"];
 
 /// What makes the module a service or an app, if anything: (`service` | `app`, why).
 pub fn kind_signal(dir: &Path) -> Option<(&'static str, String)> {
     if let Some(pom) = read_pom(dir) {
-        if let Some((a, _)) = pom
-            .depends_on
-            .iter()
-            .find(|(a, test)| !test && JAVA_SERVERS.contains(&a.as_str()))
-        {
+        if let Some((a, _)) = pom.depends_on.iter().find(|(a, test)| !test && JAVA_SERVERS.contains(&a.as_str())) {
             return Some((crate::units::SERVICE, format!("depends on {a}")));
         }
         // a web archive deploys to a servlet container
         if matches!(pom.packaging.as_str(), "war" | "ear") {
-            return Some((
-                crate::units::SERVICE,
-                format!("packaged as a {}", pom.packaging),
-            ));
+            return Some((crate::units::SERVICE, format!("packaged as a {}", pom.packaging)));
         }
-        if let Some(p) = pom
-            .plugins
-            .iter()
-            .find(|p| APP_PLUGINS.contains(&p.as_str()))
-        {
+        if let Some(p) = pom.plugins.iter().find(|p| APP_PLUGINS.contains(&p.as_str())) {
             return Some((crate::units::APP, format!("builds with {p}")));
         }
         return None;
@@ -1223,41 +870,22 @@ pub fn kind_signal(dir: &Path) -> Option<(&'static str, String)> {
         return Some((crate::units::SERVICE, format!("depends on {s}")));
     }
     let plugins = gradle_plugins(&build);
-    if let Some(p) = ["war", "ear"]
-        .into_iter()
-        .find(|p| plugins.iter().any(|x| x == p))
-    {
+    if let Some(p) = ["war", "ear"].into_iter().find(|p| plugins.iter().any(|x| x == p)) {
         return Some((crate::units::SERVICE, format!("applies the {p} plugin")));
     }
-    let plugin = ["org.springframework.boot", "application"]
-        .into_iter()
-        .find(|p| plugins.iter().any(|x| x == p));
+    let plugin = ["org.springframework.boot", "application"].into_iter().find(|p| plugins.iter().any(|x| x == p));
     if let Some(p) = plugin {
         return Some((crate::units::APP, format!("applies the {p} plugin")));
     }
     // (`application { mainClass = … }` configures the plugin, applied some other way)
-    build
-        .lines()
-        .any(|l| {
-            l.trim_start().starts_with("application {")
-                || l.trim_start().starts_with("application{")
-        })
-        .then(|| {
-            (
-                crate::units::APP,
-                "configures an application (mainClass)".to_string(),
-            )
-        })
+    build.lines().any(|l| l.trim_start().starts_with("application {") || l.trim_start().starts_with("application{")).then(|| (crate::units::APP, "configures an application (mainClass)".to_string()))
 }
 
 /// The plugins a Gradle build file applies: its `plugins { }` block's ids (`id("x")`, `id 'x'`, `` `java-library` ``,
 /// a bare `application`, `kotlin("jvm")` as `kotlin.jvm`), and `apply plugin: 'x'`.
 fn gradle_plugins(build: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(start) = build
-        .find("plugins")
-        .and_then(|i| build[i..].find('{').map(|j| i + j + 1))
-    {
+    if let Some(start) = build.find("plugins").and_then(|i| build[i..].find('{').map(|j| i + j + 1)) {
         let mut depth = 1;
         let end = build[start..].char_indices().find_map(|(i, c)| {
             match c {
@@ -1268,18 +896,8 @@ fn gradle_plugins(build: &str) -> Vec<String> {
             (depth == 0).then_some(start + i)
         });
         let block = &build[start..end.unwrap_or(build.len())];
-        for stmt in block
-            .split(['\n', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let quoted = |s: &str| {
-                s.find(['"', '\'']).and_then(|q| {
-                    s[q + 1..]
-                        .find(['"', '\''])
-                        .map(|e| s[q + 1..q + 1 + e].to_string())
-                })
-            };
+        for stmt in block.split(['\n', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+            let quoted = |s: &str| s.find(['"', '\'']).and_then(|q| s[q + 1..].find(['"', '\'']).map(|e| s[q + 1..q + 1 + e].to_string()));
             if let Some(rest) = stmt.strip_prefix("id") {
                 if let Some(id) = quoted(rest) {
                     out.push(id);
@@ -1290,11 +908,7 @@ fn gradle_plugins(build: &str) -> Vec<String> {
                 }
             } else {
                 // `java-library` (backticked) or a bare core plugin name
-                let word: String = stmt
-                    .trim_matches('`')
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '.')
-                    .collect();
+                let word: String = stmt.trim_matches('`').chars().take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '.').collect();
                 if !word.is_empty() {
                     out.push(word);
                 }
@@ -1315,22 +929,10 @@ fn gradle_plugins(build: &str) -> Vec<String> {
 fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     let (wrapper, name) = match t {
         BuildTool::Maven => (if cfg!(windows) { "mvnw.cmd" } else { "mvnw" }, "mvn"),
-        BuildTool::Gradle => (
-            if cfg!(windows) {
-                "gradlew.bat"
-            } else {
-                "gradlew"
-            },
-            "gradle",
-        ),
+        BuildTool::Gradle => (if cfg!(windows) { "gradlew.bat" } else { "gradlew" }, "gradle"),
     };
     let w = root.join(wrapper);
-    let program = if w.is_file() {
-        w
-    } else {
-        crate::platform::which(name)
-            .with_context(|| format!("{name} isn't installed (and the repo has no ./{wrapper})"))?
-    };
+    let program = if w.is_file() { w } else { crate::platform::which(name).with_context(|| format!("{name} isn't installed (and the repo has no ./{wrapper})"))? };
     let mut cmd = Command::new(program);
     cmd.current_dir(root).stdin(Stdio::null());
     match t {
@@ -1342,61 +944,38 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
 
 /// Gradle's path of the project at `dir`: `libs/money` → `:libs:money` (the root: no path).
 fn gradle_path(dir: &str) -> String {
-    if dir == "." {
-        String::new()
-    } else {
-        format!(":{}", dir.replace('/', ":"))
-    }
+    if dir == "." { String::new() } else { format!(":{}", dir.replace('/', ":")) }
 }
 
 fn gradle_tasks(dirs: &[String], task: &str) -> Vec<String> {
-    dirs.iter()
-        .map(|d| format!("{}:{task}", gradle_path(d)))
-        .map(|t| t.trim_start_matches(':').to_string())
-        .map(|t| if t.contains(':') { format!(":{t}") } else { t })
-        .collect()
+    dirs.iter().map(|d| format!("{}:{task}", gradle_path(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
 }
 
 /// Maven's `-pl` list
 fn maven_projects(dirs: &[String]) -> String {
-    dirs.iter()
-        .map(|d| if d == "." { ".".to_string() } else { d.clone() })
-        .collect::<Vec<_>>()
-        .join(",")
+    dirs.iter().map(|d| if d == "." { ".".to_string() } else { d.clone() }).collect::<Vec<_>>().join(",")
 }
 
 /// Run, its output on the terminal (stderr: bitx's stdout stays its own) and kept: (succeeded, output).
 fn run_kept(cmd: &mut Command, what: &str) -> Result<(bool, String)> {
     let out = cmd.output().with_context(|| format!("running {what}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     eprint!("{text}");
     Ok((out.status.success(), text))
 }
 
 /// The modules (of `dirs`) a failed run's output names a file of; all of them when it names none.
 fn failed_modules(root: &Path, output: &str, dirs: &[String]) -> Vec<String> {
-    let roots: Vec<String> = [
-        root.to_path_buf(),
-        crate::platform::Canonical::canonical(root).unwrap_or_else(|_| root.to_path_buf()),
-    ]
-    .iter()
-    .map(|r| r.to_string_lossy().replace('\\', "/"))
-    .collect();
+    let roots: Vec<String> = [root.to_path_buf(), crate::platform::Canonical::canonical(root).unwrap_or_else(|_| root.to_path_buf())]
+        .iter()
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .collect();
     let mut failed: Vec<String> = Vec::new();
     for line in output.lines().map(|l| l.replace('\\', "/")) {
         for r in &roots {
-            let Some(at) = line.find(r.as_str()) else {
-                continue;
-            };
+            let Some(at) = line.find(r.as_str()) else { continue };
             let rel = line[at + r.len()..].trim_start_matches('/');
-            let owner = dirs
-                .iter()
-                .filter(|d| d.as_str() == "." || rel.starts_with(&format!("{d}/")))
-                .max_by_key(|d| if d.as_str() == "." { 0 } else { d.len() + 1 });
+            let owner = dirs.iter().filter(|d| d.as_str() == "." || rel.starts_with(&format!("{d}/"))).max_by_key(|d| if d.as_str() == "." { 0 } else { d.len() + 1 });
             if let Some(d) = owner.filter(|d| !failed.contains(d)) {
                 failed.push(d.clone());
             }
@@ -1413,23 +992,8 @@ fn install_fingerprint(root: &Path, dirs: &[String]) -> String {
     let mut dirs = dirs.to_vec();
     dirs.sort();
     let mut buf = String::from("v1\n");
-    let files = |d: &Path| -> Vec<PathBuf> {
-        [
-            POM,
-            "build.gradle.kts",
-            "build.gradle",
-            "settings.gradle.kts",
-            "settings.gradle",
-            "gradle.properties",
-        ]
-        .iter()
-        .map(|f| d.join(f))
-        .collect()
-    };
-    for f in files(root)
-        .into_iter()
-        .chain(dirs.iter().flat_map(|d| files(&root.join(d))))
-    {
+    let files = |d: &Path| -> Vec<PathBuf> { [POM, "build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle", "gradle.properties"].iter().map(|f| d.join(f)).collect() };
+    for f in files(root).into_iter().chain(dirs.iter().flat_map(|d| files(&root.join(d)))) {
         if let Ok(s) = std::fs::read_to_string(&f) {
             buf.push_str(&f.to_string_lossy());
             buf.push('\n');
@@ -1443,9 +1007,7 @@ fn install_fingerprint(root: &Path, dirs: &[String]) -> String {
 /// modules aside; Gradle: each module's `dependencies`), skipped when the build files didn't change since the last
 /// time (`stamp`).
 pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Result<Installed> {
-    let Some(t) = root_tool(root) else {
-        anyhow::bail!("no pom.xml or Gradle build at the workspace root")
-    };
+    let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let fingerprint = install_fingerprint(root, dirs);
     if !force && std::fs::read_to_string(stamp).is_ok_and(|s| s.trim() == fingerprint) {
         return Ok(Installed::UpToDate);
@@ -1454,9 +1016,7 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     match t {
         BuildTool::Maven => cmd.args(["dependency:go-offline"]),
         // (the dependency reports themselves aren't wanted, the downloads are)
-        BuildTool::Gradle => cmd
-            .args(gradle_tasks(dirs, "dependencies"))
-            .stdout(Stdio::null()),
+        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "dependencies")).stdout(Stdio::null()),
     };
     let ok = cmd.status().context("running the build tool")?.success();
     if !ok {
@@ -1471,69 +1031,38 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
 
 /// Compile the modules' main sources (with the workspace modules they depend on): the modules that failed.
 pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
-    let Some(t) = root_tool(root) else {
-        anyhow::bail!("no pom.xml or Gradle build at the workspace root")
-    };
+    let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd
-            .args(["-DskipTests", "compile", "-am", "-pl"])
-            .arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "classes")),
     };
     let (ok, out) = run_kept(&mut cmd, "the build tool")?;
-    Ok(if ok {
-        Vec::new()
-    } else {
-        failed_modules(root, &out, dirs)
-    })
+    Ok(if ok { Vec::new() } else { failed_modules(root, &out, dirs) })
 }
 
 /// Surefire's and Gradle's test classes
-pub const TEST_PATTERNS: &[&str] = &[
-    "src/test/**/Test*.java",
-    "src/test/**/*Test.java",
-    "src/test/**/*Tests.java",
-    "src/test/**/*TestCase.java",
-    "src/test/**/*Test.kt",
-    "src/test/**/*Tests.kt",
-];
+pub const TEST_PATTERNS: &[&str] = &["src/test/**/Test*.java", "src/test/**/*Test.java", "src/test/**/*Tests.java", "src/test/**/*TestCase.java", "src/test/**/*Test.kt", "src/test/**/*Tests.kt"];
 
 /// Run the modules' tests (Maven: with the modules they depend on built first). `Ok(true)` when they passed.
 pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
-    let Some(t) = root_tool(root) else {
-        anyhow::bail!("no pom.xml or Gradle build at the workspace root")
-    };
+    let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     match t {
-        BuildTool::Maven => cmd
-            .args([
-                "test",
-                "-Dsurefire.failIfNoSpecifiedTests=false",
-                "-am",
-                "-pl",
-            ])
-            .arg(maven_projects(dirs)),
+        BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(dirs)),
         BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "test")),
     };
     // (its output streamed: test reports are long)
-    Ok(cmd
-        .stdout(Stdio::from(std::io::stderr()))
-        .status()
-        .context("running the build tool")?
-        .success())
+    Ok(cmd.stdout(Stdio::from(std::io::stderr())).status().context("running the build tool")?.success())
 }
 
 /// An isolated build: the module's jar (its build tool's `package` / `jar`), copied into `out`.
 pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
-    let Some(t) = root_tool(root) else {
-        anyhow::bail!("no pom.xml or Gradle build at the workspace root")
-    };
+    let Some(t) = root_tool(root) else { anyhow::bail!("no pom.xml or Gradle build at the workspace root") };
     let mut cmd = tool(root, t)?;
     let built = match t {
         BuildTool::Maven => {
-            cmd.args(["-DskipTests", "package", "-am", "-pl"])
-                .arg(maven_projects(&[dir.to_string()]));
+            cmd.args(["-DskipTests", "package", "-am", "-pl"]).arg(maven_projects(&[dir.to_string()]));
             "target"
         }
         BuildTool::Gradle => {
@@ -1547,16 +1076,9 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
     }
     std::fs::create_dir_all(out)?;
     let mut copied = 0;
-    for e in std::fs::read_dir(root.join(dir).join(built))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for e in std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name.ends_with(".jar")
-            && !name.ends_with("-sources.jar")
-            && !name.ends_with("-javadoc.jar")
-        {
+        if name.ends_with(".jar") && !name.ends_with("-sources.jar") && !name.ends_with("-javadoc.jar") {
             std::fs::copy(e.path(), out.join(&name))?;
             copied += 1;
         }
@@ -1586,45 +1108,20 @@ mod tests {
         assert_eq!(pom.group_id.as_deref(), Some("com.acme"));
         assert_eq!(pom.artifact_id.as_deref(), Some("billing"));
         let v = pom.version.unwrap();
-        assert_eq!(
-            (v.value.as_str(), &src[v.span.0..v.span.1]),
-            ("1.2.0", "1.2.0")
-        );
+        assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.2.0", "1.2.0"));
         assert_eq!(pom.packaging, "jar");
-        let money = pom
-            .dependencies
-            .iter()
-            .find(|(a, _)| a == "money")
-            .unwrap()
-            .1
-            .clone()
-            .unwrap();
+        let money = pom.dependencies.iter().find(|(a, _)| a == "money").unwrap().1.clone().unwrap();
         assert_eq!(&src[money.span.0..money.span.1], "0.3.1");
-        assert!(pom
-            .dependencies
-            .iter()
-            .find(|(a, _)| a == "shared")
-            .unwrap()
-            .1
-            .is_none());
-        assert_eq!(
-            pom.properties,
-            vec![("bit.kind".to_string(), "service".to_string())]
-        );
+        assert!(pom.dependencies.iter().find(|(a, _)| a == "shared").unwrap().1.is_none());
+        assert_eq!(pom.properties, vec![("bit.kind".to_string(), "service".to_string())]);
     }
 
     #[test]
     fn gradle_settings_include_projects_by_path() {
         let s = "rootProject.name = \"shop\"\ninclude(\"app\", \":libs:money\")\ninclude ':libs:tax'\n// include(\"old\")\nincludeBuild(\"build-logic\")\ninclude(\n    \"services:billing\",\n)\n";
-        assert_eq!(
-            gradle_includes(s),
-            vec!["app", "libs/money", "libs/tax", "services/billing"]
-        );
+        assert_eq!(gradle_includes(s), vec!["app", "libs/money", "libs/tax", "services/billing"]);
         assert_eq!(gradle_root_name(s).as_deref(), Some("shop"));
-        assert_eq!(
-            gradle_tasks(&["libs/money".into(), ".".into()], "classes"),
-            vec![":libs:money:classes", "classes"]
-        );
+        assert_eq!(gradle_tasks(&["libs/money".into(), ".".into()], "classes"), vec![":libs:money:classes", "classes"]);
     }
 
     #[test]
@@ -1647,18 +1144,7 @@ project(":legacy").projectDir = file("old/legacy")
 include 'groovy',
     'groovy:nested'
 "#;
-        assert_eq!(
-            gradle_includes(s),
-            vec![
-                "okhttp",
-                "mockwebserver",
-                "okhttp-logging-interceptor",
-                "mockwebserver-deprecated",
-                "old/legacy",
-                "groovy",
-                "groovy/nested"
-            ]
-        );
+        assert_eq!(gradle_includes(s), vec!["okhttp", "mockwebserver", "okhttp-logging-interceptor", "mockwebserver-deprecated", "old/legacy", "groovy", "groovy/nested"]);
         let p = gradle_projects(s);
         let path_of = |dir: &str| p.iter().find(|x| x.dir == dir).unwrap().path.clone();
         assert_eq!(path_of("okhttp-logging-interceptor"), "logging-interceptor");
@@ -1671,10 +1157,7 @@ include 'groovy',
     fn a_gradle_version_is_its_top_level_one() {
         let src = "plugins {\n    id(\"org.jetbrains.kotlin.jvm\") version \"2.0.0\"\n}\ngroup = \"com.acme\"\nversion = \"1.4.0\"\n";
         let v = gradle_version(src).unwrap();
-        assert_eq!(
-            (v.value.as_str(), &src[v.span.0..v.span.1]),
-            ("1.4.0", "1.4.0")
-        );
+        assert_eq!((v.value.as_str(), &src[v.span.0..v.span.1]), ("1.4.0", "1.4.0"));
         assert!(gradle_version("plugins {\n  id 'java'\n}\n").is_none());
     }
 
@@ -1682,14 +1165,7 @@ include 'groovy',
     fn imports_and_packages_are_read() {
         let src = "package com.acme.billing;\n\nimport com.acme.money.Money;\nimport static com.acme.money.Money.fmt;\nimport java.util.*;\n";
         assert_eq!(declared_package(src).as_deref(), Some("com.acme.billing"));
-        assert_eq!(
-            imported_names(src),
-            vec![
-                "com.acme.money.Money",
-                "com.acme.money.Money.fmt",
-                "java.util.*"
-            ]
-        );
+        assert_eq!(imported_names(src), vec!["com.acme.money.Money", "com.acme.money.Money.fmt", "java.util.*"]);
         let env = crate::core_envs::of(crate::toolchain::Toolchain::Java);
         // a class import matches the class (a module providing only the package doesn't have it), a wildcard or a
         // Kotlin top-level function the package
@@ -1705,24 +1181,15 @@ include 'groovy',
 
     #[test]
     fn gradle_plugins_are_read_however_they_are_written() {
-        assert_eq!(
-            gradle_plugins("plugins { kotlin(\"jvm\"); application }\n"),
-            vec!["kotlin.jvm", "application"]
-        );
+        assert_eq!(gradle_plugins("plugins { kotlin(\"jvm\"); application }\n"), vec!["kotlin.jvm", "application"]);
         assert_eq!(gradle_plugins("plugins {\n    `java-library`\n    id(\"org.springframework.boot\") version \"3.3.4\"\n    id 'maven-publish'\n}\n"), vec!["java-library", "org.springframework.boot", "maven-publish"]);
-        assert_eq!(
-            gradle_plugins("apply plugin: 'application'\n"),
-            vec!["application"]
-        );
+        assert_eq!(gradle_plugins("apply plugin: 'application'\n"), vec!["application"]);
     }
 
     #[test]
     fn a_build_failure_lands_on_its_module() {
         let root = Path::new("/w");
-        let dirs: Vec<String> = ["money", "billing", "money-api"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let dirs: Vec<String> = ["money", "billing", "money-api"].iter().map(|s| s.to_string()).collect();
         let out = "[ERROR] /w/money/src/main/java/com/acme/Money.java:[3,5] ';' expected\n";
         assert_eq!(failed_modules(root, out, &dirs), vec!["money".to_string()]);
         assert_eq!(failed_modules(root, "BUILD FAILURE\n", &dirs), dirs);

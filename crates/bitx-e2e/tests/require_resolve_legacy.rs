@@ -25,8 +25,5 @@ fn a_package_in_require_resolve_is_detected() {
     let status = h.status();
     let issue = &status["componentsWithIssues"][0]["issues"][0];
     assert_eq!(issue["type"], "MissingPackagesDependenciesOnFs", "{status}");
-    assert_eq!(
-        issue["data"][0]["missingPackages"][0], "@babel/plugin-transform-modules-commonjs",
-        "{status}"
-    );
+    assert_eq!(issue["data"][0]["missingPackages"][0], "@babel/plugin-transform-modules-commonjs", "{status}");
 }

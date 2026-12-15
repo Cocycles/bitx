@@ -116,10 +116,7 @@ fn single_spec_ws() -> Helper {
     let h = ws(2);
     h.write("comp1/comp1.spec.ts", &passing("test", "should pass"));
     h.write("comp1/foo.spec.ts", &passing("foo describe", "foo it"));
-    h.write(
-        "comp2/comp2.spec.ts",
-        &passing("comp2 describe", "comp2 it"),
-    );
+    h.write("comp2/comp2.spec.ts", &passing("comp2 describe", "comp2 it"));
     h
 }
 
@@ -202,11 +199,7 @@ fn env_main(class: &str, name: &str, resolve: bool) -> String {
   }
 }
 ";
-    let extra = if resolve {
-        ",\n      resolveSpecPaths: generateResolveSpecPathsFunc('**/*.custom-pattern.spec.+(js|ts|jsx|tsx)')"
-    } else {
-        ""
-    };
+    let extra = if resolve { ",\n      resolveSpecPaths: generateResolveSpecPathsFunc('**/*.custom-pattern.spec.+(js|ts|jsx|tsx)')" } else { "" };
     format!(
         "// @bit-no-check
 // @ts-nocheck
@@ -253,45 +246,24 @@ export default new {class}();
 }
 
 fn jest_config(invalid: bool) -> String {
-    let body = if invalid {
-        "  transformIgnorePatterns: [\n    someUndefinedFunc(),\n  ],\n"
-    } else {
-        ""
-    };
+    let body = if invalid { "  transformIgnorePatterns: [\n    someUndefinedFunc(),\n  ],\n" } else { "" };
     format!("// @bit-no-check\n// @ts-nocheck\nconst {{ jestConfig }} = require('@teambit/react.react-env');\nmodule.exports = {{\n  ...jestConfig,\n{body}}};\n")
 }
 
 /// `env.setCustomNewEnv(folder, basePackages)` with legacy's ENV_POLICY env.jsonc; comp1 then set to it.
-fn custom_env_ws(
-    folder: &str,
-    class: &str,
-    name: &str,
-    invalid: bool,
-    resolve: bool,
-    packages: &[&str],
-) -> Helper {
+fn custom_env_ws(folder: &str, class: &str, name: &str, invalid: bool, resolve: bool, packages: &[&str]) -> Helper {
     let h = with_spec(&passing("test", "should pass"));
     no_bit_cloud(&h);
     h.serve_standins();
     if resolve {
-        h.write(
-            "comp1/comp1.custom-pattern.spec.ts",
-            &passing("custom pattern describe text", "custom pattern it text"),
-        );
+        h.write("comp1/comp1.custom-pattern.spec.ts", &passing("custom pattern describe text", "custom pattern it text"));
     }
     let mut v = workspace_jsonc(&h);
-    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
-        ["@teambit/react.react-env"] = json!("1.3.5");
+    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]["@teambit/react.react-env"] = json!("1.3.5");
     write_workspace_jsonc(&h, &v);
     h.write(&format!("{folder}/index.ts"), &format!("import {{ {class} }} from './{folder}.bit-env';\n\nexport default {class};\nexport {{ {class} }};\n"));
-    h.write(
-        &format!("{folder}/{folder}.bit-env.ts"),
-        &env_main(class, name, resolve),
-    );
-    h.write(
-        &format!("{folder}/config/jest.config.js"),
-        &jest_config(invalid),
-    );
+    h.write(&format!("{folder}/{folder}.bit-env.ts"), &env_main(class, name, resolve));
+    h.write(&format!("{folder}/config/jest.config.js"), &jest_config(invalid));
     h.write(&format!("{folder}/config/tsconfig.json"), ENV_TSCONFIG);
     h.bit(&format!("add {folder}"));
     let policy = json!({
@@ -318,10 +290,7 @@ fn custom_env_ws(
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(
-        &format!("{folder}/env.jsonc"),
-        &serde_json::to_string_pretty(&policy).unwrap(),
-    );
+    h.write(&format!("{folder}/env.jsonc"), &serde_json::to_string_pretty(&policy).unwrap());
     add_ext_to_variant(&h, folder, "teambit.envs/env", json!({}));
     h.bit(&format!("envs set {folder} teambit.envs/env"));
     h.bit("link");
@@ -330,27 +299,11 @@ fn custom_env_ws(
     h
 }
 
-const INVALID_PKGS: &[&str] = &[
-    "@teambit/react.react-env",
-    "@teambit/typescript.typescript-compiler",
-    "@teambit/defender.jest-tester",
-    "@teambit/defender.testers.multi-tester",
-];
-const RESOLVE_PKGS: &[&str] = &[
-    "@teambit/react.react-env",
-    "@teambit/typescript.typescript-compiler",
-    "@teambit/defender.jest-tester",
-];
+const INVALID_PKGS: &[&str] = &["@teambit/react.react-env", "@teambit/typescript.typescript-compiler", "@teambit/defender.jest-tester", "@teambit/defender.testers.multi-tester"];
+const RESOLVE_PKGS: &[&str] = &["@teambit/react.react-env", "@teambit/typescript.typescript-compiler", "@teambit/defender.jest-tester"];
 
 fn invalid_config_ws() -> Helper {
-    custom_env_ws(
-        "invalid-jest-config-env",
-        "InvalidJestConfigTesterEnv",
-        "invalid-jest-config-tester",
-        true,
-        false,
-        INVALID_PKGS,
-    )
+    custom_env_ws("invalid-jest-config-env", "InvalidJestConfigTesterEnv", "invalid-jest-config-tester", true, false, INVALID_PKGS)
 }
 
 /// … › env with an incorrect Jest config › bit test should exit with non-zero code.
@@ -377,14 +330,7 @@ fn invalid_jest_config_build_shows_the_error() {
 }
 
 fn resolver_ws() -> Helper {
-    custom_env_ws(
-        "custom-jest-resolve-env",
-        "CustomJestResolveTesterEnv",
-        "custom-jest-resolve-tester",
-        false,
-        true,
-        RESOLVE_PKGS,
-    )
+    custom_env_ws("custom-jest-resolve-env", "CustomJestResolveTesterEnv", "custom-jest-resolve-tester", false, true, RESOLVE_PKGS)
 }
 
 /// … › env with custom spec resolver › bit test command › bit test should mentions the custom resolved spec file.

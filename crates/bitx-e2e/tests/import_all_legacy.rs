@@ -76,10 +76,7 @@ fn import_merge_manual_leaves_them_modified() {
     let (_a, b) = modified_locally();
     b.bit(&format!("import {R}/bar/foo --merge=manual"));
     let s = b.status();
-    assert!(
-        s["modifiedComponents"].to_string().contains("bar/foo"),
-        "{s}"
-    );
+    assert!(s["modifiedComponents"].to_string().contains("bar/foo"), "{s}");
 }
 
 #[test]
@@ -107,12 +104,7 @@ fn import_fetches_the_bitmap_version_when_behind_the_remote_head() {
     b.write("bar/foo.js", &foo_v1);
     b.bit("import");
     let s = b.status();
-    assert!(
-        s["importPendingComponents"]
-            .as_array()
-            .is_some_and(|a| a.is_empty()),
-        "{s}"
-    );
+    assert!(s["importPendingComponents"].as_array().is_some_and(|a| a.is_empty()), "{s}");
 }
 
 /// Legacy's case passes when the import doesn't throw, or throws "nothing to import".

@@ -37,17 +37,7 @@ fn reinit() -> Helper {
 
 /// `git.initNewGitRepo()`.
 fn git_init(h: &Helper) {
-    let ok = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&h.ws)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .status()
-        .unwrap();
+    let ok = Command::new("git").args(["init", "-q"]).current_dir(&h.ws).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).status().unwrap();
     assert!(ok.success(), "git init failed");
 }
 
@@ -64,10 +54,7 @@ fn npm_init(h: &Helper) {
         "author": "",
         "license": "ISC"
     });
-    h.write(
-        "package.json",
-        &format!("{}\n", serde_json::to_string_pretty(&pkg).unwrap()),
-    );
+    h.write("package.json", &format!("{}\n", serde_json::to_string_pretty(&pkg).unwrap()));
 }
 
 /// `bitMap.createHarmony()`: a `.bitmap` with `bar/foo` (its files don't exist).
@@ -81,9 +68,7 @@ fn create_harmony_bitmap(h: &Helper) {
 
 /// The indentation of the first indented line (`detect-indent`'s amount, for these files).
 fn indent(s: &str) -> usize {
-    s.lines()
-        .find(|l| l.starts_with(' '))
-        .map_or(0, |l| l.len() - l.trim_start_matches(' ').len())
+    s.lines().find(|l| l.starts_with(' ')).map_or(0, |l| l.len() - l.trim_start_matches(' ').len())
 }
 
 fn package_json(h: &Helper) -> Value {
@@ -247,10 +232,7 @@ fn invalid_bitmap_status_fails() {
     let h = reinit();
     h.write(".bitmap", "this is an invalid json");
     let out = h.fails("status");
-    assert!(
-        out.contains(".bitmap"),
-        "the error names the .bitmap file: {out}"
-    );
+    assert!(out.contains(".bitmap"), "the error names the .bitmap file: {out}");
 }
 
 /// 'bit init --reset' > 'when bitMap file is invalid' > 'should create a new bitMap file'
@@ -268,10 +250,7 @@ fn invalid_workspace_jsonc_status_fails() {
     let h = reinit();
     h.write("workspace.jsonc", "\"corrupted");
     let out = h.fails("status");
-    assert!(
-        out.contains("workspace.jsonc"),
-        "the error names workspace.jsonc: {out}"
-    );
+    assert!(out.contains("workspace.jsonc"), "the error names workspace.jsonc: {out}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -324,25 +303,11 @@ fn existing_env_init_reset_hard_recreates_bitmap_and_scope() {
     assert_ne!(consumer_files(&h), files);
     let objects = h.path(".bit/objects");
     assert!(objects.is_dir());
-    assert_eq!(
-        fs::read_dir(&objects).unwrap().count(),
-        0,
-        ".bit/objects is not empty"
-    );
+    assert_eq!(fs::read_dir(&objects).unwrap().count(), 0, ".bit/objects is not empty");
     assert!(h.path("bar/foo.js").is_file());
     let status = h.status();
-    for key in [
-        "newComponents",
-        "modifiedComponents",
-        "stagedComponents",
-        "componentsWithIssues",
-        "invalidComponents",
-    ] {
-        assert_eq!(
-            status[key].as_array().map_or(0, Vec::len),
-            0,
-            "{key} not empty: {status}"
-        );
+    for key in ["newComponents", "modifiedComponents", "stagedComponents", "componentsWithIssues", "invalidComponents"] {
+        assert_eq!(status[key].as_array().map_or(0, Vec::len), 0, "{key} not empty: {status}");
     }
 }
 
@@ -460,10 +425,7 @@ fn external_pm_init_writes_config_and_package_json() {
     assert_eq!(cf["useDefaultDirectory"], true);
     let pkg = package_json(&h);
     assert_eq!(pkg["type"], "module");
-    assert_eq!(
-        pkg["scripts"]["postinstall"],
-        EXTERNAL_PM_POSTINSTALL_SCRIPT
-    );
+    assert_eq!(pkg["scripts"]["postinstall"], EXTERNAL_PM_POSTINSTALL_SCRIPT);
 }
 
 /// bitx: without a terminal, an install in external package manager mode never waits for an answer - a stdin left
@@ -475,12 +437,7 @@ fn external_pm_install_without_a_terminal_never_waits() {
     let mut child = Command::new(bin())
         .arg("install")
         .current_dir(&h.ws)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -499,14 +456,8 @@ fn external_pm_install_without_a_terminal_never_waits() {
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(
-        err.contains("externalPackageManager") && err.contains("install"),
-        "{err}"
-    );
-    assert_eq!(
-        workspace_jsonc(&h)["teambit.dependencies/dependency-resolver"]["externalPackageManager"],
-        true
-    );
+    assert!(err.contains("externalPackageManager") && err.contains("install"), "{err}");
+    assert_eq!(workspace_jsonc(&h)["teambit.dependencies/dependency-resolver"]["externalPackageManager"], true);
 }
 
 /// `bit install` with `answer` piped to its prompt (`echo <answer> | bitx install`), written to its stdin directly: no
@@ -517,15 +468,8 @@ fn install_answering(h: &Helper, answer: &str) -> std::process::Output {
     let mut child = Command::new(bin())
         .arg("install")
         .current_dir(&h.ws)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn()
         .unwrap();
     // (a bitx that exits before reading it closes the pipe: the write may fail, as echo's would)
@@ -551,32 +495,16 @@ fn external_pm_install_answer_yes_switches_to_bit_pm() {
     h.write("package.json", &serde_json::to_string_pretty(&json!({"name": "test-project", "version": "1.0.0", "scripts": {"start": "node index.js"}})).unwrap());
     h.bit("init --bitmap --external-package-manager");
     let ws = workspace_jsonc(&h);
-    assert_eq!(
-        ws["teambit.dependencies/dependency-resolver"]["externalPackageManager"],
-        true
-    );
-    assert_eq!(
-        ws["teambit.dependencies/dependency-resolver"]["rootComponent"],
-        false
-    );
-    assert_eq!(
-        package_json(&h)["scripts"]["postinstall"],
-        EXTERNAL_PM_POSTINSTALL_SCRIPT
-    );
+    assert_eq!(ws["teambit.dependencies/dependency-resolver"]["externalPackageManager"], true);
+    assert_eq!(ws["teambit.dependencies/dependency-resolver"]["rootComponent"], false);
+    assert_eq!(package_json(&h)["scripts"]["postinstall"], EXTERNAL_PM_POSTINSTALL_SCRIPT);
     let out = install_answering(&h, "y");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let ws = workspace_jsonc(&h);
     let dr = &ws["teambit.dependencies/dependency-resolver"];
     assert!(dr.get("externalPackageManager").is_none());
     assert_eq!(dr["rootComponent"], true);
-    assert_eq!(
-        ws["teambit.workspace/workspace-config-files"]["enableWorkspaceConfigWrite"],
-        true
-    );
+    assert_eq!(ws["teambit.workspace/workspace-config-files"]["enableWorkspaceConfigWrite"], true);
     let pkg = package_json(&h);
     assert_eq!(pkg["scripts"]["start"], "node index.js");
     assert!(pkg["scripts"].get("postinstall").is_none());
@@ -590,10 +518,7 @@ fn external_pm_root_component_true_fails_status() {
     h.bit("init --bitmap --external-package-manager");
     let mut ws = workspace_jsonc(&h);
     ws["teambit.dependencies/dependency-resolver"]["rootComponent"] = json!(true);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&ws).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
     let out = h.fails("status");
     assert!(out.contains("rootComponent"), "{out}");
 }
@@ -605,20 +530,14 @@ fn external_pm_root_component_true_fails_status() {
 fn external_pm_preserves_existing_package_json() {
     let h = bare();
     let existing = json!({"name": "my-project", "version": "1.0.0", "scripts": {"start": "node index.js", "build": "webpack"}});
-    h.write(
-        "package.json",
-        &serde_json::to_string_pretty(&existing).unwrap(),
-    );
+    h.write("package.json", &serde_json::to_string_pretty(&existing).unwrap());
     h.bit("init --bitmap --external-package-manager");
     let pkg = package_json(&h);
     assert_eq!(pkg["name"], "my-project");
     assert_eq!(pkg["version"], "1.0.0");
     assert_eq!(pkg["scripts"]["start"], "node index.js");
     assert_eq!(pkg["scripts"]["build"], "webpack");
-    assert_eq!(
-        pkg["scripts"]["postinstall"],
-        EXTERNAL_PM_POSTINSTALL_SCRIPT
-    );
+    assert_eq!(pkg["scripts"]["postinstall"], EXTERNAL_PM_POSTINSTALL_SCRIPT);
     assert!(pkg.get("type").is_none());
 }
 

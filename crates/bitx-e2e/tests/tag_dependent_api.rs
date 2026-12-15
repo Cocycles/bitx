@@ -51,9 +51,7 @@ fn version(h: &Helper, id: &str) -> String {
 
 /// The `◆ <id>  <from> → <to>…` line a tag printed for `id`.
 fn tag_line<'a>(out: &'a str, id: &str) -> &'a str {
-    out.lines()
-        .find(|l| l.contains(&format!("◆ my-scope/{id} ")) || l.contains(&format!("◆ {id} ")))
-        .unwrap_or_default()
+    out.lines().find(|l| l.contains(&format!("◆ my-scope/{id} ")) || l.contains(&format!("◆ {id} "))).unwrap_or_default()
 }
 
 /// Above 1.0: the tooltip's placement narrows (major); the button, auto-tagged, narrows through it - a major too,
@@ -66,27 +64,11 @@ fn a_dependent_narrowed_through_its_dependency_gets_a_major() {
     h.write("ui/tooltip/index.ts", TOOLTIP_NARROWED);
     let out = h.bit("tag -m narrowed --skip-build");
     assert_eq!(version(&h, "tooltip"), "3.0.0", "{out}");
-    assert_eq!(
-        version(&h, "button"),
-        "3.0.0",
-        "the button's API narrowed through the tooltip's: {out}"
-    );
-    assert_eq!(
-        version(&h, "badge"),
-        "1.4.1",
-        "the badge's API reads the same: {out}"
-    );
+    assert_eq!(version(&h, "button"), "3.0.0", "the button's API narrowed through the tooltip's: {out}");
+    assert_eq!(version(&h, "badge"), "1.4.1", "the badge's API reads the same: {out}");
     let button = tag_line(&out, "button");
-    assert!(
-        button.contains("dependency bumped")
-            && button.contains("breaking")
-            && button.contains("through `@my-scope/tooltip`"),
-        "{out}"
-    );
-    assert!(
-        out.contains("API changed through the dependencies tagged with them"),
-        "{out}"
-    );
+    assert!(button.contains("dependency bumped") && button.contains("breaking") && button.contains("through `@my-scope/tooltip`"), "{out}");
+    assert!(out.contains("API changed through the dependencies tagged with them"), "{out}");
     assert!(!tag_line(&out, "badge").contains("breaking"), "{out}");
 }
 
@@ -99,22 +81,11 @@ fn below_one_a_narrowed_dependent_bumps_the_minor_and_the_comment_says_the_tags_
     };
     h.write("ui/tooltip/index.ts", TOOLTIP_NARROWED);
     let md = h.bit("impact tooltip --offline --markdown");
-    let row = md
-        .lines()
-        .find(|l| l.starts_with("| ") && l.contains("tooltip"))
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        row.contains("minor · 0.1.26 → 0.2.0")
-            && row.contains("0.x: a breaking change bumps the minor"),
-        "{md}"
-    );
+    let row = md.lines().find(|l| l.starts_with("| ") && l.contains("tooltip")).unwrap_or_default().to_string();
+    assert!(row.contains("minor · 0.1.26 → 0.2.0") && row.contains("0.x: a breaking change bumps the minor"), "{md}");
     let out = h.bit("tag -m narrowed --skip-build");
     assert_eq!(version(&h, "tooltip"), "0.2.0", "{out}");
-    assert!(
-        row.contains(&format!("→ {}", version(&h, "tooltip"))),
-        "the comment's Bump is the tag's version: {row} / {out}"
-    );
+    assert!(row.contains(&format!("→ {}", version(&h, "tooltip"))), "the comment's Bump is the tag's version: {row} / {out}");
     assert_eq!(version(&h, "button"), "0.1.0", "{out}");
     assert_eq!(version(&h, "badge"), "0.0.6", "{out}");
 }
@@ -125,20 +96,10 @@ fn below_one_a_feature_is_a_patch_in_the_comment_and_the_tag() {
     let Some(h) = workspace("0.1.26", "0.0.71", "0.0.5") else {
         return;
     };
-    h.write(
-        "ui/tooltip/index.ts",
-        &format!("{TOOLTIP}export function hide(): void {{}}\n"),
-    );
+    h.write("ui/tooltip/index.ts", &format!("{TOOLTIP}export function hide(): void {{}}\n"));
     let md = h.bit("impact tooltip --offline --markdown");
-    let row = md
-        .lines()
-        .find(|l| l.starts_with("| ") && l.contains("tooltip"))
-        .unwrap_or_default()
-        .to_string();
-    assert!(
-        row.contains("patch · 0.1.26 → 0.1.27") && row.contains("0.x: a feature bumps the patch"),
-        "{md}"
-    );
+    let row = md.lines().find(|l| l.starts_with("| ") && l.contains("tooltip")).unwrap_or_default().to_string();
+    assert!(row.contains("patch · 0.1.26 → 0.1.27") && row.contains("0.x: a feature bumps the patch"), "{md}");
     let out = h.bit("tag -m feature --skip-build");
     assert_eq!(version(&h, "tooltip"), "0.1.27", "{out}");
     assert_eq!(version(&h, "button"), "0.0.72", "{out}");
@@ -154,10 +115,7 @@ fn an_auto_tag_increment_given_keeps_its_bump_and_warns() {
     let out = h.bit("tag -m narrowed --skip-build --auto-tag-increment patch");
     assert_eq!(version(&h, "button"), "2.1.21", "{out}");
     assert!(tag_line(&out, "button").contains("⚠"), "{out}");
-    assert!(
-        out.contains("with breaking API changes") && out.contains("button"),
-        "{out}"
-    );
+    assert!(out.contains("with breaking API changes") && out.contains("button"), "{out}");
 }
 
 /// A label naming the tooltip's props, a field naming the label's (through it), a card naming the button's: dependents
@@ -168,15 +126,7 @@ const CARD: &str = "import type { ButtonProps } from '@my-scope/button';\nexport
 
 /// Each component's version and the line the tag printed for it.
 fn tagged(h: &Helper, out: &str, ids: &[&str]) -> Vec<(String, String, String)> {
-    ids.iter()
-        .map(|id| {
-            (
-                id.to_string(),
-                version(h, id),
-                tag_line(out, id).trim().to_string(),
-            )
-        })
-        .collect()
+    ids.iter().map(|id| (id.to_string(), version(h, id), tag_line(out, id).trim().to_string())).collect()
 }
 
 /// The dependents' bumps don't depend on what's cached: a tag with no cache (`BITX_NO_CACHE=1`) and one with the
@@ -202,14 +152,7 @@ fn dependent_bumps_are_the_same_cold_and_warm() {
     let cold = h.run_with("tag -m narrowed --skip-build", &[("BITX_NO_CACHE", "1")]);
     assert!(cold.ok, "{}", cold.out);
     let cold_tagged = tagged(&h, &cold.out, &ids);
-    let expected = [
-        ("tooltip", "3.0.0"),
-        ("button", "3.0.0"),
-        ("badge", "1.4.1"),
-        ("label", "2.0.0"),
-        ("field", "0.4.0"),
-        ("card", "5.0.0"),
-    ];
+    let expected = [("tooltip", "3.0.0"), ("button", "3.0.0"), ("badge", "1.4.1"), ("label", "2.0.0"), ("field", "0.4.0"), ("card", "5.0.0")];
     for (id, v) in expected {
         assert_eq!(version(&h, id), v, "{id}: {}", cold.out);
     }
@@ -219,39 +162,18 @@ fn dependent_bumps_are_the_same_cold_and_warm() {
     h.bit("tag -m narrowed --skip-build");
     h.bit("reset --all --head");
     let warm = h.bit("tag -m narrowed --skip-build");
-    assert_eq!(
-        tagged(&h, &warm, &ids),
-        cold_tagged,
-        "cold:\n{}\nwarm:\n{warm}",
-        cold.out
-    );
+    assert_eq!(tagged(&h, &warm, &ids), cold_tagged, "cold:\n{}\nwarm:\n{warm}", cold.out);
 }
 
 /// The object of a file of the tooltip's version, by its content's hash (a source's object hash is its sha1).
 fn file_object(h: &Helper, content: &str) -> PathBuf {
     use std::io::Write;
     // (fed on stdin: GNU sha1sum escapes a file name with backslashes, a Windows path, and prefixes the hash with `\`)
-    let mut child = std::process::Command::new(common::sha1_tool())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(content.as_bytes())
-        .unwrap();
+    let mut child = std::process::Command::new(common::sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(content.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
-    let hash = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    h.ws.join(".bit")
-        .join("objects")
-        .join(&hash[..2])
-        .join(&hash[2..])
+    let hash = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string();
+    h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..])
 }
 
 fn remove_api_cache(h: &Helper) {
@@ -272,20 +194,13 @@ fn an_api_that_cant_be_worked_out_stops_the_tag() {
     remove_api_cache(&h);
     h.write("ui/tooltip/index.ts", TOOLTIP_NARROWED);
     let err = h.fails("tag -m narrowed --skip-build");
-    assert!(
-        err.contains("API not checked") && err.contains("missing from the local scope"),
-        "{err}"
-    );
+    assert!(err.contains("API not checked") && err.contains("missing from the local scope"), "{err}");
     assert_eq!(version(&h, "tooltip"), "2.0.88", "nothing tagged: {err}");
     let md = h.bit("impact tooltip --offline --markdown");
     assert!(md.contains("API not checked"), "{md}");
     assert!(!md.contains("No public API changes"), "{md}");
     let api = h.run("api --diff tooltip");
-    assert!(
-        !api.ok || api.out.contains("missing from the local scope"),
-        "{}",
-        api.out
-    );
+    assert!(!api.ok || api.out.contains("missing from the local scope"), "{}", api.out);
 }
 
 /// An interrupted commit's journal that can't be parsed fails (it was deleted, the commit left half done).
@@ -314,17 +229,9 @@ fn an_unreadable_directory_of_a_repo_is_listed() {
     let repo = h.root.join("consumer");
     std::fs::create_dir_all(repo.join("src").join("locked")).unwrap();
     std::fs::write(repo.join("src").join("ok.ts"), "import type { TooltipProps } from '@my-scope/tooltip';\nexport const p: TooltipProps = {};\n").unwrap();
-    std::fs::set_permissions(
-        repo.join("src").join("locked"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
+    std::fs::set_permissions(repo.join("src").join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
     let v = h.json(&format!("impact tooltip --offline --repo {}", shell(&repo)));
-    std::fs::set_permissions(
-        repo.join("src").join("locked"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    std::fs::set_permissions(repo.join("src").join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let unreadable = v["consumers"][0]["unreadable"].to_string();
     assert!(unreadable.contains("src/locked"), "{v}");
 }

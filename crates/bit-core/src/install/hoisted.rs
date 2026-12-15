@@ -19,9 +19,7 @@ use super::{link_bins, link_tree, parse_node_id};
 
 /// Whether workspace.jsonc asks for the hoisted layout.
 pub fn enabled(cfg: Option<&Value>) -> bool {
-    cfg.is_some_and(|c| {
-        c["teambit.dependencies/dependency-resolver"]["nodeLinker"].as_str() == Some("hoisted")
-    })
+    cfg.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["nodeLinker"].as_str() == Some("hoisted"))
 }
 
 /// `name@version` without a peer suffix (the hoisted layout has one copy of a version, whatever its peers).
@@ -55,11 +53,7 @@ pub fn link(
 ) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     // a node by its base id: the first one wins (a peer variant of the same version is the same files)
     let mut by_base: BTreeMap<&str, &String> = BTreeMap::new();
-    for n in nodes
-        .iter()
-        .filter(|n| edges.contains_key(*n))
-        .chain(nodes.iter())
-    {
+    for n in nodes.iter().filter(|n| edges.contains_key(*n)).chain(nodes.iter()) {
         by_base.entry(base(n)).or_insert(n);
     }
     // the node whose dependency edges the plan records: the id itself, else one of the same version (a root's vote
@@ -68,19 +62,13 @@ pub fn link(
         if edges.contains_key(n) {
             n.to_string()
         } else {
-            by_base
-                .get(base(n))
-                .map(|k| (*k).clone())
-                .unwrap_or_else(|| n.to_string())
+            by_base.get(base(n)).map(|k| (*k).clone()).unwrap_or_else(|| n.to_string())
         }
     };
     let mut placed: Placed = HashMap::new();
     // workspace components hold their root names: a registry package of the same name nests under its dependent
     for name in skip {
-        placed
-            .entry(nm.to_path_buf())
-            .or_default()
-            .insert(name.clone(), format!("workspace:{name}"));
+        placed.entry(nm.to_path_buf()).or_default().insert(name.clone(), format!("workspace:{name}"));
     }
     // (node, the directory its package is in)
     let mut queue: VecDeque<(String, PathBuf)> = VecDeque::new();
@@ -88,10 +76,7 @@ pub fn link(
         if skip.contains(name) || foreign.contains(base(node)) {
             continue;
         }
-        placed
-            .entry(nm.to_path_buf())
-            .or_default()
-            .insert(name.clone(), base(node).to_string());
+        placed.entry(nm.to_path_buf()).or_default().insert(name.clone(), base(node).to_string());
         queue.push_back((keyed(node), nm.join(name)));
     }
     // a package is laid out once per location
@@ -101,17 +86,10 @@ pub fn link(
         if !done.insert(dir.clone()) {
             continue;
         }
-        let Some((name, ver)) = parse_node_id(&node) else {
-            continue;
-        };
+        let Some((name, ver)) = parse_node_id(&node) else { continue };
         place(store, versions, &name, &ver, &dir)?;
-        placements
-            .entry(base(&node).to_string())
-            .or_default()
-            .push(dir.clone());
-        if dir.parent() == Some(nm)
-            || dir.parent().and_then(|p| p.parent()) == Some(nm) && name.starts_with('@')
-        {
+        placements.entry(base(&node).to_string()).or_default().push(dir.clone());
+        if dir.parent() == Some(nm) || dir.parent().and_then(|p| p.parent()) == Some(nm) && name.starts_with('@') {
             link_bins(nm, &name)?;
         }
         for dep in edges.get(&node).into_iter().flatten() {
@@ -119,9 +97,7 @@ pub fn link(
             if foreign.contains(dep_base) {
                 continue;
             }
-            let Some((dep_name, _)) = parse_node_id(dep) else {
-                continue;
-            };
+            let Some((dep_name, _)) = parse_node_id(dep) else { continue };
             // an alias: the dependent requires it under that name
             let link_name = aliases
                 .get(&(base(&node).to_string(), dep.clone()))
@@ -148,10 +124,7 @@ pub fn link(
                 // nothing visible: hoisted to the root
                 None => nm.to_path_buf(),
             };
-            placed
-                .entry(target_nm.clone())
-                .or_default()
-                .insert(link_name.clone(), dep_base.to_string());
+            placed.entry(target_nm.clone()).or_default().insert(link_name.clone(), dep_base.to_string());
             queue.push_back((dep_node, target_nm.join(&link_name)));
         }
     }
@@ -183,13 +156,7 @@ fn node_modules_chain(dir: &Path, nm: &Path) -> Vec<PathBuf> {
 
 /// The package's files at `dir`, hard-linked from the store; a symlink (the isolated layout's) or another version
 /// there is replaced.
-pub(crate) fn place(
-    store: &Store,
-    versions: &BTreeMap<(String, String), String>,
-    name: &str,
-    ver: &str,
-    dir: &Path,
-) -> Result<()> {
+pub(crate) fn place(store: &Store, versions: &BTreeMap<(String, String), String>, name: &str, ver: &str, dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         crate::platform::remove_symlink(dir)?;
     } else if dir.exists() {
@@ -198,9 +165,7 @@ pub(crate) fn place(
         }
         fs::remove_dir_all(dir)?;
     }
-    let Some(integrity) = versions.get(&(name.to_string(), ver.to_string())) else {
-        return Ok(());
-    };
+    let Some(integrity) = versions.get(&(name.to_string(), ver.to_string())) else { return Ok(()) };
     let src = store.path_for(integrity)?;
     if !src.join(".complete").exists() {
         return Ok(());
@@ -212,9 +177,7 @@ pub(crate) fn place(
 /// package.json; links - workspace components, Bit's runtime - and dot-directories are another step's).
 fn remove_unplaced(nm: &Path, placed: &Placed, skip: &HashSet<String>) -> Result<()> {
     let at_root = placed.get(nm).cloned().unwrap_or_default();
-    let Ok(rd) = fs::read_dir(nm) else {
-        return Ok(());
-    };
+    let Ok(rd) = fs::read_dir(nm) else { return Ok(()) };
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
@@ -231,11 +194,7 @@ fn remove_unplaced(nm: &Path, placed: &Placed, skip: &HashSet<String>) -> Result
     }
     for (name, path) in candidates {
         let real_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        if real_dir
-            && path.join("package.json").exists()
-            && !at_root.contains_key(&name)
-            && !skip.contains(&name)
-        {
+        if real_dir && path.join("package.json").exists() && !at_root.contains_key(&name) && !skip.contains(&name) {
             fs::remove_dir_all(&path)?;
         }
     }
@@ -250,18 +209,8 @@ mod tests {
     fn chain_walks_up_to_the_root() {
         let nm = Path::new("/w/node_modules");
         let chain = node_modules_chain(&nm.join("a").join("node_modules").join("b"), nm);
-        assert_eq!(
-            chain,
-            vec![
-                nm.join("a/node_modules/b/node_modules"),
-                nm.join("a/node_modules"),
-                nm.to_path_buf()
-            ]
-        );
-        assert_eq!(
-            node_modules_chain(&nm.join("a"), nm),
-            vec![nm.join("a/node_modules"), nm.to_path_buf()]
-        );
+        assert_eq!(chain, vec![nm.join("a/node_modules/b/node_modules"), nm.join("a/node_modules"), nm.to_path_buf()]);
+        assert_eq!(node_modules_chain(&nm.join("a"), nm), vec![nm.join("a/node_modules"), nm.to_path_buf()]);
         assert_eq!(base("react-dom@19.0.0(react@19.0.0)"), "react-dom@19.0.0");
     }
 }

@@ -54,19 +54,9 @@ impl ChangeRequest {
             slug: s("slug"),
             name: s("name"),
             description: s("description"),
-            status: v["status"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("OPEN")
-                .to_string(),
-            lane: v["source"]["laneId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
-            lane_hash: v["source"]["hash"]
-                .as_str()
-                .filter(|h| crate::hash::is_hash(h))
-                .map(String::from),
+            status: v["status"].as_str().filter(|s| !s.is_empty()).unwrap_or("OPEN").to_string(),
+            lane: v["source"]["laneId"].as_str().unwrap_or_default().to_string(),
+            lane_hash: v["source"]["hash"].as_str().filter(|h| crate::hash::is_hash(h)).map(String::from),
         })
     }
 
@@ -76,24 +66,14 @@ impl ChangeRequest {
 
     /// Its scope (the mutations' `scopeId`): the source lane's.
     pub fn scope(&self) -> &str {
-        self.lane
-            .split_once('/')
-            .map(|(s, _)| s)
-            .unwrap_or(&self.lane)
+        self.lane.split_once('/').map(|(s, _)| s).unwrap_or(&self.lane)
     }
 
     /// Its bit.cloud page: `https://<domain>/<owner>/<scope>/~change-requests/<slug>`.
     pub fn url(&self, cloud_domain: &str) -> String {
         let scope = self.scope();
-        let path = scope
-            .split_once('.')
-            .map(|(o, n)| format!("{o}/{n}"))
-            .unwrap_or_else(|| scope.to_string());
-        let slug = if self.slug.is_empty() {
-            self.number.to_string()
-        } else {
-            self.slug.clone()
-        };
+        let path = scope.split_once('.').map(|(o, n)| format!("{o}/{n}")).unwrap_or_else(|| scope.to_string());
+        let slug = if self.slug.is_empty() { self.number.to_string() } else { self.slug.clone() };
         format!("https://{cloud_domain}/{path}/~change-requests/{slug}")
     }
 }
@@ -116,13 +96,7 @@ pub fn git_source_enabled() -> bool {
 }
 
 /// `createChangeRequest`'s input: the lane, title and description, and the pull request when enabled.
-pub fn create_input(
-    lane: &str,
-    name: &str,
-    description: &str,
-    git: Option<&GitSource>,
-    send_git: bool,
-) -> Value {
+pub fn create_input(lane: &str, name: &str, description: &str, git: Option<&GitSource>, send_git: bool) -> Value {
     let mut input = json!({ "sourceId": lane, "name": name, "description": description });
     if let (true, Some(g)) = (send_git, git) {
         input["createdVia"] = "git".into();
@@ -139,9 +113,7 @@ pub struct ChangeRequests {
 impl ChangeRequests {
     /// From Bit's global config, as Ripple CI's client (`BITX_BIT_CLOUD=off` allows only a loopback API).
     pub fn new() -> Result<Self> {
-        Ok(ChangeRequests {
-            client: crate::ripple::Client::new()?,
-        })
+        Ok(ChangeRequests { client: crate::ripple::Client::new()? })
     }
 
     pub fn logged_in(&self) -> bool {
@@ -153,41 +125,22 @@ impl ChangeRequests {
     }
 
     fn gql(&self, query: &str, variables: Value) -> Result<Value> {
-        self.client
-            .graphql("bit.cloud change request", query, variables)
+        self.client.graphql("bit.cloud change request", query, variables)
     }
 
     fn one(data: &Value, op: &str) -> Result<ChangeRequest> {
-        ChangeRequest::from_value(&data[op])
-            .ok_or_else(|| anyhow!("bit.cloud's {op} returned no change request"))
+        ChangeRequest::from_value(&data[op]).ok_or_else(|| anyhow!("bit.cloud's {op} returned no change request"))
     }
 
     /// The lane's change request: its open one, else its latest; None when it never had one.
     pub fn find_by_lane(&self, lane: &str) -> Result<Option<ChangeRequest>> {
-        let data = self
-            .gql(
-                &list_query(),
-                json!({ "filters": { "source": [lane] }, "limit": 50 }),
-            )
-            .map_err(|e| self.explain_denied(e, lane))?;
-        let mut all: Vec<ChangeRequest> = data["listChangeRequests"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(ChangeRequest::from_value)
-            .filter(|c| c.lane.is_empty() || c.lane == lane)
-            .collect();
+        let data = self.gql(&list_query(), json!({ "filters": { "source": [lane] }, "limit": 50 })).map_err(|e| self.explain_denied(e, lane))?;
+        let mut all: Vec<ChangeRequest> = data["listChangeRequests"].as_array().into_iter().flatten().filter_map(ChangeRequest::from_value).filter(|c| c.lane.is_empty() || c.lane == lane).collect();
         all.sort_by_key(|c| (c.is_open(), c.number));
         Ok(all.pop())
     }
 
-    pub fn create(
-        &self,
-        lane: &str,
-        name: &str,
-        description: &str,
-        git: Option<&GitSource>,
-    ) -> Result<ChangeRequest> {
+    pub fn create(&self, lane: &str, name: &str, description: &str, git: Option<&GitSource>) -> Result<ChangeRequest> {
         let input = create_input(lane, name, description, git, git_source_enabled());
         match self.gql(&create_mutation(), json!({ "changeReq": input })) {
             Ok(data) => Self::one(&data, "createChangeRequest"),
@@ -225,23 +178,11 @@ impl ChangeRequests {
     }
 
     pub fn close(&self, cr: &ChangeRequest) -> Result<ChangeRequest> {
-        Self::one(
-            &self.gql(
-                &status_mutation("closeChangeRequest"),
-                json!({ "scopeId": cr.scope(), "changeRequestId": cr.number }),
-            )?,
-            "closeChangeRequest",
-        )
+        Self::one(&self.gql(&status_mutation("closeChangeRequest"), json!({ "scopeId": cr.scope(), "changeRequestId": cr.number }))?, "closeChangeRequest")
     }
 
     pub fn reopen(&self, cr: &ChangeRequest) -> Result<ChangeRequest> {
-        Self::one(
-            &self.gql(
-                &status_mutation("openChangeRequest"),
-                json!({ "scopeId": cr.scope(), "changeRequestId": cr.number }),
-            )?,
-            "openChangeRequest",
-        )
+        Self::one(&self.gql(&status_mutation("openChangeRequest"), json!({ "scopeId": cr.scope(), "changeRequestId": cr.number }))?, "openChangeRequest")
     }
 }
 
@@ -251,25 +192,12 @@ mod tests {
 
     #[test]
     fn git_source_is_sent_only_when_enabled() {
-        let g = GitSource {
-            provider: "github".into(),
-            repo: Some("acme/shop".into()),
-            pr_number: Some(7),
-            pr_url: Some("https://github.com/acme/shop/pull/7".into()),
-            branch: "fix/cart".into(),
-            base_branch: Some("main".into()),
-        };
+        let g = GitSource { provider: "github".into(), repo: Some("acme/shop".into()), pr_number: Some(7), pr_url: Some("https://github.com/acme/shop/pull/7".into()), branch: "fix/cart".into(), base_branch: Some("main".into()) };
         let off = create_input("acme.shop/fix-cart", "Cart fix", "why", Some(&g), false);
-        assert_eq!(
-            off,
-            json!({ "sourceId": "acme.shop/fix-cart", "name": "Cart fix", "description": "why" })
-        );
+        assert_eq!(off, json!({ "sourceId": "acme.shop/fix-cart", "name": "Cart fix", "description": "why" }));
         let on = create_input("acme.shop/fix-cart", "Cart fix", "why", Some(&g), true);
         assert_eq!(on["createdVia"], "git");
-        assert_eq!(
-            on["gitSource"],
-            json!({ "provider": "github", "repo": "acme/shop", "prNumber": 7, "prUrl": "https://github.com/acme/shop/pull/7", "branch": "fix/cart", "baseBranch": "main" })
-        );
+        assert_eq!(on["gitSource"], json!({ "provider": "github", "repo": "acme/shop", "prNumber": 7, "prUrl": "https://github.com/acme/shop/pull/7", "branch": "fix/cart", "baseBranch": "main" }));
     }
 
     #[test]
@@ -277,17 +205,11 @@ mod tests {
         let cr = ChangeRequest::from_value(&json!({ "changeRequestId": 3, "slug": "3", "name": "n", "status": null, "source": { "laneId": "acme.shop/fix-cart" } })).unwrap();
         assert!(cr.is_open());
         assert_eq!(cr.scope(), "acme.shop");
-        assert_eq!(
-            cr.url("bit.cloud"),
-            "https://bit.cloud/acme/shop/~change-requests/3"
-        );
+        assert_eq!(cr.url("bit.cloud"), "https://bit.cloud/acme/shop/~change-requests/3");
         assert_eq!(cr.lane_hash, None);
         let h = "a".repeat(40);
         let bound = ChangeRequest::from_value(&json!({ "changeRequestId": 4, "source": { "laneId": "acme.shop/fix-cart", "hash": h } })).unwrap();
         assert_eq!(bound.lane_hash.as_deref(), Some(h.as_str()));
-        assert_eq!(
-            ChangeRequest::from_value(&json!({ "name": "no number" })),
-            None
-        );
+        assert_eq!(ChangeRequest::from_value(&json!({ "name": "no number" })), None);
     }
 }

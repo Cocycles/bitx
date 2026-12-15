@@ -28,10 +28,7 @@ fn read_lock(h: &Helper) -> (String, Value) {
 }
 
 fn write_lock(h: &Helper, header: &str, v: &Value) {
-    h.write(
-        "bit.lock",
-        &format!("{header}{}\n", serde_json::to_string_pretty(v).unwrap()),
-    );
+    h.write("bit.lock", &format!("{header}{}\n", serde_json::to_string_pretty(v).unwrap()));
 }
 
 /// node_modules' layout: every entry two levels down (scoped packages too) and in .pnpm, links by target.
@@ -76,31 +73,19 @@ fn assert_idempotent(h: &Helper) {
     let out = h.bit("install");
     assert!(out.contains("already up to date"), "second install:\n{out}");
     // (from the state the last install recorded, also when that install wrote bit.lock: no planning at all)
-    assert!(
-        !last_log(h).contains("loading dependency graphs"),
-        "second install planned again:\n{}",
-        last_log(h)
-    );
+    assert!(!last_log(h).contains("loading dependency graphs"), "second install planned again:\n{}", last_log(h));
     let state_path = h.path("node_modules/.bitx-install.json");
     let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     state["fingerprint"] = json!("planned again");
     fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
     // everything the install logs (a background job's lines may follow its own: the last block isn't always its)
     let log_path = h.root.join("home/.bitx/logs/bitx.log");
-    let before = fs::metadata(&log_path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
+    let before = fs::metadata(&log_path).map(|m| m.len() as usize).unwrap_or(0);
     let out = h.bit("install");
-    assert!(
-        out.contains("already up to date"),
-        "install planned from scratch:\n{out}"
-    );
+    assert!(out.contains("already up to date"), "install planned from scratch:\n{out}");
     let all = fs::read_to_string(&log_path).unwrap_or_default();
     let log = all.get(before..).unwrap_or(&all).to_string();
-    assert!(
-        log.contains("loading dependency graphs") && !log.contains("from the registry"),
-        "install planned from scratch resolved again:\n{log}"
-    );
+    assert!(log.contains("loading dependency graphs") && !log.contains("from the registry"), "install planned from scratch resolved again:\n{log}");
     assert_eq!(h.read("bit.lock"), lock, "bit.lock changed");
     assert_eq!(layout(&h.path("node_modules")), nm, "node_modules changed");
 }
@@ -108,10 +93,7 @@ fn assert_idempotent(h: &Helper) {
 #[test]
 fn installing_twice_is_a_no_op() {
     let h = Helper::new();
-    h.write(
-        "comp1/index.js",
-        "const isPositive = require('is-positive');\nmodule.exports = isPositive;\n",
-    );
+    h.write("comp1/index.js", "const isPositive = require('is-positive');\nmodule.exports = isPositive;\n");
     h.bit("add comp1");
     h.bit("install");
     assert_idempotent(&h);
@@ -123,29 +105,17 @@ fn installing_twice_is_a_no_op() {
 fn a_lock_root_without_its_resolution_is_recorded_once() {
     let h = Helper::new();
     h.write("comp1/index.js", "const toRegexRange = require('to-regex-range');\nconst isNumber = require('is-number');\nmodule.exports = { toRegexRange, isNumber };\n");
-    h.write(
-        "comp1/package.json",
-        "{ \"dependencies\": { \"to-regex-range\": \"5.0.1\", \"is-number\": \"7.0.0\" } }\n",
-    );
+    h.write("comp1/package.json", "{ \"dependencies\": { \"to-regex-range\": \"5.0.1\", \"is-number\": \"7.0.0\" } }\n");
     h.bit("add comp1");
     h.bit("install");
     h.bit("tag -m first");
     let (header, mut lock) = read_lock(&h);
-    let id = lock["packages"]["roots"]["is-number"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = lock["packages"]["roots"]["is-number"].as_str().unwrap().to_string();
     assert!(lock["packages"]["resolved"][&id].is_object(), "{lock}");
-    lock["packages"]["resolved"]
-        .as_object_mut()
-        .unwrap()
-        .remove(&id);
+    lock["packages"]["resolved"].as_object_mut().unwrap().remove(&id);
     write_lock(&h, &header, &lock);
     h.bit("install");
-    assert!(
-        read_lock(&h).1["packages"]["resolved"][&id].is_object(),
-        "the root's resolution wasn't recorded"
-    );
+    assert!(read_lock(&h).1["packages"]["resolved"][&id].is_object(), "the root's resolution wasn't recorded");
     assert_idempotent(&h);
 }
 
@@ -155,36 +125,21 @@ fn a_lock_root_without_its_resolution_is_recorded_once() {
 fn a_lock_root_recorded_with_its_peers_stays_resolved() {
     let h = Helper::new();
     h.write("comp1/index.js", "const React = require('react');\nconst ReactDOM = require('react-dom');\nmodule.exports = { React, ReactDOM };\n");
-    h.write(
-        "comp1/package.json",
-        "{ \"dependencies\": { \"react\": \"18.3.1\", \"react-dom\": \"18.3.1\" } }\n",
-    );
+    h.write("comp1/package.json", "{ \"dependencies\": { \"react\": \"18.3.1\", \"react-dom\": \"18.3.1\" } }\n");
     h.bit("add comp1");
     h.bit("install");
     h.bit("tag -m first");
     let (header, mut lock) = read_lock(&h);
-    let dom = lock["packages"]["roots"]["react-dom"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let react = lock["packages"]["roots"]["react"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let dom = lock["packages"]["roots"]["react-dom"].as_str().unwrap().to_string();
+    let react = lock["packages"]["roots"]["react"].as_str().unwrap().to_string();
     assert!(lock["packages"]["resolved"][&dom].is_object(), "{lock}");
     lock["packages"]["roots"]["react-dom"] = json!(format!("{dom}({react})"));
     write_lock(&h, &header, &lock);
     h.write("comp1/index.js", "const React = require('react');\nconst ReactDOM = require('react-dom');\nconst isPositive = require('is-positive');\nmodule.exports = { React, ReactDOM, isPositive };\n");
     h.bit("install");
     let lock = read_lock(&h).1;
-    assert!(
-        lock["packages"]["roots"]["is-positive"].is_string(),
-        "{lock}"
-    );
-    assert!(
-        lock["packages"]["resolved"][&dom].is_object(),
-        "react-dom's resolution was dropped"
-    );
+    assert!(lock["packages"]["roots"]["is-positive"].is_string(), "{lock}");
+    assert!(lock["packages"]["resolved"][&dom].is_object(), "react-dom's resolution was dropped");
     assert_idempotent(&h);
 }
 
@@ -224,17 +179,10 @@ fn a_policy_root_an_outside_version_cycles_back_to_is_laid_out() {
     h.bit("install cyc-a@1.0.0");
     h.bit("tag -m first");
     let src = h.read("workspace.jsonc");
-    assert!(
-        src.contains("\"cyc-a\": \"1.0.0\""),
-        "the policy pins cyc-a"
-    );
-    h.write(
-        "workspace.jsonc",
-        &src.replace("\"cyc-a\": \"1.0.0\"", "\"cyc-a\": \"2.0.0\""),
-    );
+    assert!(src.contains("\"cyc-a\": \"1.0.0\""), "the policy pins cyc-a");
+    h.write("workspace.jsonc", &src.replace("\"cyc-a\": \"1.0.0\"", "\"cyc-a\": \"2.0.0\""));
     h.bit("install");
-    let pj: Value =
-        serde_json::from_str(&h.read("node_modules/cyc-a/package.json")).expect("the root's cyc-a");
+    let pj: Value = serde_json::from_str(&h.read("node_modules/cyc-a/package.json")).expect("the root's cyc-a");
     assert_eq!(pj["version"], "2.0.0");
     assert_idempotent(&h);
 }
@@ -242,9 +190,7 @@ fn a_policy_root_an_outside_version_cycles_back_to_is_laid_out() {
 fn aspect_pkg(name: &str, version: &str) -> Package {
     let file = name.rsplit(['/', '.']).next().unwrap();
     Package::new(name, version)
-        .manifest(
-            json!({ "componentId": { "scope": "acme.aspects", "name": file, "version": version } }),
-        )
+        .manifest(json!({ "componentId": { "scope": "acme.aspects", "name": file, "version": version } }))
         .file(&format!("dist/{file}.aspect.js"), "exports.x = 1;\n")
 }
 
@@ -277,27 +223,15 @@ fn a_workspace_with_pinned_aspects_installs_once() {
 #[test]
 fn the_hidden_hoist_keeps_no_link_to_a_pruned_node() {
     let h = Helper::new();
-    registry(
-        &h,
-        &[
-            pkg("hoist-dep", "1.0.0", json!({})),
-            pkg("hoist-user", "1.0.0", json!({ "hoist-dep": "1.0.0" })),
-        ],
-    );
+    registry(&h, &[pkg("hoist-dep", "1.0.0", json!({})), pkg("hoist-user", "1.0.0", json!({ "hoist-dep": "1.0.0" }))]);
     // (a workspace with a component: one with none has nothing to lay out)
     h.write("comp1/index.js", "module.exports = 1;\n");
     h.bit("add comp1");
     h.bit("install hoist-user@1.0.0");
-    assert!(
-        fs::symlink_metadata(h.path("node_modules/.pnpm/node_modules/hoist-dep")).is_ok(),
-        "hoist-dep is hoisted"
-    );
+    assert!(fs::symlink_metadata(h.path("node_modules/.pnpm/node_modules/hoist-dep")).is_ok(), "hoist-dep is hoisted");
     h.bit("uninstall hoist-user");
     h.bit("install");
-    assert!(
-        fs::symlink_metadata(h.path("node_modules/.pnpm/node_modules/hoist-dep")).is_err(),
-        "the pruned hoist-dep's link stayed"
-    );
+    assert!(fs::symlink_metadata(h.path("node_modules/.pnpm/node_modules/hoist-dep")).is_err(), "the pruned hoist-dep's link stayed");
 }
 
 /// An install that changes nothing leaves node_modules' own mtime as it was. Bit drops its whole dependencies cache
@@ -309,18 +243,8 @@ fn the_hidden_hoist_keeps_no_link_to_a_pruned_node() {
 #[test]
 fn a_no_op_install_leaves_node_modules_mtime_as_it_was() {
     let h = Helper::new();
-    registry(
-        &h,
-        &[
-            pkg("is-positive", "3.1.0", json!({})),
-            pkg("@types/jest", "26.0.20", json!({})),
-            pkg("@types/node", "22.10.5", json!({})),
-        ],
-    );
-    h.write(
-        "comp1/index.js",
-        "module.exports = require('is-positive');\n",
-    );
+    registry(&h, &[pkg("is-positive", "3.1.0", json!({})), pkg("@types/jest", "26.0.20", json!({})), pkg("@types/node", "22.10.5", json!({}))]);
+    h.write("comp1/index.js", "module.exports = require('is-positive');\n");
     h.bit("add comp1");
     h.bit("install is-positive@3.1.0");
     // (an mtime in the past: one the install would change can't equal it by chance)
@@ -329,9 +253,5 @@ fn a_no_op_install_leaves_node_modules_mtime_as_it_was() {
     fs::File::open(&nm).unwrap().set_modified(past).unwrap();
     let out = h.bit("install");
     assert!(out.contains("already up to date"), "{out}");
-    assert_eq!(
-        fs::metadata(&nm).unwrap().modified().unwrap(),
-        past,
-        "a no-op install changed node_modules' mtime"
-    );
+    assert_eq!(fs::metadata(&nm).unwrap().modified().unwrap(), past, "a no-op install changed node_modules' mtime");
 }

@@ -28,13 +28,7 @@ fn settle() {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -76,19 +70,13 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count)
-        .map(|i| format!("comp{i}{suffix}"))
-        .collect::<Vec<_>>()
-        .join(" and ")
+    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
 }
 
 /// `getHead(id)`: the component's head in the local scope (`cat-component`).
 fn head(h: &Helper, id: &str) -> String {
     let c: Value = serde_json::from_str(&h.bit(&format!("cat-component {id}"))).unwrap();
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `getHeadOfLane(lane, name)`: the local lane's head of the component `name`.
@@ -98,12 +86,7 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
-                || c["id"]["name"] == name
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {show}"))["head"]
         .as_str()
         .unwrap()
@@ -116,12 +99,7 @@ fn cat(h: &Helper, id: &str) -> Value {
 }
 
 fn parents(v: &Value) -> Vec<String> {
-    v["parents"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no parents: {v}"))
-        .iter()
-        .map(|p| p.as_str().unwrap().to_string())
-        .collect()
+    v["parents"].as_array().unwrap_or_else(|| panic!("no parents: {v}")).iter().map(|p| p.as_str().unwrap().to_string()).collect()
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -154,11 +132,7 @@ fn diverged() -> Diverged {
     restore(&h, &on_lane);
     h.bit("import -x");
     let before_merge = snapshot(&h, "before-merge");
-    Diverged {
-        h,
-        comp2_head_on_main,
-        before_merge,
-    }
+    Diverged { h, comp2_head_on_main, before_merge }
 }
 
 /// getting updates from main when lane is diverge › bit import should not bring the latest main objects
@@ -174,31 +148,20 @@ fn import_on_a_diverged_lane_does_not_bring_main_objects() {
 fn status_lanes_shows_main_is_ahead() {
     let d = diverged();
     let s = d.h.json("status --lanes");
-    let pending = s["pendingUpdatesFromMain"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no pendingUpdatesFromMain: {s}"));
+    let pending = s["pendingUpdatesFromMain"].as_array().unwrap_or_else(|| panic!("no pendingUpdatesFromMain: {s}"));
     let comp1 = pending
         .iter()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with(&format!("{R}/comp1")))
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id.starts_with(&format!("{R}/comp1"))))
         .unwrap_or_else(|| panic!("comp1 is not pending updates from main: {s}"));
     let ahead = &comp1["divergeData"]["snapsOnTargetOnly"];
-    let ahead = ahead
-        .as_u64()
-        .map(|n| n as usize)
-        .unwrap_or_else(|| len(ahead));
+    let ahead = ahead.as_u64().map(|n| n as usize).unwrap_or_else(|| len(ahead));
     assert_eq!(ahead, 1, "main should be ahead by 1 snap: {comp1}");
 }
 
 /// `diverged`, then `lane merge main --auto-merge-resolve theirs` (snapshot `afterMergeToMain`).
 fn merged_main_into_lane() -> (Diverged, PathBuf) {
     let d = diverged();
-    d.h.bit(&format!(
-        "lane merge {R}/main --auto-merge-resolve theirs -x"
-    ));
+    d.h.bit(&format!("lane merge {R}/main --auto-merge-resolve theirs -x"));
     let after = snapshot(&d.h, "after-merge-to-main");
     (d, after)
 }
@@ -213,24 +176,12 @@ fn merging_main_into_the_diverged_lane_stages_one_merge_snap() {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id.split('@').next() == Some(&format!("{R}/comp2")))
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next() == Some(&format!("{R}/comp2"))))
         .unwrap_or_else(|| panic!("comp2 is not staged: {s}"))
         .clone();
-    let versions: Vec<String> = staged["versions"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no versions: {staged}"))
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
+    let versions: Vec<String> = staged["versions"].as_array().unwrap_or_else(|| panic!("no versions: {staged}")).iter().map(|v| v.as_str().unwrap().to_string()).collect();
     assert_eq!(versions.len(), 1, "{staged}");
-    assert!(
-        versions.contains(&head_of_lane(&d.h, "dev", "comp2")),
-        "{versions:?}"
-    );
+    assert!(versions.contains(&head_of_lane(&d.h, "dev", "comp2")), "{versions:?}");
     assert_eq!(len(&s["mergePendingComponents"]), 0, "{s}");
 }
 
@@ -265,20 +216,12 @@ fn merging_the_lane_into_main_with_squash() {
 fn merge_without_snapping_leaves_the_components_modified() {
     let d = diverged();
     restore(&d.h, &d.before_merge);
-    d.h.bit(&format!(
-        "lane merge {R}/main --auto-merge-resolve theirs --no-auto-snap -x"
-    ));
+    d.h.bit(&format!("lane merge {R}/main --auto-merge-resolve theirs --no-auto-snap -x"));
     let s = d.h.status();
     assert_eq!(len(&s["modifiedComponents"]), 2, "{s}");
     let diff = d.h.bit("diff");
-    assert!(
-        diff.contains("-module.exports = () => `comp1version2 and ${comp2()}`;"),
-        "{diff}"
-    );
-    assert!(
-        diff.contains("+module.exports = () => `comp1version3 and ${comp2()}`;"),
-        "{diff}"
-    );
+    assert!(diff.contains("-module.exports = () => `comp1version2 and ${comp2()}`;"), "{diff}");
+    assert!(diff.contains("+module.exports = () => `comp1version3 and ${comp2()}`;"), "{diff}");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -309,20 +252,9 @@ fn merged_file_changes() -> (Helper, String) {
 #[test]
 fn merge_file_changes_from_one_lane_to_another() {
     let (h, expected) = merged_file_changes();
-    h.write(
-        "app.cjs",
-        &format!("const comp1 = require('@{R}/comp1');\nconsole.log(comp1())"),
-    );
-    let out = Command::new("node")
-        .arg("app.cjs")
-        .current_dir(&h.ws)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "node app.js: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    h.write("app.cjs", &format!("const comp1 = require('@{R}/comp1');\nconsole.log(comp1())"));
+    let out = Command::new("node").arg("app.cjs").current_dir(&h.ws).output().unwrap();
+    assert!(out.status.success(), "node app.js: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
     assert!(h.path("comp1/new-file.ts").is_file());
 }

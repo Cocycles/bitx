@@ -21,23 +21,8 @@ fn bare_scope(h: &Helper) -> PathBuf {
     let dir = h.root.join("scopes").join(R);
     if !dir.exists() {
         std::fs::create_dir_all(&dir).unwrap();
-        let out = Command::new(bin())
-            .current_dir(&dir)
-            .args(["init", "--bare", R])
-            .env("HOME", h.root.join("home"))
-            .env("USERPROFILE", h.root.join("home"))
-            .env(
-                "LOCALAPPDATA",
-                h.root.join("home").join("AppData").join("Local"),
-            )
-            .env("CI", "1")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new(bin()).current_dir(&dir).args(["init", "--bare", R]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
     dir
 }
@@ -88,10 +73,7 @@ fn deleting_a_global_remote_without_global_fails() {
     let h = global_remote();
     let other = h.another_workspace("ws2", "my-scope");
     other.fails(&format!("remote del {R}"));
-    assert!(
-        other.bit("remote --global").contains(R),
-        "the global remote is kept"
-    );
+    assert!(other.bit("remote --global").contains(R), "the global remote is kept");
 }
 
 /// adding a global remote › deleting remote › should successfully delete the global remote when "--global" flag was

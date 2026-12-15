@@ -25,14 +25,8 @@ fn workspace(spec: &str) -> Helper {
     let h = Helper::new();
     h.remove("package.json");
     h.write("vitest-env/vitest-env.bit-env.js", ENV);
-    h.write(
-        "vitest-env/vitest.config.mjs",
-        "export default { test: { environment: 'node' } };\n",
-    );
-    h.write(
-        "vitest-env/index.js",
-        "module.exports = require('./vitest-env.bit-env');\n",
-    );
+    h.write("vitest-env/vitest.config.mjs", "export default { test: { environment: 'node' } };\n");
+    h.write("vitest-env/index.js", "module.exports = require('./vitest-env.bit-env');\n");
     h.bit("add vitest-env");
     h.bit("envs set vitest-env teambit.harmony/empty-env");
     h.write("comp1/index.js", "module.exports = 1;\n");
@@ -45,13 +39,7 @@ fn workspace(spec: &str) -> Helper {
 
 fn github(h: &Helper) -> (Run, String) {
     let summary = h.root.join("step-summary.md");
-    let r = h.run_with(
-        "test",
-        &[
-            ("GITHUB_ACTIONS", "true"),
-            ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap()),
-        ],
-    );
+    let r = h.run_with("test", &[("GITHUB_ACTIONS", "true"), ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())]);
     let md = std::fs::read_to_string(&summary).unwrap_or_default();
     (r, md)
 }
@@ -64,41 +52,14 @@ fn a_failed_vitest_test_is_annotated_once_at_its_line_and_named() {
     let h = workspace(FAILING);
     let (r, md) = github(&h);
     assert!(!r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("vitest · 1 component · 1 spec file"),
-        "the native Vitest runner: {}",
-        r.out
-    );
-    let notes: Vec<&str> = r
-        .out
-        .lines()
-        .filter(|l| l.starts_with("::error") && l.contains("expected 3 to be 4"))
-        .collect();
-    assert_eq!(
-        notes.len(),
-        1,
-        "one annotation (Vitest's own GitHub reporter off): {}",
-        r.out
-    );
-    assert!(
-        notes[0].starts_with("::error file=comp1/comp1.spec.js,line=5,"),
-        "{}",
-        notes[0]
-    );
-    assert!(
-        notes[0].contains(
-            "title=Test failed · adds two · my-scope/comp1::AssertionError: expected 3 to be 4"
-        ),
-        "{}",
-        notes[0]
-    );
+    assert!(r.out.contains("vitest · 1 component · 1 spec file"), "the native Vitest runner: {}", r.out);
+    let notes: Vec<&str> = r.out.lines().filter(|l| l.starts_with("::error") && l.contains("expected 3 to be 4")).collect();
+    assert_eq!(notes.len(), 1, "one annotation (Vitest's own GitHub reporter off): {}", r.out);
+    assert!(notes[0].starts_with("::error file=comp1/comp1.spec.js,line=5,"), "{}", notes[0]);
+    assert!(notes[0].contains("title=Test failed · adds two · my-scope/comp1::AssertionError: expected 3 to be 4"), "{}", notes[0]);
     assert!(!r.out.contains("its output is in the log"), "{}", r.out);
     assert!(r.out.contains("1 component · 1 failed test"), "{}", r.out);
-    assert!(
-        md.contains("❌ failed: 1 failed test")
-            && md.contains("`comp1/comp1.spec.js:5` Test failed · adds two"),
-        "{md}"
-    );
+    assert!(md.contains("❌ failed: 1 failed test") && md.contains("`comp1/comp1.spec.js:5` Test failed · adds two"), "{md}");
     // the config bitx gives Vite asks for no .env files the way Vite 8 reads it
     assert!(!r.out.contains("envFile"), "{}", r.out);
 }
@@ -111,18 +72,6 @@ fn a_vitest_spec_file_that_does_not_load_is_said_apart_from_a_failed_test() {
     let h = workspace("import { missing } from './missing.js';\nit('uses it', () => {\n  expect(missing).toBe(1);\n});\n");
     let (r, _) = github(&h);
     assert!(!r.ok, "{}", r.out);
-    assert!(
-        r.out
-            .contains("1 component · 1 spec file couldn't run: no tests ran"),
-        "{}",
-        r.out
-    );
-    assert!(
-        r.out
-            .lines()
-            .any(|l| l.starts_with("::error file=comp1/comp1.spec.js")
-                && l.contains("title=Test failed · the spec file couldn't run · my-scope/comp1")),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("1 component · 1 spec file couldn't run: no tests ran"), "{}", r.out);
+    assert!(r.out.lines().any(|l| l.starts_with("::error file=comp1/comp1.spec.js") && l.contains("title=Test failed · the spec file couldn't run · my-scope/comp1")), "{}", r.out);
 }

@@ -51,28 +51,20 @@ fn restore_ws(h: &Helper, from: &Path) {
 /// `bit <line>` whose output is JSON.
 fn plain(h: &Helper, line: &str) -> Value {
     let out = h.bit(line);
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
 }
 
 /// `catComponent('<id>@latest')`: the head's Version object.
 fn latest(h: &Helper, name: &str) -> Value {
     let comp = plain(h, &format!("cat-component {R}/{name}"));
-    let head = comp["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head: {comp}"))
-        .to_string();
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
     plain(h, &format!("cat-object {head}"))
 }
 
 /// `dependencies[0].id` as `name@version`.
 fn first_dep(v: &Value) -> String {
     let d = &v["dependencies"][0]["id"];
-    format!(
-        "{}@{}",
-        d["name"].as_str().unwrap_or_default(),
-        d["version"].as_str().unwrap_or_default()
-    )
+    format!("{}@{}", d["name"].as_str().unwrap_or_default(), d["version"].as_str().unwrap_or_default())
 }
 
 /// `flattenedDependencies` as `scope/name@version`.
@@ -81,14 +73,7 @@ fn flat(v: &Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|d| {
-            format!(
-                "{}/{}@{}",
-                d["scope"].as_str().unwrap_or_default(),
-                d["name"].as_str().unwrap_or_default(),
-                d["version"].as_str().unwrap_or_default()
-            )
-        })
+        .map(|d| format!("{}/{}@{}", d["scope"].as_str().unwrap_or_default(), d["name"].as_str().unwrap_or_default(), d["version"].as_str().unwrap_or_default()))
         .collect()
 }
 
@@ -103,11 +88,7 @@ fn ids(v: &Value) -> Vec<String> {
     v.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|e| {
-            e.as_str()
-                .map(str::to_string)
-                .or_else(|| e["id"].as_str().map(str::to_string))
-        })
+        .filter_map(|e| e.as_str().map(str::to_string).or_else(|| e["id"].as_str().map(str::to_string)))
         .map(|i| i.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -123,17 +104,11 @@ fn cyclic() -> (Helper, PathBuf) {
     let h = Helper::with_remote(R);
     h.write("bar/a/a.js", "require('@remote-scope/bar.b');");
     h.write("bar/b/b.js", "require('@remote-scope/bar.c');");
-    h.write(
-        "bar/c/c.js",
-        "require('@remote-scope/bar.a'); console.log(\"I am C v1\")",
-    );
+    h.write("bar/c/c.js", "require('@remote-scope/bar.a'); console.log(\"I am C v1\")");
     h.bit("add bar/* -n bar");
     h.bit("link");
     h.bit("tag --ignore-issues CircularDependencies");
-    h.write(
-        "bar/c/c.js",
-        "require('@remote-scope/bar.a'); console.log(\"I am C v2\")",
-    );
+    h.write("bar/c/c.js", "require('@remote-scope/bar.a'); console.log(\"I am C v2\")");
     h.bit("link");
     let before = clone_ws(&h, "before-tag");
     (h, before)
@@ -238,10 +213,7 @@ fn cyclic_tag_with_ver_exports() {
 /// The exporting workspace (owner of the case directory) and the importing one.
 fn direct_and_indirect() -> (Helper, Helper) {
     let a = Helper::with_remote(R);
-    a.write(
-        "bar/a/a.js",
-        "require('@remote-scope/bar.b'); require('@remote-scope/bar.c');",
-    );
+    a.write("bar/a/a.js", "require('@remote-scope/bar.b'); require('@remote-scope/bar.c');");
     a.write("bar/b/b.js", "require('@remote-scope/bar.c');");
     a.write("bar/c/c.js", "console.log(\"I am C v1\")");
     a.bit("add bar/* -n bar");
@@ -254,20 +226,12 @@ fn direct_and_indirect() -> (Helper, Helper) {
     h.bit("link");
     // as an intermediate step, make sure the re-link done by import didn't break anything
     let s = h.status();
-    for key in [
-        "newComponents",
-        "modifiedComponents",
-        "stagedComponents",
-        "autoTagPendingComponents",
-    ] {
+    for key in ["newComponents", "modifiedComponents", "stagedComponents", "autoTagPendingComponents"] {
         assert!(s[key].as_array().is_none_or(|a| a.is_empty()), "{key}: {s}");
     }
     // (import -x compiles nothing: MissingDists only)
     assert!(issues_but_dists(&s).is_empty(), "{s}");
-    let dir = h.bitmap()["bar/c"]["rootDir"]
-        .as_str()
-        .unwrap_or("remote-scope/bar/c")
-        .to_string();
+    let dir = h.bitmap()["bar/c"]["rootDir"].as_str().unwrap_or("remote-scope/bar/c").to_string();
     h.write(&format!("{dir}/c.js"), "console.log(\"I am C v2\")");
     (a, h)
 }
@@ -298,15 +262,5 @@ fn direct_and_indirect_dependent_is_bumped_once() {
 /// `componentsWithIssues` without MissingDists (not a blocker): a case's components are never compiled, which legacy's
 /// e2e workspaces are
 fn issues_but_dists(status: &Value) -> Vec<Value> {
-    status["componentsWithIssues"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| {
-            c["issues"]
-                .as_array()
-                .is_some_and(|i| i.iter().any(|i| i["type"] != "MissingDists"))
-        })
-        .cloned()
-        .collect()
+    status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["issues"].as_array().is_some_and(|i| i.iter().any(|i| i["type"] != "MissingDists"))).cloned().collect()
 }

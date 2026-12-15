@@ -18,26 +18,15 @@ fn git(h: &Helper, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
 /// `lib` with two exports whose types are inferred from a helper (`total`, `sum`) and one written out (`ann`)
 fn workspace() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write(
-        "package.json",
-        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
-    );
-    h.write(
-        "packages/lib/package.json",
-        &json!({ "name": "lib", "version": "1.0.0", "main": "index.ts" }).to_string(),
-    );
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/lib/package.json", &json!({ "name": "lib", "version": "1.0.0", "main": "index.ts" }).to_string());
     h.write("packages/lib/index.ts", "function helper() { return 42; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport function ann(a: number): number { return a; }\n");
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
@@ -51,10 +40,7 @@ fn without_typescript_inferred_exports_are_said_not_compared() {
     // the helper's return type changes: `total` and `sum` change with it, though their source reads the same
     h.write("packages/lib/index.ts", "function helper() { return 'forty-two'; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport function ann(a: number): number { return a; }\n");
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline"));
-    assert!(
-        out.contains("2 exports with inferred types not compared"),
-        "{out}"
-    );
+    assert!(out.contains("2 exports with inferred types not compared"), "{out}");
     assert!(out.contains("sum, total"), "{out}");
     // not counted as unchanged: it isn't known to be
     assert!(!out.contains("with no public API change"), "{out}");
@@ -75,12 +61,7 @@ fn json_lists_the_uncompared_exports() {
     let h = workspace();
     h.write("packages/lib/index.ts", "function helper() { return 'x'; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport function ann(a: number): number { return a; }\n");
     let v = h.json("impact --base HEAD --offline");
-    let mut names: Vec<String> = v["typescript"]["uncompared"]["my-scope/lib"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{v}"))
-        .iter()
-        .map(|n| n.as_str().unwrap().to_string())
-        .collect();
+    let mut names: Vec<String> = v["typescript"]["uncompared"]["my-scope/lib"].as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|n| n.as_str().unwrap().to_string()).collect();
     names.sort();
     assert_eq!(names, ["sum", "total"]);
 }

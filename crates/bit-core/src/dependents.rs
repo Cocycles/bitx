@@ -71,17 +71,8 @@ impl Graph {
             return Ok(id.to_string());
         }
         let prefix = format!("{id}@");
-        let versions: Vec<&str> = self
-            .order
-            .iter()
-            .filter_map(|n| n.strip_prefix(&prefix))
-            .collect();
-        let latest = versions
-            .iter()
-            .filter_map(|v| Semver::parse(v).map(|s| (s, *v)))
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, v)| v)
-            .or(versions.first().copied());
+        let versions: Vec<&str> = self.order.iter().filter_map(|n| n.strip_prefix(&prefix)).collect();
+        let latest = versions.iter().filter_map(|v| Semver::parse(v).map(|s| (s, *v))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, v)| v).or(versions.first().copied());
         match latest {
             Some(v) => Ok(format!("{id}@{v}")),
             None => bail!("failed finding {id} in the graph"),
@@ -97,22 +88,12 @@ impl Graph {
         while let Some((node, depth)) = queue.pop_front() {
             for (dependent, kind) in self.in_edges.get(node).into_iter().flatten() {
                 if seen.insert(dependent.as_str(), ()).is_none() {
-                    out.push(DependentInfo {
-                        id: dependent.clone(),
-                        depth: depth + 1,
-                        parent: node.to_string(),
-                        kind,
-                    });
+                    out.push(DependentInfo { id: dependent.clone(), depth: depth + 1, parent: node.to_string(), kind });
                     queue.push_back((dependent.as_str(), depth + 1));
                 }
             }
         }
-        out.sort_by_key(|d| {
-            (
-                d.depth,
-                self.nodes.get(&d.id).copied().unwrap_or(usize::MAX),
-            )
-        });
+        out.sort_by_key(|d| (d.depth, self.nodes.get(&d.id).copied().unwrap_or(usize::MAX)));
         out
     }
 }
@@ -128,12 +109,7 @@ fn with_version(id: &ComponentId, v: &str) -> String {
 /// The local scope's components (index.json), each with its model.
 fn scope_components(repo: &Repository) -> Result<Vec<ModelComponent>> {
     let mut out = Vec::new();
-    for item in repo
-        .read_index()?
-        .components
-        .iter()
-        .filter(|c| !c.is_symlink)
-    {
+    for item in repo.read_index()?.components.iter().filter(|c| !c.is_symlink) {
         let id = ComponentId::new(item.scope.clone().unwrap_or_default(), item.name.clone());
         if let Some(m) = ModelComponent::load(repo, &id)? {
             out.push(m);
@@ -183,21 +159,16 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
 
     // the workspace graph: each component's latest version, a workspace component by its current dependencies
     let status = crate::status::status(ws)?;
-    let ws_ids: HashMap<ComponentId, String> = bitmap
-        .entries
-        .iter()
-        .map(|e| (e.id(), e.version().to_string()))
-        .collect();
+    let ws_ids: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.version().to_string())).collect();
     let mut ws_graph = Graph::default();
-    let add_workspace_component =
-        |g: &mut Graph, st: &crate::status::ComponentStatus, ver: &str| -> Result<()> {
-            let from = with_version(&st.id, ver);
-            g.node(&from);
-            for (cid, v, kind) in workspace_deps(&repo, &remote, st, &ws_ids, ver)? {
-                g.edge(&from, &with_version(&cid, &v), kind);
-            }
-            Ok(())
-        };
+    let add_workspace_component = |g: &mut Graph, st: &crate::status::ComponentStatus, ver: &str| -> Result<()> {
+        let from = with_version(&st.id, ver);
+        g.node(&from);
+        for (cid, v, kind) in workspace_deps(&repo, &remote, st, &ws_ids, ver)? {
+            g.edge(&from, &with_version(&cid, &v), kind);
+        }
+        Ok(())
+    };
     for m in &models {
         let id = m.id();
         let Some(head) = m.head() else { continue };
@@ -206,11 +177,7 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
         if m.tag_of(&head).is_none() {
             continue;
         }
-        match status
-            .components
-            .iter()
-            .find(|s| s.id == id && ws_ids.get(&id).map(String::as_str) == Some(latest.as_str()))
-        {
+        match status.components.iter().find(|s| s.id == id && ws_ids.get(&id).map(String::as_str) == Some(latest.as_str())) {
             Some(st) => add_workspace_component(&mut ws_graph, st, &latest)?,
             None => {
                 if let Some(v) = Version::load(&repo, &head)? {
@@ -220,9 +187,7 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
         }
     }
     for st in &status.components {
-        let Some(ver) = ws_ids.get(&st.id) else {
-            continue;
-        };
+        let Some(ver) = ws_ids.get(&st.id) else { continue };
         add_workspace_component(&mut ws_graph, st, ver)?;
     }
 
@@ -230,11 +195,7 @@ pub fn dependents(ws: &Workspace, pattern: &str) -> Result<DependentsReport> {
     let scope_dependents = scope_graph.dependents_of(&scope_id);
     let ws_id = ws_graph.resolve(&wanted)?;
     let workspace_dependents = ws_graph.dependents_of(&ws_id);
-    Ok(DependentsReport {
-        id: ws_id,
-        scope_dependents,
-        workspace_dependents,
-    })
+    Ok(DependentsReport { id: ws_id, scope_dependents, workspace_dependents })
 }
 
 #[cfg(test)]
@@ -251,24 +212,10 @@ mod tests {
 
     #[test]
     fn dependents_are_found_through_incoming_edges_by_depth() {
-        let g = graph(&[
-            ("s/a@1", "s/b@1", "prod"),
-            ("s/b@1", "s/c@1", "dev"),
-            ("s/d@1", "s/c@1", "prod"),
-        ]);
+        let g = graph(&[("s/a@1", "s/b@1", "prod"), ("s/b@1", "s/c@1", "dev"), ("s/d@1", "s/c@1", "prod")]);
         let d = g.dependents_of("s/c@1");
-        let rows: Vec<(&str, usize, &str, &str)> = d
-            .iter()
-            .map(|d| (d.id.as_str(), d.depth, d.parent.as_str(), d.kind))
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("s/b@1", 1, "s/c@1", "dev"),
-                ("s/d@1", 1, "s/c@1", "prod"),
-                ("s/a@1", 2, "s/b@1", "prod")
-            ]
-        );
+        let rows: Vec<(&str, usize, &str, &str)> = d.iter().map(|d| (d.id.as_str(), d.depth, d.parent.as_str(), d.kind)).collect();
+        assert_eq!(rows, vec![("s/b@1", 1, "s/c@1", "dev"), ("s/d@1", 1, "s/c@1", "prod"), ("s/a@1", 2, "s/b@1", "prod")]);
     }
 
     #[test]
@@ -279,15 +226,9 @@ mod tests {
 
     #[test]
     fn an_id_without_a_version_resolves_to_its_highest_version() {
-        let g = graph(&[
-            ("s/a@1.0.0", "s/b@0.0.2", "prod"),
-            ("s/a@0.0.9", "s/b@0.0.10", "prod"),
-        ]);
+        let g = graph(&[("s/a@1.0.0", "s/b@0.0.2", "prod"), ("s/a@0.0.9", "s/b@0.0.10", "prod")]);
         assert_eq!(g.resolve("s/b").unwrap(), "s/b@0.0.10");
         assert_eq!(g.resolve("s/b@0.0.2").unwrap(), "s/b@0.0.2");
-        assert_eq!(
-            g.resolve("s/x").unwrap_err().to_string(),
-            "failed finding s/x in the graph"
-        );
+        assert_eq!(g.resolve("s/x").unwrap_err().to_string(), "failed finding s/x in the graph");
     }
 }

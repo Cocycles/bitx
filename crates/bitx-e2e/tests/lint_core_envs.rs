@@ -13,10 +13,7 @@ use common::*;
 fn on_env(env: &str) -> Helper {
     let h = Helper::new();
     h.populate(1);
-    h.write(
-        "comp1/index.js",
-        "module.exports = () => undefinedVariable;\n",
-    );
+    h.write("comp1/index.js", "module.exports = () => undefinedVariable;\n");
     h.bit(&format!("envs set comp1 {env}"));
     h
 }
@@ -25,14 +22,8 @@ fn on_env(env: &str) -> Helper {
 fn lint_json(h: &Helper) -> (Value, bool) {
     let r = h.run("lint --json");
     assert!(!r.out.contains("installed bit"), "{}", r.out);
-    let start = r
-        .out
-        .find('{')
-        .unwrap_or_else(|| panic!("no JSON:\n{}", r.out));
-    (
-        serde_json::from_str(&r.out[start..]).unwrap_or_else(|e| panic!("{e}\n{}", r.out)),
-        r.ok,
-    )
+    let start = r.out.find('{').unwrap_or_else(|| panic!("no JSON:\n{}", r.out));
+    (serde_json::from_str(&r.out[start..]).unwrap_or_else(|e| panic!("{e}\n{}", r.out)), r.ok)
 }
 
 fn assert_linted_with_error(env: &str) {
@@ -41,18 +32,9 @@ fn assert_linted_with_error(env: &str) {
     assert!(!ok, "a lint error fails the command: {out}");
     let results = out["lintResults"]["results"].as_array().unwrap();
     assert_eq!(results.len(), 1, "{out}");
-    assert_eq!(
-        results[0]["componentId"]["_legacy"]["name"], "comp1",
-        "{out}"
-    );
-    assert!(
-        out["lintResults"]["totalErrorCount"].as_u64().unwrap() >= 1,
-        "{out}"
-    );
-    assert!(
-        out["lintResults"]["errors"].as_array().unwrap().is_empty(),
-        "nothing unsupported: {out}"
-    );
+    assert_eq!(results[0]["componentId"]["_legacy"]["name"], "comp1", "{out}");
+    assert!(out["lintResults"]["totalErrorCount"].as_u64().unwrap() >= 1, "{out}");
+    assert!(out["lintResults"]["errors"].as_array().unwrap().is_empty(), "nothing unsupported: {out}");
 }
 
 #[test]
@@ -85,14 +67,8 @@ fn empty_env_has_no_linter_and_reports_nothing() {
     let h = on_env("teambit.harmony/empty-env");
     let (out, ok) = lint_json(&h);
     assert!(ok, "{out}");
-    assert!(
-        out["lintResults"]["results"].as_array().unwrap().is_empty(),
-        "{out}"
-    );
-    assert!(
-        out["lintResults"]["errors"].as_array().unwrap().is_empty(),
-        "{out}"
-    );
+    assert!(out["lintResults"]["results"].as_array().unwrap().is_empty(), "{out}");
+    assert!(out["lintResults"]["errors"].as_array().unwrap().is_empty(), "{out}");
     let text = h.bit("lint");
     assert!(!text.contains("installed bit"), "{text}");
 }
@@ -105,9 +81,7 @@ fn formats_an_mdx_env_component_with_the_react_envs_formatter() {
     assert!(!r.out.contains("installed bit"), "{}", r.out);
     assert!(!r.ok, "an unformatted file fails --check:\n{}", r.out);
     let out: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
-    let files = out["results"][0]["results"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{out}"));
+    let files = out["results"][0]["results"].as_array().unwrap_or_else(|| panic!("{out}"));
     assert!(files.iter().any(|f| f["hasIssues"] == true), "{out}");
     h.bit("format");
     assert_eq!(h.read("comp1/index.js"), "module.exports = () => 1;\n");

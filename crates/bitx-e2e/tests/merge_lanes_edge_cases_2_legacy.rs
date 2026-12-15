@@ -48,13 +48,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -63,13 +57,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -80,44 +68,30 @@ fn cat(h: &Helper, id: &str) -> Value {
 
 /// `getHead(id)`.
 fn head(h: &Helper, id: &str) -> String {
-    cat(h, id)["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no head for {id}"))
-        .to_string()
+    cat(h, id)["head"].as_str().unwrap_or_else(|| panic!("no head for {id}")).to_string()
 }
 
 /// `catLane(lane)`.
 fn cat_lane(h: &Helper, lane: &str) -> Value {
     let out = h.bit(&format!("cat-lane {lane}"));
-    serde_json::from_str(&out[out.find('{').unwrap()..])
-        .unwrap_or_else(|e| panic!("cat-lane {lane}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("cat-lane {lane}: {e}\n{out}"))
 }
 
 /// The lane entry of component `name` in `catLane(lane)`.
 fn lane_comp(h: &Helper, lane: &str, name: &str) -> Value {
     let l = cat_lane(h, lane);
-    l["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"]["name"] == name)
-        .cloned()
-        .unwrap_or_else(|| panic!("{name} not in lane {lane}: {l}"))
+    l["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == name).cloned().unwrap_or_else(|| panic!("{name} not in lane {lane}: {l}"))
 }
 
 /// `getHeadOfLane(lane, name)`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
-    lane_comp(h, lane, name)["head"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    lane_comp(h, lane, name)["head"].as_str().unwrap().to_string()
 }
 
 /// `catObject(hash, true)`.
 fn cat_object(h: &Helper, hash: &str) -> Value {
     let out = h.bit(&format!("cat-object {hash}"));
-    serde_json::from_str(&out[out.find('{').unwrap()..])
-        .unwrap_or_else(|e| panic!("cat-object {hash}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("cat-object {hash}: {e}\n{out}"))
 }
 
 fn len(v: &Value) -> usize {
@@ -143,9 +117,7 @@ fn populate_str(h: &Helper, n: usize, s: &str) {
 fn exists_exact(h: &Helper, relative: &str) -> bool {
     let p = h.path(relative);
     let name = p.file_name().unwrap().to_string_lossy().to_string();
-    fs::read_dir(p.parent().unwrap())
-        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy() == name))
-        .unwrap_or(false)
+    fs::read_dir(p.parent().unwrap()).map(|d| d.flatten().any(|e| e.file_name().to_string_lossy() == name)).unwrap_or(false)
 }
 
 /// Ids in a `status --json` section.
@@ -155,11 +127,7 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| {
-            e.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
-        })
+        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
         .collect()
 }
 
@@ -174,8 +142,7 @@ fn deps_data(h: &Helper, id: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .find(|c| c["id"] == DEP_RESOLVER)
-        .unwrap_or_else(|| panic!("no {DEP_RESOLVER} config in show {id}: {show}"))["data"]
-        ["dependencies"]
+        .unwrap_or_else(|| panic!("no {DEP_RESOLVER} config in show {id}: {show}"))["data"]["dependencies"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -242,19 +209,13 @@ fn add_policy(h: &Helper, policy: Value) {
     for (k, val) in policy.as_object().unwrap() {
         v[DEP_RESOLVER]["policy"][k] = val.clone();
     }
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `npm.addFakeNpmPackage(name, version)`: a package in node_modules, not installed.
 fn fake_package(h: &Helper, name: &str, version: &str) {
     h.write(&format!("node_modules/{name}/index.js"), "");
-    h.write(
-        &format!("node_modules/{name}/package.json"),
-        &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap(),
-    );
+    h.write(&format!("node_modules/{name}/package.json"), &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap());
 }
 
 // ---------------------------------------------------------------- naming conflict introduced during the merge
@@ -277,11 +238,7 @@ fn naming_conflict_introduced_during_the_merge() {
     let w = h.another_workspace("ws2", R);
     sw(&w, &format!("lane import {R}/lane-a"));
     sw(&w, &format!("lane merge {R}/lane-b -x"));
-    assert!(
-        w.path(&format!("{R}/comp1_1")).is_dir(),
-        "{}",
-        w.read(".bitmap")
-    );
+    assert!(w.path(&format!("{R}/comp1_1")).is_dir(), "{}", w.read(".bitmap"));
 }
 
 // ---------------------------------------------------------------- squash to main, then main to a lane forked from it
@@ -335,12 +292,7 @@ fn upper_to_lower_rename_merging() {
     let w = h.another_workspace("ws2", R);
     sw(&w, &format!("lane import {R}/lane-a -x"));
     sw(&w, &format!("lane merge {R}/lane-b -x"));
-    assert!(
-        exists_exact(&w, &format!("{R}/comp1/foo.js")),
-        "{:?}",
-        fs::read_dir(w.path(&format!("{R}/comp1")))
-            .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
-    );
+    assert!(exists_exact(&w, &format!("{R}/comp1/foo.js")), "{:?}", fs::read_dir(w.path(&format!("{R}/comp1"))).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
 }
 
 /// merge lanes - edge cases (part 2) › renaming files from uppercase to lowercase › switching › should remove the file
@@ -350,12 +302,7 @@ fn upper_to_lower_rename_switching() {
     let (h, after_export) = upper_to_lower();
     restore(&h, &after_export);
     sw(&h, "switch lane-a -x");
-    assert!(
-        exists_exact(&h, "comp1/Foo.js"),
-        "{:?}",
-        fs::read_dir(h.path("comp1"))
-            .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
-    );
+    assert!(exists_exact(&h, "comp1/Foo.js"), "{:?}", fs::read_dir(h.path("comp1")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
 }
 
 // ---------------------------------------------------------------- main ahead: a snap of an existing tag in .bitmap
@@ -384,14 +331,7 @@ fn main_ahead_snap_of_a_tag_status_and_deps() {
     let h = main_ahead_snap_of_a_tag();
     assert_eq!(section(&h, "modifiedComponents").len(), 0, "{}", h.status());
     let deps = deps_data(&h, "comp1");
-    let comp2 = deps
-        .iter()
-        .find(|d| {
-            d["id"]
-                .as_str()
-                .is_some_and(|i| i.starts_with(&format!("{R}/comp2")))
-        })
-        .unwrap_or_else(|| panic!("{deps:?}"));
+    let comp2 = deps.iter().find(|d| d["id"].as_str().is_some_and(|i| i.starts_with(&format!("{R}/comp2")))).unwrap_or_else(|| panic!("{deps:?}"));
     assert_eq!(comp2["id"], format!("{R}/comp2@0.0.2").as_str(), "{deps:?}");
 }
 
@@ -402,26 +342,10 @@ fn main_ahead_snap_of_a_tag_snapping_the_dependent() {
     let h = main_ahead_snap_of_a_tag();
     h.bit("snap comp1");
     let comp1 = cat(&h, &format!("{R}/comp1@latest"));
-    assert_eq!(
-        comp1["dependencies"][0]["id"]["version"], "0.0.2",
-        "{comp1}"
-    );
-    assert_eq!(
-        comp1["flattenedDependencies"][0]["version"], "0.0.2",
-        "{comp1}"
-    );
-    let dr = comp1["extensions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == DEP_RESOLVER)
-        .unwrap_or_else(|| panic!("{comp1}"));
-    let dep = dr["data"]["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["id"].as_str().is_some_and(|i| i.contains("comp2")))
-        .unwrap_or_else(|| panic!("{dr}"));
+    assert_eq!(comp1["dependencies"][0]["id"]["version"], "0.0.2", "{comp1}");
+    assert_eq!(comp1["flattenedDependencies"][0]["version"], "0.0.2", "{comp1}");
+    let dr = comp1["extensions"].as_array().unwrap().iter().find(|e| e["name"] == DEP_RESOLVER).unwrap_or_else(|| panic!("{comp1}"));
+    let dep = dr["data"]["dependencies"].as_array().unwrap().iter().find(|d| d["id"].as_str().is_some_and(|i| i.contains("comp2"))).unwrap_or_else(|| panic!("{dr}"));
     assert_eq!(dep["version"], "0.0.2", "{dep}");
 }
 
@@ -444,10 +368,7 @@ fn file_in_local_and_other_but_not_in_base() {
     h.write("comp1/foo.js", "on-main");
     h.bit("tag");
     sw(&h, "export");
-    sw(
-        &h,
-        &format!("lane merge {R}/dev -x --no-squash --auto-merge-resolve=manual"),
-    );
+    sw(&h, &format!("lane merge {R}/dev -x --no-squash --auto-merge-resolve=manual"));
     let foo = h.read("comp1/foo.js");
     assert!(foo.contains("<<<<<<<"), "{foo}");
 }
@@ -476,10 +397,7 @@ fn merged_component_was_a_package_before() {
     let comp2_pkg = format!("@{R}/comp2");
     restore(&h, &lane_a_ws);
     fake_package(&h, &comp2_pkg, "0.0.1");
-    add_policy(
-        &h,
-        json!({ "dependencies": { comp2_pkg.clone(): "0.0.1" } }),
-    );
+    add_policy(&h, json!({ "dependencies": { comp2_pkg.clone(): "0.0.1" } }));
 
     sw(&h, &format!("lane merge {R}/lane-b -x"));
     let policy = workspace_jsonc(&h)[DEP_RESOLVER]["policy"].clone();
@@ -517,20 +435,11 @@ fn lane_merge_move() {
     assert_eq!(h.json("lane list")["currentLane"], "new-lane");
     let lane = cat_lane(&h, "new-lane");
     assert_eq!(len(&lane["components"]), 3, "{lane}");
-    assert_eq!(
-        lane_comp(&h, "new-lane", "comp1")["head"],
-        new_snap_comp1.as_str()
-    );
-    assert_eq!(
-        lane_comp(&h, "new-lane", "comp2")["head"],
-        snap_comp2.as_str()
-    );
+    assert_eq!(lane_comp(&h, "new-lane", "comp1")["head"], new_snap_comp1.as_str());
+    assert_eq!(lane_comp(&h, "new-lane", "comp2")["head"], snap_comp2.as_str());
     assert!(h.read("comp1/index.js").contains("fixed-conflicts"));
     assert!(h.read("comp2/index.js").contains("fixed-conflicts"));
-    assert_eq!(
-        lane_comp(&h, "dev", "comp1")["head"],
-        old_snap_comp1.as_str()
-    );
+    assert_eq!(lane_comp(&h, "dev", "comp1")["head"], old_snap_comp1.as_str());
 }
 
 // ---------------------------------------------------------------- --no-snap vs --no-auto-snap
@@ -556,12 +465,7 @@ fn no_snap_vs_no_auto_snap() -> NoSnap {
     sw(&h, "export");
     sw(&h, "switch lane-a -x");
     let before_merge = snapshot(&h, "before-merge");
-    NoSnap {
-        h,
-        before_merge,
-        snap_lane_a,
-        snap_lane_b,
-    }
+    NoSnap { h, before_merge, snap_lane_a, snap_lane_b }
 }
 
 /// merge lanes - edge cases (part 2) › --no-snap vs --no-auto-snap › with --no-auto-snap › should update current lane
@@ -648,13 +552,7 @@ fn detach_head() -> Detached {
     sw(&h, "export");
     sw(&h, "switch main -x");
     sw(&h, &format!("lane merge {R}/dev --detach-head -x"));
-    Detached {
-        h,
-        common_snap,
-        head_on_main,
-        first_snap_on_lane,
-        head_on_lane,
-    }
+    Detached { h, common_snap, head_on_main, first_snap_on_lane, head_on_lane }
 }
 
 /// merge lanes - edge cases (part 2) › merge with --detach-head › should not change the head
@@ -671,11 +569,7 @@ fn detach_head_keeps_the_head() {
 fn detach_head_saves_the_detached_head() {
     let d = detach_head();
     let comp = cat(&d.h, "comp1");
-    assert_eq!(
-        comp["detachedHeads"]["current"],
-        d.head_on_lane.as_str(),
-        "{comp}"
-    );
+    assert_eq!(comp["detachedHeads"]["current"], d.head_on_lane.as_str(), "{comp}");
 }
 
 /// merge lanes - edge cases (part 2) › merge with --detach-head › should continue the history from the common snap,
@@ -694,9 +588,5 @@ fn detach_head_continues_from_the_common_snap() {
 fn detach_head_squashes() {
     let d = detach_head();
     let v = cat_object(&d.h, &d.head_on_lane);
-    assert_eq!(
-        v["squashed"]["previousParents"][0],
-        d.first_snap_on_lane.as_str(),
-        "{v}"
-    );
+    assert_eq!(v["squashed"]["previousParents"][0], d.first_snap_on_lane.as_str(), "{v}");
 }

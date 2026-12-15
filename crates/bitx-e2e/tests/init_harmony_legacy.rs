@@ -62,30 +62,14 @@ fn git_scope_objects_deleted() -> Helper {
             h.remove(p);
         }
     }
-    assert!(Command::new("git")
-        .current_dir(&h.ws)
-        .args(["init", "-q"])
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new("git").current_dir(&h.ws).args(["init", "-q"]).status().unwrap().success());
     h.bit(&format!("init --bitmap --default-scope {R}"));
     // (a new workspace.jsonc: the case's workspace ignores the default env's uninstalled packages again)
     h.disable_missing_manually_configured_packages_issue();
     // the remote (h.remote writes .bit/scope.json; here the scope is .git/bit)
     let dir = h.root.join(R);
     fs::create_dir_all(&dir).unwrap();
-    assert!(Command::new(bin())
-        .current_dir(&dir)
-        .args(["init", "--bare", R])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local")
-        )
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new(bin()).current_dir(&dir).args(["init", "--bare", R]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).status().unwrap().success());
     let p = h.path(".git/bit/scope.json");
     let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     v["remotes"][R] = Value::String(format!("file://{}", dir.display()));
@@ -93,10 +77,7 @@ fn git_scope_objects_deleted() -> Helper {
     comp1(&h);
     h.bit("tag");
     h.bit("export");
-    assert!(
-        h.path(".git/bit/objects").is_dir(),
-        "the scope is in .git/bit"
-    );
+    assert!(h.path(".git/bit/objects").is_dir(), "the scope is in .git/bit");
     h.remove(".git/bit/objects");
     h
 }
@@ -156,11 +137,7 @@ fn init_with_an_invalid_default_scope_fails() {
     let h = Helper::new();
     for e in fs::read_dir(&h.ws).unwrap().flatten() {
         let p = e.path();
-        if p.is_dir() {
-            fs::remove_dir_all(p).unwrap()
-        } else {
-            fs::remove_file(p).unwrap()
-        }
+        if p.is_dir() { fs::remove_dir_all(p).unwrap() } else { fs::remove_file(p).unwrap() }
     }
     h.fails("init --bitmap --default-scope my.invalid.scope");
     assert!(!h.path("workspace.jsonc").exists());

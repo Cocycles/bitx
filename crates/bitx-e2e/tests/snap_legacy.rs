@@ -33,13 +33,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -48,13 +42,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -73,36 +61,22 @@ fn model(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`.
 fn head(h: &Helper, id: &str) -> String {
     let m = model(h, id);
-    m["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {m}"))
-        .to_string()
+    m["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {m}")).to_string()
 }
 
 /// `catComponent(id@version)`: the Version object (`latest` = the head).
 fn version_obj(h: &Helper, id: &str, version: &str) -> Value {
     let m = model(h, id);
     let hash = if version == "latest" {
-        m["head"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no head: {m}"))
-            .to_string()
+        m["head"].as_str().unwrap_or_else(|| panic!("no head: {m}")).to_string()
     } else {
-        m["versions"][version]
-            .as_str()
-            .unwrap_or_else(|| panic!("{id}@{version} not in {m}"))
-            .to_string()
+        m["versions"][version].as_str().unwrap_or_else(|| panic!("{id}@{version} not in {m}")).to_string()
     };
     raw_json(h, &format!("cat-object {hash}"))
 }
 
 fn parents(v: &Value) -> Vec<String> {
-    v["parents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.as_str().map(String::from))
-        .collect()
+    v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()
 }
 
 fn len(v: &Value) -> usize {
@@ -112,10 +86,7 @@ fn len(v: &Value) -> usize {
 /// The `.bitmap` version of `key`, and its scope.
 fn bm(h: &Helper, key: &str) -> (String, String) {
     let b = h.bitmap();
-    (
-        b[key]["version"].as_str().unwrap_or_default().to_string(),
-        b[key]["scope"].as_str().unwrap_or_default().to_string(),
-    )
+    (b[key]["version"].as_str().unwrap_or_default().to_string(), b[key]["scope"].as_str().unwrap_or_default().to_string())
 }
 
 /// `bitMap.expectToHaveId(key, version, scope)`.
@@ -128,10 +99,7 @@ fn expect_bitmap_id(h: &Helper, key: &str, version: &str, scope: &str) {
 /// `.bit/refs/remotes/<remote>/main`: the remote head recorded for `name`.
 fn remote_ref_head(h: &Helper, remote: &str, name: &str) -> Option<String> {
     let p = h.path(&format!(".bit/refs/remotes/{remote}/main"));
-    let refs: Value = serde_json::from_str(
-        &fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
-    )
-    .unwrap();
+    let refs: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap();
     refs.as_array()
         .into_iter()
         .flatten()
@@ -144,14 +112,8 @@ fn assert_status_clean(h: &Helper, exclude: &[&str]) {
     let s = h.status();
     for (k, v) in s.as_object().unwrap() {
         // (changedComponents / modifiedDetails: bitx's breakdown of modifiedComponents, not legacy fields)
-        let derived = matches!(k.as_str(), "changedComponents" | "modifiedDetails")
-            && exclude.contains(&"modifiedComponents");
-        if derived
-            || exclude.contains(&k.as_str())
-            || k == "componentsWithIssues"
-            || k == "currentLaneId"
-            || k == "forkedLaneId"
-        {
+        let derived = matches!(k.as_str(), "changedComponents" | "modifiedDetails") && exclude.contains(&"modifiedComponents");
+        if derived || exclude.contains(&k.as_str()) || k == "componentsWithIssues" || k == "currentLaneId" || k == "forkedLaneId" {
             continue;
         }
         if v.is_array() {
@@ -166,20 +128,13 @@ fn staged_ids(h: &Helper, scope: &str) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|s| {
-            s["id"]
-                .as_str()
-                .map(|id| id.trim_start_matches(&format!("{scope}/")).to_string())
-        })
+        .filter_map(|s| s["id"].as_str().map(|id| id.trim_start_matches(&format!("{scope}/")).to_string()))
         .collect()
 }
 
 /// `populateComponents(1, _, suffix)` on an existing comp1.
 fn rewrite_comp1(h: &Helper, suffix: &str) {
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = () => 'comp1{suffix}';"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{suffix}';"));
 }
 
 fn is_hash(s: &str) -> bool {
@@ -202,10 +157,7 @@ fn snap_before_tag() {
     let h = snapped_bar_foo();
     let head = head(&h, "bar/foo");
     assert!(is_hash(&head), "{head}");
-    let local = h.listed("my-scope/bar/foo")["localVersion"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let local = h.listed("my-scope/bar/foo")["localVersion"].as_str().unwrap().to_string();
     assert_eq!(local, head);
     assert_eq!(bm(&h, "bar/foo").0, head, "{}", h.bitmap());
     let staged = h.status()["stagedComponents"].clone();
@@ -253,14 +205,9 @@ fn snapped_with_deps() -> Helper {
 fn snapped_dependencies_are_saved_with_snaps() {
     let h = snapped_with_deps();
     let v = version_obj(&h, "comp1", "latest");
-    let deps = v["dependencies"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{v}"));
+    let deps = v["dependencies"].as_array().unwrap_or_else(|| panic!("{v}"));
     assert_eq!(deps.len(), 1, "{v}");
-    assert!(
-        is_hash(deps[0]["id"]["version"].as_str().unwrap_or_default()),
-        "{v}"
-    );
+    assert!(is_hash(deps[0]["id"]["version"].as_str().unwrap_or_default()), "{v}");
     assert_eq!(len(&h.status()["snappedComponents"]), 3);
 }
 
@@ -303,11 +250,7 @@ fn reset_head_of_a_snap() {
     h.bit("reset bar/foo --head");
     let m = model(&h, "bar/foo");
     assert_eq!(m["head"], first.as_str(), "{m}");
-    assert_eq!(
-        m["state"]["versions"].as_object().map(|o| o.len()),
-        Some(1),
-        "{m}"
-    );
+    assert_eq!(m["state"]["versions"].as_object().map(|o| o.len()), Some(1), "{m}");
 }
 
 // ---------------------------------------------------------------- local and remote do not have the same head
@@ -331,12 +274,7 @@ fn two_exported_snaps() -> Diverge {
     h.bit("snap bar/foo");
     let second = head(&h, "bar/foo");
     h.bit("export");
-    Diverge {
-        h,
-        after_first,
-        first,
-        second,
-    }
+    Diverge { h, after_first, first, second }
 }
 
 /// bit snap command › local and remote do not have the same head › when the local is behind the remote › import
@@ -348,18 +286,12 @@ fn behind_import_objects() {
     let h = &d.h;
     restore(h, &d.after_first);
     h.bit(&format!("import {R}/bar/foo --objects"));
-    assert_eq!(
-        remote_ref_head(h, R, "bar/foo").as_deref(),
-        Some(d.second.as_str())
-    );
+    assert_eq!(remote_ref_head(h, R, "bar/foo").as_deref(), Some(d.second.as_str()));
     expect_bitmap_id(h, "bar/foo", &d.first, R);
     let s = h.status();
     assert_eq!(len(&s["outdatedComponents"]), 1, "{s}");
     let text = s["outdatedComponents"].to_string();
-    assert!(
-        text.contains(&d.first) || text.contains(&d.second),
-        "the outdated entry names the versions: {s}"
-    );
+    assert!(text.contains(&d.first) || text.contains(&d.second), "the outdated entry names the versions: {s}");
 }
 
 /// bit snap command › local and remote do not have the same head › when the local is behind the remote › import
@@ -371,10 +303,7 @@ fn behind_import_and_merge() {
     let h = &d.h;
     restore(h, &d.after_first);
     h.bit(&format!("import {R}/bar/foo"));
-    assert_eq!(
-        remote_ref_head(h, R, "bar/foo").as_deref(),
-        Some(d.second.as_str())
-    );
+    assert_eq!(remote_ref_head(h, R, "bar/foo").as_deref(), Some(d.second.as_str()));
     expect_bitmap_id(h, "bar/foo", &d.second, R);
     assert_status_clean(h, &["snappedComponents"]);
 }
@@ -393,11 +322,7 @@ fn diverged() -> Diverged {
     d.h.bit("snap");
     let local_head = head(&d.h, "bar/foo");
     let local = snapshot(&d.h, "local");
-    Diverged {
-        d,
-        local_head,
-        local,
-    }
+    Diverged { d, local_head, local }
 }
 
 /// `diverged` + `import --objects`.
@@ -417,10 +342,7 @@ fn diverged_export_is_refused() {
     // the remote keeps its head
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/bar/foo --objects"));
-    assert_eq!(
-        remote_ref_head(&b, R, "bar/foo").as_deref(),
-        Some(x.d.second.as_str())
-    );
+    assert_eq!(remote_ref_head(&b, R, "bar/foo").as_deref(), Some(x.d.second.as_str()));
 }
 
 /// bit snap command › local and remote do not have the same head › when the local is diverged from the remote ›
@@ -431,18 +353,10 @@ fn diverged_import_objects() {
     let x = diverged_with_objects();
     let h = &x.d.h;
     assert_eq!(head(h, "bar/foo"), x.local_head);
-    assert_eq!(
-        remote_ref_head(h, R, "bar/foo").as_deref(),
-        Some(x.d.second.as_str())
-    );
+    assert_eq!(remote_ref_head(h, R, "bar/foo").as_deref(), Some(x.d.second.as_str()));
     let s = h.status();
     assert_eq!(len(&s["mergePendingComponents"]), 1, "{s}");
-    for key in [
-        "outdatedComponents",
-        "newComponents",
-        "modifiedComponents",
-        "invalidComponents",
-    ] {
+    for key in ["outdatedComponents", "newComponents", "modifiedComponents", "invalidComponents"] {
         assert_eq!(len(&s[key]), 0, "{key}: {s}");
     }
 }
@@ -472,10 +386,7 @@ fn merge_ours_snaps() {
     let last = version_obj(h, &format!("{R}/bar/foo"), "latest");
     let p = parents(&last);
     assert_eq!(p.len(), 2, "{last}");
-    assert!(
-        p.contains(&x.d.second) && p.contains(&x.local_head),
-        "{last}"
-    );
+    assert!(p.contains(&x.d.second) && p.contains(&x.local_head), "{last}");
     let msg = last["log"]["message"].as_str().unwrap_or_default();
     assert!(msg.contains(&format!("merge {R}/main")), "{msg}");
     let head = head(h, "bar/foo");
@@ -510,12 +421,7 @@ fn merge_ours_no_snap_then_resolve() {
     h.bit("merge bar/foo --auto-merge-resolve ours --no-snap");
     h.bit("merge bar/foo --resolve");
     let s = h.status();
-    for key in [
-        "componentsDuringMergeState",
-        "modifiedComponents",
-        "outdatedComponents",
-        "mergePendingComponents",
-    ] {
+    for key in ["componentsDuringMergeState", "modifiedComponents", "outdatedComponents", "mergePendingComponents"] {
         assert_eq!(len(&s[key]), 0, "{key}: {s}");
     }
     assert_eq!(len(&s["stagedComponents"]), 1, "{s}");
@@ -537,10 +443,7 @@ fn merge_theirs() {
     let last = version_obj(h, &format!("{R}/bar/foo"), "latest");
     let p = parents(&last);
     assert_eq!(p.len(), 2, "{last}");
-    assert!(
-        p.contains(&x.d.second) && p.contains(&x.local_head),
-        "{last}"
-    );
+    assert!(p.contains(&x.d.second) && p.contains(&x.local_head), "{last}");
     let msg = last["log"]["message"].as_str().unwrap_or_default();
     assert!(msg.contains(&format!("merge {R}/main")), "{msg}");
     let head = head(h, "bar/foo");
@@ -564,17 +467,11 @@ fn merge_manual_leaves_conflicts() {
     let (x, _) = manual_conflict();
     let h = &x.d.h;
     let content = h.read("bar/foo.js");
-    assert!(
-        content.contains(&format!("<<<<<<< {} (current)", x.local_head)),
-        "{content}"
-    );
+    assert!(content.contains(&format!("<<<<<<< {} (current)", x.local_head)), "{content}");
     assert!(content.contains(FOO_V3), "{content}");
     assert!(content.contains("======="), "{content}");
     assert!(content.contains(FOO_V2), "{content}");
-    assert!(
-        content.contains(&format!(">>>>>>> {} (incoming)", x.d.second)),
-        "{content}"
-    );
+    assert!(content.contains(&format!(">>>>>>> {} (incoming)", x.d.second)), "{content}");
     expect_bitmap_id(h, "bar/foo", &x.local_head, R);
     assert_eq!(head(h, "bar/foo"), x.local_head);
     let s = h.status();
@@ -590,10 +487,7 @@ fn assert_two_parents(x: &Diverged) {
     let last = version_obj(&x.d.h, &format!("{R}/bar/foo"), "latest");
     let p = parents(&last);
     assert_eq!(p.len(), 2, "{last}");
-    assert!(
-        p.contains(&x.d.second) && p.contains(&x.local_head),
-        "{last}"
-    );
+    assert!(p.contains(&x.d.second) && p.contains(&x.local_head), "{last}");
 }
 
 /// bit snap command › … merge=manual › tagging or snapping the component › should allow tagging the component
@@ -665,12 +559,7 @@ fn merge_manual_then_resolve() {
     h.write("bar/foo.js", FOO_V3);
     h.bit("merge bar/foo --resolve");
     let s = h.status();
-    for key in [
-        "componentsDuringMergeState",
-        "modifiedComponents",
-        "outdatedComponents",
-        "mergePendingComponents",
-    ] {
+    for key in ["componentsDuringMergeState", "modifiedComponents", "outdatedComponents", "mergePendingComponents"] {
         assert_eq!(len(&s[key]), 0, "{key}: {s}");
     }
     assert_eq!(len(&s["stagedComponents"]), 1, "{s}");
@@ -688,11 +577,7 @@ fn merge_manual_then_abort() {
     h.bit("merge bar/foo --abort");
     let s = h.status();
     assert_eq!(len(&s["mergePendingComponents"]), 1, "{s}");
-    for key in [
-        "componentsDuringMergeState",
-        "modifiedComponents",
-        "outdatedComponents",
-    ] {
+    for key in ["componentsDuringMergeState", "modifiedComponents", "outdatedComponents"] {
         assert_eq!(len(&s[key]), 0, "{key}: {s}");
     }
     assert_eq!(len(&s["stagedComponents"]), 1, "{s}");
@@ -744,22 +629,14 @@ fn auto_snapped() -> (Helper, String) {
     let h = snapped_with_deps();
     h.write("comp3/index.js", COMP3_V2);
     let s = h.status();
-    assert_eq!(
-        len(&s["autoTagPendingComponents"]),
-        2,
-        "components pending auto-tag: {s}"
-    );
+    assert_eq!(len(&s["autoTagPendingComponents"]), 2, "components pending auto-tag: {s}");
     h.bit("snap comp3");
     let comp3 = head(&h, "comp3");
     (h, comp3)
 }
 
 fn flattened_has(v: &Value, name: &str, scope: &str, version: &str) -> bool {
-    v["flattenedDependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|d| d["name"] == name && d["scope"] == scope && d["version"] == version)
+    v["flattenedDependencies"].as_array().into_iter().flatten().any(|d| d["name"] == name && d["scope"] == scope && d["version"] == version)
 }
 
 /// bit snap command › auto snap › should auto snap the dependencies and the nested dependencies; should update the
@@ -770,21 +647,13 @@ fn auto_snap_updates_dependents() {
     let (h, comp3) = auto_snapped();
     let comp2 = version_obj(&h, "comp2", "latest");
     assert_eq!(comp2["dependencies"][0]["id"]["name"], "comp3", "{comp2}");
-    assert_eq!(
-        comp2["dependencies"][0]["id"]["version"],
-        comp3.as_str(),
-        "{comp2}"
-    );
+    assert_eq!(comp2["dependencies"][0]["id"]["version"], comp3.as_str(), "{comp2}");
     assert!(flattened_has(&comp2, "comp3", R, &comp3), "{comp2}");
 
     let comp1 = version_obj(&h, "comp1", "latest");
     let comp2_head = head(&h, "comp2");
     assert_eq!(comp1["dependencies"][0]["id"]["name"], "comp2", "{comp1}");
-    assert_eq!(
-        comp1["dependencies"][0]["id"]["version"],
-        comp2_head.as_str(),
-        "{comp1}"
-    );
+    assert_eq!(comp1["dependencies"][0]["id"]["version"], comp2_head.as_str(), "{comp1}");
     assert!(flattened_has(&comp1, "comp3", R, &comp3), "{comp1}");
     assert!(flattened_has(&comp1, "comp2", R, &comp2_head), "{comp1}");
 
@@ -803,30 +672,13 @@ fn auto_snap_imported_elsewhere_uses_the_new_versions() {
     h.bit("export");
     let b = h.another_workspace("ws2", "my-scope");
     b.bit(&format!("import {R}/*"));
-    let dir = b.bitmap()["comp1"]["rootDir"]
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| panic!("{}", b.bitmap()));
+    let dir = b.bitmap()["comp1"]["rootDir"].as_str().map(String::from).unwrap_or_else(|| panic!("{}", b.bitmap()));
     // legacy's e2e workspaces are `bit init --no-package-json`: no `"type": "module"` package.json at the root
     let _ = fs::remove_file(b.path("package.json"));
-    b.write(
-        "app.cjs",
-        &format!("const comp1 = require('./{dir}');\nconsole.log(comp1())"),
-    );
-    let out = Command::new("node")
-        .arg("app.cjs")
-        .current_dir(&b.ws)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "node app.js: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "comp1 and comp2 and comp3 v2"
-    );
+    b.write("app.cjs", &format!("const comp1 = require('./{dir}');\nconsole.log(comp1())"));
+    let out = Command::new("node").arg("app.cjs").current_dir(&b.ws).output().unwrap();
+    assert!(out.status.success(), "node app.js: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "comp1 and comp2 and comp3 v2");
 }
 
 // ---------------------------------------------------------------- tag after tag
@@ -844,15 +696,9 @@ fn import_fetches_only_the_latest_version() {
     let b = h.another_workspace("ws2", "my-scope");
     b.bit(&format!("import {R}/comp1"));
     let m = model(&b, &format!("{R}/comp1"));
-    let first = m["versions"]["0.0.1"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{m}"))
-        .to_string();
+    let first = m["versions"]["0.0.1"].as_str().unwrap_or_else(|| panic!("{m}")).to_string();
     b.fails(&format!("cat-object {first}"));
-    let latest = m["versions"]["0.0.2"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{m}"))
-        .to_string();
+    let latest = m["versions"]["0.0.2"].as_str().unwrap_or_else(|| panic!("{m}")).to_string();
     b.bit(&format!("cat-object {latest}"));
 }
 
@@ -880,10 +726,7 @@ fn merge_tags() -> MergeTags {
     // legacy's `bit import` (no ids: fetch the objects of the workspace's components); see
     // `import_without_ids_fetches_objects` for the plain form
     h.bit(&format!("import {R}/comp1 --objects"));
-    MergeTags {
-        h,
-        head_before_diverge,
-    }
+    MergeTags { h, head_before_diverge }
 }
 
 /// bit snap command › merge tags › should prevent exporting the component (and not delete versions); bit status
@@ -893,10 +736,7 @@ fn merge_tags_export_is_refused() {
     let m = merge_tags();
     let h = &m.h;
     h.fails("export");
-    let first = model(h, "comp1")["versions"]["0.0.1"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let first = model(h, "comp1")["versions"]["0.0.1"].as_str().unwrap().to_string();
     h.bit(&format!("cat-object {first}"));
     let s = h.status();
     assert_eq!(len(&s["mergePendingComponents"]), 1, "{s}");
@@ -962,11 +802,7 @@ fn snap_unmodified_after_delete() {
         .map(|e| e["config"]["removed"] == true)
         .unwrap_or(false);
     assert!(removed, "the snap records the removal: {v}");
-    assert!(
-        !h.bitmap().as_object().unwrap().contains_key("comp1"),
-        "{}",
-        h.bitmap()
-    );
+    assert!(!h.bitmap().as_object().unwrap().contains_key("comp1"), "{}", h.bitmap());
 }
 
 /// bit snap command › merge tags (setup step `importAllComponents()`: `bit import` with no ids fetches the objects of
@@ -984,13 +820,6 @@ fn import_without_ids_fetches_objects() {
     let latest = head(&h, "comp1");
     restore(&h, &first);
     h.bit("import");
-    assert_eq!(
-        remote_ref_head(&h, R, "comp1").as_deref(),
-        Some(latest.as_str())
-    );
-    assert_eq!(
-        h.read("comp1/index.js"),
-        "module.exports = () => 'comp1';",
-        "objects only: the files are kept"
-    );
+    assert_eq!(remote_ref_head(&h, R, "comp1").as_deref(), Some(latest.as_str()));
+    assert_eq!(h.read("comp1/index.js"), "module.exports = () => 'comp1';", "objects only: the files are kept");
 }

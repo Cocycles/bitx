@@ -21,21 +21,8 @@ use std::sync::{Arc, Mutex};
 const SCOPE: &str = "acme.shop";
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "dev")
-        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
-        .env("GIT_COMMITTER_NAME", "dev")
-        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -52,10 +39,7 @@ enum Put {
 fn http(base: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> (u16, String) {
     let addr = base.trim_start_matches("http://");
     let mut s = TcpStream::connect(addr).unwrap();
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n",
-        body.len()
-    );
+    let mut req = format!("POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-length: {}\r\nconnection: close\r\n", body.len());
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -65,49 +49,20 @@ fn http(base: &str, path: &str, headers: &[(&str, String)], body: &[u8]) -> (u16
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     let text = String::from_utf8_lossy(&out).to_string();
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
 }
 
 /// Store an upload (bit.cloud's exporter tar: `<scope>/<hash>` entries) in the scope server at `backend`, as a scope
 /// takes an export: put, validate, persist.
 fn store(backend: &str, tar: &[u8]) {
-    let id = format!(
-        "{}-hub",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-    );
-    let (code, text) = http(
-        backend,
-        "/api/scope/put",
-        &[("push-options", json!({ "clientId": id }).to_string())],
-        tar,
-    );
+    let id = format!("{}-hub", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let (code, text) = http(backend, "/api/scope/put", &[("push-options", json!({ "clientId": id }).to_string())], tar);
     assert_eq!(code, 200, "put: {text}");
-    for (name, options) in [
-        (
-            "ExportValidate",
-            json!({ "clientId": id, "isResumingExport": true }),
-        ),
-        ("ExportPersist", json!({ "clientId": id })),
-    ] {
+    for (name, options) in [("ExportValidate", json!({ "clientId": id, "isResumingExport": true })), ("ExportPersist", json!({ "clientId": id }))] {
         let body = json!({ "name": name, "options": options }).to_string();
-        let (code, text) = http(
-            backend,
-            "/api/scope/action",
-            &[("content-type", "application/json".into())],
-            body.as_bytes(),
-        );
+        let (code, text) = http(backend, "/api/scope/action", &[("content-type", "application/json".into())], body.as_bytes());
         assert_eq!(code, 200, "{name}: {text}");
     }
 }
@@ -133,17 +88,8 @@ impl Hub {
     fn start(backend: &str, dir: &Path) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let (puts, modes, last) = (
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Mutex::new(VecDeque::from([Put::Store]))),
-            Arc::new(Mutex::new(None)),
-        );
-        let (p, m, l, be) = (
-            puts.clone(),
-            modes.clone(),
-            last.clone(),
-            backend.to_string(),
-        );
+        let (puts, modes, last) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(VecDeque::from([Put::Store]))), Arc::new(Mutex::new(None)));
+        let (p, m, l, be) = (puts.clone(), modes.clone(), last.clone(), backend.to_string());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -163,46 +109,24 @@ impl Hub {
                 }
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
-                let path = first
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_string();
+                let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
                 let text = String::from_utf8_lossy(&body).to_string();
                 let resp = if path.starts_with("/exporter/api/put") {
                     let mode = {
                         let mut q = m.lock().unwrap();
-                        if q.len() > 1 {
-                            q.pop_front().unwrap()
-                        } else {
-                            *q.front().unwrap()
-                        }
+                        if q.len() > 1 { q.pop_front().unwrap() } else { *q.front().unwrap() }
                     };
                     p.lock().unwrap().push(mode);
                     *l.lock().unwrap() = Some(body.clone());
                     match mode {
                         Put::Store => {
                             store(&be, &body);
-                            format!(
-                                "{}\n",
-                                json!({ "end": true, "data": { "successIds": [], "metadata": { "jobs": [] } } })
-                            )
+                            format!("{}\n", json!({ "end": true, "data": { "successIds": [], "metadata": { "jobs": [] } } }))
                         }
-                        Put::Busy => format!(
-                            "{}\n",
-                            busy_answer(&format!(
-                                "{}-77",
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_millis()
-                                    - 40_000
-                            ))
-                        ),
+                        Put::Busy => format!("{}\n", busy_answer(&format!("{}-77", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() - 40_000))),
                     }
                 } else if path == "/graphql" && text.contains("getScope") {
-                    json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": be } } } })
-                        .to_string()
+                    json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": be } } } }).to_string()
                 } else {
                     json!({ "data": null }).to_string()
                 };
@@ -210,14 +134,7 @@ impl Hub {
                 let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
-        Hub {
-            url,
-            puts,
-            modes,
-            last,
-            backend: backend.to_string(),
-            dir: dir.to_path_buf(),
-        }
+        Hub { url, puts, modes, last, backend: backend.to_string(), dir: dir.to_path_buf() }
     }
 
     /// The exporter's answers from now on (the last one repeats).
@@ -239,51 +156,17 @@ impl Hub {
 /// `bitx <args>` as a CI job against the stub: no token or CI identity of the machine's, `env` on top.
 fn bitx(h: &Helper, hub: &Hub, args: &[&str], env: &[(&str, &str)]) -> Run {
     let mut c = Command::new(bin());
-    c.current_dir(&h.ws)
-        .args(args)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .env("BITX_BIT_CLOUD", "off")
-        .env("BITX_RUNTIME", "lazy");
-    for k in [
-        "BIT_CLOUD_TOKEN",
-        "BIT_CONFIG_USER_TOKEN",
-        "BIT_CLOUD_ID_TOKEN",
-        "ACTIONS_ID_TOKEN_REQUEST_URL",
-        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-        "BIT_CONFIG_CLOUD_DOMAIN",
-        "BITX_CI_AUTH_URL",
-        "BITX_DEBUG",
-        "GITLAB_CI",
-        "TF_BUILD",
-        "BITBUCKET_BUILD_NUMBER",
-        "CIRCLE_BRANCH",
-        "BITX_CR_GIT_SOURCE",
-    ] {
+    c.current_dir(&h.ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BITX_RUNTIME", "lazy");
+    for k in ["BIT_CLOUD_TOKEN", "BIT_CONFIG_USER_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "BIT_CONFIG_CLOUD_DOMAIN", "BITX_CI_AUTH_URL", "BITX_DEBUG", "GITLAB_CI", "TF_BUILD", "BITBUCKET_BUILD_NUMBER", "CIRCLE_BRANCH", "BITX_CR_GIT_SOURCE"] {
         c.env_remove(k);
     }
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
         c.env_remove(k);
     }
-    c.env("BIT_CONFIG_SYMPHONY_URL", &hub.url)
-        .env("BIT_CLOUD_TOKEN", "tok-secret-1234")
-        .env("BITX_CI_EXPORT_BUSY_WAIT", "1")
-        .env("BITX_EXPORT_BUSY_RETRY_MS", "200");
+    c.env("BIT_CONFIG_SYMPHONY_URL", &hub.url).env("BIT_CLOUD_TOKEN", "tok-secret-1234").env("BITX_CI_EXPORT_BUSY_WAIT", "1").env("BITX_EXPORT_BUSY_RETRY_MS", "200");
     c.envs(env.iter().copied());
     let out = c.output().unwrap();
-    Run {
-        out: strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )),
-        ok: out.status.success(),
-    }
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))), ok: out.status.success() }
 }
 
 /// A workspace on bit.cloud's scope acme.shop (no remote of its own: it exports to the stub), its two independent
@@ -300,10 +183,7 @@ fn repo() -> (Helper, Hub) {
     let hub = Hub::start(&server.url, &dir);
     h.keep(server);
     for c in ["comp1", "comp2"] {
-        h.write(
-            &format!("{c}/index.js"),
-            &format!("module.exports = () => '{c}';"),
-        );
+        h.write(&format!("{c}/index.js"), &format!("module.exports = () => '{c}';"));
         h.bit(&format!("add {c}"));
     }
     let r = bitx(&h, &hub, &["tag", "-m", "initial"], &[]);
@@ -312,24 +192,11 @@ fn repo() -> (Helper, Hub) {
     assert!(r.ok, "{}", r.out);
     h.write(".gitignore", ".bit/\nnode_modules/\n");
     let origin = h.root.join("origin.git");
-    git(
-        &h.root,
-        &[
-            "init",
-            "-q",
-            "--bare",
-            "-b",
-            "main",
-            origin.to_str().unwrap(),
-        ],
-    );
+    git(&h.root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
     git(&h.ws, &["init", "-q", "-b", "main"]);
     git(&h.ws, &["add", "-A"]);
     git(&h.ws, &["commit", "-q", "-m", "initial"]);
-    git(
-        &h.ws,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
+    git(&h.ws, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&h.ws, &["push", "-q", "-u", "origin", "main"]);
     git(&h.ws, &["remote", "set-head", "origin", "main"]);
     (h, hub)
@@ -337,14 +204,8 @@ fn repo() -> (Helper, Hub) {
 
 /// A change to `comp`, committed and pushed to main (a merge).
 fn merge_change(h: &Helper, comp: &str, text: &str) -> String {
-    h.write(
-        &format!("{comp}/index.js"),
-        &format!("module.exports = () => '{comp} {text}';"),
-    );
-    git(
-        &h.ws,
-        &["commit", "-q", "-am", &format!("fix: {comp} {text}")],
-    );
+    h.write(&format!("{comp}/index.js"), &format!("module.exports = () => '{comp} {text}';"));
+    git(&h.ws, &["commit", "-q", "-am", &format!("fix: {comp} {text}")]);
     git(&h.ws, &["push", "-q", "origin", "main"]);
     git(&h.ws, &["rev-parse", "HEAD"])
 }
@@ -354,19 +215,7 @@ fn merge_run(h: &Helper, hub: &Hub, sha: &str) -> Run {
     let file = h.root.join(format!("push-{sha}.json"));
     fs::write(&file, json!({ "ref": "refs/heads/main", "repository": { "default_branch": "main", "full_name": "acme/shop" } }).to_string()).unwrap();
     let file = file.to_string_lossy().to_string();
-    bitx(
-        h,
-        hub,
-        &["ci", "run", "--skip-install"],
-        &[
-            ("GITHUB_ACTIONS", "true"),
-            ("GITHUB_EVENT_NAME", "push"),
-            ("GITHUB_EVENT_PATH", &file),
-            ("GITHUB_REPOSITORY", "acme/shop"),
-            ("GITHUB_REF", "refs/heads/main"),
-            ("GITHUB_SHA", sha),
-        ],
-    )
+    bitx(h, hub, &["ci", "run", "--skip-install"], &[("GITHUB_ACTIONS", "true"), ("GITHUB_EVENT_NAME", "push"), ("GITHUB_EVENT_PATH", &file), ("GITHUB_REPOSITORY", "acme/shop"), ("GITHUB_REF", "refs/heads/main"), ("GITHUB_SHA", sha)])
 }
 
 /// A new CI runner for the next job: the checkout as git has it, no local scope.
@@ -387,22 +236,10 @@ fn origin_version(h: &Helper, comp: &str) -> String {
 
 /// The versions of `comp` the scope bit.cloud serves has (its Component object, read in the bare scope).
 fn scope_versions(h: &Helper, hub: &Hub, comp: &str) -> Vec<String> {
-    let out = Command::new(bin())
-        .current_dir(&hub.dir)
-        .args(["cat-component", &format!("{SCOPE}/{comp}")])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env("CI", "1")
-        .env("BITX_BIT_CLOUD", "off")
-        .output()
-        .unwrap();
+    let out = Command::new(bin()).current_dir(&hub.dir).args(["cat-component", &format!("{SCOPE}/{comp}")]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("CI", "1").env("BITX_BIT_CLOUD", "off").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let v: Value =
-        serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).unwrap_or(Value::Null);
-    let mut tags: Vec<String> = v["versions"]
-        .as_object()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
+    let v: Value = serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).unwrap_or(Value::Null);
+    let mut tags: Vec<String> = v["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     tags.sort();
     tags
 }
@@ -418,30 +255,10 @@ fn a_queued_merge_fails_with_ci_advice_keeps_its_tags_and_commits_nothing_back()
     let r = merge_run(&h, &hub, &sha);
     assert!(!r.ok, "{}", r.out);
     assert!(hub.puts() >= 2, "not sent again:\n{}", r.out);
-    assert!(
-        r.out.contains(&format!(
-            "bit.cloud is busy with another export of {SCOPE} (export "
-        )),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains(&format!("bit.cloud is busy with another export of {SCOPE} (export ")), "{}", r.out);
     assert!(r.out.contains(&format!("Re-run this job once bit.cloud shows {SCOPE}/comp1@0.0.2: a run before that makes new versions that conflict with the queued ones")), "{}", r.out);
-    assert!(
-        r.out
-            .contains("bit.cloud queued the export: its versions are kept")
-            && !r.out.contains("Rolling Back"),
-        "{}",
-        r.out
-    );
-    assert_eq!(
-        git(&h.ws, &["ls-remote", "origin", "refs/heads/main"])
-            .split_whitespace()
-            .next()
-            .unwrap(),
-        sha,
-        "a commit-back was pushed:\n{}",
-        r.out
-    );
+    assert!(r.out.contains("bit.cloud queued the export: its versions are kept") && !r.out.contains("Rolling Back"), "{}", r.out);
+    assert_eq!(git(&h.ws, &["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap(), sha, "a commit-back was pushed:\n{}", r.out);
     assert_ne!(sha, before);
     assert_eq!(origin_version(&h, "comp1"), "0.0.1");
 }
@@ -457,45 +274,24 @@ fn a_merge_bit_cloud_completed_later_is_adopted_committed_back_and_continued() {
     assert!(!r.ok, "{}", r.out);
     // bit.cloud completes it later
     hub.complete_last();
-    assert!(
-        scope_versions(&h, &hub, "comp1").contains(&"0.0.2".to_string()),
-        "{:?}",
-        scope_versions(&h, &hub, "comp1")
-    );
+    assert!(scope_versions(&h, &hub, "comp1").contains(&"0.0.2".to_string()), "{:?}", scope_versions(&h, &hub, "comp1"));
     // the job re-run on a new runner: nothing to tag, bit.cloud's version committed back
     hub.answer(&[Put::Store]);
     let puts = hub.puts();
     fresh_runner(&h);
     let r = merge_run(&h, &hub, &sha);
     assert!(r.ok, "{}", r.out);
-    assert!(
-        !r.out.contains("tagged 1 component"),
-        "tagged again:\n{}",
-        r.out
-    );
-    assert!(
-        r.out
-            .contains("bit.cloud has newer versions this repository doesn't record"),
-        "{}",
-        r.out
-    );
+    assert!(!r.out.contains("tagged 1 component"), "tagged again:\n{}", r.out);
+    assert!(r.out.contains("bit.cloud has newer versions this repository doesn't record"), "{}", r.out);
     assert_eq!(hub.puts(), puts, "exported again:\n{}", r.out);
     assert_eq!(origin_version(&h, "comp1"), "0.0.2", "{}", r.out);
-    assert!(
-        !scope_versions(&h, &hub, "comp1").contains(&"0.0.3".to_string()),
-        "{}",
-        r.out
-    );
+    assert!(!scope_versions(&h, &hub, "comp1").contains(&"0.0.3".to_string()), "{}", r.out);
     // the next merge: from 0.0.2
     fresh_runner(&h);
     let sha = merge_change(&h, "comp1", "three");
     let r = merge_run(&h, &hub, &sha);
     assert!(r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("tagged 1 component") && r.out.contains(&format!("{SCOPE}/comp1@0.0.3")),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("tagged 1 component") && r.out.contains(&format!("{SCOPE}/comp1@0.0.3")), "{}", r.out);
     assert_eq!(origin_version(&h, "comp1"), "0.0.3", "{}", r.out);
     assert_eq!(origin_version(&h, "comp2"), "0.0.1", "{}", r.out);
 }
@@ -514,13 +310,7 @@ fn the_next_merge_after_a_completed_queued_export_adopts_it_and_tags_only_its_ow
     let sha = merge_change(&h, "comp2", "two");
     let r = merge_run(&h, &hub, &sha);
     assert!(r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("tagged 1 component")
-            && r.out.contains(&format!("{SCOPE}/comp2@0.0.2"))
-            && !r.out.contains(&format!("{SCOPE}/comp1@0.0.3")),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("tagged 1 component") && r.out.contains(&format!("{SCOPE}/comp2@0.0.2")) && !r.out.contains(&format!("{SCOPE}/comp1@0.0.3")), "{}", r.out);
     assert_eq!(origin_version(&h, "comp1"), "0.0.2", "{}", r.out);
     assert_eq!(origin_version(&h, "comp2"), "0.0.2", "{}", r.out);
 }

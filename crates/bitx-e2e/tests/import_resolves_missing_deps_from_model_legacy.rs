@@ -38,8 +38,5 @@ fn a_package_in_the_model_is_not_reported_missing() {
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
         .filter_map(|i| i["type"].as_str().map(str::to_string))
         .collect();
-    assert!(
-        !types.contains(&"MissingPackagesDependenciesOnFs".to_string()),
-        "{status}"
-    );
+    assert!(!types.contains(&"MissingPackagesDependenciesOnFs".to_string()), "{status}");
 }

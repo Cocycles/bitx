@@ -12,21 +12,11 @@ use crate::workspace::{BitMapEntry, Workspace};
 
 /// legacy setAspectsToComponents: the components the pattern matches, each with the aspect's config set
 /// (merged into the existing one with `merge`).
-pub fn set(
-    ws: &Workspace,
-    pattern: &str,
-    aspect: &str,
-    config: Value,
-    merge: bool,
-) -> Result<Vec<ComponentId>> {
+pub fn set(ws: &Workspace, pattern: &str, aspect: &str, config: Value, merge: bool) -> Result<Vec<ComponentId>> {
     let mut bitmap = ws.bitmap()?;
     let ids = crate::deprecation::matching_any(ws, &bitmap.entries, pattern)?;
     for id in &ids {
-        let entry = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == *id)
-            .expect("matched entry");
+        let entry = bitmap.entries.iter_mut().find(|e| e.id() == *id).expect("matched entry");
         set_component_config(&ws.root, entry, aspect, config.clone(), merge)?;
     }
     ws.write_bitmap(&bitmap)?;
@@ -42,14 +32,8 @@ pub fn unset(ws: &Workspace, pattern: &str, aspect: &str) -> Result<Vec<Componen
     let bare = crate::component_json::bare_id(aspect);
     let mut updated = Vec::new();
     for (id, list) in ids.iter().zip(aspects) {
-        let Some(found) = list.iter().find(|(n, _, _)| n == bare) else {
-            continue;
-        };
-        let entry = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == *id)
-            .expect("matched entry");
+        let Some(found) = list.iter().find(|(n, _, _)| n == bare) else { continue };
+        let entry = bitmap.entries.iter_mut().find(|e| e.id() == *id).expect("matched entry");
         remove_component_config(&ws.root, entry, &string_id(found), true)?;
         updated.push(id.clone());
     }
@@ -65,12 +49,7 @@ pub struct UpdateReport {
 
 /// legacy updateAspectsToComponents: every component (or the pattern's) using the aspect moves to `aspect`'s version
 /// - the one given (`id@version`), else its latest on its remote.
-pub fn update(
-    ws: &Workspace,
-    remote: &crate::remote::Remote,
-    aspect: &str,
-    pattern: Option<&str>,
-) -> Result<UpdateReport> {
+pub fn update(ws: &Workspace, remote: &crate::remote::Remote, aspect: &str, pattern: Option<&str>) -> Result<UpdateReport> {
     let mut bitmap = ws.bitmap()?;
     // (an aspect is a full id: a dotless scope, like a scope directory's, is its first segment)
     let (aspect_id, version) = match ComponentId::parse(aspect) {
@@ -89,35 +68,18 @@ pub fn update(
     };
     let aspects = merged_aspects(ws, &bitmap.entries, &ids)?;
     let bare = aspect_id.to_string();
-    let mut r = UpdateReport {
-        updated: vec![],
-        already_up_to_date: vec![],
-    };
+    let mut r = UpdateReport { updated: vec![], already_up_to_date: vec![] };
     for (id, list) in ids.iter().zip(aspects) {
-        let Some(found) = list.iter().find(|(n, _, _)| *n == bare) else {
-            continue;
-        };
-        let entry = bitmap
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == *id)
-            .expect("listed entry");
-        let id_with_version = if entry.version().is_empty() {
-            id.to_string()
-        } else {
-            format!("{id}@{}", entry.version())
-        };
+        let Some(found) = list.iter().find(|(n, _, _)| *n == bare) else { continue };
+        let entry = bitmap.entries.iter_mut().find(|e| e.id() == *id).expect("listed entry");
+        let id_with_version = if entry.version().is_empty() { id.to_string() } else { format!("{id}@{}", entry.version()) };
         if found.2.as_deref() == Some(version.as_str()) {
             r.already_up_to_date.push(id_with_version);
             continue;
         }
         // (not marked removed when it isn't there: the merge drops the other version's entry anyway)
         remove_component_config(&ws.root, entry, &string_id(found), false)?;
-        let mut config = if found.1.is_object() {
-            found.1.clone()
-        } else {
-            json!({})
-        };
+        let mut config = if found.1.is_object() { found.1.clone() } else { json!({}) };
         if let Some(o) = config.as_object_mut() {
             o.shift_remove("__specific");
         }
@@ -145,35 +107,21 @@ pub fn use_aspect(ws: &Workspace, remote: &crate::remote::Remote, aspect: &str) 
                 Some(v) => {
                     // the aspect's objects, like legacy's import of it
                     if let Ok(repo) = Repository::open(&ws.scope_path) {
-                        let _ = crate::import::fetch_main_heads(
-                            &repo,
-                            remote,
-                            std::slice::from_ref(&id),
-                        );
+                        let _ = crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id));
                     }
                     v
                 }
-                None => latest_on_remote(ws, remote, &id).ok_or_else(|| {
-                    anyhow!("unable to find {aspect} in the workspace or on its remote")
-                })?,
+                None => latest_on_remote(ws, remote, &id).ok_or_else(|| anyhow!("unable to find {aspect} in the workspace or on its remote"))?,
             };
             format!("{id}@{version}")
         }
     };
     let path = ws.root.join("workspace.jsonc");
-    let src = std::fs::read_to_string(&path).map_err(|e| {
-        anyhow!(
-            "use() unable to get the workspace config ({}: {e})",
-            path.display()
-        )
-    })?;
+    let src = std::fs::read_to_string(&path).map_err(|e| anyhow!("use() unable to get the workspace config ({}: {e})", path.display()))?;
     if crate::workspace::jsonc::parse(&src)?.get(&to_add).is_some() {
         bail!("the extension {to_add} is already configured in the config file");
     }
-    std::fs::write(
-        &path,
-        crate::workspace::jsonc::set_value_pretty(&src, &[to_add.as_str()], &json!({}))?,
-    )?;
+    std::fs::write(&path, crate::workspace::jsonc::set_value_pretty(&src, &[to_add.as_str()], &json!({}))?)?;
     Ok(to_add)
 }
 
@@ -186,41 +134,21 @@ fn string_id((name, _, version): &(String, Value, Option<String>)) -> String {
 }
 
 /// Each component's merged aspects as the workspace loads them: (id, config, version).
-fn merged_aspects(
-    ws: &Workspace,
-    entries: &[BitMapEntry],
-    ids: &[ComponentId],
-) -> Result<Vec<Vec<(String, Value, Option<String>)>>> {
+fn merged_aspects(ws: &Workspace, entries: &[BitMapEntry], ids: &[ComponentId]) -> Result<Vec<Vec<(String, Value, Option<String>)>>> {
     let repo = Repository::open(&ws.scope_path).ok();
     let ctx = WorkspaceContext::new(&ws.root, entries, ws.config()?.as_ref());
-    let empty = Version {
-        hash: String::new(),
-        value: json!({ "extensions": [], "files": [] }),
-    };
+    let empty = Version { hash: String::new(), value: json!({ "extensions": [], "files": [] }) };
     ids.iter()
         .map(|id| {
-            let entry = entries
-                .iter()
-                .find(|e| e.id() == *id)
-                .ok_or_else(|| anyhow!("{id} isn't in the workspace"))?;
+            let entry = entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't in the workspace"))?;
             let model = stored_version(repo.as_ref(), id, entry.version());
-            let (_, issues) = from_filesystem(
-                &ctx,
-                entry,
-                &[],
-                &Default::default(),
-                model.as_ref().unwrap_or(&empty),
-            )?;
+            let (_, issues) = from_filesystem(&ctx, entry, &[], &Default::default(), model.as_ref().unwrap_or(&empty))?;
             Ok(issues.extensions)
         })
         .collect()
 }
 
-pub(crate) fn stored_version(
-    repo: Option<&Repository>,
-    id: &ComponentId,
-    version: &str,
-) -> Option<Version> {
+pub(crate) fn stored_version(repo: Option<&Repository>, id: &ComponentId, version: &str) -> Option<Version> {
     if version.is_empty() {
         return None;
     }
@@ -230,11 +158,7 @@ pub(crate) fn stored_version(
 }
 
 /// The aspect's latest version on its remote scope (its head's tag, else the head).
-fn latest_on_remote(
-    ws: &Workspace,
-    remote: &crate::remote::Remote,
-    id: &ComponentId,
-) -> Option<String> {
+fn latest_on_remote(ws: &Workspace, remote: &crate::remote::Remote, id: &ComponentId) -> Option<String> {
     if id.scope.is_empty() {
         return None;
     }
@@ -249,8 +173,6 @@ fn latest_on_remote(
 pub fn parse_config(config: Option<&str>) -> Result<Value> {
     match config {
         None => Ok(json!({})),
-        Some(s) => {
-            serde_json::from_str(s).map_err(|e| anyhow!("the config \"{s}\" isn't valid JSON: {e}"))
-        }
+        Some(s) => serde_json::from_str(s).map_err(|e| anyhow!("the config \"{s}\" isn't valid JSON: {e}")),
     }
 }

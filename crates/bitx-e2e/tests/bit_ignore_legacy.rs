@@ -90,14 +90,7 @@ fn ignored_files_in_workspace_jsonc() {
     let text = h.read(p);
     let marker = "\"teambit.workspace/workspace\": {";
     assert!(text.contains(marker), "{text}");
-    h.write(
-        p,
-        &text.replacen(
-            marker,
-            &format!("{marker}\n    \"ignoredFiles\": [\"hello.json\"],"),
-            1,
-        ),
-    );
+    h.write(p, &text.replacen(marker, &format!("{marker}\n    \"ignoredFiles\": [\"hello.json\"],"), 1));
     h.write("comp1/hello.json", r#"{"hello": "world"}"#);
     let f = files(&h, "comp1");
     assert!(!has(&f, "hello.json"), "{f:?}");

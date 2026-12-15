@@ -2,8 +2,8 @@
 //! scopes/dependencies/dependencies): components' dependency policy, kept in their .bitmap config
 //! (`teambit.dependencies/dependency-resolver`) until the next snap or tag records it.
 
-use crate::program::BIT;
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
 use crate::fs_version::{WorkspaceContext, DEP_RESOLVER_ASPECT};
@@ -54,62 +54,29 @@ fn load(ws: &Workspace, pattern: &str) -> Result<(crate::workspace::BitMap, Vec<
     let repo = Repository::open(&ws.scope_path).ok();
     let ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let root_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let mut out = Vec::new();
     let single = ids.len() == 1;
     for id in ids {
-        let entry = bitmap
-            .entries
-            .iter()
-            .find(|e| e.id() == id)
-            .expect("matched");
+        let entry = bitmap.entries.iter().find(|e| e.id() == id).expect("matched");
         // files gone (deleted by hand, or removed with --track): nothing to read its dependencies from
         if !ws.root.join(entry.root_dir()).is_dir() {
             if single {
                 bail!("{id}: its directory {} is missing ({BIT} checkout head {id} restores it, {BIT} remove {id} untracks it)", entry.root_dir());
             }
-            eprintln!(
-                " skipped {id}: its directory {} is missing",
-                entry.root_dir()
-            );
+            eprintln!(" skipped {id}: its directory {} is missing", entry.root_dir());
             continue;
         }
-        let model = repo
-            .as_ref()
-            .and_then(|r| ModelComponent::load(r, &id).ok().flatten());
-        let b = crate::show::build_from_workspace(
-            &ctx,
-            &ignore,
-            &root_dirs,
-            entry,
-            repo.as_ref(),
-            model.as_ref(),
-        )?;
-        let dr = |v: &Value| {
-            v["extensions"]
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT))
-                        .cloned()
-                })
-                .unwrap_or(Value::Null)
-        };
+        let model = repo.as_ref().and_then(|r| ModelComponent::load(r, &id).ok().flatten());
+        let b = crate::show::build_from_workspace(&ctx, &ignore, &root_dirs, entry, repo.as_ref(), model.as_ref())?;
+        let dr = |v: &Value| v["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT)).cloned()).unwrap_or(Value::Null);
         let built = dr(&b.value);
         let mut merged = built["config"].clone();
         strip_specific(&mut merged);
         let specific = match &entry.value["config"][DEP_RESOLVER_ASPECT] {
             v if v.is_object() => v.clone(),
             _ => {
-                let stored = b
-                    .stored
-                    .as_ref()
-                    .map(|s| dr(&s.value))
-                    .unwrap_or(Value::Null);
+                let stored = b.stored.as_ref().map(|s| dr(&s.value)).unwrap_or(Value::Null);
                 if stored["config"]["__specific"] == true {
                     let mut c = stored["config"].clone();
                     strip_specific(&mut c);
@@ -119,26 +86,13 @@ fn load(ws: &Workspace, pattern: &str) -> Result<(crate::workspace::BitMap, Vec<
                 }
             }
         };
-        out.push(Comp {
-            id,
-            merged: obj(merged),
-            specific: obj(specific),
-            deps: built["data"]["dependencies"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-            missing: b.missing_packages,
-        });
+        out.push(Comp { id, merged: obj(merged), specific: obj(specific), deps: built["data"]["dependencies"].as_array().cloned().unwrap_or_default(), missing: b.missing_packages });
     }
     Ok((bitmap, out))
 }
 
 fn obj(v: Value) -> Value {
-    if v.is_object() {
-        v
-    } else {
-        json!({})
-    }
+    if v.is_object() { v } else { json!({}) }
 }
 
 fn strip_specific(v: &mut Value) {
@@ -149,21 +103,10 @@ fn strip_specific(v: &mut Value) {
 
 /// The component's dependency-resolver config: into its component.json when it has one (legacy
 /// addSpecificComponentConfig), else its .bitmap entry.
-fn write_config(
-    ws: &Workspace,
-    bitmap: &mut crate::workspace::BitMap,
-    id: &ComponentId,
-    cfg: Value,
-) -> Result<()> {
+fn write_config(ws: &Workspace, bitmap: &mut crate::workspace::BitMap, id: &ComponentId, cfg: Value) -> Result<()> {
     if let Some(e) = bitmap.entries.iter_mut().find(|e| e.id() == *id) {
         if crate::component_json::exists(&ws.root, e) {
-            crate::component_json::set_component_config(
-                &ws.root,
-                e,
-                DEP_RESOLVER_ASPECT,
-                cfg,
-                false,
-            )?;
+            crate::component_json::set_component_config(&ws.root, e, DEP_RESOLVER_ASPECT, cfg, false)?;
         } else {
             set_entry_config(e, cfg);
         }
@@ -172,9 +115,7 @@ fn write_config(
 }
 
 fn set_entry_config(e: &mut BitMapEntry, cfg: Value) {
-    let Some(o) = e.value.as_object_mut() else {
-        return;
-    };
+    let Some(o) = e.value.as_object_mut() else { return };
     let config = o.entry("config").or_insert_with(|| json!({}));
     if let Some(c) = config.as_object_mut() {
         c.insert(DEP_RESOLVER_ASPECT.into(), cfg);
@@ -201,10 +142,7 @@ fn merge(base: &mut Value, add: &Value) {
 /// `name@version` (scoped names: the `@` after the first character); no version → None
 pub fn split_pkg(pkg: &str) -> (String, Option<String>) {
     match pkg[1.min(pkg.len())..].find('@') {
-        Some(i) => (
-            pkg[..i + 1].to_string(),
-            Some(pkg[i + 2..].to_string()).filter(|v| !v.is_empty()),
-        ),
+        Some(i) => (pkg[..i + 1].to_string(), Some(pkg[i + 2..].to_string()).filter(|v| !v.is_empty())),
         None => (pkg.to_string(), None),
     }
 }
@@ -214,19 +152,10 @@ pub struct SetReport {
     pub packages: Vec<(String, String)>,
 }
 
-pub fn set(
-    ws: &Workspace,
-    pattern: &str,
-    packages: &[String],
-    lifecycle: Lifecycle,
-    optional: bool,
-) -> Result<SetReport> {
+pub fn set(ws: &Workspace, pattern: &str, packages: &[String], lifecycle: Lifecycle, optional: bool) -> Result<SetReport> {
     let (mut bitmap, comps) = load(ws, pattern)?;
     // a package without a version gets the registry's latest (legacy resolveRemoteVersion), as is
-    let regs = crate::install::registry::Registries::load(
-        &ws.root,
-        crate::remote::GlobalConfig::load().token(),
-    );
+    let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let mut resolved = Vec::new();
     let mut policy = Map::new();
@@ -235,23 +164,11 @@ pub fn set(
         let version = match version {
             Some(v) => v,
             None => {
-                let meta = dl
-                    .metadata(&regs, &name, false)
-                    .map_err(|e| anyhow!("{name}: {e:#}"))?;
-                meta["dist-tags"]["latest"]
-                    .as_str()
-                    .map(String::from)
-                    .ok_or_else(|| anyhow!("unable to resolve a version for {name}"))?
+                let meta = dl.metadata(&regs, &name, false).map_err(|e| anyhow!("{name}: {e:#}"))?;
+                meta["dist-tags"]["latest"].as_str().map(String::from).ok_or_else(|| anyhow!("unable to resolve a version for {name}"))?
             }
         };
-        policy.insert(
-            name.clone(),
-            if optional {
-                json!({ "optional": true, "version": version })
-            } else {
-                json!(version)
-            },
-        );
+        policy.insert(name.clone(), if optional { json!({ "optional": true, "version": version }) } else { json!(version) });
         resolved.push((name, version));
     }
     for c in &comps {
@@ -269,25 +186,17 @@ pub fn set(
         write_config(ws, &mut bitmap, &c.id, cfg)?;
     }
     ws.write_bitmap(&bitmap)?;
-    Ok(SetReport {
-        components: comps.into_iter().map(|c| c.id).collect(),
-        packages: resolved,
-    })
+    Ok(SetReport { components: comps.into_iter().map(|c| c.id).collect(), packages: resolved })
 }
 
 /// `bitx update`'s component policies (legacy addSpecificComponentConfig, merged with the previous config):
 /// each component's own config with the entries (field, name, range) set - a `{ version }` entry keeps
 /// its other keys.
-pub fn set_specific_policy(
-    ws: &Workspace,
-    updates: &std::collections::BTreeMap<ComponentId, Vec<(&'static str, String, String)>>,
-) -> Result<()> {
+pub fn set_specific_policy(ws: &Workspace, updates: &std::collections::BTreeMap<ComponentId, Vec<(&'static str, String, String)>>) -> Result<()> {
     let mut bitmap = ws.bitmap()?;
     for (id, entries) in updates {
         let (_, comps) = load(ws, &id.to_string())?;
-        let Some(c) = comps.into_iter().find(|c| c.id == *id) else {
-            continue;
-        };
+        let Some(c) = comps.into_iter().find(|c| c.id == *id) else { continue };
         let mut cfg = c.specific;
         for (field, name, range) in entries {
             match &mut cfg["policy"][*field][name.as_str()] {
@@ -307,13 +216,7 @@ pub type RemoveReport = Vec<(ComponentId, Vec<String>)>;
 
 /// `remove`: the dependency goes - out of the component's own config if it was set there, else marked
 /// "-" (removed even though the code imports it). `only_set` (unset): only what the config set.
-pub fn remove(
-    ws: &Workspace,
-    pattern: &str,
-    packages: &[String],
-    lifecycle: Lifecycle,
-    only_set: bool,
-) -> Result<RemoveReport> {
+pub fn remove(ws: &Workspace, pattern: &str, packages: &[String], lifecycle: Lifecycle, only_set: bool) -> Result<RemoveReport> {
     let (mut bitmap, comps) = load(ws, pattern)?;
     let field = lifecycle.field();
     let mut report = Vec::new();
@@ -327,32 +230,20 @@ pub fn remove(
                 // a missing package can be removed from the policy so it's no longer an issue
                 if c.missing.contains(&name) && !only_set {
                     cfg["policy"][field][&name] = "-".into();
-                    removed.push(format!(
-                        "{name}@{}",
-                        version.unwrap_or_else(|| "latest".into())
-                    ));
+                    removed.push(format!("{name}@{}", version.unwrap_or_else(|| "latest".into())));
                 }
                 continue;
             };
-            let dep_name = dep["packageName"]
-                .as_str()
-                .or(dep["id"].as_str())
-                .unwrap_or(&name)
-                .to_string();
+            let dep_name = dep["packageName"].as_str().or(dep["id"].as_str()).unwrap_or(&name).to_string();
             match cfg["policy"][field].get(&dep_name) {
                 Some(Value::String(s)) if s == "-" => continue,
                 Some(_) => {
-                    cfg["policy"][field]
-                        .as_object_mut()
-                        .map(|o| o.remove(&dep_name));
+                    cfg["policy"][field].as_object_mut().map(|o| o.remove(&dep_name));
                 }
                 None if only_set => continue,
                 None => cfg["policy"][field][&dep_name] = "-".into(),
             }
-            removed.push(format!(
-                "{dep_name}@{}",
-                dep["version"].as_str().unwrap_or_default()
-            ));
+            removed.push(format!("{dep_name}@{}", dep["version"].as_str().unwrap_or_default()));
         }
         if !removed.is_empty() {
             write_config(ws, &mut bitmap, &c.id, cfg)?;
@@ -367,41 +258,21 @@ pub fn remove(
 
 /// legacy's findByPkgNameOrCompId: by id, package name or `id@…`; several → the lifecycle's, else the
 /// first; none → a component dependency by its name (without scope). Then the version, when given.
-fn find_dep<'a>(
-    deps: &'a [Value],
-    name: &str,
-    version: Option<&str>,
-    lifecycle: Lifecycle,
-) -> Option<&'a Value> {
+fn find_dep<'a>(deps: &'a [Value], name: &str, version: Option<&str>, lifecycle: Lifecycle) -> Option<&'a Value> {
     let found: Vec<&Value> = deps
         .iter()
         .filter(|d| {
             let id = d["id"].as_str().unwrap_or_default();
-            id == name
-                || d["packageName"].as_str() == Some(name)
-                || id.starts_with(&format!("{name}@"))
+            id == name || d["packageName"].as_str() == Some(name) || id.starts_with(&format!("{name}@"))
         })
         .collect();
     let dep = match found.as_slice() {
         [one] => Some(*one),
         [] => {
-            let by_name: Vec<&Value> = deps
-                .iter()
-                .filter(|d| {
-                    d["__type"] == "component" && d["componentId"]["name"].as_str() == Some(name)
-                })
-                .collect();
-            if by_name.len() == 1 {
-                Some(by_name[0])
-            } else {
-                None
-            }
+            let by_name: Vec<&Value> = deps.iter().filter(|d| d["__type"] == "component" && d["componentId"]["name"].as_str() == Some(name)).collect();
+            if by_name.len() == 1 { Some(by_name[0]) } else { None }
         }
-        many => many
-            .iter()
-            .find(|d| d["lifecycle"].as_str() == Some(lifecycle.recorded()))
-            .copied()
-            .or(Some(many[0])),
+        many => many.iter().find(|d| d["lifecycle"].as_str() == Some(lifecycle.recorded())).copied().or(Some(many[0])),
     }?;
     match version {
         // snaps are recorded as the hash, without 0.0.0-
@@ -437,9 +308,7 @@ pub fn eject(ws: &Workspace, pattern: &str) -> Result<Vec<ComponentId>> {
 /// `set-peer`: the component is always installed as a peer by its dependents (`range`: the default range).
 pub fn set_peer(ws: &Workspace, id: &str, range: Option<&str>) -> Result<ComponentId> {
     let (mut bitmap, comps) = load(ws, id)?;
-    let [c] = comps.as_slice() else {
-        bail!("set-peer takes one component")
-    };
+    let [c] = comps.as_slice() else { bail!("set-peer takes one component") };
     let mut cfg = c.merged.clone();
     let mut add = json!({ "peer": true });
     if let Some(r) = range {
@@ -453,9 +322,7 @@ pub fn set_peer(ws: &Workspace, id: &str, range: Option<&str>) -> Result<Compone
 
 pub fn unset_peer(ws: &Workspace, id: &str) -> Result<ComponentId> {
     let (mut bitmap, comps) = load(ws, id)?;
-    let [c] = comps.as_slice() else {
-        bail!("unset-peer takes one component")
-    };
+    let [c] = comps.as_slice() else { bail!("unset-peer takes one component") };
     let mut cfg = c.merged.clone();
     if let Some(o) = cfg.as_object_mut() {
         o.remove("peer");
@@ -476,32 +343,13 @@ pub fn usage(ws: &Workspace, dep: &str) -> Result<Vec<(ComponentId, String, Stri
     for st in &status.components {
         for p in &st.issues.ordered.packages {
             if p.name == name || glob.as_ref().is_some_and(|g| g.is_match(&p.name)) {
-                out.push((
-                    st.id.clone(),
-                    p.name.clone(),
-                    p.version.clone(),
-                    p.lifecycle.to_string(),
-                ));
+                out.push((st.id.clone(), p.name.clone(), p.version.clone(), p.lifecycle.to_string()));
             }
         }
         for c in &st.issues.ordered.components {
             let cid = c.id.to_string();
-            if c.package_name == name
-                || cid == name
-                || glob
-                    .as_ref()
-                    .is_some_and(|g| g.is_match(&c.package_name) || g.is_match(&cid))
-            {
-                out.push((
-                    st.id.clone(),
-                    c.package_name.clone(),
-                    c.version.clone(),
-                    if c.dev {
-                        "dev".into()
-                    } else {
-                        "runtime".into()
-                    },
-                ));
+            if c.package_name == name || cid == name || glob.as_ref().is_some_and(|g| g.is_match(&c.package_name) || g.is_match(&cid)) {
+                out.push((st.id.clone(), c.package_name.clone(), c.version.clone(), if c.dev { "dev".into() } else { "runtime".into() }));
             }
         }
     }
@@ -524,19 +372,15 @@ pub struct BlameRow {
 pub fn blame(ws: &Workspace, pattern: &str, dep: &str) -> Result<Vec<BlameRow>> {
     let repo = crate::repo::Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let entry = crate::show::find_entry(ws, &bitmap.entries, pattern)
-        .ok_or_else(|| anyhow::anyhow!("no workspace component matches \"{pattern}\""))?;
+    let entry = crate::show::find_entry(ws, &bitmap.entries, pattern).ok_or_else(|| anyhow::anyhow!("no workspace component matches \"{pattern}\""))?;
     let id = entry.id();
-    let model = crate::models::ModelComponent::load(&repo, &id)?
-        .ok_or_else(|| anyhow::anyhow!("{id} has no snaps yet"))?;
+    let model = crate::models::ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow::anyhow!("{id} has no snaps yet"))?;
     let lane_head = bitmap
         .lane_id()
         .and_then(|l| crate::heads::LaneId::parse(&l))
         .and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten())
         .and_then(|l| l.head_of(&id).cloned());
-    let Some(head) = lane_head.or_else(|| model.head()) else {
-        return Ok(vec![]);
-    };
+    let Some(head) = lane_head.or_else(|| model.head()) else { return Ok(vec![]) };
     // every version reachable from the head, oldest first
     let mut versions = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -545,26 +389,17 @@ pub fn blame(ws: &Workspace, pattern: &str, dep: &str) -> Result<Vec<BlameRow>> 
         if !seen.insert(h.clone()) {
             continue;
         }
-        let Some(v) = crate::models::Version::load(&repo, &h)? else {
-            continue;
-        };
+        let Some(v) = crate::models::Version::load(&repo, &h)? else { continue };
         frontier.extend(v.parents());
         versions.push(v);
     }
     versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
     let find = |v: &crate::models::Version| -> Option<String> {
-        let dr = v.value["extensions"].as_array()?.iter().find(|e| {
-            crate::models::ext_id(e).as_deref() == Some("teambit.dependencies/dependency-resolver")
-        })?;
+        let dr = v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.dependencies/dependency-resolver"))?;
         dr["data"]["dependencies"].as_array()?.iter().find_map(|d| {
             let raw = d["id"].as_str().unwrap_or_default();
-            let bare = if d["__type"] == "component" {
-                raw.split('@').next().unwrap_or(raw)
-            } else {
-                raw
-            };
-            (bare == dep || raw == dep || d["packageName"].as_str() == Some(dep))
-                .then(|| d["version"].as_str().unwrap_or_default().to_string())
+            let bare = if d["__type"] == "component" { raw.split('@').next().unwrap_or(raw) } else { raw };
+            (bare == dep || raw == dep || d["packageName"].as_str() == Some(dep)).then(|| d["version"].as_str().unwrap_or_default().to_string())
         })
     };
     let mut out = Vec::new();
@@ -580,14 +415,7 @@ pub fn blame(ws: &Workspace, pattern: &str, dep: &str) -> Result<Vec<BlameRow>> 
         out.push(BlameRow {
             snap: v.hash.clone(),
             tag: model.tag_of(&v.hash),
-            author: if v.author().is_empty() {
-                "<N/A>".into()
-            } else {
-                v.value["log"]["username"]
-                    .as_str()
-                    .unwrap_or("<N/A>")
-                    .to_string()
-            },
+            author: if v.author().is_empty() { "<N/A>".into() } else { v.value["log"]["username"].as_str().unwrap_or("<N/A>").to_string() },
             date_ms: v.date_ms().map(|d| d as u128),
             message: v.message().to_string(),
             version,
@@ -607,11 +435,7 @@ pub fn write_deps(ws: &Workspace, to_package_json: bool) -> Result<Vec<(String, 
         let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);
         let mut src = std::fs::read_to_string(&path)?;
         for (name, range) in &deps {
-            src = crate::workspace::jsonc::set_value(
-                &src,
-                &[DEP_RESOLVER_ASPECT, "policy", "dependencies", name],
-                &Value::String(range.clone()),
-            )?;
+            src = crate::workspace::jsonc::set_value(&src, &[DEP_RESOLVER_ASPECT, "policy", "dependencies", name], &Value::String(range.clone()))?;
         }
         std::fs::write(&path, src)?;
     }
@@ -625,9 +449,7 @@ pub fn write_deps_to_package_json(ws: &Workspace, deps: &[(String, String)]) -> 
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => json!({}),
     };
-    let obj = pj
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("{} isn't a JSON object", path.display()))?;
+    let obj = pj.as_object_mut().ok_or_else(|| anyhow!("{} isn't a JSON object", path.display()))?;
     let field = obj.entry("dependencies").or_insert_with(|| json!({}));
     if let Some(d) = field.as_object_mut() {
         for (name, range) in deps {
@@ -644,12 +466,7 @@ pub fn write_deps_to_package_json(ws: &Workspace, deps: &[(String, String)]) -> 
 pub fn deduped_direct_dependencies(ws: &Workspace) -> Result<Vec<(String, String)>> {
     let cfg = ws.config()?.unwrap_or(Value::Null);
     let dr = &cfg[DEP_RESOLVER_ASPECT];
-    let range_of = |v: &Value| {
-        v.as_str()
-            .map(String::from)
-            .or_else(|| v["version"].as_str().map(String::from))
-            .filter(|r| r != "-")
-    };
+    let range_of = |v: &Value| v.as_str().map(String::from).or_else(|| v["version"].as_str().map(String::from)).filter(|r| r != "-");
     // (name, range, from the root policy)
     let mut all: Vec<(String, String, bool)> = Vec::new();
     for field in ["dependencies", "peerDependencies"] {
@@ -659,19 +476,10 @@ pub fn deduped_direct_dependencies(ws: &Workspace) -> Result<Vec<(String, String
             }
         }
     }
-    let root_names: std::collections::HashSet<String> =
-        all.iter().map(|(n, _, _)| n.clone()).collect();
-    for (_, v) in cfg["teambit.workspace/variants"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
+    let root_names: std::collections::HashSet<String> = all.iter().map(|(n, _, _)| n.clone()).collect();
+    for (_, v) in cfg["teambit.workspace/variants"].as_object().into_iter().flatten() {
         for field in ["dependencies", "devDependencies", "peerDependencies"] {
-            for (name, r) in v[DEP_RESOLVER_ASPECT]["policy"][field]
-                .as_object()
-                .into_iter()
-                .flatten()
-            {
+            for (name, r) in v[DEP_RESOLVER_ASPECT]["policy"][field].as_object().into_iter().flatten() {
                 if let Some(r) = range_of(r) {
                     all.push((name.clone(), r, false));
                 }
@@ -679,25 +487,13 @@ pub fn deduped_direct_dependencies(ws: &Workspace) -> Result<Vec<(String, String
         }
     }
     let report = crate::status::status(ws)?;
-    let local: std::collections::HashSet<String> = report
-        .components
-        .iter()
-        .map(|c| crate::deps::detect::component_package_name(&c.id))
-        .collect();
+    let local: std::collections::HashSet<String> = report.components.iter().map(|c| crate::deps::detect::component_package_name(&c.id)).collect();
     for st in &report.components {
-        for p in st
-            .issues
-            .ordered
-            .policy
-            .iter()
-            .filter(|p| p.source == "config" && p.force && p.version != "-" && p.version != "+")
-        {
+        for p in st.issues.ordered.policy.iter().filter(|p| p.source == "config" && p.force && p.version != "-" && p.version != "+") {
             all.push((p.name.clone(), p.version.clone(), false));
         }
         // (legacy: not peers, only valid ranges)
-        for p in st.issues.ordered.packages.iter().filter(|p| {
-            p.lifecycle != "peer" && crate::install::range::Range::parse(&p.version).is_some()
-        }) {
+        for p in st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer" && crate::install::range::Range::parse(&p.version).is_some()) {
             if !root_names.contains(&p.name) && !local.contains(&p.name) {
                 all.push((p.name.clone(), p.version.clone(), false));
             }
@@ -709,13 +505,8 @@ pub fn deduped_direct_dependencies(ws: &Workspace) -> Result<Vec<(String, String
         match merged.iter_mut().find(|m| m.0 == dep.0) {
             None => merged.push(dep),
             Some(existing) if existing.1 != dep.1 => {
-                let greater =
-                    matches!((naive(&dep.1), naive(&existing.1)), (Some(a), Some(b)) if a > b);
-                let overwrite = if existing.2 {
-                    dep.2 && greater
-                } else {
-                    dep.2 || greater
-                };
+                let greater = matches!((naive(&dep.1), naive(&existing.1)), (Some(a), Some(b)) if a > b);
+                let overwrite = if existing.2 { dep.2 && greater } else { dep.2 || greater };
                 if overwrite {
                     *existing = dep;
                 }
@@ -740,10 +531,7 @@ pub fn remove_from_root_policy(ws: &Workspace, packages: &[String]) -> Result<Ve
         };
         let mut any = false;
         for field in ["dependencies", "peerDependencies"] {
-            let (out, changed) = crate::workspace::jsonc::remove_key(
-                &src,
-                &[DEP_RESOLVER_ASPECT, "policy", field, &name],
-            )?;
+            let (out, changed) = crate::workspace::jsonc::remove_key(&src, &[DEP_RESOLVER_ASPECT, "policy", field, &name])?;
             src = out;
             any |= changed;
         }
@@ -763,11 +551,7 @@ pub fn set_allow_scripts(ws: &Workspace, allow: &[String], disallow: &[String]) 
     let mut n = 0;
     for (names, value) in [(allow, true), (disallow, false)] {
         for name in names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            src = crate::workspace::jsonc::set_value(
-                &src,
-                &[DEP_RESOLVER_ASPECT, "allowScripts", name],
-                &Value::Bool(value),
-            )?;
+            src = crate::workspace::jsonc::set_value(&src, &[DEP_RESOLVER_ASPECT, "allowScripts", name], &Value::Bool(value))?;
             n += 1;
         }
     }
@@ -797,12 +581,7 @@ pub struct FixReport {
     pub bit_managed: bool,
 }
 
-pub fn fix(
-    ws: &Workspace,
-    pattern: Option<&str>,
-    dry_run: bool,
-    prune: bool,
-) -> Result<Vec<FixReport>> {
+pub fn fix(ws: &Workspace, pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<Vec<FixReport>> {
     use crate::workspace::manifest_deps as md;
     if !ws.reads_component_package_json() {
         bail!("`bitx deps fix` is for components with their own package.json: manifest mode, or a .bitmap workspace with \"componentPackageJson\": true (teambit.workspace/workspace) - otherwise dependencies are computed from imports and envs, never written into package.json files");
@@ -812,34 +591,18 @@ pub fn fix(
         Some(p) => Some(crate::deprecation::matching_any(ws, &bitmap.entries, p)?),
         None => None,
     };
-    let ws_packages: std::collections::HashSet<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| crate::deps::detect::component_package_name(&e.id()))
-        .collect();
+    let ws_packages: std::collections::HashSet<String> = bitmap.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).collect();
     let report = crate::status::status_derived_deps(ws)?;
     // `now` (what the package.json says) already fits `computed`: an exact computed version `now`'s range allows, or a
     // computed range (the env's) that allows the lowest version `now` asks for (`^16.3.3` within `^16.0.0`)
     let fits = |now: &str, computed: &str| {
-        let range_allows = |range: &str, version: &str| {
-            crate::install::range::Range::parse(range)
-                .zip(crate::semver::Semver::parse(version))
-                .is_some_and(|(r, v)| r.satisfies(&v))
-        };
-        let lowest = now
-            .trim_start_matches(['^', '~', '=', 'v', ' '])
-            .trim_start_matches(">=")
-            .trim();
-        range_allows(now, computed)
-            || range_allows(now, computed.trim_start_matches('^'))
-            || range_allows(computed, lowest)
+        let range_allows = |range: &str, version: &str| crate::install::range::Range::parse(range).zip(crate::semver::Semver::parse(version)).is_some_and(|(r, v)| r.satisfies(&v));
+        let lowest = now.trim_start_matches(['^', '~', '=', 'v', ' ']).trim_start_matches(">=").trim();
+        range_allows(now, computed) || range_allows(now, computed.trim_start_matches('^')) || range_allows(computed, lowest)
     };
     // the breaking part of a range's lowest version: its major, or `0.minor` below 1 (`^0.32` → `^0.33` breaks)
     let breaking = |range: &str| {
-        let v = range
-            .trim_start_matches(['^', '~', '=', 'v', ' '])
-            .trim_start_matches(">=")
-            .trim();
+        let v = range.trim_start_matches(['^', '~', '=', 'v', ' ']).trim_start_matches(">=").trim();
         let mut parts = v.split('.').map(|p| p.parse::<u64>().ok());
         match (parts.next().flatten(), parts.next().flatten()) {
             (Some(0), minor) => Some((0, minor)),
@@ -848,8 +611,7 @@ pub fn fix(
         }
     };
     // a component other components import, or nothing says is an app: a library (its peers are its consumers')
-    let mut dependents: std::collections::HashMap<&ComponentId, usize> =
-        std::collections::HashMap::new();
+    let mut dependents: std::collections::HashMap<&ComponentId, usize> = std::collections::HashMap::new();
     for c in &report.components {
         for d in c.fs_component_deps.iter().filter(|d| **d != c.id) {
             *dependents.entry(d).or_default() += 1;
@@ -861,51 +623,20 @@ pub fn fix(
         if only.as_ref().is_some_and(|o| !o.contains(&st.id)) {
             continue;
         }
-        let Some(e) = bitmap.entries.iter().find(|e| e.id() == st.id) else {
-            continue;
-        };
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
         // its env not installed (the repo's own install, no bitx install): the imports and the npm conventions for test
         // files still say what's missing and what's unused - only the env's peer rules aren't known, so nothing moves
-        let env_missing = crate::install::env_unknown(ws, st, &|bare| {
-            bitmap.entries.iter().any(|e| e.id().to_string() == bare)
-        })
-        .then(|| {
-            st.env_not_loaded
-                .clone()
-                .or_else(|| st.issues.env.clone())
-                .unwrap_or_default()
-        });
+        let env_missing = crate::install::env_unknown(ws, st, &|bare| bitmap.entries.iter().any(|e| e.id().to_string() == bare))
+            .then(|| st.env_not_loaded.clone().or_else(|| st.issues.env.clone()).unwrap_or_default());
         let pj_path = ws.root.join(e.root_dir()).join("package.json");
-        let Some(pj) = std::fs::read(&pj_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        else {
-            continue;
-        };
+        let Some(pj) = std::fs::read(&pj_path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
         if md::bit_managed(&pj) {
-            out.push(FixReport {
-                dir: e.root_dir().to_string(),
-                changes: Vec::new(),
-                unused: Vec::new(),
-                peer_expected: Vec::new(),
-                env_missing: None,
-                bit_managed: true,
-            });
+            out.push(FixReport { dir: e.root_dir().to_string(), changes: Vec::new(), unused: Vec::new(), peer_expected: Vec::new(), env_missing: None, bit_managed: true });
             continue;
         }
-        let declared = |name: &str| {
-            md::FIELDS
-                .iter()
-                .chain(["optionalDependencies"].iter())
-                .find_map(|f| pj[*f][name].as_str().map(String::from))
-        };
+        let declared = |name: &str| md::FIELDS.iter().chain(["optionalDependencies"].iter()).find_map(|f| pj[*f][name].as_str().map(String::from));
         // an import with no version of its own (no env or workspace policy for it): the one the package.json has
-        let mut wanted = md::wanted(
-            &st.issues.ordered.packages,
-            &st.issues.ordered.imported,
-            &st.issues.ordered.imported_runtime,
-            &|n| declared(n),
-        );
+        let mut wanted = md::wanted(&st.issues.ordered.packages, &st.issues.ordered.imported, &st.issues.ordered.imported_runtime, &|n| declared(n));
         // imports not installed yet (legacy leaves them out of the dependencies, status reports them missing): in the
         // field their files say - dev when only dev files import one - at the version the package.json or the repo's
         // own lockfile has (none: install resolves it)
@@ -913,34 +644,16 @@ pub fn fix(
             if wanted.iter().any(|(_, n, _)| n == pkg) {
                 continue;
             }
-            let importers: Vec<&str> = st
-                .issues
-                .trace
-                .iter()
-                .filter(|(_, spec, _)| spec == pkg || spec.starts_with(&format!("{pkg}/")))
-                .map(|(_, _, class)| class.as_str())
-                .collect();
-            let field: &'static str =
-                if !importers.is_empty() && importers.iter().all(|c| c.starts_with("dev ")) {
-                    "devDependencies"
-                } else {
-                    "dependencies"
-                };
+            let importers: Vec<&str> = st.issues.trace.iter().filter(|(_, spec, _)| spec == pkg || spec.starts_with(&format!("{pkg}/"))).map(|(_, _, class)| class.as_str()).collect();
+            let field: &'static str = if !importers.is_empty() && importers.iter().all(|c| c.starts_with("dev ")) { "devDependencies" } else { "dependencies" };
             if let Some(v) = declared(pkg).or_else(|| locked.get(pkg).map(|v| format!("^{v}"))) {
                 wanted.push((field, pkg.clone(), v));
             }
         }
-        let kind = crate::units::detect_kind(
-            &ws.root.join(e.root_dir()),
-            e.root_dir(),
-            dependents.get(&st.id).copied().unwrap_or(0),
-        )
-        .kind;
+        let kind = crate::units::detect_kind(&ws.root.join(e.root_dir()), e.root_dir(), dependents.get(&st.id).copied().unwrap_or(0)).kind;
         // published: a library not marked private - where a dependency's field matters to whoever installs it (an
         // app's or a private package's dependencies and devDependencies all install the same: nothing moves there)
-        let library = !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE))
-            && pj["private"].as_bool() != Some(true)
-            && env_missing.is_none();
+        let library = !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) && pj["private"].as_bool() != Some(true) && env_missing.is_none();
         // an entry staying in its field keeps its spelling when it already fits - and a peer its own range (the
         // library's promise to its consumers); one moving to another field takes the computed value (the env's peer
         // range, not the version it had as a regular dependency)
@@ -952,59 +665,27 @@ pub fn fix(
             if let Some(now) = declared_in(name, field) {
                 // the user's own policy (workspace config, the `bit` field) is applied as it is; the env's or an
                 // installed version only within the declared major - a fix never makes a breaking upgrade
-                let own_policy = st
-                    .issues
-                    .ordered
-                    .packages
-                    .iter()
-                    .any(|p| p.name == *name && p.source == "config");
-                let crosses_major = breaking(&now)
-                    .zip(breaking(version))
-                    .is_some_and(|(a, b)| a != b);
+                let own_policy = st.issues.ordered.packages.iter().any(|p| p.name == *name && p.source == "config");
+                let crosses_major = breaking(&now).zip(breaking(version)).is_some_and(|(a, b)| a != b);
                 // a spec that isn't a version range (`catalog:`, `workspace:*`, `npm:`, `file:`, a git url, a tag) is the
                 // user's way of pointing at a version: kept
                 let not_a_range = crate::install::range::Range::parse(&now).is_none();
-                if now != *version
-                    && (not_a_range
-                        || *field == "peerDependencies"
-                        || fits(&now, version)
-                        || (crosses_major && !own_policy))
-                {
+                if now != *version && (not_a_range || *field == "peerDependencies" || fits(&now, version) || (crosses_major && !own_policy)) {
                     *version = now;
                 }
             }
         }
-        md::without_ancestor_provided(
-            &mut wanted,
-            &pj,
-            &md::ancestor_package_jsons(&ws.root, &ws.root.join(e.root_dir())),
-        );
+        md::without_ancestor_provided(&mut wanted, &pj, &md::ancestor_package_jsons(&ws.root, &ws.root.join(e.root_dir())));
         let bit_field = |name: &str| md::FIELDS.iter().any(|f| pj["bit"][*f].get(name).is_some());
-        let keep = |name: &str| {
-            ws_packages.contains(name) || name.starts_with("@types/") || bit_field(name)
-        };
+        let keep = |name: &str| ws_packages.contains(name) || name.starts_with("@types/") || bit_field(name);
         let f = md::fix(&pj, &wanted, &keep, prune, library);
-        if f.changes.is_empty()
-            && f.unused.is_empty()
-            && f.peer_expected.is_empty()
-            && env_missing.is_none()
-        {
+        if f.changes.is_empty() && f.unused.is_empty() && f.peer_expected.is_empty() && env_missing.is_none() {
             continue;
         }
         if !dry_run && !f.changes.is_empty() {
-            std::fs::write(
-                &pj_path,
-                format!("{}\n", crate::json::stringify_indent(&f.package_json, 2)?),
-            )?;
+            std::fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&f.package_json, 2)?))?;
         }
-        out.push(FixReport {
-            dir: e.root_dir().to_string(),
-            changes: f.changes,
-            unused: f.unused,
-            peer_expected: f.peer_expected,
-            env_missing,
-            bit_managed: false,
-        });
+        out.push(FixReport { dir: e.root_dir().to_string(), changes: f.changes, unused: f.unused, peer_expected: f.peer_expected, env_missing, bit_managed: false });
     }
     Ok(out)
 }

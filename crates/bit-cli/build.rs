@@ -19,25 +19,12 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=BITX_BUILD_ID");
-    let id = match std::env::var("BITX_BUILD_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
+    let id = match std::env::var("BITX_BUILD_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => git_commit().unwrap_or_default(),
     };
     // (semver build metadata: ASCII alphanumerics and hyphens only)
-    let id: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
+    let id: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
     println!("cargo:rustc-env=BITX_BUILD_ID={id}");
 }
 
@@ -45,15 +32,8 @@ fn main() {
 fn git_commit() -> Option<String> {
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     let git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&dir)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
+        let out = Command::new("git").args(args).current_dir(&dir).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
     // (only the repository these sources are tracked in: crate sources unpacked inside another repository - a vendored
     // copy, a dotfiles repository at ~ - would take that repository's commit)
@@ -62,29 +42,18 @@ fn git_commit() -> Option<String> {
     // HEAD, the branch it names and packed-refs (a worktree's HEAD is in its own git dir, the refs in the common one)
     let abs = |p: String| -> PathBuf {
         let p = PathBuf::from(p);
-        if p.is_absolute() {
-            p
-        } else {
-            dir.join(p)
-        }
+        if p.is_absolute() { p } else { dir.join(p) }
     };
     if let Some(git_dir) = git(&["rev-parse", "--git-dir"]).map(abs) {
         watch(&git_dir.join("HEAD"));
-        let common = git(&["rev-parse", "--git-common-dir"])
-            .map(abs)
-            .unwrap_or_else(|| git_dir.clone());
+        let common = git(&["rev-parse", "--git-common-dir"]).map(abs).unwrap_or_else(|| git_dir.clone());
         watch(&common.join("packed-refs"));
         // the branch's loose ref, and the directory it's written in even when the ref is only in packed-refs now: a new
         // commit writes it there (a path that doesn't exist would rerun this script on every build)
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
             let loose = common.join(&branch);
             watch(&loose);
-            if let Some(dir) = loose
-                .ancestors()
-                .skip(1)
-                .take_while(|d| d.starts_with(&common))
-                .find(|d| d.is_dir())
-            {
+            if let Some(dir) = loose.ancestors().skip(1).take_while(|d| d.starts_with(&common)).find(|d| d.is_dir()) {
                 watch(dir);
             }
         }

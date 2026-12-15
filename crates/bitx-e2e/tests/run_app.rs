@@ -11,10 +11,7 @@ use common::*;
 
 /// The stand-in framework (`@teambit/bit`): `loadBit` forks a "server" and records both pids in `pids.txt`.
 fn stand_in_bit(h: &Helper) {
-    h.write(
-        "node_modules/@teambit/bit/package.json",
-        &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string(),
-    );
+    h.write("node_modules/@teambit/bit/package.json", &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string());
     h.write(
         "node_modules/@teambit/bit/dist/load-bit.js",
         r#"const { fork } = require('child_process');
@@ -27,42 +24,24 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "node_modules/@teambit/bit/dist/server.js",
-        "setInterval(() => {}, 1000);\n",
-    );
+    h.write("node_modules/@teambit/bit/dist/server.js", "setInterval(() => {}, 1000);\n");
 }
 
 /// `kill -<sig> <pid>` succeeded (`-0`: the process exists)
 fn kill(sig: &str, pid: u32) -> bool {
-    Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    Command::new("kill").args([sig, &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 #[cfg(unix)]
 #[test]
 fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
     stand_in_bit(&h);
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
     let mut bitx = Command::new(bin())
         .current_dir(&h.ws)
@@ -75,11 +54,7 @@ fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let pids: Vec<u32> = loop {
-        let p: Vec<u32> = std::fs::read_to_string(h.ws.join("pids.txt"))
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
+        let p: Vec<u32> = std::fs::read_to_string(h.ws.join("pids.txt")).unwrap_or_default().split_whitespace().filter_map(|p| p.parse().ok()).collect();
         if p.len() == 2 {
             break p;
         }
@@ -97,10 +72,7 @@ fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
     for &p in &left {
         kill("-KILL", p);
     }
-    assert!(
-        left.is_empty(),
-        "still running after bitx was killed: {left:?} (app, server: {pids:?})"
-    );
+    assert!(left.is_empty(), "still running after bitx was killed: {left:?} (app, server: {pids:?})");
 }
 
 /// Bit's dependencies cache (`.bit/cache/components/deps`) is shared by every Bit that loads the workspace. A newer Bit
@@ -111,29 +83,15 @@ fn a_killed_bitx_run_stops_its_app_and_what_the_app_forked() {
 /// runtime asks its cache for each entry the way Bit's component loader does.
 #[test]
 fn run_recomputes_dependency_cache_entries_another_bit_wrote_with_core_aspects_as_components() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
     deps_cache_stand_in(&h);
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
-    let r = h.run_with(
-        "run my-app --skip-compile --no-browser",
-        &[("BITX_BIT_CLOUD", "off")],
-    );
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
     assert_deps_cache_guarded(&h);
 }
@@ -158,14 +116,8 @@ exports.loadBit = async (ws) => {
 /// Start `bitx run my-app` on the stand-in; returns it with the app's and its server's pids.
 #[cfg(unix)]
 fn started_run(h: &Helper) -> (std::process::Child, Vec<u32>) {
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
     let bitx = Command::new(bin())
         .current_dir(&h.ws)
@@ -179,11 +131,7 @@ fn started_run(h: &Helper) -> (std::process::Child, Vec<u32>) {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let p: Vec<u32> = std::fs::read_to_string(h.ws.join("pids.txt"))
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect();
+        let p: Vec<u32> = std::fs::read_to_string(h.ws.join("pids.txt")).unwrap_or_default().split_whitespace().filter_map(|p| p.parse().ok()).collect();
         if p.len() == 2 {
             return (bitx, p);
         }
@@ -211,12 +159,7 @@ fn left_running(pids: &[u32]) -> Vec<u32> {
 #[cfg(unix)]
 #[test]
 fn an_app_whose_bitx_run_was_sigkilled_stops_with_what_it_forked() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
@@ -225,10 +168,7 @@ fn an_app_whose_bitx_run_was_sigkilled_stops_with_what_it_forked() {
     kill("-KILL", bitx.id());
     let _ = bitx.wait();
     let left = left_running(&pids);
-    assert!(
-        left.is_empty(),
-        "still running after bitx was SIGKILLed: {left:?} (app, server: {pids:?})"
-    );
+    assert!(left.is_empty(), "still running after bitx was SIGKILLed: {left:?} (app, server: {pids:?})");
 }
 
 /// SIGINT to bitx alone (not the terminal's process group) and SIGTERM: the app and its forked server stop, the app
@@ -236,12 +176,7 @@ fn an_app_whose_bitx_run_was_sigkilled_stops_with_what_it_forked() {
 #[cfg(unix)]
 #[test]
 fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     for sig in ["-INT", "-TERM", "-HUP"] {
@@ -251,10 +186,7 @@ fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
         kill(sig, bitx.id());
         let _ = bitx.wait();
         let left = left_running(&pids);
-        assert!(
-            left.is_empty(),
-            "still running after kill {sig} of bitx: {left:?} (app, server: {pids:?})"
-        );
+        assert!(left.is_empty(), "still running after kill {sig} of bitx: {left:?} (app, server: {pids:?})");
     }
 }
 
@@ -264,12 +196,7 @@ fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
 #[cfg(unix)]
 #[test]
 fn a_terminated_bitx_run_stops_an_app_whose_startup_blocks() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
@@ -289,29 +216,16 @@ exports.loadBit = async (ws) => {
     let started = Instant::now();
     kill("-TERM", bitx.id());
     let _ = bitx.wait();
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "bitx took {:?} to stop",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < Duration::from_secs(8), "bitx took {:?} to stop", started.elapsed());
     let left = left_running(&pids);
-    assert!(
-        left.is_empty(),
-        "still running after kill -TERM of bitx: {left:?} (app, server: {pids:?})"
-    );
+    assert!(left.is_empty(), "still running after kill -TERM of bitx: {left:?} (app, server: {pids:?})");
 }
 
 /// Starts `cmd` on a new pseudo-terminal, as a terminal starts a shell: session leader, the terminal its controlling
 /// one and its stdin, stdout and stderr. Returns it, the terminal's master end, and what's written to the terminal
 /// (read as it comes, so nothing blocks on a full terminal).
 #[cfg(unix)]
-fn on_a_terminal(
-    cmd: &mut Command,
-) -> (
-    std::process::Child,
-    std::fs::File,
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-) {
+fn on_a_terminal(cmd: &mut Command) -> (std::process::Child, std::fs::File, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     let (master, slave) = unsafe {
@@ -357,18 +271,8 @@ fn on_a_terminal(
 #[test]
 fn an_app_continued_in_the_background_leaves_the_shell_its_terminal() {
     use std::io::Write;
-    let bash = ["/bin/bash", "/usr/bin/bash"]
-        .into_iter()
-        .find(|b| std::path::Path::new(b).exists());
-    let (Some(bash), true) = (
-        bash,
-        Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success()),
-    ) else {
-        return;
-    };
+    let bash = ["/bin/bash", "/usr/bin/bash"].into_iter().find(|b| std::path::Path::new(b).exists());
+    let (Some(bash), true) = (bash, Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())) else { return };
     let h = Helper::new();
     stand_in_bit(&h);
     // the app: ready, then running until told to exit (`exit.txt`), never reading the terminal
@@ -384,100 +288,41 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
     let mut cmd = Command::new(bash);
-    cmd.args(["--norc", "--noprofile", "-i"])
-        .current_dir(&h.ws)
-        .env("HOME", h.root.join("home"))
-        .env("BITX_BIT_CLOUD", "off")
-        .env("PS1", "$ ");
+    cmd.args(["--norc", "--noprofile", "-i"]).current_dir(&h.ws).env("HOME", h.root.join("home")).env("BITX_BIT_CLOUD", "off").env("PS1", "$ ");
     let (mut shell, mut term, out) = on_a_terminal(&mut cmd);
     let said = |what: &str| String::from_utf8_lossy(&out.lock().unwrap()).contains(what);
     let wait_for = |what: &dyn Fn() -> bool, why: &str| {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !what() {
-            assert!(
-                Instant::now() < deadline,
-                "{why}:\n{}",
-                String::from_utf8_lossy(&out.lock().unwrap())
-            );
+            assert!(Instant::now() < deadline, "{why}:\n{}", String::from_utf8_lossy(&out.lock().unwrap()));
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    let state = |pid: u32| {
-        String::from_utf8_lossy(
-            &Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .trim()
-        .to_string()
-    };
-    let tpgid = || {
-        String::from_utf8_lossy(
-            &Command::new("ps")
-                .args(["-o", "tpgid=", "-p", &shell.id().to_string()])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .trim()
-        .to_string()
-    };
-    writeln!(
-        term,
-        "'{}' run my-app --skip-compile --no-browser",
-        bin().display()
-    )
-    .unwrap();
+    let state = |pid: u32| String::from_utf8_lossy(&Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout).trim().to_string();
+    let tpgid = || String::from_utf8_lossy(&Command::new("ps").args(["-o", "tpgid=", "-p", &shell.id().to_string()]).output().unwrap().stdout).trim().to_string();
+    writeln!(term, "'{}' run my-app --skip-compile --no-browser", bin().display()).unwrap();
     wait_for(&|| h.ws.join("ready.txt").exists(), "the app didn't start");
     let bitx: u32 = loop {
-        let o = Command::new("pgrep")
-            .args(["-P", &shell.id().to_string()])
-            .output()
-            .unwrap();
-        if let Some(p) = String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .next()
-            .and_then(|p| p.parse().ok())
-        {
+        let o = Command::new("pgrep").args(["-P", &shell.id().to_string()]).output().unwrap();
+        if let Some(p) = String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|p| p.parse().ok()) {
             break p;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     term.write_all(b"\x1a").unwrap();
-    wait_for(
-        &|| state(bitx).starts_with('T'),
-        "bitx wasn't suspended with the app",
-    );
+    wait_for(&|| state(bitx).starts_with('T'), "bitx wasn't suspended with the app");
     writeln!(term, "bg").unwrap();
-    wait_for(
-        &|| !state(bitx).starts_with('T'),
-        "bitx didn't go on in the background",
-    );
+    wait_for(&|| !state(bitx).starts_with('T'), "bitx didn't go on in the background");
     h.write("exit.txt", "");
-    wait_for(
-        &|| state(bitx).is_empty() || state(bitx).starts_with('Z'),
-        "bitx didn't end with the app",
-    );
+    wait_for(&|| state(bitx).is_empty() || state(bitx).starts_with('Z'), "bitx didn't end with the app");
     // the shell still has its terminal: in the foreground, and answering
     writeln!(term, "echo still-$((6*7))-here").unwrap();
     wait_for(&|| said("still-42-here"), "the shell lost its terminal");
-    assert_eq!(
-        tpgid(),
-        shell.id().to_string(),
-        "the terminal's foreground isn't the shell's"
-    );
+    assert_eq!(tpgid(), shell.id().to_string(), "the terminal's foreground isn't the shell's");
     writeln!(term, "exit").unwrap();
     let _ = shell.wait();
 }
@@ -489,12 +334,7 @@ exports.loadBit = async (ws) => {
 #[test]
 fn bitx_run_on_a_terminal_gives_the_app_its_keyboard() {
     use std::io::Write;
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
@@ -518,20 +358,11 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
     let mut cmd = Command::new(bin());
-    cmd.current_dir(&h.ws)
-        .args(["run", "my-app", "--skip-compile", "--no-browser"])
-        .env("HOME", h.root.join("home"))
-        .env("BITX_BIT_CLOUD", "off");
+    cmd.current_dir(&h.ws).args(["run", "my-app", "--skip-compile", "--no-browser"]).env("HOME", h.root.join("home")).env("BITX_BIT_CLOUD", "off");
     let (mut bitx, mut term, _) = on_a_terminal(&mut cmd);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !h.ws.join("ready.txt").exists() {
@@ -542,30 +373,13 @@ exports.loadBit = async (ws) => {
         std::thread::sleep(Duration::from_millis(100));
     }
     let tty = h.read("ready.txt");
-    assert_eq!(
-        tty, "true",
-        "the app's stdin isn't the terminal (isTTY: {tty:?})"
-    );
+    assert_eq!(tty, "true", "the app's stdin isn't the terminal (isTTY: {tty:?})");
     // Ctrl-Z suspends the app, and bitx with it (a shell sees its job stopped); continued (`fg`), both go on
-    let state = |pid: u32| {
-        String::from_utf8_lossy(
-            &Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .trim()
-        .to_string()
-    };
+    let state = |pid: u32| String::from_utf8_lossy(&Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout).trim().to_string();
     term.write_all(b"\x1a").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !state(bitx.id()).starts_with('T') {
-        assert!(
-            Instant::now() < deadline,
-            "bitx wasn't suspended with the app: {}",
-            state(bitx.id())
-        );
+        assert!(Instant::now() < deadline, "bitx wasn't suspended with the app: {}", state(bitx.id()));
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(kill("-CONT", bitx.id()));
@@ -595,12 +409,7 @@ exports.loadBit = async (ws) => {
 /// "isn't registered".
 #[test]
 fn run_shows_why_the_app_did_not_register() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
@@ -623,29 +432,13 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
-    h.write(
-        "node_modules/@my-scope/my-app/dist/my-app.bit-app.js",
-        "require('./not-compiled-yet');\nmodule.exports = { name: 'my-app' };\n",
-    );
-    let r = h.run_with(
-        "run my-app --skip-compile --no-browser",
-        &[("BITX_BIT_CLOUD", "off")],
-    );
+    h.write("node_modules/@my-scope/my-app/dist/my-app.bit-app.js", "require('./not-compiled-yet');\nmodule.exports = { name: 'my-app' };\n");
+    let r = h.run_with("run my-app --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
     assert!(!r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("Cannot find module") && r.out.contains("not-compiled-yet"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("Cannot find module") && r.out.contains("not-compiled-yet"), "{}", r.out);
     assert!(r.out.contains("bitx compile"), "{}", r.out);
     assert!(!r.out.contains("isn't registered"), "{}", r.out);
 }
@@ -668,12 +461,7 @@ fn an_app_named_by_app_name_is_known_by_it() {
 #[cfg(unix)]
 #[test]
 fn a_stopped_run_leaves_no_script_behind() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
@@ -686,14 +474,8 @@ fn a_stopped_run_leaves_no_script_behind() {
     gone.wait().unwrap();
     std::fs::write(tmp.join(format!("bitx-run-{gone_pid}.cjs")), "").unwrap();
     std::fs::write(tmp.join(format!("bitx-run-{}.cjs", std::process::id())), "").unwrap();
-    h.write(
-        "my-app/my-app.bit-app.js",
-        "module.exports = { name: 'my-app' };\n",
-    );
-    h.write(
-        "my-app/index.js",
-        "module.exports = require('./my-app.bit-app.js');\n",
-    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
     for sig in ["-TERM", "-INT"] {
         let _ = std::fs::remove_file(h.ws.join("pids.txt"));
@@ -714,22 +496,12 @@ fn a_stopped_run_leaves_no_script_behind() {
             std::thread::sleep(Duration::from_millis(200));
         }
         assert!(tmp.join(format!("bitx-run-{}.cjs", bitx.id())).exists());
-        assert!(
-            !tmp.join(format!("bitx-run-{gone_pid}.cjs")).exists(),
-            "a gone run's script was kept"
-        );
+        assert!(!tmp.join(format!("bitx-run-{gone_pid}.cjs")).exists(), "a gone run's script was kept");
         kill(sig, bitx.id());
         let _ = bitx.wait();
-        assert!(
-            !tmp.join(format!("bitx-run-{}.cjs", bitx.id())).exists(),
-            "kill {sig} left the run's script"
-        );
+        assert!(!tmp.join(format!("bitx-run-{}.cjs", bitx.id())).exists(), "kill {sig} left the run's script");
     }
-    assert!(
-        tmp.join(format!("bitx-run-{}.cjs", std::process::id()))
-            .exists(),
-        "a live process's script was removed"
-    );
+    assert!(tmp.join(format!("bitx-run-{}.cjs", std::process::id())).exists(), "a live process's script was removed");
 }
 
 /// `app list --json` ids as legacy's (listAppsIdsAndNames: the component id's toString): no version - and no trailing
@@ -738,21 +510,11 @@ fn a_stopped_run_leaves_no_script_behind() {
 fn app_list_json_ids_are_legacys() {
     let h = Helper::new();
     h.write("site/site.bit-app.js", "const { FrameworkApp } = require('./framework-app');\nmodule.exports = FrameworkApp.from({\n  appName: 'storefront',\n  entry: './site.app-root'\n});\n");
-    h.write(
-        "site/framework-app.js",
-        "module.exports = { FrameworkApp: { from: (o) => o } };\n",
-    );
+    h.write("site/framework-app.js", "module.exports = { FrameworkApp: { from: (o) => o } };\n");
     h.write("site/site.app-root.js", "module.exports = 1;\n");
     h.write("site/index.js", "module.exports = 1;\n");
     h.bit("add site");
-    let ids = |h: &Helper| -> Vec<String> {
-        h.json("app list")
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|a| a["id"].as_str().map(String::from))
-            .collect()
-    };
+    let ids = |h: &Helper| -> Vec<String> { h.json("app list").as_array().unwrap().iter().filter_map(|a| a["id"].as_str().map(String::from)).collect() };
     assert_eq!(ids(&h), vec!["my-scope/site"]);
     h.bit("tag -m first");
     assert_eq!(ids(&h), vec!["my-scope/site@0.0.1"]);
@@ -777,20 +539,12 @@ fn an_app_type_registered_by_an_installed_aspect_is_known() {
 /// type and register the app.
 #[test]
 fn run_loads_the_installed_aspect_registering_the_apps_type_first() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = Helper::new();
     installed_app_type_fixture(&h);
-    h.write(
-        "node_modules/@teambit/bit/package.json",
-        &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string(),
-    );
+    h.write("node_modules/@teambit/bit/package.json", &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string());
     // a framework that knows the edge-host type only once its aspect is loaded
     h.write(
         "node_modules/@teambit/bit/dist/load-bit.js",
@@ -821,28 +575,11 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "node_modules/@teambit/bit/node_modules/@teambit/application/package.json",
-        &json!({ "name": "@teambit/application", "version": "1.0.0", "main": "index.js" })
-            .to_string(),
-    );
-    h.write(
-        "node_modules/@teambit/bit/node_modules/@teambit/application/index.js",
-        "module.exports = {};\n",
-    );
-    h.write(
-        "node_modules/@teambit/bit/node_modules/@teambit/application/app-context.js",
-        "exports.AppContext = class AppContext {};\n",
-    );
-    let r = h.run_with(
-        "run portal --skip-compile --no-browser",
-        &[("BITX_BIT_CLOUD", "off")],
-    );
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/package.json", &json!({ "name": "@teambit/application", "version": "1.0.0", "main": "index.js" }).to_string());
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/index.js", "module.exports = {};\n");
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/app-context.js", "exports.AppContext = class AppContext {};\n");
+    let r = h.run_with("run portal --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
     let log = std::fs::read_to_string(h.ws.join("run-log.txt")).unwrap_or_default();
     assert!(r.ok, "{}\n{log}", r.out);
-    assert_eq!(
-        log, "loadAspects acme.edge/edge-host@1.0.0\nran portal\n",
-        "{}",
-        r.out
-    );
+    assert_eq!(log, "loadAspects acme.edge/edge-host@1.0.0\nran portal\n", "{}", r.out);
 }

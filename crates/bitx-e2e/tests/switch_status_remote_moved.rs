@@ -24,10 +24,7 @@ fn moved_by_other(h: &Helper) -> (String, String) {
     b.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
     b.bit("tag --unmodified");
     b.bit("export");
-    (
-        head(&b, &format!("{R}/comp1")),
-        head(&b, &format!("{R}/comp2")),
-    )
+    (head(&b, &format!("{R}/comp1")), head(&b, &format!("{R}/comp2")))
 }
 
 /// main's remote ref at `c1` / `c2` (heads whose Versions the local scope may not have: a heads-only fetch)
@@ -44,20 +41,8 @@ fn staged_versions(status: &Value, name: &str) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|s| {
-            s["id"]
-                .as_str()
-                .unwrap_or_default()
-                .ends_with(&format!("/{name}"))
-        })
-        .map(|s| {
-            s["versions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect()
-        })
+        .find(|s| s["id"].as_str().unwrap_or_default().ends_with(&format!("/{name}")))
+        .map(|s| s["versions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect())
         .unwrap_or_default()
 }
 
@@ -84,11 +69,7 @@ fn status_after_switch_to_main_that_moved_lists_nothing_to_export() {
     h.settle();
 
     let status = h.status();
-    assert_eq!(
-        len(&status["stagedComponents"]),
-        0,
-        "nothing was made on main here: {status}"
-    );
+    assert_eq!(len(&status["stagedComponents"]), 0, "nothing was made on main here: {status}");
     assert_eq!(len(&status["outdatedComponents"]), 2, "{status}");
     let out = h.bit("export");
     assert!(out.contains("nothing to export"), "{out}");
@@ -121,25 +102,13 @@ fn a_remote_head_of_unknown_ancestry_leaves_only_local_versions_staged() {
 
     let status = h.status();
     let staged = status["stagedComponents"].as_array().unwrap();
-    assert!(
-        !staged
-            .iter()
-            .any(|s| s["id"].as_str().unwrap_or_default().contains("comp2")),
-        "comp2 has nothing made here: {status}"
-    );
+    assert!(!staged.iter().any(|s| s["id"].as_str().unwrap_or_default().contains("comp2")), "comp2 has nothing made here: {status}");
     for s in staged {
-        assert_eq!(
-            s["versions"],
-            json!(["0.0.3"]),
-            "only comp1's local tag: {status}"
-        );
+        assert_eq!(s["versions"], json!(["0.0.3"]), "only comp1's local tag: {status}");
     }
     // comp1's local tag is beside a remote head it can't trace: export refuses it, and never offers comp2's history
     let out = h.run("export --dry-run").out;
-    assert!(
-        !out.contains("comp2") && !out.contains("0.0.1") && !out.contains("0.0.2"),
-        "{out}"
-    );
+    assert!(!out.contains("comp2") && !out.contains("0.0.1") && !out.contains("0.0.2"), "{out}");
 }
 
 /// An interrupted head refresh: the remote's Component merged in (its head a version the local scope doesn't have)
@@ -151,27 +120,16 @@ fn component_merged_before_ref_written_lists_nothing() {
     moved_by_other(&h);
     for name in ["comp1", "comp2"] {
         let hash = sha1(&format!("{R}/{name}"));
-        fs::copy(
-            obj_path(&h.root.join(R), &hash),
-            obj_path(&h.ws.join(".bit"), &hash),
-        )
-        .unwrap();
+        fs::copy(obj_path(&h.root.join(R), &hash), obj_path(&h.ws.join(".bit"), &hash)).unwrap();
     }
     let st = h.status();
-    assert_eq!(
-        len(&st["stagedComponents"]),
-        0,
-        "nothing was made here: {st}"
-    );
+    assert_eq!(len(&st["stagedComponents"]), 0, "nothing was made here: {st}");
     assert_eq!(len(&st["mergePendingComponents"]), 0, "{st}");
     let out = h.run("export --dry-run");
     assert!(out.out.contains("nothing to export"), "{}", out.out);
     let _ = h.run("reset --all");
     let c = cat(&h, &format!("{R}/comp1"));
-    assert!(
-        c["versions"].get("0.0.2").is_some(),
-        "the remote's 0.0.2 stays: {c}"
-    );
+    assert!(c["versions"].get("0.0.2").is_some(), "the remote's 0.0.2 stays: {c}");
     let lc = h.run("lane create dev");
     assert!(lc.ok, "{}", lc.out);
 }
@@ -188,11 +146,7 @@ fn reset_then_retag_stays_staged_with_unknown_ref() {
     point_remote_main_at(&h, &c1, &c2);
     assert!(!has_object(&h, &c1));
     let st = h.status();
-    assert_eq!(
-        staged_versions(&st, "comp1"),
-        vec!["0.0.2".to_string()],
-        "{st}"
-    );
+    assert_eq!(staged_versions(&st, "comp1"), vec!["0.0.2".to_string()], "{st}");
     assert!(staged_versions(&st, "comp2").is_empty(), "{st}");
     h.bit("reset --all");
     let st = h.status();
@@ -227,11 +181,7 @@ fn local_tag_survives_import_objects_then_unknown_ref() {
     h.settle();
     point_remote_main_at(&h, &c1, &c2);
     let st = h.status();
-    assert_eq!(
-        staged_versions(&st, "comp1"),
-        vec!["0.0.2".to_string()],
-        "{st}"
-    );
+    assert_eq!(staged_versions(&st, "comp1"), vec!["0.0.2".to_string()], "{st}");
 }
 
 /// the remote gone (offline) during the switch and its background refresh: the refs stay, nothing is staged
@@ -293,17 +243,8 @@ fn x_lane_merge_from_behind_main_marks_only_unexported() {
     let lane_snap = head_of_lane(&b, "dev", "comp1");
     sw(&h, &format!("lane merge {R}/dev -x --no-squash"));
     let c = cat(&h, &format!("{R}/comp1"));
-    assert!(
-        c["state"]["versions"]["0.0.2"]["local"] != true,
-        "0.0.2 was exported by ws2, yet marked local: {}",
-        c["state"]
-    );
-    assert_eq!(
-        c["state"]["versions"][lane_snap.as_str()]["local"],
-        true,
-        "{}",
-        c["state"]
-    );
+    assert!(c["state"]["versions"]["0.0.2"]["local"] != true, "0.0.2 was exported by ws2, yet marked local: {}", c["state"]);
+    assert_eq!(c["state"]["versions"][lane_snap.as_str()]["local"], true, "{}", c["state"]);
 }
 
 /// a remote scope without a VersionHistory object (an older scope) whose main moved two tags: the switch's background
@@ -322,10 +263,7 @@ fn x_remote_without_version_history_moved_two() {
     b.bit("tag --unmodified");
     b.bit("export");
     for n in ["comp1", "comp2"] {
-        let _ = fs::remove_file(obj_path(
-            &h.root.join(R),
-            &sha1(&format!("{R}/{n}:VersionHistory")),
-        ));
+        let _ = fs::remove_file(obj_path(&h.root.join(R), &sha1(&format!("{R}/{n}:VersionHistory"))));
     }
     sw(&h, "switch main -x");
     h.settle();
@@ -357,10 +295,7 @@ fn x_crash_after_refs_before_components() {
         }
         refs.push(json!({ "id": { "scope": R, "name": n }, "head": hd }));
     }
-    h.write(
-        &format!(".bit/refs/remotes/{R}/main"),
-        &Value::Array(refs).to_string(),
-    );
+    h.write(&format!(".bit/refs/remotes/{R}/main"), &Value::Array(refs).to_string());
     let st = h.status();
     assert_eq!(len(&st["stagedComponents"]), 0, "{st}");
     assert_eq!(len(&st["mergePendingComponents"]), 0, "{st}");

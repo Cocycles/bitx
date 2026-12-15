@@ -31,10 +31,7 @@ fn workspace() -> Helper {
 fn app_list_shows_apps_and_services_that_have_a_run_script() {
     let h = workspace();
     let out = h.bit("app list");
-    assert!(
-        out.contains("web") && out.contains("package-script"),
-        "{out}"
-    );
+    assert!(out.contains("web") && out.contains("package-script"), "{out}");
     assert!(out.contains("billing"), "{out}");
     assert!(!out.contains("money"), "{out}");
 }
@@ -44,9 +41,7 @@ fn run_runs_the_pre_script_then_the_dev_script_from_the_package_with_the_port() 
     let h = workspace();
     let out = h.bit("run web --port 4567 --skip-compile");
     let pre = out.find("predev ran").unwrap_or_else(|| panic!("{out}"));
-    let dev = out
-        .find("dev ran in web on port 4567 as dev")
-        .unwrap_or_else(|| panic!("{out}"));
+    let dev = out.find("dev ran in web on port 4567 as dev").unwrap_or_else(|| panic!("{out}"));
     assert!(pre < dev, "{out}");
 }
 

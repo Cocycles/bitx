@@ -15,12 +15,7 @@ use common::*;
 const R: &str = "remote-scope";
 
 fn id_str(v: &Value) -> String {
-    format!(
-        "{}/{}@{}",
-        v["scope"].as_str().unwrap_or(""),
-        v["name"].as_str().unwrap_or(""),
-        v["version"].as_str().unwrap_or("")
-    )
+    format!("{}/{}@{}", v["scope"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or(""), v["version"].as_str().unwrap_or(""))
 }
 
 fn cat(h: &Helper, id: &str) -> Value {
@@ -43,12 +38,7 @@ fn the_graph_has_the_dependency_edges() {
         for version in model["versions"].as_object().unwrap().keys() {
             let source = format!("{R}/{name}@{version}");
             let v = cat(&h, &format!("{name}@{version}"));
-            for dep in v["dependencies"]
-                .as_array()
-                .into_iter()
-                .chain(v["devDependencies"].as_array())
-                .flatten()
-            {
+            for dep in v["dependencies"].as_array().into_iter().chain(v["devDependencies"].as_array()).flatten() {
                 edges.push((source.clone(), id_str(&dep["id"])));
             }
             nodes.push(source);

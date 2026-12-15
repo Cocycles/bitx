@@ -26,10 +26,7 @@ fn remote_dir(h: &Helper) -> PathBuf {
 }
 
 fn write_comp1(h: &Helper, suffix: &str) {
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = () => 'comp1{suffix}';"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{suffix}';"));
 }
 
 /// `reInitRemoteScope()`.
@@ -52,11 +49,7 @@ fn cat_component_in(h: &Helper, id: &str, scope: Option<&PathBuf>) -> Option<Val
 }
 
 fn sha1(s: &str) -> String {
-    let mut child = Command::new(sha1_tool())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = Command::new(sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     use std::io::Write;
     child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
@@ -66,10 +59,7 @@ fn sha1(s: &str) -> String {
 /// `catVersionHistory(id, remotePath)`.
 fn remote_version_history(h: &Helper, id: &str) -> Value {
     let hash = sha1(&format!("{id}:VersionHistory"));
-    let out = h.bit(&format!(
-        "cat-object {hash} --scope {}",
-        remote_dir(h).display()
-    ));
+    let out = h.bit(&format!("cat-object {hash} --scope {}", remote_dir(h).display()));
     serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap()
 }
 
@@ -103,12 +93,8 @@ fn export_to_a_reinitialized_remote_fails_on_missing_versions() {
 fn export_all_versions_to_a_reinitialized_remote() {
     let h = exported_then_remote_reinit();
     h.bit("export --all-versions");
-    let remote = cat_component_in(&h, &format!("{R}/comp1"), Some(&remote_dir(&h)))
-        .expect("comp1 on the remote");
-    assert!(
-        remote["versions"]["0.0.1"].is_string() && remote["versions"]["0.0.2"].is_string(),
-        "{remote}"
-    );
+    let remote = cat_component_in(&h, &format!("{R}/comp1"), Some(&remote_dir(&h))).expect("comp1 on the remote");
+    assert!(remote["versions"]["0.0.1"].is_string() && remote["versions"]["0.0.2"].is_string(), "{remote}");
 }
 
 // ---------------------------------------------------------------- export, tag and export

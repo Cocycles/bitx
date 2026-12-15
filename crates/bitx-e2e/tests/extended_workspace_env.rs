@@ -41,20 +41,11 @@ export default new ChildEnv();
 fn extended_env_workspace() -> Helper {
     let h = Helper::new();
     h.write("base-env/base-env.bit-env.ts", BASE_ENV);
-    h.write(
-        "base-env/index.ts",
-        "export { BaseEnv } from './base-env.bit-env';\n",
-    );
+    h.write("base-env/index.ts", "export { BaseEnv } from './base-env.bit-env';\n");
     h.write("child-env/child-env.bit-env.ts", CHILD_ENV);
-    h.write(
-        "child-env/index.ts",
-        "export { ChildEnv } from './child-env.bit-env';\n",
-    );
+    h.write("child-env/index.ts", "export { ChildEnv } from './child-env.bit-env';\n");
     h.write("widget/index.ts", "export const widget = () => 'widget';\n");
-    h.write(
-        "widget/widget.composition.tsx",
-        "import { widget } from './index';\nexport const Basic = () => widget();\n",
-    );
+    h.write("widget/widget.composition.tsx", "import { widget } from './index';\nexport const Basic = () => widget();\n");
     h.bit("add base-env child-env widget");
     h.bit("env set base-env teambit.envs/env");
     h.bit("env set child-env teambit.envs/env");
@@ -65,8 +56,7 @@ fn extended_env_workspace() -> Helper {
 
 fn plain(h: &Helper, line: &str) -> Value {
     let out = h.bit(line);
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
 }
 
 /// The Version `.bitmap` points `name` at.
@@ -84,26 +74,12 @@ fn names(v: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| {
-            e["name"].as_str().map(String::from).unwrap_or_else(|| {
-                format!(
-                    "{}/{}",
-                    e["extensionId"]["scope"].as_str().unwrap_or(""),
-                    e["extensionId"]["name"].as_str().unwrap_or("")
-                )
-            })
-        })
+        .map(|e| e["name"].as_str().map(String::from).unwrap_or_else(|| format!("{}/{}", e["extensionId"]["scope"].as_str().unwrap_or(""), e["extensionId"]["name"].as_str().unwrap_or(""))))
         .collect()
 }
 
 fn data<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v["extensions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == name)
-        .map(|e| &e["data"])
-        .unwrap_or(&Value::Null)
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == name).map(|e| &e["data"]).unwrap_or(&Value::Null)
 }
 
 #[test]
@@ -137,10 +113,7 @@ fn a_component_on_an_env_extending_a_workspace_env_records_legacys_preview_data(
     // legacy: each env's own preview data, with what it supports as an env (calculateDataForEnvComponent)
     for env in ["child-env", "base-env"] {
         let v = version_of(&h, env);
-        assert!(
-            names(&v).contains(&"teambit.preview/preview".to_string()),
-            "{env}: {v:#}"
-        );
+        assert!(names(&v).contains(&"teambit.preview/preview".to_string()), "{env}: {v:#}");
         assert_eq!(
             data(&v, "teambit.preview/preview"),
             &json!({
@@ -150,11 +123,7 @@ fn a_component_on_an_env_extending_a_workspace_env_records_legacys_preview_data(
             "{env}"
         );
         // legacy describes a new env as loaded before the snap: with no version, by its bare id
-        assert_eq!(
-            data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"],
-            json!(format!("my-scope/{env}")),
-            "{env}"
-        );
+        assert_eq!(data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"], json!(format!("my-scope/{env}")), "{env}");
     }
 }
 
@@ -171,21 +140,11 @@ fn a_snapped_env_is_described_at_the_version_it_was_loaded_at() {
     let h = extended_env_workspace();
     h.bit("snap -m first --ignore-issues *");
     let before = bitmap_version(&h, "child-env");
-    h.write(
-        "child-env/child-env.bit-env.ts",
-        &CHILD_ENV.replace(
-            "name = 'child-env';",
-            "name = 'child-env';\n  description = 'changed';",
-        ),
-    );
+    h.write("child-env/child-env.bit-env.ts", &CHILD_ENV.replace("name = 'child-env';", "name = 'child-env';\n  description = 'changed';"));
     h.bit("compile");
     h.bit("snap -m second --ignore-issues child-env");
     let v = version_of(&h, "child-env");
-    assert_eq!(
-        data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"],
-        json!(format!("my-scope/child-env@{before}")),
-        "{v:#}"
-    );
+    assert_eq!(data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"], json!(format!("my-scope/child-env@{before}")), "{v:#}");
 }
 
 /// The env's answer is kept per build of the env - the env class and the envs it extends, not only its entry file
@@ -197,10 +156,7 @@ fn a_parent_envs_edit_reaches_the_snap_of_a_component_on_the_child_env() {
     let h = extended_env_workspace();
     // the env asked before the edit (show computes the new component's Version)
     h.bit("show widget");
-    h.write(
-        "base-env/base-env.bit-env.ts",
-        &BASE_ENV.replace("splitComponentBundle: true", "splitComponentBundle: false"),
-    );
+    h.write("base-env/base-env.bit-env.ts", &BASE_ENV.replace("splitComponentBundle: true", "splitComponentBundle: false"));
     h.bit("compile");
     h.bit("snap -m first --ignore-issues *");
     let widget = version_of(&h, "widget");
@@ -217,23 +173,14 @@ fn a_parent_envs_edit_reaches_the_snap_of_a_component_on_the_child_env() {
 fn components_on_one_new_env_ask_it_once() {
     let h = extended_env_workspace();
     for name in ["gadget", "gizmo", "doohickey"] {
-        h.write(
-            &format!("{name}/index.ts"),
-            &format!("export const {name} = () => '{name}';\n"),
-        );
+        h.write(&format!("{name}/index.ts"), &format!("export const {name} = () => '{name}';\n"));
         h.bit(&format!("add {name}"));
         h.bit(&format!("env set {name} my-scope/child-env"));
     }
     h.bit("snap -m first --ignore-issues *");
     let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     // (each probe ends answering, or stopped: parallel probes of one env got in each other's way, answering nothing)
-    let probes = log
-        .lines()
-        .filter(|l| {
-            l.contains("my-scope/child-env@")
-                && (l.contains(" answered at ") || l.contains("stopped the probe"))
-        })
-        .count();
+    let probes = log.lines().filter(|l| l.contains("my-scope/child-env@") && (l.contains(" answered at ") || l.contains("stopped the probe"))).count();
     assert_eq!(probes, 1, "{log}");
 }
 
@@ -244,12 +191,7 @@ fn components_on_one_new_env_ask_it_once() {
 /// preview data below (the UI: `includesEnvTemplate` for the env strategy).
 #[test]
 fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     let h = extended_env_workspace();
@@ -262,18 +204,10 @@ fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
     h.write("gadget/index.ts", "export const gadget = () => 'gadget';\n");
     h.bit("add gadget");
     h.bit("env set gadget my-scope/child-env");
-    assert_eq!(
-        ui_preview(&h, "my-scope/gadget"),
-        json!({ "includesEnvTemplate": true, "isScaling": true, "useNameParam": true }),
-        "new"
-    );
+    assert_eq!(ui_preview(&h, "my-scope/gadget"), json!({ "includesEnvTemplate": true, "isScaling": true, "useNameParam": true }), "new");
     h.bit("snap -m second --ignore-issues gadget");
     let gadget = version_of(&h, "gadget");
-    assert_eq!(
-        data(&gadget, "teambit.pkg/pkg")["packageJsonModification"],
-        json!({ "sideEffects": false }),
-        "{gadget:#}"
-    );
+    assert_eq!(data(&gadget, "teambit.pkg/pkg")["packageJsonModification"], json!({ "sideEffects": false }), "{gadget:#}");
     assert_eq!(
         data(&gadget, "teambit.preview/preview"),
         &json!({ "doesScaling": true, "onlyOverview": true, "useNameParam": true, "strategyName": "env", "splitComponentBundle": true }),
@@ -288,19 +222,10 @@ fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
 fn a_preview_setting_the_env_drops_leaves_the_next_snap() {
     let h = extended_env_workspace();
     h.bit("snap -m first --ignore-issues *");
-    assert_eq!(
-        data(&version_of(&h, "widget"), "teambit.preview/preview")["strategyName"],
-        json!("component")
-    );
-    h.write(
-        "base-env/base-env.bit-env.ts",
-        &BASE_ENV.replace("strategyName: 'component', ", ""),
-    );
+    assert_eq!(data(&version_of(&h, "widget"), "teambit.preview/preview")["strategyName"], json!("component"));
+    h.write("base-env/base-env.bit-env.ts", &BASE_ENV.replace("strategyName: 'component', ", ""));
     h.bit("compile");
-    h.write(
-        "widget/index.ts",
-        "export const widget = () => 'widget';\nexport const more = 1;\n",
-    );
+    h.write("widget/index.ts", "export const widget = () => 'widget';\nexport const more = 1;\n");
     h.bit("snap -m second --ignore-issues widget");
     let widget = version_of(&h, "widget");
     assert_eq!(
@@ -314,12 +239,7 @@ fn a_preview_setting_the_env_drops_leaves_the_next_snap() {
 fn probes_in_last_command(h: &Helper, env: &str) -> usize {
     let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     let last = log.rfind("] bitx ").map(|i| &log[i..]).unwrap_or("");
-    last.lines()
-        .filter(|l| {
-            l.contains(&format!("{env}@"))
-                && (l.contains(" answered at ") || l.contains("stopped the probe"))
-        })
-        .count()
+    last.lines().filter(|l| l.contains(&format!("{env}@")) && (l.contains(" answered at ") || l.contains("stopped the probe"))).count()
 }
 
 /// An exported workspace env snapped again only as a dependent (a component it imports changed) gets a new local
@@ -330,10 +250,7 @@ fn a_dependent_snap_of_an_exported_env_doesnt_ask_it_again() {
     let h = Helper::with_remote("remote-scope");
     h.write("shared/index.ts", "export const label = 'shared';\n");
     h.write("my-env/my-env.bit-env.ts", &BASE_ENV.replace("export class BaseEnv {\n  name = 'base-env';", "import { label } from '@remote-scope/shared';\nexport class MyEnv {\n  name = 'my-env';\n  label = label;").replace("new BaseEnv()", "new MyEnv()"));
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';\n",
-    );
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
     h.write("widget/index.ts", "export const widget = () => 'widget';\n");
     h.bit("add shared my-env widget");
     h.bit("env set my-env teambit.envs/env");
@@ -342,31 +259,16 @@ fn a_dependent_snap_of_an_exported_env_doesnt_ask_it_again() {
     h.bit("snap -m first --ignore-issues *");
     h.bit("export");
     // the env snapped again as a dependent of `shared`: a new local version, the same build
-    h.write(
-        "shared/index.ts",
-        "export const label = 'shared';\nexport const more = 1;\n",
-    );
+    h.write("shared/index.ts", "export const label = 'shared';\nexport const more = 1;\n");
     h.bit("snap -m second --ignore-issues *");
-    h.write(
-        "widget/index.ts",
-        "export const widget = () => 'widget';\nexport const more = 1;\n",
-    );
+    h.write("widget/index.ts", "export const widget = () => 'widget';\nexport const more = 1;\n");
     h.bit("snap -m third --ignore-issues *");
-    assert_eq!(
-        probes_in_last_command(&h, "remote-scope/my-env"),
-        0,
-        "{}",
-        std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default()
-    );
+    assert_eq!(probes_in_last_command(&h, "remote-scope/my-env"), 0, "{}", std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default());
     assert!(names(&version_of(&h, "widget")).contains(&"teambit.preview/preview".to_string()));
 }
 
 fn objects_dir(h: &Helper) -> std::path::PathBuf {
-    [h.ws.join(".bit"), h.ws.join(".git").join("bit")]
-        .into_iter()
-        .map(|p| p.join("objects"))
-        .find(|p| p.is_dir())
-        .expect("local scope objects")
+    [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
 }
 
 /// Rewrite the Version `.bitmap` points `name` at (in place, under its hash) with `edit`.
@@ -377,9 +279,7 @@ fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
     let hash = comp["versions"][&v].as_str().map(String::from).unwrap_or(v);
     let path = objects_dir(h).join(&hash[..2]).join(&hash[2..]);
     let mut bytes = Vec::new();
-    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap())
-        .read_to_end(&mut bytes)
-        .unwrap();
+    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut bytes).unwrap();
     let nul = bytes.iter().position(|b| *b == 0).unwrap();
     let header = String::from_utf8(bytes[..nul].to_vec()).unwrap();
     let mut value: Value = serde_json::from_slice(&bytes[nul + 1..]).unwrap();
@@ -399,55 +299,29 @@ fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
 fn a_deletion_snap_adds_no_preview_data() {
     let h = extended_env_workspace();
     h.bit("snap -m first --ignore-issues *");
-    edit_current_version(&h, "widget", |v| {
-        v["extensions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|e| e["name"] != "teambit.preview/preview")
-    });
+    edit_current_version(&h, "widget", |v| v["extensions"].as_array_mut().unwrap().retain(|e| e["name"] != "teambit.preview/preview"));
     h.bit("delete widget --silent");
     h.bit("snap -m deleted --ignore-issues *");
     // (out of .bitmap now: the component's head)
-    let head = plain(&h, "cat-component widget")["head"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let head = plain(&h, "cat-component widget")["head"].as_str().unwrap().to_string();
     let v = plain(&h, &format!("cat-object {head}"));
-    assert!(
-        !names(&v).contains(&"teambit.preview/preview".to_string()),
-        "{v:#}"
-    );
-    assert!(
-        names(&v).contains(&"teambit.component/remove".to_string()),
-        "{v:#}"
-    );
+    assert!(!names(&v).contains(&"teambit.preview/preview".to_string()), "{v:#}");
+    assert!(names(&v).contains(&"teambit.component/remove".to_string()), "{v:#}");
 }
 
 /// The UI's `preview` of `id`, asked from a `bitx start` (stopped before returning).
 fn ui_preview(h: &Helper, id: &str) -> Value {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let log = h.root.join(format!("start-{port}.log"));
     let mut child = Command::new(bin())
         .current_dir(&h.ws)
-        .args([
-            "start",
-            "--port",
-            &port.to_string(),
-            "--no-browser",
-            "--skip-compilation",
-        ])
+        .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
         .env("HOME", h.root.join("home"))
         .env("USERPROFILE", h.root.join("home"))
         .env("CI", "1")
         .env("BITX_BIT_CLOUD", "off")
         .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
-        .stderr(Stdio::from(
-            std::fs::File::options().append(true).open(&log).unwrap(),
-        ))
+        .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
         .spawn()
         .unwrap();
     let query = json!({ "query": format!("{{ getHost {{ get(id: \"{id}\") {{ preview {{ includesEnvTemplate isScaling useNameParam }} }} }} }}") }).to_string();
@@ -464,14 +338,11 @@ fn ui_preview(h: &Helper, id: &str) -> Value {
         // (a chunked body: its JSON between the chunk sizes)
         let body = &body[body.find('{')?..=body.rfind('}')?];
         let v: Value = serde_json::from_str(body).ok()?;
-        v["data"]["getHost"]["get"]["preview"]
-            .is_object()
-            .then(|| v["data"]["getHost"]["get"]["preview"].clone())
+        v["data"]["getHost"]["get"]["preview"].is_object().then(|| v["data"]["getHost"]["get"]["preview"].clone())
     };
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut answer = None;
-    while answer.is_none() && Instant::now() < deadline && child.try_wait().ok().flatten().is_none()
-    {
+    while answer.is_none() && Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
         answer = ask();
         if answer.is_none() {
             std::thread::sleep(Duration::from_millis(300));
@@ -479,24 +350,14 @@ fn ui_preview(h: &Helper, id: &str) -> Value {
     }
     let _ = child.kill();
     let _ = child.wait();
-    answer.unwrap_or_else(|| {
-        panic!(
-            "no preview for {id} from bitx start\nconsole:\n{}",
-            std::fs::read_to_string(&log).unwrap_or_default()
-        )
-    })
+    answer.unwrap_or_else(|| panic!("no preview for {id} from bitx start\nconsole:\n{}", std::fs::read_to_string(&log).unwrap_or_default()))
 }
 
 /// Legacy's `bit start` answers `preview` for the component with the env's settings (not the fallbacks: no `name=`
 /// in the composition iframe, so switching compositions never changes the preview), before a snap and after one.
 #[test]
 fn the_ui_serves_the_preview_settings_of_an_env_extending_a_workspace_env() {
-    if Command::new("node")
-        .arg("--version")
-        .output()
-        .map(|o| !o.status.success())
-        .unwrap_or(true)
-    {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
     // (the prebuilt UI and preview runtime: Bit's runtime's, which the install linked - never written to here)

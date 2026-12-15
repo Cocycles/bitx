@@ -31,11 +31,7 @@ fn fixture() -> Fixture {
     h.bit("lane create dev");
     h.bit("snap --unmodified -m s1");
     let after_first_snap = snapshot(&h, "after-first-snap");
-    Fixture {
-        h,
-        head_on_main,
-        after_first_snap,
-    }
+    Fixture { h, head_on_main, after_first_snap }
 }
 
 /// … › when the lane is ahead by only 1 snap, so there is nothing to squash › should not add the squashed prop into
@@ -81,10 +77,7 @@ fn merged_in_a_fresh_workspace() -> (Helper, Helper) {
     h.bit("snap --unmodified -m s3");
     h.bit("export");
     let b = fresh(&h, "ws2");
-    sw(
-        &b,
-        &format!("lane merge {R}/dev --skip-dependency-installation"),
-    );
+    sw(&b, &format!("lane merge {R}/dev --skip-dependency-installation"));
     (h, b)
 }
 
@@ -118,31 +111,15 @@ fn a_squash_merge_updates_the_remote_version_history() {
     let out = Command::new(bin())
         .current_dir(h.root.join(R))
         .args(["cat-version-history", &format!("{R}/comp1"), "--json"])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .output()
         .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "cat-version-history: {text}");
-    let vh: Value = serde_json::from_str(&text[text.find('{').unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("{e}: {text}"));
+    let vh: Value = serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}: {text}"));
     let head = head(&b, &format!("{R}/comp1"));
-    let v = vh["versions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["hash"] == head.as_str())
-        .cloned()
-        .unwrap_or_else(|| panic!("{head} not in {vh}"));
+    let v = vh["versions"].as_array().unwrap().iter().find(|v| v["hash"] == head.as_str()).cloned().unwrap_or_else(|| panic!("{head} not in {vh}"));
     assert_eq!(len(&v["parents"]), 0, "{v}");
     assert_eq!(len(&v["squashed"]), 1, "{v}");
 }

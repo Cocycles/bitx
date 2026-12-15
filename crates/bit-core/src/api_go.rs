@@ -15,15 +15,10 @@ const READER: &str = include_str!("api_go.go");
 
 /// The reader's binary, built when this bitx's reader isn't yet.
 fn reader() -> Result<PathBuf, String> {
-    let go = crate::platform::which("go")
-        .ok_or_else(|| "Go isn't installed: its API wasn't read".to_string())?;
+    let go = crate::platform::which("go").ok_or_else(|| "Go isn't installed: its API wasn't read".to_string())?;
     let hash = crate::hash::sha1_hex(READER.as_bytes());
     let dir = crate::platform::bitx_dir().join("api-go").join(&hash[..12]);
-    let bin = dir.join(if cfg!(windows) {
-        "api-go.exe"
-    } else {
-        "api-go"
-    });
+    let bin = dir.join(if cfg!(windows) { "api-go.exe" } else { "api-go" });
     if bin.is_file() {
         return Ok(bin);
     }
@@ -47,23 +42,14 @@ fn reader() -> Result<PathBuf, String> {
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "building the API reader failed: {}",
-            err.lines()
-                .last()
-                .unwrap_or("go build exited with an error")
-        ));
+        return Err(format!("building the API reader failed: {}", err.lines().last().unwrap_or("go build exited with an error")));
     }
     std::fs::rename(&tmp, &bin).map_err(|e| format!("writing the API reader: {e}"))?;
     Ok(bin)
 }
 
 /// The API of the module in `dir`, whose entry is `main_file`; what couldn't be read goes to `problems`.
-pub fn module_api(
-    dir: &Path,
-    main_file: &str,
-    problems: &mut Vec<(String, String)>,
-) -> Vec<ApiItem> {
+pub fn module_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
     let bin = match reader() {
         Ok(b) => b,
         Err(e) => {
@@ -75,22 +61,11 @@ pub fn module_api(
         Ok(o) if o.status.success() => o,
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
-            problems.push((
-                main_file.to_string(),
-                format!(
-                    "reading its API failed: {}",
-                    err.lines()
-                        .last()
-                        .unwrap_or("the reader exited with an error")
-                ),
-            ));
+            problems.push((main_file.to_string(), format!("reading its API failed: {}", err.lines().last().unwrap_or("the reader exited with an error"))));
             return Vec::new();
         }
         Err(e) => {
-            problems.push((
-                main_file.to_string(),
-                format!("running the API reader: {e}"),
-            ));
+            problems.push((main_file.to_string(), format!("running the API reader: {e}")));
             return Vec::new();
         }
     };
@@ -102,10 +77,7 @@ pub fn module_api(
         }
     };
     for p in v["problems"].as_array().into_iter().flatten() {
-        problems.push((
-            p[0].as_str().unwrap_or(main_file).to_string(),
-            p[1].as_str().unwrap_or("").to_string(),
-        ));
+        problems.push((p[0].as_str().unwrap_or(main_file).to_string(), p[1].as_str().unwrap_or("").to_string()));
     }
     serde_json::from_value(v["items"].clone()).unwrap_or_else(|e| {
         problems.push((main_file.to_string(), format!("reading its API: {e}")));
@@ -120,8 +92,7 @@ mod tests {
 
     fn api(files: &[(&str, &str)]) -> Option<Vec<ApiItem>> {
         crate::platform::which("go")?;
-        let dir =
-            std::env::temp_dir().join(format!("bitx-api-go-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-api-go-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("go.mod"), "module example.com/money\n\ngo 1.22\n").unwrap();
         for (f, src) in files {
@@ -155,95 +126,27 @@ mod tests {
         assert_eq!(names, vec!["Money", "Format", "Pricer", "Max", "fx/Rate"]);
         let money = items.iter().find(|i| i.name == "Money").unwrap();
         assert_eq!(money.signature, "type Money struct");
-        let members: Vec<(&str, &str)> = money
-            .members
-            .iter()
-            .map(|m| (m.kind.as_str(), m.signature.as_str()))
-            .collect();
-        assert_eq!(
-            members,
-            vec![
-                ("property", "Cents: int64"),
-                ("method", "Add(o: Money): Money")
-            ]
-        );
-        assert_eq!(
-            items.iter().find(|i| i.name == "Format").unwrap().signature,
-            "Format(m: Money, ...opts: string): (string, error)"
-        );
-        assert!(
-            items
-                .iter()
-                .find(|i| i.name == "Pricer")
-                .unwrap()
-                .consumer_implemented
-        );
+        let members: Vec<(&str, &str)> = money.members.iter().map(|m| (m.kind.as_str(), m.signature.as_str())).collect();
+        assert_eq!(members, vec![("property", "Cents: int64"), ("method", "Add(o: Money): Money")]);
+        assert_eq!(items.iter().find(|i| i.name == "Format").unwrap().signature, "Format(m: Money, ...opts: string): (string, error)");
+        assert!(items.iter().find(|i| i.name == "Pricer").unwrap().consumer_implemented);
 
         let v = |old: &str, new: &str| {
             let a = api(&[("money.go", old)]).unwrap();
             let b = api(&[("money.go", new)]).unwrap();
-            diff(&a, &b)
-                .into_iter()
-                .map(|c| (c.name, c.verdict))
-                .collect::<Vec<_>>()
+            diff(&a, &b).into_iter().map(|c| (c.name, c.verdict)).collect::<Vec<_>>()
         };
         // a parameter added breaks callers; a function removed too; one added is a feature
-        assert_eq!(
-            v(
-                "package money\nfunc F(a int) {}\n",
-                "package money\nfunc F(a int, b int) {}\n"
-            ),
-            vec![("F".to_string(), BREAKING.to_string())]
-        );
-        assert_eq!(
-            v(
-                "package money\nfunc F() {}\nfunc G() {}\n",
-                "package money\nfunc F() {}\n"
-            ),
-            vec![("G".to_string(), BREAKING.to_string())]
-        );
-        assert_eq!(
-            v(
-                "package money\nfunc F() {}\n",
-                "package money\nfunc F() {}\nfunc G() {}\n"
-            ),
-            vec![("G".to_string(), FEATURE.to_string())]
-        );
+        assert_eq!(v("package money\nfunc F(a int) {}\n", "package money\nfunc F(a int, b int) {}\n"), vec![("F".to_string(), BREAKING.to_string())]);
+        assert_eq!(v("package money\nfunc F() {}\nfunc G() {}\n", "package money\nfunc F() {}\n"), vec![("G".to_string(), BREAKING.to_string())]);
+        assert_eq!(v("package money\nfunc F() {}\n", "package money\nfunc F() {}\nfunc G() {}\n"), vec![("G".to_string(), FEATURE.to_string())]);
         // a struct field added is a feature (Go's compatibility promise), one removed breaks
-        assert_eq!(
-            v(
-                "package money\ntype M struct{ A int }\n",
-                "package money\ntype M struct{ A, B int }\n"
-            ),
-            vec![("M.B".to_string(), FEATURE.to_string())]
-        );
-        assert_eq!(
-            v(
-                "package money\ntype M struct{ A, B int }\n",
-                "package money\ntype M struct{ A int }\n"
-            ),
-            vec![("M.B".to_string(), BREAKING.to_string())]
-        );
+        assert_eq!(v("package money\ntype M struct{ A int }\n", "package money\ntype M struct{ A, B int }\n"), vec![("M.B".to_string(), FEATURE.to_string())]);
+        assert_eq!(v("package money\ntype M struct{ A, B int }\n", "package money\ntype M struct{ A int }\n"), vec![("M.B".to_string(), BREAKING.to_string())]);
         // a method added to an interface breaks the types outside implementing it - unless it's sealed
-        assert_eq!(
-            v(
-                "package money\ntype I interface{ A() }\n",
-                "package money\ntype I interface{ A(); B() }\n"
-            ),
-            vec![("I.B".to_string(), BREAKING.to_string())]
-        );
-        assert_eq!(
-            v(
-                "package money\ntype I interface{ A(); x() }\n",
-                "package money\ntype I interface{ A(); B(); x() }\n"
-            ),
-            vec![("I.B".to_string(), COMPATIBLE.to_string())]
-        );
+        assert_eq!(v("package money\ntype I interface{ A() }\n", "package money\ntype I interface{ A(); B() }\n"), vec![("I.B".to_string(), BREAKING.to_string())]);
+        assert_eq!(v("package money\ntype I interface{ A(); x() }\n", "package money\ntype I interface{ A(); B(); x() }\n"), vec![("I.B".to_string(), COMPATIBLE.to_string())]);
         // unexported names aren't API
-        assert!(v(
-            "package money\nfunc f(a int) {}\n",
-            "package money\nfunc f() {}\n"
-        )
-        .is_empty());
+        assert!(v("package money\nfunc f(a int) {}\n", "package money\nfunc f() {}\n").is_empty());
     }
 }

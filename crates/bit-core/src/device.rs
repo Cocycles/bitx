@@ -35,24 +35,17 @@ pub const HEADER_SIGNATURE: &str = "X-Bit-Signature";
 /// leaves the machine. None when the OS doesn't tell. Read once per process.
 pub fn machine_id() -> Option<String> {
     static ID: OnceLock<Option<String>> = OnceLock::new();
-    ID.get_or_init(|| raw_machine_id().map(|raw| hash_machine_id(&raw)))
-        .clone()
+    ID.get_or_init(|| raw_machine_id().map(|raw| hash_machine_id(&raw))).clone()
 }
 
 fn hash_machine_id(raw: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(format!("bitx-machine-id:v1:{}", raw.trim().to_lowercase()))
-    )
+    format!("{:x}", Sha256::digest(format!("bitx-machine-id:v1:{}", raw.trim().to_lowercase())))
 }
 
 #[cfg(target_os = "macos")]
 fn raw_machine_id() -> Option<String> {
     // `"IOPlatformUUID" = "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"`
-    let out = std::process::Command::new("/usr/sbin/ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
-        .ok()?;
+    let out = std::process::Command::new("/usr/sbin/ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().find(|l| l.contains("\"IOPlatformUUID\""))?;
     let value = line.split('=').nth(1)?.trim().trim_matches('"').to_string();
@@ -62,31 +55,15 @@ fn raw_machine_id() -> Option<String> {
 #[cfg(windows)]
 fn raw_machine_id() -> Option<String> {
     // `    MachineGuid    REG_SZ    xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-            "/reg:64",
-        ])
-        .output()
-        .ok()?;
+    let out = std::process::Command::new("reg").args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid", "/reg:64"]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().find(|l| l.contains("MachineGuid"))?;
-    line.split_whitespace()
-        .last()
-        .map(String::from)
-        .filter(|v| !v.is_empty())
+    line.split_whitespace().last().map(String::from).filter(|v| !v.is_empty())
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn raw_machine_id() -> Option<String> {
-    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().find_map(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 // ---- the signing key
@@ -105,14 +82,8 @@ pub fn signing_key() -> Option<SigningKey> {
     if let Some(k) = &*cached {
         return k.clone();
     }
-    let stored = if crate::keychain::enabled() {
-        crate::keychain::get(crate::keychain::DEVICE_KEY_ACCOUNT)
-    } else {
-        std::fs::read_to_string(key_file()).ok()
-    };
-    let key = stored
-        .and_then(|s| B64.decode(s.trim()).ok())
-        .and_then(|b| SigningKey::from_slice(&b).ok());
+    let stored = if crate::keychain::enabled() { crate::keychain::get(crate::keychain::DEVICE_KEY_ACCOUNT) } else { std::fs::read_to_string(key_file()).ok() };
+    let key = stored.and_then(|s| B64.decode(s.trim()).ok()).and_then(|b| SigningKey::from_slice(&b).ok());
     *cached = Some(key.clone());
     key
 }
@@ -127,8 +98,7 @@ pub fn generate_key() -> SigningKey {
 pub fn save_key(key: &SigningKey) -> Result<()> {
     let encoded = B64.encode(key.to_bytes());
     if crate::keychain::enabled() {
-        crate::keychain::set(crate::keychain::DEVICE_KEY_ACCOUNT, &encoded)
-            .context("saving this machine's signing key")?;
+        crate::keychain::set(crate::keychain::DEVICE_KEY_ACCOUNT, &encoded).context("saving this machine's signing key")?;
     } else {
         write_private_file(&key_file(), &encoded)?;
     }
@@ -150,10 +120,7 @@ pub fn delete_key() -> Result<()> {
 
 /// The public key bit.cloud binds the token to: base64url (no padding) of its SubjectPublicKeyInfo DER.
 pub fn public_key(key: &SigningKey) -> Result<String> {
-    let der = key
-        .verifying_key()
-        .to_public_key_der()
-        .map_err(|e| anyhow::anyhow!("encoding the public key: {e}"))?;
+    let der = key.verifying_key().to_public_key_der().map_err(|e| anyhow::anyhow!("encoding the public key: {e}"))?;
     Ok(B64.encode(der.as_bytes()))
 }
 
@@ -165,12 +132,7 @@ fn write_private_file(path: &std::path::Path, contents: &str) -> Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
         f.write_all(contents.as_bytes())?;
     }
     #[cfg(not(unix))]
@@ -181,12 +143,7 @@ fn write_private_file(path: &std::path::Path, contents: &str) -> Result<()> {
 // ---- signing requests
 
 /// A bit.cloud request with the token: `Authorization: Bearer`, and the headers binding it to this machine.
-pub fn authorize<T>(
-    mut req: ureq::RequestBuilder<T>,
-    method: &str,
-    url: &str,
-    token: &str,
-) -> ureq::RequestBuilder<T> {
+pub fn authorize<T>(mut req: ureq::RequestBuilder<T>, method: &str, url: &str, token: &str) -> ureq::RequestBuilder<T> {
     req = req.header("Authorization", &format!("Bearer {token}"));
     for (name, value) in auth_headers(method, url, token) {
         req = req.header(name, &value);
@@ -202,16 +159,11 @@ pub fn auth_headers(method: &str, url: &str, token: &str) -> Vec<(&'static str, 
         headers.push((HEADER_MACHINE_ID, id));
     }
     if let Some(key) = signing_key() {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-            .to_string();
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).to_string();
         let mut nonce = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
         let nonce = B64.encode(nonce);
-        let signature: Signature =
-            key.sign(signing_input(method, url, &timestamp, &nonce, token).as_bytes());
+        let signature: Signature = key.sign(signing_input(method, url, &timestamp, &nonce, token).as_bytes());
         headers.push((HEADER_TIMESTAMP, timestamp));
         headers.push((HEADER_NONCE, nonce));
         headers.push((HEADER_SIGNATURE, B64.encode(signature.to_bytes())));
@@ -224,11 +176,7 @@ pub fn auth_headers(method: &str, url: &str, token: &str) -> Vec<(&'static str, 
 /// seconds, the nonce, and base64url(sha256(token)).
 pub fn signing_input(method: &str, url: &str, timestamp: &str, nonce: &str, token: &str) -> String {
     let token_hash = B64.encode(Sha256::digest(token.as_bytes()));
-    format!(
-        "{SIG_VERSION}\n{}\n{}\n{timestamp}\n{nonce}\n{token_hash}",
-        method.to_ascii_uppercase(),
-        path_and_query(url)
-    )
+    format!("{SIG_VERSION}\n{}\n{}\n{timestamp}\n{nonce}\n{token_hash}", method.to_ascii_uppercase(), path_and_query(url))
 }
 
 /// `https://host:1/a/b?c=d#e` → `/a/b?c=d`; a URL without a path → `/`.
@@ -245,36 +193,20 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(
-            path_and_query("https://api.v2.bit.cloud/graphql"),
-            "/graphql"
-        );
-        assert_eq!(
-            path_and_query("http://127.0.0.1:8080/a/b?c=d#frag"),
-            "/a/b?c=d"
-        );
+        assert_eq!(path_and_query("https://api.v2.bit.cloud/graphql"), "/graphql");
+        assert_eq!(path_and_query("http://127.0.0.1:8080/a/b?c=d#frag"), "/a/b?c=d");
         assert_eq!(path_and_query("https://bit.cloud"), "/");
     }
 
     #[test]
     fn signature_verifies_against_the_public_key() {
         let key = SigningKey::random(&mut rand_core::OsRng);
-        let input = signing_input(
-            "post",
-            "https://api.v2.bit.cloud/graphql?x=1",
-            "1700000000",
-            "bm9uY2U",
-            "tok",
-        );
+        let input = signing_input("post", "https://api.v2.bit.cloud/graphql?x=1", "1700000000", "bm9uY2U", "tok");
         assert_eq!(input.lines().nth(1), Some("POST"));
         assert_eq!(input.lines().nth(2), Some("/graphql?x=1"));
         let sig: Signature = key.sign(input.as_bytes());
-        let decoded =
-            Signature::from_slice(&B64.decode(B64.encode(sig.to_bytes())).unwrap()).unwrap();
-        assert!(key
-            .verifying_key()
-            .verify(input.as_bytes(), &decoded)
-            .is_ok());
+        let decoded = Signature::from_slice(&B64.decode(B64.encode(sig.to_bytes())).unwrap()).unwrap();
+        assert!(key.verifying_key().verify(input.as_bytes(), &decoded).is_ok());
         assert!(!public_key(&key).unwrap().is_empty());
     }
 

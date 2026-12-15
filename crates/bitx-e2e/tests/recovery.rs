@@ -35,25 +35,15 @@ fn component_package(h: &Helper, scope: &str, name: &str, version: &str) {
         &format!("node_modules/{p}/package.json"),
         &format!(r#"{{"name": "{p}", "version": "{version}", "main": "index.js", "componentId": {{"scope": "{scope}", "name": "{name}", "version": "{version}"}}}}"#),
     );
-    h.write(
-        &format!("node_modules/{p}/index.js"),
-        "module.exports = {};",
-    );
+    h.write(&format!("node_modules/{p}/index.js"), "module.exports = {};");
 }
 
 fn read_index(scope_dir: &Path) -> Value {
-    fs::read_to_string(scope_dir.join("index.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "components": [], "lanes": [] }))
+    fs::read_to_string(scope_dir.join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({ "components": [], "lanes": [] }))
 }
 
 fn write_index(scope_dir: &Path, v: &Value) {
-    fs::write(
-        scope_dir.join("index.json"),
-        serde_json::to_string_pretty(v).unwrap(),
-    )
-    .unwrap();
+    fs::write(scope_dir.join("index.json"), serde_json::to_string_pretty(v).unwrap()).unwrap();
 }
 
 fn object_path(scope_dir: &Path, hash: &str) -> PathBuf {
@@ -62,11 +52,7 @@ fn object_path(scope_dir: &Path, hash: &str) -> PathBuf {
 
 /// The index hash of the component `name` in a scope directory (a workspace's is `ws/.bit`).
 fn component_hash(scope_dir: &Path, name: &str) -> Option<String> {
-    read_index(scope_dir)["components"]
-        .as_array()?
-        .iter()
-        .find(|c| c["id"]["name"] == name)
-        .and_then(|c| c["hash"].as_str().map(String::from))
+    read_index(scope_dir)["components"].as_array()?.iter().find(|c| c["id"]["name"] == name).and_then(|c| c["hash"].as_str().map(String::from))
 }
 
 /// `catScope().find(name)`: the scope lists the component and has its object.
@@ -77,15 +63,10 @@ fn scope_has(scope_dir: &Path, name: &str) -> bool {
 /// `getHashPathOfComponent` + removing that object and index.json: the component's object deleted, its index entry
 /// dropped. A component the scope doesn't have is left alone (bitx's import never fetched it: see the notes).
 fn delete_component(scope_dir: &Path, name: &str) {
-    let Some(hash) = component_hash(scope_dir, name) else {
-        return;
-    };
+    let Some(hash) = component_hash(scope_dir, name) else { return };
     let _ = fs::remove_file(object_path(scope_dir, &hash));
     let mut idx = read_index(scope_dir);
-    idx["components"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|c| c["id"]["name"] != name);
+    idx["components"].as_array_mut().unwrap().retain(|c| c["id"]["name"] != name);
     write_index(scope_dir, &idx);
 }
 
@@ -139,8 +120,7 @@ fn cat_component(h: &Helper, id: &str, scope: Option<&Path>) -> Value {
         None => format!("cat-component {id}"),
     };
     let out = h.bit(&line);
-    serde_json::from_str(&out[out.find('{').unwrap()..])
-        .unwrap_or_else(|e| panic!("{line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("{line}: {e}\n{out}"))
 }
 
 /// Legacy's `bit import` with no ids: the workspace's components imported again (objects only, nothing written).
@@ -151,54 +131,22 @@ fn import_workspace(h: &Helper) {
         .unwrap()
         .iter()
         .filter(|(k, _)| !k.starts_with('_') && !k.starts_with('$'))
-        .map(|(k, v)| {
-            format!(
-                "{}/{k}",
-                v["scope"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or(v["defaultScope"].as_str())
-                    .unwrap_or(R)
-            )
-        })
+        .map(|(k, v)| format!("{}/{k}", v["scope"].as_str().filter(|s| !s.is_empty()).or(v["defaultScope"].as_str()).unwrap_or(R)))
         .collect();
     h.bit(&format!("import {} -x", ids.join(" ")));
 }
 
 /// `bit <args>` with arguments as given (no shell splitting: e.g. a JSON argument).
 fn run_args(h: &Helper, args: &[&str]) -> Run {
-    let o = std::process::Command::new(bin())
-        .current_dir(&h.ws)
-        .args(args)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .env_remove("BITX_DEBUG")
-        .output()
-        .unwrap();
-    Run {
-        out: strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )),
-        ok: o.status.success(),
-    }
+    let o = std::process::Command::new(bin()).current_dir(&h.ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))), ok: o.status.success() }
 }
 
 /// `runFetchMissingDepsAction(remote, ids)`.
 fn fetch_missing_deps(h: &Helper, remote: &str, ids: &[&str]) {
     let options = json!({ "ids": ids }).to_string();
     let r = run_args(h, &["run-action", "FetchMissingDeps", remote, &options]);
-    assert!(
-        r.ok,
-        "bit run-action FetchMissingDeps {remote} {options} failed:\n{}",
-        r.out
-    );
+    assert!(r.ok, "bit run-action FetchMissingDeps {remote} {options} failed:\n{}", r.out);
 }
 
 /// The shared `before`: comp1 -> comp2 -> remote2/comp3 tagged and exported, remote fetched its missing deps (comp3
@@ -250,10 +198,7 @@ fn delete_comp3_from_remote(h: &Helper) {
 
 /// The tag succeeded (legacy: "1 component(s) tagged"): comp moved from `from` to the next version.
 fn assert_tagged(b: &Helper, id: &str, from: &str) {
-    let v = b.listed(id)["localVersion"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let v = b.listed(id)["localVersion"].as_str().unwrap_or_default().to_string();
     assert_ne!(v, from, "{id} was not tagged: {}", b.listed(id));
 }
 
@@ -307,11 +252,7 @@ fn indirect_missing_import_fetch_deps_brings_comp3_from_the_dependent() {
 fn indirect_missing_export_to_another_remote_brings_comp3_into_it() {
     let h = setup();
     let b = import_comp1_with_comp3_missing(&h, "ws2");
-    fetch_missing_deps(
-        &b,
-        R,
-        &[&format!("{R}/comp1@0.0.1"), &format!("{R}/comp2@0.0.1")],
-    );
+    fetch_missing_deps(&b, R, &[&format!("{R}/comp1@0.0.1"), &format!("{R}/comp2@0.0.1")]);
     let r3 = "remote3";
     let r3_dir = b.remote(r3);
     b.write("comp-new/index.js", &format!("require('@{R}/comp1');"));
@@ -503,15 +444,8 @@ fn direct_missing_everywhere_tag_rebuild_deps_graph_fails_with_comp3_not_found()
     delete_comp3_from_remote(&h);
     import_workspace(&b);
     let out = b.fails("tag comp2 --rebuild-deps-graph --unmodified");
-    assert!(
-        out.contains(&format!("{R2}/comp3")),
-        "the error names the missing comp3:\n{out}"
-    );
-    assert_eq!(
-        b.listed(&format!("{R}/comp2"))["localVersion"],
-        "0.0.1",
-        "nothing tagged"
-    );
+    assert!(out.contains(&format!("{R2}/comp3")), "the error names the missing comp3:\n{out}");
+    assert_eq!(b.listed(&format!("{R}/comp2"))["localVersion"], "0.0.1", "nothing tagged");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -538,34 +472,15 @@ fn comp3_model(b: &Helper, scope: Option<&Path>) -> Value {
 /// remote ref of remote2 at 0.0.2.
 fn expect_to_import_properly(b: &Helper) {
     let comp3 = comp3_model(b, None);
-    assert!(
-        comp3["orphanedVersions"]["0.0.1"].is_string(),
-        "comp3: should save 0.0.1 in the orphanedVersions prop: {comp3}"
-    );
-    assert!(
-        comp3["versions"]["0.0.1"].is_null(),
-        "comp3: should not have 0.0.1 in the versions object: {comp3}"
-    );
+    assert!(comp3["orphanedVersions"]["0.0.1"].is_string(), "comp3: should save 0.0.1 in the orphanedVersions prop: {comp3}");
+    assert!(comp3["versions"]["0.0.1"].is_null(), "comp3: should not have 0.0.1 in the versions object: {comp3}");
     let hash = comp3["versions"]["0.0.2"].clone();
     assert!(hash.is_string(), "comp3: versions has 0.0.2: {comp3}");
-    assert_eq!(
-        comp3["head"], hash,
-        "comp3: the head should be the same as 0.0.2"
-    );
-    let refs: Value = serde_json::from_str(&b.read(&format!(".bit/refs/remotes/{R2}/main")))
-        .expect("remote2's remote ref file");
-    let entry = refs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["id"]["name"] == "comp3")
-        .cloned()
-        .unwrap_or_else(|| panic!("no comp3 in {refs}"));
+    assert_eq!(comp3["head"], hash, "comp3: the head should be the same as 0.0.2");
+    let refs: Value = serde_json::from_str(&b.read(&format!(".bit/refs/remotes/{R2}/main"))).expect("remote2's remote ref file");
+    let entry = refs.as_array().unwrap().iter().find(|e| e["id"]["name"] == "comp3").cloned().unwrap_or_else(|| panic!("no comp3 in {refs}"));
     assert_eq!(entry["id"]["scope"], R2);
-    assert_eq!(
-        entry["head"], hash,
-        "comp3: the remote ref hash should be the same as 0.0.2"
-    );
+    assert_eq!(entry["head"], hash, "comp3: the remote ref hash should be the same as 0.0.2");
 }
 
 /// indirect dependency (comp3) has re-created with a different version › should import comp1 successfully and bring
@@ -576,10 +491,7 @@ fn recreated_import_comp1_brings_cached_comp3() {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 --fetch-deps -x"));
     let comp3 = comp3_model(&b, None);
-    assert!(
-        comp3["versions"]["0.0.1"].is_string() && comp3["versions"]["0.0.2"].is_null(),
-        "{comp3}"
-    );
+    assert!(comp3["versions"]["0.0.1"].is_string() && comp3["versions"]["0.0.2"].is_null(), "{comp3}");
 }
 
 /// indirect dependency (comp3) has re-created with a different version › should import comp2 successfully and bring
@@ -590,10 +502,7 @@ fn recreated_import_comp2_brings_cached_comp3() {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp2 --fetch-deps -x"));
     let comp3 = comp3_model(&b, None);
-    assert!(
-        comp3["versions"]["0.0.1"].is_string() && comp3["versions"]["0.0.2"].is_null(),
-        "{comp3}"
-    );
+    assert!(comp3["versions"]["0.0.1"].is_string() && comp3["versions"]["0.0.2"].is_null(), "{comp3}");
 }
 
 /// importing both: comp1 and flatten-dep comp3 to the same workspace › importing comp1 (comp3 as cached) first then
@@ -692,19 +601,10 @@ fn remote_imports_new_comp3_keeps_0_0_1_as_orphaned() {
 #[test]
 fn remote_imports_new_comp3_does_not_change_comp3_origin() {
     let (h, b) = remote_imports_new_comp3();
-    assert_eq!(
-        b.listed(&format!("{R}/comp2"))["localVersion"],
-        "0.0.7",
-        "comp2 tagged 0.0.7"
-    );
+    assert_eq!(b.listed(&format!("{R}/comp2"))["localVersion"], "0.0.7", "comp2 tagged 0.0.7");
     b.bit(&format!("import {R}/* {R2}/* --objects -x"));
     let comp3 = comp3_model(&b, Some(&h.root.join(R2)));
-    assert!(
-        comp3
-            .get("orphanedVersions")
-            .is_none_or(|o| o.as_object().is_some_and(|m| m.is_empty())),
-        "{comp3}"
-    );
+    assert!(comp3.get("orphanedVersions").is_none_or(|o| o.as_object().is_some_and(|m| m.is_empty())), "{comp3}");
     assert!(comp3["versions"]["0.0.1"].is_null(), "{comp3}");
     assert!(comp3["versions"]["0.0.2"].is_string(), "{comp3}");
 }

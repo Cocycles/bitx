@@ -5,10 +5,7 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
-use graphql_parser::query::{
-    Definition, Directive, OperationDefinition, Selection, SelectionSet, TypeCondition,
-    Value as GValue,
-};
+use graphql_parser::query::{Definition, Directive, OperationDefinition, Selection, SelectionSet, TypeCondition, Value as GValue};
 use serde_json::{Map, Value};
 
 /// A resolved field: a JSON leaf (or a whole JSON subtree), an object to select from, or a list.
@@ -54,15 +51,7 @@ impl Response {
         let mut m = Map::new();
         m.insert("data".into(), self.data.clone());
         if !self.errors.is_empty() {
-            m.insert(
-                "errors".into(),
-                Value::Array(
-                    self.errors
-                        .iter()
-                        .map(|e| serde_json::json!({ "message": e }))
-                        .collect(),
-                ),
-            );
+            m.insert("errors".into(), Value::Array(self.errors.iter().map(|e| serde_json::json!({ "message": e })).collect()));
         }
         Value::Object(m)
     }
@@ -98,15 +87,9 @@ pub fn operation<'a>(doc: &'a Document<'a>, name: Option<&str>) -> Result<Operat
             }
             Definition::Operation(op) => {
                 let (n, kind, sel) = match op {
-                    OperationDefinition::Query(q) => {
-                        (q.name.as_deref(), OpKind::Query, &q.selection_set)
-                    }
-                    OperationDefinition::Mutation(m) => {
-                        (m.name.as_deref(), OpKind::Mutation, &m.selection_set)
-                    }
-                    OperationDefinition::Subscription(s) => {
-                        (s.name.as_deref(), OpKind::Subscription, &s.selection_set)
-                    }
+                    OperationDefinition::Query(q) => (q.name.as_deref(), OpKind::Query, &q.selection_set),
+                    OperationDefinition::Mutation(m) => (m.name.as_deref(), OpKind::Mutation, &m.selection_set),
+                    OperationDefinition::Subscription(s) => (s.name.as_deref(), OpKind::Subscription, &s.selection_set),
                     OperationDefinition::SelectionSet(s) => (None, OpKind::Query, s),
                 };
                 ops.push((n, kind, sel));
@@ -114,22 +97,11 @@ pub fn operation<'a>(doc: &'a Document<'a>, name: Option<&str>) -> Result<Operat
         }
     }
     let pick = match name.filter(|n| !n.is_empty()) {
-        Some(n) => ops
-            .into_iter()
-            .find(|(o, _, _)| *o == Some(n))
-            .ok_or_else(|| anyhow!("unknown operation {n}"))?,
+        Some(n) => ops.into_iter().find(|(o, _, _)| *o == Some(n)).ok_or_else(|| anyhow!("unknown operation {n}"))?,
         None if ops.len() == 1 => ops.into_iter().next().unwrap(),
-        None => {
-            return Err(anyhow!(
-                "the document has several operations: operationName is required"
-            ))
-        }
+        None => return Err(anyhow!("the document has several operations: operationName is required")),
     };
-    Ok(Operation {
-        kind: pick.1,
-        selection: pick.2,
-        fragments,
-    })
+    Ok(Operation { kind: pick.1, selection: pick.2, fragments })
 }
 
 pub struct Exec<'a, 'b> {
@@ -140,16 +112,9 @@ pub struct Exec<'a, 'b> {
 
 pub fn execute(op: &Operation<'_>, vars: &Args, root: &dyn Obj) -> Response {
     VARIABLES.with(|v| *v.borrow_mut() = vars.clone());
-    let mut ex = Exec {
-        op,
-        vars,
-        errors: Vec::new(),
-    };
+    let mut ex = Exec { op, vars, errors: Vec::new() };
     let data = ex.select(root, op.selection, "");
-    Response {
-        data,
-        errors: ex.errors,
-    }
+    Response { data, errors: ex.errors }
 }
 
 impl<'a, 'b> Exec<'a, 'b> {
@@ -157,30 +122,19 @@ impl<'a, 'b> Exec<'a, 'b> {
         match v {
             GValue::Variable(n) => self.vars.get(n).cloned().unwrap_or(Value::Null),
             GValue::Int(i) => i.as_i64().map(Value::from).unwrap_or(Value::Null),
-            GValue::Float(f) => serde_json::Number::from_f64(*f)
-                .map(Value::Number)
-                .unwrap_or(Value::Null),
+            GValue::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
             GValue::String(s) => Value::String(s.clone()),
             GValue::Boolean(b) => Value::Bool(*b),
             GValue::Null => Value::Null,
             GValue::Enum(e) => Value::String(e.clone()),
             GValue::List(l) => Value::Array(l.iter().map(|x| self.value(x)).collect()),
-            GValue::Object(o) => {
-                Value::Object(o.iter().map(|(k, x)| (k.clone(), self.value(x))).collect())
-            }
+            GValue::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), self.value(x))).collect()),
         }
     }
 
     fn included(&self, directives: &[Directive<'a, String>]) -> bool {
         directives.iter().all(|d| {
-            let cond = || {
-                d.arguments
-                    .iter()
-                    .find(|(n, _)| n == "if")
-                    .map(|(_, v)| self.value(v))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            };
+            let cond = || d.arguments.iter().find(|(n, _)| n == "if").map(|(_, v)| self.value(v)).and_then(|v| v.as_bool()).unwrap_or(false);
             match d.name.as_str() {
                 "include" => cond(),
                 "skip" => !cond(),
@@ -199,13 +153,7 @@ impl<'a, 'b> Exec<'a, 'b> {
         Value::Object(out)
     }
 
-    fn collect(
-        &mut self,
-        obj: &dyn Obj,
-        set: &SelectionSet<'a, String>,
-        path: &str,
-        out: &mut Map<String, Value>,
-    ) {
+    fn collect(&mut self, obj: &dyn Obj, set: &SelectionSet<'a, String>, path: &str, out: &mut Map<String, Value>) {
         for item in &set.items {
             match item {
                 Selection::Field(f) => {
@@ -217,16 +165,8 @@ impl<'a, 'b> Exec<'a, 'b> {
                         out.insert(key, Value::String(obj.typename().to_string()));
                         continue;
                     }
-                    let args: Args = f
-                        .arguments
-                        .iter()
-                        .map(|(n, v)| (n.clone(), self.value(v)))
-                        .collect();
-                    let here = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
+                    let args: Args = f.arguments.iter().map(|(n, v)| (n.clone(), self.value(v))).collect();
+                    let here = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
                     let v = match obj.field(&f.name, &args) {
                         Ok(o) => self.complete(o, &f.selection_set, &here),
                         Err(e) => {
@@ -246,9 +186,7 @@ impl<'a, 'b> Exec<'a, 'b> {
                     if !self.included(&s.directives) {
                         continue;
                     }
-                    if let Some((on, sel)) =
-                        self.op.fragments.get(s.fragment_name.as_str()).copied()
-                    {
+                    if let Some((on, sel)) = self.op.fragments.get(s.fragment_name.as_str()).copied() {
                         if Self::applies(obj, on) {
                             self.collect(obj, sel, path, out);
                         }
@@ -274,13 +212,7 @@ impl<'a, 'b> Exec<'a, 'b> {
         match o {
             Out::Json(v) => v,
             Out::Obj(obj) => self.select(obj.as_ref(), set, path),
-            Out::List(items) => Value::Array(
-                items
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, x)| self.complete(x, set, &format!("{path}[{i}]")))
-                    .collect(),
-            ),
+            Out::List(items) => Value::Array(items.into_iter().enumerate().map(|(i, x)| self.complete(x, set, &format!("{path}[{i}]"))).collect()),
         }
     }
 }
@@ -330,11 +262,7 @@ mod tests {
         }
         fn field(&self, name: &str, args: &Args) -> Result<Out> {
             match name {
-                "items" => Ok(Out::List(
-                    (0..args["n"].as_i64().unwrap_or(0))
-                        .map(|i| Out::obj(Item(i)))
-                        .collect(),
-                )),
+                "items" => Ok(Out::List((0..args["n"].as_i64().unwrap_or(0)).map(|i| Out::obj(Item(i))).collect())),
                 "fail" => Err(anyhow!("nope")),
                 _ => Ok(Out::null()),
             }

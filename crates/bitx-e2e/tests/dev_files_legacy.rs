@@ -92,63 +92,40 @@ fn dev_files() -> Value {
 }
 
 fn files_of(dev: &Value, key: &str) -> Vec<String> {
-    dev[key]
-        .as_array()
-        .unwrap_or_else(|| panic!("no {key} in dev files: {dev}"))
-        .iter()
-        .filter_map(|f| f.as_str().map(str::to_string))
-        .collect()
+    dev[key].as_array().unwrap_or_else(|| panic!("no {key} in dev files: {dev}")).iter().filter_map(|f| f.as_str().map(str::to_string)).collect()
 }
 
 /// dev files › custom env that changes dev files patterns › should show registered custom dev file as dev file.
 #[test]
 fn the_env_custom_dev_file_is_a_dev_file() {
     let dev = dev_files();
-    assert!(
-        files_of(&dev, &format!("{R}/{ENV}")).contains(&"file.custom-dev-file.js".to_string()),
-        "{dev}"
-    );
+    assert!(files_of(&dev, &format!("{R}/{ENV}")).contains(&"file.custom-dev-file.js".to_string()), "{dev}");
 }
 
 /// … › test files › should show registered custom test file as dev file.
 #[test]
 fn the_registered_test_file_is_a_dev_file() {
     let dev = dev_files();
-    assert!(
-        files_of(&dev, "teambit.defender/tester")
-            .contains(&"custom-dev-files.registered-test.spec.js".to_string()),
-        "{dev}"
-    );
+    assert!(files_of(&dev, "teambit.defender/tester").contains(&"custom-dev-files.registered-test.spec.js".to_string()), "{dev}");
 }
 
 /// … › test files › should not show default test file as dev file.
 #[test]
 fn the_default_test_file_is_not_a_dev_file() {
     let dev = dev_files();
-    assert!(
-        !files_of(&dev, "teambit.defender/tester")
-            .contains(&"custom-dev-files.spec.js".to_string()),
-        "{dev}"
-    );
+    assert!(!files_of(&dev, "teambit.defender/tester").contains(&"custom-dev-files.spec.js".to_string()), "{dev}");
 }
 
 /// … › should show registered custom docs file as dev file.
 #[test]
 fn the_custom_docs_file_is_a_dev_file() {
     let dev = dev_files();
-    assert!(
-        files_of(&dev, "teambit.docs/docs").contains(&"comp.custom-docs-suffix.mdx".to_string()),
-        "{dev}"
-    );
+    assert!(files_of(&dev, "teambit.docs/docs").contains(&"comp.custom-docs-suffix.mdx".to_string()), "{dev}");
 }
 
 /// … › should show registered custom composition file as dev file.
 #[test]
 fn the_custom_composition_file_is_a_dev_file() {
     let dev = dev_files();
-    assert!(
-        files_of(&dev, "teambit.compositions/compositions")
-            .contains(&"comp.custom-composition-suffix.tsx".to_string()),
-        "{dev}"
-    );
+    assert!(files_of(&dev, "teambit.compositions/compositions").contains(&"comp.custom-composition-suffix.tsx".to_string()), "{dev}");
 }

@@ -18,11 +18,7 @@ pub struct ComponentId {
 
 /// legacy isValidScopeName: `[$-_!a-z0-9]+`, with one optional `.` in the middle (`owner.scope`)
 pub fn is_valid_scope_name(s: &str) -> bool {
-    let ok = |p: &str| {
-        !p.is_empty()
-            && p.chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "$-_!".contains(c))
-    };
+    let ok = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "$-_!".contains(c));
     match s.split_once('.') {
         Some((a, b)) => ok(a) && ok(b),
         None => s.len() >= 2 && ok(s),
@@ -39,10 +35,7 @@ pub fn ensure_valid_scope_name(s: &str) -> anyhow::Result<()> {
 
 impl ComponentId {
     pub fn new(scope: impl Into<String>, name: impl Into<String>) -> Self {
-        Self {
-            scope: scope.into(),
-            name: name.into(),
-        }
+        Self { scope: scope.into(), name: name.into() }
     }
 
     /// Parses `scope/name[@version]`; the scope is everything before the first `/` when it contains a dot.
@@ -65,9 +58,7 @@ impl ComponentId {
             _ => (s, None),
         };
         match id.split_once('/') {
-            Some((scope, name)) if !scope.is_empty() && !name.is_empty() => {
-                (Self::new(scope, name), version)
-            }
+            Some((scope, name)) if !scope.is_empty() && !name.is_empty() => (Self::new(scope, name), version),
             _ => (Self::new("", id), version),
         }
     }
@@ -96,16 +87,9 @@ pub struct ModelComponent {
 impl ModelComponent {
     pub fn from_raw(obj: &RawObject) -> Result<Self> {
         if obj.kind != ObjectType::Component {
-            return Err(anyhow!(
-                "object {} is a {}, not a Component",
-                obj.hash,
-                obj.kind.as_str()
-            ));
+            return Err(anyhow!("object {} is a {}, not a Component", obj.hash, obj.kind.as_str()));
         }
-        Ok(Self {
-            hash: obj.hash.clone(),
-            value: obj.json_value()?,
-        })
+        Ok(Self { hash: obj.hash.clone(), value: obj.json_value()? })
     }
 
     pub fn load(repo: &Repository, id: &ComponentId) -> Result<Option<Self>> {
@@ -150,11 +134,7 @@ impl ModelComponent {
 
     /// The tag pointing at `hash`, if any.
     pub fn tag_of(&self, hash: &str) -> Option<String> {
-        self.tags()
-            .into_iter()
-            .chain(self.orphaned_tags())
-            .find(|(_, h)| h == hash)
-            .map(|(t, _)| t)
+        self.tags().into_iter().chain(self.orphaned_tags()).find(|(_, h)| h == hash).map(|(t, _)| t)
     }
 
     /// Version string (tag or snap hash) → Version object hash. `latest` / empty → head.
@@ -165,11 +145,7 @@ impl ModelComponent {
         if is_hash(version) {
             return Some(version.to_string());
         }
-        self.orphaned_tags()
-            .into_iter()
-            .chain(self.tags())
-            .find(|(t, _)| t == version)
-            .map(|(_, h)| h)
+        self.orphaned_tags().into_iter().chain(self.tags()).find(|(t, _)| t == version).map(|(_, h)| h)
     }
 
     /// Display form: the tag if the hash is tagged, else the hash.
@@ -180,11 +156,7 @@ impl ModelComponent {
 
 fn map_pairs(v: &Value) -> Vec<(String, String)> {
     v.as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-                .collect()
-        })
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
         .unwrap_or_default()
 }
 
@@ -204,16 +176,9 @@ pub struct Version {
 impl Version {
     pub fn from_raw(obj: &RawObject) -> Result<Self> {
         if obj.kind != ObjectType::Version {
-            return Err(anyhow!(
-                "object {} is a {}, not a Version",
-                obj.hash,
-                obj.kind.as_str()
-            ));
+            return Err(anyhow!("object {} is a {}, not a Version", obj.hash, obj.kind.as_str()));
         }
-        Ok(Self {
-            hash: obj.hash.clone(),
-            value: obj.json_value()?,
-        })
+        Ok(Self { hash: obj.hash.clone(), value: obj.json_value()? })
     }
 
     pub fn load(repo: &Repository, hash: &str) -> Result<Option<Self>> {
@@ -264,29 +229,19 @@ impl Version {
     /// Epoch milliseconds (stored as a string).
     pub fn date_ms(&self) -> Option<i64> {
         let d = &self.value["log"]["date"];
-        d.as_str()
-            .and_then(|s| s.parse().ok())
-            .or_else(|| d.as_i64())
+        d.as_str().and_then(|s| s.parse().ok()).or_else(|| d.as_i64())
     }
 
     /// The env id from the `teambit.envs/envs` extension.
     pub fn env(&self) -> Option<String> {
         let exts = self.value["extensions"].as_array()?;
-        let envs = exts
-            .iter()
-            .find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?;
-        envs["data"]["id"]
-            .as_str()
-            .or_else(|| envs["config"]["env"].as_str())
-            .map(String::from)
+        let envs = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?;
+        envs["data"]["id"].as_str().or_else(|| envs["config"]["env"].as_str()).map(String::from)
     }
 
     /// Component dependencies as `scope/name@version` strings, (runtime, dev).
     pub fn component_dependencies(&self) -> (Vec<String>, Vec<String>) {
-        (
-            dep_ids(&self.value["dependencies"]),
-            dep_ids(&self.value["devDependencies"]),
-        )
+        (dep_ids(&self.value["dependencies"]), dep_ids(&self.value["devDependencies"]))
     }
 
     pub fn package_dependencies(&self) -> Vec<(String, String, &'static str)> {
@@ -337,13 +292,7 @@ fn dep_ids(v: &Value) -> Vec<String> {
 }
 
 fn str_array(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 /// Bit's component patterns: `teambit.hope/*` (one level), `teambit.hope/**` (any depth), a name or a
@@ -377,13 +326,7 @@ mod pattern_tests {
         assert!(matches_pattern(&id, "teambit.hope/actions/*"));
         assert!(matches_pattern(&id, "actions/*"));
         assert!(matches_pattern(&id, "actions/action-button"));
-        assert!(matches_pattern(
-            &id,
-            "teambit.hope/actions/action-button@1.0.0"
-        ));
-        assert!(matches_pattern(
-            &ComponentId::new("teambit.hope", "hope"),
-            "teambit.hope/*"
-        ));
+        assert!(matches_pattern(&id, "teambit.hope/actions/action-button@1.0.0"));
+        assert!(matches_pattern(&ComponentId::new("teambit.hope", "hope"), "teambit.hope/*"));
     }
 }

@@ -30,18 +30,11 @@ pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
                 println!("   {}", st.dim(bit_core::cmds!("{BIT} login --refresh-token logs in again (a new token, ~/.npmrc updated); {BIT} logout to switch accounts")));
                 return Ok(());
             }
-            eprint!(
-                " log in again to refresh your access token? [{}] ",
-                if stale_npmrc { "Y/n" } else { "y/N" }
-            );
+            eprint!(" log in again to refresh your access token? [{}] ", if stale_npmrc { "Y/n" } else { "y/N" });
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
             let answer = answer.trim().to_ascii_lowercase();
-            let again = if answer.is_empty() {
-                stale_npmrc
-            } else {
-                matches!(answer.as_str(), "y" | "yes")
-            };
+            let again = if answer.is_empty() { stale_npmrc } else { matches!(answer.as_str(), "y" | "yes") };
             if !again {
                 return Ok(());
             }
@@ -50,33 +43,14 @@ pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
     let pending = bit_core::account::start_login(opts)?;
     let opened = !opts.no_browser && open_browser(&pending.url);
     if opened {
-        println!(
-            " {} {}",
-            st.dim("·"),
-            st.dim("finish logging in in the browser that opened")
-        );
+        println!(" {} {}", st.dim("·"), st.dim("finish logging in in the browser that opened"));
     } else {
-        println!(
-            " {} open this URL to log in:\n   {}",
-            st.dim("·"),
-            pending.url
-        );
+        println!(" {} open this URL to log in:\n   {}", st.dim("·"), pending.url);
     }
     let r = pending.finish(opts)?;
-    println!(
-        " {} logged in{}",
-        st.green("✓"),
-        r.username
-            .as_deref()
-            .map(|u| format!(" as {}", st.bold(u)))
-            .unwrap_or_default()
-    );
+    println!(" {} logged in{}", st.green("✓"), r.username.as_deref().map(|u| format!(" as {}", st.bold(u))).unwrap_or_default());
     if !r.npmrc.is_empty() {
-        println!(
-            "   {} ~/.npmrc: bit.cloud's registry for {} scopes",
-            st.dim("·"),
-            r.npmrc.len() - 1
-        );
+        println!("   {} ~/.npmrc: bit.cloud's registry for {} scopes", st.dim("·"), r.npmrc.len() - 1);
     }
     Ok(())
 }
@@ -106,12 +80,7 @@ pub fn version(json: bool, verbose: bool, build: bool) -> Result<()> {
     }
     if !verbose {
         if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({ "bitx": v, "build": env!("BITX_BUILD_ID") })
-                )?
-            );
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "bitx": v, "build": env!("BITX_BUILD_ID") }))?);
         } else {
             println!("{v}");
         }
@@ -151,16 +120,12 @@ fn config_workspace() -> Option<bit_core::workspace::Workspace> {
 pub fn config_list(origin: Option<&str>, json: bool) -> Result<()> {
     let ws = config_workspace();
     let all = match origin {
-        Some(o) => bit_core::account::config_store_list(
-            bit_core::account::ConfigOrigin::parse(o)?,
-            ws.as_ref(),
-        )?,
+        Some(o) => bit_core::account::config_store_list(bit_core::account::ConfigOrigin::parse(o)?, ws.as_ref())?,
         None => bit_core::account::config_list_layered(ws.as_ref())?,
     };
     let all = bit_core::account::config_for_display(all);
     if json {
-        let m: serde_json::Map<String, serde_json::Value> =
-            all.into_iter().map(|(k, v)| (k, v.into())).collect();
+        let m: serde_json::Map<String, serde_json::Value> = all.into_iter().map(|(k, v)| (k, v.into())).collect();
         println!("{}", serde_json::to_string_pretty(&m)?);
         return Ok(());
     }
@@ -203,9 +168,7 @@ pub fn config_set(key: &str, value: &str, local: bool, local_track: bool) -> Res
 
 /// Deletes a config from `--origin`, else from the first origin that has it.
 pub fn config_del(key: &str, origin: Option<&str>) -> Result<()> {
-    let origin = origin
-        .map(bit_core::account::ConfigOrigin::parse)
-        .transpose()?;
+    let origin = origin.map(bit_core::account::ConfigOrigin::parse).transpose()?;
     bit_core::account::config_del_in(key, origin, config_workspace().as_ref())?;
     println!(" {} {key} removed", Style::detect().green("✓"));
     Ok(())
@@ -221,10 +184,5 @@ pub(crate) fn open_browser(url: &str) -> bool {
     } else {
         ("xdg-open", vec![url])
     };
-    std::process::Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    std::process::Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }

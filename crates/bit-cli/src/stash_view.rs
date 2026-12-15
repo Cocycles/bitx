@@ -20,17 +20,9 @@ fn print_written(st: &Style, r: &CheckoutReport) {
             detail.push(format!("{} merged", c.merged.len()));
         }
         if !c.conflicts.is_empty() {
-            detail.push(format!(
-                "{} conflict{}",
-                c.conflicts.len(),
-                if c.conflicts.len() == 1 { "" } else { "s" }
-            ));
+            detail.push(format!("{} conflict{}", c.conflicts.len(), if c.conflicts.len() == 1 { "" } else { "s" }));
         }
-        let mark = if c.conflicts.is_empty() {
-            st.magenta("↺")
-        } else {
-            st.yellow("!")
-        };
+        let mark = if c.conflicts.is_empty() { st.magenta("↺") } else { st.yellow("!") };
         println!("   {mark} {}  {}", c.id, st.dim(&detail.join(" · ")));
         for f in &c.conflicts {
             println!("       {} {f}", st.yellow("conflict"));
@@ -48,28 +40,13 @@ pub fn revert(pattern: &str, to: &str, skip_install: bool) -> Result<()> {
     let r = bit_core::revert::revert(&ws, &Remote::new(), pattern, to)?;
     let n = r.checked.len();
     if n == 0 {
-        println!(
-            " {} {}  {}",
-            st.green("✓"),
-            st.bold("nothing to revert"),
-            st.dim(&format!(
-                "{} already have {to}'s files · {} ms",
-                r.up_to_date,
-                started.elapsed().as_millis()
-            ))
-        );
+        println!(" {} {}  {}", st.green("✓"), st.bold("nothing to revert"), st.dim(&format!("{} already have {to}'s files · {} ms", r.up_to_date, started.elapsed().as_millis())));
     } else {
         println!(
             " {} {}  {}",
             st.green("✓"),
-            st.bold(&format!(
-                "reverted {n} component{} to {to}'s files",
-                if n == 1 { "" } else { "s" }
-            )),
-            st.dim(&format!(
-                "their versions unchanged · {} ms",
-                started.elapsed().as_millis()
-            ))
+            st.bold(&format!("reverted {n} component{} to {to}'s files", if n == 1 { "" } else { "s" })),
+            st.dim(&format!("their versions unchanged · {} ms", started.elapsed().as_millis()))
         );
     }
     print_written(&st, &r);
@@ -88,23 +65,11 @@ pub fn save(pattern: Option<&str>, message: Option<&str>, include_new: bool) -> 
         println!(" {} {}", st.dim("·"), "no modified components to stash");
         return Ok(());
     }
-    println!(
-        " {} {}  {}",
-        st.green("✓"),
-        st.bold(&format!(
-            "stashed {} component{}",
-            ids.len(),
-            if ids.len() == 1 { "" } else { "s" }
-        )),
-        st.dim("their files are back at their versions")
-    );
+    println!(" {} {}  {}", st.green("✓"), st.bold(&format!("stashed {} component{}", ids.len(), if ids.len() == 1 { "" } else { "s" })), st.dim("their files are back at their versions"));
     for id in &ids {
         println!("   {} {id}", st.dim("·"));
     }
-    println!(
-        "   {}",
-        st.dim(bit_core::cmds!("{BIT} stash load brings them back"))
-    );
+    println!("   {}", st.dim(bit_core::cmds!("{BIT} stash load brings them back")));
     Ok(())
 }
 
@@ -113,14 +78,7 @@ pub fn load(stash_id: Option<&str>, strategy: Strategy) -> Result<()> {
     let st = Style::detect();
     let r = bit_core::stash::load(&ws, &Remote::new(), stash_id, strategy)?;
     let n = r.checked.len();
-    println!(
-        " {} {}",
-        st.green("✓"),
-        st.bold(&format!(
-            "loaded the stash: {n} component{}",
-            if n == 1 { "" } else { "s" }
-        ))
-    );
+    println!(" {} {}", st.green("✓"), st.bold(&format!("loaded the stash: {n} component{}", if n == 1 { "" } else { "s" })));
     print_written(&st, &r);
     Ok(())
 }
@@ -135,12 +93,7 @@ pub fn list() -> Result<()> {
     }
     for s in stashes.iter().rev() {
         let n = s.components.len();
-        println!(
-            " {}  {}  {}",
-            st.bold(&s.id),
-            s.message.as_deref().unwrap_or(""),
-            st.dim(&format!("{n} component{}", if n == 1 { "" } else { "s" }))
-        );
+        println!(" {}  {}  {}", st.bold(&s.id), s.message.as_deref().unwrap_or(""), st.dim(&format!("{n} component{}", if n == 1 { "" } else { "s" })));
         for id in &s.components {
             println!("   {} {id}", st.dim("·"));
         }

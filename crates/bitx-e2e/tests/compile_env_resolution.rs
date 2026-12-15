@@ -45,10 +45,7 @@ fn snapped_on_tpl_env(edit: impl FnOnce(&mut Value)) -> Option<Helper> {
     // (no `"type": "module"` package.json: the env and the component are CommonJS)
     h.remove("package.json");
     h.write("tpl-env/tpl-env.bit-env.js", TPL_ENV);
-    h.write(
-        "tpl-env/index.js",
-        "module.exports = require('./tpl-env.bit-env');\n",
-    );
+    h.write("tpl-env/index.js", "module.exports = require('./tpl-env.bit-env');\n");
     h.bit("add tpl-env");
     h.bit("envs set tpl-env teambit.harmony/empty-env");
     h.write("comp1/index.js", "module.exports = 1;\n");
@@ -64,22 +61,11 @@ fn snapped_on_tpl_env(edit: impl FnOnce(&mut Value)) -> Option<Helper> {
 
 /// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
 fn edit_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
-    let path =
-        h.ws.join(".bit")
-            .join("objects")
-            .join(&hash[..2])
-            .join(&hash[2..]);
+    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
-    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap())
-        .read_to_end(&mut raw)
-        .unwrap();
+    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
     let nul = raw.iter().position(|b| *b == 0).unwrap();
-    let kind = String::from_utf8(raw[..nul].to_vec())
-        .unwrap()
-        .split(' ')
-        .next()
-        .unwrap()
-        .to_string();
+    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
     let mut value: Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
     edit(&mut value);
     let body = serde_json::to_string(&value).unwrap();
@@ -92,18 +78,12 @@ fn edit_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
 
 /// The envs aspect's entry of a Version, edited by `f`.
 fn on_envs_entry(v: &mut Value, f: impl FnOnce(&mut Value)) {
-    let e = v["extensions"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|e| e["name"] == "teambit.envs/envs")
-        .expect("an envs entry");
+    let e = v["extensions"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "teambit.envs/envs").expect("an envs entry");
     f(e);
 }
 
 fn compiled_by_tpl_env(h: &Helper) -> bool {
-    fs::read_to_string(h.path(&format!("node_modules/@{S}/comp1/dist/greeting.js")))
-        .is_ok_and(|s| s == "module.exports = \"HELLO\";\n")
+    fs::read_to_string(h.path(&format!("node_modules/@{S}/comp1/dist/greeting.js"))).is_ok_and(|s| s == "module.exports = \"HELLO\";\n")
 }
 
 /// The envs data the current Version of comp1 records.
@@ -111,15 +91,7 @@ fn recorded_env(h: &Helper) -> String {
     let hash = h.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
     let out = h.bit(&format!("cat-object {hash}"));
     let v: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
-    v["extensions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == "teambit.envs/envs")
-        .unwrap()["data"]["id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs").unwrap()["data"]["id"].as_str().unwrap_or_default().to_string()
 }
 
 /// The Version's config names tpl-env while its envs data recorded Bit's default env (the env didn't load when it was
@@ -137,10 +109,7 @@ fn the_configured_env_compiles_over_the_fallback_env_a_version_recorded() {
     };
     let out = h.bit("compile -v");
     assert!(compiled_by_tpl_env(&h), "{out}");
-    assert!(
-        out.contains(&format!("{S}/tpl-env")) && !out.contains("teambit.harmony/node"),
-        "{out}"
-    );
+    assert!(out.contains(&format!("{S}/tpl-env")) && !out.contains("teambit.harmony/node"), "{out}");
     let r = h.run("snap --skip-build --unmodified -m second");
     assert!(r.ok, "{}", r.out);
     assert_eq!(recorded_env(&h), format!("{S}/tpl-env"));
@@ -151,14 +120,7 @@ fn the_configured_env_compiles_over_the_fallback_env_a_version_recorded() {
 #[test]
 fn the_env_among_the_aspects_compiles_over_the_fallback_env_a_version_recorded() {
     let Some(h) = snapped_on_tpl_env(|v| {
-        assert!(
-            v["extensions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["extensionId"]["name"] == "tpl-env"),
-            "{v}"
-        );
+        assert!(v["extensions"].as_array().unwrap().iter().any(|e| e["extensionId"]["name"] == "tpl-env"), "{v}");
         on_envs_entry(v, |e| {
             e["config"] = json!({});
             e["data"] = json!({ "id": "teambit.harmony/node", "type": "node" });
@@ -177,8 +139,7 @@ fn an_env_not_installed_leaves_the_recorded_env() {
     let Some(h) = snapped_on_tpl_env(|v| {
         for e in v["extensions"].as_array_mut().unwrap() {
             if e["extensionId"]["name"] == "tpl-env" {
-                e["extensionId"] =
-                    json!({ "scope": "other-scope", "name": "missing-env", "version": "1.0.0" });
+                e["extensionId"] = json!({ "scope": "other-scope", "name": "missing-env", "version": "1.0.0" });
             }
         }
         on_envs_entry(v, |e| {
@@ -189,13 +150,6 @@ fn an_env_not_installed_leaves_the_recorded_env() {
         return;
     };
     let out = h.bit("compile -v");
-    assert!(
-        out.contains("teambit.harmony/node") && !out.contains("missing-env"),
-        "{out}"
-    );
-    assert!(
-        h.path(&format!("node_modules/@{S}/comp1/dist/index.js"))
-            .is_file(),
-        "{out}"
-    );
+    assert!(out.contains("teambit.harmony/node") && !out.contains("missing-env"), "{out}");
+    assert!(h.path(&format!("node_modules/@{S}/comp1/dist/index.js")).is_file(), "{out}");
 }

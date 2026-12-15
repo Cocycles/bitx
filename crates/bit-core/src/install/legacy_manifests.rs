@@ -128,31 +128,16 @@ impl Manifest {
     }
 
     fn has(&self, name: &str) -> bool {
-        self.dependencies.contains_key(name)
-            || self.dev_dependencies.contains_key(name)
-            || self.peer_dependencies.contains_key(name)
-            || self.optional_dependencies.contains_key(name)
+        self.dependencies.contains_key(name) || self.dev_dependencies.contains_key(name) || self.peer_dependencies.contains_key(name) || self.optional_dependencies.contains_key(name)
     }
 
     /// As JSON (the dump bitx can write for comparing with legacy's).
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
-        m.insert(
-            "dependencies".into(),
-            Value::Object(self.dependencies.clone()),
-        );
-        m.insert(
-            "optionalDependencies".into(),
-            Value::Object(self.optional_dependencies.clone()),
-        );
-        m.insert(
-            "devDependencies".into(),
-            Value::Object(self.dev_dependencies.clone()),
-        );
-        m.insert(
-            "peerDependencies".into(),
-            Value::Object(self.peer_dependencies.clone()),
-        );
+        m.insert("dependencies".into(), Value::Object(self.dependencies.clone()));
+        m.insert("optionalDependencies".into(), Value::Object(self.optional_dependencies.clone()));
+        m.insert("devDependencies".into(), Value::Object(self.dev_dependencies.clone()));
+        m.insert("peerDependencies".into(), Value::Object(self.peer_dependencies.clone()));
         Value::Object(m)
     }
 }
@@ -182,9 +167,7 @@ fn is_plus(v: &str) -> bool {
 
 /// resolvePlusVersion
 fn resolve_plus(v: &str, found: Option<&str>) -> String {
-    let Some(found) = found else {
-        return "*".to_string();
-    };
+    let Some(found) = found else { return "*".to_string() };
     let bare = found.trim_start_matches(['^', '~']);
     match v {
         "+" => found.to_string(),
@@ -211,50 +194,24 @@ fn component_manifest(c: &Comp, root_policy: &[(String, String, String)]) -> Man
         if d.in_workspace || d.version.is_empty() {
             continue;
         }
-        m.section(&d.lifecycle).insert(
-            d.package_name.clone(),
-            Value::String(snap_to_semver(&d.version)),
-        );
+        m.section(&d.lifecycle).insert(d.package_name.clone(), Value::String(snap_to_semver(&d.version)));
     }
-    let ws_names: BTreeSet<&str> = c
-        .components
-        .iter()
-        .filter(|d| d.in_workspace)
-        .map(|d| d.package_name.as_str())
-        .collect();
+    let ws_names: BTreeSet<&str> = c.components.iter().filter(|d| d.in_workspace).map(|d| d.package_name.as_str()).collect();
     for p in &c.packages {
         before_filter.insert(p.name.clone());
         if p.name == "@teambit/legacy" || ws_names.contains(p.name.as_str()) {
             continue;
         }
-        let section = if p.optional && p.lifecycle == "runtime" {
-            "optional"
-        } else {
-            p.lifecycle.as_str()
-        };
-        m.section(section)
-            .insert(p.name.clone(), Value::String(snap_to_semver(&p.version)));
+        let section = if p.optional && p.lifecycle == "runtime" { "optional" } else { p.lifecycle.as_str() };
+        m.section(section).insert(p.name.clone(), Value::String(snap_to_semver(&p.version)));
         if p.optional && p.lifecycle == "peer" {
             m.optional_peers.insert(p.name.clone());
         }
     }
     // root-policy packages the component imports without declaring them
-    let root_deps: Vec<&(String, String, String)> = root_policy
-        .iter()
-        .filter(|(_, _, l)| l == "runtime")
-        .collect();
-    let runtime_missing: Vec<&str> = c
-        .missing
-        .iter()
-        .filter(|(_, dev)| !dev)
-        .map(|(n, _)| n.as_str())
-        .collect();
-    let dev_missing: Vec<&str> = c
-        .missing
-        .iter()
-        .filter(|(n, dev)| *dev && !runtime_missing.contains(&n.as_str()))
-        .map(|(n, _)| n.as_str())
-        .collect();
+    let root_deps: Vec<&(String, String, String)> = root_policy.iter().filter(|(_, _, l)| l == "runtime").collect();
+    let runtime_missing: Vec<&str> = c.missing.iter().filter(|(_, dev)| !dev).map(|(n, _)| n.as_str()).collect();
+    let dev_missing: Vec<&str> = c.missing.iter().filter(|(n, dev)| *dev && !runtime_missing.contains(&n.as_str())).map(|(n, _)| n.as_str()).collect();
     let mut missing_runtime = Map::new();
     let mut missing_dev = Map::new();
     for (name, version, _) in root_deps {
@@ -336,13 +293,10 @@ fn best_range(ranges: &[&str]) -> (Vec<String>, String, usize) {
         }
     }
     combos.push(uniq.clone());
-    let mut with_total: Vec<(Vec<&str>, usize)> = combos
-        .into_iter()
-        .map(|c| {
-            let t = c.iter().map(|r| count(r)).sum();
-            (c, t)
-        })
-        .collect();
+    let mut with_total: Vec<(Vec<&str>, usize)> = combos.into_iter().map(|c| {
+        let t = c.iter().map(|r| count(r)).sum();
+        (c, t)
+    }).collect();
     with_total.sort_by_key(|(_, t)| *t);
     with_total.reverse();
     for (combo, total) in with_total {
@@ -360,8 +314,7 @@ pub(crate) fn root_range(ranges: &[&str]) -> String {
     if ranges.iter().all(|r| *r == ranges[0]) {
         return ranges.first().map(|r| r.to_string()).unwrap_or_default();
     }
-    let (versions, range_items): (Vec<&str>, Vec<&str>) =
-        ranges.iter().partition(|r| is_range(r) != Some(true));
+    let (versions, range_items): (Vec<&str>, Vec<&str>) = ranges.iter().partition(|r| is_range(r) != Some(true));
     if range_items.is_empty() {
         return most_common(&versions).0;
     }
@@ -391,8 +344,7 @@ pub(crate) fn kept_in_component(items: &[(&str, &str)]) -> Vec<bool> {
     if items.iter().all(|(_, l)| *l == "peer") {
         return vec![true; items.len()];
     }
-    let (versions, range_items): (Vec<&str>, Vec<&str>) =
-        ranges.iter().partition(|r| is_range(r) != Some(true));
+    let (versions, range_items): (Vec<&str>, Vec<&str>) = ranges.iter().partition(|r| is_range(r) != Some(true));
     if range_items.is_empty() {
         let common = most_common(&versions).0;
         return ranges.iter().map(|r| *r != common).collect();
@@ -401,10 +353,7 @@ pub(crate) fn kept_in_component(items: &[(&str, &str)]) -> Vec<bool> {
     if !versions.is_empty() && best_count < most_common(&versions).1 {
         return vec![true; items.len()];
     }
-    ranges
-        .iter()
-        .map(|r| !combo.iter().any(|c| c == r))
-        .collect()
+    ranges.iter().map(|r| !combo.iter().any(|c| c == r)).collect()
 }
 
 #[derive(Default)]
@@ -414,10 +363,7 @@ struct Deduped {
 
 impl Deduped {
     fn set(&mut self, lifecycle: &str, name: &str, version: &str) {
-        self.root
-            .entry(key_of(lifecycle))
-            .or_default()
-            .insert(name.to_string(), Value::String(version.to_string()));
+        self.root.entry(key_of(lifecycle)).or_default().insert(name.to_string(), Value::String(version.to_string()));
     }
 }
 
@@ -426,17 +372,9 @@ fn dedupe(root_policy: &[(String, String, String)], comps: &[Manifest]) -> Dedup
     // indexByDepId: package → items, in component then field order
     let mut index: Vec<(String, Vec<Item>)> = Vec::new();
     for m in comps {
-        for (section, lifecycle) in [
-            (&m.dependencies, "runtime"),
-            (&m.optional_dependencies, "optional"),
-            (&m.dev_dependencies, "dev"),
-            (&m.peer_dependencies, "peer"),
-        ] {
+        for (section, lifecycle) in [(&m.dependencies, "runtime"), (&m.optional_dependencies, "optional"), (&m.dev_dependencies, "dev"), (&m.peer_dependencies, "peer")] {
             for (name, v) in section {
-                let item = Item {
-                    range: v.as_str().unwrap_or_default().to_string(),
-                    lifecycle,
-                };
+                let item = Item { range: v.as_str().unwrap_or_default().to_string(), lifecycle };
                 match index.iter_mut().find(|(n, _)| n == name) {
                     Some((_, items)) => items.push(item),
                     None => index.push((name.clone(), vec![item])),
@@ -458,28 +396,19 @@ fn dedupe(root_policy: &[(String, String, String)], comps: &[Manifest]) -> Dedup
             continue;
         }
         // (peers only: kept in the components, and hoisted too since root components dedupe peers)
-        let lifecycle = if items.iter().any(|i| i.lifecycle == "runtime") {
-            "runtime"
-        } else {
-            "dev"
-        };
+        let lifecycle = if items.iter().any(|i| i.lifecycle == "runtime") { "runtime" } else { "dev" };
         out.set(lifecycle, name, &root_range(&ranges));
     }
     // mergeWithRootDeps: the workspace policy's other packages
     for (name, v, l) in root_policy {
-        let exists = ["runtime", "dev", "peer"]
-            .iter()
-            .any(|k| out.root.get(k).is_some_and(|m| m.contains_key(name)));
+        let exists = ["runtime", "dev", "peer"].iter().any(|k| out.root.get(k).is_some_and(|m| m.contains_key(name)));
         if !exists {
             out.set(l, name, v);
         }
     }
     // excludeWorkspaceDependencies
     for m in out.root.values_mut() {
-        m.retain(|_, v| {
-            v.as_str()
-                .is_some_and(|s| !s.starts_with("file:") && !s.starts_with("workspace:"))
-        });
+        m.retain(|_, v| v.as_str().is_some_and(|s| !s.starts_with("file:") && !s.starts_with("workspace:")));
     }
     out
 }
@@ -487,12 +416,7 @@ fn dedupe(root_policy: &[(String, String, String)], comps: &[Manifest]) -> Dedup
 /// readWorkspacePackageHook: peers merged into dependencies, `workspace:` references dropped
 fn importer_view(m: &Manifest) -> Manifest {
     let mut out = m.clone();
-    let deps: Map<String, Value> = m
-        .dependencies
-        .iter()
-        .filter(|(_, v)| !v.as_str().unwrap_or_default().starts_with("workspace:"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let deps: Map<String, Value> = m.dependencies.iter().filter(|(_, v)| !v.as_str().unwrap_or_default().starts_with("workspace:")).map(|(k, v)| (k.clone(), v.clone())).collect();
     out.dependencies = spread(&m.peer_dependencies, &deps);
     out
 }
@@ -500,11 +424,7 @@ fn importer_view(m: &Manifest) -> Manifest {
 /// removeCoreDependencies: `@teambit/legacy` and `@teambit/harmony` (not their links)
 fn remove_core(m: &mut Manifest) {
     for name in ["@teambit/legacy", "@teambit/harmony"] {
-        if m.dependencies
-            .get(name)
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.starts_with("link:"))
-        {
+        if m.dependencies.get(name).and_then(Value::as_str).is_some_and(|v| !v.starts_with("link:")) {
             m.dependencies.shift_remove(name);
         }
         m.peer_dependencies.shift_remove(name);
@@ -515,11 +435,7 @@ fn remove_core(m: &mut Manifest) {
 /// workspace's own, the core packages removed).
 pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
     let ws_names: BTreeSet<&str> = inp.comps.iter().map(|c| c.package_name.as_str()).collect();
-    let mut comp_manifests: Vec<Manifest> = inp
-        .comps
-        .iter()
-        .map(|c| component_manifest(c, &inp.root_policy))
-        .collect();
+    let mut comp_manifests: Vec<Manifest> = inp.comps.iter().map(|c| component_manifest(c, &inp.root_policy)).collect();
     let deduped = dedupe(&inp.root_policy, &comp_manifests);
 
     // mergeEnvPeersToRoot: package → version → envs, in component order
@@ -579,10 +495,7 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
                     continue;
                 }
                 for e in envs {
-                    env_overrides
-                        .entry(e.clone())
-                        .or_default()
-                        .insert(name.clone(), Value::String(version.clone()));
+                    env_overrides.entry(e.clone()).or_default().insert(name.clone(), Value::String(version.clone()));
                 }
             }
         }
@@ -598,12 +511,7 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
         let mut raw = m.clone();
         remove_core(&mut raw);
         let view = importer_view(&raw);
-        projects.push(Project {
-            dir: c.dir.clone(),
-            name: Some(c.package_name.clone()),
-            raw: (view != raw).then_some(raw),
-            manifest: view,
-        });
+        projects.push(Project { dir: c.dir.clone(), name: Some(c.package_name.clone()), raw: (view != raw).then_some(raw), manifest: view });
     }
 
     // the root: WorkspaceManifest.toJson({ copyPeerToRuntime, resolveEnvPeersFromRoot })
@@ -617,80 +525,44 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
     root.dependencies = spread(&root.peer_dependencies, &root.dependencies);
     for (name, version) in &root_env_peers {
         let version = if is_plus(version) {
-            let found = root
-                .dependencies
-                .get(name)
-                .or(root.optional_dependencies.get(name))
-                .or(root.dev_dependencies.get(name))
-                .or(root.peer_dependencies.get(name))
-                .and_then(Value::as_str)
-                .map(String::from);
+            let found = root.dependencies.get(name).or(root.optional_dependencies.get(name)).or(root.dev_dependencies.get(name)).or(root.peer_dependencies.get(name)).and_then(Value::as_str).map(String::from);
             resolve_plus(version, found.as_deref())
         } else {
             version.clone()
         };
         if !root.has(name) {
-            root.dependencies
-                .insert(name.clone(), Value::String(version));
+            root.dependencies.insert(name.clone(), Value::String(version));
         }
     }
     // (installComponents: `@teambit/harmony` isn't installed unless the workspace forces it)
     root.dependencies.shift_remove("@teambit/harmony");
     remove_core(&mut root);
     let root_view = importer_view(&root);
-    projects.push(Project {
-        dir: ".".to_string(),
-        name: None,
-        manifest: root_view,
-        raw: None,
-    });
+    projects.push(Project { dir: ".".to_string(), name: None, manifest: root_view, raw: None });
 
     // env roots
-    let workspace_deps: Map<String, Value> = inp
-        .comps
-        .iter()
-        .map(|c| (c.package_name.clone(), Value::String("workspace:*".into())))
-        .collect();
+    let workspace_deps: Map<String, Value> = inp.comps.iter().map(|c| (c.package_name.clone(), Value::String("workspace:*".into()))).collect();
     for env in &inp.envs {
         let mut deps = Map::new();
         for (name, version, _, _) in &env.self_peers {
             if version == "-" {
                 continue;
             }
-            let v = if is_plus(version) {
-                resolve_plus(version, workspace_deps.get(name).and_then(Value::as_str))
-            } else {
-                version.clone()
-            };
+            let v = if is_plus(version) { resolve_plus(version, workspace_deps.get(name).and_then(Value::as_str)) } else { version.clone() };
             deps.insert(name.clone(), Value::String(v));
         }
         let mut deps = spread(&deps, &workspace_deps);
         if let Some((pkg, ver)) = &env.package {
             deps.insert(pkg.clone(), Value::String(snap_to_semver(ver)));
         }
-        projects.push(Project {
-            dir: env.root_dir.clone(),
-            name: None,
-            manifest: Manifest {
-                dependencies: deps,
-                ..Default::default()
-            },
-            raw: None,
-        });
+        projects.push(Project { dir: env.root_dir.clone(), name: None, manifest: Manifest { dependencies: deps, ..Default::default() }, raw: None });
     }
 
     // app roots (_getAppManifests): the app's own manifest, its env's forced peers first and the workspace components
     // it reaches last
-    let by_pkg: BTreeMap<&str, (&Comp, &Manifest)> = inp
-        .comps
-        .iter()
-        .zip(&comp_manifests)
-        .map(|(c, m)| (c.package_name.as_str(), (c, m)))
-        .collect();
+    let by_pkg: BTreeMap<&str, (&Comp, &Manifest)> = inp.comps.iter().zip(&comp_manifests).map(|(c, m)| (c.package_name.as_str(), (c, m))).collect();
     for app in &inp.apps {
-        let Some((c, m)) = by_pkg.get(app.package_name.as_str()) else {
-            continue;
-        };
+        let Some((c, m)) = by_pkg.get(app.package_name.as_str()) else { continue };
         let mut reached = Map::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut stack: Vec<&str> = vec![c.package_name.as_str()];
@@ -698,9 +570,7 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
             if !seen.insert(cur) {
                 continue;
             }
-            let Some((cc, _)) = by_pkg.get(cur) else {
-                continue;
-            };
+            let Some((cc, _)) = by_pkg.get(cur) else { continue };
             reached.insert(cur.to_string(), Value::String("workspace:*".into()));
             for d in cc.components.iter().filter(|d| d.in_workspace).rev() {
                 stack.push(d.package_name.as_str());
@@ -710,11 +580,7 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
         if let Some(env) = env_of(&c.env) {
             for (name, version, _, _) in &env.self_peers {
                 if version != "-" {
-                    let v = if is_plus(version) {
-                        resolve_plus(version, workspace_deps.get(name).and_then(Value::as_str))
-                    } else {
-                        version.clone()
-                    };
+                    let v = if is_plus(version) { resolve_plus(version, workspace_deps.get(name).and_then(Value::as_str)) } else { version.clone() };
                     env_deps.insert(name.clone(), Value::String(v));
                 }
             }
@@ -722,12 +588,7 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
         let mut manifest = (*m).clone();
         remove_core(&mut manifest);
         manifest.dependencies = spread(&spread(&env_deps, &manifest.dependencies), &reached);
-        projects.push(Project {
-            dir: app.root_dir.clone(),
-            name: None,
-            manifest,
-            raw: None,
-        });
+        projects.push(Project { dir: app.root_dir.clone(), name: None, manifest, raw: None });
     }
 
     // overrides: { ...peerOverrides, ...workspace overrides, core packages removed }
@@ -739,18 +600,10 @@ pub fn manifests(inp: &Inputs) -> (Vec<Project>, Map<String, Value>) {
 
 /// resolveConflictingPeerVersions: the version satisfying the most envs (ties to the higher)
 fn conflicting_peer_version(versions: &[(String, Vec<String>)]) -> String {
-    let semvers: Vec<&String> = versions
-        .iter()
-        .map(|(v, _)| v)
-        .filter(|v| !is_plus(v) && coerce(v).is_some())
-        .collect();
+    let semvers: Vec<&String> = versions.iter().map(|(v, _)| v).filter(|v| !is_plus(v) && coerce(v).is_some()).collect();
     if semvers.is_empty() {
         let all: Vec<&str> = versions.iter().map(|(v, _)| v.as_str()).collect();
-        return ["+", "+~", "+^"]
-            .iter()
-            .find(|p| all.contains(p))
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| versions[0].0.clone());
+        return ["+", "+~", "+^"].iter().find(|p| all.contains(p)).map(|p| p.to_string()).unwrap_or_else(|| versions[0].0.clone());
     }
     let mut best = semvers[0].clone();
     let mut best_count = 0;
@@ -758,10 +611,7 @@ fn conflicting_peer_version(versions: &[(String, Vec<String>)]) -> String {
         let Some(c) = coerce(cand) else { continue };
         let mut n = 0;
         for (v, envs) in versions {
-            if v == *cand
-                || is_plus(v)
-                || super::range::Range::parse(v).is_some_and(|r| r.satisfies(&c))
-            {
+            if v == *cand || is_plus(v) || super::range::Range::parse(v).is_some_and(|r| r.satisfies(&c)) {
                 n += envs.len();
             }
         }
@@ -777,21 +627,9 @@ fn conflicting_peer_version(versions: &[(String, Vec<String>)]) -> String {
 fn coerce(s: &str) -> Option<crate::semver::Semver> {
     let start = s.find(|c: char| c.is_ascii_digit())?;
     let rest = &s[start..];
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(rest.len());
-    let parts: Vec<u64> = rest[..end]
-        .split('.')
-        .filter(|p| !p.is_empty())
-        .take(3)
-        .filter_map(|p| p.parse().ok())
-        .collect();
-    Some(crate::semver::Semver {
-        major: *parts.first()?,
-        minor: parts.get(1).copied().unwrap_or(0),
-        patch: parts.get(2).copied().unwrap_or(0),
-        pre: vec![],
-    })
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+    let parts: Vec<u64> = rest[..end].split('.').filter(|p| !p.is_empty()).take(3).filter_map(|p| p.parse().ok()).collect();
+    Some(crate::semver::Semver { major: *parts.first()?, minor: parts.get(1).copied().unwrap_or(0), patch: parts.get(2).copied().unwrap_or(0), pre: vec![] })
 }
 
 #[cfg(test)]
@@ -799,12 +637,7 @@ mod tests {
     use super::*;
 
     fn pkg(name: &str, version: &str, lifecycle: &str) -> Pkg {
-        Pkg {
-            name: name.into(),
-            version: version.into(),
-            lifecycle: lifecycle.into(),
-            optional: false,
-        }
+        Pkg { name: name.into(), version: version.into(), lifecycle: lifecycle.into(), optional: false }
     }
 
     fn get<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
@@ -814,37 +647,13 @@ mod tests {
     #[test]
     fn what_legacy_keeps_in_a_components_manifest() {
         // one range everywhere: the root's
-        assert_eq!(
-            kept_in_component(&[("^1.0.0", "runtime"), ("^1.0.0", "dev")]),
-            vec![false, false]
-        );
+        assert_eq!(kept_in_component(&[("^1.0.0", "runtime"), ("^1.0.0", "dev")]), vec![false, false]);
         // ranges: those outside the intersection most agree on
-        assert_eq!(
-            kept_in_component(&[
-                ("^1.0.0", "runtime"),
-                ("^1.2.0", "runtime"),
-                ("^2.0.0", "runtime")
-            ]),
-            vec![false, false, true]
-        );
+        assert_eq!(kept_in_component(&[("^1.0.0", "runtime"), ("^1.2.0", "runtime"), ("^2.0.0", "runtime")]), vec![false, false, true]);
         // exact versions: all but the most common
-        assert_eq!(
-            kept_in_component(&[
-                ("1.0.0", "runtime"),
-                ("1.0.0", "runtime"),
-                ("2.0.0", "runtime")
-            ]),
-            vec![false, false, true]
-        );
+        assert_eq!(kept_in_component(&[("1.0.0", "runtime"), ("1.0.0", "runtime"), ("2.0.0", "runtime")]), vec![false, false, true]);
         // versions and ranges: the ones outside the intersection most agree on
-        assert_eq!(
-            kept_in_component(&[
-                ("3.2.47", "runtime"),
-                ("3.2.47", "runtime"),
-                ("^3.3.0", "runtime")
-            ]),
-            vec![false, false, true]
-        );
+        assert_eq!(kept_in_component(&[("3.2.47", "runtime"), ("3.2.47", "runtime"), ("^3.3.0", "runtime")]), vec![false, false, true]);
     }
 
     #[test]
@@ -854,10 +663,7 @@ mod tests {
         // exact versions: the most common one, unless more ranges agree
         assert_eq!(root_range(&["1.0.0", "1.0.0", "2.0.0"]), "1.0.0");
         // (ranges and a version they allow: their intersection, the version)
-        assert_eq!(
-            root_range(&["^1.0.0", "^1.0.0", "^1.0.0", "1.2.0"]),
-            "1.2.0"
-        );
+        assert_eq!(root_range(&["^1.0.0", "^1.0.0", "^1.0.0", "1.2.0"]), "1.2.0");
         assert_eq!(root_range(&["^7.0.0"]), "^7.0.0");
     }
 
@@ -865,10 +671,7 @@ mod tests {
     fn hoists_the_range_components_agree_on_and_injects_conflicting_env_peers() {
         let react_env = Env {
             id: "acme.envs/react".into(),
-            self_peers: vec![
-                ("react".into(), "~19.2.0".into(), false, false),
-                ("graphql".into(), "15.8.0".into(), false, false),
-            ],
+            self_peers: vec![("react".into(), "~19.2.0".into(), false, false), ("graphql".into(), "15.8.0".into(), false, false)],
             package: None,
             root_dir: "node_modules/.bit_roots/acme.envs_react".into(),
         };
@@ -882,36 +685,21 @@ mod tests {
             dir: "ui/button".into(),
             package_name: "@acme/ui.button".into(),
             env: react_env.id.clone(),
-            packages: vec![
-                pkg("react", "^18.3.0 || ^19.2.0", "peer"),
-                pkg("classnames", "^2.5.1", "runtime"),
-            ],
-            components: vec![CompDep {
-                package_name: "@acme/ui.theme".into(),
-                version: "1.0.0".into(),
-                lifecycle: "runtime".into(),
-                in_workspace: true,
-                extension: false,
-            }],
+            packages: vec![pkg("react", "^18.3.0 || ^19.2.0", "peer"), pkg("classnames", "^2.5.1", "runtime")],
+            components: vec![CompDep { package_name: "@acme/ui.theme".into(), version: "1.0.0".into(), lifecycle: "runtime".into(), in_workspace: true, extension: false }],
             missing: vec![],
         };
         let theme = Comp {
             dir: "ui/theme".into(),
             package_name: "@acme/ui.theme".into(),
             env: node_env.id.clone(),
-            packages: vec![
-                pkg("react", "^18.3.0", "peer"),
-                pkg("classnames", "^2.3.0", "runtime"),
-            ],
+            packages: vec![pkg("react", "^18.3.0", "peer"), pkg("classnames", "^2.3.0", "runtime")],
             components: vec![],
             missing: vec![],
         };
         let (projects, overrides) = manifests(&Inputs {
             comps: vec![button, theme],
-            apps: vec![App {
-                package_name: "@acme/ui.button".into(),
-                root_dir: "node_modules/.bit_roots/acme.ui_button".into(),
-            }],
+            apps: vec![App { package_name: "@acme/ui.button".into(), root_dir: "node_modules/.bit_roots/acme.ui_button".into() }],
             envs: vec![react_env, node_env],
             root_policy: vec![],
             overrides: Map::new(),
@@ -919,55 +707,28 @@ mod tests {
         let by_dir = |d: &str| projects.iter().find(|p| p.dir == d).unwrap();
         let root = &by_dir(".").manifest;
         // classnames: the ranges intersect; react: peers only, hoisted as a dev dependency, and copied to dependencies
-        assert_eq!(
-            get(&root.dependencies, "classnames"),
-            Some(">=2.5.1 <3.0.0")
-        );
-        assert_eq!(
-            get(&root.dev_dependencies, "react"),
-            Some(">=18.3.0 <19.0.0")
-        );
+        assert_eq!(get(&root.dependencies, "classnames"), Some(">=2.5.1 <3.0.0"));
+        assert_eq!(get(&root.dev_dependencies, "react"), Some(">=18.3.0 <19.0.0"));
         // graphql: one version across envs → the root
         assert_eq!(get(&root.dependencies, "graphql"), Some("15.8.0"));
         // react: the envs disagree → each component gets its env's
         let button = by_dir("ui/button");
         assert_eq!(get(&button.manifest.dependencies, "react"), Some("~19.2.0"));
         assert_eq!(get(&button.manifest.dependencies, "@acme/ui.theme"), None);
-        assert_eq!(
-            get(&button.raw.as_ref().unwrap().dependencies, "@acme/ui.theme"),
-            Some("workspace:*")
-        );
-        assert_eq!(
-            get(&by_dir("ui/theme").manifest.dependencies, "react"),
-            Some("^18.0.0")
-        );
+        assert_eq!(get(&button.raw.as_ref().unwrap().dependencies, "@acme/ui.theme"), Some("workspace:*"));
+        assert_eq!(get(&by_dir("ui/theme").manifest.dependencies, "react"), Some("^18.0.0"));
         let env_root = &by_dir("node_modules/.bit_roots/acme.envs_node@1.0.0").manifest;
-        assert_eq!(
-            get(&env_root.dependencies, "@acme/ui.button"),
-            Some("workspace:*")
-        );
-        assert_eq!(
-            get(&env_root.dependencies, "@acme/envs.node"),
-            Some("1.0.0")
-        );
+        assert_eq!(get(&env_root.dependencies, "@acme/ui.button"), Some("workspace:*"));
+        assert_eq!(get(&env_root.dependencies, "@acme/envs.node"), Some("1.0.0"));
         assert_eq!(get(&env_root.dependencies, "react"), Some("^18.0.0"));
         assert_eq!(get(&overrides, "@teambit/legacy@*"), Some("-"));
         // an app's root: its env's peers, its own manifest and the workspace components it reaches
         let app = &by_dir("node_modules/.bit_roots/acme.ui_button").manifest;
         assert_eq!(get(&app.dependencies, "react"), Some("~19.2.0"));
         assert_eq!(get(&app.dependencies, "classnames"), Some("^2.5.1"));
-        assert_eq!(
-            get(&app.dependencies, "@acme/ui.button"),
-            Some("workspace:*")
-        );
-        assert_eq!(
-            get(&app.dependencies, "@acme/ui.theme"),
-            Some("workspace:*")
-        );
-        assert_eq!(
-            get(&app.peer_dependencies, "react"),
-            Some("^18.3.0 || ^19.2.0")
-        );
+        assert_eq!(get(&app.dependencies, "@acme/ui.button"), Some("workspace:*"));
+        assert_eq!(get(&app.dependencies, "@acme/ui.theme"), Some("workspace:*"));
+        assert_eq!(get(&app.peer_dependencies, "react"), Some("^18.3.0 || ^19.2.0"));
     }
 
     #[test]

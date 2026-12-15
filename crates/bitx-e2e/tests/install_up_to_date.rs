@@ -17,10 +17,7 @@ fn registry(h: &Helper) -> NpmRegistry {
     let reg = h.npm_registry(&["@ci"]);
     reg.publish(h, &Package::new("@ci/b", "1.0.0"));
     for v in ["1.0.0", "1.1.0"] {
-        reg.publish(
-            h,
-            &Package::new("@ci/a", v).manifest(json!({ "dependencies": { "@ci/b": "1.0.0" } })),
-        );
+        reg.publish(h, &Package::new("@ci/a", v).manifest(json!({ "dependencies": { "@ci/b": "1.0.0" } })));
     }
     for v in ["1.0.0", "2.0.0"] {
         reg.publish(h, &Package::new("@ci/env-peer", v));
@@ -37,8 +34,7 @@ fn installed(h: &Helper, version: &str) {
 
 /// The version of the package node_modules resolves at `rel`.
 fn version_at(h: &Helper, rel: &str) -> String {
-    let pj: Value = serde_json::from_str(&h.read(&format!("{rel}/package.json")))
-        .unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let pj: Value = serde_json::from_str(&h.read(&format!("{rel}/package.json"))).unwrap_or_else(|e| panic!("{rel}: {e}"));
     pj["version"].as_str().unwrap().to_string()
 }
 
@@ -66,10 +62,7 @@ fn a_changed_manifest_installs_again() {
     assert_eq!(version_at(&h, "node_modules/@ci/a"), "1.0.0");
     let config = h.read("workspace.jsonc");
     assert!(config.contains("\"@ci/a\": \"1.0.0\""), "{config}");
-    h.write(
-        "workspace.jsonc",
-        &config.replace("\"@ci/a\": \"1.0.0\"", "\"@ci/a\": \"1.1.0\""),
-    );
+    h.write("workspace.jsonc", &config.replace("\"@ci/a\": \"1.0.0\"", "\"@ci/a\": \"1.1.0\""));
     let (out, planned) = install(&h);
     assert!(planned && !out.contains("already up to date"), "{out}");
     assert_eq!(version_at(&h, "node_modules/@ci/a"), "1.1.0");
@@ -97,14 +90,7 @@ fn a_changed_lock_installs_again() {
     if let Some(i) = lock["packages"]["integrity"].as_object_mut() {
         i.remove("@ci/a@1.0.0");
     }
-    h.write(
-        "bit.lock",
-        &format!(
-            "{}{}\n",
-            &older[..older.find('{').unwrap()],
-            serde_json::to_string_pretty(&lock).unwrap()
-        ),
-    );
+    h.write("bit.lock", &format!("{}{}\n", &older[..older.find('{').unwrap()], serde_json::to_string_pretty(&lock).unwrap()));
     let (out, planned) = install(&h);
     assert!(planned && !out.contains("already up to date"), "{out}");
     assert_eq!(version_at(&h, "node_modules/@ci/a"), "1.0.0", "{out}");
@@ -118,17 +104,11 @@ fn a_deleted_package_is_laid_out_again() {
     let _reg = registry(&h);
     installed(&h, "1.0.0");
     let b = h.path("node_modules/.pnpm/@ci+b@1.0.0/node_modules/@ci/b");
-    assert!(
-        b.join("package.json").is_file(),
-        "@ci/b isn't laid out where expected"
-    );
+    assert!(b.join("package.json").is_file(), "@ci/b isn't laid out where expected");
     fs::remove_dir_all(&b).unwrap();
     let (out, planned) = install(&h);
     assert!(planned && !out.contains("already up to date"), "{out}");
-    assert!(
-        b.join("package.json").is_file(),
-        "the deleted dependency wasn't laid out again:\n{out}"
-    );
+    assert!(b.join("package.json").is_file(), "the deleted dependency wasn't laid out again:\n{out}");
 
     let a = h.path("node_modules/.pnpm/@ci+a@1.0.0/node_modules/@ci/a");
     fs::remove_dir_all(&a).unwrap();
@@ -148,10 +128,7 @@ fn a_deleted_package_is_laid_out_again() {
     fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
     let (out, planned) = install(&h);
     assert!(planned, "{out}");
-    assert!(
-        b.join("package.json").is_file(),
-        "the dependency deleted before the state was recorded wasn't laid out again:\n{out}"
-    );
+    assert!(b.join("package.json").is_file(), "the dependency deleted before the state was recorded wasn't laid out again:\n{out}");
 }
 
 /// my-env: a workspace env whose env.jsonc gives its components @ci/env-peer at `version`.
@@ -163,14 +140,8 @@ fn write_env(h: &Helper, version: &str) {
 fn a_changed_env_installs_again() {
     let h = Helper::new();
     let _reg = registry(&h);
-    h.write(
-        "my-env/my-env.bit-env.ts",
-        "export class MyEnv {\n  name = 'my-env';\n}\n\nexport default new MyEnv();\n",
-    );
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';\n",
-    );
+    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\n\nexport default new MyEnv();\n");
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
     write_env(&h, "1.0.0");
     h.bit("add my-env");
     h.bit("env set my-env teambit.envs/env");
@@ -180,22 +151,14 @@ fn a_changed_env_installs_again() {
     assert!(planned, "{out}");
     // (a workspace env is read from the workspace, never fetched from a registry)
     assert!(!out.contains("before it's installed"), "{out}");
-    assert_eq!(
-        version_at(&h, "node_modules/@ci/env-peer"),
-        "1.0.0",
-        "{out}"
-    );
+    assert_eq!(version_at(&h, "node_modules/@ci/env-peer"), "1.0.0", "{out}");
     let (out, planned) = install(&h);
     assert!(out.contains("already up to date") && !planned, "{out}");
 
     write_env(&h, "2.0.0");
     let (out, planned) = install(&h);
     assert!(planned && !out.contains("already up to date"), "{out}");
-    assert_eq!(
-        version_at(&h, "node_modules/@ci/env-peer"),
-        "2.0.0",
-        "{out}"
-    );
+    assert_eq!(version_at(&h, "node_modules/@ci/env-peer"), "2.0.0", "{out}");
 }
 
 /// A workspace moved to another directory (a renamed project folder): its component packages are linked again to the
@@ -209,13 +172,8 @@ fn a_moved_workspace_links_its_components_again() {
     let (out, planned) = install(&moved);
     assert!(planned && !out.contains("already up to date"), "{out}");
     let link = moved.path("node_modules/@my-scope/comp1/index.js");
-    let target =
-        fs::canonicalize(&link).unwrap_or_else(|e| panic!("{}: {e}\n{out}", link.display()));
-    assert_eq!(
-        target,
-        fs::canonicalize(moved.path("comp1/index.js")).unwrap(),
-        "{out}"
-    );
+    let target = fs::canonicalize(&link).unwrap_or_else(|e| panic!("{}: {e}\n{out}", link.display()));
+    assert_eq!(target, fs::canonicalize(moved.path("comp1/index.js")).unwrap(), "{out}");
     let (out, planned) = install(&moved);
     assert!(out.contains("already up to date") && !planned, "{out}");
 }

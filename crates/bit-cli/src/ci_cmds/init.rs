@@ -22,8 +22,8 @@
 //! Like `bitx ci sync --init` (bit_core::ci_sync::init) the templates are files (`templates/`, in `#@ part` sections)
 //! with the repository's default branch and the workspace's directory filled in.
 
-use bit_core::program::BIT;
 use std::path::{Path, PathBuf};
+use bit_core::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 
@@ -52,12 +52,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    const ALL: [Provider; 4] = [
-        Provider::GitHub,
-        Provider::GitLab,
-        Provider::Azure,
-        Provider::Bitbucket,
-    ];
+    const ALL: [Provider; 4] = [Provider::GitHub, Provider::GitLab, Provider::Azure, Provider::Bitbucket];
 
     fn label(self) -> &'static str {
         match self {
@@ -124,15 +119,7 @@ enum Detection {
 /// The provider from the CI files already in the repository, else from the origin remote's URL.
 fn detect(repo_root: &Path, origin: Option<&str>) -> Detection {
     let mut found: Vec<(Provider, String)> = Vec::new();
-    let workflows = std::fs::read_dir(repo_root.join(".github/workflows"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|x| x == "yml" || x == "yaml")
-        });
+    let workflows = std::fs::read_dir(repo_root.join(".github/workflows")).into_iter().flatten().flatten().any(|e| e.path().extension().is_some_and(|x| x == "yml" || x == "yaml"));
     if workflows {
         found.push((Provider::GitHub, ".github/workflows/".into()));
     }
@@ -143,24 +130,11 @@ fn detect(repo_root: &Path, origin: Option<&str>) -> Detection {
     }
     match found.len() {
         1 => return Detection::Certain(found[0].0, format!("{} exists", found[0].1)),
-        n if n > 1 => {
-            return Detection::Unsure(format!(
-                "the repository has CI files of several providers ({})",
-                found
-                    .iter()
-                    .map(|(_, f)| f.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        }
+        n if n > 1 => return Detection::Unsure(format!("the repository has CI files of several providers ({})", found.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>().join(", "))),
         _ => {}
     }
-    let Some(url) = origin.filter(|u| !u.trim().is_empty()) else {
-        return Detection::Unsure("the repository has no origin remote".into());
-    };
-    let Some((host, repo)) = remote_host(url) else {
-        return Detection::Unsure(format!("the origin remote {url} isn't a git host's URL"));
-    };
+    let Some(url) = origin.filter(|u| !u.trim().is_empty()) else { return Detection::Unsure("the repository has no origin remote".into()) };
+    let Some((host, repo)) = remote_host(url) else { return Detection::Unsure(format!("the origin remote {url} isn't a git host's URL")) };
     let provider = match host.as_str() {
         "github.com" => Some(Provider::GitHub),
         "gitlab.com" => Some(Provider::GitLab),
@@ -173,9 +147,7 @@ fn detect(repo_root: &Path, origin: Option<&str>) -> Detection {
     };
     match provider {
         Some(p) => Detection::Certain(p, format!("origin {host}/{repo}")),
-        None => Detection::Unsure(format!(
-            "the origin remote's host {host} isn't one bitx knows"
-        )),
+        None => Detection::Unsure(format!("the origin remote's host {host} isn't one bitx knows")),
     }
 }
 
@@ -184,23 +156,11 @@ fn detect(repo_root: &Path, origin: Option<&str>) -> Detection {
 fn remote_host(url: &str) -> Option<(String, String)> {
     let url = url.trim();
     let (authority, path) = match url.split_once("://") {
-        Some((scheme, rest))
-            if matches!(
-                scheme,
-                "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
-            ) =>
-        {
-            rest.split_once('/').unwrap_or((rest, ""))
-        }
+        Some((scheme, rest)) if matches!(scheme, "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git") => rest.split_once('/').unwrap_or((rest, "")),
         Some(_) => return None,
         None => url.split_once(':')?,
     };
-    let host = authority
-        .rsplit('@')
-        .next()?
-        .split(':')
-        .next()?
-        .to_ascii_lowercase();
+    let host = authority.rsplit('@').next()?.split(':').next()?.to_ascii_lowercase();
     if host.is_empty() || host.contains(['/', '\\']) || !host.contains('.') {
         return None;
     }
@@ -210,10 +170,7 @@ fn remote_host(url: &str) -> Option<(String, String)> {
 
 /// The provider asked for on a terminal: a numbered choice read from `input`.
 fn ask(input: &mut dyn std::io::BufRead, why: &str) -> Result<Provider> {
-    println!(
-        " {} which CI provider? ({why})",
-        Style::detect().yellow("?")
-    );
+    println!(" {} which CI provider? ({why})", Style::detect().yellow("?"));
     for (i, p) in Provider::ALL.iter().enumerate() {
         println!("   {}. {}", i + 1, p.label());
     }
@@ -224,13 +181,7 @@ fn ask(input: &mut dyn std::io::BufRead, why: &str) -> Result<Provider> {
         if input.read_line(&mut line)? == 0 {
             break;
         }
-        if let Some(p) = line
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|i| Provider::ALL.get(i))
-        {
+        if let Some(p) = line.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| Provider::ALL.get(i)) {
             return Ok(*p);
         }
     }
@@ -238,21 +189,11 @@ fn ask(input: &mut dyn std::io::BufRead, why: &str) -> Result<Provider> {
 }
 
 fn flags() -> String {
-    Provider::ALL
-        .iter()
-        .map(|p| p.flag())
-        .collect::<Vec<_>>()
-        .join(", ")
+    Provider::ALL.iter().map(|p| p.flag()).collect::<Vec<_>>().join(", ")
 }
 
 /// The flag's provider, else the detected one (said so), else asked on a terminal, else an error.
-fn choose(
-    st: &Style,
-    explicit: Option<Provider>,
-    detection: Detection,
-    interactive: bool,
-    input: &mut dyn std::io::BufRead,
-) -> Result<Provider> {
+fn choose(st: &Style, explicit: Option<Provider>, detection: Detection, interactive: bool, input: &mut dyn std::io::BufRead) -> Result<Provider> {
     if let Some(p) = explicit {
         return Ok(p);
     }
@@ -262,10 +203,7 @@ fn choose(
             Ok(p)
         }
         Detection::Unsure(why) if interactive => ask(input, &why),
-        Detection::Unsure(why) => bail!(
-            "{BIT} ci init can't tell the CI provider: {why}.\npass one of {}",
-            flags()
-        ),
+        Detection::Unsure(why) => bail!("{BIT} ci init can't tell the CI provider: {why}.\npass one of {}", flags()),
     }
 }
 
@@ -294,10 +232,7 @@ struct TokenNames {
 
 impl Default for TokenNames {
     fn default() -> Self {
-        Self {
-            env: bit_core::remote::TOKEN_ENV.into(),
-            secret: bit_core::remote::TOKEN_ENV.into(),
-        }
+        Self { env: bit_core::remote::TOKEN_ENV.into(), secret: bit_core::remote::TOKEN_ENV.into() }
     }
 }
 
@@ -306,24 +241,13 @@ impl Default for TokenNames {
 fn token_names_in(text: &str) -> Option<TokenNames> {
     text.lines().find_map(|l| {
         let l = l.trim();
-        let (env, value) = [
-            bit_core::remote::TOKEN_ENV,
-            bit_core::remote::LEGACY_TOKEN_ENV,
-        ]
-        .iter()
-        .find_map(|e| l.strip_prefix(&format!("{e}:")).map(|v| (*e, v.trim())))?;
+        let (env, value) = [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV].iter().find_map(|e| l.strip_prefix(&format!("{e}:")).map(|v| (*e, v.trim())))?;
         let rest = match value.split_once("secrets.") {
             Some((_, r)) => r,
             None => value.strip_prefix("$(")?,
         };
-        let secret: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        (!secret.is_empty()).then(|| TokenNames {
-            env: env.into(),
-            secret,
-        })
+        let secret: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        (!secret.is_empty()).then(|| TokenNames { env: env.into(), secret })
     })
 }
 
@@ -334,21 +258,13 @@ fn existing_setup(files: &[scan::CiFile]) -> Result<Option<Detection>> {
     for kind in [Kind::Managed, Kind::Legacy] {
         let mut providers: Vec<(Provider, &str)> = Vec::new();
         for f in found.iter().filter(|f| f.kind == kind) {
-            let p = files
-                .iter()
-                .find(|x| x.rel == f.rel)
-                .map(|x| x.provider)
-                .unwrap_or(Provider::GitHub);
+            let p = files.iter().find(|x| x.rel == f.rel).map(|x| x.provider).unwrap_or(Provider::GitHub);
             if !providers.iter().any(|(q, _)| *q == p) {
                 providers.push((p, &f.rel));
             }
         }
         if let [(p, rel)] = providers[..] {
-            let why = if kind == Kind::Managed {
-                format!("bitx's block in {rel}")
-            } else {
-                format!("Bit CI in {rel}")
-            };
+            let why = if kind == Kind::Managed { format!("bitx's block in {rel}") } else { format!("Bit CI in {rel}") };
             return Ok(Some(Detection::Certain(p, why)));
         }
     }
@@ -359,24 +275,12 @@ pub fn init(opts: InitOptions) -> Result<()> {
     let st = Style::detect();
     let ws = ws()?;
     let git = bit_core::ci_sync::git::Git::new(&ws.root);
-    let repo_root = git
-        .run(&["rev-parse", "--show-toplevel"])
-        .ok()
-        .filter(|o| o.ok)
-        .map(|o| PathBuf::from(o.stdout.trim()))
-        .filter(|p| !p.as_os_str().is_empty());
+    let repo_root = git.run(&["rev-parse", "--show-toplevel"]).ok().filter(|o| o.ok).map(|o| PathBuf::from(o.stdout.trim())).filter(|p| !p.as_os_str().is_empty());
     let Some(repo_root) = repo_root else {
         bail!("{BIT} ci init writes the CI file at the git repository's root, and {} isn't in a git repository: run `git init` first", ws.root.display());
     };
-    let origin = git
-        .run(&["remote", "get-url", "origin"])
-        .ok()
-        .filter(|o| o.ok)
-        .map(|o| o.stdout.trim().to_string());
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin())
-        && !ci_mode()
-        && !opts.dry_run
-        && !opts.check;
+    let origin = git.run(&["remote", "get-url", "origin"]).ok().filter(|o| o.ok).map(|o| o.stdout.trim().to_string());
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !ci_mode() && !opts.dry_run && !opts.check;
     let files = scan::ci_files(&repo_root);
     let detection = match existing_setup(&files)? {
         Some(d) => d,
@@ -387,13 +291,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
             return check(&st, None, &scan::findings(&files, "")?);
         }
     }
-    let provider = choose(
-        &st,
-        opts.provider,
-        detection,
-        interactive,
-        &mut std::io::stdin().lock(),
-    )?;
+    let provider = choose(&st, opts.provider, detection, interactive, &mut std::io::stdin().lock())?;
     let detected = git.detect_default_branch();
     let ctx = Context {
         guessed: detected.is_none(),
@@ -403,22 +301,8 @@ pub fn init(opts: InitOptions) -> Result<()> {
         }),
         ws_dir: workspace_dir(&repo_root, &ws.root),
         // an existing setup's names (this provider's file first, then any Bit CI --migrate replaces): its secret stays
-        token: std::fs::read_to_string(repo_root.join(provider.rel()))
-            .ok()
-            .and_then(|t| token_names_in(&t))
-            .or_else(|| {
-                files
-                    .iter()
-                    .filter(|f| f.provider == provider)
-                    .find_map(|f| token_names_in(&f.text))
-            })
-            .unwrap_or_default(),
-        github_repo: origin
-            .as_deref()
-            .and_then(remote_host)
-            .filter(|(h, _)| h == "github.com" || h.split(['.', '-']).any(|l| l == "github"))
-            .map(|(_, r)| r)
-            .filter(|r| r.matches('/').count() == 1),
+        token: std::fs::read_to_string(repo_root.join(provider.rel())).ok().and_then(|t| token_names_in(&t)).or_else(|| files.iter().filter(|f| f.provider == provider).find_map(|f| token_names_in(&f.text))).unwrap_or_default(),
+        github_repo: origin.as_deref().and_then(remote_host).filter(|(h, _)| h == "github.com" || h.split(['.', '-']).any(|l| l == "github")).map(|(_, r)| r).filter(|r| r.matches('/').count() == 1),
         release_pr: false,
     };
     let rel = provider.rel();
@@ -437,57 +321,23 @@ pub fn init(opts: InitOptions) -> Result<()> {
         },
         ..ctx
     };
-    let label = if opts.check {
-        bit_core::cmds!("{BIT} ci init --check")
-    } else {
-        bit_core::cmds!("{BIT} ci init")
-    };
-    println!(
-        " {} {}  {}",
-        st.bold(label),
-        st.dim("·"),
-        st.dim(&format!(
-            "{} · default branch {}{}",
-            rel,
-            ctx.default_branch,
-            ctx.ws_dir
-                .as_deref()
-                .map(|d| format!(" · workspace {d}"))
-                .unwrap_or_default()
-        ))
-    );
+    let label = if opts.check { bit_core::cmds!("{BIT} ci init --check") } else { bit_core::cmds!("{BIT} ci init") };
+    println!(" {} {}  {}", st.bold(label), st.dim("·"), st.dim(&format!("{} · default branch {}{}", rel, ctx.default_branch, ctx.ws_dir.as_deref().map(|d| format!(" · workspace {d}")).unwrap_or_default())));
     if ctx.guessed {
         println!(" {} no remote names the default branch: the file says \"{}\" - edit it if that's wrong", st.yellow("⚠"), ctx.default_branch);
     }
     let found = scan::findings(&files, rel)?;
     if opts.check {
         let composed = compose(provider, existing.as_deref(), &ctx, true);
-        return check(
-            &st,
-            Some((rel, existing.as_deref(), composed.map(|c| c.text))),
-            &found,
-        );
+        return check(&st, Some((rel, existing.as_deref(), composed.map(|c| c.text))), &found);
     }
-    let migration = if found.is_empty() {
-        None
-    } else {
-        second_exporters(
-            &st,
-            &opts,
-            &files,
-            &found,
-            rel,
-            interactive,
-            &mut std::io::stdin().lock(),
-        )?
-    };
+    let migration = if found.is_empty() { None } else { second_exporters(&st, &opts, &files, &found, rel, interactive, &mut std::io::stdin().lock())? };
     let edits = migration.as_ref().map(|m| &m.edits[..]).unwrap_or_default();
     let base = match edits.iter().find(|(r, _)| r == rel) {
         Some((_, Edit::Rewrite(t))) => Some(t.as_str()),
         _ => existing.as_deref(),
     };
-    let unmanaged_bit_yml = provider == Provider::GitHub
-        && base.is_some_and(|t| !t.trim().is_empty() && !t.lines().any(managed::is_start));
+    let unmanaged_bit_yml = provider == Provider::GitHub && base.is_some_and(|t| !t.trim().is_empty() && !t.lines().any(managed::is_start));
     if unmanaged_bit_yml && !opts.force && !opts.dry_run {
         bail!("{rel} already exists and differs from what {BIT} ci init writes: see the changes with --dry-run, overwrite it with --force");
     }
@@ -505,12 +355,8 @@ pub fn init(opts: InitOptions) -> Result<()> {
     let edited = composed.blocks.iter().any(|b| b.edited);
     // a block bitx wrote before, with the same secret: the one-time steps (the secret, the required check) were asked
     // for then - a reminder of the secret instead of its steps (whether it's set isn't something bitx can read)
-    let set_up = existing
-        .as_deref()
-        .is_some_and(|t| t.lines().any(managed::is_start) && t.contains(ctx.token.secret.as_str()));
-    let release_switched = existing
-        .as_deref()
-        .is_some_and(|t| asks_release_pr(t) != ctx.release_pr);
+    let set_up = existing.as_deref().is_some_and(|t| t.lines().any(managed::is_start) && t.contains(ctx.token.secret.as_str()));
+    let release_switched = existing.as_deref().is_some_and(|t| asks_release_pr(t) != ctx.release_pr);
     if !changed && edits.iter().all(|(r, _)| r == rel) {
         if edited {
             // (not compared with the template: it's the hand-edited block that's kept, not an up-to-date one)
@@ -518,27 +364,12 @@ pub fn init(opts: InitOptions) -> Result<()> {
         } else {
             println!(" {} {rel} is up to date", st.green("✓"));
         }
-        print_steps(
-            &st,
-            &ws,
-            &ctx,
-            provider,
-            Steps {
-                set_up,
-                changed: false,
-                release_switched,
-            },
-        );
+        print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed: false, release_switched });
         return Ok(());
     }
     if edited && !opts.force && changed {
         println!(" {} the bitx ci block in {rel} was edited by hand since bitx wrote it; the current template would change it:\n", st.yellow("⚠"));
-        print_diff(
-            &st,
-            rel,
-            existing.as_deref().unwrap_or_default(),
-            &composed.text,
-        );
+        print_diff(&st, rel, existing.as_deref().unwrap_or_default(), &composed.text);
         if opts.dry_run {
             println!("\n {} dry-run: `--force` would replace it", st.yellow("◌"));
             return Ok(());
@@ -548,32 +379,16 @@ pub fn init(opts: InitOptions) -> Result<()> {
     if opts.dry_run {
         for (r, e) in edits.iter().filter(|(r, _)| r != rel) {
             match e {
-                Edit::Disable => println!(
-                    " {} dry-run: {r} would be renamed to {r}.disabled",
-                    st.yellow("◌")
-                ),
+                Edit::Disable => println!(" {} dry-run: {r} would be renamed to {r}.disabled", st.yellow("◌")),
                 Edit::Rewrite(t) => {
                     println!(" {} dry-run: {r} would change:\n", st.yellow("◌"));
-                    print_diff(
-                        &st,
-                        r,
-                        files
-                            .iter()
-                            .find(|f| &f.rel == r)
-                            .map(|f| f.text.as_str())
-                            .unwrap_or_default(),
-                        t,
-                    );
+                    print_diff(&st, r, files.iter().find(|f| &f.rel == r).map(|f| f.text.as_str()).unwrap_or_default(), t);
                 }
             }
         }
         match &existing {
             Some(old) if changed => {
-                let what = if unmanaged_bit_yml && !opts.force {
-                    "exists, the changes `--force` would make"
-                } else {
-                    "would change"
-                };
+                let what = if unmanaged_bit_yml && !opts.force { "exists, the changes `--force` would make" } else { "would change" };
                 println!(" {} dry-run: {rel} {what}:\n", st.yellow("◌"));
                 print_diff(&st, rel, old, &composed.text);
             }
@@ -607,20 +422,10 @@ pub fn init(opts: InitOptions) -> Result<()> {
         let what = match (&existing, oldest) {
             (None, _) => format!("wrote {rel}"),
             (Some(_), None) if unmanaged_bit_yml => format!("overwrote {rel}"),
-            (Some(_), None)
-                if edits
-                    .iter()
-                    .any(|(r, e)| r == rel && *e == Edit::Rewrite(String::new())) =>
-            {
-                format!("replaced the legacy Bit workflow {rel} with bitx's")
-            }
+            (Some(_), None) if edits.iter().any(|(r, e)| r == rel && *e == Edit::Rewrite(String::new())) => format!("replaced the legacy Bit workflow {rel} with bitx's"),
             (Some(_), None) => format!("added bitx's block to {rel}"),
-            (Some(_), Some(_)) if edited => {
-                format!("replaced the hand-edited bitx ci block in {rel}")
-            }
-            (Some(_), Some(v)) if v < TEMPLATE_VERSION => {
-                format!("upgraded the bitx ci block in {rel} (template v{v} → v{TEMPLATE_VERSION})")
-            }
+            (Some(_), Some(_)) if edited => format!("replaced the hand-edited bitx ci block in {rel}"),
+            (Some(_), Some(v)) if v < TEMPLATE_VERSION => format!("upgraded the bitx ci block in {rel} (template v{v} → v{TEMPLATE_VERSION})"),
             (Some(_), Some(_)) => format!("updated the bitx ci block in {rel}"),
         };
         println!(" {} {what}", st.green("✓"));
@@ -629,17 +434,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
             print_diff(&st, rel, old, &composed.text);
         }
     }
-    print_steps(
-        &st,
-        &ws,
-        &ctx,
-        provider,
-        Steps {
-            set_up,
-            changed,
-            release_switched,
-        },
-    );
+    print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed, release_switched });
     Ok(())
 }
 
@@ -662,53 +457,29 @@ struct Composed {
 
 /// `base` with bitx's blocks planned in afresh; `replace_unmanaged`: a GitHub `bit.yml` bitx didn't write is replaced
 /// whole (else an error).
-fn compose(
-    provider: Provider,
-    base: Option<&str>,
-    ctx: &Context,
-    replace_unmanaged: bool,
-) -> Result<Composed> {
+fn compose(provider: Provider, base: Option<&str>, ctx: &Context, replace_unmanaged: bool) -> Result<Composed> {
     let preamble = match provider {
         Provider::GitHub => String::new(),
         p => render(part(p.template(), "preamble"), ctx),
     };
-    let mut base = base
-        .filter(|t| !t.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or(preamble);
+    let mut base = base.filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or(preamble);
     let blocks = managed::blocks(&base)?;
     if provider == Provider::GitHub && blocks.is_empty() && !base.trim().is_empty() {
         if !replace_unmanaged {
-            bail!(
-                "{} has no bitx ci block: it isn't bitx's file",
-                provider.rel()
-            );
+            bail!("{} has no bitx ci block: it isn't bitx's file", provider.rel());
         }
         base.clear();
     }
     let nl = managed::newline(&base);
     let stripped = managed::strip(&base, &blocks);
-    let plan = insert::plan(
-        &outline::Outline::new(&stripped.text),
-        &parts(provider, ctx),
-    )
-    .map_err(|e| anyhow!("{}: {e}", provider.rel()))?;
-    Ok(Composed {
-        text: managed::apply(&stripped, &plan.inserts, nl),
-        blocks,
-        warnings: plan.warnings,
-    })
+    let plan = insert::plan(&outline::Outline::new(&stripped.text), &parts(provider, ctx)).map_err(|e| anyhow!("{}: {e}", provider.rel()))?;
+    Ok(Composed { text: managed::apply(&stripped, &plan.inserts, nl), blocks, warnings: plan.warnings })
 }
 
 /// A template's `#@ <name>` section.
 fn part<'a>(template: &'a str, name: &str) -> &'a str {
     let header = format!("#@ {name}");
-    let Some(start) = template
-        .lines()
-        .position(|l| l == header || l.starts_with(&format!("{header}:")))
-    else {
-        return "";
-    };
+    let Some(start) = template.lines().position(|l| l == header || l.starts_with(&format!("{header}:"))) else { return "" };
     let mut offset = 0;
     let (mut from, mut to) = (template.len(), template.len());
     for (i, l) in template.split_inclusive('\n').enumerate() {
@@ -728,25 +499,12 @@ fn part<'a>(template: &'a str, name: &str) -> &'a str {
 fn parts(provider: Provider, ctx: &Context) -> insert::Parts {
     let t = provider.template();
     let r = |name: &str| render(part(t, name), ctx);
-    let mut p = insert::Parts {
-        provider,
-        main: String::new(),
-        extra: String::new(),
-        checkout: String::new(),
-        prepare: String::new(),
-        steps: String::new(),
-    };
+    let mut p = insert::Parts { provider, main: String::new(), extra: String::new(), checkout: String::new(), prepare: String::new(), steps: String::new() };
     match provider {
         Provider::GitHub => p.main = render(t, ctx),
         Provider::GitLab => p.main = r("job"),
         Provider::Azure => {
-            (p.main, p.extra, p.checkout, p.prepare, p.steps) = (
-                r("header"),
-                r("job"),
-                r("checkout"),
-                r("prepare"),
-                r("steps"),
-            );
+            (p.main, p.extra, p.checkout, p.prepare, p.steps) = (r("header"), r("job"), r("checkout"), r("prepare"), r("steps"));
         }
         Provider::Bitbucket => (p.main, p.extra) = (r("step"), r("cache")),
     }
@@ -760,31 +518,16 @@ fn valid_yaml(rel: &str, text: &str) -> Result<()> {
 
 fn print_findings(st: &Style, found: &[Finding]) {
     for f in found {
-        println!(
-            "     {}  {}",
-            st.bold(&format!("{}:{}", f.rel, f.line)),
-            st.dim(&f.text)
-        );
+        println!("     {}  {}", st.bold(&format!("{}:{}", f.rel, f.line)), st.dim(&f.text));
     }
 }
 
 /// Existing Bit CI besides bitx's block: the migration to do, None to keep it, or an error.
-fn second_exporters(
-    st: &Style,
-    opts: &InitOptions,
-    files: &[scan::CiFile],
-    found: &[Finding],
-    rel: &str,
-    interactive: bool,
-    input: &mut dyn std::io::BufRead,
-) -> Result<Option<scan::Migration>> {
+fn second_exporters(st: &Style, opts: &InitOptions, files: &[scan::CiFile], found: &[Finding], rel: &str, interactive: bool, input: &mut dyn std::io::BufRead) -> Result<Option<scan::Migration>> {
     println!(" {} existing Bit CI found - it would export alongside bitx ci (duplicate snaps, tags and exports, racing each other):", st.yellow("⚠"));
     print_findings(st, found);
     if opts.keep_existing {
-        println!(
-            " {} kept (--keep-existing): both pipelines will export the same components",
-            st.yellow("⚠")
-        );
+        println!(" {} kept (--keep-existing): both pipelines will export the same components", st.yellow("⚠"));
         return Ok(None);
     }
     let migration = scan::migrate(files, found, rel);
@@ -796,18 +539,11 @@ fn second_exporters(
         return Ok(Some(m));
     }
     if opts.dry_run {
-        println!(
-            "   {}",
-            st.dim("rerun with --migrate to see it replaced, or --keep-existing to keep it")
-        );
+        println!("   {}", st.dim("rerun with --migrate to see it replaced, or --keep-existing to keep it"));
         return Ok(None);
     }
     let plan = match &migration {
-        Ok(m) => m
-            .actions
-            .iter()
-            .map(|a| format!("\n  - {a}"))
-            .collect::<String>(),
+        Ok(m) => m.actions.iter().map(|a| format!("\n  - {a}")).collect::<String>(),
         Err(e) => format!(" (--migrate can't: {e})"),
     };
     if interactive {
@@ -815,9 +551,7 @@ fn second_exporters(
         if confirm(input, "migrate to bitx ci?")? {
             return migration.map(Some);
         }
-        bail!(
-            "aborted: nothing written (--keep-existing adds bitx ci alongside the existing Bit CI)"
-        );
+        bail!("aborted: nothing written (--keep-existing adds bitx ci alongside the existing Bit CI)");
     }
     bail!(
         "{BIT} ci init found existing Bit CI that would export alongside bitx ci (see above): two pipelines exporting the same components race each other.\n\
@@ -832,39 +566,24 @@ fn confirm(input: &mut dyn std::io::BufRead, question: &str) -> Result<bool> {
     std::io::Write::flush(&mut std::io::stdout())?;
     let mut line = String::new();
     input.read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 /// `--check`: the target's block (None: no provider settled, so none anywhere) against what bitx would write now,
 /// and the second exporters. An error (a non-zero exit) when missing, outdated or duplicated; a hand-edited block
 /// is only reported.
-fn check(
-    st: &Style,
-    target: Option<(&str, Option<&str>, Result<String>)>,
-    found: &[Finding],
-) -> Result<()> {
+fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found: &[Finding]) -> Result<()> {
     let mut problems = Vec::new();
     // an older template: it works, but isn't what `ci init` writes now
     let mut outdated = false;
     // a hand-edited block: what it runs isn't compared with the template
     let mut edited = false;
     match target {
-        None => problems.push(
-            bit_core::cmds!("missing: no CI file has a bitx ci block - run `{BIT} ci init`")
-                .to_string(),
-        ),
+        None => problems.push(bit_core::cmds!("missing: no CI file has a bitx ci block - run `{BIT} ci init`").to_string()),
         Some((rel, existing, expected)) => {
-            let blocks = existing
-                .map(managed::blocks)
-                .transpose()?
-                .unwrap_or_default();
+            let blocks = existing.map(managed::blocks).transpose()?.unwrap_or_default();
             match blocks.iter().map(|b| b.version).min() {
-                None => problems.push(format!(
-                    "missing: {rel} has no bitx ci block - run `{BIT} ci init`"
-                )),
+                None => problems.push(format!("missing: {rel} has no bitx ci block - run `{BIT} ci init`")),
                 Some(v) => {
                     // an older template keeps working (its token secret, its steps): reported, not a failure - a CI
                     // that runs --check doesn't fail for a bitx upgrade
@@ -887,12 +606,7 @@ fn check(
         }
     }
     if !found.is_empty() {
-        problems.push(
-            bit_core::cmds!(
-                "duplicated: another Bit CI exports too - `{BIT} ci init --migrate` replaces it:"
-            )
-            .into(),
-        );
+        problems.push(bit_core::cmds!("duplicated: another Bit CI exports too - `{BIT} ci init --migrate` replaces it:").into());
     }
     for p in &problems {
         println!(" {} {p}", st.red("✗"));
@@ -900,47 +614,27 @@ fn check(
     print_findings(st, found);
     if problems.is_empty() {
         if edited {
-            println!(
-                " {} the Bit CI is set up: its hand-edited block isn't compared with the template",
-                st.green("✓")
-            );
+            println!(" {} the Bit CI is set up: its hand-edited block isn't compared with the template", st.green("✓"));
         } else if outdated {
-            println!(
-                " {} the Bit CI works (an older template: `{BIT} ci init` upgrades it)",
-                st.green("✓")
-            );
+            println!(" {} the Bit CI works (an older template: `{BIT} ci init` upgrades it)", st.green("✓"));
         } else {
             println!(" {} the Bit CI is up to date", st.green("✓"));
         }
         return Ok(());
     }
-    bail!(
-        "{BIT} ci init --check: {} problem{}",
-        problems.len(),
-        if problems.len() == 1 { "" } else { "s" }
-    )
+    bail!("{BIT} ci init --check: {} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" })
 }
 
 /// The workspace's directory relative to the repository root, `/`-separated; None at the root.
 fn workspace_dir(repo_root: &Path, ws_root: &Path) -> Option<String> {
     let real = |p: &Path| bit_core::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let rel = real(ws_root)
-        .strip_prefix(real(repo_root))
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel = real(ws_root).strip_prefix(real(repo_root)).ok()?.to_string_lossy().replace('\\', "/");
     (!rel.is_empty()).then_some(rel)
 }
 
 /// Whether a CI file's `bitx ci run` step releases through the release pull request (`--release-mode pr`).
 fn asks_release_pr(text: &str) -> bool {
-    text.lines().any(|l| {
-        l.contains("bitx ci run")
-            && l.split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|w| w == ["--release-mode", "pr"])
-    })
+    text.lines().any(|l| l.contains("bitx ci run") && l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["--release-mode", "pr"]))
 }
 
 /// The template with the default branch and the workspace's directory filled in.
@@ -957,23 +651,12 @@ fn render(template: &str, ctx: &Context) -> String {
         .replace("{{workspace-prefix}}", &prefix)
         .replace("{{token-env}}", &ctx.token.env)
         .replace("{{token-secret}}", &ctx.token.secret)
-        .replace(
-            "{{release-flags}}",
-            if ctx.release_pr {
-                " --release-mode pr"
-            } else {
-                ""
-            },
-        )
+        .replace("{{release-flags}}", if ctx.release_pr { " --release-mode pr" } else { "" })
 }
 
 /// A YAML scalar: plain when it's a simple path, else single-quoted.
 fn yaml_quoted(v: &str) -> String {
-    if !v.is_empty()
-        && v.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c))
-        && !v.starts_with(['-', '.'])
-    {
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "_./-".contains(c)) && !v.starts_with(['-', '.']) {
         v.to_string()
     } else {
         format!("'{}'", v.replace('\'', "''"))
@@ -995,26 +678,14 @@ fn print_diff(st: &Style, rel: &str, old: &str, new: &str) {
 /// What only a person can do: the bit.cloud token as a secret, the host token's permissions, the required status. A
 /// block bitx wrote before (`set_up`) had them done: only the commit, when the file changed.
 fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, how: Steps) {
-    let scope = ws
-        .default_scope()
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "<your scope>".into());
+    let scope = ws.default_scope().ok().flatten().unwrap_or_else(|| "<your scope>".into());
     let db = &ctx.default_branch;
     let rel = provider.rel();
     let secret = &ctx.token.secret;
     let scopes = super::token::bit_cloud_scopes(ws, &[]);
-    let scopes = if scopes.is_empty() {
-        vec![scope.clone()]
-    } else {
-        scopes
-    };
+    let scopes = if scopes.is_empty() { vec![scope.clone()] } else { scopes };
     // the token to create: what it needs, and where bit.cloud makes it
-    let token = format!(
-        "a bit.cloud access token with write access to {} (create it {})",
-        scopes.join(", "),
-        super::token::token_page(&scopes)
-    );
+    let token = format!("a bit.cloud access token with write access to {} (create it {})", scopes.join(", "), super::token::token_page(&scopes));
     section(st, "Next steps");
     let steps: Vec<String> = match provider {
         Provider::GitLab => vec![
@@ -1055,16 +726,8 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
     };
     // how merges release: on merge unless asked otherwise (the release pull request is opt-in)
     let release = if ctx.release_pr {
-        let noun = if provider == Provider::GitLab {
-            "merge request"
-        } else {
-            "pull request"
-        };
-        let allow = if provider == Provider::GitHub {
-            " Let Actions open it: Settings → Actions → General → \"Allow GitHub Actions to create and approve pull requests\"."
-        } else {
-            ""
-        };
+        let noun = if provider == Provider::GitLab { "merge request" } else { "pull request" };
+        let allow = if provider == Provider::GitHub { " Let Actions open it: Settings → Actions → General → \"Allow GitHub Actions to create and approve pull requests\"." } else { "" };
         format!("Merges to {db} release through the release {noun} (--release-mode pr): CI keeps it on bitx/release with the next versions, and merging it tags and exports. The run that pushes it posts its \"{p}\" status, as the host starts no pipeline for a push made with the job's token.{allow}", p = super::PRODUCT)
     } else if ws.is_manifest_mode() {
         format!("Merges to {db} tag, export and commit bit.lock back. To release through a release pull request instead (the next versions in one pull request; merging it releases): {}", bit_core::cmds!("{BIT} ci init --release-mode pr"))
@@ -1078,9 +741,7 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
             left.push(release);
         }
         if how.changed {
-            left.push(format!(
-                "Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"
-            ));
+            left.push(format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"));
         }
         // (under the one "Next steps" heading above, with the secret's reminder below)
         for (i, s) in left.iter().enumerate() {
@@ -1108,110 +769,35 @@ mod tests {
     #[test]
     fn renders_lf_from_a_crlf_checkout() {
         let crlf = GITHUB_TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n");
-        let out = render(
-            &crlf,
-            &Context {
-                default_branch: "main".into(),
-                guessed: false,
-                ws_dir: None,
-                token: TokenNames::default(),
-                github_repo: None,
-                release_pr: false,
-            },
-        );
+        let out = render(&crlf, &Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false });
         assert!(!out.contains('\r') && out.contains("working-directory: .\n"));
     }
 
     #[test]
     fn renders_the_branch_and_the_workspace_directory() {
-        let at_root = render(
-            GITHUB_TEMPLATE,
-            &Context {
-                default_branch: "trunk".into(),
-                guessed: false,
-                ws_dir: None,
-                token: TokenNames::default(),
-                github_repo: None,
-                release_pr: false,
-            },
-        );
-        assert!(
-            at_root.contains("working-directory: .\n")
-                && at_root.contains("hashFiles('bit.lock')")
-                && at_root.contains("pushed to trunk"),
-            "{at_root}"
-        );
-        assert!(
-            !at_root.contains("{{d") && !at_root.contains("{{w"),
-            "{at_root}"
-        );
-        let nested = render(
-            GITHUB_TEMPLATE,
-            &Context {
-                default_branch: "main".into(),
-                guessed: false,
-                ws_dir: Some("packages/my ws".into()),
-                token: TokenNames::default(),
-                github_repo: None,
-                release_pr: false,
-            },
-        );
-        assert!(
-            nested.contains("working-directory: 'packages/my ws'\n")
-                && nested.contains("hashFiles('packages/my ws/bit.lock')"),
-            "{nested}"
-        );
-        let ctx = Context {
-            default_branch: "main".into(),
-            guessed: false,
-            ws_dir: Some("apps/web".into()),
-            token: TokenNames::default(),
-            github_repo: None,
-            release_pr: false,
-        };
+        let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false });
+        assert!(at_root.contains("working-directory: .\n") && at_root.contains("hashFiles('bit.lock')") && at_root.contains("pushed to trunk"), "{at_root}");
+        assert!(!at_root.contains("{{d") && !at_root.contains("{{w"), "{at_root}");
+        let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()), token: TokenNames::default(), github_repo: None, release_pr: false });
+        assert!(nested.contains("working-directory: 'packages/my ws'\n") && nested.contains("hashFiles('packages/my ws/bit.lock')"), "{nested}");
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: Some("apps/web".into()), token: TokenNames::default(), github_repo: None, release_pr: false };
         let gitlab = parts(Provider::GitLab, &ctx).main;
-        assert!(
-            gitlab.contains("    WORKSPACE_DIR: apps/web\n")
-                && gitlab.contains("files: ['apps/web/bit.lock']")
-                && !gitlab.contains("{{")
-                && !gitlab.contains("#@"),
-            "{gitlab}"
-        );
+        assert!(gitlab.contains("    WORKSPACE_DIR: apps/web\n") && gitlab.contains("files: ['apps/web/bit.lock']") && !gitlab.contains("{{") && !gitlab.contains("#@"), "{gitlab}");
         for p in [Provider::Azure, Provider::Bitbucket] {
             let t = compose(p, None, &ctx, false).unwrap().text;
-            assert!(
-                t.contains("apps/web/bit.lock")
-                    && t.contains("bitx ci run --wait")
-                    && !t.contains("{{")
-                    && !t.contains("#@"),
-                "{t}"
-            );
+            assert!(t.contains("apps/web/bit.lock") && t.contains("bitx ci run --wait") && !t.contains("{{") && !t.contains("#@"), "{t}");
         }
     }
 
     /// Every provider's new file, and the file a rerun makes of it, is the same valid YAML.
     #[test]
     fn new_files_are_valid_yaml_and_stable() {
-        let ctx = Context {
-            default_branch: "main".into(),
-            guessed: false,
-            ws_dir: None,
-            token: TokenNames::default(),
-            github_repo: None,
-            release_pr: false,
-        };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false };
         for p in Provider::ALL {
             let first = compose(p, None, &ctx, false).unwrap();
             valid_yaml(p.rel(), &first.text).unwrap();
             let blocks = managed::blocks(&first.text).unwrap();
-            assert!(
-                !blocks.is_empty()
-                    && blocks
-                        .iter()
-                        .all(|b| !b.edited && b.version == TEMPLATE_VERSION),
-                "{p:?}: {}",
-                first.text
-            );
+            assert!(!blocks.is_empty() && blocks.iter().all(|b| !b.edited && b.version == TEMPLATE_VERSION), "{p:?}: {}", first.text);
             let again = compose(p, Some(&first.text), &ctx, false).unwrap();
             assert_eq!(again.text, first.text, "{p:?}");
         }
@@ -1221,37 +807,15 @@ mod tests {
     /// an edit (the caller asks for --force).
     #[test]
     fn an_old_untouched_block_is_upgraded() {
-        let ctx = Context {
-            default_branch: "main".into(),
-            guessed: false,
-            ws_dir: None,
-            token: TokenNames::default(),
-            github_repo: None,
-            release_pr: false,
-        };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false };
         let old_job = "bit:\n  script: [bitx ci run]\n";
-        let old = format!(
-            "test:\n  script: [make]\n{}",
-            managed::render(old_job, 0, "\n")
-                .replace(&format!("template v{TEMPLATE_VERSION})"), "template v0)")
-        );
+        let old = format!("test:\n  script: [make]\n{}", managed::render(old_job, 0, "\n").replace(&format!("template v{TEMPLATE_VERSION})"), "template v0)"));
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(
-            up.text
-                .starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v7) sha1:")
-                && up.text.contains("bitx ci run --wait"),
-            "{}",
-            up.text
-        );
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v7) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
-        assert!(
-            compose(Provider::GitLab, Some(&edited), &ctx, false)
-                .unwrap()
-                .blocks[0]
-                .edited
-        );
+        assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }
 
     #[test]
@@ -1263,14 +827,7 @@ mod tests {
     }
 
     fn tmp_repo(files: &[&str]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bitx-ci-init-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("bitx-ci-init-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         for f in files {
             let p = dir.join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1289,55 +846,26 @@ mod tests {
         let empty = tmp_repo(&[]);
         for (url, p) in [
             ("git@github.com:acme/shop.git", Some(Provider::GitHub)),
-            (
-                "https://github.acme.com/acme/shop.git",
-                Some(Provider::GitHub),
-            ),
-            (
-                "https://gitlab.com/acme/web/shop.git",
-                Some(Provider::GitLab),
-            ),
+            ("https://github.acme.com/acme/shop.git", Some(Provider::GitHub)),
+            ("https://gitlab.com/acme/web/shop.git", Some(Provider::GitLab)),
             ("git@gitlab.acme.io:acme/shop.git", Some(Provider::GitLab)),
-            (
-                "https://acme@dev.azure.com/acme/Shop/_git/web",
-                Some(Provider::Azure),
-            ),
-            (
-                "git@ssh.dev.azure.com:v3/acme/Shop/web",
-                Some(Provider::Azure),
-            ),
-            (
-                "https://acme.visualstudio.com/Shop/_git/web",
-                Some(Provider::Azure),
-            ),
+            ("https://acme@dev.azure.com/acme/Shop/_git/web", Some(Provider::Azure)),
+            ("git@ssh.dev.azure.com:v3/acme/Shop/web", Some(Provider::Azure)),
+            ("https://acme.visualstudio.com/Shop/_git/web", Some(Provider::Azure)),
             ("git@bitbucket.org:acme/shop.git", Some(Provider::Bitbucket)),
             ("https://git.acme.com/acme/shop.git", None),
             ("/tmp/origin.git", None),
         ] {
             assert_eq!(certain(detect(&empty, Some(url))), p, "{url}");
         }
-        assert_eq!(
-            detect(&empty, Some("git@github.com:acme/shop.git")),
-            Detection::Certain(Provider::GitHub, "origin github.com/acme/shop".into())
-        );
+        assert_eq!(detect(&empty, Some("git@github.com:acme/shop.git")), Detection::Certain(Provider::GitHub, "origin github.com/acme/shop".into()));
         assert!(matches!(detect(&empty, None), Detection::Unsure(w) if w.contains("no origin")));
         // an existing CI file wins over the remote: its setup is updated, not duplicated elsewhere
         let gitlab = tmp_repo(&[".gitlab-ci.yml"]);
-        assert_eq!(
-            detect(&gitlab, Some("git@github.com:acme/shop.git")),
-            Detection::Certain(Provider::GitLab, ".gitlab-ci.yml exists".into())
-        );
-        assert_eq!(
-            certain(detect(&tmp_repo(&[".github/workflows/ci.yaml"]), None)),
-            Some(Provider::GitHub)
-        );
-        assert_eq!(
-            certain(detect(&tmp_repo(&["bitbucket-pipelines.yml"]), None)),
-            Some(Provider::Bitbucket)
-        );
-        assert!(
-            matches!(detect(&tmp_repo(&["azure-pipelines.yml", ".gitlab-ci.yml"]), Some("git@github.com:a/b.git")), Detection::Unsure(w) if w.contains("several"))
-        );
+        assert_eq!(detect(&gitlab, Some("git@github.com:acme/shop.git")), Detection::Certain(Provider::GitLab, ".gitlab-ci.yml exists".into()));
+        assert_eq!(certain(detect(&tmp_repo(&[".github/workflows/ci.yaml"]), None)), Some(Provider::GitHub));
+        assert_eq!(certain(detect(&tmp_repo(&["bitbucket-pipelines.yml"]), None)), Some(Provider::Bitbucket));
+        assert!(matches!(detect(&tmp_repo(&["azure-pipelines.yml", ".gitlab-ci.yml"]), Some("git@github.com:a/b.git")), Detection::Unsure(w) if w.contains("several")));
     }
 
     #[test]
@@ -1345,31 +873,12 @@ mod tests {
         let st = Style::detect();
         let unsure = || Detection::Unsure("no origin".into());
         let mut input: &[u8] = b"x\n3\n";
-        assert_eq!(
-            choose(&st, None, unsure(), true, &mut input).unwrap(),
-            Provider::Azure
-        );
+        assert_eq!(choose(&st, None, unsure(), true, &mut input).unwrap(), Provider::Azure);
         let mut eof: &[u8] = b"";
         assert!(choose(&st, None, unsure(), true, &mut eof).is_err());
-        let e = choose(&st, None, unsure(), false, &mut eof)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("can't tell the CI provider: no origin")
-                && e.contains("--github, --gitlab, --azure, --bitbucket"),
-            "{e}"
-        );
+        let e = choose(&st, None, unsure(), false, &mut eof).unwrap_err().to_string();
+        assert!(e.contains("can't tell the CI provider: no origin") && e.contains("--github, --gitlab, --azure, --bitbucket"), "{e}");
         // a flag always wins
-        assert_eq!(
-            choose(
-                &st,
-                Some(Provider::Bitbucket),
-                Detection::Certain(Provider::GitHub, "x".into()),
-                false,
-                &mut eof
-            )
-            .unwrap(),
-            Provider::Bitbucket
-        );
+        assert_eq!(choose(&st, Some(Provider::Bitbucket), Detection::Certain(Provider::GitHub, "x".into()), false, &mut eof).unwrap(), Provider::Bitbucket);
     }
 }

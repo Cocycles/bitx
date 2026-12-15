@@ -9,10 +9,7 @@ use super::{json, Helper, Value};
 /// The workspace's `@teambit/bit` is the stand-in: `loadBit` asks its cache for each entry, writes what it got to
 /// `deps-cache.json` in the workspace and exits. The cache has the entries [`assert_deps_cache_guarded`] expects.
 pub fn deps_cache_stand_in(h: &Helper) {
-    h.write(
-        "node_modules/@teambit/bit/package.json",
-        &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string(),
-    );
+    h.write("node_modules/@teambit/bit/package.json", &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string());
     h.write(
         "node_modules/@teambit/bit/dist/manifests.js",
         "exports.getAllCoreAspectsIds = () => ['teambit.dependencies/dependency-resolver', 'teambit.dependencies/yarn', 'teambit.harmony/aspect-loader', 'teambit.scope/objects', 'teambit.harmony/bit'];\n",
@@ -34,10 +31,7 @@ exports.loadBit = async (ws) => {
 };
 "#,
     );
-    h.write(
-        "node_modules/@teambit/workspace.modules.fs-cache/package.json",
-        &json!({ "name": "@teambit/workspace.modules.fs-cache", "version": "1.0.0" }).to_string(),
-    );
+    h.write("node_modules/@teambit/workspace.modules.fs-cache/package.json", &json!({ "name": "@teambit/workspace.modules.fs-cache", "version": "1.0.0" }).to_string());
     h.write(
         "node_modules/@teambit/workspace.modules.fs-cache/index.js",
         r#"const fs = require('fs');
@@ -53,58 +47,25 @@ exports.FsCache = FsCache;
     );
     let entry = |id: &str, deps: Value, core: Value| {
         let data = json!({ "allDependencies": { "dependencies": deps, "devDependencies": [], "peerDependencies": [] }, "coreAspects": core, "allPackagesDependencies": {}, "issues": [] });
-        h.write(
-            &format!(
-                ".bit/cache/components/deps/{}.json",
-                id.replace(['/', '@'], "_")
-            ),
-            &data.to_string(),
-        );
+        h.write(&format!(".bit/cache/components/deps/{}.json", id.replace(['/', '@'], "_")), &data.to_string());
     };
     let pkg = |scope: &str, name: &str, package: &str| json!({ "id": { "scope": scope, "name": name, "version": "1.0.5" }, "relativePaths": [], "packageName": package });
-    let dep = |scope: &str, name: &str| {
-        pkg(
-            scope,
-            name,
-            &format!("@{}/{}", scope.split('.').next().unwrap(), name),
-        )
-    };
+    let dep = |scope: &str, name: &str| pkg(scope, name, &format!("@{}/{}", scope.split('.').next().unwrap(), name));
     // what the other Bit wrote: a core aspect (of this runtime) as a component dependency
-    entry(
-        "acme.x/app",
-        json!([dep("acme.x", "lib"), dep("teambit.dependencies", "yarn")]),
-        json!(["teambit.harmony/aspect-loader"]),
-    );
+    entry("acme.x/app", json!([dep("acme.x", "lib"), dep("teambit.dependencies", "yarn")]), json!(["teambit.harmony/aspect-loader"]));
     // as this runtime writes it: core aspects apart
-    entry(
-        "acme.x/lib",
-        json!([dep("acme.x", "other")]),
-        json!(["teambit.dependencies/dependency-resolver"]),
-    );
+    entry("acme.x/lib", json!([dep("acme.x", "other")]), json!(["teambit.dependencies/dependency-resolver"]));
     // a core aspect of another Bit only
-    entry(
-        "acme.x/newer",
-        json!([]),
-        json!(["teambit.harmony/not-core-here"]),
-    );
+    entry("acme.x/newer", json!([]), json!(["teambit.harmony/not-core-here"]));
     // an old component with a core aspect's id, published under another package name, is a component dependency
-    entry(
-        "acme.x/old-objects",
-        json!([pkg("teambit.scope", "objects", "@teambit/scope.objects")]),
-        json!([]),
-    );
+    entry("acme.x/old-objects", json!([pkg("teambit.scope", "objects", "@teambit/scope.objects")]), json!([]));
     // a core aspect's own entry has the other core aspects as components (Bit's own workspace)
-    entry(
-        "teambit.harmony/aspect-loader@1.0.5",
-        json!([dep("teambit.dependencies", "dependency-resolver")]),
-        json!([]),
-    );
+    entry("teambit.harmony/aspect-loader@1.0.5", json!([dep("teambit.dependencies", "dependency-resolver")]), json!([]));
 }
 
 /// What the stand-in runtime got from its cache: the entries another Bit wrote recomputed, the others kept.
 pub fn assert_deps_cache_guarded(h: &Helper) {
-    let seen: Value =
-        serde_json::from_str(&h.read("deps-cache.json")).expect("the stand-in runtime didn't run");
+    let seen: Value = serde_json::from_str(&h.read("deps-cache.json")).expect("the stand-in runtime didn't run");
     assert_eq!(
         seen,
         json!({

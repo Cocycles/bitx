@@ -30,55 +30,30 @@ fn deleted_one() -> Helper {
 fn status_shows_a_deleted_component_pending_not_clean() {
     let h = deleted_one();
     let st = h.json("status");
-    assert_eq!(
-        st["locallySoftRemoved"],
-        json!([format!("{R}/comp2")]),
-        "{st}"
-    );
+    assert_eq!(st["locallySoftRemoved"], json!([format!("{R}/comp2")]), "{st}");
     let out = h.bit("status");
     assert!(!out.contains("clean"), "{out}");
-    assert!(
-        out.contains("soft-removed") && out.contains("comp2"),
-        "{out}"
-    );
+    assert!(out.contains("soft-removed") && out.contains("comp2"), "{out}");
     // legacy's text, word for word, in the classic view
     let classic = h.bit("status --classic");
-    assert!(
-        classic.contains("soft-removed components locally")
-            && classic.contains(&format!("{R}/comp2")),
-        "{classic}"
-    );
+    assert!(classic.contains("soft-removed components locally") && classic.contains(&format!("{R}/comp2")), "{classic}");
     // once the tag records it, it's no longer pending: only its export is
     h.bit("tag -m removal");
     let out = h.bit("status");
-    assert!(
-        !out.contains("soft-removed") && out.contains("to export"),
-        "{out}"
-    );
+    assert!(!out.contains("soft-removed") && out.contains("to export"), "{out}");
 }
 
 #[test]
 fn build_test_and_ci_verify_leave_a_deleted_component_out() {
     let h = deleted_one();
     let build = h.bit("build --unmodified");
-    assert!(
-        build.contains("1 component,") && !build.contains("comp2"),
-        "{build}"
-    );
+    assert!(build.contains("1 component,") && !build.contains("comp2"), "{build}");
     // named, it isn't a workspace component any more
     let named = h.run("build comp2");
-    assert!(
-        !named.out.contains("2 components, each built"),
-        "{}",
-        named.out
-    );
+    assert!(!named.out.contains("2 components, each built"), "{}", named.out);
     let test = h.bit("test --unmodified");
     assert!(!test.contains("comp2"), "{test}");
     let verify = h.run("ci verify");
     assert!(verify.ok, "{}", verify.out);
-    assert!(
-        verify.out.contains("1 component, each built on its own") && !verify.out.contains("comp2/"),
-        "{}",
-        verify.out
-    );
+    assert!(verify.out.contains("1 component, each built on its own") && !verify.out.contains("comp2/"), "{}", verify.out);
 }

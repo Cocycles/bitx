@@ -47,19 +47,11 @@ pub struct PullRequest {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Event {
     /// commits pushed to a branch (`deleted`: the push deleted it)
-    Push {
-        branch: String,
-        sha: Option<String>,
-        deleted: bool,
-    },
+    Push { branch: String, sha: Option<String>, deleted: bool },
     /// a tag pushed: nothing for a lane
     TagPush { tag: String },
     /// a pull request's `action` (opened, synchronize, closed, ...); `merged` on a closed one
-    PullRequest {
-        action: String,
-        merged: bool,
-        pull: PullRequest,
-    },
+    PullRequest { action: String, merged: bool, pull: PullRequest },
     /// a branch or tag deleted (`ref_type`: branch or tag)
     Delete { ref_type: String, name: String },
     /// any other event, by the provider's name for it
@@ -86,47 +78,29 @@ pub struct Detected {
 pub fn undelivered(provider: &str) -> &'static [&'static str] {
     match provider {
         "gitlab" => &["a merge request closed without merging", "a deleted branch"],
-        "azure-devops" | "bitbucket" => {
-            &["a pull request closed without merging", "a deleted branch"]
-        }
+        "azure-devops" | "bitbucket" => &["a pull request closed without merging", "a deleted branch"],
         _ => &[],
     }
 }
 
 /// The CI job's event, or None when no supported CI provider's environment is there.
 pub fn detect(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
-    let env = |k: &str| {
-        env(k)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    detect_github(&env)
-        .or_else(|| detect_gitlab(&env))
-        .or_else(|| detect_azure(&env))
-        .or_else(|| detect_bitbucket(&env))
+    let env = |k: &str| env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    detect_github(&env).or_else(|| detect_gitlab(&env)).or_else(|| detect_azure(&env)).or_else(|| detect_bitbucket(&env))
 }
 
 /// GitHub Actions: GITHUB_EVENT_NAME, with the webhook payload GITHUB_EVENT_PATH points at.
 fn detect_github(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
     let name = env("GITHUB_EVENT_NAME")?;
-    let payload: Value = env("GITHUB_EVENT_PATH")
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let payload: Value = env("GITHUB_EVENT_PATH").and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let s = |v: &Value| v.as_str().map(String::from).filter(|s| !s.is_empty());
     let default_branch = s(&payload["repository"]["default_branch"]);
     let repo = env("GITHUB_REPOSITORY").or_else(|| s(&payload["repository"]["full_name"]));
     let (label, event) = match name.as_str() {
         "push" => {
-            let r = s(&payload["ref"])
-                .or_else(|| env("GITHUB_REF"))
-                .unwrap_or_default();
+            let r = s(&payload["ref"]).or_else(|| env("GITHUB_REF")).unwrap_or_default();
             let event = match (r.strip_prefix("refs/heads/"), r.strip_prefix("refs/tags/")) {
-                (Some(b), _) => Event::Push {
-                    branch: b.to_string(),
-                    sha: s(&payload["after"]).or_else(|| env("GITHUB_SHA")),
-                    deleted: payload["deleted"].as_bool() == Some(true),
-                },
+                (Some(b), _) => Event::Push { branch: b.to_string(), sha: s(&payload["after"]).or_else(|| env("GITHUB_SHA")), deleted: payload["deleted"].as_bool() == Some(true) },
                 (_, Some(t)) => Event::TagPush { tag: t.to_string() },
                 _ => Event::Other { name: name.clone() },
             };
@@ -140,43 +114,17 @@ fn detect_github(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
                 title: s(&p["title"]).unwrap_or_default(),
                 body: s(&p["body"]).unwrap_or_default(),
                 url: s(&p["html_url"]),
-                head_ref: s(&p["head"]["ref"])
-                    .or_else(|| env("GITHUB_HEAD_REF"))
-                    .unwrap_or_default(),
+                head_ref: s(&p["head"]["ref"]).or_else(|| env("GITHUB_HEAD_REF")).unwrap_or_default(),
                 head_sha: s(&p["head"]["sha"]),
                 base_ref: s(&p["base"]["ref"]).or_else(|| env("GITHUB_BASE_REF")),
             };
-            let label = if action.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}.{action}")
-            };
-            (
-                label,
-                Event::PullRequest {
-                    action,
-                    merged: p["merged"].as_bool() == Some(true),
-                    pull,
-                },
-            )
+            let label = if action.is_empty() { name.clone() } else { format!("{name}.{action}") };
+            (label, Event::PullRequest { action, merged: p["merged"].as_bool() == Some(true), pull })
         }
-        "delete" => (
-            name.clone(),
-            Event::Delete {
-                ref_type: s(&payload["ref_type"]).unwrap_or_default(),
-                name: s(&payload["ref"]).unwrap_or_default(),
-            },
-        ),
+        "delete" => (name.clone(), Event::Delete { ref_type: s(&payload["ref_type"]).unwrap_or_default(), name: s(&payload["ref"]).unwrap_or_default() }),
         _ => (name.clone(), Event::Other { name: name.clone() }),
     };
-    Some(Detected {
-        provider: "github",
-        repo_provider: "github",
-        name: label,
-        event,
-        repo,
-        default_branch,
-    })
+    Some(Detected { provider: "github", repo_provider: "github", name: label, event, repo, default_branch })
 }
 
 /// GitLab CI: CI_PIPELINE_SOURCE, the merge request's CI_MERGE_REQUEST_* variables. A merged results pipeline's
@@ -192,51 +140,21 @@ fn detect_gitlab(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
                 number,
                 title: env("CI_MERGE_REQUEST_TITLE").unwrap_or_default(),
                 body: env("CI_MERGE_REQUEST_DESCRIPTION").unwrap_or_default(),
-                url: project_url
-                    .zip(number)
-                    .map(|(u, n)| format!("{}/-/merge_requests/{n}", u.trim_end_matches('/'))),
+                url: project_url.zip(number).map(|(u, n)| format!("{}/-/merge_requests/{n}", u.trim_end_matches('/'))),
                 head_ref: env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME").unwrap_or_default(),
-                head_sha: env("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA")
-                    .or_else(|| env("CI_COMMIT_SHA")),
+                head_sha: env("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA").or_else(|| env("CI_COMMIT_SHA")),
                 base_ref: env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
             };
-            Event::PullRequest {
-                action: "synchronize".into(),
-                merged: false,
-                pull,
-            }
+            Event::PullRequest { action: "synchronize".into(), merged: false, pull }
         }
         "push" => match (env("CI_COMMIT_TAG"), env("CI_COMMIT_BRANCH")) {
             (Some(tag), _) => Event::TagPush { tag },
-            (None, Some(branch)) => Event::Push {
-                branch,
-                sha: env("CI_COMMIT_SHA"),
-                deleted: false,
-            },
-            (None, None) => Event::Other {
-                name: source.clone(),
-            },
+            (None, Some(branch)) => Event::Push { branch, sha: env("CI_COMMIT_SHA"), deleted: false },
+            (None, None) => Event::Other { name: source.clone() },
         },
-        _ => Event::Other {
-            name: if source.is_empty() {
-                "unknown".into()
-            } else {
-                source.clone()
-            },
-        },
+        _ => Event::Other { name: if source.is_empty() { "unknown".into() } else { source.clone() } },
     };
-    Some(Detected {
-        provider: "gitlab",
-        repo_provider: "gitlab",
-        name: if source.is_empty() {
-            "unknown".into()
-        } else {
-            source
-        },
-        event,
-        repo: env("CI_PROJECT_PATH"),
-        default_branch: env("CI_DEFAULT_BRANCH"),
-    })
+    Some(Detected { provider: "gitlab", repo_provider: "gitlab", name: if source.is_empty() { "unknown".into() } else { source }, event, repo: env("CI_PROJECT_PATH"), default_branch: env("CI_DEFAULT_BRANCH") })
 }
 
 /// Azure Pipelines: BUILD_REASON, the branch of BUILD_SOURCEBRANCH (BUILD_SOURCEBRANCHNAME is only its last
@@ -247,20 +165,11 @@ fn detect_azure(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
     let reason = env("BUILD_REASON").unwrap_or_else(|| "unknown".into());
     let github = env("BUILD_REPOSITORY_PROVIDER").as_deref() == Some("GitHub");
     let azure_repo = azure_repo(env);
-    let repo = if github {
-        env("BUILD_REPOSITORY_NAME")
-    } else {
-        azure_repo.as_ref().map(|r| r.full())
-    };
+    let repo = if github { env("BUILD_REPOSITORY_NAME") } else { azure_repo.as_ref().map(|r| r.full()) };
     let branch = |v: String| v.strip_prefix("refs/heads/").map(String::from).unwrap_or(v);
     let event = match reason.as_str() {
         "PullRequest" => {
-            let id = if github {
-                env("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER")
-            } else {
-                None
-            }
-            .or_else(|| env("SYSTEM_PULLREQUEST_PULLREQUESTID"));
+            let id = if github { env("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER") } else { None }.or_else(|| env("SYSTEM_PULLREQUEST_PULLREQUESTID"));
             let number: Option<u64> = id.and_then(|n| n.parse().ok());
             let url = match (github, &repo, &azure_repo, number) {
                 (true, Some(r), _, Some(n)) => Some(format!("https://github.com/{r}/pull/{n}")),
@@ -270,45 +179,24 @@ fn detect_azure(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
             let pull = PullRequest {
                 number,
                 url,
-                head_ref: env("SYSTEM_PULLREQUEST_SOURCEBRANCH")
-                    .map(branch)
-                    .unwrap_or_default(),
+                head_ref: env("SYSTEM_PULLREQUEST_SOURCEBRANCH").map(branch).unwrap_or_default(),
                 head_sha: env("SYSTEM_PULLREQUEST_SOURCECOMMITID"),
                 base_ref: env("SYSTEM_PULLREQUEST_TARGETBRANCH").map(branch),
                 ..Default::default()
             };
-            Event::PullRequest {
-                action: "synchronize".into(),
-                merged: false,
-                pull,
-            }
+            Event::PullRequest { action: "synchronize".into(), merged: false, pull }
         }
         "IndividualCI" | "BatchedCI" => {
             let r = env("BUILD_SOURCEBRANCH").unwrap_or_default();
             match (r.strip_prefix("refs/heads/"), r.strip_prefix("refs/tags/")) {
-                (Some(b), _) => Event::Push {
-                    branch: b.to_string(),
-                    sha: env("BUILD_SOURCEVERSION"),
-                    deleted: false,
-                },
+                (Some(b), _) => Event::Push { branch: b.to_string(), sha: env("BUILD_SOURCEVERSION"), deleted: false },
                 (_, Some(t)) => Event::TagPush { tag: t.to_string() },
-                _ => Event::Other {
-                    name: reason.clone(),
-                },
+                _ => Event::Other { name: reason.clone() },
             }
         }
-        _ => Event::Other {
-            name: reason.clone(),
-        },
+        _ => Event::Other { name: reason.clone() },
     };
-    Some(Detected {
-        provider: "azure-devops",
-        repo_provider: if github { "github" } else { "azure-devops" },
-        name: reason,
-        event,
-        repo,
-        default_branch: None,
-    })
+    Some(Detected { provider: "azure-devops", repo_provider: if github { "github" } else { "azure-devops" }, name: reason, event, repo, default_branch: None })
 }
 
 /// An Azure Repos repository: its organization (or collection), project and name, from SYSTEM_COLLECTIONURI,
@@ -330,21 +218,13 @@ impl AzureRepo {
 
     /// The repository's web page: `<collection>/<project>/_git/<name>` (spaces escaped).
     pub fn web_url(&self) -> String {
-        format!(
-            "{}/{}/_git/{}",
-            self.collection_uri,
-            self.project.replace(' ', "%20"),
-            self.name.replace(' ', "%20")
-        )
+        format!("{}/{}/_git/{}", self.collection_uri, self.project.replace(' ', "%20"), self.name.replace(' ', "%20"))
     }
 }
 
 /// The Azure Repos repository of an Azure Pipelines job, when its variables are there.
 pub fn azure_repo(env: &dyn Fn(&str) -> Option<String>) -> Option<AzureRepo> {
-    let collection_uri = env("SYSTEM_COLLECTIONURI")
-        .or_else(|| env("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI"))?
-        .trim_end_matches('/')
-        .to_string();
+    let collection_uri = env("SYSTEM_COLLECTIONURI").or_else(|| env("SYSTEM_TEAMFOUNDATIONCOLLECTIONURI"))?.trim_end_matches('/').to_string();
     let rest = collection_uri.split_once("://")?.1;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     // dev.azure.com/<org>, <org>.visualstudio.com, a server's https://host/tfs/<collection>
@@ -352,12 +232,7 @@ pub fn azure_repo(env: &dyn Fn(&str) -> Option<String>) -> Option<AzureRepo> {
         Some(seg) => seg.to_string(),
         None => host.split('.').next()?.to_string(),
     };
-    Some(AzureRepo {
-        organization,
-        project: env("SYSTEM_TEAMPROJECT")?,
-        name: env("BUILD_REPOSITORY_NAME")?,
-        collection_uri,
-    })
+    Some(AzureRepo { organization, project: env("SYSTEM_TEAMPROJECT")?, name: env("BUILD_REPOSITORY_NAME")?, collection_uri })
 }
 
 /// Bitbucket Pipelines: a pull request pipeline (BITBUCKET_PR_ID; its branch is the source), a tag's, or a branch's.
@@ -365,58 +240,25 @@ pub fn azure_repo(env: &dyn Fn(&str) -> Option<String>) -> Option<AzureRepo> {
 fn detect_bitbucket(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
     env("BITBUCKET_BUILD_NUMBER")?;
     let sha = env("BITBUCKET_COMMIT");
-    let (name, event) = match (
-        env("BITBUCKET_PR_ID"),
-        env("BITBUCKET_TAG"),
-        env("BITBUCKET_BRANCH"),
-    ) {
+    let (name, event) = match (env("BITBUCKET_PR_ID"), env("BITBUCKET_TAG"), env("BITBUCKET_BRANCH")) {
         (Some(id), _, branch) => {
             let number: Option<u64> = id.parse().ok();
-            let origin = env("BITBUCKET_GIT_HTTP_ORIGIN")
-                .map(|o| o.trim_end_matches('/').replacen("http://", "https://", 1));
+            let origin = env("BITBUCKET_GIT_HTTP_ORIGIN").map(|o| o.trim_end_matches('/').replacen("http://", "https://", 1));
             let pull = PullRequest {
                 number,
-                url: origin
-                    .zip(number)
-                    .map(|(o, n)| format!("{o}/pull-requests/{n}")),
+                url: origin.zip(number).map(|(o, n)| format!("{o}/pull-requests/{n}")),
                 head_ref: branch.unwrap_or_default(),
                 head_sha: sha,
                 base_ref: env("BITBUCKET_PR_DESTINATION_BRANCH"),
                 ..Default::default()
             };
-            (
-                "pull-request",
-                Event::PullRequest {
-                    action: "synchronize".into(),
-                    merged: false,
-                    pull,
-                },
-            )
+            ("pull-request", Event::PullRequest { action: "synchronize".into(), merged: false, pull })
         }
         (None, Some(tag), _) => ("tag", Event::TagPush { tag }),
-        (None, None, Some(branch)) => (
-            "branch",
-            Event::Push {
-                branch,
-                sha,
-                deleted: false,
-            },
-        ),
-        (None, None, None) => (
-            "custom",
-            Event::Other {
-                name: "custom".into(),
-            },
-        ),
+        (None, None, Some(branch)) => ("branch", Event::Push { branch, sha, deleted: false }),
+        (None, None, None) => ("custom", Event::Other { name: "custom".into() }),
     };
-    Some(Detected {
-        provider: "bitbucket",
-        repo_provider: "bitbucket",
-        name: name.into(),
-        event,
-        repo: env("BITBUCKET_REPO_FULL_NAME"),
-        default_branch: None,
-    })
+    Some(Detected { provider: "bitbucket", repo_provider: "bitbucket", name: name.into(), event, repo: env("BITBUCKET_REPO_FULL_NAME"), default_branch: None })
 }
 
 /// What `bitx ci run` does for an event.
@@ -425,10 +267,7 @@ fn detect_bitbucket(env: &dyn Fn(&str) -> Option<String>) -> Option<Detected> {
 pub enum Action {
     /// verify, then snap and export the branch's lane (keep-lane); `change_request`: then open or update the lane's
     /// change request from the pull request
-    UpdateLane {
-        branch: String,
-        change_request: Option<PullRequest>,
-    },
+    UpdateLane { branch: String, change_request: Option<PullRequest> },
     /// only the change request's title and description, from the pull request (when one exists)
     EditChangeRequest { branch: String, pull: PullRequest },
     /// `ci merge`, then the merged pull request's change request marked done
@@ -477,21 +316,9 @@ mod tests {
         // gave two calls the same name, one removing the file while the other read it)
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let file = std::env::temp_dir().join(format!(
-            "bitx-ci-event-{}-{n}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let file = std::env::temp_dir().join(format!("bitx-ci-event-{}-{n}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::write(&file, payload.to_string()).unwrap();
-        let env: HashMap<&str, String> = [
-            ("GITHUB_EVENT_NAME", name.to_string()),
-            ("GITHUB_EVENT_PATH", file.to_string_lossy().to_string()),
-            ("GITHUB_REPOSITORY", "acme/shop".into()),
-        ]
-        .into();
+        let env: HashMap<&str, String> = [("GITHUB_EVENT_NAME", name.to_string()), ("GITHUB_EVENT_PATH", file.to_string_lossy().to_string()), ("GITHUB_REPOSITORY", "acme/shop".into())].into();
         let d = detect(&|k| env.get(k).cloned()).unwrap();
         let _ = std::fs::remove_file(file);
         d
@@ -508,26 +335,14 @@ mod tests {
 
     #[test]
     fn push_to_a_branch_updates_its_lane_and_to_the_default_branch_merges() {
-        let d = detect_with(
-            "push",
-            serde_json::json!({ "ref": "refs/heads/feature/x", "after": "123", "repository": { "default_branch": "trunk" } }),
-        );
+        let d = detect_with("push", serde_json::json!({ "ref": "refs/heads/feature/x", "after": "123", "repository": { "default_branch": "trunk" } }));
         assert_eq!(d.default_branch.as_deref(), Some("trunk"));
-        assert_eq!(
-            plan(&d.event, "trunk"),
-            Action::UpdateLane {
-                branch: "feature/x".into(),
-                change_request: None
-            }
-        );
+        assert_eq!(plan(&d.event, "trunk"), Action::UpdateLane { branch: "feature/x".into(), change_request: None });
         let d = detect_with("push", serde_json::json!({ "ref": "refs/heads/trunk" }));
         assert_eq!(plan(&d.event, "trunk"), Action::Merge);
         let d = detect_with("push", serde_json::json!({ "ref": "refs/tags/v1" }));
         assert!(matches!(plan(&d.event, "main"), Action::Nothing { .. }));
-        let d = detect_with(
-            "push",
-            serde_json::json!({ "ref": "refs/heads/gone", "deleted": true }),
-        );
+        let d = detect_with("push", serde_json::json!({ "ref": "refs/heads/gone", "deleted": true }));
         assert!(matches!(plan(&d.event, "main"), Action::Nothing { .. }));
     }
 
@@ -536,159 +351,38 @@ mod tests {
         for a in ["opened", "reopened", "synchronize"] {
             let d = detect_with("pull_request", pr(a, false));
             assert_eq!(d.name, format!("pull_request.{a}"));
-            let Action::UpdateLane {
-                branch,
-                change_request: Some(p),
-            } = plan(&d.event, "main")
-            else {
-                panic!("{a}")
-            };
-            assert_eq!(
-                (
-                    branch.as_str(),
-                    p.number,
-                    p.title.as_str(),
-                    p.url.as_deref()
-                ),
-                (
-                    "fix/cart",
-                    Some(7),
-                    "Cart fix",
-                    Some("https://github.com/acme/shop/pull/7")
-                )
-            );
+            let Action::UpdateLane { branch, change_request: Some(p) } = plan(&d.event, "main") else { panic!("{a}") };
+            assert_eq!((branch.as_str(), p.number, p.title.as_str(), p.url.as_deref()), ("fix/cart", Some(7), "Cart fix", Some("https://github.com/acme/shop/pull/7")));
         }
-        assert!(matches!(
-            plan(
-                &detect_with("pull_request", pr("closed", true)).event,
-                "main"
-            ),
-            Action::Nothing { .. }
-        ));
-        assert!(matches!(
-            plan(
-                &detect_with("pull_request", pr("closed", false)).event,
-                "main"
-            ),
-            Action::CloseLane { .. }
-        ));
-        assert!(matches!(
-            plan(
-                &detect_with("pull_request", pr("edited", false)).event,
-                "main"
-            ),
-            Action::EditChangeRequest { .. }
-        ));
-        assert!(matches!(
-            plan(
-                &detect_with("pull_request", pr("labeled", false)).event,
-                "main"
-            ),
-            Action::Nothing { .. }
-        ));
+        assert!(matches!(plan(&detect_with("pull_request", pr("closed", true)).event, "main"), Action::Nothing { .. }));
+        assert!(matches!(plan(&detect_with("pull_request", pr("closed", false)).event, "main"), Action::CloseLane { .. }));
+        assert!(matches!(plan(&detect_with("pull_request", pr("edited", false)).event, "main"), Action::EditChangeRequest { .. }));
+        assert!(matches!(plan(&detect_with("pull_request", pr("labeled", false)).event, "main"), Action::Nothing { .. }));
     }
 
     #[test]
     fn delete_events() {
-        assert_eq!(
-            plan(
-                &detect_with(
-                    "delete",
-                    serde_json::json!({ "ref": "fix/cart", "ref_type": "branch" })
-                )
-                .event,
-                "main"
-            ),
-            Action::DeleteLane {
-                branch: "fix/cart".into()
-            }
-        );
-        assert!(matches!(
-            plan(
-                &detect_with(
-                    "delete",
-                    serde_json::json!({ "ref": "v1", "ref_type": "tag" })
-                )
-                .event,
-                "main"
-            ),
-            Action::Nothing { .. }
-        ));
-        assert!(matches!(
-            plan(&detect_with("workflow_dispatch", Value::Null).event, "main"),
-            Action::Nothing { .. }
-        ));
+        assert_eq!(plan(&detect_with("delete", serde_json::json!({ "ref": "fix/cart", "ref_type": "branch" })).event, "main"), Action::DeleteLane { branch: "fix/cart".into() });
+        assert!(matches!(plan(&detect_with("delete", serde_json::json!({ "ref": "v1", "ref_type": "tag" })).event, "main"), Action::Nothing { .. }));
+        assert!(matches!(plan(&detect_with("workflow_dispatch", Value::Null).event, "main"), Action::Nothing { .. }));
     }
 
     fn detect_env(vars: &[(&str, &str)]) -> Detected {
-        let env: HashMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let env: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         detect(&|k| env.get(k).cloned()).unwrap()
     }
 
-    const GITLAB: &[(&str, &str)] = &[
-        ("GITLAB_CI", "true"),
-        ("CI_PROJECT_PATH", "acme/web/shop"),
-        ("CI_DEFAULT_BRANCH", "trunk"),
-        ("CI_COMMIT_SHA", "abc"),
-    ];
+    const GITLAB: &[(&str, &str)] = &[("GITLAB_CI", "true"), ("CI_PROJECT_PATH", "acme/web/shop"), ("CI_DEFAULT_BRANCH", "trunk"), ("CI_COMMIT_SHA", "abc")];
 
     #[test]
     fn gitlab_pushes_and_merge_requests() {
-        let d = detect_env(
-            &[
-                GITLAB,
-                &[
-                    ("CI_PIPELINE_SOURCE", "push"),
-                    ("CI_COMMIT_BRANCH", "fix/cart"),
-                ],
-            ]
-            .concat(),
-        );
-        assert_eq!(
-            (
-                d.provider,
-                d.repo.as_deref(),
-                d.default_branch.as_deref(),
-                d.name.as_str()
-            ),
-            ("gitlab", Some("acme/web/shop"), Some("trunk"), "push")
-        );
-        assert_eq!(
-            d.event,
-            Event::Push {
-                branch: "fix/cart".into(),
-                sha: Some("abc".into()),
-                deleted: false
-            }
-        );
-        assert_eq!(
-            plan(&d.event, "trunk"),
-            Action::UpdateLane {
-                branch: "fix/cart".into(),
-                change_request: None
-            }
-        );
-        let d = detect_env(
-            &[
-                GITLAB,
-                &[
-                    ("CI_PIPELINE_SOURCE", "push"),
-                    ("CI_COMMIT_BRANCH", "trunk"),
-                ],
-            ]
-            .concat(),
-        );
+        let d = detect_env(&[GITLAB, &[("CI_PIPELINE_SOURCE", "push"), ("CI_COMMIT_BRANCH", "fix/cart")]].concat());
+        assert_eq!((d.provider, d.repo.as_deref(), d.default_branch.as_deref(), d.name.as_str()), ("gitlab", Some("acme/web/shop"), Some("trunk"), "push"));
+        assert_eq!(d.event, Event::Push { branch: "fix/cart".into(), sha: Some("abc".into()), deleted: false });
+        assert_eq!(plan(&d.event, "trunk"), Action::UpdateLane { branch: "fix/cart".into(), change_request: None });
+        let d = detect_env(&[GITLAB, &[("CI_PIPELINE_SOURCE", "push"), ("CI_COMMIT_BRANCH", "trunk")]].concat());
         assert_eq!(plan(&d.event, "trunk"), Action::Merge);
-        let d = detect_env(
-            &[
-                GITLAB,
-                &[("CI_PIPELINE_SOURCE", "push"), ("CI_COMMIT_TAG", "v1")],
-            ]
-            .concat(),
-        );
+        let d = detect_env(&[GITLAB, &[("CI_PIPELINE_SOURCE", "push"), ("CI_COMMIT_TAG", "v1")]].concat());
         assert_eq!(d.event, Event::TagPush { tag: "v1".into() });
         let mr = [
             ("CI_PIPELINE_SOURCE", "merge_request_event"),
@@ -697,248 +391,61 @@ mod tests {
             ("CI_MERGE_REQUEST_DESCRIPTION", "why"),
             ("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "fix/cart"),
             ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "trunk"),
-            (
-                "CI_MERGE_REQUEST_PROJECT_URL",
-                "https://gitlab.acme.com/acme/web/shop",
-            ),
+            ("CI_MERGE_REQUEST_PROJECT_URL", "https://gitlab.acme.com/acme/web/shop"),
         ];
         let d = detect_env(&[GITLAB, &mr].concat());
-        let Action::UpdateLane {
-            branch,
-            change_request: Some(p),
-        } = plan(&d.event, "trunk")
-        else {
-            panic!("{d:?}")
-        };
+        let Action::UpdateLane { branch, change_request: Some(p) } = plan(&d.event, "trunk") else { panic!("{d:?}") };
         assert_eq!(branch, "fix/cart");
-        assert_eq!(
-            p,
-            PullRequest {
-                number: Some(7),
-                title: "Cart fix".into(),
-                body: "why".into(),
-                url: Some("https://gitlab.acme.com/acme/web/shop/-/merge_requests/7".into()),
-                head_ref: "fix/cart".into(),
-                head_sha: Some("abc".into()),
-                base_ref: Some("trunk".into())
-            }
-        );
+        assert_eq!(p, PullRequest { number: Some(7), title: "Cart fix".into(), body: "why".into(), url: Some("https://gitlab.acme.com/acme/web/shop/-/merge_requests/7".into()), head_ref: "fix/cart".into(), head_sha: Some("abc".into()), base_ref: Some("trunk".into()) });
         // a merged results pipeline: the source branch's head, not the merge commit
-        let d = detect_env(
-            &[
-                GITLAB,
-                &mr,
-                &[("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "def")],
-            ]
-            .concat(),
-        );
-        assert!(
-            matches!(&d.event, Event::PullRequest { pull, .. } if pull.head_sha.as_deref() == Some("def"))
-        );
-        let d = detect_env(
-            &[
-                GITLAB,
-                &[
-                    ("CI_PIPELINE_SOURCE", "schedule"),
-                    ("CI_COMMIT_BRANCH", "trunk"),
-                ],
-            ]
-            .concat(),
-        );
+        let d = detect_env(&[GITLAB, &mr, &[("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", "def")]].concat());
+        assert!(matches!(&d.event, Event::PullRequest { pull, .. } if pull.head_sha.as_deref() == Some("def")));
+        let d = detect_env(&[GITLAB, &[("CI_PIPELINE_SOURCE", "schedule"), ("CI_COMMIT_BRANCH", "trunk")]].concat());
         assert!(matches!(plan(&d.event, "trunk"), Action::Nothing { .. }));
-        assert_eq!(
-            undelivered("gitlab"),
-            ["a merge request closed without merging", "a deleted branch"]
-        );
+        assert_eq!(undelivered("gitlab"), ["a merge request closed without merging", "a deleted branch"]);
         assert!(undelivered("github").is_empty());
     }
 
-    const AZURE: &[(&str, &str)] = &[
-        ("TF_BUILD", "True"),
-        ("SYSTEM_COLLECTIONURI", "https://dev.azure.com/acme/"),
-        ("SYSTEM_TEAMPROJECT", "Shop"),
-        ("BUILD_REPOSITORY_NAME", "web"),
-        ("BUILD_REPOSITORY_PROVIDER", "TfsGit"),
-        ("BUILD_SOURCEVERSION", "merge1"),
-    ];
+    const AZURE: &[(&str, &str)] = &[("TF_BUILD", "True"), ("SYSTEM_COLLECTIONURI", "https://dev.azure.com/acme/"), ("SYSTEM_TEAMPROJECT", "Shop"), ("BUILD_REPOSITORY_NAME", "web"), ("BUILD_REPOSITORY_PROVIDER", "TfsGit"), ("BUILD_SOURCEVERSION", "merge1")];
 
     #[test]
     fn azure_ci_builds_and_pull_requests() {
-        let d = detect_env(
-            &[
-                AZURE,
-                &[
-                    ("BUILD_REASON", "IndividualCI"),
-                    ("BUILD_SOURCEBRANCH", "refs/heads/fix/cart"),
-                    ("BUILD_SOURCEBRANCHNAME", "cart"),
-                ],
-            ]
-            .concat(),
-        );
-        assert_eq!(
-            (
-                d.provider,
-                d.repo_provider,
-                d.repo.as_deref(),
-                d.default_branch.as_deref()
-            ),
-            ("azure-devops", "azure-devops", Some("acme/Shop/web"), None)
-        );
-        assert_eq!(
-            d.event,
-            Event::Push {
-                branch: "fix/cart".into(),
-                sha: Some("merge1".into()),
-                deleted: false
-            }
-        );
-        let d = detect_env(
-            &[
-                AZURE,
-                &[
-                    ("BUILD_REASON", "BatchedCI"),
-                    ("BUILD_SOURCEBRANCH", "refs/tags/v1"),
-                ],
-            ]
-            .concat(),
-        );
+        let d = detect_env(&[AZURE, &[("BUILD_REASON", "IndividualCI"), ("BUILD_SOURCEBRANCH", "refs/heads/fix/cart"), ("BUILD_SOURCEBRANCHNAME", "cart")]].concat());
+        assert_eq!((d.provider, d.repo_provider, d.repo.as_deref(), d.default_branch.as_deref()), ("azure-devops", "azure-devops", Some("acme/Shop/web"), None));
+        assert_eq!(d.event, Event::Push { branch: "fix/cart".into(), sha: Some("merge1".into()), deleted: false });
+        let d = detect_env(&[AZURE, &[("BUILD_REASON", "BatchedCI"), ("BUILD_SOURCEBRANCH", "refs/tags/v1")]].concat());
         assert_eq!(d.event, Event::TagPush { tag: "v1".into() });
-        let pr = [
-            ("BUILD_REASON", "PullRequest"),
-            ("BUILD_SOURCEBRANCH", "refs/pull/17/merge"),
-            ("SYSTEM_PULLREQUEST_PULLREQUESTID", "17"),
-            ("SYSTEM_PULLREQUEST_SOURCEBRANCH", "refs/heads/fix/cart"),
-            ("SYSTEM_PULLREQUEST_TARGETBRANCH", "refs/heads/main"),
-            ("SYSTEM_PULLREQUEST_SOURCECOMMITID", "head1"),
-        ];
+        let pr = [("BUILD_REASON", "PullRequest"), ("BUILD_SOURCEBRANCH", "refs/pull/17/merge"), ("SYSTEM_PULLREQUEST_PULLREQUESTID", "17"), ("SYSTEM_PULLREQUEST_SOURCEBRANCH", "refs/heads/fix/cart"), ("SYSTEM_PULLREQUEST_TARGETBRANCH", "refs/heads/main"), ("SYSTEM_PULLREQUEST_SOURCECOMMITID", "head1")];
         let d = detect_env(&[AZURE, &pr].concat());
-        let Event::PullRequest { pull, action, .. } = &d.event else {
-            panic!("{d:?}")
-        };
+        let Event::PullRequest { pull, action, .. } = &d.event else { panic!("{d:?}") };
         assert_eq!(action, "synchronize");
-        assert_eq!(
-            (
-                pull.number,
-                pull.head_ref.as_str(),
-                pull.base_ref.as_deref(),
-                pull.head_sha.as_deref()
-            ),
-            (Some(17), "fix/cart", Some("main"), Some("head1"))
-        );
-        assert_eq!(
-            pull.url.as_deref(),
-            Some("https://dev.azure.com/acme/Shop/_git/web/pullrequest/17")
-        );
+        assert_eq!((pull.number, pull.head_ref.as_str(), pull.base_ref.as_deref(), pull.head_sha.as_deref()), (Some(17), "fix/cart", Some("main"), Some("head1")));
+        assert_eq!(pull.url.as_deref(), Some("https://dev.azure.com/acme/Shop/_git/web/pullrequest/17"));
         // a GitHub repository built on Azure Pipelines: GitHub's number and repository
-        let gh = [
-            ("TF_BUILD", "True"),
-            ("BUILD_REPOSITORY_PROVIDER", "GitHub"),
-            ("BUILD_REPOSITORY_NAME", "acme/shop"),
-            ("BUILD_REASON", "PullRequest"),
-            ("SYSTEM_PULLREQUEST_PULLREQUESTID", "123456"),
-            ("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER", "7"),
-            ("SYSTEM_PULLREQUEST_SOURCEBRANCH", "fix/cart"),
-            ("SYSTEM_PULLREQUEST_TARGETBRANCH", "main"),
-        ];
+        let gh = [("TF_BUILD", "True"), ("BUILD_REPOSITORY_PROVIDER", "GitHub"), ("BUILD_REPOSITORY_NAME", "acme/shop"), ("BUILD_REASON", "PullRequest"), ("SYSTEM_PULLREQUEST_PULLREQUESTID", "123456"), ("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER", "7"), ("SYSTEM_PULLREQUEST_SOURCEBRANCH", "fix/cart"), ("SYSTEM_PULLREQUEST_TARGETBRANCH", "main")];
         let d = detect_env(&gh);
-        assert_eq!(
-            (d.repo_provider, d.repo.as_deref()),
-            ("github", Some("acme/shop"))
-        );
-        assert!(
-            matches!(&d.event, Event::PullRequest { pull, .. } if pull.number == Some(7) && pull.head_ref == "fix/cart" && pull.url.as_deref() == Some("https://github.com/acme/shop/pull/7"))
-        );
+        assert_eq!((d.repo_provider, d.repo.as_deref()), ("github", Some("acme/shop")));
+        assert!(matches!(&d.event, Event::PullRequest { pull, .. } if pull.number == Some(7) && pull.head_ref == "fix/cart" && pull.url.as_deref() == Some("https://github.com/acme/shop/pull/7")));
         let d = detect_env(&[AZURE, &[("BUILD_REASON", "Manual")]].concat());
-        assert_eq!(
-            d.event,
-            Event::Other {
-                name: "Manual".into()
-            }
-        );
+        assert_eq!(d.event, Event::Other { name: "Manual".into() });
         // the organization of each collection URI form
-        let org = |uri: &str| {
-            azure_repo(&|k| {
-                [
-                    ("SYSTEM_COLLECTIONURI", uri),
-                    ("SYSTEM_TEAMPROJECT", "P"),
-                    ("BUILD_REPOSITORY_NAME", "r"),
-                ]
-                .iter()
-                .find(|(n, _)| *n == k)
-                .map(|(_, v)| v.to_string())
-            })
-            .unwrap()
-            .organization
-        };
+        let org = |uri: &str| azure_repo(&|k| [("SYSTEM_COLLECTIONURI", uri), ("SYSTEM_TEAMPROJECT", "P"), ("BUILD_REPOSITORY_NAME", "r")].iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())).unwrap().organization;
         assert_eq!(org("https://acme.visualstudio.com/"), "acme");
-        assert_eq!(
-            org("https://tfs.acme.com/tfs/DefaultCollection/"),
-            "DefaultCollection"
-        );
+        assert_eq!(org("https://tfs.acme.com/tfs/DefaultCollection/"), "DefaultCollection");
     }
 
     #[test]
     fn bitbucket_branches_tags_and_pull_requests() {
-        let base = [
-            ("BITBUCKET_BUILD_NUMBER", "42"),
-            ("BITBUCKET_REPO_FULL_NAME", "acme/shop"),
-            ("BITBUCKET_COMMIT", "abc"),
-            (
-                "BITBUCKET_GIT_HTTP_ORIGIN",
-                "http://bitbucket.org/acme/shop",
-            ),
-        ];
+        let base = [("BITBUCKET_BUILD_NUMBER", "42"), ("BITBUCKET_REPO_FULL_NAME", "acme/shop"), ("BITBUCKET_COMMIT", "abc"), ("BITBUCKET_GIT_HTTP_ORIGIN", "http://bitbucket.org/acme/shop")];
         let d = detect_env(&[&base[..], &[("BITBUCKET_BRANCH", "fix/cart")]].concat());
-        assert_eq!(
-            (
-                d.provider,
-                d.name.as_str(),
-                d.repo.as_deref(),
-                d.default_branch.as_deref()
-            ),
-            ("bitbucket", "branch", Some("acme/shop"), None)
-        );
-        assert_eq!(
-            d.event,
-            Event::Push {
-                branch: "fix/cart".into(),
-                sha: Some("abc".into()),
-                deleted: false
-            }
-        );
+        assert_eq!((d.provider, d.name.as_str(), d.repo.as_deref(), d.default_branch.as_deref()), ("bitbucket", "branch", Some("acme/shop"), None));
+        assert_eq!(d.event, Event::Push { branch: "fix/cart".into(), sha: Some("abc".into()), deleted: false });
         let d = detect_env(&[&base[..], &[("BITBUCKET_TAG", "v1")]].concat());
         assert_eq!(d.event, Event::TagPush { tag: "v1".into() });
-        let d = detect_env(
-            &[
-                &base[..],
-                &[
-                    ("BITBUCKET_BRANCH", "fix/cart"),
-                    ("BITBUCKET_PR_ID", "7"),
-                    ("BITBUCKET_PR_DESTINATION_BRANCH", "main"),
-                ],
-            ]
-            .concat(),
-        );
+        let d = detect_env(&[&base[..], &[("BITBUCKET_BRANCH", "fix/cart"), ("BITBUCKET_PR_ID", "7"), ("BITBUCKET_PR_DESTINATION_BRANCH", "main")]].concat());
         assert_eq!(d.name, "pull-request");
-        let Action::UpdateLane {
-            change_request: Some(p),
-            ..
-        } = plan(&d.event, "main")
-        else {
-            panic!("{d:?}")
-        };
-        assert_eq!(
-            (
-                p.number,
-                p.head_ref.as_str(),
-                p.base_ref.as_deref(),
-                p.head_sha.as_deref()
-            ),
-            (Some(7), "fix/cart", Some("main"), Some("abc"))
-        );
-        assert_eq!(
-            p.url.as_deref(),
-            Some("https://bitbucket.org/acme/shop/pull-requests/7")
-        );
+        let Action::UpdateLane { change_request: Some(p), .. } = plan(&d.event, "main") else { panic!("{d:?}") };
+        assert_eq!((p.number, p.head_ref.as_str(), p.base_ref.as_deref(), p.head_sha.as_deref()), (Some(7), "fix/cart", Some("main"), Some("abc")));
+        assert_eq!(p.url.as_deref(), Some("https://bitbucket.org/acme/shop/pull-requests/7"));
     }
 }

@@ -24,13 +24,7 @@ fn len(v: &Value) -> usize {
 
 fn cp(from: &std::path::Path, to: &std::path::Path) {
     let _ = std::fs::remove_dir_all(to);
-    assert!(Command::new(posix_tool("cp"))
-        .arg("-R")
-        .arg(from)
-        .arg(to)
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new(posix_tool("cp")).arg("-R").arg(from).arg(to).status().unwrap().success());
 }
 
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
@@ -39,12 +33,7 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id == name || id.ends_with(&format!("/{name}")))
-                || c["id"]["name"] == name
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id == name || id.ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
@@ -77,9 +66,7 @@ fn fixture() -> (Helper, String) {
 }
 
 fn find<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
-    v.as_array()?
-        .iter()
-        .find(|c| c["id"].as_str().is_some_and(|i| i.contains(name)))
+    v.as_array()?.iter().find(|c| c["id"].as_str().is_some_and(|i| i.contains(name)))
 }
 
 /// updates are available from both main and lane › by default should only show updates from the current lane
@@ -88,13 +75,7 @@ fn by_default_only_updates_from_the_current_lane() {
     let (h, _) = fixture();
     let s = h.status();
     assert_eq!(len(&s["outdatedComponents"]), 1, "{s}");
-    assert!(
-        s["outdatedComponents"][0]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("comp1"),
-        "{s}"
-    );
+    assert!(s["outdatedComponents"][0]["id"].as_str().unwrap_or_default().contains("comp1"), "{s}");
     assert_eq!(len(&s["pendingUpdatesFromMain"]), 0, "{s}");
 }
 
@@ -104,13 +85,7 @@ fn with_lanes_also_updates_from_main() {
     let (h, _) = fixture();
     let s = h.json("status --lanes");
     assert_eq!(len(&s["outdatedComponents"]), 1, "{s}");
-    assert!(
-        s["outdatedComponents"][0]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("comp1"),
-        "{s}"
-    );
+    assert!(s["outdatedComponents"][0]["id"].as_str().unwrap_or_default().contains("comp1"), "{s}");
     assert_eq!(len(&s["pendingUpdatesFromMain"]), 2, "{s}");
 }
 
@@ -119,13 +94,8 @@ fn with_lanes_also_updates_from_main() {
 fn one_snap_pending_from_main_for_comp2() {
     let (h, _) = fixture();
     let s = h.json("status --lanes");
-    let comp2 =
-        find(&s["pendingUpdatesFromMain"], "comp2").unwrap_or_else(|| panic!("no comp2: {s}"));
-    assert_eq!(
-        len(&comp2["divergeData"]["snapsOnTargetOnly"]),
-        1,
-        "{comp2}"
-    );
+    let comp2 = find(&s["pendingUpdatesFromMain"], "comp2").unwrap_or_else(|| panic!("no comp2: {s}"));
+    assert_eq!(len(&comp2["divergeData"]["snapsOnTargetOnly"]), 1, "{comp2}");
 }
 
 /// updates are available from both main and lane › bit checkout head › should update only components from the

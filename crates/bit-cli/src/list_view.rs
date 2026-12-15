@@ -45,17 +45,12 @@ pub fn list(opts: ListOptions) -> Result<()> {
     // (more patterns after it filter the scope's components)
     if let Some(scope) = opts.patterns.first() {
         let remote = bit_core::remote::Remote::new();
-        let looks_like_scope = !scope.contains(['/', '*', '?', '{', '['])
-            && (scope.contains('.') || remote.is_configured_remote(scope));
+        let looks_like_scope = !scope.contains(['/', '*', '?', '{', '[']) && (scope.contains('.') || remote.is_configured_remote(scope));
         if looks_like_scope {
             if opts.local_scope || opts.scope.is_some() {
                 anyhow::bail!("The --local-scope and --scope flags cannot be used when listing a remote scope.");
             }
-            let filters: Vec<String> = opts.patterns[1..]
-                .iter()
-                .cloned()
-                .chain(namespace_pattern(opts.namespace.as_deref()))
-                .collect();
+            let filters: Vec<String> = opts.patterns[1..].iter().cloned().chain(namespace_pattern(opts.namespace.as_deref())).collect();
             return list_remote(&remote, scope, &filters, opts.json);
         }
     }
@@ -72,11 +67,7 @@ pub fn list(opts: ListOptions) -> Result<()> {
     let ids: HashSet<&ComponentId> = report.components.iter().map(|c| &c.id).collect();
     let mut used_by: HashMap<&ComponentId, usize> = HashMap::new();
     for c in &report.components {
-        let env = c
-            .issues
-            .env
-            .as_deref()
-            .map(|e| ComponentId::parse(e.split('@').next().unwrap_or(e)).0);
+        let env = c.issues.env.as_deref().map(|e| ComponentId::parse(e.split('@').next().unwrap_or(e)).0);
         let mut seen = HashSet::new();
         for d in &c.fs_component_deps {
             if Some(d) != env.as_ref() && ids.contains(d) && seen.insert(d) {
@@ -86,11 +77,7 @@ pub fn list(opts: ListOptions) -> Result<()> {
             }
         }
     }
-    let staged: HashMap<&ComponentId, usize> = report
-        .staged
-        .iter()
-        .map(|s| (&s.id, s.versions.len()))
-        .collect();
+    let staged: HashMap<&ComponentId, usize> = report.staged.iter().map(|s| (&s.id, s.versions.len())).collect();
 
     let matcher = if opts.patterns.is_empty() {
         None
@@ -110,25 +97,11 @@ pub fn list(opts: ListOptions) -> Result<()> {
     // on a lane, a component's local version is its lane head; components the current lane (or main) doesn't have
     // aren't listed
     let bitmap = ws.bitmap()?;
-    let lane_heads: HashMap<ComponentId, String> = match (
-        &repo,
-        bitmap
-            .lane_id()
-            .and_then(|l| bit_core::heads::LaneId::parse(&l)),
-    ) {
-        (Some(r), Some(l)) => bit_core::heads::Lane::load(r, &l)
-            .ok()
-            .flatten()
-            .map(|l| l.components)
-            .unwrap_or_default(),
+    let lane_heads: HashMap<ComponentId, String> = match (&repo, bitmap.lane_id().and_then(|l| bit_core::heads::LaneId::parse(&l))) {
+        (Some(r), Some(l)) => bit_core::heads::Lane::load(r, &l).ok().flatten().map(|l| l.components).unwrap_or_default(),
         _ => HashMap::new(),
     };
-    let lane_only: HashSet<ComponentId> = bitmap
-        .entries
-        .iter()
-        .filter(|e| !e.is_available_on_current_lane())
-        .map(|e| e.id())
-        .collect();
+    let lane_only: HashSet<ComponentId> = bitmap.entries.iter().filter(|e| !e.is_available_on_current_lane()).map(|e| e.id()).collect();
     let remote_latest = remote_versions(&report.components, opts.outdated);
     let mut rows: Vec<Row> = Vec::new();
     for c in &report.components {
@@ -136,12 +109,7 @@ pub fn list(opts: ListOptions) -> Result<()> {
         if c.locally_removed || lane_only.contains(&c.id) {
             continue;
         }
-        let env = c
-            .issues
-            .env
-            .clone()
-            .or_else(|| c.stored_env.clone())
-            .map(|e| e.split('@').next().unwrap_or(&e).to_string());
+        let env = c.issues.env.clone().or_else(|| c.stored_env.clone()).map(|e| e.split('@').next().unwrap_or(&e).to_string());
         if let Some(m) = &matcher {
             if !m.is_match(&c.id.name) && !m.is_match(c.id.to_string()) {
                 continue;
@@ -161,11 +129,7 @@ pub fn list(opts: ListOptions) -> Result<()> {
             continue;
         }
         // behind: a newer version known locally, or one the remote has that the local scope doesn't
-        let remote_ahead = remote_latest.get(&c.id).is_some_and(|v| {
-            repo.as_ref()
-                .and_then(|r| ModelComponent::load(r, &c.id).ok().flatten())
-                .is_none_or(|m| m.resolve(v).is_none())
-        });
+        let remote_ahead = remote_latest.get(&c.id).is_some_and(|v| repo.as_ref().and_then(|r| ModelComponent::load(r, &c.id).ok().flatten()).is_none_or(|m| m.resolve(v).is_none()));
         if opts.outdated && c.outdated_to.is_none() && !remote_ahead {
             continue;
         }
@@ -173,22 +137,11 @@ pub fn list(opts: ListOptions) -> Result<()> {
             continue;
         }
         let env_id = env.as_deref().map(|e| ComponentId::parse(e).0);
-        let uses = c
-            .fs_component_deps
-            .iter()
-            .filter(|d| Some(*d) != env_id.as_ref())
-            .collect::<HashSet<_>>()
-            .len();
-        let latest_local = repo
-            .as_ref()
-            .and_then(|r| ModelComponent::load(r, &c.id).ok().flatten())
-            .and_then(|m| match lane_heads.get(&c.id) {
-                Some(h) => Some(m.display_version(h)),
-                None => m
-                    .head()
-                    .map(|h| m.display_version(&h))
-                    .or_else(|| m.latest_tag().map(|(t, _)| t)),
-            });
+        let uses = c.fs_component_deps.iter().filter(|d| Some(*d) != env_id.as_ref()).collect::<HashSet<_>>().len();
+        let latest_local = repo.as_ref().and_then(|r| ModelComponent::load(r, &c.id).ok().flatten()).and_then(|m| match lane_heads.get(&c.id) {
+            Some(h) => Some(m.display_version(h)),
+            None => m.head().map(|h| m.display_version(&h)).or_else(|| m.latest_tag().map(|(t, _)| t)),
+        });
         rows.push(Row {
             st: c,
             env,
@@ -201,16 +154,7 @@ pub fn list(opts: ListOptions) -> Result<()> {
 
     // --ids (legacy): the ids with their workspace versions, a one-line JSON array (an indented one with --json)
     if opts.ids {
-        let ids: Vec<String> = rows
-            .iter()
-            .map(|r| {
-                if r.st.is_new || r.st.version.is_empty() {
-                    r.st.id.to_string()
-                } else {
-                    format!("{}@{}", r.st.id, r.st.version)
-                }
-            })
-            .collect();
+        let ids: Vec<String> = rows.iter().map(|r| if r.st.is_new || r.st.version.is_empty() { r.st.id.to_string() } else { format!("{}@{}", r.st.id, r.st.version) }).collect();
         if ids.is_empty() && !opts.json {
             println!("found 0 components");
         } else if opts.json {
@@ -249,59 +193,25 @@ pub fn list(opts: ListOptions) -> Result<()> {
     }
 
     let st = Style::detect();
-    print!(
-        "{}",
-        render(&ws, &rows, report.components.len(), elapsed, &opts, &st)
-    );
+    print!("{}", render(&ws, &rows, report.components.len(), elapsed, &opts, &st));
     Ok(())
 }
 
-fn render(
-    ws: &Workspace,
-    rows: &[Row],
-    total: usize,
-    elapsed: Duration,
-    opts: &ListOptions,
-    st: &Style,
-) -> String {
+fn render(ws: &Workspace, rows: &[Row], total: usize, elapsed: Duration, opts: &ListOptions, st: &Style) -> String {
     let mut out = String::new();
-    let scopes: std::collections::BTreeSet<&str> =
-        rows.iter().map(|r| r.st.id.scope.as_str()).collect();
-    let common_scope = (scopes.len() == 1)
-        .then(|| scopes.iter().next().unwrap().to_string())
-        .filter(|s| !s.is_empty());
-    let envs: std::collections::BTreeSet<&str> =
-        rows.iter().filter_map(|r| r.env.as_deref()).collect();
+    let scopes: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.st.id.scope.as_str()).collect();
+    let common_scope = (scopes.len() == 1).then(|| scopes.iter().next().unwrap().to_string()).filter(|s| !s.is_empty());
+    let envs: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r.env.as_deref()).collect();
 
     // header
-    let name = ws
-        .root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let mut left = format!(
-        " {} {} {}",
-        st.bold(bit_core::cmds!("{BIT} list")),
-        st.dim("·"),
-        st.cyan(&name)
-    );
+    let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} list")), st.dim("·"), st.cyan(&name));
     if let Some(sc) = &common_scope {
         left.push_str(&format!(" {} {}", st.dim("·"), sc));
     }
-    let count = if rows.len() == total {
-        format!("{total} components")
-    } else {
-        format!("{} of {total} components", rows.len())
-    };
-    let right = st.dim(&format!(
-        "{count} · {} envs · {} ms",
-        envs.len(),
-        elapsed.as_millis()
-    ));
-    let pad = st
-        .width
-        .saturating_sub(vlen(&left) + vlen(&right) + 1)
-        .max(2);
+    let count = if rows.len() == total { format!("{total} components") } else { format!("{} of {total} components", rows.len()) };
+    let right = st.dim(&format!("{count} · {} envs · {} ms", envs.len(), elapsed.as_millis()));
+    let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
     out.push_str(&format!("{left}{}{right}\n", " ".repeat(pad)));
     if rows.is_empty() {
         out.push_str(&format!("\n {}\n", st.dim("no components match")));
@@ -347,52 +257,18 @@ fn render(
         }
         short(&c.version)
     };
-    let name_w = rows
-        .iter()
-        .map(|r| leaf(&r.st.id).chars().count())
-        .max()
-        .unwrap_or(10)
-        .clamp(12, 44);
-    let ver_w = rows
-        .iter()
-        .map(|r| ver_text(r).chars().count())
-        .max()
-        .unwrap_or(5)
-        .max(7);
-    let next_w = rows
-        .iter()
-        .map(|r| {
-            r.st.outdated_to
-                .as_deref()
-                .map(|v| short(v).chars().count() + 2)
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0);
-    let env_w = rows
-        .iter()
-        .filter_map(|r| r.env.as_deref())
-        .map(|e| env_short(e).chars().count())
-        .max()
-        .unwrap_or(3)
-        .clamp(3, 22);
+    let name_w = rows.iter().map(|r| leaf(&r.st.id).chars().count()).max().unwrap_or(10).clamp(12, 44);
+    let ver_w = rows.iter().map(|r| ver_text(r).chars().count()).max().unwrap_or(5).max(7);
+    let next_w = rows.iter().map(|r| r.st.outdated_to.as_deref().map(|v| short(v).chars().count() + 2).unwrap_or(0)).max().unwrap_or(0);
+    let env_w = rows.iter().filter_map(|r| r.env.as_deref()).map(|e| env_short(e).chars().count()).max().unwrap_or(3).clamp(3, 22);
 
     let header = format!(
         "     {:<name_w$}  {:<ver_w$}{}  {:<env_w$}  {:>4}  {:>7}  {}",
-        "NAME",
-        "VERSION",
-        " ".repeat(next_w),
-        "ENV",
-        "USES",
-        "USED BY",
-        "UPDATED"
+        "NAME", "VERSION", " ".repeat(next_w), "ENV", "USES", "USED BY", "UPDATED"
     );
     out.push_str(&format!("\n{}\n", st.dim(&header)));
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
     let render_row = |r: &Row| -> String {
         let c = r.st;
         let (badge, name_paint): (String, fn(&Style, &str) -> String) = if c.has_own_changes() {
@@ -421,37 +297,21 @@ fn render(
         };
         let env = r.env.as_deref().map(env_short).unwrap_or_default();
         let env = st.dim(&format!("{:<env_w$}", truncate(&env, env_w)));
-        let uses = if r.uses == 0 {
-            st.dim(&format!("{:>4}", "·"))
-        } else {
-            format!("{:>4}", r.uses)
-        };
-        let used_by = if r.used_by == 0 {
-            st.dim(&format!("{:>7}", "·"))
-        } else {
-            st.bold(&format!("{:>7}", r.used_by))
-        };
+        let uses = if r.uses == 0 { st.dim(&format!("{:>4}", "·")) } else { format!("{:>4}", r.uses) };
+        let used_by = if r.used_by == 0 { st.dim(&format!("{:>7}", "·")) } else { st.bold(&format!("{:>7}", r.used_by)) };
         let age = c.version_date.map(|d| ago(now_ms - d)).unwrap_or_default();
         let mut extra = String::new();
         if let Some(n) = r.staged {
             extra.push_str(&st.cyan(&format!("  ↑{n}")));
         }
-        format!(
-            "   {badge} {}  {ver}{next}  {env}  {uses}  {used_by}  {}{extra}",
-            name_paint(st, &format!("{n:<name_w$}")),
-            st.dim(&age)
-        )
+        format!("   {badge} {}  {ver}{next}  {env}  {uses}  {used_by}  {}{extra}", name_paint(st, &format!("{n:<name_w$}")), st.dim(&age))
     };
 
     if flat {
         let mut sorted: Vec<&Row> = rows.iter().collect();
         match opts.sort.as_deref() {
-            Some("date") => {
-                sorted.sort_by_key(|r| std::cmp::Reverse(r.st.version_date.unwrap_or(0)))
-            }
-            Some("dependents") | Some("used-by") => {
-                sorted.sort_by_key(|r| std::cmp::Reverse(r.used_by))
-            }
+            Some("date") => sorted.sort_by_key(|r| std::cmp::Reverse(r.st.version_date.unwrap_or(0))),
+            Some("dependents") | Some("used-by") => sorted.sort_by_key(|r| std::cmp::Reverse(r.used_by)),
             Some("uses") => sorted.sort_by_key(|r| std::cmp::Reverse(r.uses)),
             _ => {}
         }
@@ -466,18 +326,8 @@ fn render(
         }
         for (g, mut members) in groups {
             members.sort_by(|a, b| bit_core::collate::locale_compare(&a.st.id.name, &b.st.id.name));
-            let title = if g.is_empty() {
-                "(root)".to_string()
-            } else if by_scope {
-                g.clone()
-            } else {
-                format!("{g}/")
-            };
-            out.push_str(&format!(
-                " {} {}\n",
-                st.bold(&title),
-                st.dim(&members.len().to_string())
-            ));
+            let title = if g.is_empty() { "(root)".to_string() } else if by_scope { g.clone() } else { format!("{g}/") };
+            out.push_str(&format!(" {} {}\n", st.bold(&title), st.dim(&members.len().to_string())));
             for r in members {
                 out.push_str(&render_row(r));
                 out.push('\n');
@@ -488,9 +338,7 @@ fn render(
     // footer: env breakdown + legend of the badges in use
     let mut env_counts: BTreeMap<String, usize> = BTreeMap::new();
     for r in rows {
-        *env_counts
-            .entry(r.env.clone().unwrap_or_else(|| "(none)".into()))
-            .or_default() += 1;
+        *env_counts.entry(r.env.clone().unwrap_or_else(|| "(none)".into())).or_default() += 1;
     }
     let mut env_counts: Vec<(String, usize)> = env_counts.into_iter().collect();
     env_counts.sort_by(|a, b| b.1.cmp(&a.1));
@@ -498,39 +346,19 @@ fn render(
     out.push_str(&format!("\n {}\n", st.bold("ENVS")));
     for (e, n) in env_counts.iter().take(6) {
         let bar = "█".repeat(((n * 24) / max).max(1));
-        out.push_str(&format!(
-            "   {:<34} {} {}\n",
-            truncate(e, 34),
-            st.dim(&bar),
-            n
-        ));
+        out.push_str(&format!("   {:<34} {} {}\n", truncate(e, 34), st.dim(&bar), n));
     }
     if env_counts.len() > 6 {
-        out.push_str(&format!(
-            "   {}\n",
-            st.dim(&format!("+ {} more", env_counts.len() - 6))
-        ));
+        out.push_str(&format!("   {}\n", st.dim(&format!("+ {} more", env_counts.len() - 6))));
     }
     let mut legend = Vec::new();
     let any = |f: &dyn Fn(&Row) -> bool| rows.iter().any(f);
-    if any(&|r| r.st.has_own_changes()) {
-        legend.push(format!("{} changed", st.yellow("●")));
-    }
-    if any(&|r| r.st.is_dependency_update_only()) {
-        legend.push(format!("{} dependency update", st.blue("◌")));
-    }
-    if any(&|r| r.st.is_new) {
-        legend.push(format!("{} new", st.green("+")));
-    }
-    if any(&|r| r.staged.is_some()) {
-        legend.push(format!("{} to export", st.cyan("↑")));
-    }
-    if any(&|r| r.st.outdated_to.is_some()) {
-        legend.push(format!("{} behind", st.magenta("↓")));
-    }
-    if any(&|r| r.st.deprecated) {
-        legend.push(format!("{} deprecated", st.dim("⊘")));
-    }
+    if any(&|r| r.st.has_own_changes()) { legend.push(format!("{} changed", st.yellow("●"))); }
+    if any(&|r| r.st.is_dependency_update_only()) { legend.push(format!("{} dependency update", st.blue("◌"))); }
+    if any(&|r| r.st.is_new) { legend.push(format!("{} new", st.green("+"))); }
+    if any(&|r| r.staged.is_some()) { legend.push(format!("{} to export", st.cyan("↑"))); }
+    if any(&|r| r.st.outdated_to.is_some()) { legend.push(format!("{} behind", st.magenta("↓"))); }
+    if any(&|r| r.st.deprecated) { legend.push(format!("{} deprecated", st.dim("⊘"))); }
     if !legend.is_empty() {
         out.push_str(&format!("\n {}\n", legend.join("   ")));
     }
@@ -551,11 +379,7 @@ pub(crate) fn ago(ms: i64) -> String {
 }
 
 pub(crate) fn short(v: &str) -> String {
-    if bit_core::hash::is_hash(v) {
-        v[..7].to_string()
-    } else {
-        v.to_string()
-    }
+    if bit_core::hash::is_hash(v) { v[..7].to_string() } else { v.to_string() }
 }
 
 pub(crate) fn truncate(s: &str, max: usize) -> String {
@@ -587,12 +411,7 @@ pub(crate) fn vlen(s: &str) -> usize {
 /// A remote scope's components (main only: lane-only ones aren't listed, nor deleted ones). The JSON rows are
 /// legacy's (list-template.ts toJsonComponent): `localVersion` the scope's latest version, `currentVersion` and
 /// `remoteVersion` not known for a remote listing.
-fn list_remote(
-    remote: &bit_core::remote::Remote,
-    scope: &str,
-    filters: &[String],
-    json_out: bool,
-) -> Result<()> {
+fn list_remote(remote: &bit_core::remote::Remote, scope: &str, filters: &[String], json_out: bool) -> Result<()> {
     let mut comps = remote.list_with_versions(scope, None)?;
     if let Some(m) = name_matcher(filters)? {
         comps.retain(|(id, _, _)| m.is_match(&id.name) || m.is_match(id.to_string()));
@@ -610,21 +429,9 @@ fn list_remote(
         return Ok(());
     }
     let st = crate::pretty::Style::detect();
-    println!(
-        " {} {}",
-        st.bold(scope),
-        st.dim(&format!("{} components", comps.len()))
-    );
+    println!(" {} {}", st.bold(scope), st.dim(&format!("{} components", comps.len())));
     for (id, deprecated, _) in &comps {
-        println!(
-            "   {}{}",
-            id,
-            if *deprecated {
-                st.yellow("  deprecated")
-            } else {
-                String::new()
-            }
-        );
+        println!("   {}{}", id, if *deprecated { st.yellow("  deprecated") } else { String::new() });
     }
     Ok(())
 }
@@ -632,11 +439,7 @@ fn list_remote(
 /// legacy's `--namespace`: as given with wildcards, else the namespace's components (`ui` → `ui/**`)
 fn namespace_pattern(namespace: Option<&str>) -> Option<String> {
     let ns = namespace?.trim_end_matches('/');
-    Some(if ns.contains(['*', '?']) {
-        ns.to_string()
-    } else {
-        format!("{ns}/**")
-    })
+    Some(if ns.contains(['*', '?']) { ns.to_string() } else { format!("{ns}/**") })
 }
 
 /// A matcher of component names (without the scope) or full ids by glob patterns (comma lists too); None: no
@@ -644,12 +447,7 @@ fn namespace_pattern(namespace: Option<&str>) -> Option<String> {
 fn name_matcher(patterns: &[String]) -> Result<Option<globset::GlobSet>> {
     let mut b = GlobSetBuilder::new();
     let mut any = false;
-    for p in patterns
-        .iter()
-        .flat_map(|p| p.split(','))
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
+    for p in patterns.iter().flat_map(|p| p.split(',')).map(str::trim).filter(|p| !p.is_empty()) {
         b.add(Glob::new(p)?);
         any = true;
     }
@@ -662,26 +460,13 @@ fn list_local_scope(ws: &Workspace, namespace: Option<&str>, json_out: bool) -> 
     let repo = Repository::open(&ws.scope_path)?;
     let matcher = name_matcher(&namespace_pattern(namespace).into_iter().collect::<Vec<_>>())?;
     let mut comps: Vec<(ComponentId, String)> = Vec::new();
-    for item in repo
-        .read_index()?
-        .components
-        .iter()
-        .filter(|c| !c.is_symlink)
-    {
+    for item in repo.read_index()?.components.iter().filter(|c| !c.is_symlink) {
         let id = ComponentId::new(item.scope.as_deref().unwrap_or_default(), &item.name);
         if matcher.as_ref().is_some_and(|m| !m.is_match(&id.name)) {
             continue;
         }
-        let Some(model) = ModelComponent::load(&repo, &id)? else {
-            continue;
-        };
-        let Some(latest) = model
-            .latest_tag()
-            .map(|(t, _)| t)
-            .or_else(|| model.head().map(|h| model.display_version(&h)))
-        else {
-            continue;
-        };
+        let Some(model) = ModelComponent::load(&repo, &id)? else { continue };
+        let Some(latest) = model.latest_tag().map(|(t, _)| t).or_else(|| model.head().map(|h| model.display_version(&h))) else { continue };
         comps.push((id, latest));
     }
     comps.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
@@ -691,11 +476,7 @@ fn list_local_scope(ws: &Workspace, namespace: Option<&str>, json_out: bool) -> 
         return Ok(());
     }
     println!("found {} components", comps.len());
-    let width = comps
-        .iter()
-        .map(|(id, _)| id.to_string().len())
-        .max()
-        .unwrap_or(0);
+    let width = comps.iter().map(|(id, _)| id.to_string().len()).max().unwrap_or(0);
     for (id, v) in &comps {
         println!("   {:<width$}  {v}", id.to_string());
     }
@@ -705,28 +486,14 @@ fn list_local_scope(ws: &Workspace, namespace: Option<&str>, json_out: bool) -> 
 /// The latest version (highest tag, else head) each exported component has on its remote scope - legacy's
 /// `remoteVersion`. Scope directories (file:// remotes) are read always, being local; other remotes only when
 /// `query_all` (`--outdated`). A remote that can't be read leaves its components out.
-fn remote_versions(
-    components: &[ComponentStatus],
-    query_all: bool,
-) -> HashMap<ComponentId, String> {
+fn remote_versions(components: &[ComponentStatus], query_all: bool) -> HashMap<ComponentId, String> {
     let remote = bit_core::remote::Remote::new();
-    let scopes: std::collections::BTreeSet<&str> = components
-        .iter()
-        .filter(|c| !c.is_new && !c.local_only && !c.id.scope.is_empty())
-        .map(|c| c.id.scope.as_str())
-        .filter(|s| query_all || remote.is_configured_remote(s))
-        .collect();
+    let scopes: std::collections::BTreeSet<&str> =
+        components.iter().filter(|c| !c.is_new && !c.local_only && !c.id.scope.is_empty()).map(|c| c.id.scope.as_str()).filter(|s| query_all || remote.is_configured_remote(s)).collect();
     let mut out = HashMap::new();
     for scope in scopes {
-        let Ok(listed) = remote.list_with_versions(scope, None) else {
-            continue;
-        };
-        out.extend(
-            listed
-                .into_iter()
-                .filter(|(_, _, v)| !v.is_empty())
-                .map(|(id, _, v)| (id, v)),
-        );
+        let Ok(listed) = remote.list_with_versions(scope, None) else { continue };
+        out.extend(listed.into_iter().filter(|(_, _, v)| !v.is_empty()).map(|(id, _, v)| (id, v)));
     }
     out
 }

@@ -11,15 +11,11 @@ fn main() {
         }
         _ => text,
     };
-    let mut options: bit_pnpm::InstallOptions =
-        serde_json::from_str(&text).expect("install options");
+    let mut options: bit_pnpm::InstallOptions = serde_json::from_str(&text).expect("install options");
     options.reporter = None;
     let t = std::time::Instant::now();
     match bit_pnpm::install(options) {
-        Ok(store) => println!(
-            "installed in {:.1}s (store {store})",
-            t.elapsed().as_secs_f64()
-        ),
+        Ok(store) => println!("installed in {:.1}s (store {store})", t.elapsed().as_secs_f64()),
         Err(e) => {
             eprintln!("install failed: {e}");
             std::process::exit(1);

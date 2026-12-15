@@ -47,13 +47,7 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -84,12 +78,7 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["id"]["name"] == name)
-        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -103,10 +92,7 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -129,10 +115,7 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count)
-        .map(|i| format!("comp{i}{suffix}"))
-        .collect::<Vec<_>>()
-        .join(" and ")
+    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
 }
 
 fn list_len(h: &Helper) -> usize {
@@ -140,12 +123,7 @@ fn list_len(h: &Helper) -> usize {
 }
 
 fn list_ids(h: &Helper) -> Vec<String> {
-    h.json("list")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["id"].as_str().map(String::from))
-        .collect()
+    h.json("list").as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect()
 }
 
 fn lane_components(h: &Helper, lane: &str) -> usize {
@@ -277,13 +255,9 @@ fn strip_jsonc(s: &str) -> String {
 
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let s = h.read("workspace.jsonc");
-    let mut v: Value = serde_json::from_str(&strip_jsonc(&s))
-        .unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
+    let mut v: Value = serde_json::from_str(&strip_jsonc(&s)).unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// bit lane command › importing a (non-lane) component from another scope when checked out to a lane › should import
@@ -392,10 +366,7 @@ fn import_with_no_ids_after_deleting_the_objects_with_an_aspect_with_deps() {
     h.bit("lane create dev");
     create_aspect(&h, "my-aspect");
     populate(&h, 3, "");
-    h.write(
-        &format!("{R}/my-aspect/foo.ts"),
-        &format!("import comp1 from '@{R}/comp1';"),
-    );
+    h.write(&format!("{R}/my-aspect/foo.ts"), &format!("import comp1 from '@{R}/comp1';"));
     h.bit("compile");
     edit_workspace_jsonc(&h, |v| v[format!("{R}/my-aspect")] = json!({}));
     h.bit("snap -i MissingPackagesDependenciesOnFs");
@@ -433,9 +404,7 @@ fn import_on_a_lane_does_not_bring_main_history() {
     let (h, _) = lane_with_main_history();
     let c = cat(&h, &format!("{R}/comp1"));
     for v in ["0.0.1", "0.0.2", "0.0.3"] {
-        let hash = c["versions"][v]
-            .as_str()
-            .unwrap_or_else(|| panic!("{v} missing: {c}"));
+        let hash = c["versions"][v].as_str().unwrap_or_else(|| panic!("{v} missing: {c}"));
         assert!(!has_object(&h, hash), "{v} ({hash}) was fetched: {c}");
     }
 }
@@ -447,9 +416,7 @@ fn fetch_lanes_all_history_brings_main_history() {
     let (h, _) = lane_with_main_history();
     h.bit("fetch --lanes --all-history");
     let c = cat(&h, &format!("{R}/comp1"));
-    let v2 = c["versions"]["0.0.2"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{c}"));
+    let v2 = c["versions"]["0.0.2"].as_str().unwrap_or_else(|| panic!("{c}"));
     assert!(has_object(&h, v2), "{c}");
 }
 
@@ -461,9 +428,7 @@ fn log_imports_the_history() {
     restore(&h, &local_scope);
     h.bit(&format!("log {R}/comp1"));
     let c = cat(&h, &format!("{R}/comp1"));
-    let v1 = c["versions"]["0.0.1"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{c}"));
+    let v1 = c["versions"]["0.0.1"].as_str().unwrap_or_else(|| panic!("{c}"));
     assert!(has_object(&h, v1), "{c}");
 }
 
@@ -499,21 +464,9 @@ fn fetch_lanes_brings_updates_for_all_lanes() {
 
     restore(&h, &after_first_snap);
     sw(&h, "fetch --lanes");
-    assert_eq!(
-        head_of_lane(&h, "lane-a", "comp1"),
-        second_snap_lane_a,
-        "lane-a was not updated"
-    );
-    assert_eq!(
-        head_of_lane(&h, "lane-b", "comp1"),
-        second_snap_lane_b,
-        "lane-b was not updated"
-    );
-    assert_eq!(
-        head(&h, &format!("{R}/comp1")),
-        second_snap_main,
-        "main was not updated"
-    );
+    assert_eq!(head_of_lane(&h, "lane-a", "comp1"), second_snap_lane_a, "lane-a was not updated");
+    assert_eq!(head_of_lane(&h, "lane-b", "comp1"), second_snap_lane_b, "lane-b was not updated");
+    assert_eq!(head(&h, &format!("{R}/comp1")), second_snap_main, "main was not updated");
 }
 
 // ------------------------------------------------------------------------------------------------------------------

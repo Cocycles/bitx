@@ -50,10 +50,7 @@ pub fn blocks(text: &str) -> Result<Vec<Block>> {
             i += 1;
             continue;
         }
-        let Some(close) = (i + 1..lines.len())
-            .find(|&j| is_end(lines[j]) || is_start(lines[j]))
-            .filter(|&j| is_end(lines[j]))
-        else {
+        let Some(close) = (i + 1..lines.len()).find(|&j| is_end(lines[j]) || is_start(lines[j])).filter(|&j| is_end(lines[j])) else {
             bail!("line {}: a `# >>> bitx ci` marker without its `# <<< bitx ci`: restore the end marker (or delete the block) and rerun", i + 1)
         };
         let indent = lines[i].len() - lines[i].trim_start().len();
@@ -61,24 +58,12 @@ pub fn blocks(text: &str) -> Result<Vec<Block>> {
         let (version, recorded) = match marker.strip_prefix(START) {
             Some(rest) => {
                 let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                (
-                    digits.parse().unwrap_or(0),
-                    rest.split_once(" sha1:").map(|(_, h)| h.trim().to_string()),
-                )
+                (digits.parse().unwrap_or(0), rest.split_once(" sha1:").map(|(_, h)| h.trim().to_string()))
             }
             None => (0, None),
         };
-        let body: String = lines[i + 1..close]
-            .iter()
-            .map(|l| format!("{}\n", dedent(l, indent)))
-            .collect();
-        out.push(Block {
-            start: i,
-            end: close + 1,
-            indent,
-            version,
-            edited: recorded.as_deref() != Some(hash(&body).as_str()),
-        });
+        let body: String = lines[i + 1..close].iter().map(|l| format!("{}\n", dedent(l, indent))).collect();
+        out.push(Block { start: i, end: close + 1, indent, version, edited: recorded.as_deref() != Some(hash(&body).as_str()) });
         i = close + 1;
     }
     Ok(out)
@@ -155,10 +140,7 @@ pub fn apply(stripped: &Stripped, inserts: &[Insert], nl: &str) -> String {
     let mut used = vec![false; stripped.removed.len()];
     let mut placed: Vec<(usize, usize)> = Vec::new();
     for (k, ins) in inserts.iter().enumerate() {
-        let old =
-            stripped.removed.iter().enumerate().find(|(i, (at, b))| {
-                !used[*i] && b.indent == ins.indent && ins.within.contains(at)
-            });
+        let old = stripped.removed.iter().enumerate().find(|(i, (at, b))| !used[*i] && b.indent == ins.indent && ins.within.contains(at));
         let at = match old {
             Some((i, (at, _))) => {
                 used[i] = true;
@@ -190,65 +172,28 @@ mod tests {
     #[test]
     fn a_block_round_trips_and_tells_edits() {
         let block = render("job:\n  script: x\n\n  more: y\n", 2, "\n");
-        assert!(
-            block.starts_with("  # >>> bitx ci (managed, template v7) sha1:")
-                && block.ends_with("  # <<< bitx ci\n"),
-            "{block}"
-        );
-        assert!(
-            block.contains("\n\n    more: y\n"),
-            "blank lines stay blank: {block}"
-        );
+        assert!(block.starts_with("  # >>> bitx ci (managed, template v7) sha1:") && block.ends_with("  # <<< bitx ci\n"), "{block}");
+        assert!(block.contains("\n\n    more: y\n"), "blank lines stay blank: {block}");
         let text = format!("a:\n{block}b: 1\n");
         let found = blocks(&text).unwrap();
         assert_eq!(found.len(), 1);
-        assert!(
-            !found[0].edited
-                && found[0].version == TEMPLATE_VERSION
-                && found[0].indent == 2
-                && found[0].start == 1,
-            "{found:?}"
-        );
+        assert!(!found[0].edited && found[0].version == TEMPLATE_VERSION && found[0].indent == 2 && found[0].start == 1, "{found:?}");
         let s = strip(&text, &found);
         assert_eq!(s.text, "a:\nb: 1\n");
         assert_eq!(s.removed[0].0, 1);
         // put back where it was, even though planned elsewhere
-        let ins = Insert {
-            at: 2,
-            indent: 2,
-            within: 1..=1,
-            content: "job:\n  script: x\n\n  more: y\n".into(),
-        };
+        let ins = Insert { at: 2, indent: 2, within: 1..=1, content: "job:\n  script: x\n\n  more: y\n".into() };
         assert_eq!(apply(&s, &[ins], "\n"), text);
         let edited = text.replace("script: x", "script: z");
         assert!(blocks(&edited).unwrap()[0].edited);
-        assert!(blocks("# >>> bitx ci (managed, template v1)\nx: 1\n")
-            .unwrap_err()
-            .to_string()
-            .contains("without its"));
+        assert!(blocks("# >>> bitx ci (managed, template v1)\nx: 1\n").unwrap_err().to_string().contains("without its"));
     }
 
     #[test]
     fn crlf_files_keep_their_line_endings() {
-        let s = Stripped {
-            text: "a: 1\r\nb: 2".into(),
-            removed: vec![],
-        };
-        let out = apply(
-            &s,
-            &[Insert {
-                at: 2,
-                indent: 0,
-                within: 0..=2,
-                content: "c: 3\n".into(),
-            }],
-            "\r\n",
-        );
-        assert!(
-            out.starts_with("a: 1\r\nb: 2\r\n# >>> bitx ci")
-                && out.ends_with("c: 3\r\n# <<< bitx ci\r\n"),
-            "{out:?}"
-        );
+        let s = Stripped { text: "a: 1\r\nb: 2".into(), removed: vec![] };
+        let out = apply(&s, &[Insert { at: 2, indent: 0, within: 0..=2, content: "c: 3\n".into() }], "\r\n");
+        assert!(out.starts_with("a: 1\r\nb: 2\r\n# >>> bitx ci") && out.ends_with("c: 3\r\n# <<< bitx ci\r\n"), "{out:?}");
         assert!(!blocks(&out).unwrap()[0].edited);
     }
 }

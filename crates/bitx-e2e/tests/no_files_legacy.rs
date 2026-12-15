@@ -25,10 +25,7 @@ fn setup() -> Helper {
 
 fn assert_invalid(h: &Helper, error_name: &str) {
     let status = h.status();
-    let invalid = status["invalidComponents"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let invalid = status["invalidComponents"].as_array().cloned().unwrap_or_default();
     assert_eq!(invalid.len(), 1, "{status}");
     assert_eq!(invalid[0]["error"]["name"], error_name, "{status}");
 }

@@ -43,10 +43,7 @@ fn in_scope(h: &Helper, id: &str) -> bool {
 /// The model's `versions` keys.
 fn versions(h: &Helper, id: &str) -> Vec<String> {
     let c = cat(h, id);
-    c["versions"]
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default()
+    c["versions"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
 }
 
 /// Ids in a `status --json` section (entries are ids or `{id}` objects; versions stripped).
@@ -56,11 +53,7 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| {
-            e.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
-        })
+        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -90,10 +83,7 @@ fn is_deprecated(h: &Helper, id: &str) -> bool {
 
 /// `populateComponents(1, rewire, suffix)`: comp1 with `'comp1<suffix>'`.
 fn populate1(h: &Helper, suffix: &str) {
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = () => 'comp1{suffix}';"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{suffix}';"));
     if h.bitmap().get("comp1").is_none() {
         h.bit("add comp1");
     }
@@ -115,11 +105,7 @@ fn single_tagged() -> Helper {
 fn single_with_one_version_deletes_the_component_from_the_model() {
     let h = single_tagged();
     h.bit("reset bar/foo --head");
-    assert!(
-        !in_scope(&h, "bar/foo"),
-        "{}",
-        h.bit("cat-component bar/foo")
-    );
+    assert!(!in_scope(&h, "bar/foo"), "{}", h.bit("cat-component bar/foo"));
 }
 
 /// bit reset command › untag single component › with multiple versions when specifying the version › should delete
@@ -135,11 +121,7 @@ fn single_with_multiple_versions_head_deletes_only_the_head_tag() {
     assert!(has(&v, "0.0.1"), "{v:?}");
     let show = h.json("show bar/foo");
     assert!(show.to_string().contains("bar/foo"), "{show}");
-    assert!(
-        has(&section(&h, "stagedComponents"), &format!("{R}/bar/foo")),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "stagedComponents"), &format!("{R}/bar/foo")), "{}", h.status());
 }
 
 /// bit reset command › untag single component › with multiple versions when specifying the version › should delete
@@ -150,10 +132,7 @@ fn single_with_multiple_versions_head_deletes_the_version_from_state() {
     h.bit("tag bar/foo --unmodified");
     h.bit("reset bar/foo --head");
     let c = cat(&h, "bar/foo");
-    let state = c["state"]["versions"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let state = c["state"]["versions"].as_object().cloned().unwrap_or_default();
     assert!(!state.contains_key("0.0.2"), "{c}");
     assert!(state.contains_key("0.0.1"), "{c}");
 }
@@ -166,11 +145,7 @@ fn single_with_multiple_local_versions_deletes_the_component_from_the_model() {
     h.bit("tag bar/foo --unmodified");
     assert!(has(&versions(&h, "bar/foo"), "0.0.2"));
     h.bit("reset bar/foo");
-    assert!(
-        !in_scope(&h, "bar/foo"),
-        "{}",
-        h.bit("cat-component bar/foo")
-    );
+    assert!(!in_scope(&h, "bar/foo"), "{}", h.bit("cat-component bar/foo"));
 }
 
 /// bit reset command › untag single component › when some versions are exported, some are local › untagging without
@@ -221,11 +196,7 @@ fn all_without_version_resets_only_the_local_components() {
     let h = three_tagged_one_exported();
     h.bit("reset --silent");
     let new = section(&h, "newComponents");
-    assert!(
-        has(&new, &format!("{R}/bar/foo")) && has(&new, &format!("{R}/bar/foo2")),
-        "{}",
-        h.status()
-    );
+    assert!(has(&new, &format!("{R}/bar/foo")) && has(&new, &format!("{R}/bar/foo2")), "{}", h.status());
     assert!(section(&h, "stagedComponents").is_empty(), "{}", h.status());
     assert_eq!(h.bitmap()["bar/foo3"]["version"], "0.0.1", "{}", h.bitmap());
 }
@@ -236,16 +207,8 @@ fn all_without_version_resets_only_the_local_components() {
 fn all_without_version_removes_only_local_components_from_the_model() {
     let h = three_tagged_one_exported();
     h.bit("reset --silent");
-    assert!(
-        !in_scope(&h, "bar/foo"),
-        "{}",
-        h.bit("cat-component bar/foo")
-    );
-    assert!(
-        !in_scope(&h, "bar/foo2"),
-        "{}",
-        h.bit("cat-component bar/foo2")
-    );
+    assert!(!in_scope(&h, "bar/foo"), "{}", h.bit("cat-component bar/foo"));
+    assert!(!in_scope(&h, "bar/foo2"), "{}", h.bit("cat-component bar/foo2"));
     assert!(has(&versions(&h, "bar/foo3"), "0.0.1"));
 }
 
@@ -288,14 +251,7 @@ fn dependency_without_force_fails() {
     let h = with_dependencies();
     h.fails("reset utils/is-type");
     assert!(has(&versions(&h, "utils/is-type"), "0.0.1"));
-    assert!(
-        has(
-            &section(&h, "stagedComponents"),
-            &format!("{R}/utils/is-type")
-        ),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "stagedComponents"), &format!("{R}/utils/is-type")), "{}", h.status());
 }
 
 /// bit reset command › components with dependencies › untag only the dependency › with force flag › should untag
@@ -305,19 +261,8 @@ fn dependency_with_force_resets_it() {
     let h = with_dependencies();
     let _ = h.run("reset utils/is-type");
     h.bit("reset utils/is-type --force");
-    assert!(
-        has(&section(&h, "newComponents"), &format!("{R}/utils/is-type")),
-        "{}",
-        h.status()
-    );
-    assert!(
-        !has(
-            &section(&h, "stagedComponents"),
-            &format!("{R}/utils/is-type")
-        ),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "newComponents"), &format!("{R}/utils/is-type")), "{}", h.status());
+    assert!(!has(&section(&h, "stagedComponents"), &format!("{R}/utils/is-type")), "{}", h.status());
 }
 
 /// bit reset command › components with dependencies › untag only the dependency › after exporting the component and
@@ -337,16 +282,8 @@ fn dependency_after_export_and_tag_fails() {
 fn dependencies_reset_all_removes_every_component() {
     let h = with_dependencies();
     h.bit("reset --silent");
-    assert!(
-        !in_scope(&h, "utils/is-type"),
-        "{}",
-        h.bit("cat-component utils/is-type")
-    );
-    assert!(
-        !in_scope(&h, "utils/is-string"),
-        "{}",
-        h.bit("cat-component utils/is-string")
-    );
+    assert!(!in_scope(&h, "utils/is-type"), "{}", h.bit("cat-component utils/is-type"));
+    assert!(!in_scope(&h, "utils/is-string"), "{}", h.bit("cat-component utils/is-string"));
 }
 
 /// bit reset command › components with dependencies › untag only the dependent › should untag successfully the
@@ -355,23 +292,9 @@ fn dependencies_reset_all_removes_every_component() {
 fn dependent_reset_leaves_the_dependency() {
     let h = with_dependencies();
     h.bit("reset utils/is-string");
-    assert!(
-        has(
-            &section(&h, "newComponents"),
-            &format!("{R}/utils/is-string")
-        ),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "newComponents"), &format!("{R}/utils/is-string")), "{}", h.status());
     assert!(has(&versions(&h, "utils/is-type"), "0.0.1"));
-    assert!(
-        has(
-            &section(&h, "stagedComponents"),
-            &format!("{R}/utils/is-type")
-        ),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "stagedComponents"), &format!("{R}/utils/is-type")), "{}", h.status());
 }
 
 /// Both exported; a new workspace imports utils/is-string into components/utils/is-string.
@@ -379,9 +302,7 @@ fn imported_is_string() -> (Helper, Helper) {
     let a = with_dependencies();
     a.bit("export");
     let b = a.another_workspace("ws2", R);
-    b.bit(&format!(
-        "import {R}/utils/is-string --path components/utils/is-string -x"
-    ));
+    b.bit(&format!("import {R}/utils/is-string --path components/utils/is-string -x"));
     (a, b)
 }
 
@@ -396,12 +317,7 @@ fn imported_tag_then_reset_by_name() {
     let v = versions(&b, &format!("{R}/utils/is-string"));
     assert!(!has(&v, "0.0.2") && has(&v, "0.0.1"), "{v:?}");
     assert!(section(&b, "stagedComponents").is_empty(), "{}", b.status());
-    assert_eq!(
-        b.bitmap()["utils/is-string"]["version"],
-        "0.0.1",
-        "{}",
-        b.bitmap()
-    );
+    assert_eq!(b.bitmap()["utils/is-string"]["version"], "0.0.1", "{}", b.bitmap());
 }
 
 /// bit reset command › components with dependencies › after import and tagging › modify, tag and then untag all ›
@@ -414,14 +330,7 @@ fn imported_modify_tag_reset_all_is_modified() {
     b.write(p, &format!("{content}\n// modified"));
     b.bit(r#"tag --ignore-issues "*""#);
     b.bit("reset --silent");
-    assert!(
-        has(
-            &section(&b, "modifiedComponents"),
-            &format!("{R}/utils/is-string")
-        ),
-        "{}",
-        b.status()
-    );
+    assert!(has(&section(&b, "modifiedComponents"), &format!("{R}/utils/is-string")), "{}", b.status());
 }
 
 // ---------------------------------------------------------------- components with config in the .bitmap file
@@ -454,10 +363,7 @@ fn export_after_reset_empties_the_staged_config() {
     h.bit("tag --unmodified");
     h.bit("export");
     let p = h.path(".bit/staged-config/main.json");
-    let staged: Value = serde_json::from_str(
-        &fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
-    )
-    .unwrap();
+    let staged: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap();
     assert_eq!(staged.as_array().map(|a| a.len()), Some(0), "{staged}");
 }
 
@@ -473,10 +379,7 @@ fn env_unchanged_between_snaps_is_restored() {
     h.bit("snap");
     h.bit("snap --unmodified");
     h.bit("reset --silent");
-    assert_eq!(
-        aspect(&h, "comp1", ENVS)["config"]["env"],
-        "teambit.react/react"
-    );
+    assert_eq!(aspect(&h, "comp1", ENVS)["config"]["env"], "teambit.react/react");
 }
 
 /// bit reset command › components with env config after multiple snaps › when env is changed between snaps › bit
@@ -490,10 +393,7 @@ fn env_changed_between_snaps_keeps_the_latest() {
     h.bit("envs set comp1 teambit.harmony/node");
     h.bit("snap");
     h.bit("reset --silent");
-    assert_eq!(
-        aspect(&h, "comp1", ENVS)["config"]["env"],
-        "teambit.harmony/node"
-    );
+    assert_eq!(aspect(&h, "comp1", ENVS)["config"]["env"], "teambit.harmony/node");
 }
 
 /// bit reset command › components with env config after multiple snaps › when a different config (deps) is changed
@@ -507,10 +407,7 @@ fn deps_changed_between_snaps_env_is_restored() {
     h.bit("deps set comp1 lodash@4.17.21");
     h.bit("snap");
     h.bit("reset --silent");
-    assert_eq!(
-        aspect(&h, "comp1", ENVS)["config"]["env"],
-        "teambit.react/react"
-    );
+    assert_eq!(aspect(&h, "comp1", ENVS)["config"]["env"], "teambit.react/react");
 }
 
 // ---------------------------------------------------------------- detached head
@@ -531,18 +428,10 @@ fn detached_head_reset() {
     h.bit("checkout 0.0.2 comp1 -x");
     h.bit("snap comp1 --unmodified --detach-head");
     let c = cat(&h, "comp1");
-    assert!(
-        c.get("detachedHeads")
-            .is_some_and(|d| !d["current"].is_null()),
-        "intermediate step: {c}"
-    );
+    assert!(c.get("detachedHeads").is_some_and(|d| !d["current"].is_null()), "intermediate step: {c}");
     h.bit("reset --silent");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
-    assert!(
-        section(&h, "modifiedComponents").is_empty(),
-        "{}",
-        h.status()
-    );
+    assert!(section(&h, "modifiedComponents").is_empty(), "{}", h.status());
     let c = cat(&h, "comp1");
     assert!(c.get("detachedHeads").is_none(), "{c}");
 }
@@ -557,29 +446,13 @@ fn never_exported_resets_only_the_never_exported_components() {
     h.bit("tag bar/foo3 --unmodified");
     h.bit("reset --never-exported");
     let new = section(&h, "newComponents");
-    assert!(
-        has(&new, &format!("{R}/bar/foo")) && has(&new, &format!("{R}/bar/foo2")),
-        "{}",
-        h.status()
-    );
+    assert!(has(&new, &format!("{R}/bar/foo")) && has(&new, &format!("{R}/bar/foo2")), "{}", h.status());
     assert_eq!(h.bitmap()["bar/foo"]["version"], "", "{}", h.bitmap());
-    assert!(
-        !in_scope(&h, "bar/foo"),
-        "{}",
-        h.bit("cat-component bar/foo")
-    );
-    assert!(
-        !in_scope(&h, "bar/foo2"),
-        "{}",
-        h.bit("cat-component bar/foo2")
-    );
+    assert!(!in_scope(&h, "bar/foo"), "{}", h.bit("cat-component bar/foo"));
+    assert!(!in_scope(&h, "bar/foo2"), "{}", h.bit("cat-component bar/foo2"));
     // the exported one is untouched: still staged with its local 0.0.2
     assert_eq!(h.bitmap()["bar/foo3"]["version"], "0.0.2", "{}", h.bitmap());
-    assert!(
-        has(&section(&h, "stagedComponents"), &format!("{R}/bar/foo3")),
-        "{}",
-        h.status()
-    );
+    assert!(has(&section(&h, "stagedComponents"), &format!("{R}/bar/foo3")), "{}", h.status());
     assert!(has(&versions(&h, "bar/foo3"), "0.0.2"));
 }
 
@@ -595,9 +468,5 @@ fn never_exported_with_nothing_to_reset_and_with_a_pattern() {
     assert!(in_scope(&h, "bar/foo"));
     // the legacy short flags: -a (--all, deprecated), -f, -s
     h.bit("reset -a -f -s");
-    assert!(
-        !in_scope(&h, "bar/foo"),
-        "{}",
-        h.bit("cat-component bar/foo")
-    );
+    assert!(!in_scope(&h, "bar/foo"), "{}", h.bit("cat-component bar/foo"));
 }

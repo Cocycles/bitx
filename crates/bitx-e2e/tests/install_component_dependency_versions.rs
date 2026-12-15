@@ -15,11 +15,7 @@ const PKG: &str = "@remote-scope/comp3";
 /// The version of `PKG` that Node resolves from `dir` (its own node_modules first, then the workspace's).
 fn resolved_from(h: &Helper, dir: &str) -> String {
     let own = format!("{dir}/node_modules/{PKG}/package.json");
-    let file = if h.path(&own).exists() {
-        own
-    } else {
-        format!("node_modules/{PKG}/package.json")
-    };
+    let file = if h.path(&own).exists() { own } else { format!("node_modules/{PKG}/package.json") };
     let pj: Value = serde_json::from_str(&h.read(&file)).unwrap();
     pj["version"].as_str().unwrap_or_default().to_string()
 }
@@ -28,14 +24,8 @@ fn resolved_from(h: &Helper, dir: &str) -> String {
 /// comp1 and comp2 (comp3 stays a package).
 fn two_versions_ws() -> (Helper, Helper) {
     let h = Helper::with_remote(R);
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = require('{PKG}');\n"),
-    );
-    h.write(
-        "comp2/index.js",
-        &format!("module.exports = require('{PKG}');\n"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = require('{PKG}');\n"));
+    h.write("comp2/index.js", &format!("module.exports = require('{PKG}');\n"));
     h.write("comp3/index.js", "module.exports = () => 'comp3';\n");
     for c in ["comp1", "comp2", "comp3"] {
         h.bit(&format!("add {c}"));

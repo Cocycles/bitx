@@ -22,15 +22,10 @@ fn replace_in_objects(h: &Helper, from: &str, to: &str) -> usize {
     for dir in fs::read_dir(h.path(".bit/objects")).unwrap().flatten() {
         for f in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
             let mut plain = Vec::new();
-            if flate2::read::ZlibDecoder::new(fs::File::open(f.path()).unwrap())
-                .read_to_end(&mut plain)
-                .is_err()
-            {
+            if flate2::read::ZlibDecoder::new(fs::File::open(f.path()).unwrap()).read_to_end(&mut plain).is_err() {
                 continue;
             }
-            let Some(nul) = plain.iter().position(|b| *b == 0) else {
-                continue;
-            };
+            let Some(nul) = plain.iter().position(|b| *b == 0) else { continue };
             let body = String::from_utf8_lossy(&plain[nul + 1..]).to_string();
             if !body.contains(from) {
                 continue;
@@ -59,24 +54,13 @@ fn tagged_with_a_foreign_graph_integrity() -> (Helper, String) {
     for (name, version) in [("@types/jest", "26.0.20"), ("@types/node", "22.10.5")] {
         reg.publish(&h, &Package::new(name, version));
     }
-    let published = reg.packument(PKG).unwrap()["versions"]["1.0.0"]["dist"]["integrity"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let published = reg.packument(PKG).unwrap()["versions"]["1.0.0"]["dist"]["integrity"].as_str().unwrap().to_string();
     h.keep(reg);
-    h.write(
-        "comp1/index.js",
-        &format!("module.exports = require('{PKG}');\n"),
-    );
+    h.write("comp1/index.js", &format!("module.exports = require('{PKG}');\n"));
     h.bit("add comp1");
-    h.bit(&format!(
-        "install {PKG} @types/jest@26.0.20 @types/node@22.10.5"
-    ));
+    h.bit(&format!("install {PKG} @types/jest@26.0.20 @types/node@22.10.5"));
     h.bit("tag -m first");
-    assert!(
-        replace_in_objects(&h, &published, BOGUS) >= 1,
-        "no stored graph records {PKG}'s integrity"
-    );
+    assert!(replace_in_objects(&h, &published, BOGUS) >= 1, "no stored graph records {PKG}'s integrity");
     fs::remove_dir_all(h.path("node_modules")).unwrap();
     (h, published)
 }
@@ -86,23 +70,13 @@ fn a_graph_integrity_the_registry_does_not_serve_is_replaced_by_the_registrys() 
     let (h, published) = tagged_with_a_foreign_graph_integrity();
     let _ = fs::remove_file(h.path("bit.lock"));
     let out = h.bit("install");
-    assert!(
-        out.contains("accepted the registry's integrity for 1 package"),
-        "{out}"
-    );
+    assert!(out.contains("accepted the registry's integrity for 1 package"), "{out}");
     assert!(out.contains(&format!("{PKG}@1.0.0")), "{out}");
     assert!(h.path(&format!("node_modules/{PKG}/package.json")).exists());
     // recorded in bit.lock: the next install has nothing to accept
-    assert!(
-        h.read("bit.lock").contains(&published),
-        "{}",
-        h.read("bit.lock")
-    );
+    assert!(h.read("bit.lock").contains(&published), "{}", h.read("bit.lock"));
     let again = h.bit("install");
-    assert!(
-        !again.contains("accepted the registry's integrity"),
-        "{again}"
-    );
+    assert!(!again.contains("accepted the registry's integrity"), "{again}");
 }
 
 #[test]
@@ -115,8 +89,5 @@ fn a_bit_lock_integrity_the_registry_does_not_serve_still_needs_the_flag() {
     let out = h.fails("install");
     assert!(out.contains("--accept-registry-integrity"), "{out}");
     let out = h.bit("install --accept-registry-integrity");
-    assert!(
-        out.contains("accepted the registry's integrity for 1 package"),
-        "{out}"
-    );
+    assert!(out.contains("accepted the registry's integrity for 1 package"), "{out}");
 }

@@ -16,12 +16,7 @@ fn git(h: &Helper, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -43,10 +38,7 @@ fn a_fresh_clone_counts_the_dependents_its_files_import() {
     // the clone's local scope has none of the objects
     std::fs::remove_dir_all(h.ws.join(".bit")).unwrap();
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline"));
-    assert!(
-        out.contains("1 component uses it") && !out.contains("nothing outside these changes uses"),
-        "{out}"
-    );
+    assert!(out.contains("1 component uses it") && !out.contains("nothing outside these changes uses"), "{out}");
     assert!(out.contains("comp1"), "{out}");
 }
 
@@ -68,25 +60,10 @@ fn a_pending_components_file_dependencies_stay_out_of_status() {
     let st = common::strip_ansi(&h.run("status").out);
     assert!(!st.to_lowercase().contains("circular"), "{st}");
     let json = h.json("status");
-    assert!(
-        json["circularDependencies"]
-            .as_array()
-            .is_some_and(|a| a.is_empty())
-            && !json.to_string().contains("CircularDependencies"),
-        "{json}"
-    );
-    assert_eq!(
-        json["importPendingComponents"].as_array().map(|a| a.len()),
-        Some(2),
-        "{json}"
-    );
+    assert!(json["circularDependencies"].as_array().is_some_and(|a| a.is_empty()) && !json.to_string().contains("CircularDependencies"), "{json}");
+    assert_eq!(json["importPendingComponents"].as_array().map(|a| a.len()), Some(2), "{json}");
     // impact still counts comp1 as using comp2
     let out = common::strip_ansi(&h.bit("impact mixed-scope/comp2 --offline"));
     assert!(out.contains("comp1"), "{out}");
-    assert!(
-        json["autoTagPendingComponents"]
-            .as_array()
-            .is_none_or(|a| a.is_empty()),
-        "{json}"
-    );
+    assert!(json["autoTagPendingComponents"].as_array().is_none_or(|a| a.is_empty()), "{json}");
 }

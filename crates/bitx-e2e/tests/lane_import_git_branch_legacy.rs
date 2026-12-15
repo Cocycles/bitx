@@ -24,23 +24,11 @@ const LANE: &str = "my-test-lane";
 fn git(dir: &Path, args: &str) -> String {
     let out = Command::new("git")
         .current_dir(dir)
-        .args([
-            "-c",
-            "user.name=tester",
-            "-c",
-            "user.email=tester@example.com",
-            "-c",
-            "init.defaultBranch=master",
-        ])
+        .args(["-c", "user.name=tester", "-c", "user.email=tester@example.com", "-c", "init.defaultBranch=master"])
         .args(args.split_whitespace())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args}: {}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git {args}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
@@ -71,10 +59,7 @@ fn import_with_branch_checks_out_a_git_branch_named_after_the_lane() {
     let b = fresh(&h, "ws2");
     git(&b.ws, "init");
     sw(&b, &format!("lane import {R}/{LANE} --branch"));
-    assert_eq!(
-        git(&b.ws, "branch --show-current").trim(),
-        format!("{R}/{LANE}")
-    );
+    assert_eq!(git(&b.ws, "branch --show-current").trim(), format!("{R}/{LANE}"));
 }
 
 fn with_existing_branch(h: &Helper) -> (Helper, String) {
@@ -95,12 +80,7 @@ fn import_with_existing_branch_warns() {
     let h = exported_lane();
     let (_b, out) = with_existing_branch(&h);
     assert!(out.contains("Failed to create git branch"), "{out}");
-    assert!(
-        out.contains(&format!(
-            "fatal: a branch named '{R}/{LANE}' already exists"
-        )),
-        "{out}"
-    );
+    assert!(out.contains(&format!("fatal: a branch named '{R}/{LANE}' already exists")), "{out}");
 }
 
 /// … › when the git branch already exists › should still import the lane successfully
@@ -132,10 +112,7 @@ fn git_checkout_main_after_lane_import_switches_to_main() {
     let backup = snapshot(&h, "backup");
 
     h.bit(&format!("lane create {LANE}"));
-    h.write(
-        "comp1/index.js",
-        &format!("{}\n console.log(1)", h.read("comp1/index.js")),
-    );
+    h.write("comp1/index.js", &format!("{}\n console.log(1)", h.read("comp1/index.js")));
     h.bit("snap -m s1");
     h.bit("export");
 

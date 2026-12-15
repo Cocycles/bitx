@@ -35,28 +35,13 @@ pub fn diff(opts: DiffOptions, f: Flags) -> Result<()> {
     // components asked for by name (or compared with their parents) that have no changes are reported as such
     // (legacy: hasDiff false, "no diff for")
     let explicit = !opts.patterns.is_empty() || opts.parent;
-    let (diffs, unchanged): (Vec<ComponentDiff>, Vec<ComponentDiff>) =
-        all.into_iter().partition(|d| d.has_diff());
+    let (diffs, unchanged): (Vec<ComponentDiff>, Vec<ComponentDiff>) = all.into_iter().partition(|d| d.has_diff());
     let unchanged: Vec<ComponentDiff> = if explicit { unchanged } else { Vec::new() };
     if f.json {
         let bitmap = ws.bitmap()?;
-        let version_of = |d: &ComponentDiff| {
-            bitmap
-                .entries
-                .iter()
-                .find(|e| e.id() == d.id)
-                .map(|e| e.version().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let mut out: Vec<Value> = diffs
-            .iter()
-            .map(|d| to_json(d, &f, version_of(d).as_deref()))
-            .collect();
-        out.extend(
-            unchanged
-                .iter()
-                .map(|d| serde_json::json!({ "id": d.id.to_string(), "hasDiff": false })),
-        );
+        let version_of = |d: &ComponentDiff| bitmap.entries.iter().find(|e| e.id() == d.id).map(|e| e.version().to_string()).filter(|v| !v.is_empty());
+        let mut out: Vec<Value> = diffs.iter().map(|d| to_json(d, &f, version_of(d).as_deref())).collect();
+        out.extend(unchanged.iter().map(|d| serde_json::json!({ "id": d.id.to_string(), "hasDiff": false })));
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -84,15 +69,7 @@ pub fn diff(opts: DiffOptions, f: Flags) -> Result<()> {
         let files: usize = diffs.iter().map(|d| d.files.len()).sum();
         let added: usize = diffs.iter().flat_map(|d| &d.files).map(|x| x.added).sum();
         let removed: usize = diffs.iter().flat_map(|d| &d.files).map(|x| x.removed).sum();
-        let _ = writeln!(
-            out,
-            "\n {}",
-            st.dim(&format!(
-                "{} components · {files} {} changed · +{added} −{removed}",
-                diffs.len(),
-                if files == 1 { "file" } else { "files" }
-            ))
-        );
+        let _ = writeln!(out, "\n {}", st.dim(&format!("{} components · {files} {} changed · +{added} −{removed}", diffs.len(), if files == 1 { "file" } else { "files" })));
     }
     if !unchanged.is_empty() {
         out.push('\n');
@@ -105,42 +82,23 @@ pub fn diff(opts: DiffOptions, f: Flags) -> Result<()> {
 pub(crate) fn render(out: &mut String, st: &Style, d: &ComponentDiff, f: &Flags) {
     let added: usize = d.files.iter().map(|x| x.added).sum();
     let removed: usize = d.files.iter().map(|x| x.removed).sum();
-    let left = format!(
-        " {} {}",
-        st.bold(&d.id.to_string()),
-        st.dim(&format!("{} → {}", short(&d.from), short(&d.to)))
-    );
+    let left = format!(" {} {}", st.bold(&d.id.to_string()), st.dim(&format!("{} → {}", short(&d.from), short(&d.to))));
     let mut parts = Vec::new();
     if !d.files.is_empty() {
-        parts.push(format!(
-            "{} {} · {} {}",
-            d.files.len(),
-            if d.files.len() == 1 { "file" } else { "files" },
-            st.green(&format!("+{added}")),
-            st.red(&format!("−{removed}"))
-        ));
+        parts.push(format!("{} {} · {} {}", d.files.len(), if d.files.len() == 1 { "file" } else { "files" }, st.green(&format!("+{added}")), st.red(&format!("−{removed}"))));
     }
     if d.has_config_diff() {
         parts.push("config".into());
     }
     let right = st.dim(&parts.join(" · "));
-    let pad = st
-        .width
-        .saturating_sub(vlen(&left) + vlen(&right) + 1)
-        .max(2);
+    let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
     let _ = writeln!(out, "{left}{}{right}", " ".repeat(pad));
 
     let show_files = !f.configs_only;
     let show_config = !f.files_only;
     if f.name_only || f.stat {
         let width = d.files.iter().map(|x| x.path.len()).max().unwrap_or(0);
-        let most = d
-            .files
-            .iter()
-            .map(|x| x.added + x.removed)
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let most = d.files.iter().map(|x| x.added + x.removed).max().unwrap_or(1).max(1);
         if show_files {
             for x in &d.files {
                 let mark = match x.status {
@@ -152,35 +110,16 @@ pub(crate) fn render(out: &mut String, st: &Style, d: &ComponentDiff, f: &Flags)
                     // a bar scaled to the most-changed file, like git's --stat
                     let n = x.added + x.removed;
                     let bar = (n * 30).div_ceil(most).min(30);
-                    let plus = if n == 0 {
-                        0
-                    } else {
-                        (bar * x.added).div_ceil(n)
-                    };
-                    let counts = if x.binary {
-                        "binary".to_string()
-                    } else {
-                        format!("+{} −{}", x.added, x.removed)
-                    };
-                    let _ = writeln!(
-                        out,
-                        "   {mark} {:<width$}  {:>9}  {}{}",
-                        x.path,
-                        counts,
-                        st.green(&"+".repeat(plus)),
-                        st.red(&"−".repeat(bar - plus))
-                    );
+                    let plus = if n == 0 { 0 } else { (bar * x.added).div_ceil(n) };
+                    let counts = if x.binary { "binary".to_string() } else { format!("+{} −{}", x.added, x.removed) };
+                    let _ = writeln!(out, "   {mark} {:<width$}  {:>9}  {}{}", x.path, counts, st.green(&"+".repeat(plus)), st.red(&"−".repeat(bar - plus)));
                 } else {
                     let _ = writeln!(out, "   {mark} {}", x.path);
                 }
             }
         }
         if show_config {
-            let mut cats: Vec<String> = d
-                .deps
-                .iter()
-                .map(|(t, c)| format!("{t} ({})", c.len()))
-                .collect();
+            let mut cats: Vec<String> = d.deps.iter().map(|(t, c)| format!("{t} ({})", c.len())).collect();
             if d.env.is_some() {
                 cats.push("env".into());
             }
@@ -202,36 +141,11 @@ pub(crate) fn render(out: &mut String, st: &Style, d: &ComponentDiff, f: &Flags)
                 FileStatus::Modified => (st.yellow("~"), ""),
                 FileStatus::Deleted => (st.red("−"), " deleted"),
             };
-            let counts = if x.binary {
-                "binary".into()
-            } else {
-                format!(
-                    "{} {}",
-                    st.green(&format!("+{}", x.added)),
-                    st.red(&format!("−{}", x.removed))
-                )
-            };
-            let _ = writeln!(
-                out,
-                "\n {mark} {}{}  {counts}",
-                st.bold(&x.path),
-                st.dim(note)
-            );
+            let counts = if x.binary { "binary".into() } else { format!("{} {}", st.green(&format!("+{}", x.added)), st.red(&format!("−{}", x.removed))) };
+            let _ = writeln!(out, "\n {mark} {}{}  {counts}", st.bold(&x.path), st.dim(note));
             for h in &x.hunks {
-                let ctx = h
-                    .context
-                    .as_deref()
-                    .map(|c| format!(" {c}"))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "   {}{}",
-                    st.cyan(&format!(
-                        "@@ -{},{} +{},{} @@",
-                        h.old_start, h.old_len, h.new_start, h.new_len
-                    )),
-                    st.dim(&ctx)
-                );
+                let ctx = h.context.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+                let _ = writeln!(out, "   {}{}", st.cyan(&format!("@@ -{},{} +{},{} @@", h.old_start, h.old_len, h.new_start, h.new_len)), st.dim(&ctx));
                 for (k, l) in &h.lines {
                     let line = match k {
                         '+' => st.green(&format!("+{l}")),
@@ -250,46 +164,19 @@ pub(crate) fn render(out: &mut String, st: &Style, d: &ComponentDiff, f: &Flags)
             for (i, (name, a, b)) in changes.iter().enumerate() {
                 let t = if i == 0 { *title } else { "" };
                 let line = match (a, b) {
-                    (None, Some(b)) => st.green(&format!(
-                        "+ {name} {}",
-                        if b.is_empty() {
-                            "(new in the workspace)"
-                        } else {
-                            b
-                        }
-                    )),
+                    (None, Some(b)) => st.green(&format!("+ {name} {}", if b.is_empty() { "(new in the workspace)" } else { b })),
                     (Some(a), None) => st.red(&format!("− {name} {a}")),
-                    (Some(a), Some(b)) => format!(
-                        "{} {name} {}",
-                        st.yellow("~"),
-                        st.dim(&format!("{} → {}", short_ver(a), short_ver(b)))
-                    ),
+                    (Some(a), Some(b)) => format!("{} {name} {}", st.yellow("~"), st.dim(&format!("{} → {}", short_ver(a), short_ver(b)))),
                     (None, None) => continue,
                 };
                 let _ = writeln!(out, "   {} {line}", label(t));
             }
         }
         if let Some((a, b)) = &d.env {
-            let _ = writeln!(
-                out,
-                "   {} {} {}",
-                label("env"),
-                st.yellow("~"),
-                st.dim(&format!(
-                    "{} → {}",
-                    a.as_deref().unwrap_or("none"),
-                    b.as_deref().unwrap_or("none")
-                ))
-            );
+            let _ = writeln!(out, "   {} {} {}", label("env"), st.yellow("~"), st.dim(&format!("{} → {}", a.as_deref().unwrap_or("none"), b.as_deref().unwrap_or("none"))));
         }
         if let Some((a, b)) = &d.main_file {
-            let _ = writeln!(
-                out,
-                "   {} {} {}",
-                label("main file"),
-                st.yellow("~"),
-                st.dim(&format!("{a} → {b}"))
-            );
+            let _ = writeln!(out, "   {} {} {}", label("main file"), st.yellow("~"), st.dim(&format!("{a} → {b}")));
         }
         for (aspect, a, b) in &d.configs {
             let _ = writeln!(out, "   {} {}", label("config"), st.bold(aspect));
@@ -311,11 +198,7 @@ fn pretty(v: &Value) -> String {
 
 /// A snap hash → 7 chars; tags and "workspace" as they are.
 fn short(v: &str) -> String {
-    if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-        v[..7].to_string()
-    } else {
-        v.to_string()
-    }
+    if v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit()) { v[..7].to_string() } else { v.to_string() }
 }
 
 fn short_ver(v: &str) -> String {
@@ -328,10 +211,7 @@ pub(crate) fn to_json(d: &ComponentDiff, f: &Flags, workspace_version: Option<&s
     // the workspace's own changes, "<version> original" / "<version> modified"
     let (lf, rt) = match (d.to.as_str(), workspace_version) {
         ("workspace", Some(v)) if v != d.from => (d.from.clone(), v.to_string()),
-        ("workspace", _) => (
-            format!("{} original", d.from),
-            format!("{} modified", d.from),
-        ),
+        ("workspace", _) => (format!("{} original", d.from), format!("{} modified", d.from)),
         _ => (d.from.clone(), d.to.clone()),
     };
     let files: Vec<Value> = if f.configs_only {
@@ -408,16 +288,9 @@ pub(crate) fn to_json(d: &ComponentDiff, f: &Flags, workspace_version: Option<&s
             fields.push(json!({ "fieldName": "extensions", "diffOutput": out }));
         }
         for (aspect, a, b) in &d.configs {
-            let mut text =
-                format!("--- {aspect} configuration ({lf})\n+++ {aspect} configuration ({rt})\n");
-            text.extend(
-                bit_core::diff::line_diff(&pretty(a), &pretty(b))
-                    .iter()
-                    .map(|(k, l)| format!("{k}{l}\n")),
-            );
-            fields.push(
-                json!({ "fieldName": format!("{aspect} configuration"), "diffOutput": text }),
-            );
+            let mut text = format!("--- {aspect} configuration ({lf})\n+++ {aspect} configuration ({rt})\n");
+            text.extend(bit_core::diff::line_diff(&pretty(a), &pretty(b)).iter().map(|(k, l)| format!("{k}{l}\n")));
+            fields.push(json!({ "fieldName": format!("{aspect} configuration"), "diffOutput": text }));
         }
     }
     let mut v = json!({ "id": d.id.to_string(), "hasDiff": d.has_diff(), "filesDiff": files });
@@ -429,28 +302,18 @@ pub(crate) fn to_json(d: &ComponentDiff, f: &Flags, workspace_version: Option<&s
 
 /// Through the pager when it's a terminal and the output is longer than it.
 pub(crate) fn page(out: &str, no_pager: bool) {
-    let rows: usize = std::env::var("LINES")
-        .ok()
-        .and_then(|l| l.parse().ok())
-        .or_else(terminal_rows)
-        .unwrap_or(40);
+    let rows: usize = std::env::var("LINES").ok().and_then(|l| l.parse().ok()).or_else(terminal_rows).unwrap_or(40);
     if no_pager || !std::io::stdout().is_terminal() || out.lines().count() < rows {
         print!("{out}");
         return;
     }
-    let pager = std::env::var("BITX_PAGER")
-        .or_else(|_| std::env::var("PAGER"))
-        .unwrap_or_else(|_| "less -FRX".into());
+    let pager = std::env::var("BITX_PAGER").or_else(|_| std::env::var("PAGER")).unwrap_or_else(|_| "less -FRX".into());
     let mut parts = pager.split_whitespace();
     let Some(cmd) = parts.next() else {
         print!("{out}");
         return;
     };
-    match std::process::Command::new(cmd)
-        .args(parts)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
+    match std::process::Command::new(cmd).args(parts).stdin(std::process::Stdio::piped()).spawn() {
         Ok(mut child) => {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(out.as_bytes());

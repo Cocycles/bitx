@@ -31,13 +31,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -46,21 +40,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
 /// Every `node_modules` directory under `dir`.
 fn remove_node_modules(dir: &std::path::Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() && !p.is_symlink() {
@@ -123,10 +109,7 @@ fn new_in_bitmap_tag_goes_to_the_next_version() {
     h.bit("tag bar/foo --unmodified --patch");
     assert_eq!(h.bitmap()["bar/foo"]["version"], "0.0.2", "{}", h.bitmap());
     let c = h.json("cat-component bar/foo");
-    assert!(
-        c["versions"].get("0.0.2").is_some() && c["versions"].get("0.0.1").is_some(),
-        "{c}"
-    );
+    assert!(c["versions"].get("0.0.2").is_some() && c["versions"].get("0.0.1").is_some(), "{c}");
 }
 
 /// components that are not synced between the scope and the consumer › consumer with a new component and scope with
@@ -160,13 +143,7 @@ fn tagged_in_bitmap_empty_scope() -> Helper {
 fn tagged_in_bitmap_status_shows_new() {
     let h = tagged_in_bitmap_empty_scope();
     let new = h.status()["newComponents"].clone();
-    assert!(
-        new.as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i.as_str().is_some_and(|s| s.ends_with("bar/foo"))),
-        "{new}"
-    );
+    assert!(new.as_array().unwrap().iter().any(|i| i.as_str().is_some_and(|s| s.ends_with("bar/foo"))), "{new}");
     let b = h.bitmap();
     assert!(b.get("bar/foo").is_some(), "{b}");
     assert!(b.get("bar/foo@0.0.1").is_none(), "{b}");

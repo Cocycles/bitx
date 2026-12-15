@@ -29,13 +29,7 @@ fn settle() {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success();
+    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -63,10 +57,7 @@ fn sw(h: &Helper, lane: &str) {
 /// `getHead(id)`: the component's head in the local scope (`cat-component`).
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
-        .to_string()
+    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
 }
 
 /// `getHeadOfLane(lane, name)`: the local lane's head of the component `name`.
@@ -76,12 +67,7 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
-                || c["id"]["name"] == name
-        })
+        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {show}"))["head"]
         .as_str()
         .unwrap()
@@ -94,45 +80,24 @@ fn cat(h: &Helper, id: &str) -> Value {
 }
 
 fn parents(v: &Value) -> Vec<String> {
-    v["parents"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no parents: {v}"))
-        .iter()
-        .map(|p| p.as_str().unwrap().to_string())
-        .collect()
+    v["parents"].as_array().unwrap_or_else(|| panic!("no parents: {v}")).iter().map(|p| p.as_str().unwrap().to_string()).collect()
 }
 
 /// `snap.squashed.previousParents || snap.squashed.previousParentsRefs || []`, asserting `squashed` is there.
 fn squashed_previous_parents(v: &Value) -> Vec<String> {
-    let sq = v
-        .get("squashed")
-        .filter(|s| !s.is_null())
-        .unwrap_or_else(|| panic!("no squashed property: {v}"));
-    let list = sq
-        .get("previousParents")
-        .filter(|p| !p.is_null())
-        .or_else(|| sq.get("previousParentsRefs").filter(|p| !p.is_null()));
-    list.and_then(|l| l.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.as_str().map(String::from))
-        .collect()
+    let sq = v.get("squashed").filter(|s| !s.is_null()).unwrap_or_else(|| panic!("no squashed property: {v}"));
+    let list = sq.get("previousParents").filter(|p| !p.is_null()).or_else(|| sq.get("previousParentsRefs").filter(|p| !p.is_null()));
+    list.and_then(|l| l.as_array()).into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()
 }
 
 /// `logParsed(id).map(hash)`.
 fn log_hashes(h: &Helper, id: &str) -> Vec<String> {
-    h.json(&format!("log {id}"))
-        .as_array()
-        .unwrap_or_else(|| panic!("log {id}"))
-        .iter()
-        .map(|e| e["hash"].as_str().unwrap().to_string())
-        .collect()
+    h.json(&format!("log {id}")).as_array().unwrap_or_else(|| panic!("log {id}")).iter().map(|e| e["hash"].as_str().unwrap().to_string()).collect()
 }
 
 /// `catObject(hash, false, scopePath)`: whether the object is in the scope directory `dir`.
 fn has_object_in(h: &Helper, hash: &str, dir: &Path) -> bool {
-    h.run(&format!("cat-object {hash} --scope {}", dir.display()))
-        .ok
+    h.run(&format!("cat-object {hash} --scope {}", dir.display())).ok
 }
 
 /// Add `name` → `dir` to the remotes of the bare scope `scope_dir` (`addRemoteScope(dir, scopePath)`).
@@ -171,9 +136,7 @@ fn lane_create_accepts_fork_lane_new_scope() {
     comp1(&h);
     h.bit("tag");
     h.bit("export");
-    h.bit(&format!(
-        "lane create lane-b --scope {SCOPE_B} --fork-lane-new-scope"
-    ));
+    h.bit(&format!("lane create lane-b --scope {SCOPE_B} --fork-lane-new-scope"));
     assert_eq!(h.json("lane show lane-b")["id"]["scope"], SCOPE_B);
 }
 
@@ -206,17 +169,9 @@ fn single_scope() -> SingleScope {
     h.bit("export");
     restore(&h, &lane_a_ws);
     h.bit("import -x");
-    h.bit(&format!(
-        "lane merge {R}/lane-b --squash --auto-merge-resolve theirs -x"
-    ));
+    h.bit(&format!("lane merge {R}/lane-b --squash --auto-merge-resolve theirs -x"));
     let merge_snap = head_of_lane(&h, "lane-a", "comp1");
-    SingleScope {
-        h,
-        common_ancestor,
-        head_on_lane_a,
-        head_on_lane_b,
-        merge_snap,
-    }
+    SingleScope { h, common_ancestor, head_on_lane_a, head_on_lane_b, merge_snap }
 }
 
 /// single scope: two diverged lanes, --squash on merge › merge snap should have a single parent pointing to lane-a
@@ -227,10 +182,7 @@ fn single_scope_squash_of_diverged_lanes() {
     let s = single_scope();
     let snap = cat(&s.h, &format!("comp1@{}", s.merge_snap));
     assert_eq!(parents(&snap), vec![s.head_on_lane_a.clone()]);
-    assert!(
-        squashed_previous_parents(&snap).contains(&s.head_on_lane_b),
-        "{snap}"
-    );
+    assert!(squashed_previous_parents(&snap).contains(&s.head_on_lane_b), "{snap}");
     let hashes = log_hashes(&s.h, "comp1");
     assert!(hashes.contains(&s.common_ancestor), "{hashes:?}");
     assert!(hashes.contains(&s.head_on_lane_a), "{hashes:?}");
@@ -267,19 +219,11 @@ fn multi_scope() -> MultiScope {
     h.bit("export --fork-lane-new-scope");
     restore(&h, &lane_a_ws);
     h.bit("import -x");
-    h.bit(&format!(
-        "lane merge {SCOPE_B}/lane-b --squash --auto-merge-resolve theirs -x"
-    ));
+    h.bit(&format!("lane merge {SCOPE_B}/lane-b --squash --auto-merge-resolve theirs -x"));
     let merge_snap = head_of_lane(&h, "lane-a", "comp1");
     h.bit("export");
     let scope_a_after_export = snapshot(&h, "scope-a-after-export");
-    MultiScope {
-        h,
-        head_on_lane_a,
-        head_on_lane_b,
-        merge_snap,
-        scope_a_after_export,
-    }
+    MultiScope { h, head_on_lane_a, head_on_lane_b, merge_snap, scope_a_after_export }
 }
 
 /// multi scope … › merge snap should have a single parent pointing to lane-a head; merge snap squash metadata should
@@ -289,10 +233,7 @@ fn multi_scope_squash_merge_snap() {
     let m = multi_scope();
     let snap = cat(&m.h, &format!("comp1@{}", m.merge_snap));
     assert_eq!(parents(&snap), vec![m.head_on_lane_a.clone()]);
-    assert!(
-        squashed_previous_parents(&snap).contains(&m.head_on_lane_b),
-        "{snap}"
-    );
+    assert!(squashed_previous_parents(&snap).contains(&m.head_on_lane_b), "{snap}");
 }
 
 /// multi scope … › scope-a should NOT contain lane-b intermediate snaps after export; scope-a should contain the merge
@@ -302,18 +243,9 @@ fn multi_scope_squash_objects_per_scope() {
     let m = multi_scope();
     let scope_a = m.h.root.join(R);
     let scope_b = m.h.root.join(SCOPE_B);
-    assert!(
-        !has_object_in(&m.h, &m.head_on_lane_b, &scope_a),
-        "lane-b's head must not be shipped to scope-a"
-    );
-    assert!(
-        has_object_in(&m.h, &m.merge_snap, &scope_a),
-        "the merge snap is on scope-a"
-    );
-    assert!(
-        has_object_in(&m.h, &m.head_on_lane_b, &scope_b),
-        "lane-b's head stays on scope-b"
-    );
+    assert!(!has_object_in(&m.h, &m.head_on_lane_b, &scope_a), "lane-b's head must not be shipped to scope-a");
+    assert!(has_object_in(&m.h, &m.merge_snap, &scope_a), "the merge snap is on scope-a");
+    assert!(has_object_in(&m.h, &m.head_on_lane_b, &scope_b), "lane-b's head stays on scope-b");
 }
 
 /// multi scope … › fresh consumer imports lane-a from scope-a › bit log should show the merge snap and lane-a chain,
@@ -344,9 +276,7 @@ fn re_merged() -> (MultiScope, String, String) {
     w.bit("export");
     restore(&m.h, &m.scope_a_after_export);
     m.h.bit("import -x");
-    m.h.bit(&format!(
-        "lane merge {SCOPE_B}/lane-b --squash --auto-merge-resolve theirs -x"
-    ));
+    m.h.bit(&format!("lane merge {SCOPE_B}/lane-b --squash --auto-merge-resolve theirs -x"));
     let second = head_of_lane(&m.h, "lane-a", "comp1");
     (m, head_on_lane_b_after, second)
 }
@@ -402,17 +332,9 @@ fn lane_into_main() -> IntoMain {
     snap3(&h);
     let head_on_main = head(&h, "comp1");
     h.bit("export");
-    h.bit(&format!(
-        "lane merge {R}/dev --squash --auto-merge-resolve theirs -x"
-    ));
+    h.bit(&format!("lane merge {R}/dev --squash --auto-merge-resolve theirs -x"));
     let merge_snap = head(&h, "comp1");
-    IntoMain {
-        h,
-        common_ancestor,
-        head_on_main,
-        head_on_lane,
-        merge_snap,
-    }
+    IntoMain { h, common_ancestor, head_on_main, head_on_lane, merge_snap }
 }
 
 /// lane into main, diverged, --squash › merge snap on main should have a single parent pointing to the previous main
@@ -423,10 +345,7 @@ fn lane_into_main_squash_of_diverged() {
     let s = lane_into_main();
     let snap = cat(&s.h, &format!("comp1@{}", s.merge_snap));
     assert_eq!(parents(&snap), vec![s.head_on_main.clone()]);
-    assert!(
-        squashed_previous_parents(&snap).contains(&s.head_on_lane),
-        "{snap}"
-    );
+    assert!(squashed_previous_parents(&snap).contains(&s.head_on_lane), "{snap}");
     let hashes = log_hashes(&s.h, "comp1");
     assert!(hashes.contains(&s.common_ancestor), "{hashes:?}");
     assert!(hashes.contains(&s.head_on_main), "{hashes:?}");
@@ -473,20 +392,10 @@ fn cross_scope_into_main() -> CrossScope {
     snap3(&h);
     let head_on_main = head(&h, "comp1");
     h.bit("export");
-    h.bit(&format!(
-        "lane merge {SCOPE_B}/dev --squash --auto-merge-resolve theirs -x"
-    ));
+    h.bit(&format!("lane merge {SCOPE_B}/dev --squash --auto-merge-resolve theirs -x"));
     let merge_snap = head(&h, "comp1");
     h.bit("export");
-    CrossScope {
-        h,
-        common_ancestor,
-        head_on_main,
-        intermediate1,
-        intermediate2,
-        head_on_lane,
-        merge_snap,
-    }
+    CrossScope { h, common_ancestor, head_on_main, intermediate1, intermediate2, head_on_lane, merge_snap }
 }
 
 /// lane into main, cross-scope, diverged, --squash with fresh consumer › merge snap on main should have a single
@@ -497,10 +406,7 @@ fn cross_scope_lane_into_main_squash_merge_snap() {
     let c = cross_scope_into_main();
     let snap = cat(&c.h, &format!("comp1@{}", c.merge_snap));
     assert_eq!(parents(&snap), vec![c.head_on_main.clone()]);
-    assert!(
-        squashed_previous_parents(&snap).contains(&c.head_on_lane),
-        "{snap}"
-    );
+    assert!(squashed_previous_parents(&snap).contains(&c.head_on_lane), "{snap}");
 }
 
 /// lane into main, cross-scope … › fresh consumer imports comp1 from scope-a (no scope-b in remotes) › bit status
@@ -547,9 +453,7 @@ fn squash_on_a_fast_forward_lane_to_lane_merge() {
     snap3(&h);
     h.bit("export");
     sw(&h, "lane-a");
-    h.bit(&format!(
-        "lane merge {R}/lane-b --squash --auto-merge-resolve theirs -x"
-    ));
+    h.bit(&format!("lane merge {R}/lane-b --squash --auto-merge-resolve theirs -x"));
     let merge_snap = head_of_lane(&h, "lane-a", "comp1");
     let snap = cat(&h, &format!("comp1@{merge_snap}"));
     assert_eq!(parents(&snap), vec![common_head]);

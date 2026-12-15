@@ -28,9 +28,7 @@ fn imported_with_different_dep_versions() -> (Helper, Helper) {
     no_bit_cloud(&h);
     populate_compiled(&h, R, 3);
     let pkg = format!("@{}.", R.replace('.', "/"));
-    let code = format!(
-        "const comp3 = require(\"{pkg}comp3\");\nconst isPositive = require('is-positive');\n"
-    );
+    let code = format!("const comp3 = require(\"{pkg}comp3\");\nconst isPositive = require('is-positive');\n");
     h.write("comp1/index.js", &code);
     h.write("comp2/index.js", &code);
     h.bit("install is-positive@1.0.0");
@@ -51,10 +49,7 @@ fn imported_with_different_dep_versions() -> (Helper, Helper) {
 /// `resolveFrom(<component dir>, [<pkg>/package.json])`'s version: node's resolution from the component's directory
 /// (its `rootDir` in `.bitmap`) up to the workspace root.
 fn resolved_version(b: &Helper, name: &str, pkg: &str) -> Value {
-    let root_dir = b.bitmap()[name]["rootDir"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no {name} in .bitmap"))
-        .to_string();
+    let root_dir = b.bitmap()[name]["rootDir"].as_str().unwrap_or_else(|| panic!("no {name} in .bitmap")).to_string();
     let mut dir = b.path(&root_dir);
     loop {
         let p = dir.join("node_modules").join(pkg).join("package.json");
@@ -93,16 +88,9 @@ fn imported_components_get_their_package_dependency_versions() {
 fn an_imported_component_with_a_peer_dependency_is_not_modified() {
     let h = Helper::with_remote(R);
     no_bit_cloud(&h);
-    set_dependency_resolver(
-        &h,
-        "policy",
-        json!({"peerDependencies": {"is-positive": "1.0.0"}}),
-    );
+    set_dependency_resolver(&h, "policy", json!({"peerDependencies": {"is-positive": "1.0.0"}}));
     populate_compiled(&h, R, 1);
-    h.write(
-        "comp1/index.js",
-        "const isPositive = require('is-positive');",
-    );
+    h.write("comp1/index.js", "const isPositive = require('is-positive');");
     h.bit("install");
     h.bit("compile");
     h.bit("tag");
@@ -111,9 +99,6 @@ fn an_imported_component_with_a_peer_dependency_is_not_modified() {
     no_bit_cloud(&b);
     b.bit(&format!("import {R}/comp1"));
     b.bit("diff");
-    let modified = b.status()["modifiedComponents"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let modified = b.status()["modifiedComponents"].as_array().cloned().unwrap_or_default();
     assert!(modified.is_empty(), "{modified:?}");
 }

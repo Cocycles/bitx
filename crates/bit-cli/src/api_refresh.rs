@@ -51,9 +51,7 @@ pub fn enabled() -> bool {
     }
     let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
     let ci = bit_core::ci_format::detect_from(|k| std::env::var(k).ok(), true).is_some();
-    !ci && !set("BITX_NO_BACKGROUND")
-        && !bit_core::workspace::stat_cache::no_cache()
-        && !bit_core::read_only::on()
+    !ci && !set("BITX_NO_BACKGROUND") && !bit_core::workspace::stat_cache::no_cache() && !bit_core::read_only::on()
 }
 
 /// What `spawn` did: the components a refresh judges now (one it started, or one already running), or None when
@@ -69,33 +67,15 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
         return None;
     }
     if ids.is_empty() {
-        return Some(Refresh {
-            covered: BTreeSet::new(),
-        });
+        return Some(Refresh { covered: BTreeSet::new() });
     }
-    let none = || {
-        Some(Refresh {
-            covered: BTreeSet::new(),
-        })
-    };
-    let Ok(lock) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path(&ws.scope_path))
-    else {
-        return none();
-    };
+    let none = || Some(Refresh { covered: BTreeSet::new() });
+    let Ok(lock) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&ws.scope_path)) else { return none() };
     match lock.try_lock() {
         Ok(()) => {}
         // one is running: it judges what it was started with; a later status starts another for what's left
         Err(TryLockError::WouldBlock) => {
-            let covered = std::fs::read_to_string(ids_path(&ws.scope_path))
-                .unwrap_or_default()
-                .lines()
-                .map(String::from)
-                .collect();
+            let covered = std::fs::read_to_string(ids_path(&ws.scope_path)).unwrap_or_default().lines().map(String::from).collect();
             return Some(Refresh { covered });
         }
         Err(_) => return none(),
@@ -103,21 +83,13 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
     let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
     let ids_file = ids_path(&ws.scope_path);
     let tmp = ids_file.with_extension(format!("tmp-{}", std::process::id()));
-    if std::fs::write(&tmp, list.join("\n"))
-        .and_then(|_| std::fs::rename(&tmp, &ids_file))
-        .is_err()
-    {
+    if std::fs::write(&tmp, list.join("\n")).and_then(|_| std::fs::rename(&tmp, &ids_file)).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return none();
     }
-    let Ok(exe) = std::env::current_exe() else {
-        return none();
-    };
+    let Ok(exe) = std::env::current_exe() else { return none() };
     let mut cmd = Command::new(exe);
-    cmd.arg(COMMAND)
-        .current_dir(&ws.root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.arg(COMMAND).current_dir(&ws.root).stdout(Stdio::null()).stderr(Stdio::null());
     bit_core::program::pass_to(&mut cmd);
     #[cfg(unix)]
     {
@@ -143,14 +115,10 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
             #[cfg(not(unix))]
             wait_until_taken(&ws.scope_path, &mut child);
             bit_core::progress::log(&format!("status: {} components' API verdicts judged by TypeScript in the background (pid {})", list.len(), child.id()));
-            Some(Refresh {
-                covered: list.into_iter().collect(),
-            })
+            Some(Refresh { covered: list.into_iter().collect() })
         }
         Err(e) => {
-            bit_core::progress::log(&format!(
-                "status: the API verdicts' background refresh couldn't start: {e}"
-            ));
+            bit_core::progress::log(&format!("status: the API verdicts' background refresh couldn't start: {e}"));
             let _ = std::fs::remove_file(&ids_file);
             none()
         }
@@ -175,13 +143,7 @@ fn detach(cmd: &mut Command) {
 /// Not unix: wait (up to 5 s) until the refresh just started holds the lock, or has ended.
 #[cfg(not(unix))]
 fn wait_until_taken(scope: &Path, child: &mut std::process::Child) {
-    let Ok(f) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path(scope))
-    else {
-        return;
-    };
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(lock_path(scope)) else { return };
     let started = std::time::Instant::now();
     while started.elapsed() < std::time::Duration::from_secs(5) {
         match f.try_lock() {
@@ -203,21 +165,12 @@ fn wait_until_taken(scope: &Path, child: &mut std::process::Child) {
 /// taking it itself) - or None when another refresh holds it.
 #[cfg(not(unix))]
 fn take_lock(scope: &Path) -> Result<Option<File>> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path(scope))?;
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(scope))?;
     let started = std::time::Instant::now();
     loop {
         match f.try_lock() {
             Ok(()) => return Ok(Some(f)),
-            Err(TryLockError::WouldBlock)
-                if started.elapsed() < std::time::Duration::from_secs(5) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
+            Err(TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
             Err(_) => return Ok(None),
         }
     }
@@ -255,18 +208,8 @@ pub fn run() -> Result<()> {
 
 fn judge(ws: &Workspace, ids: &str) -> Result<()> {
     let started = std::time::Instant::now();
-    let wanted: BTreeSet<&str> = ids
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let ids: Vec<ComponentId> = ws
-        .bitmap()?
-        .entries
-        .iter()
-        .map(|e| e.id())
-        .filter(|id| wanted.contains(id.to_string().as_str()))
-        .collect();
+    let wanted: BTreeSet<&str> = ids.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let ids: Vec<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).filter(|id| wanted.contains(id.to_string().as_str())).collect();
     if ids.is_empty() {
         return Ok(());
     }
@@ -277,10 +220,7 @@ fn judge(ws: &Workspace, ids: &str) -> Result<()> {
         ids.len(),
         started.elapsed(),
         pass.refined,
-        pass.skipped
-            .as_deref()
-            .map(|s| format!("; {s}"))
-            .unwrap_or_default()
+        pass.skipped.as_deref().map(|s| format!("; {s}")).unwrap_or_default()
     ));
     Ok(())
 }

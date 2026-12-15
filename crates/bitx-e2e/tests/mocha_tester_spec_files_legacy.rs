@@ -156,10 +156,7 @@ fn strip_jsonc(s: &str) -> String {
 fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `env.setCustomNewEnv('mocha-only-test-env', [...])`: returns the env id.
@@ -176,10 +173,7 @@ fn setup_mocha_env(h: &Helper) -> String {
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(
-        &format!("{ENV}/env.jsonc"),
-        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
-    );
+    h.write(&format!("{ENV}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
     add_ext_to_variant(h, ENV, "teambit.envs/env");
     h.bit(&format!("envs set {ENV} teambit.envs/env"));
     h.bit("link");
@@ -209,10 +203,7 @@ fn typescript_component_test_does_not_throw_compilation_errors() {
     let env = setup_mocha_env(&h);
     h.bit(&format!("envs set comp1 {env}"));
     h.bit("install");
-    h.write(
-        "comp1/foo.ts",
-        "export function addOne(num: number): number {\n  return num + 1;\n}",
-    );
+    h.write("comp1/foo.ts", "export function addOne(num: number): number {\n  return num + 1;\n}");
     h.write(
         "comp1/foo.spec.ts",
         "import { addOne } from './foo';\nimport { expect } from 'chai';\nimport chaiFs from 'chai-fs';\ndescribe('addOne', () => {\n  it('should add one', () => {\n    const result = addOne(1);\n    expect(result).to.equal(2);\n  });\n});",
@@ -242,10 +233,7 @@ fn only_in_one_spec_runs_only_that_test_and_skips_the_second_file() {
     assert!(out.contains("should run this test"), "{out}");
     assert!(!out.contains("should NOT run this test"), "{out}");
     assert!(!out.contains("second spec file"), "{out}");
-    assert!(
-        !out.contains("should NOT run - no .only in this file"),
-        "{out}"
-    );
+    assert!(!out.contains("should NOT run - no .only in this file"), "{out}");
     assert!(!out.contains("another test that should NOT run"), "{out}");
     assert!(out.contains("1 passing"), "{out}");
     assert!(!out.contains("2 passing"), "{out}");
@@ -260,18 +248,9 @@ fn single_spec_file() -> Helper {
     h.bit(&format!("envs set comp1 {env}"));
     h.bit(&format!("envs set comp2 {env}"));
     h.bit("install");
-    h.write(
-        "comp1/first.spec.ts",
-        &spec_with_names("first spec file", "first-file test"),
-    );
-    h.write(
-        "comp1/second.spec.ts",
-        &spec_with_names("second spec file", "second-file test"),
-    );
-    h.write(
-        "comp2/comp2.spec.ts",
-        &spec_with_names("comp2 spec file", "comp2 test"),
-    );
+    h.write("comp1/first.spec.ts", &spec_with_names("first spec file", "first-file test"));
+    h.write("comp1/second.spec.ts", &spec_with_names("second spec file", "second-file test"));
+    h.write("comp2/comp2.spec.ts", &spec_with_names("comp2 spec file", "comp2 test"));
     h
 }
 

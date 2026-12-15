@@ -3,8 +3,8 @@
 //! allows (`{ "envs": ["scope/env", "scope/env@1.0.0"] }`). The env's code runs in the env host; a shell command runs
 //! here, from the workspace root.
 
-use crate::program::BIT;
 use anyhow::{bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Value};
 
 use crate::env_host::EnvHost;
@@ -37,20 +37,13 @@ pub enum Groups {
 
 /// legacy isEnvAllowed: an exact match, or an allowed id without a version matching any version of it.
 fn env_allowed(env_id: &str, allowed: &[String]) -> bool {
-    allowed
-        .iter()
-        .any(|a| env_id == a || (!a.contains('@') && env_id.starts_with(&format!("{a}@"))))
+    allowed.iter().any(|a| env_id == a || (!a.contains('@') && env_id.starts_with(&format!("{a}@"))))
 }
 
 /// The workspace components grouped by env (first appearance first), only the allowed envs.
 pub fn groups(ws: &Workspace) -> Result<Groups> {
     let config = ws.config()?.unwrap_or(Value::Null);
-    let allowed: Vec<String> = config[ASPECT]["envs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.as_str().map(String::from))
-        .collect();
+    let allowed: Vec<String> = config[ASPECT]["envs"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
     if allowed.is_empty() {
         return Ok(Groups::NoConfig);
     }
@@ -61,21 +54,13 @@ pub fn groups(ws: &Workspace) -> Result<Groups> {
     let mut out: Vec<EnvGroup> = Vec::new();
     for (id, root_dir, env) in comps {
         let Some((env, ver)) = env else { continue };
-        let env_id = if ver.is_empty() {
-            env.clone()
-        } else {
-            format!("{env}@{ver}")
-        };
+        let env_id = if ver.is_empty() { env.clone() } else { format!("{env}@{ver}") };
         if !env_allowed(&env_id, &allowed) {
             continue;
         }
         match out.iter_mut().find(|g| g.env_id == env_id) {
             Some(g) => g.components.push((id, root_dir)),
-            None => out.push(EnvGroup {
-                main: env_main(ws, &env, &ver),
-                env_id,
-                components: vec![(id, root_dir)],
-            }),
+            None => out.push(EnvGroup { main: env_main(ws, &env, &ver), env_id, components: vec![(id, root_dir)] }),
         }
     }
     Ok(Groups::Envs(out))
@@ -88,10 +73,7 @@ fn env_main(ws: &Workspace, env: &str, ver: &str) -> Option<std::path::PathBuf> 
     }
     let nm = ws.root.join("node_modules");
     let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env).0);
-    crate::compile::find_package_version(&nm, &pkg, ver)
-        .or_else(|| crate::compile::find_package_version(&nm, &pkg, ""))
-        .as_deref()
-        .and_then(crate::compile::env_main_file)
+    crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")).as_deref().and_then(crate::compile::env_main_file)
 }
 
 /// An env's scripts; `None` when it defines none (or isn't built, so there is nothing to load).
@@ -100,10 +82,7 @@ pub fn env_scripts(host: &EnvHost, g: &EnvGroup) -> Result<Option<Vec<Script>>> 
     let r = host.call(json!({ "type": "scripts", "envId": g.env_id, "envMain": main }))?;
     Ok(r["scripts"].as_array().map(|list| {
         list.iter()
-            .map(|s| Script {
-                name: s["name"].as_str().unwrap_or_default().to_string(),
-                command: s["command"].as_str().map(String::from),
-            })
+            .map(|s| Script { name: s["name"].as_str().unwrap_or_default().to_string(), command: s["command"].as_str().map(String::from) })
             .collect()
     }))
 }
@@ -115,34 +94,18 @@ pub fn run_shell(ws: &Workspace, command: &str) -> std::result::Result<String, S
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).into_owned();
-            Err(if err.is_empty() {
-                format!("Command failed: {command}")
-            } else {
-                err
-            })
+            Err(if err.is_empty() { format!("Command failed: {command}") } else { err })
         }
         Err(e) => Err(e.to_string()),
     }
 }
 
 /// A function script, run in the env host with the env's components: what it logged, and its failure if it threw.
-pub fn run_function(
-    ws: &Workspace,
-    host: &EnvHost,
-    g: &EnvGroup,
-    name: &str,
-) -> Result<(Vec<String>, Option<String>)> {
-    let Some(main) = &g.main else {
-        bail!("{} isn't built (run {BIT} compile)", g.env_id)
-    };
+pub fn run_function(ws: &Workspace, host: &EnvHost, g: &EnvGroup, name: &str) -> Result<(Vec<String>, Option<String>)> {
+    let Some(main) = &g.main else { bail!("{} isn't built (run {BIT} compile)", g.env_id) };
     let components: Vec<Value> = g.components.iter().map(|(id, dir)| json!({ "id": id.to_string(), "name": id.name, "scope": id.scope, "rootDir": ws.root.join(dir) })).collect();
     let r = host.call(json!({ "type": "script-run", "envId": g.env_id, "envMain": main, "name": name, "rootDir": ws.root, "components": components }))?;
-    let logs = r["logs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l.as_str().map(String::from))
-        .collect();
+    let logs = r["logs"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect();
     Ok((logs, r["failure"].as_str().map(String::from)))
 }
 

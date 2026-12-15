@@ -25,8 +25,7 @@ impl Cloud {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let rec = requests.clone();
         std::thread::spawn(move || {
-            let mut scope =
-                json!({ "displayName": "Billing", "description": "Invoices", "visibility": false });
+            let mut scope = json!({ "displayName": "Billing", "description": "Invoices", "visibility": false });
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
@@ -48,20 +47,11 @@ impl Cloud {
                 let mut out = stream;
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let q = body["query"].as_str().unwrap_or_default().trim_start();
-                let op = q
-                    .strip_prefix("query ")
-                    .or_else(|| q.strip_prefix("mutation "))
-                    .unwrap_or(q)
-                    .split(|c: char| c == '(' || c.is_whitespace())
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
+                let op = q.strip_prefix("query ").or_else(|| q.strip_prefix("mutation ")).unwrap_or(q).split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or_default().to_string();
                 let vars = body["variables"].clone();
                 rec.lock().unwrap().push((op.clone(), vars.clone()));
                 let resp = match op.as_str() {
-                    "scopeSettings" if vars["id"] == "acme.billing" => {
-                        json!({ "data": { "getScope": scope } })
-                    }
+                    "scopeSettings" if vars["id"] == "acme.billing" => json!({ "data": { "getScope": scope } }),
                     "scopeSettings" => json!({ "errors": [{ "message": "access denied" }] }),
                     "editScope" if admin && vars["input"]["id"] == "acme.billing" => {
                         for (k, v) in vars["input"].as_object().unwrap() {
@@ -82,25 +72,12 @@ impl Cloud {
     }
 
     fn ops(&self, name: &str) -> Vec<Value> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(o, _)| o == name)
-            .map(|(_, v)| v.clone())
-            .collect()
+        self.requests.lock().unwrap().iter().filter(|(o, _)| o == name).map(|(_, v)| v.clone()).collect()
     }
 }
 
 fn scope_update(h: &Helper, cloud: &Cloud, args: &str) -> Run {
-    h.run_with(
-        &format!("scope update {args}"),
-        &[
-            ("BITX_BIT_CLOUD", "off"),
-            ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()),
-            ("BIT_CONFIG_USER_TOKEN", "fake-token"),
-        ],
-    )
+    h.run_with(&format!("scope update {args}"), &[("BITX_BIT_CLOUD", "off"), ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()), ("BIT_CONFIG_USER_TOKEN", "fake-token")])
 }
 
 #[test]
@@ -108,30 +85,15 @@ fn scope_update_changes_one_setting_and_sends_the_rest_as_they_are() {
     let h = Helper::new();
     let cloud = Cloud::start(true);
     let r = scope_update(&h, &cloud, "acme.billing --description Payments");
-    assert!(
-        r.ok && r.out.contains("updated scope acme.billing"),
-        "{}",
-        r.out
-    );
-    assert!(
-        r.out.contains("description: \"Invoices\" → \"Payments\""),
-        "{}",
-        r.out
-    );
+    assert!(r.ok && r.out.contains("updated scope acme.billing"), "{}", r.out);
+    assert!(r.out.contains("description: \"Invoices\" → \"Payments\""), "{}", r.out);
     let edits = cloud.ops("editScope");
     assert_eq!(edits.len(), 1, "{edits:?}");
     // as the settings page sends it: bit.cloud keeps a display name only along with a visibility
-    assert_eq!(
-        edits[0]["input"],
-        json!({ "id": "acme.billing", "displayName": "Billing", "description": "Payments", "visibility": false })
-    );
+    assert_eq!(edits[0]["input"], json!({ "id": "acme.billing", "displayName": "Billing", "description": "Payments", "visibility": false }));
 
     // all three, as JSON
-    let r = scope_update(
-        &h,
-        &cloud,
-        "acme.billing --display-name Pay --description \"\" --visibility public --json",
-    );
+    let r = scope_update(&h, &cloud, "acme.billing --display-name Pay --description \"\" --visibility public --json");
     assert!(r.ok, "{}", r.out);
     let v: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
     assert_eq!(
@@ -143,20 +105,11 @@ fn scope_update_changes_one_setting_and_sends_the_rest_as_they_are() {
             "after": { "displayName": "Pay", "description": "", "visibility": "public" },
         })
     );
-    assert_eq!(
-        cloud.ops("editScope")[1]["input"],
-        json!({ "id": "acme.billing", "displayName": "Pay", "description": "", "visibility": true })
-    );
+    assert_eq!(cloud.ops("editScope")[1]["input"], json!({ "id": "acme.billing", "displayName": "Pay", "description": "", "visibility": true }));
 
     // settings it has already: nothing sent, exit 0
     let r = scope_update(&h, &cloud, "acme.billing --visibility public");
-    assert!(
-        r.ok && r
-            .out
-            .contains("scope acme.billing already has those settings"),
-        "{}",
-        r.out
-    );
+    assert!(r.ok && r.out.contains("scope acme.billing already has those settings"), "{}", r.out);
     assert_eq!(cloud.ops("editScope").len(), 2);
 }
 
@@ -166,22 +119,10 @@ fn scope_update_refuses_a_non_admin_clearly() {
     let cloud = Cloud::start(false);
     let r = scope_update(&h, &cloud, "acme.billing --visibility public");
     assert!(!r.ok, "{}", r.out);
-    assert!(
-        r.out
-            .contains("only admins of scope acme.billing can change its settings"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("only admins of scope acme.billing can change its settings"), "{}", r.out);
     // a scope one can't see
     let r = scope_update(&h, &cloud, "acme.other --visibility public");
-    assert!(
-        !r.ok
-            && r.out.contains(
-                "scope acme.other was not found on bit.cloud, or you don't have access to it"
-            ),
-        "{}",
-        r.out
-    );
+    assert!(!r.ok && r.out.contains("scope acme.other was not found on bit.cloud, or you don't have access to it"), "{}", r.out);
     assert_eq!(cloud.ops("editScope").len(), 1);
 }
 
@@ -190,30 +131,14 @@ fn scope_update_needs_something_to_change_and_a_valid_visibility() {
     let h = Helper::new();
     let cloud = Cloud::start(true);
     let r = scope_update(&h, &cloud, "acme.billing");
-    assert!(
-        !r.ok
-            && r.out
-                .contains("nothing to change: pass --display-name, --description or --visibility"),
-        "{}",
-        r.out
-    );
+    assert!(!r.ok && r.out.contains("nothing to change: pass --display-name, --description or --visibility"), "{}", r.out);
     let r = scope_update(&h, &cloud, "acme.billing --visibility internal");
-    assert!(
-        !r.ok && r.out.contains("public") && r.out.contains("private"),
-        "{}",
-        r.out
-    );
+    assert!(!r.ok && r.out.contains("public") && r.out.contains("private"), "{}", r.out);
     let r = scope_update(&h, &cloud, "billing --visibility public");
     assert!(!r.ok && r.out.contains("<owner>.<name>"), "{}", r.out);
     assert!(cloud.requests.lock().unwrap().is_empty());
     // not logged in
-    let r = h.run_with(
-        "scope update acme.billing --visibility public",
-        &[
-            ("BITX_BIT_CLOUD", "off"),
-            ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()),
-        ],
-    );
+    let r = h.run_with("scope update acme.billing --visibility public", &[("BITX_BIT_CLOUD", "off"), ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str())]);
     assert!(!r.ok && r.out.contains("not logged in"), "{}", r.out);
     let help = h.bit("scope update --help");
     for flag in ["--display-name", "--description", "--visibility", "--json"] {

@@ -40,17 +40,8 @@ fn setup() -> Helper {
     let h = ws();
     h.bit("create react button -p button --env teambit.react/react");
     let src = h.read("button/button.tsx");
-    h.write(
-        "button/button.tsx",
-        &format!("// @ts-ignore\nimport isOdd from \"is-odd\";\n{src}isOdd(1);"),
-    );
-    set_custom_new_env(
-        &h,
-        &json!({ "policy": optional_env_policy() }),
-        true,
-        None,
-        None,
-    );
+    h.write("button/button.tsx", &format!("// @ts-ignore\nimport isOdd from \"is-odd\";\n{src}isOdd(1);"));
+    set_custom_new_env(&h, &json!({ "policy": optional_env_policy() }), true, None, None);
     h.bit(&format!("env set button {R}/react-based-env"));
     h.bit("install @testing-library/react@12");
     h.bit("install");
@@ -60,12 +51,7 @@ fn setup() -> Helper {
 /// The entry of `dep` in `show --json`'s `dependencies` fragment.
 fn shown_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let deps = show_fragment(h, id, "dependencies");
-    deps.as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| d["id"] == dep)
-        .cloned()
-        .unwrap_or_else(|| panic!("{dep} not shown for {id}: {deps}"))
+    deps.as_array().into_iter().flatten().find(|d| d["id"] == dep).cloned().unwrap_or_else(|| panic!("{dep} not shown for {id}: {deps}"))
 }
 
 fn assert_shown_optional(h: &Helper, dep: &str, version: &str) {
@@ -90,8 +76,7 @@ fn built_package_json(h: &Helper, pkg_name: &str) -> Value {
             return None;
         }
         for e in std::fs::read_dir(dir).ok()?.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.file_name() != "node_modules"
-            {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.file_name() != "node_modules" {
                 if let Some(v) = walk(&e.path(), name, depth - 1) {
                     return Some(v);
                 }
@@ -99,8 +84,7 @@ fn built_package_json(h: &Helper, pkg_name: &str) -> Value {
         }
         None
     }
-    walk(&h.path("build"), pkg_name, 3)
-        .unwrap_or_else(|| panic!("no built package.json of {pkg_name} under build/"))
+    walk(&h.path("build"), pkg_name, 3).unwrap_or_else(|| panic!("no built package.json of {pkg_name} under build/"))
 }
 
 // ---------------------------------------------------------------- workspace.jsonc
@@ -219,11 +203,7 @@ fn setup_default(h: &Helper) {
     // component packages live: offline stand-ins from the case's registry instead (`common::standins`)
     h.serve_standins();
     add_ws_key(h, "teambit.preview/preview", json!({ "disabled": true }));
-    add_ws_key(
-        h,
-        "teambit.component/issues",
-        json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }),
-    );
+    add_ws_key(h, "teambit.component/issues", json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }));
 }
 
 // ---------------------------------------------------------------- envs
@@ -284,29 +264,17 @@ fn generate_env_jsonc(h: &Helper, dir: &str, options: &Value) {
     if let Some(ext) = options.get("extends") {
         v["extends"] = ext.clone();
     }
-    h.write(
-        &format!("{dir}/env.jsonc"),
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `env.setCustomNewEnv(undefined, undefined, envJsonc, runInstall, targetFolder, id)`: the `react-based-env` fixture
 /// (a `*.bit-env.ts` extending `@teambit/react.react-env`) in `folder`, tracked (as `id` when given), its env.jsonc,
 /// `teambit.envs/env` on its variant and as its env, linked, and - with `run_install` - `install
 /// @teambit/react.react-env@1.3.5` (pinned in the workspace policy first, as legacy does).
-fn set_custom_new_env(
-    h: &Helper,
-    env_jsonc: &Value,
-    run_install: bool,
-    folder: Option<&str>,
-    id: Option<&str>,
-) -> String {
+fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: Option<&str>, id: Option<&str>) -> String {
     let dir = folder.unwrap_or("react-based-env");
     let mut v = workspace_jsonc(h);
-    let deps = v[DR]["policy"]["dependencies"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let deps = v[DR]["policy"]["dependencies"].as_object().cloned().unwrap_or_default();
     let mut deps = Value::Object(deps);
     deps["@teambit/react.react-env"] = json!("1.3.5");
     if !v[DR]["policy"].is_object() {
@@ -315,10 +283,7 @@ fn set_custom_new_env(
     v[DR]["policy"]["dependencies"] = deps;
     write_workspace_jsonc(h, &v);
     h.write(&format!("{dir}/index.ts"), REACT_BASED_ENV_INDEX);
-    h.write(
-        &format!("{dir}/my-react-env.bit-env.ts"),
-        REACT_BASED_ENV_MAIN,
-    );
+    h.write(&format!("{dir}/my-react-env.bit-env.ts"), REACT_BASED_ENV_MAIN);
     match id {
         Some(id) => h.bit(&format!("add {dir} -i {id}")),
         None => h.bit(&format!("add {dir}")),
@@ -343,39 +308,23 @@ fn show(h: &Helper, id: &str) -> Value {
 /// `showComponentParsedHarmonyByTitle(id, title)`.
 fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let s = show(h, id);
-    s.as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["title"] == title)
-        .map(|f| f["json"].clone())
-        .unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
+    s.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
 }
 
 /// `showAspectConfig(id, aspect)`.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let conf = show_fragment(h, id, "configuration");
-    conf.as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["id"] == aspect)
-        .cloned()
-        .unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
+    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
 }
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies`.
 fn dr_deps(h: &Helper, id: &str) -> Vec<Value> {
-    aspect_config(h, id, DR)["data"]["dependencies"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    aspect_config(h, id, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default()
 }
 
 fn dr_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let deps = dr_deps(h, id);
-    deps.iter()
-        .find(|d| d["id"] == dep)
-        .cloned()
-        .unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
+    deps.iter().find(|d| d["id"] == dep).cloned().unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
 }
 
 /// `showComponentParsed(id)` (`bit show --json --legacy`, which bitx doesn't have): the legacy component's
@@ -385,29 +334,15 @@ fn legacy_packages(h: &Helper, id: &str, lifecycle: &str) -> serde_json::Map<Str
     dr_deps(h, id)
         .into_iter()
         .filter(|d| d["__type"] == "package" && d["lifecycle"] == lifecycle)
-        .map(|d| {
-            (
-                d["id"].as_str().unwrap_or_default().to_string(),
-                d["version"].clone(),
-            )
-        })
+        .map(|d| (d["id"].as_str().unwrap_or_default().to_string(), d["version"].clone()))
         .collect()
 }
 
 /// `resolveFrom(<ws>/<from>, [<pkg>/package.json]).version`: node's resolution from a workspace directory.
 fn resolved_version(h: &Helper, from: &str, pkg: &str) -> String {
     let script = format!("process.stdout.write(require(require.resolve('{pkg}/package.json', {{ paths: [process.argv[1]] }})).version)");
-    let out = std::process::Command::new("node")
-        .arg("-e")
-        .arg(script)
-        .arg(h.path(from))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{pkg} doesn't resolve from {from}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let out = std::process::Command::new("node").arg("-e").arg(script).arg(h.path(from)).output().unwrap();
+    assert!(out.status.success(), "{pkg} doesn't resolve from {from}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -432,18 +367,9 @@ fn optional_peer_dependency_is_optional_in_the_model() {
 #[ignore = "bitx bug: node_modules/<pkg>/package.json of a workspace component has empty dependencies/optionalDependencies/peerDependenciesMeta"]
 fn optional_dependencies_in_the_workspace_package_json() {
     let h = setup();
-    let pkg: Value =
-        serde_json::from_str(&h.read(&format!("node_modules/@{R}/button/package.json"))).unwrap();
-    assert_eq!(
-        pkg["optionalDependencies"],
-        json!({ "is-odd": "3.0.1" }),
-        "{pkg}"
-    );
-    assert_eq!(
-        pkg["peerDependenciesMeta"],
-        json!({ "react": { "optional": true } }),
-        "{pkg}"
-    );
+    let pkg: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/button/package.json"))).unwrap();
+    assert_eq!(pkg["optionalDependencies"], json!({ "is-odd": "3.0.1" }), "{pkg}");
+    assert_eq!(pkg["peerDependenciesMeta"], json!({ "react": { "optional": true } }), "{pkg}");
 }
 
 /// optional dependencies › affect component › should mark optional dependencies in the show command
@@ -462,16 +388,8 @@ fn optional_dependencies_in_the_built_package_json() {
     let h = setup();
     h.bit("build --dir build button");
     let pkg = built_package_json(&h, &format!("@{R}/button"));
-    assert_eq!(
-        pkg["optionalDependencies"],
-        json!({ "is-odd": "3.0.1" }),
-        "{pkg}"
-    );
-    assert_eq!(
-        pkg["peerDependenciesMeta"],
-        json!({ "react": { "optional": true } }),
-        "{pkg}"
-    );
+    assert_eq!(pkg["optionalDependencies"], json!({ "is-odd": "3.0.1" }), "{pkg}");
+    assert_eq!(pkg["peerDependenciesMeta"], json!({ "react": { "optional": true } }), "{pkg}");
 }
 
 // ---------------------------------------------------------------- deps set --optional

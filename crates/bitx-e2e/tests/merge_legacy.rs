@@ -27,13 +27,7 @@ const IS_TYPE_V3: &str = "module.exports = function isType() { return 'got is-ty
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    assert!(Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(src)
-        .arg(dst)
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success());
 }
 
 fn clone_ws(h: &Helper, name: &str) -> PathBuf {
@@ -49,25 +43,14 @@ fn restore_ws(h: &Helper, from: &Path) {
 
 fn is_modified(h: &Helper, id: &str) -> bool {
     let st = h.status();
-    st["modifiedComponents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| {
-            let s = c
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| c["id"].as_str().map(str::to_string))
-                .unwrap_or_default();
-            s == id || s.starts_with(&format!("{id}@"))
-        })
+    st["modifiedComponents"].as_array().into_iter().flatten().any(|c| {
+        let s = c.as_str().map(str::to_string).or_else(|| c["id"].as_str().map(str::to_string)).unwrap_or_default();
+        s == id || s.starts_with(&format!("{id}@"))
+    })
 }
 
 fn bitmap_version(h: &Helper, key: &str) -> String {
-    h.bitmap()[key]["version"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    h.bitmap()[key]["version"].as_str().unwrap_or_default().to_string()
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -113,16 +96,9 @@ fn importing_an_existing_version_is_a_merge_conflict() {
     let (_h, b) = diverged_0_0_2();
     let out = b.fails(&format!("import {R}/bar/foo -x"));
     assert!(out.contains(&format!("{R}/bar/foo")), "{out}");
-    assert!(
-        !out.contains("unhandled rejection") && !out.contains("panicked"),
-        "{out}"
-    );
+    assert!(!out.contains("unhandled rejection") && !out.contains("panicked"), "{out}");
     assert_eq!(bitmap_version(&b, "bar/foo"), "0.0.2");
-    assert_eq!(
-        b.listed(&format!("{R}/bar/foo"))["stagedVersions"],
-        1,
-        "the local 0.0.2 is kept"
-    );
+    assert_eq!(b.listed(&format!("{R}/bar/foo"))["stagedVersions"], 1, "the local 0.0.2 is kept");
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -140,9 +116,7 @@ fn merge_flag() -> (Helper, Helper, PathBuf) {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     let before_import = clone_ws(&b, "before-import");
-    b.bit(&format!(
-        "import {R}/comp2@0.0.1 --path components/comp2 -x"
-    ));
+    b.bit(&format!("import {R}/comp2@0.0.1 --path components/comp2 -x"));
     (h, b, before_import)
 }
 
@@ -151,13 +125,7 @@ fn merge_flag() -> (Helper, Helper, PathBuf) {
 fn an_invalid_merge_strategy_fails() {
     let (_h, b, _) = merge_flag();
     let out = b.fails("import comp2 --merge=invalid");
-    assert!(
-        out.contains("merge")
-            && out.contains("theirs")
-            && out.contains("ours")
-            && out.contains("manual"),
-        "{out}"
-    );
+    assert!(out.contains("merge") && out.contains("theirs") && out.contains("ours") && out.contains("manual"), "{out}");
 }
 
 /// modifying the component so it will get conflict upon importing (before): components/comp2/is-type.js = v3.

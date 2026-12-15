@@ -35,19 +35,11 @@ pub fn start_scope_server(h: &Helper, dir: &Path, extra: &[&str]) -> ScopeServer
         .current_dir(dir)
         .args(["scope", "serve", "--port", "0"])
         .args(extra)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env("BITX_BIT_CLOUD", "off")
         .env_remove("BITX_DEBUG")
-        .env(
-            "NPM_CONFIG_GLOBALCONFIG",
-            h.root.join("home").join(".npm-globalconfig"),
-        )
+        .env("NPM_CONFIG_GLOBALCONFIG", h.root.join("home").join(".npm-globalconfig"))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -57,16 +49,8 @@ pub fn start_scope_server(h: &Helper, dir: &Path, extra: &[&str]) -> ScopeServer
     out.read_line(&mut line).unwrap();
     // keep reading what it prints after the URL: a closed pipe would end the server at its next line
     std::thread::spawn(move || std::io::copy(&mut out, &mut std::io::sink()));
-    let url = line
-        .split_whitespace()
-        .find(|w| w.starts_with("http://"))
-        .unwrap_or_else(|| panic!("bitx scope serve didn't print its URL: {line:?}"))
-        .to_string();
-    ScopeServer {
-        child,
-        url,
-        dir: dir.to_path_buf(),
-    }
+    let url = line.split_whitespace().find(|w| w.starts_with("http://")).unwrap_or_else(|| panic!("bitx scope serve didn't print its URL: {line:?}")).to_string();
+    ScopeServer { child, url, dir: dir.to_path_buf() }
 }
 
 impl Helper {
@@ -116,35 +100,15 @@ impl Helper {
         let dir = self.root.join(format!("{name}-scope"));
         if !dir.exists() {
             fs::create_dir_all(&dir).unwrap();
-            let out = Command::new(bin())
-                .current_dir(&dir)
-                .args(["init", "--bare", name])
-                .env("HOME", self.root.join("home"))
-                .env("USERPROFILE", self.root.join("home"))
-                .env(
-                    "LOCALAPPDATA",
-                    self.root.join("home").join("AppData").join("Local"),
-                )
-                .env("CI", "1")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "bit init --bare {name} failed:\n{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let out = Command::new(bin()).current_dir(&dir).args(["init", "--bare", name]).env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+            assert!(out.status.success(), "bit init --bare {name} failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         }
         let mut flags = vec!["--allow-publish"];
         flags.extend_from_slice(extra);
         let server = start_scope_server(self, &dir, &flags);
         let url = format!("{}/npm", server.url);
         // (a registry that requires a token is published to with it)
-        let token = extra
-            .iter()
-            .position(|f| *f == "--require-token")
-            .and_then(|i| extra.get(i + 1))
-            .map(|t| t.to_string());
+        let token = extra.iter().position(|f| *f == "--require-token").and_then(|i| extra.get(i + 1)).map(|t| t.to_string());
         NpmRegistry { url, server, token }
     }
 }
@@ -161,8 +125,7 @@ pub struct NpmRegistry {
 /// A package to publish: package.json fields over `{name, version, main: index.js}`, and its files (an `index.js`
 /// exporting nothing unless given).
 /// The default env's (teambit.harmony/node) forced dev packages and the versions its policy sets.
-pub const DEFAULT_ENV_TYPES: [(&str, &str); 2] =
-    [("@types/jest", "26.0.20"), ("@types/node", "22.10.5")];
+pub const DEFAULT_ENV_TYPES: [(&str, &str); 2] = [("@types/jest", "26.0.20"), ("@types/node", "22.10.5")];
 
 pub struct Package {
     pub name: String,
@@ -175,13 +138,7 @@ pub struct Package {
 
 impl Package {
     pub fn new(name: &str, version: &str) -> Self {
-        Package {
-            name: name.into(),
-            version: version.into(),
-            manifest: json!({}),
-            files: Vec::new(),
-            tag: "latest".into(),
-        }
+        Package { name: name.into(), version: version.into(), manifest: json!({}), files: Vec::new(), tag: "latest".into() }
     }
 
     /// package.json fields (merged over the defaults)
@@ -253,17 +210,8 @@ impl NpmRegistry {
             "versions": { version: manifest },
             "_attachments": { format!("{unscoped}-{version}.tgz"): { "content_type": "application/octet-stream", "data": base64(tgz), "length": tgz.len() } },
         });
-        let (status, text) = http_as(
-            &self.url,
-            "PUT",
-            &format!("/{}", name.replace('/', "%2f")),
-            &serde_json::to_vec(&body).unwrap(),
-            self.token.as_deref(),
-        );
-        assert!(
-            status == 201,
-            "publishing {name}@{version}: HTTP {status} {text}"
-        );
+        let (status, text) = http_as(&self.url, "PUT", &format!("/{}", name.replace('/', "%2f")), &serde_json::to_vec(&body).unwrap(), self.token.as_deref());
+        assert!(status == 201, "publishing {name}@{version}: HTTP {status} {text}");
     }
 
     /// Stubs of the default env's forced dev packages (teambit.harmony/node's `@types/jest`, `@types/node`), which
@@ -272,30 +220,16 @@ impl NpmRegistry {
     pub fn publish_default_env_types(&self, h: &Helper) {
         for (name, version) in DEFAULT_ENV_TYPES {
             // (once: a case may set its registry up more than once)
-            if self
-                .packument(name)
-                .is_some_and(|p| p["versions"].get(version).is_some())
-            {
+            if self.packument(name).is_some_and(|p| p["versions"].get(version).is_some()) {
                 continue;
             }
-            self.publish(
-                h,
-                &Package::new(name, version)
-                    .manifest(json!({ "types": "index.d.ts" }))
-                    .file("index.d.ts", "export {};\n"),
-            );
+            self.publish(h, &Package::new(name, version).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "export {};\n"));
         }
     }
 
     /// The registry's packument of `name` (None: it doesn't serve the package).
     pub fn packument(&self, name: &str) -> Option<Value> {
-        let (status, text) = http_as(
-            &self.url,
-            "GET",
-            &format!("/{name}"),
-            b"",
-            self.token.as_deref(),
-        );
+        let (status, text) = http_as(&self.url, "GET", &format!("/{name}"), b"", self.token.as_deref());
         (status == 200).then(|| serde_json::from_str(&text).unwrap())
     }
 }
@@ -307,11 +241,7 @@ fn pack(h: &Helper, pkg: &Package) -> Vec<u8> {
     let src = dir.join("package");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&src).unwrap();
-    fs::write(
-        src.join("package.json"),
-        serde_json::to_string_pretty(&pkg.package_json()).unwrap(),
-    )
-    .unwrap();
+    fs::write(src.join("package.json"), serde_json::to_string_pretty(&pkg.package_json()).unwrap()).unwrap();
     if !pkg.files.iter().any(|(p, _)| p == "index.js") {
         fs::write(src.join("index.js"), "module.exports = {};\n").unwrap();
     }
@@ -321,15 +251,7 @@ fn pack(h: &Helper, pkg: &Package) -> Vec<u8> {
         fs::write(p, content).unwrap();
     }
     let tgz = dir.join("package.tgz");
-    let ok = Command::new("tar")
-        .arg("-czf")
-        .arg(&tgz)
-        .arg("-C")
-        .arg(&dir)
-        .arg("package")
-        .env("COPYFILE_DISABLE", "1")
-        .status()
-        .unwrap();
+    let ok = Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(&dir).arg("package").env("COPYFILE_DISABLE", "1").status().unwrap();
     assert!(ok.success(), "packing {}", pkg.name);
     fs::read(tgz).unwrap()
 }
@@ -340,37 +262,19 @@ pub fn http(base: &str, method: &str, path: &str, body: &[u8]) -> (u16, String) 
 }
 
 /// `http` with `Authorization: Bearer <token>` when given.
-pub fn http_as(
-    base: &str,
-    method: &str,
-    path: &str,
-    body: &[u8],
-    token: Option<&str>,
-) -> (u16, String) {
+pub fn http_as(base: &str, method: &str, path: &str, body: &[u8], token: Option<&str>) -> (u16, String) {
     let rest = base.strip_prefix("http://").unwrap();
-    let (host, prefix) = rest
-        .split_once('/')
-        .map(|(h, p)| (h, format!("/{p}")))
-        .unwrap_or((rest, String::new()));
+    let (host, prefix) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, String::new()));
     let mut s = TcpStream::connect(host).unwrap();
-    let auth = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let head = format!("{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     s.write_all(head.as_bytes()).unwrap();
     s.write_all(body).unwrap();
     let mut out = Vec::new();
     s.read_to_end(&mut out).unwrap();
     let text = String::from_utf8_lossy(&out).to_string();
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    let status = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
     (status, body)
 }
 
@@ -378,21 +282,11 @@ fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16
-            | (*c.get(1).unwrap_or(&0) as u32) << 8
-            | *c.get(2).unwrap_or(&0) as u32;
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 {
-            T[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[n as usize & 63] as char
-        } else {
-            '='
-        });
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     out
 }
@@ -408,18 +302,10 @@ pub fn pnpm_e2e(names: &[&str]) -> Vec<Package> {
             continue;
         }
         let versions = pnpm_e2e_versions(&name);
-        assert!(
-            !versions.is_empty(),
-            "{name} isn't one of the generated registry-mock packages"
-        );
+        assert!(!versions.is_empty(), "{name} isn't one of the generated registry-mock packages");
         for (version, manifest) in versions {
             for field in ["dependencies", "optionalDependencies"] {
-                for dep in manifest[field]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(d, _)| d.clone())
-                {
+                for dep in manifest[field].as_object().into_iter().flatten().map(|(d, _)| d.clone()) {
                     if dep.starts_with("@pnpm.e2e/") {
                         wanted.push(dep);
                     }
@@ -427,10 +313,7 @@ pub fn pnpm_e2e(names: &[&str]) -> Vec<Package> {
             }
             let mut pkg = Package::new(&name, version).manifest(manifest.clone());
             if name == "@pnpm.e2e/hello-world-js-bin" {
-                pkg = pkg.file(
-                    "index.js",
-                    "#!/usr/bin/env node\nconsole.log('Hello world!')\n",
-                );
+                pkg = pkg.file("index.js", "#!/usr/bin/env node\nconsole.log('Hello world!')\n");
             }
             if name == "@pnpm.e2e/pre-and-postinstall-scripts-example" {
                 pkg = pkg.file("create.js", "'use strict'\nconst fs = require('fs')\n\nfs.writeFileSync(process.argv[2] + '.js', 'module.exports = function () {}\\n', 'utf8')\n");
@@ -445,32 +328,16 @@ pub fn pnpm_e2e(names: &[&str]) -> Vec<Package> {
 /// The versions registry-mock has of `name`, oldest first: (version, package.json fields).
 fn pnpm_e2e_versions(name: &str) -> Vec<(&'static str, Value)> {
     let short = name.strip_prefix("@pnpm.e2e/").unwrap_or(name);
-    let same = |versions: &[&'static str], fields: Value| {
-        versions
-            .iter()
-            .map(|v| (*v, fields.clone()))
-            .collect::<Vec<_>>()
-    };
+    let same = |versions: &[&'static str], fields: Value| versions.iter().map(|v| (*v, fields.clone())).collect::<Vec<_>>();
     match short {
-        "foo" => same(
-            &[
-                "1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0", "100.0.0", "100.1.0",
-            ],
-            json!({}),
-        ),
+        "foo" => same(&["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0", "100.0.0", "100.1.0"], json!({})),
         "bar" => same(&["100.0.0", "100.1.0"], json!({})),
         "peer-a" => same(&["1.0.0", "1.0.1"], json!({})),
         "peer-b" => same(&["1.0.0"], json!({})),
         "peer-c" => same(&["1.0.0", "1.0.1", "2.0.0"], json!({})),
         "dep-of-pkg-with-1-dep" => same(&["100.0.0", "100.1.0", "101.0.0"], json!({})),
-        "pkg-with-1-dep" => same(
-            &["100.0.0", "100.1.0"],
-            json!({ "dependencies": { "@pnpm.e2e/dep-of-pkg-with-1-dep": "^100.0.0" } }),
-        ),
-        "parent-of-pkg-with-1-dep" => same(
-            &["1.0.0"],
-            json!({ "dependencies": { "@pnpm.e2e/pkg-with-1-dep": "^100.0.0" } }),
-        ),
+        "pkg-with-1-dep" => same(&["100.0.0", "100.1.0"], json!({ "dependencies": { "@pnpm.e2e/dep-of-pkg-with-1-dep": "^100.0.0" } })),
+        "parent-of-pkg-with-1-dep" => same(&["1.0.0"], json!({ "dependencies": { "@pnpm.e2e/pkg-with-1-dep": "^100.0.0" } })),
         "abc" => same(
             &["1.0.0", "2.0.0"],
             json!({
@@ -485,18 +352,9 @@ fn pnpm_e2e_versions(name: &str) -> Vec<(&'static str, Value)> {
                 "optionalDependencies": { "is-positive": "1.0.0" },
             }),
         ),
-        "has-binding-gyp" => same(
-            &["1.0.0"],
-            json!({ "scripts": { "install": "node-gyp rebuild" } }),
-        ),
-        "failing-postinstall" => same(
-            &["1.0.0"],
-            json!({ "scripts": { "postinstall": "echo hello && echo world && exit 1" } }),
-        ),
-        "hello-world-js-bin" => same(
-            &["0.0.0", "1.0.0"],
-            json!({ "bin": { "hello-world-js-bin": "index.js" } }),
-        ),
+        "has-binding-gyp" => same(&["1.0.0"], json!({ "scripts": { "install": "node-gyp rebuild" } })),
+        "failing-postinstall" => same(&["1.0.0"], json!({ "scripts": { "postinstall": "echo hello && echo world && exit 1" } })),
+        "hello-world-js-bin" => same(&["0.0.0", "1.0.0"], json!({ "bin": { "hello-world-js-bin": "index.js" } })),
         "pre-and-postinstall-scripts-example" => same(
             &["1.0.0", "2.0.0"],
             json!({
@@ -518,10 +376,7 @@ impl NpmRegistry {
     pub fn publish_pnpm_e2e(&self, h: &Helper, names: &[&str]) {
         self.route_scope(h, "@pnpm.e2e");
         for p in pnpm_e2e(names) {
-            if self
-                .packument(&p.name)
-                .is_some_and(|m| m["versions"].get(&p.version).is_some())
-            {
+            if self.packument(&p.name).is_some_and(|m| m["versions"].get(&p.version).is_some()) {
                 continue;
             }
             self.publish(h, &p);
@@ -530,15 +385,7 @@ impl NpmRegistry {
 
     /// Move a dist-tag (`addDistTag` of registry-mock): `npm dist-tag add <name>@<version> <tag>`.
     pub fn add_dist_tag(&self, name: &str, version: &str, tag: &str) {
-        let (status, text) = http(
-            &self.url,
-            "PUT",
-            &format!("/-/package/{}/dist-tags/{tag}", name.replace('/', "%2f")),
-            format!("\"{version}\"").as_bytes(),
-        );
-        assert!(
-            status == 201 || status == 200,
-            "dist-tag {name}@{version} {tag}: HTTP {status} {text}"
-        );
+        let (status, text) = http(&self.url, "PUT", &format!("/-/package/{}/dist-tags/{tag}", name.replace('/', "%2f")), format!("\"{version}\"").as_bytes());
+        assert!(status == 201 || status == 200, "dist-tag {name}@{version} {tag}: HTTP {status} {text}");
     }
 }

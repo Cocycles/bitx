@@ -39,11 +39,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Logger;
 
 impl ureq::middleware::Middleware for Logger {
-    fn handle(
-        &self,
-        request: ureq::http::Request<ureq::SendBody>,
-        next: ureq::middleware::MiddlewareNext,
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    fn handle(&self, request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
         let method = request.method().as_str().to_string();
         let what = format!("{method} {}", target(&request.uri().to_string()));
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -55,29 +51,17 @@ impl ureq::middleware::Middleware for Logger {
             *n
         };
         let started = Instant::now();
-        IN_FLIGHT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push((id, what.clone(), started));
+        IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).push((id, what.clone(), started));
         IN_FLIGHT_N.fetch_add(1, Ordering::Relaxed);
         let result = next.handle(request);
         let took = started.elapsed();
-        IN_FLIGHT
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|(i, _, _)| *i != id);
+        IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner()).retain(|(i, _, _)| *i != id);
         IN_FLIGHT_N.fetch_sub(1, Ordering::Relaxed);
         let outcome = match &result {
             Ok(r) => r.status().as_u16().to_string(),
             Err(e) => format!("failed ({e})"),
         };
-        record(
-            &what,
-            &outcome,
-            result.as_ref().map(|r| r.status().as_u16()).ok(),
-            took,
-            attempt,
-        );
+        record(&what, &outcome, result.as_ref().map(|r| r.status().as_u16()).ok(), took, attempt);
         result
     }
 }
@@ -94,11 +78,7 @@ fn record(what: &str, outcome: &str, status: Option<u16>, took: Duration, attemp
     // what may not exist)
     let failed = status.is_none_or(|s| s >= 400 && s != 404);
     let retry = attempt > 1;
-    let line = if retry {
-        format!("http: {what} {outcome} {} (attempt {attempt})", human(took))
-    } else {
-        format!("http: {what} {outcome} {}", human(took))
-    };
+    let line = if retry { format!("http: {what} {outcome} {} (attempt {attempt})", human(took)) } else { format!("http: {what} {outcome} {}", human(took)) };
     let always = {
         let mut g = STATS.lock().unwrap_or_else(|p| p.into_inner());
         let s = g.get_or_insert_with(Default::default);
@@ -118,16 +98,7 @@ fn record(what: &str, outcome: &str, status: Option<u16>, took: Duration, attemp
             }
         }
         if s.slowest.len() < 5 || s.slowest.last().is_some_and(|(d, _)| took > *d) {
-            s.slowest.push((
-                took,
-                format!(
-                    "{what} {} {}",
-                    status
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "failed".into()),
-                    human(took)
-                ),
-            ));
+            s.slowest.push((took, format!("{what} {} {}", status.map(|c| c.to_string()).unwrap_or_else(|| "failed".into()), human(took))));
             s.slowest.sort_by(|a, b| b.0.cmp(&a.0));
             s.slowest.truncate(5);
         }
@@ -154,38 +125,21 @@ pub fn in_flight_count() -> usize {
 /// The command's summary line, when it made requests: `http: 412 requests, 0 failed, 1 retried; slowest: …`.
 pub fn summary() {
     let g = STATS.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(s) = g.as_ref().filter(|s| s.count > 0) else {
-        return;
-    };
+    let Some(s) = g.as_ref().filter(|s| s.count > 0) else { return };
     let slowest: Vec<&str> = s.slowest.iter().map(|(_, l)| l.as_str()).collect();
-    progress::log_file(&format!(
-        "http: {} requests, {} failed, {} retried; slowest: {}",
-        s.count,
-        s.failed,
-        s.retried,
-        slowest.join(", ")
-    ));
+    progress::log_file(&format!("http: {} requests, {} failed, {} retried; slowest: {}", s.count, s.failed, s.retried, slowest.join(", ")));
 }
 
 /// A ureq agent config with the request log, for an agent that sets its own TLS (the registry's, with npm's CAs):
 /// `ureq::Agent::config_builder()` otherwise.
 pub fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     // (and `BITX_BIT_CLOUD=off`'s last guard: a request to bit.cloud's registry refused before it's sent)
-    ureq::Agent::config_builder()
-        .middleware(Logger)
-        .middleware(crate::remote::CloudGate)
+    ureq::Agent::config_builder().middleware(Logger).middleware(crate::remote::CloudGate)
 }
 
 /// For an HTTP client bitx doesn't build with ureq (pnpm's engine): one request's outcome, counted and logged as
 /// ureq's are. `attempt` is 1 for the first try.
-pub fn record_external(
-    method: &str,
-    url: &str,
-    status: Option<u16>,
-    error: Option<&str>,
-    took: Duration,
-    attempt: u32,
-) {
+pub fn record_external(method: &str, url: &str, status: Option<u16>, error: Option<&str>, took: Duration, attempt: u32) {
     let what = format!("{method} {}", target(url));
     let outcome = match (status, error) {
         (Some(s), _) => s.to_string(),
@@ -201,36 +155,20 @@ mod tests {
 
     #[test]
     fn targets_carry_no_query_or_credentials() {
-        assert_eq!(
-            target("https://u:secret@registry.example/a/-/a-1.0.0.tgz?token=x"),
-            "registry.example/a/-/a-1.0.0.tgz"
-        );
-        assert_eq!(
-            target("http://localhost:4873/react"),
-            "localhost:4873/react"
-        );
+        assert_eq!(target("https://u:secret@registry.example/a/-/a-1.0.0.tgz?token=x"), "registry.example/a/-/a-1.0.0.tgz");
+        assert_eq!(target("http://localhost:4873/react"), "localhost:4873/react");
     }
 
     #[test]
     fn the_summary_keeps_the_slowest_five() {
         for i in 0..8u64 {
-            record(
-                &format!("GET host/p{i}"),
-                "200",
-                Some(200),
-                Duration::from_millis(100 * i),
-                1,
-            );
+            record(&format!("GET host/p{i}"), "200", Some(200), Duration::from_millis(100 * i), 1);
         }
         record("GET host/p1", "503", Some(503), Duration::from_millis(5), 2);
         let g = STATS.lock().unwrap();
         let s = g.as_ref().unwrap();
         assert!(s.count >= 9 && s.failed >= 1 && s.retried >= 1);
         assert_eq!(s.slowest.len(), 5);
-        assert!(
-            s.slowest[0].1.starts_with("GET host/p7 200"),
-            "{:?}",
-            s.slowest
-        );
+        assert!(s.slowest[0].1.starts_with("GET host/p7 200"), "{:?}", s.slowest);
     }
 }

@@ -32,25 +32,14 @@ fn tagged() -> Helper {
     let h = Helper::new();
     no_bit_cloud(&h);
     for i in 1..=4 {
-        h.write(
-            &format!("extensions/ext{i}/ext{i}.aspect.ts"),
-            &aspect_file(i),
-        );
-        h.write(
-            &format!("extensions/ext{i}/ext{i}.main.runtime.ts"),
-            &main_file(i),
-        );
+        h.write(&format!("extensions/ext{i}/ext{i}.aspect.ts"), &aspect_file(i));
+        h.write(&format!("extensions/ext{i}/ext{i}.main.runtime.ts"), &main_file(i));
         h.bit(&format!("add extensions/ext{i} -m ext{i}.aspect.ts"));
     }
     h.write("bar/foo.js", FOO_FIXTURE);
     h.bit("add bar -i bar/foo");
     for i in 1..=3 {
-        add_ext_to_variant(
-            &h,
-            "bar",
-            &format!("my-scope/ext{i}"),
-            json!({"key": "val-variant"}),
-        );
+        add_ext_to_variant(&h, "bar", &format!("my-scope/ext{i}"), json!({"key": "val-variant"}));
     }
     add_ext_to_variant(&h, "extensions", "teambit.harmony/aspect", json!({}));
     h.bit("install");
@@ -60,21 +49,13 @@ fn tagged() -> Helper {
 }
 
 fn is_modified(h: &Helper, id: &str) -> bool {
-    h.status()["modifiedComponents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|m| m == id)
+    h.status()["modifiedComponents"].as_array().into_iter().flatten().any(|m| m == id)
 }
 
 /// `reEjectAndCheckStatusBefore(helper)`.
 fn eject_conf(h: &Helper) {
     h.bit("eject-conf bar/foo --override");
-    assert!(
-        !is_modified(h, "my-scope/bar/foo"),
-        "modified right after eject-conf: {}",
-        h.status()
-    );
+    assert!(!is_modified(h, "my-scope/bar/foo"), "modified right after eject-conf: {}", h.status());
 }
 
 /// `bit diff`'s text: every `diffOutput` of `diff --json`.
@@ -82,12 +63,7 @@ fn diff_text(h: &Helper) -> String {
     let v = h.json("diff");
     let mut out = String::new();
     for c in v.as_array().into_iter().flatten() {
-        for f in c["filesDiff"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(c["fieldsDiff"].as_array().into_iter().flatten())
-        {
+        for f in c["filesDiff"].as_array().into_iter().flatten().chain(c["fieldsDiff"].as_array().into_iter().flatten()) {
             out.push_str(f["diffOutput"].as_str().unwrap_or_default());
             out.push('\n');
         }
@@ -103,20 +79,14 @@ fn component_json(h: &Helper) -> Value {
 fn set_extension(h: &Helper, id: &str, config: Value) {
     let mut cj = component_json(h);
     cj["extensions"][id] = config;
-    h.write(
-        "bar/component.json",
-        &serde_json::to_string_pretty(&cj).unwrap(),
-    );
+    h.write("bar/component.json", &serde_json::to_string_pretty(&cj).unwrap());
 }
 
 /// `componentJson.removeExtension(id)`.
 fn remove_extension(h: &Helper, id: &str) {
     let mut cj = component_json(h);
     cj["extensions"].as_object_mut().unwrap().remove(id);
-    h.write(
-        "bar/component.json",
-        &serde_json::to_string_pretty(&cj).unwrap(),
-    );
+    h.write("bar/component.json", &serde_json::to_string_pretty(&cj).unwrap());
 }
 
 fn added() -> Helper {

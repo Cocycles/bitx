@@ -7,18 +7,11 @@ use serde_json::json;
 
 use crate::pretty::Style;
 
-pub fn eject(
-    pattern: &str,
-    force: bool,
-    keep_files: bool,
-    skip_install: bool,
-    as_json: bool,
-) -> Result<()> {
+pub fn eject(pattern: &str, force: bool, keep_files: bool, skip_install: bool, as_json: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let r = bit_core::eject::eject(&ws, pattern, force, keep_files, skip_install)?;
-    let ids =
-        |v: &[bit_core::models::ComponentId]| v.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+    let ids = |v: &[bit_core::models::ComponentId]| v.iter().map(|i| i.to_string()).collect::<Vec<_>>();
     if as_json {
         println!(
             "{}",
@@ -29,48 +22,22 @@ pub fn eject(
         );
     } else {
         if !r.ejected.is_empty() {
-            println!(
-                " {} {}",
-                st.green("✓"),
-                st.bold(&format!(
-                    "ejected {} component{}",
-                    r.ejected.len(),
-                    if r.ejected.len() == 1 { "" } else { "s" }
-                ))
-            );
+            println!(" {} {}", st.green("✓"), st.bold(&format!("ejected {} component{}", r.ejected.len(), if r.ejected.len() == 1 { "" } else { "s" })));
             for (id, pkg) in &r.ejected {
-                println!(
-                    "   {} {id}  {}",
-                    st.magenta("⇢"),
-                    st.dim(&format!("now the package {pkg}"))
-                );
+                println!("   {} {id}  {}", st.magenta("⇢"), st.dim(&format!("now the package {pkg}")));
             }
         }
         let failed = [
-            (
-                &r.modified,
-                bit_core::cmds!("local changes ({BIT} diff shows them; --force discards them)"),
-            ),
-            (
-                &r.staged,
-                "local versions not exported yet (--force drops them)",
-            ),
+            (&r.modified, bit_core::cmds!("local changes ({BIT} diff shows them; --force discards them)")),
+            (&r.staged, "local versions not exported yet (--force drops them)"),
             (&r.not_exported, "not exported yet"),
         ];
         for (list, why) in failed {
             for id in list {
-                println!(
-                    " {} {id}  {}",
-                    st.yellow("⚠"),
-                    st.dim(&format!("not ejected: {why}"))
-                );
+                println!(" {} {id}  {}", st.yellow("⚠"), st.dim(&format!("not ejected: {why}")));
             }
         }
-        if r.ejected.is_empty()
-            && r.modified.is_empty()
-            && r.staged.is_empty()
-            && r.not_exported.is_empty()
-        {
+        if r.ejected.is_empty() && r.modified.is_empty() && r.staged.is_empty() && r.not_exported.is_empty() {
             println!(" {} nothing to eject", st.dim("·"));
         }
     }
@@ -83,27 +50,11 @@ pub fn eject(
     Ok(())
 }
 
-pub fn artifacts(
-    pattern: &str,
-    aspect: Option<&str>,
-    task: Option<&str>,
-    files: Option<&str>,
-    out_dir: Option<&str>,
-) -> Result<()> {
+pub fn artifacts(pattern: &str, aspect: Option<&str>, task: Option<&str>, files: Option<&str>, out_dir: Option<&str>) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let out = out_dir.map(std::path::PathBuf::from);
-    let (list, saved) = bit_core::artifacts::artifacts(
-        &ws,
-        &Remote::new(),
-        pattern,
-        &bit_core::artifacts::Filters {
-            aspect,
-            task,
-            files,
-        },
-        out.as_deref(),
-    )?;
+    let (list, saved) = bit_core::artifacts::artifacts(&ws, &Remote::new(), pattern, &bit_core::artifacts::Filters { aspect, task, files }, out.as_deref())?;
     if list.iter().all(|c| c.artifacts.is_empty()) {
         println!(" {} no artifacts found for \"{pattern}\"", st.yellow("⚠"));
         return Ok(());
@@ -138,14 +89,8 @@ pub fn artifacts(
 /// `bitx schema-artifacts`: each component's schema as bitx's build records it (its main file, its id at its
 /// checked-out version), written where `bitx artifacts --out-dir` writes legacy's: a parity check. Prints
 /// `<id> ok|error: …` per component.
-pub fn schema_artifacts(
-    pattern: Option<&str>,
-    out_dir: &std::path::Path,
-    versions_from: Option<&std::path::Path>,
-    port: bool,
-) -> Result<()> {
-    let ignore =
-        bit_core::workspace::files::WorkspaceIgnore::new(&std::env::current_dir()?, false)?;
+pub fn schema_artifacts(pattern: Option<&str>, out_dir: &std::path::Path, versions_from: Option<&std::path::Path>, port: bool) -> Result<()> {
+    let ignore = bit_core::workspace::files::WorkspaceIgnore::new(&std::env::current_dir()?, false)?;
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let bitmap = ws.bitmap()?;
     let repo = bit_core::repo::Repository::open(&ws.scope_path)?;
@@ -153,20 +98,11 @@ pub fn schema_artifacts(
         .entries
         .iter()
         .filter(|e| e.root_dir() != ".")
-        .filter(|e| {
-            pattern.is_none_or(|p| {
-                e.id().to_string() == p
-                    || e.id().to_string().starts_with(&format!("{p}/"))
-                    || p == "**"
-            })
-        })
+        .filter(|e| pattern.is_none_or(|p| e.id().to_string() == p || e.id().to_string().starts_with(&format!("{p}/")) || p == "**"))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let lines = std::sync::Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8);
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {

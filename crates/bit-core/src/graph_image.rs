@@ -58,13 +58,7 @@ pub fn render_svg(graphs: &[Subgraph], marked: &HashSet<String>) -> String {
                 escape(label)
             );
         }
-        let _ = write!(
-            body,
-            "<g transform=\"translate({:.2} {:.2})\">\n{}</g>\n",
-            x + pad - min.x,
-            MARGIN + top + pad - min.y,
-            canvas.out
-        );
+        let _ = write!(body, "<g transform=\"translate({:.2} {:.2})\">\n{}</g>\n", x + pad - min.x, MARGIN + top + pad - min.y, canvas.out);
         x += w + 2. * pad + MARGIN;
         height = height.max(h + top + 2. * pad);
     }
@@ -84,19 +78,8 @@ pub fn render_png(svg: &str) -> anyhow::Result<Vec<u8>> {
     options.fontdb_mut().load_system_fonts();
     let tree = resvg::usvg::Tree::from_str(svg, &options)?;
     let size = tree.size().to_int_size();
-    let mut pixmap =
-        resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "the graph is too large for a PNG ({}x{})",
-                size.width(),
-                size.height()
-            )
-        })?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::default(),
-        &mut pixmap.as_mut(),
-    );
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| anyhow::anyhow!("the graph is too large for a PNG ({}x{})", size.width(), size.height()))?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::default(), &mut pixmap.as_mut());
     Ok(pixmap.encode_png()?)
 }
 
@@ -110,28 +93,14 @@ pub fn write_temp(bytes: &[u8], extension: &str) -> anyhow::Result<std::path::Pa
 /// The cycles of a graph (legacy's `findCycles`: strongly connected components of more than one node), each one's
 /// nodes sorted, the cycles by their first node.
 pub fn cycles(nodes: &[String], edges: &[(String, String, String)]) -> Vec<Vec<String>> {
-    let index: HashMap<&str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
+    let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for (s, t, _) in edges {
         if let (Some(&s), Some(&t)) = (index.get(s.as_str()), index.get(t.as_str())) {
             succ[s].push(t);
         }
     }
-    let mut out: Vec<Vec<String>> = tarjan(&succ)
-        .into_iter()
-        .filter(|c| c.len() > 1)
-        .map(|c| {
-            c.iter()
-                .map(|&i| nodes[i].clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        })
-        .collect();
+    let mut out: Vec<Vec<String>> = tarjan(&succ).into_iter().filter(|c| c.len() > 1).map(|c| c.iter().map(|&i| nodes[i].clone()).collect::<BTreeSet<_>>().into_iter().collect()).collect();
     out.sort();
     out
 }
@@ -196,48 +165,21 @@ fn draw(g: &Subgraph, marked: &HashSet<String>) -> SvgCanvas {
         let shape = ShapeKind::Circle(id.clone());
         let size = get_shape_size(dir.flip(), &shape, FONT_SIZE, false);
         let tag = if marked.contains(id) { 'm' } else { 'n' };
-        handles.insert(
-            id.as_str(),
-            vg.add_node(Element::create_with_properties(
-                shape,
-                look.clone(),
-                dir.flip(),
-                size,
-                format!("{tag}{i}"),
-            )),
-        );
+        handles.insert(id.as_str(), vg.add_node(Element::create_with_properties(shape, look.clone(), dir.flip(), size, format!("{tag}{i}"))));
     }
-    let mut canvas = SvgCanvas {
-        nodes: g.nodes.clone(),
-        ..SvgCanvas::default()
-    };
+    let mut canvas = SvgCanvas { nodes: g.nodes.clone(), ..SvgCanvas::default() };
     // a large graph draws only the edges no other path implies (each dependency still shows, as a path): every edge
     // of a dense dependency graph makes the layout run for minutes (bit's own workspace) and draws a hairball
-    let implied = if g.edges.len() > LARGE_GRAPH_EDGES {
-        implied_edges(&g.edges)
-    } else {
-        HashSet::new()
-    };
+    let implied = if g.edges.len() > LARGE_GRAPH_EDGES { implied_edges(&g.edges) } else { HashSet::new() };
     for (i, (s, t, kind)) in g.edges.iter().enumerate() {
         if implied.contains(&i) {
             continue;
         }
-        let (Some(&from), Some(&to)) = (handles.get(s.as_str()), handles.get(t.as_str())) else {
-            continue;
-        };
+        let (Some(&from), Some(&to)) = (handles.get(s.as_str()), handles.get(t.as_str())) else { continue };
         // (tagged with its index on the canvas, which skips the edges not drawn)
         let tag = canvas.edges.len().to_string();
         canvas.edges.push((format!("{s}->{t}"), kind.clone()));
-        let arrow = Arrow::with_properties(
-            LineEndKind::None,
-            LineEndKind::Arrow,
-            layout::core::style::LineStyleKind::Normal,
-            "",
-            &look,
-            tag,
-            &None,
-            &None,
-        );
+        let arrow = Arrow::with_properties(LineEndKind::None, LineEndKind::Arrow, layout::core::style::LineStyleKind::Normal, "", &look, tag, &None, &None);
         vg.add_edge(arrow, from, to);
     }
     vg.do_it(false, false, false, &mut canvas);
@@ -254,13 +196,7 @@ fn implied_edges(edges: &[(String, String, String)]) -> HashSet<usize> {
     for (i, (s, t, _)) in edges.iter().enumerate() {
         // is `t` reachable from `s` through another of its dependencies (never back through `s`)?
         let mut seen: HashSet<&str> = HashSet::from([s.as_str()]);
-        let mut stack: Vec<&str> = succ
-            .get(s.as_str())
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|n| *n != t.as_str())
-            .collect();
+        let mut stack: Vec<&str> = succ.get(s.as_str()).into_iter().flatten().copied().filter(|n| *n != t.as_str()).collect();
         while let Some(n) = stack.pop() {
             if n == t.as_str() {
                 implied.insert(i);
@@ -299,10 +235,7 @@ impl SvgCanvas {
     }
 
     fn bounds(&self) -> (Point, Point) {
-        (
-            self.min.unwrap_or_else(Point::zero),
-            self.max.unwrap_or_else(Point::zero),
-        )
+        (self.min.unwrap_or_else(Point::zero), self.max.unwrap_or_else(Point::zero))
     }
 
     /// the node a shape belongs to: its id and whether it's marked
@@ -317,11 +250,7 @@ impl SvgCanvas {
     fn open_node(&mut self, properties: &Option<String>) -> String {
         let marked = match self.node(properties) {
             Some((id, marked)) => {
-                let _ = write!(
-                    self.out,
-                    "<g class=\"node\">\n<title>{}</title>\n",
-                    escape(&id)
-                );
+                let _ = write!(self.out, "<g class=\"node\">\n<title>{}</title>\n", escape(&id));
                 self.open = true;
                 marked
             }
@@ -336,58 +265,24 @@ impl SvgCanvas {
 }
 
 impl RenderBackend for SvgCanvas {
-    fn draw_rect(
-        &mut self,
-        xy: Point,
-        size: Point,
-        _look: &StyleAttr,
-        properties: Option<String>,
-        _clip: Option<ClipHandle>,
-    ) {
+    fn draw_rect(&mut self, xy: Point, size: Point, _look: &StyleAttr, properties: Option<String>, _clip: Option<ClipHandle>) {
         self.grow(xy);
         self.grow(xy.add(size));
         let paint = self.open_node(&properties);
-        let _ = writeln!(
-            self.out,
-            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" {paint}/>",
-            xy.x, xy.y, size.x, size.y
-        );
+        let _ = writeln!(self.out, "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" {paint}/>", xy.x, xy.y, size.x, size.y);
     }
 
-    fn draw_line(
-        &mut self,
-        start: Point,
-        stop: Point,
-        _look: &StyleAttr,
-        _properties: Option<String>,
-    ) {
+    fn draw_line(&mut self, start: Point, stop: Point, _look: &StyleAttr, _properties: Option<String>) {
         self.grow(start);
         self.grow(stop);
-        let _ = writeln!(
-            self.out,
-            "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{NODE_COLOR}\"/>",
-            start.x, start.y, stop.x, stop.y
-        );
+        let _ = writeln!(self.out, "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{NODE_COLOR}\"/>", start.x, start.y, stop.x, stop.y);
     }
 
-    fn draw_circle(
-        &mut self,
-        xy: Point,
-        size: Point,
-        _look: &StyleAttr,
-        properties: Option<String>,
-    ) {
+    fn draw_circle(&mut self, xy: Point, size: Point, _look: &StyleAttr, properties: Option<String>) {
         self.grow(xy.sub(size.scale(0.5)));
         self.grow(xy.add(size.scale(0.5)));
         let paint = self.open_node(&properties);
-        let _ = writeln!(
-            self.out,
-            "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" {paint}/>",
-            xy.x,
-            xy.y,
-            size.x / 2.,
-            size.y / 2.
-        );
+        let _ = writeln!(self.out, "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" {paint}/>", xy.x, xy.y, size.x / 2., size.y / 2.);
     }
 
     fn draw_text(&mut self, xy: Point, text: &str, _look: &StyleAttr) {
@@ -404,15 +299,7 @@ impl RenderBackend for SvgCanvas {
         }
     }
 
-    fn draw_arrow(
-        &mut self,
-        path: &[(Point, Point)],
-        _dashed: bool,
-        head: (bool, bool),
-        _look: &StyleAttr,
-        properties: Option<String>,
-        _text: &str,
-    ) {
+    fn draw_arrow(&mut self, path: &[(Point, Point)], _dashed: bool, head: (bool, bool), _look: &StyleAttr, properties: Option<String>, _text: &str) {
         if path.len() < 2 {
             return;
         }
@@ -421,34 +308,14 @@ impl RenderBackend for SvgCanvas {
             self.grow(p.1);
         }
         // `M start C c1, c2, end` then `S c2, end` per further point (layout-rs's path encoding)
-        let mut d = format!(
-            "M {:.2} {:.2} C {:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}",
-            path[0].0.x,
-            path[0].0.y,
-            path[0].1.x,
-            path[0].1.y,
-            path[1].0.x,
-            path[1].0.y,
-            path[1].1.x,
-            path[1].1.y
-        );
+        let mut d = format!("M {:.2} {:.2} C {:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}", path[0].0.x, path[0].0.y, path[0].1.x, path[0].1.y, path[1].0.x, path[1].0.y, path[1].1.x, path[1].1.y);
         for p in &path[2..] {
             let _ = write!(d, " S {:.2} {:.2}, {:.2} {:.2}", p.0.x, p.0.y, p.1.x, p.1.y);
         }
-        let edge = properties
-            .and_then(|p| p.parse::<usize>().ok())
-            .and_then(|i| self.edges.get(i).cloned());
+        let edge = properties.and_then(|p| p.parse::<usize>().ok()).and_then(|i| self.edges.get(i).cloned());
         let (title, kind) = edge.unwrap_or_default();
-        let start = if head.0 {
-            " marker-start=\"url(#arrow-start)\""
-        } else {
-            ""
-        };
-        let end = if head.1 {
-            " marker-end=\"url(#arrow-end)\""
-        } else {
-            ""
-        };
+        let start = if head.0 { " marker-start=\"url(#arrow-start)\"" } else { "" };
+        let end = if head.1 { " marker-end=\"url(#arrow-end)\"" } else { "" };
         let _ = write!(
             self.out,
             "<g class=\"edge\" data-type=\"{}\">\n<title>{}</title>\n<path d=\"{d}\" fill=\"none\" stroke=\"{EDGE_COLOR}\"{start}{end}/>\n</g>\n",
@@ -464,17 +331,12 @@ impl RenderBackend for SvgCanvas {
 
 /// Graphviz's normal arrowhead, at either end of an edge
 fn markers() -> String {
-    let marker = |id: &str, points: &str| {
-        format!("<marker id=\"{id}\" markerWidth=\"10\" markerHeight=\"7\" refX=\"{}\" refY=\"3.5\" orient=\"auto\" markerUnits=\"userSpaceOnUse\">\n<polygon points=\"{points}\" fill=\"{EDGE_COLOR}\" stroke=\"{EDGE_COLOR}\"/>\n</marker>\n", if id.ends_with("end") { 10 } else { 0 })
-    };
+    let marker = |id: &str, points: &str| format!("<marker id=\"{id}\" markerWidth=\"10\" markerHeight=\"7\" refX=\"{}\" refY=\"3.5\" orient=\"auto\" markerUnits=\"userSpaceOnUse\">\n<polygon points=\"{points}\" fill=\"{EDGE_COLOR}\" stroke=\"{EDGE_COLOR}\"/>\n</marker>\n", if id.ends_with("end") { 10 } else { 0 });
     marker("arrow-end", "0 0, 10 3.5, 0 7") + &marker("arrow-start", "10 0, 10 7, 0 3.5")
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 #[cfg(test)]
@@ -482,22 +344,12 @@ mod tests {
     use super::*;
 
     fn graph(nodes: &[&str], edges: &[(&str, &str)]) -> Subgraph {
-        Subgraph {
-            label: None,
-            nodes: nodes.iter().map(|s| s.to_string()).collect(),
-            edges: edges
-                .iter()
-                .map(|(s, t)| (s.to_string(), t.to_string(), "prod".to_string()))
-                .collect(),
-        }
+        Subgraph { label: None, nodes: nodes.iter().map(|s| s.to_string()).collect(), edges: edges.iter().map(|(s, t)| (s.to_string(), t.to_string(), "prod".to_string())).collect() }
     }
 
     #[test]
     fn svg_has_every_node_and_edge() {
-        let g = graph(
-            &["s/a", "s/b", "s/c"],
-            &[("s/a", "s/b"), ("s/b", "s/c"), ("s/a", "s/c")],
-        );
+        let g = graph(&["s/a", "s/b", "s/c"], &[("s/a", "s/b"), ("s/b", "s/c"), ("s/a", "s/c")]);
         let svg = render_svg(&[g], &HashSet::from(["s/a".to_string()]));
         for id in ["s/a", "s/b", "s/c"] {
             assert!(svg.contains(&format!("<title>{id}</title>")), "{svg}");
@@ -511,13 +363,7 @@ mod tests {
     fn implied_edges_are_the_ones_another_path_covers() {
         let e = |s: &str, t: &str| (s.to_string(), t.to_string(), "prod".to_string());
         // a -> c is implied by a -> b -> c; a cycle's edges imply nothing of each other
-        let edges = vec![
-            e("a", "b"),
-            e("b", "c"),
-            e("a", "c"),
-            e("c", "d"),
-            e("d", "c"),
-        ];
+        let edges = vec![e("a", "b"), e("b", "c"), e("a", "c"), e("c", "d"), e("d", "c")];
         assert_eq!(implied_edges(&edges), HashSet::from([2]));
     }
 
@@ -531,11 +377,7 @@ mod tests {
                 edges.push((nodes[i].clone(), nodes[j].clone(), "prod".to_string()));
             }
         }
-        let g = Subgraph {
-            label: None,
-            nodes: nodes.clone(),
-            edges,
-        };
+        let g = Subgraph { label: None, nodes: nodes.clone(), edges };
         let svg = render_svg(&[g], &HashSet::new());
         assert_eq!(svg.matches("<g class=\"edge\"").count(), 29, "{svg}");
         assert!(svg.contains("<title>s/n0-&gt;s/n1</title>"), "{svg}");
@@ -546,22 +388,13 @@ mod tests {
         let nodes: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
         let e = |s: &str, t: &str| (s.to_string(), t.to_string(), "prod".to_string());
         let edges = vec![e("a", "b"), e("b", "a"), e("b", "c"), e("c", "d")];
-        assert_eq!(
-            cycles(&nodes, &edges),
-            vec![vec!["a".to_string(), "b".to_string()]]
-        );
+        assert_eq!(cycles(&nodes, &edges), vec![vec!["a".to_string(), "b".to_string()]]);
     }
 
     #[test]
     fn a_cyclic_graph_lays_out_and_rasterizes() {
         let g = graph(&["a", "b"], &[("a", "b"), ("b", "a")]);
-        let svg = render_svg(
-            &[Subgraph {
-                label: Some("Cycle #1".into()),
-                ..g
-            }],
-            &HashSet::new(),
-        );
+        let svg = render_svg(&[Subgraph { label: Some("Cycle #1".into()), ..g }], &HashSet::new());
         assert!(svg.contains("Cycle #1"), "{svg}");
         let png = render_png(&svg).unwrap();
         assert_eq!(&png[1..4], b"PNG");

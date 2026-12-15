@@ -96,12 +96,7 @@ impl RawObject {
 
     /// The uncompressed bytes: header + body.
     pub fn serialize(&self) -> Vec<u8> {
-        let header = format!(
-            "{} {} {}\0",
-            self.kind.as_str(),
-            self.hash,
-            js_string_length(&self.body)
-        );
+        let header = format!("{} {} {}\0", self.kind.as_str(), self.hash, js_string_length(&self.body));
         let mut out = Vec::with_capacity(header.len() + self.body.len());
         out.extend_from_slice(header.as_bytes());
         out.extend_from_slice(&self.body);
@@ -112,11 +107,7 @@ impl RawObject {
     pub fn compress(&self) -> Result<Vec<u8>> {
         // only very big objects (flattened edges run to MBs) compress fast; the rest (dependencies graphs of a few
         // hundred KB included) at zlib's default, as legacy stores them - the hash is of the content, not the bytes
-        let level = if self.body.len() > 1024 * 1024 {
-            Compression::fast()
-        } else {
-            Compression::new(6)
-        };
+        let level = if self.body.len() > 1024 * 1024 { Compression::fast() } else { Compression::new(6) };
         let mut enc = ZlibEncoder::new(Vec::new(), level);
         enc.write_all(&self.serialize())?;
         Ok(enc.finish()?)
@@ -124,37 +115,24 @@ impl RawObject {
 
     pub fn decompress(compressed: &[u8]) -> Result<Self> {
         let mut plain = Vec::with_capacity(compressed.len() * 3);
-        ZlibDecoder::new(compressed)
-            .read_to_end(&mut plain)
-            .context("inflating object")?;
+        ZlibDecoder::new(compressed).read_to_end(&mut plain).context("inflating object")?;
         Self::parse(&plain)
     }
 
     /// Parse uncompressed bytes. Like Bit, the size field is ignored.
     pub fn parse(plain: &[u8]) -> Result<Self> {
-        let nul = plain
-            .iter()
-            .position(|b| *b == 0)
-            .ok_or_else(|| anyhow!("object has no header"))?;
+        let nul = plain.iter().position(|b| *b == 0).ok_or_else(|| anyhow!("object has no header"))?;
         let header = std::str::from_utf8(&plain[..nul]).context("object header is not utf-8")?;
         let mut parts = header.split(' ');
         let kind = ObjectType::parse(parts.next().unwrap_or_default())?;
-        let hash = parts
-            .next()
-            .ok_or_else(|| anyhow!("object header has no hash"))?
-            .to_string();
+        let hash = parts.next().ok_or_else(|| anyhow!("object header has no hash"))?.to_string();
         Ok(Self::new(kind, hash, plain[nul + 1..].to_vec()))
     }
 
     /// Size as written in the header, for diagnostics.
     pub fn header_size(plain: &[u8]) -> Option<usize> {
         let nul = plain.iter().position(|b| *b == 0)?;
-        std::str::from_utf8(&plain[..nul])
-            .ok()?
-            .split(' ')
-            .nth(2)?
-            .parse()
-            .ok()
+        std::str::from_utf8(&plain[..nul]).ok()?.split(' ').nth(2)?.parse().ok()
     }
 }
 

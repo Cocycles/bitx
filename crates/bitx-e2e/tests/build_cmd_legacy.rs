@@ -82,46 +82,24 @@ fn set_variant(h: &Helper, variant: &str, config: Value) {
         v["teambit.workspace/variants"] = json!({});
     }
     v["teambit.workspace/variants"][variant] = config;
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// The builder's `plannedTasks` in the Version of `id` (`<taskId>:<taskName>`).
 fn planned_tasks(h: &Helper, id: &str) -> Vec<String> {
     let comp = h.json(&format!("cat-component {id}"));
-    let builder = comp["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| e["name"] == "teambit.pipelines/builder")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let builder = comp["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap_or(Value::Null);
     builder["data"]["plannedTasks"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|t| {
-            format!(
-                "{}:{}",
-                t["taskId"].as_str().unwrap_or_default(),
-                t["taskName"].as_str().unwrap_or_default()
-            )
-        })
+        .map(|t| format!("{}:{}", t["taskId"].as_str().unwrap_or_default(), t["taskName"].as_str().unwrap_or_default()))
         .collect()
 }
 
 /// The components a build wrote: the directories under `build/`, sorted.
 fn built(h: &Helper) -> Vec<String> {
-    let mut out: Vec<String> = fs::read_dir(h.path("build"))
-        .map(|d| {
-            d.flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out: Vec<String> = fs::read_dir(h.path("build")).map(|d| d.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
     out.sort();
     out
 }
@@ -162,10 +140,7 @@ fn publish_task_is_in_the_snap_and_tag_pipelines() {
     h.populate_in(R, 1);
     h.bit("snap");
     let snap = planned_tasks(&h, "comp1@latest");
-    assert!(
-        snap.contains(&PUBLISH.to_string()),
-        "snap pipeline: {snap:?}"
-    );
+    assert!(snap.contains(&PUBLISH.to_string()), "snap pipeline: {snap:?}");
     h.bit("tag");
     let tag = planned_tasks(&h, "comp1@latest");
     assert!(tag.contains(&PUBLISH.to_string()), "tag pipeline: {tag:?}");
@@ -215,22 +190,10 @@ fn custom_env_registering_publish_for_snaps() {
     h.bit("install");
     h.bit("snap");
     let comp = h.json("show comp1");
-    let env = comp
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["title"] == "env")
-        .map(|s| s["json"].clone())
-        .unwrap_or(Value::Null);
-    assert!(
-        env.to_string().contains("my-scope/node-env"),
-        "comp1's env: {env}"
-    );
+    let env = comp.as_array().into_iter().flatten().find(|s| s["title"] == "env").map(|s| s["json"].clone()).unwrap_or(Value::Null);
+    assert!(env.to_string().contains("my-scope/node-env"), "comp1's env: {env}");
     let snap = planned_tasks(&h, "comp1@latest");
-    assert!(
-        snap.contains(&PUBLISH.to_string()),
-        "snap pipeline: {snap:?}"
-    );
+    assert!(snap.contains(&PUBLISH.to_string()), "snap pipeline: {snap:?}");
 }
 
 // ---------------------------------------------------------------- dist file deleted from the remote
@@ -273,10 +236,7 @@ fn build_indicates_a_task_on_a_dependency() {
 fn build_loose_with_a_failing_test() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
-    h.write(
-        "comp1/comp1.spec.ts",
-        "describe('test', () => { it('should fail', () => { expect(true).toBe(false); }); });",
-    );
+    h.write("comp1/comp1.spec.ts", "describe('test', () => { it('should fail', () => { expect(true).toBe(false); }); });");
     let out = h.bit("build --dir build --loose");
     assert!(out.contains("should fail"), "{out}");
 }
@@ -287,19 +247,10 @@ fn build_loose_with_a_failing_test() {
 fn build_loose_still_fails_on_a_compilation_error() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
-    h.write(
-        "comp1/comp1.ts",
-        "export function invalidFunction(): string { return 123; }",
-    );
-    h.write(
-        "comp1/index.ts",
-        "export { invalidFunction } from \"./comp1\";",
-    );
+    h.write("comp1/comp1.ts", "export function invalidFunction(): string { return 123; }");
+    h.write("comp1/index.ts", "export { invalidFunction } from \"./comp1\";");
     let out = h.fails("build --loose");
-    assert!(
-        !out.contains("unexpected argument"),
-        "failed on the flag, not the build: {out}"
-    );
+    assert!(!out.contains("unexpected argument"), "failed on the flag, not the build: {out}");
 }
 
 // ---------------------------------------------------------------- npm CI registry cases
@@ -364,10 +315,7 @@ fn two_independent() -> Helper {
     let h = Helper::with_remote(R);
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
     h.bit("add comp1");
-    h.write(
-        "comp2/index.js",
-        "module.exports = function comp2() { return \"comp2\"; }",
-    );
+    h.write("comp2/index.js", "module.exports = function comp2() { return \"comp2\"; }");
     h.bit("add comp2");
     h.bit("tag");
     // the tagged Versions record their env's dev dependencies (@types/jest): installed, as the translation notes say
@@ -418,10 +366,7 @@ fn build_with_unknown_tasks_fails() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 1);
     let out = h.fails("build --tasks non-existent-task");
-    assert!(
-        out.contains("no tasks found matching the specified filter"),
-        "{out}"
-    );
+    assert!(out.contains("no tasks found matching the specified filter"), "{out}");
     assert!(out.contains("non-existent-task"), "{out}");
     assert!(out.contains("Available tasks:"), "{out}");
 }

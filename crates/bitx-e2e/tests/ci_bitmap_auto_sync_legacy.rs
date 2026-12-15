@@ -22,9 +22,9 @@
 //! - `mimicGitCloneLocalProjectHarmony()` (delete `.bit`, node_modules, `bit init`): the same steps.
 //! - `helper.fs.deletePath(helper.scopes.remotePath)`: the remote scope directory removed.
 
-use crate::ci_sync;
 #[allow(unused_imports)]
 use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;
@@ -83,10 +83,7 @@ fn pr_merged(h: &Helper, branch: &str, feature: &str, files: &[(&str, &str)], me
     sh(h, "git add .");
     sh(h, &format!("git commit -m \"{message}\""));
     sh(h, &format!("git checkout {branch}"));
-    sh(
-        h,
-        &format!("git merge feature/{feature} --no-ff -m \"Merge {feature}\""),
-    );
+    sh(h, &format!("git merge feature/{feature} --no-ff -m \"Merge {feature}\""));
     sh(h, &format!("git push origin {branch}"));
 }
 
@@ -102,9 +99,7 @@ fn sentinel(h: &Helper) -> PathBuf {
 }
 
 fn sentinel_text(h: &Helper) -> String {
-    fs::read_to_string(sentinel(h))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+    fs::read_to_string(sentinel(h)).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 fn git_head(h: &Helper) -> String {
@@ -114,35 +109,16 @@ fn git_head(h: &Helper) -> String {
 /// The `.bitmap` entry of `name` (keyed by name, or by `<remote>/<name>`).
 fn bitmap_entry(h: &Helper, name: &str) -> Value {
     let bm = h.bitmap();
-    let by_key = bm
-        .get(name)
-        .or_else(|| bm.get(format!("{R}/{name}")))
-        .cloned();
-    by_key
-        .or_else(|| {
-            bm.as_object()
-                .unwrap()
-                .values()
-                .find(|v| v["name"] == name)
-                .cloned()
-        })
-        .unwrap_or(Value::Null)
+    let by_key = bm.get(name).or_else(|| bm.get(format!("{R}/{name}"))).cloned();
+    by_key.or_else(|| bm.as_object().unwrap().values().find(|v| v["name"] == name).cloned()).unwrap_or(Value::Null)
 }
 
 fn bitmap_version(h: &Helper, name: &str) -> String {
-    bitmap_entry(h, name)["version"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+    bitmap_entry(h, name)["version"].as_str().unwrap_or_default().to_string()
 }
 
 fn list_find(list: &Value, needle: &str) -> Value {
-    list.as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["id"].as_str().is_some_and(|i| i.contains(needle)))
-        .cloned()
-        .unwrap_or(Value::Null)
+    list.as_array().into_iter().flatten().find(|c| c["id"].as_str().is_some_and(|i| i.contains(needle))).cloned().unwrap_or(Value::Null)
 }
 
 /// `listParsed()`: the `bit list --json` entry whose id includes `needle`.
@@ -171,12 +147,10 @@ fn assert_status_clean(h: &Helper) {
 /// legacy's `/skip ci|update .bitmap|Bit CI/i` on `git log <branch> --oneline -n 5`.
 fn log_has_ci_commit(log: &str) -> bool {
     let l = log.to_lowercase();
-    let update_any_bitmap = l.match_indices("update").any(|(i, _)| {
-        l[i + 6..].chars().nth(1).is_some() && {
-            let rest = &l[i + 6..];
-            let skip = rest.chars().next().map_or(0, char::len_utf8);
-            rest[skip..].starts_with("bitmap")
-        }
+    let update_any_bitmap = l.match_indices("update").any(|(i, _)| l[i + 6..].chars().nth(1).is_some() && {
+        let rest = &l[i + 6..];
+        let skip = rest.chars().next().map_or(0, char::len_utf8);
+        rest[skip..].starts_with("bitmap")
     });
     l.contains("skip ci") || l.contains("bit ci") || update_any_bitmap
 }
@@ -191,13 +165,7 @@ fn merged_pr(out: &str) -> bool {
 
 fn regression() -> (Case, String, String) {
     let c = setup(2, false);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "regression-test",
-        &[("comp1/comp1.js", "console.log(\"regression\");")],
-        "fix: comp1 update",
-    );
+    pr_merged(&c.h, &c.branch, "regression-test", &[("comp1/comp1.js", "console.log(\"regression\");")], "fix: comp1 update");
     let out = ci_merge(&c.h, "");
     let log = sh(&c.h, &format!("git log {} --oneline -n 5", c.branch));
     (c, out, log)
@@ -233,28 +201,12 @@ struct NoCommit {
 
 fn no_commit() -> NoCommit {
     let c = setup(2, true);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "no-commit-test",
-        &[("comp1/comp1.js", "console.log(\"no-commit\");")],
-        "feat: comp1 update for no-commit",
-    );
-    let origin_before = sh(&c.h, &format!("git rev-parse origin/{}", c.branch))
-        .trim()
-        .to_string();
+    pr_merged(&c.h, &c.branch, "no-commit-test", &[("comp1/comp1.js", "console.log(\"no-commit\");")], "feat: comp1 update for no-commit");
+    let origin_before = sh(&c.h, &format!("git rev-parse origin/{}", c.branch)).trim().to_string();
     let out = ci_merge(&c.h, "--no-bitmap-commit --message \"test\"");
-    let origin_after = sh(&c.h, &format!("git rev-parse origin/{}", c.branch))
-        .trim()
-        .to_string();
+    let origin_after = sh(&c.h, &format!("git rev-parse origin/{}", c.branch)).trim().to_string();
     let local_after = git_head(&c.h);
-    NoCommit {
-        c,
-        out,
-        origin_before,
-        origin_after,
-        local_after,
-    }
+    NoCommit { c, out, origin_before, origin_after, local_after }
 }
 
 #[test]
@@ -268,9 +220,7 @@ fn no_bitmap_commit_should_explicitly_indicate_the_bitmap_commit_was_skipped() {
     // legacy: /Skipping .*bitmap commit|--no-bitmap-commit/i
     let n = no_commit();
     let o = n.out.to_lowercase();
-    let skipping = o
-        .find("skipping ")
-        .is_some_and(|i| o[i..].lines().next().unwrap().contains("bitmap commit"));
+    let skipping = o.find("skipping ").is_some_and(|i| o[i..].lines().next().unwrap().contains("bitmap commit"));
     assert!(skipping || o.contains("--no-bitmap-commit"), "{}", n.out);
 }
 
@@ -304,13 +254,7 @@ fn no_bitmap_commit_should_still_export_the_new_version_to_the_remote_scope() {
 fn downstream() -> (Case, Helper) {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "downstream-sync",
-        &[("comp1/comp1.js", "console.log(\"downstream\");")],
-        "feat: comp1 update for downstream sync",
-    );
+    pr_merged(&c.h, &c.branch, "downstream-sync", &[("comp1/comp1.js", "console.log(\"downstream\");")], "feat: comp1 update for downstream sync");
     ci_merge(&c.h, "--no-bitmap-commit --message \"downstream\"");
     (c, dev)
 }
@@ -365,10 +309,7 @@ fn downstream_first_command_leaves_bitmap_as_a_local_working_tree_modification()
     let (_c, dev) = downstream_synced();
     let st = sh(&dev, "git status --porcelain .bitmap");
     let st = st.trim();
-    assert!(
-        st.starts_with('M') && st.ends_with(".bitmap"),
-        "git status --porcelain .bitmap: {st:?}"
-    );
+    assert!(st.starts_with('M') && st.ends_with(".bitmap"), "git status --porcelain .bitmap: {st:?}");
 }
 
 // ---------------------------------------------------------------- auto-sync works regardless of which command runs first
@@ -377,13 +318,7 @@ fn downstream_first_command_leaves_bitmap_as_a_local_working_tree_modification()
 fn run_as_first_command(line: &str) -> String {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "first-command",
-        &[("comp1/comp1.js", "console.log(\"first-cmd\");")],
-        "feat: comp1 update",
-    );
+    pr_merged(&c.h, &c.branch, "first-command", &[("comp1/comp1.js", "console.log(\"first-cmd\");")], "feat: comp1 update");
     ci_merge(&c.h, "--no-bitmap-commit");
     sh(&dev, &format!("git pull origin {}", c.branch));
     sh(&dev, line);
@@ -416,13 +351,7 @@ fn bit_compile_as_first_command_syncs_bitmap() {
 fn sentinel_file_should_be_untouched_after_the_second_command_at_the_same_git_head() {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "sentinel-cache",
-        &[("comp1/comp1.js", "console.log(\"cache\");")],
-        "feat: cache test",
-    );
+    pr_merged(&c.h, &c.branch, "sentinel-cache", &[("comp1/comp1.js", "console.log(\"cache\");")], "feat: cache test");
     ci_merge(&c.h, "--no-bitmap-commit");
     sh(&dev, &format!("git pull origin {}", c.branch));
     dev.status();
@@ -430,23 +359,14 @@ fn sentinel_file_should_be_untouched_after_the_second_command_at_the_same_git_he
     let mtime = meta.modified().unwrap();
     let content = fs::read_to_string(sentinel(&dev)).unwrap();
     dev.json("list");
-    assert_eq!(
-        fs::metadata(sentinel(&dev)).unwrap().modified().unwrap(),
-        mtime
-    );
+    assert_eq!(fs::metadata(sentinel(&dev)).unwrap().modified().unwrap(), mtime);
     assert_eq!(fs::read_to_string(sentinel(&dev)).unwrap(), content);
 }
 
 // ---------------------------------------------------------------- multiple sequential PR cycles
 
 fn ci_cycle(h: &Helper, branch: &str, feature: &str, marker: &str, message: &str) {
-    pr_merged(
-        h,
-        branch,
-        feature,
-        &[("comp1/comp1.js", &format!("console.log(\"{marker}\");"))],
-        message,
-    );
+    pr_merged(h, branch, feature, &[("comp1/comp1.js", &format!("console.log(\"{marker}\");"))], message);
     ci_merge(h, "--no-bitmap-commit");
 }
 
@@ -485,20 +405,10 @@ fn multiple_cycles_cycle_2_dev_syncs_to_0_0_3() {
 fn continuous(n: usize) -> Case {
     let c = setup(2, true);
     for i in 1..=n {
-        pr_merged(
-            &c.h,
-            &c.branch,
-            &format!("cont-cycle-{i}"),
-            &[("comp1/comp1.js", &format!("console.log(\"c{i}\");"))],
-            &format!("feat: cycle {i}"),
-        );
+        pr_merged(&c.h, &c.branch, &format!("cont-cycle-{i}"), &[("comp1/comp1.js", &format!("console.log(\"c{i}\");"))], &format!("feat: cycle {i}"));
         ci_merge(&c.h, "--no-bitmap-commit");
         c.h.status();
-        assert_eq!(
-            bitmap_version(&c.h, "comp1"),
-            format!("0.0.{}", i + 1),
-            "cycle {i}"
-        );
+        assert_eq!(bitmap_version(&c.h, "comp1"), format!("0.0.{}", i + 1), "cycle {i}");
     }
     c
 }
@@ -523,13 +433,7 @@ fn continuous_the_sentinel_reflects_the_latest_synced_head_after_the_chain_of_cy
     // legacy's cell runs after cycles 1-3 (whose own assertions are separate cells); replay them without asserting
     let c = setup(2, true);
     for i in 1..=3 {
-        pr_merged(
-            &c.h,
-            &c.branch,
-            &format!("cont-cycle-{i}"),
-            &[("comp1/comp1.js", &format!("console.log(\"c{i}\");"))],
-            &format!("feat: cycle {i}"),
-        );
+        pr_merged(&c.h, &c.branch, &format!("cont-cycle-{i}"), &[("comp1/comp1.js", &format!("console.log(\"c{i}\");"))], &format!("feat: cycle {i}"));
         ci_merge(&c.h, "--no-bitmap-commit");
         c.h.status();
     }
@@ -543,13 +447,7 @@ fn continuous_the_sentinel_reflects_the_latest_synced_head_after_the_chain_of_cy
 fn feature_branch() -> (Case, Helper) {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "teammate-work",
-        &[("comp1/comp1.js", "console.log(\"teammate\");")],
-        "feat: teammate update",
-    );
+    pr_merged(&c.h, &c.branch, "teammate-work", &[("comp1/comp1.js", "console.log(\"teammate\");")], "feat: teammate update");
     ci_merge(&c.h, "--no-bitmap-commit");
     sh(&dev, "git checkout -b feature/dev-work");
     dev.write("comp2/comp2.js", "console.log(\"dev local work\");");
@@ -574,10 +472,7 @@ fn feature_branch_before_merging_main_dev_bitmap_is_still_at_0_0_1() {
 #[test]
 fn feature_branch_after_merging_main_still_on_the_feature_branch_and_bit_lane_main() {
     let (_c, dev) = feature_branch_merged_main();
-    assert_eq!(
-        sh(&dev, "git branch --show-current").trim(),
-        "feature/dev-work"
-    );
+    assert_eq!(sh(&dev, "git branch --show-current").trim(), "feature/dev-work");
     assert_eq!(list_lanes_parsed(&dev, &dev.ws)["currentLane"], "main");
 }
 
@@ -600,25 +495,14 @@ fn feature_branch_sentinel_records_the_feature_branch_head() {
 fn stale_ci_pr() -> (Case, Helper, Res) {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "teammate-merged",
-        &[("comp1/comp1.js", "console.log(\"teammate\");")],
-        "feat: teammate update",
-    );
+    pr_merged(&c.h, &c.branch, "teammate-merged", &[("comp1/comp1.js", "console.log(\"teammate\");")], "feat: teammate update");
     ci_merge(&c.h, "--no-bitmap-commit");
     sh(&dev, "git checkout -b feature/no-local-bit");
     dev.write("comp1/comp1.js", "console.log(\"dev\");");
     sh(&dev, "git add .");
     sh(&dev, "git commit -m \"feat: dev change\"");
     sh(&dev, "git push -u origin feature/no-local-bit");
-    let pr = sh_try(
-        &dev,
-        &dev.ws,
-        "bit ci pr --message \"stale-branch PR\"",
-        &[],
-    );
+    let pr = sh_try(&dev, &dev.ws, "bit ci pr --message \"stale-branch PR\"", &[]);
     (c, dev, pr)
 }
 
@@ -626,10 +510,7 @@ fn stale_ci_pr() -> (Case, Helper, Res) {
 fn stale_ci_pr_bitmap_reflects_the_post_sync_version() {
     let (_c, dev, _pr) = stale_ci_pr();
     let v = bitmap_version(&dev, "comp1");
-    assert!(
-        v == "0.0.2" || (v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit())),
-        "comp1 at {v:?}"
-    );
+    assert!(v == "0.0.2" || (v.len() == 40 && v.chars().all(|c| c.is_ascii_hexdigit())), "comp1 at {v:?}");
 }
 
 #[test]
@@ -643,23 +524,9 @@ fn stale_ci_pr_completes_successfully_despite_the_stale_starting_state() {
 fn stale_ci_pr_creates_the_lane_and_exports_it() {
     let (_c, dev, pr) = stale_ci_pr();
     let lanes = list_remote_lanes_parsed(&dev);
-    let lane = lanes["lanes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|l| l["name"] == "feature-no-local-bit")
-        .cloned();
-    let lane = lane.unwrap_or_else(|| {
-        panic!(
-            "no remote lane feature-no-local-bit: {lanes}\n{}",
-            pr.output
-        )
-    });
-    assert_eq!(
-        lane["components"].as_array().map(Vec::len),
-        Some(1),
-        "{lane}"
-    );
+    let lane = lanes["lanes"].as_array().into_iter().flatten().find(|l| l["name"] == "feature-no-local-bit").cloned();
+    let lane = lane.unwrap_or_else(|| panic!("no remote lane feature-no-local-bit: {lanes}\n{}", pr.output));
+    assert_eq!(lane["components"].as_array().map(Vec::len), Some(1), "{lane}");
 }
 
 #[test]
@@ -674,29 +541,15 @@ fn stale_ci_pr_the_sentinel_was_advanced() {
 /// workspace the cells read (`fresh_clone`: the CI workspace turned into a fresh clone; else the dev's clone pulled).
 fn new_comp(name: &str, fresh_clone: bool) -> (Case, Helper) {
     let c = setup(2, true);
-    let dev = if fresh_clone {
-        None
-    } else {
-        Some(clone_workspace(&c.h))
-    };
-    let feature = if fresh_clone {
-        "add-new-comp-clone"
-    } else {
-        "add-new-comp"
-    };
+    let dev = if fresh_clone { None } else { Some(clone_workspace(&c.h)) };
+    let feature = if fresh_clone { "add-new-comp-clone" } else { "add-new-comp" };
     sh(&c.h, &format!("git checkout -b feature/{feature}"));
-    c.h.write(
-        &format!("{name}/{name}.js"),
-        &format!("console.log(\"{name}\");"),
-    );
+    c.h.write(&format!("{name}/{name}.js"), &format!("console.log(\"{name}\");"));
     sh(&c.h, &format!("bit add {name}"));
     sh(&c.h, "git add .");
     sh(&c.h, &format!("git commit -m \"feat: add {name}\""));
     sh(&c.h, &format!("git checkout {}", c.branch));
-    sh(
-        &c.h,
-        &format!("git merge feature/{feature} --no-ff -m \"Merge {feature}\""),
-    );
+    sh(&c.h, &format!("git merge feature/{feature} --no-ff -m \"Merge {feature}\""));
     sh(&c.h, &format!("git push origin {}", c.branch));
     ci_merge(&c.h, "--no-bitmap-commit");
     match dev {
@@ -786,10 +639,7 @@ fn on_lane() -> (Case, String) {
 #[test]
 fn on_lane_we_are_on_the_bit_lane_not_main() {
     let (c, _) = on_lane();
-    assert_eq!(
-        list_lanes_parsed(&c.h, &c.h.ws)["currentLane"],
-        "feature-lane"
-    );
+    assert_eq!(list_lanes_parsed(&c.h, &c.h.ws)["currentLane"], "feature-lane");
 }
 
 #[test]
@@ -804,20 +654,10 @@ fn on_lane_sentinel_did_not_advance_to_the_lane_side_git_head() {
 
 fn cli_flag_only() -> (Case, String, String) {
     let c = setup(2, false);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "cli-flag-only",
-        &[("comp1/comp1.js", "console.log(\"cli-only\");")],
-        "feat: cli flag only",
-    );
-    let before = sh(&c.h, &format!("git rev-parse origin/{}", c.branch))
-        .trim()
-        .to_string();
+    pr_merged(&c.h, &c.branch, "cli-flag-only", &[("comp1/comp1.js", "console.log(\"cli-only\");")], "feat: cli flag only");
+    let before = sh(&c.h, &format!("git rev-parse origin/{}", c.branch)).trim().to_string();
     ci_merge(&c.h, "--no-bitmap-commit");
-    let after = sh(&c.h, &format!("git rev-parse origin/{}", c.branch))
-        .trim()
-        .to_string();
+    let after = sh(&c.h, &format!("git rev-parse origin/{}", c.branch)).trim().to_string();
     (c, before, after)
 }
 
@@ -848,10 +688,7 @@ fn multi_comp() -> (Case, Helper) {
         &c.h,
         &c.branch,
         "multi-comp",
-        &[
-            ("comp1/comp1.js", "console.log(\"c1 updated\");"),
-            ("comp3/comp3.js", "console.log(\"c3 updated\");"),
-        ],
+        &[("comp1/comp1.js", "console.log(\"c1 updated\");"), ("comp3/comp3.js", "console.log(\"c3 updated\");")],
         "feat: update components",
     );
     ci_merge(&c.h, "--no-bitmap-commit");
@@ -868,19 +705,8 @@ fn multi_comp_every_component_in_the_bitmap_should_match_its_scope_head() {
     let local = local.as_array().unwrap();
     assert!(!local.is_empty());
     for l in local {
-        let Some(r) = remote
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == l["id"])
-        else {
-            continue;
-        };
-        assert_eq!(
-            l["currentVersion"], r["localVersion"],
-            "bitmap version for {} does not match its scope HEAD",
-            l["id"]
-        );
+        let Some(r) = remote.as_array().unwrap().iter().find(|r| r["id"] == l["id"]) else { continue };
+        assert_eq!(l["currentVersion"], r["localVersion"], "bitmap version for {} does not match its scope HEAD", l["id"]);
     }
 }
 
@@ -965,13 +791,7 @@ fn no_drift_the_sentinel_should_still_advance_to_the_current_git_head() {
 fn unreachable_remote() -> (Case, Helper, Value) {
     let c = setup(2, true);
     let dev = clone_workspace(&c.h);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "remote-unreachable",
-        &[("comp1/comp1.js", "console.log(\"unreachable\");")],
-        "feat: simulate remote loss",
-    );
+    pr_merged(&c.h, &c.branch, "remote-unreachable", &[("comp1/comp1.js", "console.log(\"unreachable\");")], "feat: simulate remote loss");
     ci_merge(&c.h, "--no-bitmap-commit");
     sh(&dev, &format!("git pull origin {}", c.branch));
     settle();
@@ -992,12 +812,7 @@ fn unreachable_remote_local_bitmap_should_not_be_corrupted() {
     // legacy's cell runs after `bit status` (the previous cell)
     sh(&dev, "bit status");
     let after = dev.bitmap();
-    for k in before
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| !k.starts_with('$'))
-    {
+    for k in before.as_object().unwrap().keys().filter(|k| !k.starts_with('$')) {
         assert!(after.get(k).is_some(), "{k} missing from .bitmap: {after}");
     }
 }
@@ -1006,13 +821,7 @@ fn unreachable_remote_local_bitmap_should_not_be_corrupted() {
 
 fn transitional() -> (Case, String) {
     let c = setup(2, true);
-    pr_merged(
-        &c.h,
-        &c.branch,
-        "transitional",
-        &[("comp1/comp1.js", "console.log(\"transitional\");")],
-        "feat: transitional path",
-    );
+    pr_merged(&c.h, &c.branch, "transitional", &[("comp1/comp1.js", "console.log(\"transitional\");")], "feat: transitional path");
     let out = ci_merge(&c.h, "--message \"transitional\"");
     (c, out)
 }

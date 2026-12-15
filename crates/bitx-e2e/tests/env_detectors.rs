@@ -20,11 +20,7 @@ fn issue_text(h: &Helper, id: &str, kind: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| {
-            c["id"]
-                .as_str()
-                .is_some_and(|i| i == id || i.starts_with(&format!("{id}@")))
-        })
+        .filter(|c| c["id"].as_str().is_some_and(|i| i == id || i.starts_with(&format!("{id}@"))))
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
         .filter(|i| i["type"] == kind)
         .map(|i| i["data"].to_string())
@@ -54,20 +50,11 @@ fn an_astro_file_importing_another_component_depends_on_it() {
     h.write("button/index.js", "export const Button = 'button';\n");
     h.bit("add button");
     h.write("site/index.js", "export const site = 1;\n");
-    h.write(
-        "site/src/Welcome.astro",
-        "---\nimport { Button } from '@my-scope/button';\n---\n<div>{Button}</div>\n",
-    );
+    h.write("site/src/Welcome.astro", "---\nimport { Button } from '@my-scope/button';\n---\n<div>{Button}</div>\n");
     h.bit("add site");
     h.bit("link");
     let show = h.json("show site");
-    let deps = show
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["title"] == "dependencies")
-        .map(|f| f.to_string())
-        .unwrap_or_default();
+    let deps = show.as_array().into_iter().flatten().find(|f| f["title"] == "dependencies").map(|f| f.to_string()).unwrap_or_default();
     assert!(deps.contains("my-scope/button"), "{show}");
 }
 
@@ -85,10 +72,7 @@ fn vue_and_svelte_templates_are_not_scanned_for_imports() {
     assert!(missing.contains("missing-in-vue-script"), "{missing}");
     assert!(missing.contains("missing-in-vue-style"), "{missing}");
     assert!(missing.contains("missing-in-svelte-script"), "{missing}");
-    assert!(
-        !missing.contains("vue-template-text") && !missing.contains("svelte-template-text"),
-        "{missing}"
-    );
+    assert!(!missing.contains("vue-template-text") && !missing.contains("svelte-template-text"), "{missing}");
 }
 
 #[test]
@@ -100,10 +84,7 @@ fn an_mdx_export_inside_a_jsx_template_literal_is_not_a_dependency() {
         "<code>\n  {\n`// ...\nexport class MyEnv extends BaseEnv {\n  preview() {\n    return Preview.from({ mounter: require.resolve('./preview/mounter') });\n  }\n}\n  }`\n  }\n</code>\n",
     );
     // a real ESM import of a file that isn't there is still found
-    h.write(
-        "docs/usage.mdx",
-        "import { Example } from './missing-example';\n\n# Usage\n\n<Example />\n",
-    );
+    h.write("docs/usage.mdx", "import { Example } from './missing-example';\n\n# Usage\n\n<Example />\n");
     h.bit("add docs");
     let missing = issue_text(&h, "my-scope/docs", "MissingDependenciesOnFs");
     assert!(missing.contains("missing-example"), "{missing}");

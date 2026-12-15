@@ -13,10 +13,7 @@ const REMOTE: &str = "remote-scope";
 fn workspace(count: usize, tagged: bool) -> Helper {
     let h = Helper::with_remote(REMOTE);
     for i in 1..=count {
-        h.write(
-            &format!("comp{i}/index.js"),
-            &format!("module.exports=()=> 'comp{i}';\n"),
-        );
+        h.write(&format!("comp{i}/index.js"), &format!("module.exports=()=> 'comp{i}';\n"));
         h.bit(&format!("add comp{i} -i comp{i}"));
     }
     if tagged {
@@ -47,12 +44,7 @@ fn in_bitmap(h: &Helper, name: &str) -> bool {
 }
 
 fn ids(h: &Helper) -> Vec<String> {
-    h.json("list")
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap().to_string())
-        .collect()
+    h.json("list").as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
 }
 
 fn is_listed(h: &Helper, id: &str) -> bool {
@@ -69,10 +61,7 @@ fn removed_cfg(h: &Helper, name: &str) -> Value {
 }
 
 fn root_dir(h: &Helper, name: &str) -> String {
-    h.bitmap()[name]["rootDir"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{name} rootDir: {}", h.bitmap()))
-        .to_string()
+    h.bitmap()[name]["rootDir"].as_str().unwrap_or_else(|| panic!("{name} rootDir: {}", h.bitmap())).to_string()
 }
 
 /// Ids in a `status --json` section (entries are ids or `{id}` objects; versions stripped).
@@ -82,11 +71,7 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| {
-            e.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
-        })
+        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -118,12 +103,7 @@ fn remote_has(h: &Helper, name: &str) -> bool {
 /// `bit show <id> --json`: the `json` of the section titled `title`.
 fn show_field(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["title"] == title)
-        .map(|s| s["json"].clone())
-        .unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
+    show.as_array().into_iter().flatten().find(|s| s["title"] == title).map(|s| s["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -138,16 +118,10 @@ fn remove_new_component_with_and_without_keep_files() {
         h.bar_foo();
         h.bit("link");
         assert!(h.path("node_modules/@my-scope/bar.foo").exists());
-        h.bit(&format!(
-            "remove bar/foo --silent{}",
-            if keep { " --keep-files" } else { "" }
-        ));
+        h.bit(&format!("remove bar/foo --silent{}", if keep { " --keep-files" } else { "" }));
         assert!(!in_bitmap(&h, "bar/foo"));
         assert_eq!(h.path("bar/foo.js").exists(), keep, "keep-files {keep}");
-        assert!(
-            !h.path("node_modules/@my-scope/bar.foo").exists(),
-            "package link removed (keep {keep})"
-        );
+        assert!(!h.path("node_modules/@my-scope/bar.foo").exists(), "package link removed (keep {keep})");
         assert!(!is_listed(&h, "my-scope/bar/foo"));
     }
 }
@@ -176,16 +150,9 @@ fn remove_locally_tagged_component() {
             }
             h.bit(&format!("remove bar/foo --silent {flags}"));
             assert!(!in_bitmap(&h, "bar/foo"), "{flags}");
-            assert_eq!(
-                h.path("bar/foo.js").exists(),
-                flags.contains("keep"),
-                "{flags}"
-            );
+            assert_eq!(h.path("bar/foo.js").exists(), flags.contains("keep"), "{flags}");
             assert!(!is_listed(&h, "my-scope/bar/foo"));
-            assert!(
-                section(&h, "stagedComponents").is_empty(),
-                "nothing left to export ({flags}, {tags} tags)"
-            );
+            assert!(section(&h, "stagedComponents").is_empty(), "nothing left to export ({flags}, {tags} tags)");
         }
     }
 }
@@ -202,10 +169,7 @@ fn remove_keeps_another_staged_component() {
         h.bit(&format!("remove bar/foo --silent {flags}"));
         assert!(h.path("baz/qux.js").exists());
         assert!(in_bitmap(&h, "baz/qux"));
-        assert_eq!(
-            section(&h, "stagedComponents"),
-            vec!["my-scope/baz/qux".to_string()]
-        );
+        assert_eq!(section(&h, "stagedComponents"), vec!["my-scope/baz/qux".to_string()]);
         assert_eq!(h.listed("my-scope/baz/qux")["localVersion"], "0.0.1");
     }
 }
@@ -249,15 +213,8 @@ fn remove_an_imported_component() {
         assert!(b.path(&format!("{dir}/foo.js")).exists());
         b.bit(&format!("remove remote-scope/bar/foo --silent {flags}"));
         assert!(!in_bitmap(&b, "bar/foo"), "{flags}");
-        assert_eq!(
-            b.path(&format!("{dir}/foo.js")).exists(),
-            flags.contains("keep"),
-            "{flags}"
-        );
-        assert!(
-            remote_has(&a, "foo") || remote_has(&a, "bar/foo"),
-            "the remote is unchanged"
-        );
+        assert_eq!(b.path(&format!("{dir}/foo.js")).exists(), flags.contains("keep"), "{flags}");
+        assert!(remote_has(&a, "foo") || remote_has(&a, "bar/foo"), "the remote is unchanged");
     }
 }
 
@@ -297,10 +254,7 @@ fn remove_a_new_component_on_a_lane() {
         let h = Helper::new();
         h.bit("lane create dev");
         h.bar_foo();
-        h.bit(&format!(
-            "remove bar/foo --silent{}",
-            if keep { " --keep-files" } else { "" }
-        ));
+        h.bit(&format!("remove bar/foo --silent{}", if keep { " --keep-files" } else { "" }));
         assert!(!in_bitmap(&h, "bar/foo"));
         assert_eq!(h.path("bar/foo.js").exists(), keep);
     }
@@ -324,17 +278,10 @@ fn remove_a_snapped_component_on_a_new_lane() {
             }
             h.bit(&format!("remove bar/foo --silent {flags}"));
             assert!(!in_bitmap(&h, "bar/foo"), "{flags}");
-            assert_eq!(
-                h.path("bar/foo.js").exists(),
-                flags.contains("keep"),
-                "{flags}"
-            );
+            assert_eq!(h.path("bar/foo.js").exists(), flags.contains("keep"), "{flags}");
             assert!(!is_listed(&h, "my-scope/bar/foo"));
             let lane = h.bit("lane show dev");
-            assert!(
-                !lane.contains("bar/foo"),
-                "the lane no longer has it ({flags}, {snaps}): {lane}"
-            );
+            assert!(!lane.contains("bar/foo"), "the lane no longer has it ({flags}, {snaps}): {lane}");
             assert!(lane.contains("baz/qux"), "{lane}");
         }
     }
@@ -371,18 +318,11 @@ fn remove_by_pattern_with_an_exclusion() {
 fn remove_track_keeps_the_component_tracked_as_new() {
     for keep in [false, true] {
         let h = workspace(1, true);
-        h.bit(&format!(
-            "remove comp1 --silent --track{}",
-            if keep { " --keep-files" } else { "" }
-        ));
+        h.bit(&format!("remove comp1 --silent --track{}", if keep { " --keep-files" } else { "" }));
         assert!(in_bitmap(&h, "comp1"), "still tracked (keep {keep})");
         assert_eq!(h.path("comp1/index.js").exists(), keep, "keep {keep}");
         if keep {
-            assert!(
-                in_section(&h, "newComponents", "remote-scope/comp1"),
-                "a new component again: {}",
-                h.status()
-            );
+            assert!(in_section(&h, "newComponents", "remote-scope/comp1"), "a new component again: {}", h.status());
             assert_eq!(h.listed("remote-scope/comp1")["localVersion"], "N/A");
         }
     }
@@ -423,19 +363,13 @@ fn remove_a_main_component_while_on_a_lane() {
 fn remove_drops_a_configured_package_name() {
     let h = workspace(1, false);
     let mut map = h.bitmap();
-    map["comp1"]["config"] =
-        json!({"teambit.pkg/pkg": {"packageJson": {"name": "@custom/renamed"}}});
+    map["comp1"]["config"] = json!({"teambit.pkg/pkg": {"packageJson": {"name": "@custom/renamed"}}});
     h.write(".bitmap", &serde_json::to_string_pretty(&map).unwrap());
     h.bit("link");
-    assert!(
-        h.path("node_modules/@custom/renamed").exists(),
-        "linked under its configured name"
-    );
+    assert!(h.path("node_modules/@custom/renamed").exists(), "linked under its configured name");
     h.write("node_modules/@remote-scope/comp1/unrelated", "keep");
     h.bit("remove comp1 --silent --keep-files");
-    assert!(h
-        .path("node_modules/@remote-scope/comp1/unrelated")
-        .is_file());
+    assert!(h.path("node_modules/@remote-scope/comp1/unrelated").is_file());
     assert!(!h.path("node_modules/@custom/renamed").exists());
 }
 
@@ -523,10 +457,7 @@ fn remove_an_exported_component_leaves_the_remote() {
     h.bit("remove remote-scope/bar/foo --silent");
     assert!(!in_bitmap(&h, "bar/foo"));
     assert!(ids(&h).is_empty());
-    assert!(
-        remote_has(&h, "bar/foo") || remote_has(&h, "foo"),
-        "the remote keeps it"
-    );
+    assert!(remote_has(&h, "bar/foo") || remote_has(&h, "foo"), "the remote keeps it");
     let b = h.another_workspace("ws2", "my-scope");
     b.bit("import remote-scope/bar/foo -x");
     assert!(in_bitmap(&b, "bar/foo"));
@@ -542,10 +473,7 @@ fn remove_a_component_with_a_custom_main_file_missing() {
     h.bit("tag");
     h.remove("bar/foo-main.js");
     let s = h.status();
-    assert!(
-        s.to_string().contains("bar/foo"),
-        "status reports the missing main file: {s}"
-    );
+    assert!(s.to_string().contains("bar/foo"), "status reports the missing main file: {s}");
     h.bit("remove bar/foo --silent");
     assert!(!in_bitmap(&h, "bar/foo"));
 }
@@ -600,12 +528,7 @@ fn delete_a_tagged_component() {
     h.bit("tag");
     h.bit("link");
     h.bit("delete bar/foo --silent");
-    assert_eq!(
-        removed_cfg(&h, "bar/foo")["removed"],
-        true,
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(removed_cfg(&h, "bar/foo")["removed"], true, "{}", h.bitmap());
     assert!(!h.path("bar/foo.js").exists());
     assert!(!h.path("node_modules/@my-scope/bar.foo").exists());
     assert!(in_section(&h, "locallySoftRemoved", "my-scope/bar/foo"));
@@ -630,12 +553,7 @@ fn delete_a_range_keeps_the_files() {
     for range in ["^0.0.1", r#"">=0.0.1 <2.0.0""#] {
         let h = workspace(1, true);
         h.bit(&format!("delete comp1 --silent --range {range}"));
-        assert_eq!(
-            removed_cfg(&h, "comp1")["range"],
-            range.trim_matches('"'),
-            "{}",
-            h.bitmap()
-        );
+        assert_eq!(removed_cfg(&h, "comp1")["range"], range.trim_matches('"'), "{}", h.bitmap());
         assert!(h.path("comp1/index.js").exists(), "{range}");
     }
 }
@@ -700,26 +618,11 @@ fn delete_lane_then_recover() {
         let h = exported_lane(extra);
         let content = h.read("bar/foo.js");
         h.bit("delete bar/foo --lane --silent");
-        assert_eq!(
-            removed_cfg(&h, "bar/foo")["removed"],
-            true,
-            "{}",
-            h.bitmap()
-        );
+        assert_eq!(removed_cfg(&h, "bar/foo")["removed"], true, "{}", h.bitmap());
         assert!(!h.path("bar/foo.js").exists());
         h.bit("recover bar/foo");
-        assert!(
-            removed_cfg(&h, "bar/foo")
-                .get("removed")
-                .is_none_or(|v| v == false),
-            "{}",
-            h.bitmap()
-        );
-        assert_eq!(
-            h.read("bar/foo.js"),
-            content,
-            "recovered files (extra snap {extra})"
-        );
+        assert!(removed_cfg(&h, "bar/foo").get("removed").is_none_or(|v| v == false), "{}", h.bitmap());
+        assert_eq!(h.read("bar/foo.js"), content, "recovered files (extra snap {extra})");
         assert!(section(&h, "locallySoftRemoved").is_empty());
     }
 }
@@ -733,12 +636,7 @@ fn delete_lane_of_a_lane_only_component() {
     h.bit("snap");
     h.bit("export");
     h.bit("delete bar/foo --lane --silent");
-    assert_eq!(
-        removed_cfg(&h, "bar/foo")["removed"],
-        true,
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(removed_cfg(&h, "bar/foo")["removed"], true, "{}", h.bitmap());
     assert!(!h.path("bar/foo.js").exists());
 }
 
@@ -746,18 +644,11 @@ fn delete_lane_of_a_lane_only_component() {
 #[test]
 fn delete_lane_snaps_keeps_the_files() {
     let h = exported_lane(false);
-    let version = h.bitmap()["bar/foo"]["version"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let version = h.bitmap()["bar/foo"]["version"].as_str().unwrap().to_string();
     let content = h.read("bar/foo.js");
     h.bit(&format!("delete bar/foo --lane --silent --snaps {version}"));
     assert_eq!(h.read("bar/foo.js"), content);
-    assert!(
-        removed_cfg(&h, "bar/foo").to_string().contains(&version),
-        "{}",
-        h.bitmap()
-    );
+    assert!(removed_cfg(&h, "bar/foo").to_string().contains(&version), "{}", h.bitmap());
 }
 
 /// delete.rs `exported_lane_with_dependent_pins_main_version_like_node`,
@@ -766,11 +657,7 @@ fn delete_lane_snaps_keeps_the_files() {
 fn delete_lane_keeps_a_dependent_tracked() {
     for dependent in [true, false] {
         let h = exported_lane(false);
-        let body = if dependent {
-            "module.exports = require('@remote-scope/bar.foo');"
-        } else {
-            "module.exports = 'independent';"
-        };
+        let body = if dependent { "module.exports = require('@remote-scope/bar.foo');" } else { "module.exports = 'independent';" };
         h.write("baz/qux.js", body);
         h.bit("add baz -i baz/qux");
         h.bit("delete bar/foo --lane --silent");
@@ -796,14 +683,10 @@ fn delete_by_pattern_with_an_exclusion() {
 fn delete_keeps_other_component_config() {
     let h = workspace(1, true);
     let mut map = h.bitmap();
-    map["comp1"]["config"] =
-        json!({"teambit.pkg/pkg": {"packageJson": {"description": "preserved"}}});
+    map["comp1"]["config"] = json!({"teambit.pkg/pkg": {"packageJson": {"description": "preserved"}}});
     h.write(".bitmap", &serde_json::to_string_pretty(&map).unwrap());
     h.bit("delete comp1 --silent");
-    assert_eq!(
-        aspect(&h, "comp1", "teambit.pkg/pkg")["packageJson"]["description"],
-        "preserved"
-    );
+    assert_eq!(aspect(&h, "comp1", "teambit.pkg/pkg")["packageJson"]["description"], "preserved");
     assert_eq!(removed_cfg(&h, "comp1")["removed"], true);
 }
 
@@ -815,10 +698,7 @@ fn delete_update_main_on_a_lane() {
     h.write("comp1/index.js", "module.exports='lane';\n");
     h.bit("snap");
     h.bit("delete comp1 --silent --update-main");
-    assert_eq!(
-        removed_cfg(&h, "comp1"),
-        json!({"removed": true, "removeOnMain": true})
-    );
+    assert_eq!(removed_cfg(&h, "comp1"), json!({"removed": true, "removeOnMain": true}));
 }
 
 /// delete/completion.rs `update_main_range_keeps_lane_sources_and_marks_only_the_selected_range`.
@@ -852,10 +732,7 @@ fn delete_a_nested_component_removes_its_empty_parent() {
         h.bit("move comp1 nested/group/comp1");
         h.bit(&format!("{cmd} comp1 --silent"));
         assert!(!h.path("nested/group/comp1").exists(), "{cmd}");
-        assert!(
-            !h.path("nested/group").exists(),
-            "{cmd}: the emptied parent goes too"
-        );
+        assert!(!h.path("nested/group").exists(), "{cmd}: the emptied parent goes too");
         assert!(h.path("nested").is_dir(), "{cmd}");
     }
 }
@@ -919,10 +796,7 @@ fn soft_remove_workflow() {
     assert!(section(&a, "locallySoftRemoved").is_empty(), "exported");
     let b = a.another_workspace("ws2", "my-scope");
     let out = b.bit("import remote-scope/comp2 -x");
-    assert!(
-        out.to_lowercase().contains("delete") || out.to_lowercase().contains("removed"),
-        "{out}"
-    );
+    assert!(out.to_lowercase().contains("delete") || out.to_lowercase().contains("removed"), "{out}");
 }
 
 /// suite.rs `soft_remove_dependent_issues`.
@@ -934,12 +808,7 @@ fn deleting_a_dependency_is_an_issue_of_its_dependent() {
     h.bit("export");
     h.bit("delete comp2 --silent");
     let s = h.status();
-    assert!(
-        issues(&h, "remote-scope/comp1")
-            .iter()
-            .any(|i| i == "RemovedDependencies"),
-        "{s}"
-    );
+    assert!(issues(&h, "remote-scope/comp1").iter().any(|i| i == "RemovedDependencies"), "{s}");
 }
 
 /// suite.rs `soft_remove_workflow` (`bit list` after `bit delete`).
@@ -966,10 +835,7 @@ fn a_deleted_component_is_not_invalid() {
     let h = workspace(2, true);
     h.bit("delete comp2 --silent");
     let s = h.status();
-    assert!(
-        in_section(&h, "locallySoftRemoved", "remote-scope/comp2"),
-        "{s}"
-    );
+    assert!(in_section(&h, "locallySoftRemoved", "remote-scope/comp2"), "{s}");
     assert!(s["invalidComponents"].as_array().unwrap().is_empty(), "{s}");
 }
 
@@ -981,11 +847,7 @@ fn soft_remove_then_snap() {
     h.bit("snap");
     h.bit("delete comp1 --silent");
     h.bit("snap --ignore-issues *");
-    assert!(
-        section(&h, "locallySoftRemoved").is_empty(),
-        "the deletion is snapped: {}",
-        h.status()
-    );
+    assert!(section(&h, "locallySoftRemoved").is_empty(), "the deletion is snapped: {}", h.status());
     assert_eq!(show_field(&h, "comp1", "removed")["removed"], true);
     assert!(in_section(&h, "stagedComponents", "remote-scope/comp1"));
 }
@@ -1015,10 +877,7 @@ fn importing_a_scope_skips_deleted_components() {
     let b = a.another_workspace("ws2", "my-scope");
     b.bit("import remote-scope/* -x");
     let list = ids(&b);
-    assert!(
-        !list.contains(&"remote-scope/comp1".to_string()),
-        "{list:?}"
-    );
+    assert!(!list.contains(&"remote-scope/comp1".to_string()), "{list:?}");
     assert!(list.contains(&"remote-scope/comp2".to_string()), "{list:?}");
     assert!(list.contains(&"remote-scope/comp3".to_string()), "{list:?}");
     b.bit("import remote-scope/comp1 -x");
@@ -1034,11 +893,7 @@ fn checkout_reset_undoes_a_local_delete() {
     h.bit("delete comp1 --silent");
     assert!(in_section(&h, "locallySoftRemoved", "remote-scope/comp1"));
     h.bit("checkout reset comp1");
-    assert!(
-        section(&h, "locallySoftRemoved").is_empty(),
-        "{}",
-        h.status()
-    );
+    assert!(section(&h, "locallySoftRemoved").is_empty(), "{}", h.status());
     assert!(h.path("comp1/index.js").exists());
 }
 
@@ -1056,11 +911,7 @@ fn exporting_a_new_component_named_like_a_deleted_one_warns() {
     b.populate_in(REMOTE, 1);
     b.bit("tag");
     let r = b.run("export");
-    assert!(
-        r.out.to_lowercase().contains("deleted"),
-        "warned: {}",
-        r.out
-    );
+    assert!(r.out.to_lowercase().contains("deleted"), "warned: {}", r.out);
 }
 
 /// harmony/delete.rs `delete_and_then_remove`.
@@ -1077,10 +928,7 @@ fn delete_then_import_then_remove_leaves_a_clean_status() {
     let s = h.status();
     assert!(!in_bitmap(&h, "comp1"), "{}", h.bitmap());
     assert!(s["invalidComponents"].as_array().unwrap().is_empty(), "{s}");
-    assert!(
-        s["componentsWithIssues"].as_array().unwrap().is_empty(),
-        "{s}"
-    );
+    assert!(s["componentsWithIssues"].as_array().unwrap().is_empty(), "{s}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1100,27 +948,11 @@ fn rename_a_new_component() {
 /// rename.rs `new_component_scope_namespace_and_nondefault_source_scope_are_respected`.
 #[test]
 fn rename_a_new_component_into_another_scope_and_namespace() {
-    for (command, name, scope) in [
-        ("rename comp1 comp1 --scope scope2", "comp1", "scope2"),
-        (
-            "rename comp1 ui/comp2 --scope another-scope",
-            "ui/comp2",
-            "another-scope",
-        ),
-    ] {
+    for (command, name, scope) in [("rename comp1 comp1 --scope scope2", "comp1", "scope2"), ("rename comp1 ui/comp2 --scope another-scope", "ui/comp2", "another-scope")] {
         let h = workspace(1, false);
         h.bit(command);
-        assert_eq!(
-            h.bitmap()[name]["defaultScope"],
-            scope,
-            "{command}: {}",
-            h.bitmap()
-        );
-        assert!(
-            is_listed(&h, &format!("{scope}/{name}")),
-            "{command}: {:?}",
-            ids(&h)
-        );
+        assert_eq!(h.bitmap()[name]["defaultScope"], scope, "{command}: {}", h.bitmap());
+        assert!(is_listed(&h, &format!("{scope}/{name}")), "{command}: {:?}", ids(&h));
     }
 }
 
@@ -1152,25 +984,13 @@ fn rename_to_a_scoped_target_name_is_rejected() {
 fn rename_scope_refactor_controls_missing_packages() {
     for refactor in [false, true] {
         let h = workspace(2, false);
-        h.write(
-            "comp1/index.js",
-            "module.exports=require('@remote-scope/comp2');\n",
-        );
+        h.write("comp1/index.js", "module.exports=require('@remote-scope/comp2');\n");
         h.bit("link");
-        h.bit(&format!(
-            "rename comp2 comp2 --scope owner2.scope2{}",
-            if refactor { " --refactor" } else { "" }
-        ));
-        let missing = issues(&h, "remote-scope/comp1")
-            .iter()
-            .any(|i| i == "MissingPackagesDependenciesOnFs");
+        h.bit(&format!("rename comp2 comp2 --scope owner2.scope2{}", if refactor { " --refactor" } else { "" }));
+        let missing = issues(&h, "remote-scope/comp1").iter().any(|i| i == "MissingPackagesDependenciesOnFs");
         assert_eq!(missing, !refactor, "refactor {refactor}: {}", h.status());
         if refactor {
-            assert!(
-                h.read("comp1/index.js").contains("@owner2/scope2.comp2"),
-                "{}",
-                h.read("comp1/index.js")
-            );
+            assert!(h.read("comp1/index.js").contains("@owner2/scope2.comp2"), "{}", h.read("comp1/index.js"));
         }
     }
 }
@@ -1184,11 +1004,7 @@ fn rename_updates_generator_envs_in_workspace_jsonc() {
     h.write("workspace.jsonc", &ws);
     h.bit("rename comp1 comp2");
     let after = h.read("workspace.jsonc");
-    assert!(
-        after.contains("\"remote-scope/comp2\", \"teambit.node/node\"")
-            || after.contains("remote-scope/comp2\",\n"),
-        "{after}"
-    );
+    assert!(after.contains("\"remote-scope/comp2\", \"teambit.node/node\"") || after.contains("remote-scope/comp2\",\n"), "{after}");
     assert!(!after.contains("[\"remote-scope/comp1\""), "{after}");
 }
 
@@ -1209,17 +1025,10 @@ fn rename_a_new_component_moves_it_to_the_default_directory() {
 fn rename_without_default_directory_goes_under_components() {
     let h = workspace(1, false);
     let ws = h.read("workspace.jsonc");
-    let ws: String = ws
-        .lines()
-        .filter(|l| !l.contains("\"defaultDirectory\""))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let ws: String = ws.lines().filter(|l| !l.contains("\"defaultDirectory\"")).collect::<Vec<_>>().join("\n");
     h.write("workspace.jsonc", &ws);
     h.bit("rename comp1 renamed-component");
-    assert_eq!(
-        root_dir(&h, "renamed-component"),
-        "components/renamed-component"
-    );
+    assert_eq!(root_dir(&h, "renamed-component"), "components/renamed-component");
     assert!(h.path("components/renamed-component/index.js").is_file());
 }
 
@@ -1233,14 +1042,9 @@ fn rename_relocates_a_new_component_unless_preserved() {
         h.write(".bitignore", "comp1/private/**\n");
         h.write("comp1/private/secret.txt", "ignored source bytes\n");
         std::fs::create_dir_all(h.path("comp1/empty/deep")).unwrap();
-        h.bit(&format!(
-            "rename comp1 comp2{}",
-            if preserve { " --preserve" } else { "" }
-        ));
+        h.bit(&format!("rename comp1 comp2{}", if preserve { " --preserve" } else { "" }));
         if preserve {
-            assert!(
-                h.path("comp1/private/secret.txt").is_file() || root_dir(&h, "comp2") != "comp1"
-            );
+            assert!(h.path("comp1/private/secret.txt").is_file() || root_dir(&h, "comp2") != "comp1");
             continue;
         }
         let target = root_dir(&h, "comp2");
@@ -1260,19 +1064,11 @@ fn exported_ws() -> Helper {
 fn rename_an_exported_component_with_deprecate() {
     let h = exported_ws();
     h.bit("rename comp1 comp2 --deprecate");
-    assert_eq!(
-        section(&h, "newComponents"),
-        vec!["remote-scope/comp2".to_string()]
-    );
+    assert_eq!(section(&h, "newComponents"), vec!["remote-scope/comp2".to_string()]);
     let dep = aspect(&h, "comp1", "teambit.component/deprecation");
     assert_eq!(dep["deprecate"], true, "{}", h.bitmap());
     assert_eq!(dep["newId"]["name"], "comp2", "{dep}");
-    assert_eq!(
-        aspect(&h, "comp2", "teambit.component/renaming")["renamedFrom"]["name"],
-        "comp1",
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(aspect(&h, "comp2", "teambit.component/renaming")["renamedFrom"]["name"], "comp1", "{}", h.bitmap());
     for name in ["comp1", "comp2"] {
         assert!(is_listed(&h, &format!("remote-scope/{name}")));
     }
@@ -1284,17 +1080,9 @@ fn rename_an_exported_component_with_deprecate() {
 fn rename_an_exported_component_deletes_the_original() {
     let h = exported_ws();
     h.bit("rename comp1 comp2");
-    assert_eq!(
-        section(&h, "newComponents"),
-        vec!["remote-scope/comp2".to_string()]
-    );
+    assert_eq!(section(&h, "newComponents"), vec!["remote-scope/comp2".to_string()]);
     assert_eq!(removed_cfg(&h, "comp1")["removed"], true, "{}", h.bitmap());
-    assert_eq!(
-        aspect(&h, "comp2", "teambit.component/renaming")["renamedFrom"]["name"],
-        "comp1",
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(aspect(&h, "comp2", "teambit.component/renaming")["renamedFrom"]["name"], "comp1", "{}", h.bitmap());
 }
 
 /// rename/exported.rs `exported_rename_can_change_the_new_scope_and_delete_the_old_component` (`--scope`).
@@ -1302,10 +1090,7 @@ fn rename_an_exported_component_deletes_the_original() {
 fn rename_an_exported_component_into_another_scope() {
     let h = exported_ws();
     h.bit("rename comp1 comp2 --scope org.ui");
-    assert_eq!(
-        section(&h, "newComponents"),
-        vec!["org.ui/comp2".to_string()]
-    );
+    assert_eq!(section(&h, "newComponents"), vec!["org.ui/comp2".to_string()]);
 }
 
 /// rename/exported.rs `invalid_name_and_occupied_destination_do_not_leave_new_component_directories`.
@@ -1330,18 +1115,12 @@ fn rename_refactor_keeps_crlf_line_endings() {
     let h = workspace(2, true);
     h.bit("export");
     h.write("comp1/index.js", "module.exports=()=> 'comp1';\r\n");
-    h.write(
-        "comp2/index.js",
-        "const value=require('@remote-scope/comp1');\r\nmodule.exports=value;\n",
-    );
+    h.write("comp2/index.js", "const value=require('@remote-scope/comp1');\r\nmodule.exports=value;\n");
     h.bit("rename comp1 comp11 --refactor");
     let target = root_dir(&h, "comp11");
     let renamed = h.read(&format!("{target}/index.js"));
     assert!(renamed.ends_with("';\r\n"), "{renamed:?}");
-    assert_eq!(
-        h.read("comp2/index.js"),
-        "const value=require('@remote-scope/comp11');\r\nmodule.exports=value;\n"
-    );
+    assert_eq!(h.read("comp2/index.js"), "const value=require('@remote-scope/comp11');\r\nmodule.exports=value;\n");
 }
 
 /// rename/lanes.rs `lane_rename_removal_merges_to_main_only_when_the_source_exists_on_main` (main_exists = true).
@@ -1358,20 +1137,11 @@ fn a_rename_on_a_lane_deletes_the_original_on_main_after_merge() {
     h.bit("rename comp1 comp11");
     h.bit("snap --ignore-issues *");
     h.bit("export");
-    assert!(
-        section(&h, "locallySoftRemoved").is_empty(),
-        "the deletion of comp1 is snapped and exported: {}",
-        h.status()
-    );
+    assert!(section(&h, "locallySoftRemoved").is_empty(), "the deletion of comp1 is snapped and exported: {}", h.status());
     h.bit("switch main -x");
     h.bit("lane merge renamed -x");
     // legacy reads it from `show` (showAspectConfig): main's head is the lane's deletion of comp1
-    assert_eq!(
-        show_field(&h, "comp1", "removed")["removed"],
-        true,
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(show_field(&h, "comp1", "removed")["removed"], true, "{}", h.bitmap());
     assert!(in_bitmap(&h, "comp11"));
 }
 
@@ -1388,10 +1158,7 @@ const FORK: &str = "teambit.component/forking";
 fn remote_workspace(count: usize) -> (Helper, Helper) {
     let a = Helper::with_remote(DOTTED);
     for i in 1..=count {
-        a.write(
-            &format!("comp{i}/index.js"),
-            &format!("module.exports=()=> 'comp{i}';\n"),
-        );
+        a.write(&format!("comp{i}/index.js"), &format!("module.exports=()=> 'comp{i}';\n"));
         a.bit(&format!("add comp{i} -i comp{i}"));
     }
     a.bit("tag");
@@ -1418,10 +1185,7 @@ fn fork_a_local_component() {
     let h = exported(1);
     let before = h.bitmap()["comp1"].clone();
     h.bit("fork comp1 comp2 -x");
-    assert_eq!(
-        section(&h, "newComponents"),
-        vec!["remote-scope/comp2".to_string()]
-    );
+    assert_eq!(section(&h, "newComponents"), vec!["remote-scope/comp2".to_string()]);
     let origin = aspect(&h, "comp2", FORK);
     assert_eq!(origin["forkedFrom"]["name"], "comp1", "{}", h.bitmap());
     assert_eq!(origin["forkedFrom"]["scope"], REMOTE);
@@ -1435,10 +1199,7 @@ fn fork_no_link_omits_the_provenance() {
     let h = exported(1);
     h.bit("fork comp1 comp-no-link --no-link");
     assert!(aspect(&h, "comp-no-link", FORK).is_null(), "{}", h.bitmap());
-    assert_eq!(
-        section(&h, "newComponents"),
-        vec!["remote-scope/comp-no-link".to_string()]
-    );
+    assert_eq!(section(&h, "newComponents"), vec!["remote-scope/comp-no-link".to_string()]);
 }
 
 /// fork.rs `no_link_omits_only_original_provenance_not_the_new_package_link`: without -x the fork is installed and
@@ -1448,10 +1209,7 @@ fn fork_links_the_new_component() {
     for flags in ["", " --no-link"] {
         let h = exported(1);
         h.bit(&format!("fork comp1 comp2{flags}"));
-        assert!(
-            h.path("node_modules/@remote-scope/comp2").is_dir(),
-            "{flags}"
-        );
+        assert!(h.path("node_modules/@remote-scope/comp2").is_dir(), "{flags}");
     }
 }
 
@@ -1465,10 +1223,7 @@ fn a_fork_can_be_snapped_and_exported() {
     h.bit("export");
     assert_eq!(h.bitmap()["comp1"], original);
     let origin = show_field(&h, "comp2", "forking");
-    assert!(
-        origin.to_string().contains("comp1"),
-        "forkedFrom kept in the version: {origin}"
-    );
+    assert!(origin.to_string().contains("comp1"), "forkedFrom kept in the version: {origin}");
     assert!(remote_has(&h, "comp2"));
 }
 
@@ -1476,10 +1231,7 @@ fn a_fork_can_be_snapped_and_exported() {
 #[test]
 fn fork_with_scope_path_and_preserve() {
     let h = exported(1);
-    h.write(
-        "comp1/old-widget.js",
-        "class OldWidget {} module.exports=OldWidget;\n",
-    );
+    h.write("comp1/old-widget.js", "class OldWidget {} module.exports=OldWidget;\n");
     let original = h.read("comp1/old-widget.js");
     h.bit("fork comp1 new-widget --scope target.scope --path copies/widget --preserve -x");
     assert_eq!(root_dir(&h, "new-widget"), "copies/widget");
@@ -1495,33 +1247,16 @@ fn fork_skip_config_and_env() {
     map["comp1"]["config"] = json!({"teambit.pkg/pkg": {"packageJson": {"forkFixture": "original"}}, "teambit.envs/envs": {"env": "teambit.harmony/node"}});
     h.write(".bitmap", &serde_json::to_string_pretty(&map).unwrap());
     h.bit("fork comp1 comp2 --skip-config --env teambit.harmony/empty-env -x");
-    assert_eq!(
-        aspect(&h, "comp2", FORK)["forkedFrom"]["name"],
-        "comp1",
-        "{}",
-        h.bitmap()
-    );
-    assert!(
-        aspect(&h, "comp2", "teambit.pkg/pkg").is_null(),
-        "{}",
-        h.bitmap()
-    );
-    assert_eq!(
-        aspect(&h, "comp2", "teambit.envs/envs")["env"],
-        "teambit.harmony/empty-env",
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(aspect(&h, "comp2", FORK)["forkedFrom"]["name"], "comp1", "{}", h.bitmap());
+    assert!(aspect(&h, "comp2", "teambit.pkg/pkg").is_null(), "{}", h.bitmap());
+    assert_eq!(aspect(&h, "comp2", "teambit.envs/envs")["env"], "teambit.harmony/empty-env", "{}", h.bitmap());
 }
 
 /// fork/options.rs `local_refactor_updates_dependents_but_keeps_the_original_component`.
 #[test]
 fn fork_refactor_updates_dependents() {
     let h = exported(1);
-    h.write(
-        "dependent/index.js",
-        "module.exports=require('@remote-scope/comp1');\n",
-    );
+    h.write("dependent/index.js", "module.exports=require('@remote-scope/comp1');\n");
     h.bit("add dependent -i dependent");
     h.bit("fork comp1 comp2 --refactor -x");
     let text = h.read("dependent/index.js");
@@ -1536,23 +1271,14 @@ fn fork_a_new_component_with_preserve_and_refactor() {
     let h = workspace(1, false);
     let original = h.read("comp1/index.js");
     let row = h.bitmap()["comp1"].clone();
-    h.write(
-        "dependent/index.js",
-        "module.exports=require('@remote-scope/comp1');\n",
-    );
+    h.write("dependent/index.js", "module.exports=require('@remote-scope/comp1');\n");
     h.bit("add dependent -i dependent");
     h.bit("link");
     h.bit("fork comp1 copied-component --preserve --refactor -x");
     assert_eq!(h.read("comp1/index.js"), original);
     assert_eq!(h.bitmap()["comp1"], row);
-    assert_eq!(
-        h.read(&format!("{}/index.js", root_dir(&h, "copied-component"))),
-        original
-    );
-    assert_eq!(
-        h.read("dependent/index.js"),
-        "module.exports=require('@remote-scope/copied-component');\n"
-    );
+    assert_eq!(h.read(&format!("{}/index.js", root_dir(&h, "copied-component"))), original);
+    assert_eq!(h.read("dependent/index.js"), "module.exports=require('@remote-scope/copied-component');\n");
 }
 
 /// fork/options.rs `remote_ast_fork_refactors_source_identifiers_and_filenames` (bitx renames identifiers by default;
@@ -1560,10 +1286,7 @@ fn fork_a_new_component_with_preserve_and_refactor() {
 #[test]
 fn fork_a_remote_typescript_component_renames_files_and_identifiers() {
     let a = Helper::with_remote(DOTTED);
-    a.write(
-        "old-widget/index.ts",
-        "export { OldWidget } from './old-widget';\n",
-    );
+    a.write("old-widget/index.ts", "export { OldWidget } from './old-widget';\n");
     a.write("old-widget/old-widget.ts", "export class OldWidget {}\n");
     a.bit("add old-widget -i old-widget");
     a.bit("tag --ignore-issues *");
@@ -1571,19 +1294,9 @@ fn fork_a_remote_typescript_component_renames_files_and_identifiers() {
     let b = a.another_workspace("ws2", "my-scope");
     b.bit("fork org.remote/old-widget new-widget -x");
     let root = root_dir(&b, "new-widget");
-    assert!(
-        b.path(&format!("{root}/new-widget.ts")).is_file(),
-        "{:?}",
-        std::fs::read_dir(b.path(&root))
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect::<Vec<_>>()
-    );
+    assert!(b.path(&format!("{root}/new-widget.ts")).is_file(), "{:?}", std::fs::read_dir(b.path(&root)).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
     assert!(!b.path(&format!("{root}/old-widget.ts")).exists());
-    assert!(b
-        .read(&format!("{root}/new-widget.ts"))
-        .contains("NewWidget"));
+    assert!(b.read(&format!("{root}/new-widget.ts")).contains("NewWidget"));
 }
 
 /// fork/options.rs `occupied_target_path_failure_preserves_the_existing_untracked_file`.
@@ -1610,23 +1323,9 @@ fn fork_a_remote_component_with_skip_config_env_and_path() {
     let b = a.another_workspace("ws2", "my-scope");
     b.bit("fork org.remote/comp1 comp-copy --skip-config --env teambit.harmony/empty-env --path copies/remote --preserve -x");
     assert_eq!(root_dir(&b, "comp-copy"), "copies/remote");
-    assert_eq!(
-        aspect(&b, "comp-copy", "teambit.envs/envs")["env"],
-        "teambit.harmony/empty-env",
-        "{}",
-        b.bitmap()
-    );
-    assert!(
-        aspect(&b, "comp-copy", "teambit.pkg/pkg").is_null(),
-        "{}",
-        b.bitmap()
-    );
-    assert_eq!(
-        aspect(&b, "comp-copy", FORK)["forkedFrom"]["name"],
-        "comp1",
-        "{}",
-        b.bitmap()
-    );
+    assert_eq!(aspect(&b, "comp-copy", "teambit.envs/envs")["env"], "teambit.harmony/empty-env", "{}", b.bitmap());
+    assert!(aspect(&b, "comp-copy", "teambit.pkg/pkg").is_null(), "{}", b.bitmap());
+    assert_eq!(aspect(&b, "comp-copy", FORK)["forkedFrom"]["name"], "comp1", "{}", b.bitmap());
 }
 
 /// fork/remote.rs `remote_fork_defaults_the_target_name_and_retains_scoped_original_provenance`.
@@ -1634,10 +1333,7 @@ fn fork_a_remote_component_with_skip_config_env_and_path() {
 fn fork_a_remote_component_keeps_its_name() {
     let (_a, b) = remote_workspace(1);
     b.bit("fork org.remote/comp1 -x");
-    assert_eq!(
-        section(&b, "newComponents"),
-        vec!["my-scope/comp1".to_string()]
-    );
+    assert_eq!(section(&b, "newComponents"), vec!["my-scope/comp1".to_string()]);
     assert_eq!(ids(&b), vec!["my-scope/comp1".to_string()]);
     let origin = aspect(&b, "comp1", FORK);
     assert_eq!(origin["forkedFrom"]["scope"], DOTTED, "{}", b.bitmap());
@@ -1649,20 +1345,9 @@ fn fork_a_remote_component_keeps_its_name() {
 fn fork_a_remote_wildcard() {
     let (_a, b) = remote_workspace(2);
     b.bit(r#"fork "org.remote/*" --scope target.scope -x"#);
-    assert_eq!(
-        ids(&b),
-        vec![
-            "target.scope/comp1".to_string(),
-            "target.scope/comp2".to_string()
-        ]
-    );
+    assert_eq!(ids(&b), vec!["target.scope/comp1".to_string(), "target.scope/comp2".to_string()]);
     for name in ["comp1", "comp2"] {
-        assert_eq!(
-            aspect(&b, name, FORK)["forkedFrom"]["name"],
-            name,
-            "{}",
-            b.bitmap()
-        );
+        assert_eq!(aspect(&b, name, FORK)["forkedFrom"]["name"], name, "{}", b.bitmap());
     }
 }
 
@@ -1671,13 +1356,7 @@ fn fork_a_remote_wildcard() {
 fn fork_comma_separated_remote_ids() {
     let (_a, b) = remote_workspace(3);
     b.bit(r#"fork "org.remote/comp1,org.remote/comp3" --scope target.scope -x"#);
-    assert_eq!(
-        ids(&b),
-        vec![
-            "target.scope/comp1".to_string(),
-            "target.scope/comp3".to_string()
-        ]
-    );
+    assert_eq!(ids(&b), vec!["target.scope/comp1".to_string(), "target.scope/comp3".to_string()]);
 }
 
 /// fork/remote.rs `pattern_with_an_explicit_target_preserves_the_released_validation_error`.
@@ -1753,11 +1432,7 @@ fn deleting_a_file_of_a_new_component_keeps_it_new() {
     let h = Helper::new();
     bar_foo_and_baz(&h);
     h.remove("bar/baz.js");
-    assert!(
-        in_section(&h, "newComponents", "my-scope/bar/foo"),
-        "{}",
-        h.status()
-    );
+    assert!(in_section(&h, "newComponents", "my-scope/bar/foo"), "{}", h.status());
 }
 
 /// delete_files.rs `tag_and_then_delete_a_file`.
@@ -1767,11 +1442,7 @@ fn deleting_a_file_of_a_tagged_component_modifies_it() {
     bar_foo_and_baz(&h);
     h.bit("tag bar/foo --ignore-issues *");
     h.remove("bar/baz.js");
-    assert!(
-        in_section(&h, "modifiedComponents", "my-scope/bar/foo"),
-        "{}",
-        h.status()
-    );
+    assert!(in_section(&h, "modifiedComponents", "my-scope/bar/foo"), "{}", h.status());
 }
 
 /// delete_files.rs `adding_a_file_tagging_it_deleting_it_and_then_tagging_again`.
@@ -1795,10 +1466,7 @@ fn a_deleted_file_is_not_in_the_next_version() {
 /// rename/aspects.rs `workspace`: `remote-scope/my-aspect` (an aspect: `teambit.harmony/aspect` env).
 fn aspect_workspace(exported: bool) -> Helper {
     let h = workspace(0, false);
-    h.write(
-        "remote-scope/my-aspect/index.ts",
-        "export { MyAspectAspect } from './my-aspect.aspect';\n",
-    );
+    h.write("remote-scope/my-aspect/index.ts", "export { MyAspectAspect } from './my-aspect.aspect';\n");
     h.write("remote-scope/my-aspect/my-aspect.aspect.ts", "import { Aspect } from '@teambit/harmony'; export const MyAspectAspect = Aspect.create({id:'remote-scope/my-aspect'});\n");
     h.bit("add remote-scope/my-aspect -i my-aspect");
     h.bit("env set my-aspect teambit.harmony/aspect");
@@ -1812,16 +1480,7 @@ fn aspect_workspace(exported: bool) -> Helper {
 /// rename/aspects.rs `new_aspect_rename_changes_directory_filenames_and_classes_unless_preserved`.
 #[test]
 fn rename_a_new_aspect_renames_directory_files_and_classes_unless_preserved() {
-    for (flag, dir, class, old_dir, old_class) in [
-        ("", "foo", "FooAspect", "my-aspect", "MyAspectAspect"),
-        (
-            " --preserve",
-            "my-aspect",
-            "MyAspectAspect",
-            "foo",
-            "FooAspect",
-        ),
-    ] {
+    for (flag, dir, class, old_dir, old_class) in [("", "foo", "FooAspect", "my-aspect", "MyAspectAspect"), (" --preserve", "my-aspect", "MyAspectAspect", "foo", "FooAspect")] {
         let h = aspect_workspace(false);
         h.bit(&format!("rename my-aspect foo{flag}"));
         let path = format!("remote-scope/{dir}");
@@ -1829,10 +1488,7 @@ fn rename_a_new_aspect_renames_directory_files_and_classes_unless_preserved() {
         let text = h.read(&format!("{path}/{dir}.aspect.ts"));
         assert!(text.contains(class), "{flag}: {text}");
         assert!(!text.contains(old_class), "{flag}: {text}");
-        assert!(
-            !h.path(&format!("{path}/{old_dir}.aspect.ts")).exists(),
-            "{flag}"
-        );
+        assert!(!h.path(&format!("{path}/{old_dir}.aspect.ts")).exists(), "{flag}");
         assert_eq!(root_dir(&h, "foo"), path, "{flag}");
     }
 }
@@ -1877,20 +1533,12 @@ fn fork_with_an_invalid_env_fails() {
 fn delete_lane_pins_the_main_version_for_dependents() {
     for dependent in [true, false] {
         let h = exported_lane(false);
-        let body = if dependent {
-            "module.exports = require('@remote-scope/bar.foo');"
-        } else {
-            "module.exports = 'independent';"
-        };
+        let body = if dependent { "module.exports = require('@remote-scope/bar.foo');" } else { "module.exports = 'independent';" };
         h.write("baz/qux.js", body);
         h.bit("add baz -i baz/qux");
         h.bit("delete bar/foo --lane --silent");
         let ws = h.read("workspace.jsonc");
-        assert_eq!(
-            ws.contains("\"@remote-scope/bar.foo\""),
-            dependent,
-            "dependent {dependent}: {ws}"
-        );
+        assert_eq!(ws.contains("\"@remote-scope/bar.foo\""), dependent, "dependent {dependent}: {ws}");
         if dependent {
             assert!(ws.contains("0.0.1"), "{ws}");
         }

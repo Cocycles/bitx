@@ -44,13 +44,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    assert!(Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(&h.ws)
-        .arg(&dst)
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success());
     dst
 }
 
@@ -58,13 +52,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    assert!(Command::new(posix_tool("cp"))
-        .arg("-a")
-        .arg(snap)
-        .arg(&h.ws)
-        .status()
-        .unwrap()
-        .success());
+    assert!(Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success());
 }
 
 fn strip_jsonc(s: &str) -> String {
@@ -127,47 +115,28 @@ fn list_len(h: &Helper) -> usize {
 }
 
 fn is_listed(h: &Helper, id: &str) -> bool {
-    h.json("list")
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["id"] == id)
+    h.json("list").as_array().unwrap().iter().any(|c| c["id"] == id)
 }
 
 /// `showComponentParsedHarmonyByTitle(id, title)`.
 fn show_field(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["title"] == title)
-        .map(|s| s["json"].clone())
-        .unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
+    show.as_array().into_iter().flatten().find(|s| s["title"] == title).map(|s| s["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
 }
 
 /// `logParsed(id)`.
 fn log(h: &Helper, id: &str) -> Vec<Value> {
-    h.json(&format!("log {id}"))
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    h.json(&format!("log {id}")).as_array().cloned().unwrap_or_default()
 }
 
 fn log_entry(h: &Helper, id: &str, key: &str, value: &str) -> Value {
     let entries = log(h, id);
-    entries
-        .iter()
-        .find(|l| l[key] == value)
-        .cloned()
-        .unwrap_or_else(|| panic!("no {key}={value} in log {id}: {entries:?}"))
+    entries.iter().find(|l| l[key] == value).cloned().unwrap_or_else(|| panic!("no {key}={value} in log {id}: {entries:?}"))
 }
 
 /// `getHead(name)`.
 fn head(h: &Helper, name: &str) -> String {
-    h.json(&format!("cat-component {name}"))["head"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    h.json(&format!("cat-component {name}"))["head"].as_str().unwrap().to_string()
 }
 
 /// `populateComponents(n, undefined, suffix)` over existing components: their bodies rewritten.
@@ -193,46 +162,21 @@ fn ws(n: usize) -> Helper {
 /// The remote scope directory has `name`'s model object (`catComponent(id, remotePath)` doesn't throw).
 fn remote_has(h: &Helper, name: &str) -> bool {
     let dir = h.root.join(R);
-    let idx: Value = fs::read_to_string(dir.join("index.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
+    let idx: Value = fs::read_to_string(dir.join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     idx["components"].as_array().into_iter().flatten().any(|c| {
-        c["id"]["name"] == name
-            && c["hash"].as_str().is_some_and(|hash| {
-                dir.join("objects")
-                    .join(&hash[..2])
-                    .join(&hash[2..])
-                    .is_file()
-            })
+        c["id"]["name"] == name && c["hash"].as_str().is_some_and(|hash| dir.join("objects").join(&hash[..2]).join(&hash[2..]).is_file())
     })
 }
 
 /// `bit <line>` with extra environment variables.
 fn run_env(h: &Helper, line: &str, envs: &[(&str, &str)]) -> Run {
     let mut c = Command::new(bin());
-    c.current_dir(&h.ws)
-        .args(line.split_whitespace())
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .env_remove("BITX_DEBUG");
+    c.current_dir(&h.ws).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG");
     for (k, v) in envs {
         c.env(k, v);
     }
     let o = c.output().unwrap();
-    Run {
-        out: strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )),
-        ok: o.status.success(),
-    }
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))), ok: o.status.success() }
 }
 
 // ---------------------------------------------------------------- deleting on a lane, then installing (npm CI registry)
@@ -272,10 +216,7 @@ fn lane_delete_then_install_missing_dep() -> (Helper, String) {
 fn lane_delete_then_install_missing_dep_status_has_no_removed_dependencies() {
     let (h, _) = lane_delete_then_install_missing_dep();
     let issues = status_issue_types(&h);
-    assert!(
-        !issues.iter().any(|i| i == "RemovedDependencies"),
-        "{issues:?}"
-    );
+    assert!(!issues.iter().any(|i| i == "RemovedDependencies"), "{issues:?}");
 }
 
 /// … › bit snap should not fail due to removedDependencies error, also it should save the correct dep version
@@ -317,9 +258,7 @@ fn lane_delete_with_dependents_pins_the_main_version() {
     h.bit("delete comp2 --silent --lane");
     let pkg = format!("@{R}/comp2");
     let deps = policy(&h)["dependencies"].clone();
-    let v = deps[&pkg]
-        .as_str()
-        .unwrap_or_else(|| panic!("{pkg} not in the policy: {deps}"));
+    let v = deps[&pkg].as_str().unwrap_or_else(|| panic!("{pkg} not in the policy: {deps}"));
     assert!(v.contains("0.0.1"), "{v}");
     assert!(!v.contains("0.0.0-"), "{v}");
 }
@@ -330,8 +269,7 @@ fn lane_delete_with_dependents_plain_install_succeeds() {
     let h = lane_with_exported_snaps(2);
     h.bit("delete comp2 --silent --lane");
     h.bit("install");
-    let pkg: Value =
-        serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp2/package.json"))).unwrap();
+    let pkg: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp2/package.json"))).unwrap();
     assert_eq!(pkg["version"], "0.0.1", "installed from main: {pkg}");
 }
 
@@ -432,12 +370,7 @@ fn checkout_head_of_a_deleted_diverged_component_is_blocked() {
     let before = h.bitmap()["comp1"].clone();
     let r = h.run("checkout head comp1");
     assert!(r.out.contains("comp1"), "{}", r.out);
-    assert!(
-        r.out
-            .contains("component is merge-pending and cannot be checked out"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("component is merge-pending and cannot be checked out"), "{}", r.out);
     assert_eq!(h.bitmap()["comp1"], before);
 }
 
@@ -486,12 +419,7 @@ fn deleted_snap() -> Snaps {
     h.bit(&format!("delete comp2 --silent --snaps {first}"));
     h.bit("snap");
     h.bit("export");
-    Snaps {
-        h,
-        first,
-        second,
-        before_deleting,
-    }
+    Snaps { h, first, second, before_deleting }
 }
 
 /// delete specific snaps › should not show the current snap as deleted
@@ -500,14 +428,7 @@ fn delete_snaps_current_snap_is_not_deleted() {
     let s = deleted_snap();
     let d = show_field(&s.h, "comp2", "removed");
     assert_eq!(d["removed"], false, "{d}");
-    assert!(
-        d["snaps"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{d}"))
-            .iter()
-            .any(|x| x == &s.first),
-        "{d}"
-    );
+    assert!(d["snaps"].as_array().unwrap_or_else(|| panic!("{d}")).iter().any(|x| x == &s.first), "{d}");
 }
 
 /// delete specific snaps › should show the specific snap as deleted in bit log
@@ -515,10 +436,7 @@ fn delete_snaps_current_snap_is_not_deleted() {
 fn delete_snaps_log_marks_the_snap_deleted() {
     let s = deleted_snap();
     assert_eq!(log_entry(&s.h, "comp2", "hash", &s.first)["deleted"], true);
-    assert_eq!(
-        log_entry(&s.h, "comp2", "hash", &s.second)["deleted"],
-        false
-    );
+    assert_eq!(log_entry(&s.h, "comp2", "hash", &s.second)["deleted"], false);
 }
 
 /// delete specific snaps › bit list should show the component, because it is not deleted in head
@@ -543,10 +461,7 @@ fn delete_snaps_recover_removes_the_snaps_data() {
 fn delete_multiple_snaps() {
     let s = deleted_snap();
     restore(&s.h, &s.before_deleting);
-    s.h.bit(&format!(
-        "delete comp2 --silent --snaps {},{}",
-        s.first, s.second
-    ));
+    s.h.bit(&format!("delete comp2 --silent --snaps {},{}", s.first, s.second));
     s.h.bit("snap");
     assert_eq!(log_entry(&s.h, "comp2", "hash", &s.first)["deleted"], true);
     assert_eq!(log_entry(&s.h, "comp2", "hash", &s.second)["deleted"], true);
@@ -751,10 +666,7 @@ fn hard_delete_without_the_feature_is_blocked() {
     h.bit("tag");
     h.bit("export");
     let out = h.fails("delete comp1 --hard --silent");
-    assert!(
-        out.contains("requires an interactive confirmation by a human"),
-        "{out}"
-    );
+    assert!(out.contains("requires an interactive confirmation by a human"), "{out}");
     assert!(remote_has(&h, "comp1"));
 }
 
@@ -766,11 +678,7 @@ fn hard_delete_with_the_feature_removes_it_from_the_remote() {
     h.bit("tag");
     h.bit("export");
     assert!(remote_has(&h, "comp1"));
-    let r = run_env(
-        &h,
-        &format!("delete {R}/comp1 --silent --hard"),
-        &[("BIT_FEATURES", "hard-delete")],
-    );
+    let r = run_env(&h, &format!("delete {R}/comp1 --silent --hard"), &[("BIT_FEATURES", "hard-delete")]);
     assert!(r.ok, "{}", r.out);
     assert!(!remote_has(&h, "comp1"));
 }

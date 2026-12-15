@@ -1,8 +1,8 @@
 //! npm registries: which registry serves a package (from .npmrc), auth, and tarball download into a
 //! content-addressed store verified by the lockfile integrity.
 
-use crate::program::BIT;
 use std::collections::HashMap;
+use crate::program::BIT;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,10 +27,7 @@ pub fn bit_cloud_scopes_hint(registry: &str) -> String {
             BIT_CLOUD_SCOPES.join(", ")
         );
     }
-    format!(
-        "{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)",
-        BIT_CLOUD_SCOPES.join(", ")
-    )
+    format!("{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)", BIT_CLOUD_SCOPES.join(", "))
 }
 pub const BIT_REGISTRY: &str = "https://node-registry.bit.cloud";
 
@@ -44,43 +41,31 @@ pub fn npm_registry() -> String {
 /// in Bit's global config (legacy's CFG_REGISTRY_URL_KEY, `bit config set registry <url>`: a self-hosted bit.cloud's),
 /// else node-registry.bit.cloud.
 pub fn bit_registry() -> String {
-    url_override("BITX_BIT_REGISTRY_URL")
-        .or_else(configured_bit_registry)
-        .unwrap_or_else(|| BIT_REGISTRY.to_string())
+    url_override("BITX_BIT_REGISTRY_URL").or_else(configured_bit_registry).unwrap_or_else(|| BIT_REGISTRY.to_string())
 }
 
 /// The `registry` Bit's global config sets (read once per process)
 fn configured_bit_registry() -> Option<String> {
     static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CONFIGURED
-        .get_or_init(|| {
-            crate::remote::GlobalConfig::load()
-                .get("registry")
-                .map(|v| v.trim().trim_end_matches('/').to_string())
-                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
-        })
+        .get_or_init(|| crate::remote::GlobalConfig::load().get("registry").map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://")))
         .clone()
 }
 
 /// [`BIT_DEFAULT_SOURCE`], naming Bit's config when its `registry` (a self-hosted bit.cloud's) is the one.
 fn bit_default_source() -> String {
     if url_override("BITX_BIT_REGISTRY_URL").is_none() && configured_bit_registry().is_some() {
-        return "Bit's registry (`registry` in Bit's config): Bit's default, proxying npm"
-            .to_string();
+        return "Bit's registry (`registry` in Bit's config): Bit's default, proxying npm".to_string();
     }
     BIT_DEFAULT_SOURCE.to_string()
 }
 
 fn url_override(var: &str) -> Option<String> {
-    std::env::var(var)
-        .ok()
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| !v.is_empty())
+    std::env::var(var).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty())
 }
 
 /// npm's abbreviated metadata, full metadata as the fallback
-pub const ABBREVIATED_METADATA: &str =
-    "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
+pub const ABBREVIATED_METADATA: &str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
 
 /// Where the default registry comes from when it is bit.cloud's: legacy's `installFromBitDevRegistry` (default true)
 /// replaces an unset or npm default registry with Bit's, which proxies npm for the packages it doesn't hold itself.
@@ -130,28 +115,17 @@ pub struct Registries {
 /// the stand-in for npm's (`BITX_NPM_REGISTRY_URL`, tests).
 fn is_npm_registry(uri: &str) -> bool {
     let uri = uri.trim();
-    uri.is_empty()
-        || uri == NPM_REGISTRY
-        || format!("{NPM_REGISTRY}/").starts_with(uri)
-        || uri.trim_end_matches('/') == npm_registry()
+    uri.is_empty() || uri == NPM_REGISTRY || format!("{NPM_REGISTRY}/").starts_with(uri) || uri.trim_end_matches('/') == npm_registry()
 }
 
 /// The workspace's `teambit.dependencies/dependency-resolver` config (null without one)
 fn dependency_resolver_config(workspace_root: &Path) -> serde_json::Value {
-    let ws_config = crate::workspace::Workspace::find(workspace_root)
-        .ok()
-        .and_then(|ws| ws.config().ok().flatten());
-    ws_config
-        .as_ref()
-        .map(|c| c["teambit.dependencies/dependency-resolver"].clone())
-        .unwrap_or(serde_json::Value::Null)
+    let ws_config = crate::workspace::Workspace::find(workspace_root).ok().and_then(|ws| ws.config().ok().flatten());
+    ws_config.as_ref().map(|c| c["teambit.dependencies/dependency-resolver"].clone()).unwrap_or(serde_json::Value::Null)
 }
 
 /// The default registry ([`Registries::load`]), where it comes from, and whether it's Bit's put in place of npm's
-fn default_registry_of(
-    npm: &super::npm_config::NpmConfig,
-    dr: &serde_json::Value,
-) -> (String, String, bool) {
+fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Value) -> (String, String, bool) {
     let bit = bit_registry();
     let from_bit = dr["installFromBitDevRegistry"] != false
         // BITX_BIT_CLOUD=off: never ask bit.cloud's own registry (sandboxed runs, tests that must stay off
@@ -160,14 +134,7 @@ fn default_registry_of(
         && (crate::remote::cloud_url_allowed(&bit) || !crate::remote::is_cloud_registry_url(&bit));
     match npm.registry() {
         Some((r, s)) if !(from_bit && is_npm_registry(&r)) => (r, s, false),
-        Some((_, s)) => (
-            bit,
-            format!(
-                "{}, in place of npm's registry set in {s}",
-                bit_default_source()
-            ),
-            true,
-        ),
+        Some((_, s)) => (bit, format!("{}, in place of npm's registry set in {s}", bit_default_source()), true),
         None if from_bit => (bit, bit_default_source(), true),
         None => (npm_registry(), "npm's default".to_string(), false),
     }
@@ -181,16 +148,13 @@ fn default_registry_of(
 /// Read without [`Registries::load`]'s side effects (the network settings it installs).
 pub fn not_bit_cloud(project: &Path) -> Option<String> {
     // (read once per project and process: `outdated()` asks on every command that may need the runtime)
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<String>>>> =
-        std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
     if let Some(r) = seen.lock().unwrap().get(project) {
         return r.clone();
     }
     let r = not_bit_cloud_with(project, &super::npm_config::Inputs::current());
-    seen.lock()
-        .unwrap()
-        .insert(project.to_path_buf(), r.clone());
+    seen.lock().unwrap().insert(project.to_path_buf(), r.clone());
     r
 }
 
@@ -199,17 +163,8 @@ fn not_bit_cloud_with(project: &Path, sys: &super::npm_config::Inputs) -> Option
     let (default, ..) = default_registry_of(&npm, &dependency_resolver_config(project));
     let scoped = npm.scoped_registries();
     let stand_in = url_override("BITX_BIT_REGISTRY_URL");
-    let on_bit = |url: &str| {
-        crate::remote::is_cloud_registry_url(url)
-            || stand_in.as_deref() == Some(url.trim_end_matches('/'))
-    };
-    std::iter::once(default)
-        .chain(
-            BIT_CLOUD_SCOPES
-                .iter()
-                .filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone())),
-        )
-        .find(|r| !on_bit(r))
+    let on_bit = |url: &str| crate::remote::is_cloud_registry_url(url) || stand_in.as_deref() == Some(url.trim_end_matches('/'));
+    std::iter::once(default).chain(BIT_CLOUD_SCOPES.iter().filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone()))).find(|r| !on_bit(r))
 }
 
 impl Registries {
@@ -225,10 +180,7 @@ impl Registries {
         let sys = super::npm_config::Inputs::current();
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
         let globals = crate::remote::GlobalConfig::load();
-        let network =
-            super::network::install(super::network::Network::resolve(&npm, &sys, &dr, &|k| {
-                globals.get(k)
-            }));
+        let network = super::network::install(super::network::Network::resolve(&npm, &sys, &dr, &|k| globals.get(k)));
         let (default, default_source, bit_default) = default_registry_of(&npm, &dr);
         let scoped_full = npm.scoped_registries();
         // (a registry's own path may hold a token - Gemfury's - so the log never shows it)
@@ -240,14 +192,8 @@ impl Registries {
             default,
             default_source,
             bit_default,
-            scoped: scoped_full
-                .iter()
-                .map(|(s, (r, _))| (s.clone(), r.clone()))
-                .collect(),
-            scoped_source: scoped_full
-                .into_iter()
-                .map(|(s, (_, src))| (s, src))
-                .collect(),
+            scoped: scoped_full.iter().map(|(s, (r, _))| (s.clone(), r.clone())).collect(),
+            scoped_source: scoped_full.into_iter().map(|(s, (_, src))| (s, src)).collect(),
             npm,
             network,
             hosts: Default::default(),
@@ -283,10 +229,7 @@ impl Registries {
     /// A scope's configured registry and where it was configured.
     pub fn scoped_registry(&self, scope: &str) -> Option<(&str, &str)> {
         let r = self.scoped.get(scope)?;
-        Some((
-            r.as_str(),
-            self.scoped_source.get(scope).map_or("", String::as_str),
-        ))
+        Some((r.as_str(), self.scoped_source.get(scope).map_or("", String::as_str)))
     }
 
     /// The configured scopes, sorted.
@@ -317,23 +260,18 @@ impl Registries {
         let hosts = self.hosts.lock().unwrap();
         let h = hosts.get(&host)?;
         let cut = match h.last_answer {
-            None => {
-                h.failed >= HOST_CUT_OFF_AFTER
-                    && h.first_failure
-                        .is_some_and(|t| t.elapsed() >= HOST_CUT_OFF_FOR)
-            }
+            None => h.failed >= HOST_CUT_OFF_AFTER && h.first_failure.is_some_and(|t| t.elapsed() >= HOST_CUT_OFF_FOR),
             Some(at) => h.failed >= stalled_after(in_flight) && at.elapsed() >= HOST_STALLED_FOR,
         };
         cut.then_some(h.failed)
     }
 
+
     /// Record how a request to `url` ended: answered (any HTTP status - a 5xx or a 429 is the registry answering, and
     /// is retried with backoff), or failed below HTTP (`connection_failed`: no connection, a timeout, a body that
     /// never finished - [`connection_level`]).
     pub fn note_connection(&self, url: &str, connection_failed: bool) {
-        let Some(host) = super::npm_config::host_of(url) else {
-            return;
-        };
+        let Some(host) = super::npm_config::host_of(url) else { return };
         let mut hosts = self.hosts.lock().unwrap();
         let e = hosts.entry(host).or_default();
         if connection_failed {
@@ -361,11 +299,7 @@ impl Registries {
             }
             gates = self.gate_freed.wait(gates).unwrap();
         }
-        HostTurn {
-            gates: self.gates.clone(),
-            freed: self.gate_freed.clone(),
-            host,
-        }
+        HostTurn { gates: self.gates.clone(), freed: self.gate_freed.clone(), host }
     }
 
     /// `url`'s host answered 429 (or 503 with a Retry-After): it's given half the requests it has in flight from now on,
@@ -377,16 +311,10 @@ impl Registries {
         let now_limit = (g.in_flight / 2).max(1);
         g.limit = Some(g.limit.map_or(now_limit, |l| l.min(now_limit)));
         g.answered_since = 0;
-        let due = g
-            .said
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        let due = g.said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         if due {
             g.said = Some(std::time::Instant::now());
-            let line = format!(
-                "{host} is rate-limiting this install: waiting {} s, then {} request(s) at a time",
-                wait.as_secs().max(1),
-                g.limit.unwrap_or(1)
-            );
+            let line = format!("{host} is rate-limiting this install: waiting {} s, then {} request(s) at a time", wait.as_secs().max(1), g.limit.unwrap_or(1));
             crate::progress::log(&format!("registry: {line}"));
             let (phase, ..) = crate::progress::snapshot();
             if let Some(p) = phase {
@@ -401,9 +329,7 @@ impl Registries {
     pub(crate) fn note_answered(&self, url: &str) {
         let host = super::npm_config::host_of(url).unwrap_or_default();
         let mut gates = self.gates.lock().unwrap();
-        let Some(g) = gates.get_mut(&host) else {
-            return;
-        };
+        let Some(g) = gates.get_mut(&host) else { return };
         let Some(l) = g.limit else { return };
         g.answered_since += 1;
         if g.answered_since >= 2 * l {
@@ -432,21 +358,12 @@ impl Registries {
 
     /// pnpm's `registries` (`default` and scopes, with a trailing slash) and `authHeaderByUri` (`//host/path/` → header).
     pub fn pnpm_config(&self) -> (HashMap<String, String>, HashMap<String, String>) {
-        let mut registries: HashMap<String, String> = self
-            .scoped
-            .iter()
-            .map(|(s, r)| (s.clone(), format!("{r}/")))
-            .collect();
+        let mut registries: HashMap<String, String> = self.scoped.iter().map(|(s, r)| (s.clone(), format!("{r}/"))).collect();
         registries.insert("default".into(), format!("{}/", self.default));
         let mut auth: HashMap<String, String> = HashMap::new();
         for r in registries.values() {
             if let Some(h) = self.auth_header(r, r.trim_end_matches('/')) {
-                let uri = format!(
-                    "{}/",
-                    r.trim_start_matches("https:")
-                        .trim_start_matches("http:")
-                        .trim_end_matches('/')
-                );
+                let uri = format!("{}/", r.trim_start_matches("https:").trim_start_matches("http:").trim_end_matches('/'));
                 auth.insert(uri, h);
             }
         }
@@ -464,10 +381,7 @@ impl Registries {
         // (the same scheme, host and port as Bit's registry, at or under its path, for the registry and the URL
         // alike: never `node-registry.bit.cloud.evil.com`, `node-registry.bit.cloud@evil.com` or another port)
         let bit = [bit_registry(), BIT_REGISTRY.to_string()];
-        if bit
-            .iter()
-            .any(|b| super::npm_config::under(registry, b) && super::npm_config::under(url, b))
-        {
+        if bit.iter().any(|b| super::npm_config::under(registry, b) && super::npm_config::under(url, b)) {
             return self.bit_token.as_ref().map(|t| format!("Bearer {t}"));
         }
         None
@@ -476,34 +390,21 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
-        format!(
-            "{}/{name}/-/{unscoped}-{version}.tgz",
-            self.registry_for(name)
-        )
+        format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 
     /// Remember where `name@version`'s tarball is: a packument's `dist.tarball`, or a `resolution.tarball` a graph or
     /// bit.lock recorded - relative to the package's registry when it's relative (pnpm's `new URL(tarball, registry)`).
     pub fn remember_tarball(&self, name: &str, version: &str, tarball: &str) {
-        let Some(url) = resolve_url(tarball, &self.registry_for(name)) else {
-            return;
-        };
-        self.tarballs
-            .lock()
-            .unwrap()
-            .insert(format!("{name}@{version}"), url);
+        let Some(url) = resolve_url(tarball, &self.registry_for(name)) else { return };
+        self.tarballs.lock().unwrap().insert(format!("{name}@{version}"), url);
     }
 
     /// Where `name@version`'s tarball is downloaded from: the `dist.tarball` known for it (`remember_tarball`),
     /// whatever its host, else the registry's standard path (`tarball_url`) - pnpm's choice, a resolution from the
     /// packument downloading exactly its `dist.tarball`, a lockfile entry without one the standard path.
     pub fn tarball_for(&self, name: &str, version: &str) -> (String, bool) {
-        match self
-            .tarballs
-            .lock()
-            .unwrap()
-            .get(&format!("{name}@{version}"))
-        {
+        match self.tarballs.lock().unwrap().get(&format!("{name}@{version}")) {
             Some(u) => (u.clone(), true),
             None => (self.tarball_url(name, version), false),
         }
@@ -512,20 +413,12 @@ impl Registries {
     /// Whether `name@version`'s tarball came from somewhere else than first tried this install (a recorded URL, or
     /// the standard path, that didn't serve it): its lockfile entry says where it is now.
     pub fn tarball_moved(&self, name: &str, version: &str) -> bool {
-        self.moved
-            .lock()
-            .unwrap()
-            .contains(&format!("{name}@{version}"))
+        self.moved.lock().unwrap().contains(&format!("{name}@{version}"))
     }
 
     /// The tarball pins this install replaced with the registry's (`name@version: <pin> (<why>)`), sorted.
     pub fn pins_dropped(&self) -> Vec<String> {
-        self.pins_dropped
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect()
+        self.pins_dropped.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect()
     }
 
     /// `name@version`'s integrity came from the registry (none was recorded with its pin): a tarball pinned on another
@@ -555,14 +448,7 @@ impl Registries {
     pub fn tarball_to_record(&self, name: &str, version: &str) -> Option<String> {
         let (url, known) = self.tarball_for(name, version);
         // (without the protocol, and without a registry's `user:pass@`: the packument's URLs carry none)
-        let bare = |u: &str| {
-            super::npm_config::without_userinfo(u)
-                .replace("%2f", "/")
-                .replace("%2F", "/")
-                .split_once("://")
-                .map(|(_, r)| r.to_string())
-                .unwrap_or_default()
-        };
+        let bare = |u: &str| super::npm_config::without_userinfo(u).replace("%2f", "/").replace("%2F", "/").split_once("://").map(|(_, r)| r.to_string()).unwrap_or_default();
         (known && bare(&url) != bare(&self.tarball_url(name, version))).then_some(url)
     }
 }
@@ -579,10 +465,7 @@ fn resolve_url(url: &str, base: &str) -> Option<String> {
         // the registry's own host under the other scheme (a registry behind a TLS-terminating proxy that describes
         // itself as `http://`): the registry's scheme - its credentials never go out over plain HTTP, and the
         // port the registry listens on answers the registry's protocol
-        if !their.eq_ignore_ascii_case(scheme)
-            && super::npm_config::host_of(url).is_some()
-            && super::npm_config::host_of(url) == super::npm_config::host_of(base)
-        {
+        if !their.eq_ignore_ascii_case(scheme) && super::npm_config::host_of(url).is_some() && super::npm_config::host_of(url) == super::npm_config::host_of(base) {
             return Some(format!("{scheme}://{after}"));
         }
         return Some(url.to_string());
@@ -635,8 +518,7 @@ pub const RATE_LIMIT_BUDGET: Duration = Duration::from_secs(120);
 
 /// Whether a request's failure is the registry rate-limiting: a 429, or a 503 that says when to come back.
 pub fn rate_limited(err: &str) -> bool {
-    err.contains("responded with HTTP 429")
-        || (err.contains("responded with HTTP 503") && err.contains("retry after "))
+    err.contains("responded with HTTP 429") || (err.contains("responded with HTTP 503") && err.contains("retry after "))
 }
 
 /// Whether a request that failed with `last` after `attempt` tries and `waited` in backoff is tried again: up to
@@ -693,46 +575,18 @@ pub fn connection_level(err: &str) -> bool {
         return false;
     }
     let e = err.to_lowercase();
-    [
-        "os error",
-        "io:",
-        "io error",
-        "connection",
-        "timed out",
-        "timeout",
-        "no complete response",
-        "broke off",
-        "reset",
-        "refused",
-        "broken pipe",
-        "unexpected eof",
-        "dns",
-        "lookup",
-        "tls",
-        "certificate",
-        "not attempted",
-        "network",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
+    ["os error", "io:", "io error", "connection", "timed out", "timeout", "no complete response", "broke off", "reset", "refused", "broken pipe", "unexpected eof", "dns", "lookup", "tls", "certificate", "not attempted", "network"]
+        .iter()
+        .any(|m| e.contains(m))
 }
 
 /// Whether a request's failure is its host's name not resolving (no DNS record, no DNS server answering) - the
 /// operating system's resolver errors as the HTTP client reports them on macOS, Linux and Windows.
 pub fn dns_failure(err: &str) -> bool {
     let e = err.to_lowercase();
-    [
-        "failed to lookup address",
-        "nodename nor servname",
-        "name or service not known",
-        "no such host is known",
-        "temporary failure in name resolution",
-        "no address associated with hostname",
-        "dns error",
-        "getaddrinfo",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
+    ["failed to lookup address", "nodename nor servname", "name or service not known", "no such host is known", "temporary failure in name resolution", "no address associated with hostname", "dns error", "getaddrinfo"]
+        .iter()
+        .any(|m| e.contains(m))
 }
 
 /// Whether a registry request's failure is worth another try: no answer in time, a connection refused or cut off,
@@ -741,72 +595,34 @@ pub fn dns_failure(err: &str) -> bool {
 /// stays the same (404, a refused token). One still failing after the retries fails the install: only a definitive
 /// answer leaves a package out.
 pub fn transient(err: &str) -> bool {
-    if let Some(status) = err
-        .split("HTTP ")
-        .nth(1)
-        .and_then(|r| r.get(..3))
-        .and_then(|c| c.parse::<u16>().ok())
-    {
+    if let Some(status) = err.split("HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()) {
         // (a 400 from a registry that isn't bit.cloud answering a token-less request: a proxy's hiccup as often as
         // not - retried, then it fails the install; see `definitive`)
-        return matches!(status, 408 | 409 | 425 | 429)
-            || status >= 500
-            || (status == 400 && !definitive(err));
+        return matches!(status, 408 | 409 | 425 | 429) || status >= 500 || (status == 400 && !definitive(err));
     }
     let e = err.to_lowercase();
-    [
-        "timed out",
-        "timeout",
-        "no complete response",
-        "connection",
-        "broke off",
-        "reset",
-        "broken pipe",
-        "unexpected eof",
-        "dns",
-        "lookup",
-        "temporarily",
-        "network",
-        "io error",
-        "io:",
-        "os error",
-        "tls",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
+    ["timed out", "timeout", "no complete response", "connection", "broke off", "reset", "broken pipe", "unexpected eof", "dns", "lookup", "temporarily", "network", "io error", "io:", "os error", "tls"]
+        .iter()
+        .any(|m| e.contains(m))
 }
 
 /// The HTTP status a request's failure reports (`… responded with HTTP 404 …`), if it got that far.
 pub fn http_status(err: &str) -> Option<u16> {
-    err.split(" responded with HTTP ")
-        .nth(1)
-        .and_then(|r| r.get(..3))
-        .and_then(|c| c.parse::<u16>().ok())
+    err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok())
 }
 
 /// Whether a request's failure is a host name that doesn't exist (no DNS record): asked again it fails the same, so
 /// it isn't retried - unlike a resolver that didn't answer this time ("temporary failure in name resolution").
 pub fn dns_no_such_host(err: &str) -> bool {
     let e = err.to_lowercase();
-    [
-        "nodename nor servname",
-        "name or service not known",
-        "no such host is known",
-        "no address associated with hostname",
-    ]
-    .iter()
-    .any(|m| e.contains(m))
+    ["nodename nor servname", "name or service not known", "no such host is known", "no address associated with hostname"].iter().any(|m| e.contains(m))
 }
 
 /// Whether a registry's answer says for good that a package isn't there for this install: not found (404, 410), or not
 /// allowed (401, 403, and bit.cloud's 400 for a private package asked without a token - `status_error` adds its
 /// hint then). Any other failure is not an answer about the package: another registry's 400 is retried, then fails.
 pub fn definitive(err: &str) -> bool {
-    let status = err
-        .split(" responded with HTTP ")
-        .nth(1)
-        .and_then(|r| r.get(..3))
-        .and_then(|c| c.parse::<u16>().ok());
+    let status = err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok());
     match status {
         Some(400) => err.contains(&not_logged_in_hint()),
         Some(s) => matches!(s, 401 | 403 | 404 | 410),
@@ -819,32 +635,20 @@ pub fn definitive(err: &str) -> bool {
 /// step, never past 30 s - or the registry's own `Retry-After` when it sent one (at most 60 s).
 pub fn backoff(attempt: u32, err: &str) -> Duration {
     const MAX_MS: u64 = 30_000;
-    if let Some(secs) = err
-        .split("retry after ")
-        .nth(1)
-        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|n| n.parse::<u64>().ok())
-    {
+    if let Some(secs) = err.split("retry after ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<u64>().ok()) {
         // (a little at random on top, so the requests it held back don't all come back in the same instant)
         let jitter = (uuid::Uuid::new_v4().as_u128() as u64) % 500;
         return Duration::from_millis((secs * 1000).min(60_000) + jitter);
     }
     let base: u64 = if err.contains("HTTP 429") { 2000 } else { 500 };
-    let ms = base
-        .saturating_mul(1u64 << attempt.saturating_sub(1).min(10))
-        .min(MAX_MS);
+    let ms = base.saturating_mul(1u64 << attempt.saturating_sub(1).min(10)).min(MAX_MS);
     let jitter = (uuid::Uuid::new_v4().as_u128() as u64) % (ms / 2 + 1);
     Duration::from_millis((ms + jitter).min(MAX_MS))
 }
 
 /// ` (retry after N s)` when the registry said when to come back (`Retry-After` in seconds), else nothing.
 fn retry_after_note<B>(resp: &ureq::http::Response<B>) -> String {
-    resp.headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|s| format!(" (retry after {s} s)"))
-        .unwrap_or_default()
+    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).map(|s| format!(" (retry after {s} s)")).unwrap_or_default()
 }
 
 /// Why bit.cloud's registry answered 404 (or 400) to a request without a token: its private packages answer so to
@@ -855,26 +659,15 @@ fn not_logged_in_hint() -> String {
 
 /// Whether `url` is on bit.cloud's registry (node-registry.bit.cloud, or the configured bit registry).
 fn on_bit_registry(url: &str) -> bool {
-    [bit_registry(), BIT_REGISTRY.to_string()].iter().any(|b| {
-        url.strip_prefix(b.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    [bit_registry(), BIT_REGISTRY.to_string()].iter().any(|b| url.strip_prefix(b.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 /// `{url} responded with HTTP {status}`, with [`not_logged_in_hint`] when it's bit.cloud's registry answering 404 or
 /// 400 to a request that carried no token (`sent_auth`: an Authorization header went with it).
 fn status_error<B>(url: &str, resp: &ureq::http::Response<B>, sent_auth: bool) -> anyhow::Error {
     let code = resp.status().as_u16();
-    let hint = if !sent_auth && (code == 404 || code == 400) && on_bit_registry(url) {
-        format!("; {}", not_logged_in_hint())
-    } else {
-        String::new()
-    };
-    anyhow!(
-        "{url} responded with HTTP {}{}{hint}",
-        resp.status(),
-        retry_after_note(resp)
-    )
+    let hint = if !sent_auth && (code == 404 || code == 400) && on_bit_registry(url) { format!("; {}", not_logged_in_hint()) } else { String::new() };
+    anyhow!("{url} responded with HTTP {}{}{hint}", resp.status(), retry_after_note(resp))
 }
 
 /// [`not_logged_in_hint`] once, at the end, in an error that joined several requests' failures.
@@ -894,17 +687,8 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
     let mut by_host: HashMap<String, usize> = HashMap::new();
     let mut example: HashMap<String, &str> = HashMap::new();
     for f in failures.iter().filter(|f| connection_level(f)) {
-        let Some(url) = f
-            .find("http://")
-            .or_else(|| f.find("https://"))
-            .map(|i| &f[i..])
-        else {
-            continue;
-        };
-        let Some(host) = super::npm_config::host_of(url.split_whitespace().next().unwrap_or(url))
-        else {
-            continue;
-        };
+        let Some(url) = f.find("http://").or_else(|| f.find("https://")).map(|i| &f[i..]) else { continue };
+        let Some(host) = super::npm_config::host_of(url.split_whitespace().next().unwrap_or(url)) else { continue };
         *by_host.entry(host.clone()).or_default() += 1;
         // (an error that says what happened, rather than that the host was skipped after it)
         let e = example.entry(host).or_insert(f);
@@ -919,16 +703,9 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
     let (default, source) = regs.default_registry();
     // (a host whose name doesn't resolve - a company registry looked up off its network - isn't one cutting
     // connections: said as it is)
-    let of_host: Vec<&String> = failures
-        .iter()
-        .filter(|f| f.contains(host.as_str()))
-        .collect();
+    let of_host: Vec<&String> = failures.iter().filter(|f| f.contains(host.as_str())).collect();
     // (the configured registry standing in for its pinned tarballs refused the request: credentials, not the network)
-    let refused = of_host.iter().find_map(|f| {
-        ["401", "403"]
-            .into_iter()
-            .find(|s| f.contains(&format!("either: it answered {s}")))
-    });
+    let refused = of_host.iter().find_map(|f| ["401", "403"].into_iter().find(|s| f.contains(&format!("either: it answered {s}"))));
     let dns = of_host.iter().any(|f| dns_failure(f));
     let why = match (dns, refused) {
         (true, None) => "its name doesn't resolve (DNS lookup failed): a host only reachable inside a company network or VPN".to_string(),
@@ -941,28 +718,18 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
         if n == 1 { "package" } else { "packages" },
         super::npm_config::redact(default)
     )];
-    if regs.bit_is_default()
-        && super::npm_config::host_of(default).as_deref() == Some(host.as_str())
-    {
+    if regs.bit_is_default() && super::npm_config::host_of(default).as_deref() == Some(host.as_str()) {
         lines.push("bit.cloud's registry is Bit's default, serving npm's packages too (installFromBitDevRegistry): a network that blocks it can install from npm directly with \"installFromBitDevRegistry\": false in workspace.jsonc's teambit.dependencies/dependency-resolver".into());
     }
     for scope in regs.scopes() {
-        if let Some((r, s)) = regs
-            .scoped_registry(&scope)
-            .filter(|(r, _)| super::npm_config::host_of(r).as_deref() == Some(host.as_str()))
-        {
-            lines.push(format!(
-                "{scope}:registry {}/ (from {s})",
-                super::npm_config::redact(r)
-            ));
+        if let Some((r, s)) = regs.scoped_registry(&scope).filter(|(r, _)| super::npm_config::host_of(r).as_deref() == Some(host.as_str())) {
+            lines.push(format!("{scope}:registry {}/ (from {s})", super::npm_config::redact(r)));
         }
     }
     let net = regs.network();
     lines.extend(net.describe());
     if net.https_proxy.is_none() && net.http_proxy.is_none() {
-        lines.push(
-            "no proxy (none in npm's config, workspace.jsonc, Bit's config, or HTTPS_PROXY)".into(),
-        );
+        lines.push("no proxy (none in npm's config, workspace.jsonc, Bit's config, or HTTPS_PROXY)".into());
     }
     if let Some(e) = example.get(&host) {
         lines.push(format!("first error: {e}"));
@@ -972,21 +739,13 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
 
 /// Where [`Downloader::dist_integrity`] records `name@version`'s integrity once it looked it up
 fn integrity_cache_file(name: &str, version: &str) -> PathBuf {
-    crate::platform::bitx_dir()
-        .join("cache")
-        .join("integrity")
-        .join(crate::hash::sha1_hex(
-            format!("{name}@{version}").as_bytes(),
-        ))
+    crate::platform::bitx_dir().join("cache").join("integrity").join(crate::hash::sha1_hex(format!("{name}@{version}").as_bytes()))
 }
 
 /// `name@version`'s integrity as [`Downloader::dist_integrity`] recorded it (a published version's never changes), without
 /// the registry: None when it was never looked up on this machine
 pub fn cached_integrity(name: &str, version: &str) -> Option<String> {
-    std::fs::read_to_string(integrity_cache_file(name, version))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|i| !i.is_empty())
+    std::fs::read_to_string(integrity_cache_file(name, version)).ok().map(|s| s.trim().to_string()).filter(|i| !i.is_empty())
 }
 
 /// `~/.bitx/store/v1/<sha512-hex>/` holds an extracted package (the tarball's `package/` contents).
@@ -1008,27 +767,16 @@ impl Store {
     }
 
     pub fn has(&self, integrity: &str) -> bool {
-        self.path_for(integrity)
-            .map(|p| p.join(".complete").exists())
-            .unwrap_or(false)
+        self.path_for(integrity).map(|p| p.join(".complete").exists()).unwrap_or(false)
     }
 
     /// [`Store::has`], and the entry recorded as used now when it is: its `.complete` marker's modification time,
     /// rewritten when it's a day old (one stat per package, a write at most once a day) - what store pruning
     /// (`install::prune`) reads as the last time an install used the package.
     pub fn has_and_mark(&self, integrity: &str) -> bool {
-        let Ok(marker) = self.path_for(integrity).map(|p| p.join(".complete")) else {
-            return false;
-        };
-        let Ok(meta) = fs::metadata(&marker) else {
-            return false;
-        };
-        if meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_none_or(|a| a > Duration::from_secs(24 * 60 * 60))
-        {
+        let Ok(marker) = self.path_for(integrity).map(|p| p.join(".complete")) else { return false };
+        let Ok(meta) = fs::metadata(&marker) else { return false };
+        if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|a| a > Duration::from_secs(24 * 60 * 60)) {
             if let Ok(f) = fs::OpenOptions::new().write(true).open(&marker) {
                 let _ = f.set_modified(std::time::SystemTime::now());
             }
@@ -1047,9 +795,7 @@ pub fn integrity_digest(integrity: &str) -> Result<(&'static str, String)> {
     } else {
         bail!("unsupported integrity \"{integrity}\"");
     };
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .context("decoding integrity")?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64).context("decoding integrity")?;
     Ok((algo, raw.iter().map(|b| format!("{b:02x}")).collect()))
 }
 
@@ -1060,9 +806,7 @@ pub struct Downloader {
 
 impl Downloader {
     pub fn new() -> Self {
-        Self {
-            agents: super::network::current().agents(),
-        }
+        Self { agents: super::network::current().agents() }
     }
 
     fn agent(&self, url: &str) -> &ureq::Agent {
@@ -1083,13 +827,9 @@ impl Downloader {
     ) -> Result<(usize, Option<String>)> {
         // a tarball's URL, a git repository's commit (see `remote`)
         if super::remote::is_remote_version(version) {
-            return self
-                .fetch_remote(regs, store, version, integrity)
-                .map(|n| (n, None))
-                .with_context(|| format!("fetching {name}@{version}"));
+            return self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"));
         }
-        self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published)
-            .map_err(hint_once)
+        self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
     }
 
     /// [`Self::fetch_into_store`]'s download, each fallback registry's failure joined to the first's.
@@ -1109,8 +849,7 @@ impl Downloader {
             return Ok((packed.bytes.len(), None));
         }
         let registry = regs.registry_for(name);
-        let integrity_failed =
-            |e: &anyhow::Error| format!("{e:#}").contains("integrity check failed");
+        let integrity_failed = |e: &anyhow::Error| format!("{e:#}").contains("integrity check failed");
         // the packument's dist.tarball when known (pnpm downloads exactly that), else the registry's standard path
         let (url, _) = regs.tarball_for(name, version);
         let first = match self.fetch_from(regs, store, &registry, &url, integrity) {
@@ -1132,8 +871,7 @@ impl Downloader {
                 let unscoped = name.rsplit('/').next().unwrap_or(name);
                 let npm = npm_registry();
                 let npm_url = format!("{npm}/{name}/-/{unscoped}-{version}.tgz");
-                self.fetch_from(regs, store, &npm, &npm_url, integrity)
-                    .map_err(|npm_err| anyhow!("{e:#} (from {registry}); {npm}: {npm_err:#}"))
+                self.fetch_from(regs, store, &npm, &npm_url, integrity).map_err(|npm_err| anyhow!("{e:#} (from {registry}); {npm}: {npm_err:#}"))
             }
             r => r,
         };
@@ -1149,8 +887,7 @@ impl Downloader {
         // legacy's install gets when it resolves the version again from the registry (its lockfile entry then records
         // no tarball), and what bitx records too - each such pin reported. Not for a host that refused the request
         // (401, 403: its credentials are the fix), nor one that failed otherwise (5xx: retried, then an error)
-        let off_host = super::npm_config::host_of(&url).is_some()
-            && super::npm_config::host_of(&url) != super::npm_config::host_of(&registry);
+        let off_host = super::npm_config::host_of(&url).is_some() && super::npm_config::host_of(&url) != super::npm_config::host_of(&registry);
         let first = match first {
             Err(e) if off_host && !integrity_failed(&e) => {
                 let msg = format!("{e:#}");
@@ -1173,33 +910,17 @@ impl Downloader {
             }
             // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
             // it again only adds to what a resetting registry is sent)
-            Err(e)
-                if !integrity_failed(&e)
-                    && !connection_level(&format!("{e:#}"))
-                    && regs
-                        .host_cut_off(&registry, regs.network().tarball_concurrency())
-                        .is_none() =>
-            {
-                match self
-                    .dist_tarball(regs, &registry, name, version)
-                    .filter(|u| *u != url)
-                {
-                    Some(alt) => {
-                        regs.remember_tarball(name, version, &alt);
-                        let r = self
-                            .fetch_from(regs, store, &registry, &alt, integrity)
-                            .map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
-                        if r.is_ok() {
-                            regs.moved
-                                .lock()
-                                .unwrap()
-                                .insert(format!("{name}@{version}"));
-                        }
-                        r
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+                Some(alt) => {
+                    regs.remember_tarball(name, version, &alt);
+                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
+                    if r.is_ok() {
+                        regs.moved.lock().unwrap().insert(format!("{name}@{version}"));
                     }
-                    None => Err(e),
+                    r
                 }
-            }
+                None => Err(e),
+            },
             r => r,
         };
         match first {
@@ -1207,21 +928,14 @@ impl Downloader {
             // a recorded integrity no registry serves (recorded from a mirror): the registry's published
             // dist.integrity, only when asked to accept it (it's then recorded in bit.lock, for review)
             Err(e) if integrity_failed(&e) => {
-                let published = self
-                    .dist_integrity(regs, name, version)
-                    .map_err(|m| anyhow!("{e:#}; registry metadata: {m:#}"))?;
+                let published = self.dist_integrity(regs, name, version).map_err(|m| anyhow!("{e:#}; registry metadata: {m:#}"))?;
                 if published == integrity {
                     return Err(e);
                 }
                 // (the registry standing in for a tarball recorded on another host: only the recorded integrity will do
                 // - other bytes under the name and version are another package, a private one's public namesake as
                 // like as not, never accepted in its place)
-                let pinned = regs
-                    .stood_in
-                    .lock()
-                    .unwrap()
-                    .get(&format!("{name}@{version}"))
-                    .cloned();
+                let pinned = regs.stood_in.lock().unwrap().get(&format!("{name}@{version}")).cloned();
                 if let Some(pinned) = pinned {
                     let host = super::npm_config::host_of(&pinned).unwrap_or_default();
                     return Err(anyhow!(
@@ -1242,13 +956,7 @@ impl Downloader {
                     ));
                 }
                 let n = self
-                    .fetch_from(
-                        regs,
-                        store,
-                        &registry,
-                        &regs.tarball_for(name, version).0,
-                        &published,
-                    )
+                    .fetch_from(regs, store, &registry, &regs.tarball_for(name, version).0, &published)
                     .map_err(|r| anyhow!("{e:#}; against the registry's integrity: {r:#}"))?;
                 Ok((n, Some(published)))
             }
@@ -1262,26 +970,10 @@ impl Downloader {
     /// pinned host's when that host couldn't be reached and the registry hasn't the version either - an unreachable
     /// host, as without the registry, never a package the registry "couldn't find" left out of the install.
     #[allow(clippy::too_many_arguments)]
-    fn stand_in(
-        &self,
-        regs: &Registries,
-        store: &Store,
-        registry: &str,
-        name: &str,
-        version: &str,
-        integrity: &str,
-        pinned: &str,
-        why: &str,
-        e: anyhow::Error,
-        below_http: bool,
-    ) -> Result<usize> {
+    fn stand_in(&self, regs: &Registries, store: &Store, registry: &str, name: &str, version: &str, integrity: &str, pinned: &str, why: &str, e: anyhow::Error, below_http: bool) -> Result<usize> {
         let key = format!("{name}@{version}");
         // (only the recorded integrity is accepted from the registry from now on: see the integrity branch)
-        regs.stood_in
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert_with(|| pinned.to_string());
+        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| pinned.to_string());
         let alt = self
             .dist_tarball(regs, registry, name, version)
             .filter(|u| u != pinned)
@@ -1293,19 +985,12 @@ impl Downloader {
             Ok(n) => {
                 regs.remember_tarball(name, version, &alt);
                 regs.moved.lock().unwrap().insert(key.clone());
-                regs.pins_dropped.lock().unwrap().insert(
-                    key,
-                    format!(
-                        "{pinned} ({why}; the registry's tarball matched the recorded integrity)"
-                    ),
-                );
+                regs.pins_dropped.lock().unwrap().insert(key, format!("{pinned} ({why}; the registry's tarball matched the recorded integrity)"));
                 Ok(n)
             }
             // (the registry's status as a bare number: this failure is the pinned host's, not a "not found")
             Err(t) if below_http && definitive(&format!("{t:#}")) => {
-                let status = http_status(&format!("{t:#}"))
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
+                let status = http_status(&format!("{t:#}")).map(|s| s.to_string()).unwrap_or_default();
                 Err(anyhow!("{e:#} (the configured registry {registry} doesn't serve {name}@{version} either: it answered {status})"))
             }
             Err(t) if below_http => Err(anyhow!("{e:#}; {alt}: {t:#}")),
@@ -1321,57 +1006,26 @@ impl Downloader {
             // token): the registry's failure, without the pinned host's status - not a package the registries "couldn't
             // find", left out of the install
             Err(t) => {
-                let status = http_status(&format!("{e:#}"))
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
+                let status = http_status(&format!("{e:#}")).map(|s| s.to_string()).unwrap_or_default();
                 Err(anyhow!("{t:#} (the registry stood in for {pinned}, which its host no longer serves: it answered {status})"))
             }
         }
     }
 
     /// A version's `dist.tarball` from its packument (resolved against the registry when relative), on any host
-    fn dist_tarball(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        name: &str,
-        version: &str,
-    ) -> Option<String> {
+    fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self
-            .get_json_deadline(
-                regs,
-                registry,
-                &url,
-                "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8",
-            )
-            .ok()?;
-        resolve_url(
-            v["versions"][version]["dist"]["tarball"].as_str()?,
-            registry,
-        )
+        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8").ok()?;
+        resolve_url(v["versions"][version]["dist"]["tarball"].as_str()?, registry)
     }
 
-    fn fetch_from(
-        &self,
-        regs: &Registries,
-        store: &Store,
-        registry: &str,
-        url: &str,
-        integrity: &str,
-    ) -> Result<usize> {
+    fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
         let bytes = self.get_bytes(regs, registry, url)?;
         // a login page, a proxy's error page served with 200: not a tarball (every registry's is gzipped), so not an
         // integrity mismatch either - the packument's dist.tarball is asked for instead
         if !bytes.starts_with(&[0x1f, 0x8b]) {
-            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(40)])
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
-            bail!(
-                "{url}: the response isn't a tarball ({} bytes, starting {head:?})",
-                bytes.len()
-            );
+            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(40)]).chars().filter(|c| !c.is_control()).collect();
+            bail!("{url}: the response isn't a tarball ({} bytes, starting {head:?})", bytes.len());
         }
         // the caller names the package
         verify(&bytes, integrity)?;
@@ -1381,12 +1035,7 @@ impl Downloader {
 
     /// GET `url`'s body with `registry`'s credentials, retried on a connection failure, a broken-off body or a
     /// transient HTTP status.
-    pub(crate) fn get_bytes(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-    ) -> Result<Vec<u8>> {
+    pub(crate) fn get_bytes(&self, regs: &Registries, registry: &str, url: &str) -> Result<Vec<u8>> {
         let url = url.to_string();
         let registry = registry.to_string();
         let mut last: Option<anyhow::Error> = None;
@@ -1409,16 +1058,10 @@ impl Downloader {
             // a host that cut every connection so far: not asked again (an install of 1,400 packages would otherwise
             // spend minutes retrying each against a network that blocks it)
             if let Some(n) = regs.host_cut_off(&url, regs.network().tarball_concurrency()) {
-                let why = last
-                    .as_ref()
-                    .map(|e| format!("{e:#}"))
-                    .unwrap_or_else(|| "earlier connections failed".into());
+                let why = last.as_ref().map(|e| format!("{e:#}")).unwrap_or_else(|| "earlier connections failed".into());
                 return Err(anyhow!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why)));
             }
-            let mut req = self
-                .agent(&url)
-                .get(&url)
-                .header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")));
+            let mut req = self.agent(&url).get(&url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")));
             let auth = regs.auth_header(&url, &registry);
             if let Some(h) = &auth {
                 req = req.header("Authorization", h);
@@ -1430,18 +1073,9 @@ impl Downloader {
                     let mut bytes = Vec::new();
                     // a body cut off part-way (a connection reset, a stalled read) is tried again, like no answer - and
                     // counts as one (a proxy that sends headers, then stalls every body, answers nothing)
-                    if let Err(e) = resp
-                        .body_mut()
-                        .with_config()
-                        .limit(2 * 1024 * 1024 * 1024)
-                        .reader()
-                        .read_to_end(&mut bytes)
-                    {
+                    if let Err(e) = resp.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).reader().read_to_end(&mut bytes) {
                         regs.note_connection(&url, true);
-                        last = Some(anyhow!(
-                            "{url}: the download broke off after {} bytes: {e}",
-                            bytes.len()
-                        ));
+                        last = Some(anyhow!("{url}: the download broke off after {} bytes: {e}", bytes.len()));
                         continue;
                     }
                     regs.note_connection(&url, false);
@@ -1478,62 +1112,28 @@ impl Downloader {
     /// GET registry JSON (abbreviated metadata when the registry supports it), with the registry's token.
     /// `get_json_as`, given at most 120 s on a detached thread: a connection that stalls mid-response (a body read
     /// seen blocked for half an hour despite the client's timeouts) becomes an error instead of hanging the install.
-    pub fn get_json_deadline(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-    ) -> Result<serde_json::Value> {
+    pub fn get_json_deadline(&self, regs: &Registries, registry: &str, url: &str, accept: &str) -> Result<serde_json::Value> {
         self.get_json_within(regs, registry, url, accept, Duration::from_secs(120))
     }
 
     /// `get_json_deadline` with its own limit.
-    pub fn get_json_within(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-        limit: Duration,
-    ) -> Result<serde_json::Value> {
+    pub fn get_json_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration) -> Result<serde_json::Value> {
         self.fetch_within(regs, registry, url, accept, limit, false)
     }
 
     /// A package's registry metadata, read straight into what an install uses (`SlimPackument`): a full document
     /// (every version's readme, description, maintainers: tens of MB for a popular package) never sits in memory as
     /// JSON - 3,500 of them took a cold install of Bit's runtime to 6.5 GB, and an 8 GB CI runner down with it
-    pub fn get_packument_deadline(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-    ) -> Result<serde_json::Value> {
+    pub fn get_packument_deadline(&self, regs: &Registries, registry: &str, url: &str, accept: &str) -> Result<serde_json::Value> {
         self.get_packument_within(regs, registry, url, accept, Duration::from_secs(120))
     }
 
     /// `get_packument_deadline` with its own limit.
-    pub fn get_packument_within(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-        limit: Duration,
-    ) -> Result<serde_json::Value> {
+    pub fn get_packument_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration) -> Result<serde_json::Value> {
         self.fetch_within(regs, registry, url, accept, limit, true)
     }
 
-    fn fetch_within(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-        limit: Duration,
-        slim: bool,
-    ) -> Result<serde_json::Value> {
+    fn fetch_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration, slim: bool) -> Result<serde_json::Value> {
         let agent = self.agent(url).clone();
         let auth = regs.auth_header(url, registry);
         let (url_s, accept_s) = (url.to_string(), accept.to_string());
@@ -1543,30 +1143,13 @@ impl Downloader {
         let turn = regs.host_turn(url);
         std::thread::spawn(move || {
             let _turn = turn;
-            let _ = tx.send(if slim {
-                Self::fetch_packument(&agent, auth.as_deref(), &url_s, &accept_s)
-            } else {
-                Self::fetch_json(&agent, auth.as_deref(), &url_s, &accept_s)
-            });
+            let _ = tx.send(if slim { Self::fetch_packument(&agent, auth.as_deref(), &url_s, &accept_s) } else { Self::fetch_json(&agent, auth.as_deref(), &url_s, &accept_s) });
         });
-        rx.recv_timeout(limit).unwrap_or_else(|_| {
-            Err(anyhow!(
-                "{url}: no complete response within {} s",
-                limit.as_secs()
-            ))
-        })
+        rx.recv_timeout(limit).unwrap_or_else(|_| Err(anyhow!("{url}: no complete response within {} s", limit.as_secs())))
     }
 
-    fn fetch_packument(
-        agent: &ureq::Agent,
-        auth: Option<&str>,
-        url: &str,
-        accept: &str,
-    ) -> Result<serde_json::Value> {
-        let mut req = agent
-            .get(url)
-            .header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")))
-            .header("accept", accept);
+    fn fetch_packument(agent: &ureq::Agent, auth: Option<&str>, url: &str, accept: &str) -> Result<serde_json::Value> {
+        let mut req = agent.get(url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION"))).header("accept", accept);
         if let Some(h) = auth {
             req = req.header("Authorization", h);
         }
@@ -1574,27 +1157,13 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        let reader = std::io::BufReader::new(
-            resp.body_mut()
-                .with_config()
-                .limit(256 * 1024 * 1024)
-                .reader(),
-        );
-        let slim: SlimPackument =
-            serde_json::from_reader(reader).with_context(|| format!("reading {url}"))?;
+        let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(256 * 1024 * 1024).reader());
+        let slim: SlimPackument = serde_json::from_reader(reader).with_context(|| format!("reading {url}"))?;
         Ok(serde_json::to_value(slim)?)
     }
 
-    fn fetch_json(
-        agent: &ureq::Agent,
-        auth: Option<&str>,
-        url: &str,
-        accept: &str,
-    ) -> Result<serde_json::Value> {
-        let mut req = agent
-            .get(url)
-            .header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")))
-            .header("accept", accept);
+    fn fetch_json(agent: &ureq::Agent, auth: Option<&str>, url: &str, accept: &str) -> Result<serde_json::Value> {
+        let mut req = agent.get(url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION"))).header("accept", accept);
         if let Some(h) = auth {
             req = req.header("Authorization", h);
         }
@@ -1602,40 +1171,16 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp
-            .body_mut()
-            .with_config()
-            .limit(256 * 1024 * 1024)
-            .read_json()?)
+        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
     }
 
-    pub fn get_json(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-    ) -> Result<serde_json::Value> {
-        self.get_json_as(
-            regs,
-            registry,
-            url,
-            "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8",
-        )
+    pub fn get_json(&self, regs: &Registries, registry: &str, url: &str) -> Result<serde_json::Value> {
+        self.get_json_as(regs, registry, url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8")
     }
 
     /// GET registry JSON with an explicit `accept` (full metadata carries publish times).
-    pub fn get_json_as(
-        &self,
-        regs: &Registries,
-        registry: &str,
-        url: &str,
-        accept: &str,
-    ) -> Result<serde_json::Value> {
-        let mut req = self
-            .agent(url)
-            .get(url)
-            .header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")))
-            .header("accept", accept);
+    pub fn get_json_as(&self, regs: &Registries, registry: &str, url: &str, accept: &str) -> Result<serde_json::Value> {
+        let mut req = self.agent(url).get(url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION"))).header("accept", accept);
         let auth = regs.auth_header(url, registry);
         if let Some(h) = &auth {
             req = req.header("Authorization", h);
@@ -1644,11 +1189,7 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp
-            .body_mut()
-            .with_config()
-            .limit(256 * 1024 * 1024)
-            .read_json()?)
+        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
     }
 
     /// The registry's `dist.integrity` for `name@version` (for graph entries recorded without one).
@@ -1659,9 +1200,7 @@ impl Downloader {
         // a published version's integrity never changes: one looked up before, whose tarball the store holds, is
         // known without the registry (an install from dependency graphs - bitx sign - works offline on a warm store)
         let cache = integrity_cache_file(name, version);
-        if let Some(i) =
-            cached_integrity(name, version).filter(|i| Store::open().is_ok_and(|st| st.has(i)))
-        {
+        if let Some(i) = cached_integrity(name, version).filter(|i| Store::open().is_ok_and(|st| st.has(i))) {
             return Ok(i);
         }
         let i = self.dist_integrity_uncached(regs, name, version)?;
@@ -1671,17 +1210,10 @@ impl Downloader {
         Ok(i)
     }
 
-    fn dist_integrity_uncached(
-        &self,
-        regs: &Registries,
-        name: &str,
-        version: &str,
-    ) -> Result<String> {
+    fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self
-            .get_json(regs, &registry, &url)
-            .with_context(|| format!("fetching metadata of {name}"))?;
+        let v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
         let dist = &v["versions"][version]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
@@ -1689,23 +1221,13 @@ impl Downloader {
         dist["integrity"]
             .as_str()
             .map(String::from)
-            .or_else(|| {
-                dist["shasum"].as_str().map(|s| {
-                    let bytes: Vec<u8> = (0..s.len())
-                        .step_by(2)
-                        .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-                        .collect();
-                    format!(
-                        "sha1-{}",
-                        base64::engine::general_purpose::STANDARD.encode(bytes)
-                    )
-                })
-            })
+            .or_else(|| dist["shasum"].as_str().map(|s| {
+                let bytes: Vec<u8> = (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
+                format!("sha1-{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+            }))
             .ok_or_else(|| match v["dist-tags"]["latest"].as_str() {
                 // the component's version is tagged, but its package isn't on the registry (yet)
-                Some(latest) => anyhow!(
-                    "{name}@{version} isn't published on {registry} (its latest there is {latest})"
-                ),
+                Some(latest) => anyhow!("{name}@{version} isn't published on {registry} (its latest there is {latest})"),
                 None => anyhow!("{name}@{version} was not found in {registry}"),
             })
     }
@@ -1720,19 +1242,11 @@ impl Default for Downloader {
 pub(crate) fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
     let (algo, expected) = integrity_digest(integrity)?;
     let got: String = match algo {
-        "sha512" => Sha512::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        "sha512" => Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect(),
         _ => crate::hash::sha1_hex(bytes),
     };
     if got != expected {
-        bail!(
-            "integrity check failed (expected {algo} {}…, got {}…, {} bytes)",
-            &expected[..12.min(expected.len())],
-            &got[..12.min(got.len())],
-            bytes.len()
-        );
+        bail!("integrity check failed (expected {algo} {}…, got {}…, {} bytes)", &expected[..12.min(expected.len())], &got[..12.min(got.len())], bytes.len());
     }
     Ok(())
 }
@@ -1748,11 +1262,7 @@ pub(crate) fn extract(tgz: &[u8], dest: &Path) -> Result<()> {
         let mut comps = path.components();
         comps.next(); // top-level dir
         let rel: PathBuf = comps.collect();
-        if rel.as_os_str().is_empty()
-            || rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        if rel.as_os_str().is_empty() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             continue;
         }
         let out = tmp.join(&rel);
@@ -1812,35 +1322,15 @@ struct SlimVersion {
     version: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dependencies: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "optionalDependencies",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "optionalDependencies", skip_serializing_if = "Option::is_none")]
     optional_dependencies: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "peerDependencies",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "peerDependencies", skip_serializing_if = "Option::is_none")]
     peer_dependencies: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "peerDependenciesMeta",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "peerDependenciesMeta", skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "bundleDependencies",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "bundleDependencies", skip_serializing_if = "Option::is_none")]
     bundle_dependencies: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "bundledDependencies",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "bundledDependencies", skip_serializing_if = "Option::is_none")]
     bundled_dependencies: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bin: Option<serde_json::Value>,
@@ -1858,21 +1348,13 @@ struct SlimVersion {
     engines: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scripts: Option<LifecycleScripts>,
-    #[serde(
-        default,
-        rename = "hasInstallScript",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "hasInstallScript", skip_serializing_if = "Option::is_none")]
     has_install_script: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deprecated: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gypfile: Option<serde_json::Value>,
-    #[serde(
-        default,
-        rename = "_hasShrinkwrap",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "_hasShrinkwrap", skip_serializing_if = "Option::is_none")]
     has_shrinkwrap: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     license: Option<serde_json::Value>,
@@ -1914,12 +1396,7 @@ mod retry_tests {
         ] {
             assert!(transient(e), "{e}");
         }
-        for e in [
-            "https://registry.npmjs.org/x responded with HTTP 404",
-            "https://node-registry.bit.cloud/x responded with HTTP 401",
-            "https://registry.npmjs.org/x responded with HTTP 403",
-            "integrity check failed (expected sha512 …)",
-        ] {
+        for e in ["https://registry.npmjs.org/x responded with HTTP 404", "https://node-registry.bit.cloud/x responded with HTTP 401", "https://registry.npmjs.org/x responded with HTTP 403", "integrity check failed (expected sha512 …)"] {
             assert!(!transient(e), "{e}");
         }
     }
@@ -1928,28 +1405,14 @@ mod retry_tests {
     /// 5xx that outlasted the retries, nor no answer.
     #[test]
     fn definitive_answers() {
-        for e in [
-            "https://r/x responded with HTTP 404 Not Found",
-            "https://r/x responded with HTTP 403 Forbidden",
-            "https://r/x responded with HTTP 401",
-            "https://r/x responded with HTTP 410 Gone",
-        ] {
+        for e in ["https://r/x responded with HTTP 404 Not Found", "https://r/x responded with HTTP 403 Forbidden", "https://r/x responded with HTTP 401", "https://r/x responded with HTTP 410 Gone"] {
             assert!(definitive(e), "{e}");
         }
-        for e in [
-            "https://r/x responded with HTTP 409 Conflict",
-            "https://r/x responded with HTTP 503",
-            "https://r/x responded with HTTP 429",
-            "https://r/x: timeout: global",
-            "https://r/x responded with HTTP 400 Bad Request",
-        ] {
+        for e in ["https://r/x responded with HTTP 409 Conflict", "https://r/x responded with HTTP 503", "https://r/x responded with HTTP 429", "https://r/x: timeout: global", "https://r/x responded with HTTP 400 Bad Request"] {
             assert!(!definitive(e), "{e}");
         }
         // (bit.cloud's 400 to a request without a token: its private package, not for this user)
-        assert!(definitive(&format!(
-            "https://node-registry.bit.cloud/x responded with HTTP 400 Bad Request; {}",
-            not_logged_in_hint()
-        )));
+        assert!(definitive(&format!("https://node-registry.bit.cloud/x responded with HTTP 400 Bad Request; {}", not_logged_in_hint())));
     }
 
     /// A rate limit (429, a 503 that says when to come back) is waited out for up to RATE_LIMIT_BUDGET; anything else
@@ -1957,25 +1420,12 @@ mod retry_tests {
     #[test]
     fn rate_limits_are_waited_out() {
         let limited = "x responded with HTTP 429 Too Many Requests (retry after 1 s)";
-        assert!(
-            rate_limited(limited) && rate_limited("x responded with HTTP 503 (retry after 5 s)")
-        );
-        assert!(
-            !rate_limited("x responded with HTTP 503")
-                && !rate_limited("x responded with HTTP 409")
-        );
+        assert!(rate_limited(limited) && rate_limited("x responded with HTTP 503 (retry after 5 s)"));
+        assert!(!rate_limited("x responded with HTTP 503") && !rate_limited("x responded with HTTP 409"));
         assert!(try_again(10, limited, Duration::from_secs(60)));
         assert!(!try_again(10, limited, RATE_LIMIT_BUDGET));
-        assert!(try_again(
-            ATTEMPTS - 1,
-            "x responded with HTTP 503",
-            Duration::ZERO
-        ));
-        assert!(!try_again(
-            ATTEMPTS,
-            "x responded with HTTP 503",
-            Duration::ZERO
-        ));
+        assert!(try_again(ATTEMPTS - 1, "x responded with HTTP 503", Duration::ZERO));
+        assert!(!try_again(ATTEMPTS, "x responded with HTTP 503", Duration::ZERO));
     }
 
     /// A metadata request past its deadline still counts against its host until its thread ends: the turn goes with
@@ -1991,19 +1441,9 @@ mod retry_tests {
         });
         let (regs, _dir) = regs_with("http://127.0.0.1", false, &[]);
         let host = super::super::npm_config::host_of(&url).unwrap();
-        let r = Downloader::new().get_packument_within(
-            &regs,
-            "http://127.0.0.1",
-            &url,
-            ABBREVIATED_METADATA,
-            Duration::from_millis(300),
-        );
+        let r = Downloader::new().get_packument_within(&regs, "http://127.0.0.1", &url, ABBREVIATED_METADATA, Duration::from_millis(300));
         assert!(r.is_err());
-        assert_eq!(
-            regs.gates.lock().unwrap()[&host].in_flight,
-            1,
-            "the request is still running"
-        );
+        assert_eq!(regs.gates.lock().unwrap()[&host].in_flight, 1, "the request is still running");
     }
 
     /// A stalled host is cut after two rounds of the asking pool's requests: downloads' 16 at once, metadata's 32.
@@ -2043,11 +1483,7 @@ mod retry_tests {
         assert!((60_000..60_500).contains(&ms(1, "x responded with HTTP 503 (retry after 600 s)")));
     }
 
-    fn regs_with(
-        default: &str,
-        bit_default: bool,
-        scoped: &[(&str, &str)],
-    ) -> (Registries, PathBuf) {
+    fn regs_with(default: &str, bit_default: bool, scoped: &[(&str, &str)]) -> (Registries, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bitx-regs-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         // (no .npmrc read: the routing as it is without one)
@@ -2055,10 +1491,7 @@ mod retry_tests {
             default: default.to_string(),
             default_source: BIT_DEFAULT_SOURCE.into(),
             bit_default,
-            scoped: scoped
-                .iter()
-                .map(|(s, r)| (s.to_string(), r.to_string()))
-                .collect(),
+            scoped: scoped.iter().map(|(s, r)| (s.to_string(), r.to_string())).collect(),
             scoped_source: HashMap::new(),
             npm: Default::default(),
             network: super::super::network::current(),
@@ -2080,32 +1513,14 @@ mod retry_tests {
     #[test]
     fn tarball_urls_resolve_against_the_registry() {
         let base = "https://art.example.com/api/npm/npm";
-        assert_eq!(
-            resolve_url("https://cdn.example.com/a.tgz", base).as_deref(),
-            Some("https://cdn.example.com/a.tgz")
-        );
-        assert_eq!(
-            resolve_url("//cdn.example.com/a.tgz", base).as_deref(),
-            Some("https://cdn.example.com/a.tgz")
-        );
-        assert_eq!(
-            resolve_url("/files/a.tgz", base).as_deref(),
-            Some("https://art.example.com/files/a.tgz")
-        );
-        assert_eq!(
-            resolve_url("a/-/a-1.0.0.tgz", base).as_deref(),
-            Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz")
-        );
+        assert_eq!(resolve_url("https://cdn.example.com/a.tgz", base).as_deref(), Some("https://cdn.example.com/a.tgz"));
+        assert_eq!(resolve_url("//cdn.example.com/a.tgz", base).as_deref(), Some("https://cdn.example.com/a.tgz"));
+        assert_eq!(resolve_url("/files/a.tgz", base).as_deref(), Some("https://art.example.com/files/a.tgz"));
+        assert_eq!(resolve_url("a/-/a-1.0.0.tgz", base).as_deref(), Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz"));
         assert_eq!(resolve_url(" ", base), None);
         // (the registry's host as http: the registry's https; another host keeps its own scheme)
-        assert_eq!(
-            resolve_url("http://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz", base).as_deref(),
-            Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz")
-        );
-        assert_eq!(
-            resolve_url("http://cdn.example.com/a.tgz", base).as_deref(),
-            Some("http://cdn.example.com/a.tgz")
-        );
+        assert_eq!(resolve_url("http://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz", base).as_deref(), Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz"));
+        assert_eq!(resolve_url("http://cdn.example.com/a.tgz", base).as_deref(), Some("http://cdn.example.com/a.tgz"));
     }
 
     /// The packument's dist.tarball is where a download goes; only a non-standard one is recorded (pnpm's rule:
@@ -2113,32 +1528,12 @@ mod retry_tests {
     #[test]
     fn known_tarballs_win_and_only_non_standard_ones_are_recorded() {
         let (regs, dir) = regs_with("https://art.example.com/npm", false, &[]);
-        assert_eq!(
-            regs.tarball_for("@s/p", "1.0.0"),
-            (
-                "https://art.example.com/npm/@s/p/-/p-1.0.0.tgz".to_string(),
-                false
-            )
-        );
-        regs.remember_tarball(
-            "@s/p",
-            "1.0.0",
-            "http://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz",
-        );
-        assert_eq!(
-            regs.tarball_for("@s/p", "1.0.0").0,
-            "https://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz"
-        );
+        assert_eq!(regs.tarball_for("@s/p", "1.0.0"), ("https://art.example.com/npm/@s/p/-/p-1.0.0.tgz".to_string(), false));
+        regs.remember_tarball("@s/p", "1.0.0", "http://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz");
+        assert_eq!(regs.tarball_for("@s/p", "1.0.0").0, "https://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz");
         assert_eq!(regs.tarball_to_record("@s/p", "1.0.0"), None);
-        regs.remember_tarball(
-            "@s/p",
-            "1.0.0",
-            "https://art.example.com/npm/-/@s/p-1.0.0.tgz",
-        );
-        assert_eq!(
-            regs.tarball_to_record("@s/p", "1.0.0").as_deref(),
-            Some("https://art.example.com/npm/-/@s/p-1.0.0.tgz")
-        );
+        regs.remember_tarball("@s/p", "1.0.0", "https://art.example.com/npm/-/@s/p-1.0.0.tgz");
+        assert_eq!(regs.tarball_to_record("@s/p", "1.0.0").as_deref(), Some("https://art.example.com/npm/-/@s/p-1.0.0.tgz"));
         assert_eq!(regs.tarball_to_record("q", "1.0.0"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2149,40 +1544,14 @@ mod retry_tests {
         let (mut regs, dir) = regs_with("https://art.example.com/npm", false, &[]);
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(
-            ws.join(".npmrc"),
-            "//art.example.com/npm/:_authToken=secret\n",
-        )
-        .unwrap();
-        let sys = super::super::npm_config::Inputs {
-            env: vec![],
-            home: dir.join("home"),
-            cwd: ws.clone(),
-            node: None,
-            npm: None,
-            windows: false,
-            macos: false,
-        };
+        std::fs::write(ws.join(".npmrc"), "//art.example.com/npm/:_authToken=secret\n").unwrap();
+        let sys = super::super::npm_config::Inputs { env: vec![], home: dir.join("home"), cwd: ws.clone(), node: None, npm: None, windows: false, macos: false };
         regs.npm = super::super::npm_config::NpmConfig::from_inputs(&ws, &sys);
         let reg = "https://art.example.com/npm";
-        assert_eq!(
-            regs.auth_header("https://art.example.com/npm/-/@s/p-1.0.0.tgz", reg)
-                .as_deref(),
-            Some("Bearer secret")
-        );
-        assert_eq!(
-            regs.auth_header("https://art.example.com/files/p-1.0.0.tgz", reg)
-                .as_deref(),
-            Some("Bearer secret")
-        );
-        assert_eq!(
-            regs.auth_header("https://cdn.example.com/npm/p-1.0.0.tgz", reg),
-            None
-        );
-        assert_eq!(
-            regs.auth_header("https://art.example.com:8443/npm/p-1.0.0.tgz", reg),
-            None
-        );
+        assert_eq!(regs.auth_header("https://art.example.com/npm/-/@s/p-1.0.0.tgz", reg).as_deref(), Some("Bearer secret"));
+        assert_eq!(regs.auth_header("https://art.example.com/files/p-1.0.0.tgz", reg).as_deref(), Some("Bearer secret"));
+        assert_eq!(regs.auth_header("https://cdn.example.com/npm/p-1.0.0.tgz", reg), None);
+        assert_eq!(regs.auth_header("https://art.example.com:8443/npm/p-1.0.0.tgz", reg), None);
         // hostile shapes: a suffix host, userinfo, a backslash, the other scheme on the registry's host
         for url in [
             "https://art.example.com.evil.com/npm/p-1.0.0.tgz",
@@ -2203,26 +1572,11 @@ mod retry_tests {
     fn a_registry_url_with_userinfo_is_its_basic_credential() {
         let (regs, dir) = regs_with("http://user:p%40ss@reg.test/npm", false, &[]);
         let reg = "http://user:p%40ss@reg.test/npm";
-        let basic = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("user:p@ss")
-        );
-        assert_eq!(
-            regs.auth_header("http://reg.test/npm/sa/-/sa-1.0.0.tgz", reg),
-            Some(basic.clone())
-        );
-        assert_eq!(
-            regs.auth_header("http://reg.test/files/sa-1.0.0.tgz", reg),
-            Some(basic.clone())
-        );
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("user:p@ss"));
+        assert_eq!(regs.auth_header("http://reg.test/npm/sa/-/sa-1.0.0.tgz", reg), Some(basic.clone()));
+        assert_eq!(regs.auth_header("http://reg.test/files/sa-1.0.0.tgz", reg), Some(basic.clone()));
         assert_eq!(regs.auth_header(&format!("{reg}/sa"), reg), Some(basic));
-        for url in [
-            "http://cdn.test/sa-1.0.0.tgz",
-            "http://reg.test:8080/npm/sa-1.0.0.tgz",
-            "https://reg.test/npm/sa-1.0.0.tgz",
-            "http://other:x@reg.test/npm/sa-1.0.0.tgz",
-            "http://reg.test@evil.test/npm/sa-1.0.0.tgz",
-        ] {
+        for url in ["http://cdn.test/sa-1.0.0.tgz", "http://reg.test:8080/npm/sa-1.0.0.tgz", "https://reg.test/npm/sa-1.0.0.tgz", "http://other:x@reg.test/npm/sa-1.0.0.tgz", "http://reg.test@evil.test/npm/sa-1.0.0.tgz"] {
             assert_eq!(regs.auth_header(url, reg), None, "{url}");
         }
         regs.remember_tarball("sa", "1.0.0", "http://reg.test/npm/sa/-/sa-1.0.0.tgz");
@@ -2235,13 +1589,8 @@ mod retry_tests {
     fn the_bit_token_never_goes_to_a_lookalike() {
         let (regs, dir) = regs_with("http://127.0.0.1:4731", true, &[]);
         let bit = bit_registry();
-        assert!(regs
-            .auth_header(&format!("{bit}/react/-/react-1.0.0.tgz"), &bit)
-            .is_some());
-        let (scheme, host) = bit
-            .split_once("://")
-            .map(|(s, h)| (s.to_string(), h.to_string()))
-            .unwrap();
+        assert!(regs.auth_header(&format!("{bit}/react/-/react-1.0.0.tgz"), &bit).is_some());
+        let (scheme, host) = bit.split_once("://").map(|(s, h)| (s.to_string(), h.to_string())).unwrap();
         let other_scheme = if scheme == "https" { "http" } else { "https" };
         for url in [
             format!("{bit}.evil.com/x.tgz"),
@@ -2254,29 +1603,13 @@ mod retry_tests {
         ] {
             assert_eq!(regs.auth_header(&url, &bit), None, "{url}");
             // (as its own registry, a URL's own `user:pass@` is all it may get - what it carries anyway - never the token)
-            assert!(
-                regs.auth_header(&url, &url)
-                    .is_none_or(|h| !h.contains("test-token")),
-                "{url} as its own registry"
-            );
+            assert!(regs.auth_header(&url, &url).is_none_or(|h| !h.contains("test-token")), "{url} as its own registry");
         }
         // a stand-in on a port: one port is not another that starts with it
-        assert!(!super::super::npm_config::under(
-            "http://127.0.0.1:47310/x",
-            "http://127.0.0.1:4731"
-        ));
-        assert!(super::super::npm_config::under(
-            "http://127.0.0.1:4731/x",
-            "http://127.0.0.1:4731"
-        ));
-        assert!(!super::super::npm_config::under(
-            "http://127.0.0.1:4731/npm-evil/x",
-            "http://127.0.0.1:4731/npm"
-        ));
-        assert!(super::super::npm_config::under(
-            "http://127.0.0.1:4731/npm/x",
-            "http://127.0.0.1:4731/npm/"
-        ));
+        assert!(!super::super::npm_config::under("http://127.0.0.1:47310/x", "http://127.0.0.1:4731"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/x", "http://127.0.0.1:4731"));
+        assert!(!super::super::npm_config::under("http://127.0.0.1:4731/npm-evil/x", "http://127.0.0.1:4731/npm"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/npm/x", "http://127.0.0.1:4731/npm/"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2284,40 +1617,19 @@ mod retry_tests {
     /// component's and npm's alike, with the bit.cloud token; a scope routed elsewhere goes there, without it.
     #[test]
     fn bit_default_serves_every_package_and_gets_the_token() {
-        let (regs, dir) = regs_with(
-            &bit_registry(),
-            true,
-            &[("@other", "https://other.example/npm")],
-        );
+        let (regs, dir) = regs_with(&bit_registry(), true, &[("@other", "https://other.example/npm")]);
         for name in ["@teambit/mdx.ui.mdx-scope-context", "react"] {
             assert_eq!(regs.registry_for(name), bit_registry());
             assert!(regs.from_npm(name), "{name}");
         }
-        assert_eq!(
-            regs.tarball_url("react", "18.2.0"),
-            format!("{}/react/-/react-18.2.0.tgz", bit_registry())
-        );
-        assert_eq!(
-            regs.registry_for("@other/util"),
-            "https://other.example/npm"
-        );
+        assert_eq!(regs.tarball_url("react", "18.2.0"), format!("{}/react/-/react-18.2.0.tgz", bit_registry()));
+        assert_eq!(regs.registry_for("@other/util"), "https://other.example/npm");
         assert!(!regs.from_npm("@other/util"));
-        assert!(regs
-            .auth_header(&format!("{}/react", bit_registry()), &bit_registry())
-            .is_some_and(|t| t == "Bearer test-token"));
-        assert!(regs
-            .auth_header(
-                "https://other.example/npm/@other%2Futil",
-                "https://other.example/npm"
-            )
-            .is_none());
+        assert!(regs.auth_header(&format!("{}/react", bit_registry()), &bit_registry()).is_some_and(|t| t == "Bearer test-token"));
+        assert!(regs.auth_header("https://other.example/npm/@other%2Futil", "https://other.example/npm").is_none());
         // (a scope routed to node-registry.bit.cloud gets the token too, legacy's addAuthToScopedBitRegistries)
-        assert!(regs
-            .auth_header(&format!("{BIT_REGISTRY}/@acme%2Fx"), BIT_REGISTRY)
-            .is_some());
-        assert!(regs
-            .auth_header(&format!("{}/x", npm_registry()), &npm_registry())
-            .is_none());
+        assert!(regs.auth_header(&format!("{BIT_REGISTRY}/@acme%2Fx"), BIT_REGISTRY).is_some());
+        assert!(regs.auth_header(&format!("{}/x", npm_registry()), &npm_registry()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2325,18 +1637,10 @@ mod retry_tests {
     /// its trailing slash; never a custom one.
     #[test]
     fn which_defaults_are_npms() {
-        for r in [
-            "",
-            "https://registry.npmjs.org",
-            "https://registry.npmjs.org/",
-        ] {
+        for r in ["", "https://registry.npmjs.org", "https://registry.npmjs.org/"] {
             assert!(is_npm_registry(r), "{r}");
         }
-        for r in [
-            "https://artifactory.example/api/npm/npm",
-            "https://registry.yarnpkg.com",
-            "http://registry.npmjs.org",
-        ] {
+        for r in ["https://artifactory.example/api/npm/npm", "https://registry.yarnpkg.com", "http://registry.npmjs.org"] {
             assert!(!is_npm_registry(r), "{r}");
         }
     }
@@ -2352,46 +1656,24 @@ mod retry_tests {
         ] {
             assert!(dns_failure(e), "{e}");
         }
-        assert!(
-            !dns_failure("io: Connection refused (os error 61)")
-                && !dns_failure("timed out reading response")
-        );
+        assert!(!dns_failure("io: Connection refused (os error 61)") && !dns_failure("timed out reading response"));
         // (a name with no record isn't asked again; a resolver that didn't answer this time is)
         assert!(dns_no_such_host("io: failed to lookup address information: nodename nor servname provided, or not known"));
-        assert!(dns_no_such_host(
-            "io: failed to lookup address information: Name or service not known"
-        ));
+        assert!(dns_no_such_host("io: failed to lookup address information: Name or service not known"));
         assert!(dns_no_such_host("No such host is known. (os error 11001)"));
-        assert!(!dns_no_such_host(
-            "io: failed to lookup address information: Temporary failure in name resolution"
-        ));
-        assert_eq!(
-            http_status("https://h/x.tgz responded with HTTP 404 Not Found"),
-            Some(404)
-        );
+        assert!(!dns_no_such_host("io: failed to lookup address information: Temporary failure in name resolution"));
+        assert_eq!(http_status("https://h/x.tgz responded with HTTP 404 Not Found"), Some(404));
         assert_eq!(http_status("https://h/x.tgz: io: Connection refused"), None);
         let (regs, dir) = regs_with("https://registry.example.com", false, &[]);
-        let dns = |p: &str| {
-            format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: failed to lookup address information: nodename nor servname provided, or not known")
-        };
+        let dns = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: failed to lookup address information: nodename nor servname provided, or not known");
         let lines = unreachable_summary(&[dns("a"), dns("b"), dns("c")], &regs).unwrap();
         assert!(lines[0].starts_with("couldn't reach pkgs.corp.example (3 packages): its name doesn't resolve (DNS lookup failed)"), "{lines:?}");
         assert!(!lines[0].contains("connections are being cut"), "{lines:?}");
         // (the registry standing in refused the request: said, not "connections are being cut")
-        let refused = |p: &str| {
-            format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection refused (os error 61) (the configured registry https://registry.example.com doesn't serve {p}@1.0.0 either: it answered 401)")
-        };
-        let lines =
-            unreachable_summary(&[refused("a"), refused("b"), refused("c")], &regs).unwrap();
-        assert!(
-            lines[0].contains(
-                "the configured registry refused the request in its place (it answered 401"
-            ) && !lines[0].contains("being cut"),
-            "{lines:?}"
-        );
-        let cut = |p: &str| {
-            format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection reset by peer (os error 54)")
-        };
+        let refused = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection refused (os error 61) (the configured registry https://registry.example.com doesn't serve {p}@1.0.0 either: it answered 401)");
+        let lines = unreachable_summary(&[refused("a"), refused("b"), refused("c")], &regs).unwrap();
+        assert!(lines[0].contains("the configured registry refused the request in its place (it answered 401") && !lines[0].contains("being cut"), "{lines:?}");
+        let cut = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection reset by peer (os error 54)");
         let lines = unreachable_summary(&[cut("a"), cut("b"), cut("c")], &regs).unwrap();
         assert!(lines[0].contains("connections are being cut"), "{lines:?}");
         let _ = std::fs::remove_dir_all(dir);
@@ -2404,10 +1686,7 @@ mod release_lock_registry_tests {
 
     fn not_bit_cloud_for(env: &[(&str, &str)]) -> Option<String> {
         let sys = super::super::npm_config::Inputs {
-            env: env
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             home: "/nonexistent-home".into(),
             cwd: "/nonexistent-cwd".into(),
             node: None,
@@ -2415,10 +1694,7 @@ mod release_lock_registry_tests {
             windows: false,
             macos: false,
         };
-        not_bit_cloud_with(
-            &std::env::temp_dir().join(format!("bitx-rl-{}", uuid::Uuid::new_v4().simple())),
-            &sys,
-        )
+        not_bit_cloud_with(&std::env::temp_dir().join(format!("bitx-rl-{}", uuid::Uuid::new_v4().simple())), &sys)
     }
 
     /// Bit's release lockfile (bit.cloud's tarballs) holds for installs from bit.cloud's registry only: npm's default
@@ -2426,41 +1702,16 @@ mod release_lock_registry_tests {
     /// elsewhere serves other bytes for some of its packages.
     #[test]
     fn release_lock_needs_bit_clouds_registry() {
-        if url_override("BITX_BIT_REGISTRY_URL").is_some()
-            || configured_bit_registry().is_some()
-            || crate::remote::bit_cloud_off()
-        {
+        if url_override("BITX_BIT_REGISTRY_URL").is_some() || configured_bit_registry().is_some() || crate::remote::bit_cloud_off() {
             return;
         }
         assert_eq!(not_bit_cloud_for(&[]), None);
-        assert_eq!(
-            not_bit_cloud_for(&[("npm_config_registry", "https://registry.npmjs.org/")]),
-            None
-        );
-        assert_eq!(
-            not_bit_cloud_for(&[("npm_config_registry", "https://node-registry.bit.cloud/")]),
-            None
-        );
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", "https://registry.npmjs.org/")]), None);
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", "https://node-registry.bit.cloud/")]), None);
         let company = "https://artifactory.example.com/api/npm/npm";
-        assert_eq!(
-            not_bit_cloud_for(&[("npm_config_registry", company)]).as_deref(),
-            Some(company)
-        );
-        assert_eq!(
-            not_bit_cloud_for(&[
-                ("npm_config_registry", company),
-                (
-                    "npm_config_@teambit:registry",
-                    "https://node-registry.bit.cloud/"
-                )
-            ])
-            .as_deref(),
-            Some(company)
-        );
-        assert_eq!(
-            not_bit_cloud_for(&[("npm_config_@teambit:registry", company)]).as_deref(),
-            Some(company)
-        );
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company)]).as_deref(), Some(company));
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company), ("npm_config_@teambit:registry", "https://node-registry.bit.cloud/")]).as_deref(), Some(company));
+        assert_eq!(not_bit_cloud_for(&[("npm_config_@teambit:registry", company)]).as_deref(), Some(company));
     }
 
     /// What helps when Bit's packages don't come: a company registry proxies bit.cloud for Bit's scopes; npm's own
@@ -2468,18 +1719,9 @@ mod release_lock_registry_tests {
     #[test]
     fn bit_cloud_scopes_hint_by_registry() {
         let company = bit_cloud_scopes_hint("https://artifactory.example.com/api/npm/npm");
-        assert!(
-            company.contains(
-                "has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign"
-            ),
-            "{company}"
-        );
+        assert!(company.contains("has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign"), "{company}");
         let npm = bit_cloud_scopes_hint(&npm_registry());
         assert!(!npm.contains("has to proxy"), "{npm}");
-        assert!(
-            npm.contains("only on bit.cloud")
-                && npm.contains("allow bit.cloud, or use a company registry that proxies"),
-            "{npm}"
-        );
+        assert!(npm.contains("only on bit.cloud") && npm.contains("allow bit.cloud, or use a company registry that proxies"), "{npm}");
     }
 }

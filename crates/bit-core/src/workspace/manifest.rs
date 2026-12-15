@@ -48,9 +48,7 @@ pub struct Discovered {
 /// None for names a component id can't hold, and for unscoped names without a defaultScope (the callers name those
 /// after their directory).
 pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, String)> {
-    let Some(ds) = default_scope else {
-        return crate::package_naming::bit_cloud_id(pkg);
-    };
+    let Some(ds) = default_scope else { return crate::package_naming::bit_cloud_id(pkg) };
     let (npm_scope, rest) = match pkg.strip_prefix('@') {
         Some(p) => {
             let (s, r) = p.split_once('/')?;
@@ -58,19 +56,12 @@ pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, 
         }
         None => (None, pkg),
     };
-    let chunk = |c: &str| {
-        !c.is_empty()
-            && c.chars()
-                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
-    };
+    let chunk = |c: &str| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
     if npm_scope.is_some_and(|s| !chunk(s)) || !rest.split('.').all(chunk) {
         return None;
     }
     // Bit's own package name for this scope (`@<owner>/<scope-name>.<name>`): the name after the scope part
-    let own = ds
-        .split_once('.')
-        .filter(|(owner, _)| npm_scope == Some(*owner))
-        .and_then(|(_, scope_name)| rest.strip_prefix(scope_name)?.strip_prefix('.'));
+    let own = ds.split_once('.').filter(|(owner, _)| npm_scope == Some(*owner)).and_then(|(_, scope_name)| rest.strip_prefix(scope_name)?.strip_prefix('.'));
     Some((ds.to_string(), own.unwrap_or(rest).replace('.', "/")))
 }
 
@@ -90,10 +81,8 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
     // the core envs this workspace takes components in (Python and Java only where it enables them: see
     // toolchain::languages), those read before npm workspaces and those after
     type Env = &'static dyn crate::core_envs::CoreEnv;
-    let (before_npm, after_npm): (Vec<Env>, Vec<Env>) = crate::core_envs::all()
-        .into_iter()
-        .filter(|e| crate::toolchain::enabled_in_config(ws_config, e.toolchain()))
-        .partition(|e| e.discovers_before_npm());
+    let (before_npm, after_npm): (Vec<Env>, Vec<Env>) =
+        crate::core_envs::all().into_iter().filter(|e| crate::toolchain::enabled_in_config(ws_config, e.toolchain())).partition(|e| e.discovers_before_npm());
     // core envs read before npm workspaces (Cargo: a directory both declare is a crate)
     for env in &before_npm {
         for dir in env.declared(root)? {
@@ -130,10 +119,7 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
     if let Ok(src) = fs::read_to_string(root.join(PNPM_WORKSPACE)) {
         for dir in expand_dirs(root, &pnpm_packages(&src))? {
             if let Some(d) = npm_component(root, &dir, default_scope)? {
-                out.entry(d.path.clone()).or_insert(Discovered {
-                    source: "pnpm",
-                    ..d
-                });
+                out.entry(d.path.clone()).or_insert(Discovered { source: "pnpm", ..d });
             }
         }
     }
@@ -164,16 +150,7 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
                     d = env.component(root, &dir)?;
                 }
             }
-            let d = d.unwrap_or_else(|| Discovered {
-                name: leaf(&dir),
-                main_file: first_existing(root, &dir, &["index.ts", "index.tsx", "index.js"])
-                    .unwrap_or_else(|| "index.ts".into()),
-                path: dir.clone(),
-                source: "workspace.jsonc",
-                package: None,
-                scope: None,
-                declared: false,
-            });
+            let d = d.unwrap_or_else(|| Discovered { name: leaf(&dir), main_file: first_existing(root, &dir, &["index.ts", "index.tsx", "index.js"]).unwrap_or_else(|| "index.ts".into()), path: dir.clone(), source: "workspace.jsonc", package: None, scope: None, declared: false });
             out.entry(d.path.clone()).or_insert(d);
         }
     }
@@ -185,29 +162,19 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
     // isn't a package of the repo: none of its files would be versioned
     let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
     if let Some(ig) = &ignore {
-        out.retain(|path, _| {
-            path == crate::workspace::files::WORKSPACE_ROOT_DIR
-                || !root.join(path).join("package.json").is_file()
-                || has_tracked_file(root, path, ig)
-        });
+        out.retain(|path, _| path == crate::workspace::files::WORKSPACE_ROOT_DIR || !root.join(path).join("package.json").is_file() || has_tracked_file(root, path, ig));
     }
     Ok(distinct_ids(out.into_values().collect()))
 }
 
 /// Whether the folder at `rel` holds a file other than its package.json that the workspace doesn't ignore (looked for
 /// breadth first, a few levels down, stopping at the first; nested node_modules skipped)
-fn has_tracked_file(
-    root: &Path,
-    rel: &str,
-    ignore: &crate::workspace::files::WorkspaceIgnore,
-) -> bool {
+fn has_tracked_file(root: &Path, rel: &str, ignore: &crate::workspace::files::WorkspaceIgnore) -> bool {
     let mut level = vec![rel.to_string()];
     for _ in 0..4 {
         let mut next = Vec::new();
         for d in &level {
-            let Ok(rd) = fs::read_dir(root.join(d)) else {
-                continue;
-            };
+            let Ok(rd) = fs::read_dir(root.join(d)) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name == "node_modules" || name == ".git" {
@@ -251,9 +218,7 @@ fn distinct_ids(mut found: Vec<Discovered>) -> Vec<Discovered> {
 /// Whether a colliding component's name gives way to its path: one bitx derived (its folder's; a crate's, a Python
 /// project's or a Java module's package name), not one its manifest sets for Bit, and not the root's.
 fn renamable(d: &Discovered) -> bool {
-    d.path != "."
-        && !d.declared
-        && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java" | "go"))
+    d.path != "." && !d.declared && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java" | "go"))
 }
 
 /// A package name as a component name: lower case, and no dots (component names can't hold them).
@@ -263,14 +228,11 @@ fn component_name(n: &str) -> String {
 
 /// The entry of the package at the root (its package.json's, read from source), whatever else the root declares.
 fn root_package_main(root: &Path) -> Option<String> {
-    let pj: Value =
-        serde_json::from_str(&fs::read_to_string(root.join("package.json")).ok()?).ok()?;
+    let pj: Value = serde_json::from_str(&fs::read_to_string(root.join("package.json")).ok()?).ok()?;
     npm_main_file(root, &pj, pj["name"].as_str()).or_else(|| {
         // an app declaring no entry (a Next.js app that became a monorepo's root): its framework's, as when discovered
         let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
-        fallback_entry(root, &|rel| {
-            ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel))
-        })
+        fallback_entry(root, &|rel| ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel)))
     })
 }
 
@@ -286,49 +248,13 @@ pub fn publishes(pj: &Value) -> bool {
     if pj.get("publishConfig").is_some_and(|c| !c.is_null()) {
         return true;
     }
-    let app_tools = [
-        "vercel",
-        "netlify",
-        "firebase",
-        "wrangler",
-        "docker",
-        "heroku",
-        "gh-pages",
-        "surge",
-        "electron-builder",
-        "electron-forge",
-        "vsce",
-        "expo ",
-        "eas ",
-        "next ",
-        "serverless",
-        "sls ",
-    ];
-    pj["scripts"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(name, cmd)| {
-            let cmd = cmd.as_str().unwrap_or_default();
-            let by_name = [
-                "deploy",
-                "publish",
-                "release",
-                "package",
-                "prepdist",
-                "dist:publish",
-            ]
-            .contains(&name.as_str())
-                || name.starts_with("publish:")
-                || name.starts_with("release:");
-            let by_command = cmd.contains("npm publish")
-                || cmd.contains("yarn publish")
-                || cmd.contains("pnpm publish")
-                || cmd.contains("changeset publish")
-                || cmd.contains("release-it")
-                || cmd.contains("semantic-release");
-            (by_name || by_command) && !app_tools.iter().any(|t| cmd.contains(t))
-        })
+    let app_tools = ["vercel", "netlify", "firebase", "wrangler", "docker", "heroku", "gh-pages", "surge", "electron-builder", "electron-forge", "vsce", "expo ", "eas ", "next ", "serverless", "sls "];
+    pj["scripts"].as_object().into_iter().flatten().any(|(name, cmd)| {
+        let cmd = cmd.as_str().unwrap_or_default();
+        let by_name = ["deploy", "publish", "release", "package", "prepdist", "dist:publish"].contains(&name.as_str()) || name.starts_with("publish:") || name.starts_with("release:");
+        let by_command = cmd.contains("npm publish") || cmd.contains("yarn publish") || cmd.contains("pnpm publish") || cmd.contains("changeset publish") || cmd.contains("release-it") || cmd.contains("semantic-release");
+        (by_name || by_command) && !app_tools.iter().any(|t| cmd.contains(t))
+    })
 }
 
 /// The repo's own package: a root package.json with a name, published (`publishes`) - or any when the repo declares no
@@ -338,28 +264,16 @@ pub fn publishes(pj: &Value) -> bool {
 /// `module`, `types`, `source`): a monorepo's root without one is just the workspace. Its path is "." - the one
 /// discovered component that lives there (synthesize marks it `packageRoot`).
 fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Discovered>> {
-    let Ok(src) = fs::read_to_string(root.join("package.json")) else {
-        return Ok(None);
-    };
-    let Ok(pj) = serde_json::from_str::<Value>(&src) else {
-        return Ok(None);
-    };
-    let Some(package) = pj["name"]
-        .as_str()
-        .filter(|n| !n.is_empty())
-        .map(String::from)
-    else {
-        return Ok(None);
-    };
+    let Ok(src) = fs::read_to_string(root.join("package.json")) else { return Ok(None) };
+    let Ok(pj) = serde_json::from_str::<Value>(&src) else { return Ok(None) };
+    let Some(package) = pj["name"].as_str().filter(|n| !n.is_empty()).map(String::from) else { return Ok(None) };
     let workspace = declares_workspace(root);
     // a root that isn't published is a monorepo's workspace - unless the repo declares no workspace: then it's the one
     // package, an app most often (a Next.js app is private, with no entry of its own)
     if !publishes(&pj) && workspace {
         return Ok(None);
     }
-    let declares_entry = ["exports", "main", "module", "types", "typings", "source"]
-        .iter()
-        .any(|k| !pj[*k].is_null());
+    let declares_entry = ["exports", "main", "module", "types", "typings", "source"].iter().any(|k| !pj[*k].is_null());
     if workspace && !declares_entry {
         return Ok(None);
     }
@@ -368,11 +282,7 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
         // no entry declared (an app): its framework's or a conventional one, never inside a git-ignored folder
         None if !workspace => {
             let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
-            let Some(m) = fallback_entry(root, &|rel| {
-                ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel))
-            }) else {
-                return Ok(None);
-            };
+            let Some(m) = fallback_entry(root, &|rel| ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel))) else { return Ok(None) };
             m
         }
         None => return Ok(None),
@@ -382,26 +292,11 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
         None => match package_to_id(&package, default_scope) {
             Some((scope, name)) => (Some(scope), name),
             // an npm name that isn't Bit's naming: its last part, without the dots component names can't hold
-            None => (
-                None,
-                package
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&package)
-                    .replace('.', "-"),
-            ),
+            None => (None, package.rsplit('/').next().unwrap_or(&package).replace('.', "-")),
         },
     };
     let scope = pj["bit"]["scope"].as_str().map(String::from).or(scope);
-    Ok(Some(Discovered {
-        path: crate::workspace::files::WORKSPACE_ROOT_DIR.to_string(),
-        name,
-        main_file,
-        source: "npm",
-        package: Some(package),
-        scope,
-        declared: !pj["bit"]["name"].is_null(),
-    }))
+    Ok(Some(Discovered { path: crate::workspace::files::WORKSPACE_ROOT_DIR.to_string(), name, main_file, source: "npm", package: Some(package), scope, declared: !pj["bit"]["name"].is_null() }))
 }
 
 /// Where a new npm component goes (bitx create/fork in manifest mode): `<dir>/<leaf>` under the first glob of
@@ -409,10 +304,7 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
 /// the manifests list it; None without one.
 pub fn new_component_dir(root: &Path, ws_config: Option<&Value>, leaf: &str) -> Option<String> {
     let mut patterns: Vec<String> = Vec::new();
-    if let Some(pj) = fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-    {
+    if let Some(pj) = fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok()) {
         patterns.extend(match &pj["workspaces"] {
             Value::Array(_) => json_list(&pj["workspaces"]),
             Value::Object(o) => json_list(o.get("packages").unwrap_or(&Value::Null)),
@@ -425,31 +317,18 @@ pub fn new_component_dir(root: &Path, ws_config: Option<&Value>, leaf: &str) -> 
     if let Some(cfg) = ws_config {
         patterns.extend(json_list(&cfg["teambit.workspace/workspace"]["components"]));
     }
-    patterns.iter().find_map(|p| {
-        p.trim_start_matches("./")
-            .strip_suffix("/*")
-            .filter(|b| !b.contains('*'))
-            .map(|b| format!("{b}/{leaf}"))
-    })
+    patterns.iter().find_map(|p| p.trim_start_matches("./").strip_suffix("/*").filter(|b| !b.contains('*')).map(|b| format!("{b}/{leaf}")))
 }
 
 /// Lerna's package globs: `lerna.json`'s `packages`, else `packages/*` unless it uses the package manager's
 /// workspaces (`useWorkspaces`, or a root package.json with `workspaces` - read there). None without lerna.json.
 fn lerna_packages(root: &Path) -> Vec<String> {
-    let Some(cfg) = fs::read_to_string(root.join("lerna.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-    else {
-        return Vec::new();
-    };
+    let Some(cfg) = fs::read_to_string(root.join("lerna.json")).ok().and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok()) else { return Vec::new() };
     let listed = json_list(&cfg["packages"]);
     if !listed.is_empty() {
         return listed;
     }
-    let npm_workspaces = fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-        .is_some_and(|pj| !pj["workspaces"].is_null());
+    let npm_workspaces = fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok()).is_some_and(|pj| !pj["workspaces"].is_null());
     if cfg["useWorkspaces"].as_bool() == Some(true) || npm_workspaces {
         return Vec::new();
     }
@@ -458,24 +337,13 @@ fn lerna_packages(root: &Path) -> Vec<String> {
 
 /// Bolt's package globs: the root package.json's `bolt.workspaces`.
 fn bolt_packages(root: &Path) -> Vec<String> {
-    fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-        .map(|pj| json_list(&pj["bolt"]["workspaces"]))
-        .unwrap_or_default()
+    fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok()).map(|pj| json_list(&pj["bolt"]["workspaces"])).unwrap_or_default()
 }
 
 /// Whether the directory's manifests declare a monorepo (even one with no packages yet).
 pub fn declares_workspace(root: &Path) -> bool {
-    let npm = fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-        .is_some_and(|pj| !pj["workspaces"].is_null() || !pj["bolt"]["workspaces"].is_null())
-        || root.join("lerna.json").is_file();
-    npm || root.join(PNPM_WORKSPACE).is_file()
-        || crate::core_envs::all()
-            .iter()
-            .any(|e| e.declares_workspace(root))
+    let npm = fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok()).is_some_and(|pj| !pj["workspaces"].is_null() || !pj["bolt"]["workspaces"].is_null()) || root.join("lerna.json").is_file();
+    npm || root.join(PNPM_WORKSPACE).is_file() || crate::core_envs::all().iter().any(|e| e.declares_workspace(root))
 }
 
 const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
@@ -484,57 +352,29 @@ const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 /// pnpm-workspace.yaml (`catalog:` is the default catalog, `catalogs: { <name>: … }` the named ones). Any other spec
 /// as it is; a catalog entry that isn't there too (reported as an unsupported spec later).
 pub fn resolve_catalog(root: &Path, name: &str, spec: &str) -> String {
-    let Some(which) = spec.strip_prefix("catalog:") else {
-        return spec.to_string();
-    };
+    let Some(which) = spec.strip_prefix("catalog:") else { return spec.to_string() };
     let which = which.trim();
     let which = if which.is_empty() { "default" } else { which };
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                PathBuf,
-                std::collections::HashMap<String, std::collections::HashMap<String, String>>,
-            >,
-        >,
-    > = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashMap<String, std::collections::HashMap<String, String>>>>> =
+        std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut cache = cache.lock().unwrap();
-    let catalogs = cache
-        .entry(root.to_path_buf())
-        .or_insert_with(|| pnpm_catalogs(root));
-    catalogs
-        .get(which)
-        .and_then(|c| c.get(name))
-        .cloned()
-        .unwrap_or_else(|| spec.to_string())
+    let catalogs = cache.entry(root.to_path_buf()).or_insert_with(|| pnpm_catalogs(root));
+    catalogs.get(which).and_then(|c| c.get(name)).cloned().unwrap_or_else(|| spec.to_string())
 }
 
 /// catalog name ("default" for `catalog:`) → package → range, from pnpm-workspace.yaml.
-fn pnpm_catalogs(
-    root: &Path,
-) -> std::collections::HashMap<String, std::collections::HashMap<String, String>> {
-    let mut out: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
-        Default::default();
-    let Ok(src) = fs::read_to_string(root.join(PNPM_WORKSPACE)) else {
-        return out;
-    };
-    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&src)
-        .ok()
-        .and_then(|d| d.into_iter().next())
-    else {
-        return out;
-    };
+fn pnpm_catalogs(root: &Path) -> std::collections::HashMap<String, std::collections::HashMap<String, String>> {
+    let mut out: std::collections::HashMap<String, std::collections::HashMap<String, String>> = Default::default();
+    let Ok(src) = fs::read_to_string(root.join(PNPM_WORKSPACE)) else { return out };
+    let Some(doc) = yaml_rust2::YamlLoader::load_from_str(&src).ok().and_then(|d| d.into_iter().next()) else { return out };
     let scalar = |y: &yaml_rust2::Yaml| match y {
         yaml_rust2::Yaml::String(s) | yaml_rust2::Yaml::Real(s) => Some(s.clone()),
         yaml_rust2::Yaml::Integer(i) => Some(i.to_string()),
         _ => None,
     };
     let read = |y: &yaml_rust2::Yaml| -> std::collections::HashMap<String, String> {
-        y.as_hash()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, v)| Some((scalar(k)?, scalar(v)?)))
-            .collect()
+        y.as_hash().into_iter().flatten().filter_map(|(k, v)| Some((scalar(k)?, scalar(v)?))).collect()
     };
     out.insert("default".into(), read(&doc["catalog"]));
     for (name, entries) in doc["catalogs"].as_hash().into_iter().flatten() {
@@ -585,134 +425,53 @@ fn pnpm_packages(src: &str) -> Vec<String> {
 }
 
 pub(crate) fn cargo_component(root: &Path, dir: &str) -> Result<Option<Discovered>> {
-    let Ok(src) = fs::read_to_string(root.join(dir).join("Cargo.toml")) else {
-        return Ok(None);
-    };
-    let v: toml::Value =
-        toml::from_str(&src).with_context(|| format!("parsing {dir}/Cargo.toml"))?;
-    let Some(pkg) = v.get("package") else {
-        return Ok(None);
-    };
+    let Ok(src) = fs::read_to_string(root.join(dir).join("Cargo.toml")) else { return Ok(None) };
+    let v: toml::Value = toml::from_str(&src).with_context(|| format!("parsing {dir}/Cargo.toml"))?;
+    let Some(pkg) = v.get("package") else { return Ok(None) };
     let bit = pkg.get("metadata").and_then(|m| m.get("bit"));
     // (the root crate is named by its package: a directory name "." isn't one)
     let crate_name = pkg.get("name").and_then(|n| n.as_str()).map(String::from);
     // (named by its crate name - what it's published as and depended on by; Bit's `[package.metadata.bit] name` wins)
-    let declared = bit
-        .and_then(|b| b.get("name"))
-        .and_then(|n| n.as_str())
-        .is_some();
-    let (id_scope, name) = bit
-        .and_then(|b| b.get("name"))
-        .and_then(|n| n.as_str())
-        .map(split_bit_name)
-        .unwrap_or_else(|| {
-            (
-                None,
-                crate_name
-                    .as_deref()
-                    .map(component_name)
-                    .unwrap_or_else(|| leaf(dir)),
-            )
-        });
-    let scope = bit
-        .and_then(|b| b.get("scope"))
-        .and_then(|s| s.as_str())
-        .map(String::from)
-        .or(id_scope);
-    let lib = v
-        .get("lib")
-        .and_then(|l| l.get("path"))
-        .and_then(|p| p.as_str())
-        .map(String::from);
+    let declared = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).is_some();
+    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, crate_name.as_deref().map(component_name).unwrap_or_else(|| leaf(dir))));
+    let scope = bit.and_then(|b| b.get("scope")).and_then(|s| s.as_str()).map(String::from).or(id_scope);
+    let lib = v.get("lib").and_then(|l| l.get("path")).and_then(|p| p.as_str()).map(String::from);
     // the library, else the binary; a crate of only targets (benches, examples) is its first declared target, else
     // the first one Cargo discovers in its target directories
     let targets: Vec<String> = ["bin", "example", "bench", "test"]
         .iter()
-        .flat_map(|k| {
-            v.get(*k)
-                .and_then(|t| t.as_array())
-                .cloned()
-                .unwrap_or_default()
-        })
+        .flat_map(|k| v.get(*k).and_then(|t| t.as_array()).cloned().unwrap_or_default())
         .filter_map(|t| t.get("path").and_then(|p| p.as_str()).map(String::from))
         .collect();
     let discovered = || {
-        ["src/bin", "examples", "benches", "tests"]
-            .iter()
-            .find_map(|d| {
-                let mut rs: Vec<String> = fs::read_dir(root.join(dir).join(d))
-                    .ok()?
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().to_string())
-                    .filter(|n| n.ends_with(".rs"))
-                    .collect();
-                rs.sort();
-                rs.into_iter().next().map(|n| format!("{d}/{n}"))
-            })
+        ["src/bin", "examples", "benches", "tests"].iter().find_map(|d| {
+            let mut rs: Vec<String> = fs::read_dir(root.join(dir).join(d)).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".rs")).collect();
+            rs.sort();
+            rs.into_iter().next().map(|n| format!("{d}/{n}"))
+        })
     };
     let main_file = lib
         .or_else(|| first_existing(root, dir, &["src/lib.rs", "src/main.rs"]))
-        .or_else(|| {
-            targets
-                .into_iter()
-                .find(|t| root.join(dir).join(t).is_file())
-        })
+        .or_else(|| targets.into_iter().find(|t| root.join(dir).join(t).is_file()))
         .or_else(discovered)
         .unwrap_or_else(|| "src/lib.rs".into());
-    Ok(Some(Discovered {
-        path: dir.to_string(),
-        name,
-        main_file,
-        source: "cargo",
-        package: None,
-        scope,
-        declared,
-    }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "cargo", package: None, scope, declared }))
 }
 
 /// A Python project (a pyproject.toml declaring one); named like a crate: `[tool.bit] name`, else its directory (the
 /// root project: its project name).
 pub(crate) fn python_component(root: &Path, dir: &str) -> Result<Option<Discovered>> {
     let abs = root.join(dir);
-    let Ok(src) = fs::read_to_string(abs.join(crate::python::PYPROJECT)) else {
-        return Ok(None);
-    };
-    let v: toml::Value =
-        toml::from_str(&src).with_context(|| format!("parsing {dir}/pyproject.toml"))?;
-    let Some(project) = crate::python::project_name(&v) else {
-        return Ok(None);
-    };
+    let Ok(src) = fs::read_to_string(abs.join(crate::python::PYPROJECT)) else { return Ok(None) };
+    let v: toml::Value = toml::from_str(&src).with_context(|| format!("parsing {dir}/pyproject.toml"))?;
+    let Some(project) = crate::python::project_name(&v) else { return Ok(None) };
     let bit = crate::python::bit_settings(&v);
     // (named by its project name, normalized as PyPI does - `Pydantic_AI.slim` → `pydantic-ai-slim`)
-    let declared = bit
-        .and_then(|b| b.get("name"))
-        .and_then(|n| n.as_str())
-        .is_some();
-    let (id_scope, name) = bit
-        .and_then(|b| b.get("name"))
-        .and_then(|n| n.as_str())
-        .map(split_bit_name)
-        .unwrap_or_else(|| {
-            (
-                None,
-                component_name(&crate::python::normalize_name(&project)),
-            )
-        });
-    let scope = bit
-        .and_then(|b| b.get("scope"))
-        .and_then(|s| s.as_str())
-        .map(String::from)
-        .or(id_scope);
+    let declared = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).is_some();
+    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, component_name(&crate::python::normalize_name(&project))));
+    let scope = bit.and_then(|b| b.get("scope")).and_then(|s| s.as_str()).map(String::from).or(id_scope);
     let main_file = crate::python::main_file(&abs, &v);
-    Ok(Some(Discovered {
-        path: dir.to_string(),
-        name,
-        main_file,
-        source: "python",
-        package: None,
-        scope,
-        declared,
-    }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "python", package: None, scope, declared }))
 }
 
 /// A Maven or Gradle module; named like a crate: `bit.name` (pom properties, gradle.properties), else its directory
@@ -725,100 +484,36 @@ pub(crate) fn java_component(root: &Path, dir: &str) -> Result<Option<Discovered
     // (named by what it's published as: Maven's artifactId; Gradle's archivesName, else its project path after the
     // settings' renames - `connect/json`; the root module by its artifactId / rootProject.name)
     let declared = crate::java::bit_setting(&abs, "name").is_some();
-    let (id_scope, name) = crate::java::bit_setting(&abs, "name")
-        .as_deref()
-        .map(split_bit_name)
-        .unwrap_or_else(|| {
-            let own = crate::java::package_name_of(root, &abs).map(|n| component_name(&n));
-            (
-                None,
-                own.unwrap_or_else(|| {
-                    if dir == "." {
-                        root.file_name()
-                            .map(|f| f.to_string_lossy().to_lowercase())
-                            .unwrap_or_else(|| "app".into())
-                    } else {
-                        leaf(dir)
-                    }
-                }),
-            )
-        });
+    let (id_scope, name) = crate::java::bit_setting(&abs, "name").as_deref().map(split_bit_name).unwrap_or_else(|| {
+        let own = crate::java::package_name_of(root, &abs).map(|n| component_name(&n));
+        (None, own.unwrap_or_else(|| if dir == "." { root.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_else(|| "app".into()) } else { leaf(dir) }))
+    });
     let scope = crate::java::bit_setting(&abs, "scope").or(id_scope);
-    Ok(Some(Discovered {
-        path: dir.to_string(),
-        name,
-        main_file: crate::java::main_file(&abs),
-        source: "java",
-        package: None,
-        scope,
-        declared,
-    }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::java::main_file(&abs), source: "java", package: None, scope, declared }))
 }
 
 /// A Go module (a directory with a go.mod); named like a crate: `// bit.name` in its go.mod, else its module path
 /// after the root module's (`github.com/acme/shop/libs/money` → `libs/money`), else its path's last element.
 pub(crate) fn go_component(root: &Path, dir: &str) -> Result<Option<Discovered>> {
     let abs = root.join(dir);
-    let Some(m) = crate::go::read_go_mod(&abs) else {
-        return Ok(None);
-    };
+    let Some(m) = crate::go::read_go_mod(&abs) else { return Ok(None) };
     let declared = crate::go::bit_setting(&abs, "name").is_some();
-    let (id_scope, name) = crate::go::bit_setting(&abs, "name")
-        .as_deref()
-        .map(split_bit_name)
-        .unwrap_or_else(|| {
-            let own = m
-                .module
-                .as_deref()
-                .map(|p| crate::go::module_name(root, p))
-                .filter(|n| !n.is_empty())
-                .map(|n| component_name(&n));
-            (
-                None,
-                own.unwrap_or_else(|| {
-                    if dir == "." {
-                        root.file_name()
-                            .map(|f| f.to_string_lossy().to_lowercase())
-                            .unwrap_or_else(|| "app".into())
-                    } else {
-                        leaf(dir)
-                    }
-                }),
-            )
-        });
+    let (id_scope, name) = crate::go::bit_setting(&abs, "name").as_deref().map(split_bit_name).unwrap_or_else(|| {
+        let own = m.module.as_deref().map(|p| crate::go::module_name(root, p)).filter(|n| !n.is_empty()).map(|n| component_name(&n));
+        (None, own.unwrap_or_else(|| if dir == "." { root.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_else(|| "app".into()) } else { leaf(dir) }))
+    });
     let scope = crate::go::bit_setting(&abs, "scope").or(id_scope);
-    Ok(Some(Discovered {
-        path: dir.to_string(),
-        name,
-        main_file: crate::go::main_file(&abs),
-        source: "go",
-        package: None,
-        scope,
-        declared,
-    }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::go::main_file(&abs), source: "go", package: None, scope, declared }))
 }
 
-fn npm_component(
-    root: &Path,
-    dir: &str,
-    default_scope: Option<&str>,
-) -> Result<Option<Discovered>> {
-    let Ok(src) = fs::read_to_string(root.join(dir).join("package.json")) else {
-        return Ok(None);
-    };
-    let pj: Value = serde_json::from_str(strip_bom(&src))
-        .with_context(|| format!("parsing {dir}/package.json"))?;
-    let package = pj["name"]
-        .as_str()
-        .filter(|n| !n.is_empty())
-        .map(String::from);
+fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<Option<Discovered>> {
+    let Ok(src) = fs::read_to_string(root.join(dir).join("package.json")) else { return Ok(None) };
+    let pj: Value = serde_json::from_str(strip_bom(&src)).with_context(|| format!("parsing {dir}/package.json"))?;
+    let package = pj["name"].as_str().filter(|n| !n.is_empty()).map(String::from);
     // the id: `bit.name` (and `bit.scope`) when set, else what the package name stands for, else the directory
     let (scope, name) = match pj["bit"]["name"].as_str() {
         Some(n) => split_bit_name(n),
-        None => match package
-            .as_deref()
-            .and_then(|p| package_to_id(p, default_scope))
-        {
+        None => match package.as_deref().and_then(|p| package_to_id(p, default_scope)) {
             Some((scope, name)) => (Some(scope), name),
             // the root package is named by its package name: a directory name "." isn't one
             None if dir == "." => (None, package.clone().unwrap_or_else(|| "root".into())),
@@ -828,41 +523,17 @@ fn npm_component(
     let scope = pj["bit"]["scope"].as_str().map(String::from).or(scope);
     // TypeScript source first: a `main` that's JavaScript is often a stub that requires build output
     // (`module.exports = require('./dist/…')`), and a component is its source
-    let named: Vec<String> = entry_candidates(&pj)
-        .into_iter()
-        .map(|m| m.trim_start_matches("./").to_string())
-        .collect();
-    let is_ts = |f: &str| {
-        [".ts", ".tsx", ".mts", ".cts"]
-            .iter()
-            .any(|e| f.ends_with(e))
-    };
+    let named: Vec<String> = entry_candidates(&pj).into_iter().map(|m| m.trim_start_matches("./").to_string()).collect();
+    let is_ts = |f: &str| [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| f.ends_with(e));
     // the source behind build output the manifest names (`dist/node/index.js` → `src/node/index.ts`)
-    let built: Vec<String> = named
-        .iter()
-        .chain(manifest_paths(&pj).iter())
-        .flat_map(|f| built_to_source(f))
-        .collect();
+    let built: Vec<String> = named.iter().chain(manifest_paths(&pj).iter()).flat_map(|f| built_to_source(f)).collect();
     // `source` names the source entry whatever its extension
-    let ordered = pj["source"]
-        .as_str()
-        .map(|f| f.trim_start_matches("./").to_string())
-        .into_iter()
+    let ordered = pj["source"].as_str().map(|f| f.trim_start_matches("./").to_string()).into_iter()
         .chain(named.iter().filter(|f| is_ts(f)).cloned())
         .chain(built)
-        .chain(
-            ENTRY_FILES
-                .iter()
-                .filter(|f| is_ts(f))
-                .map(|f| f.to_string()),
-        )
+        .chain(ENTRY_FILES.iter().filter(|f| is_ts(f)).map(|f| f.to_string()))
         .chain(named.iter().filter(|f| !is_ts(f)).cloned())
-        .chain(
-            ENTRY_FILES
-                .iter()
-                .filter(|f| !is_ts(f))
-                .map(|f| f.to_string()),
-        );
+        .chain(ENTRY_FILES.iter().filter(|f| !is_ts(f)).map(|f| f.to_string()));
     // the entry read from source like a bundler resolves the package (`exports` conditions, build output mapped
     // back), else what the manifest's other paths lead to (`bin`), else the package's layout (an app's entry by
     // its framework's naming, a server's, any code file)
@@ -870,43 +541,22 @@ fn npm_component(
     let exists = |m: &String| root.join(dir).join(m).is_file();
     // a JavaScript entry next to TypeScript source is usually a stub requiring build output (Vue's packages:
     // `module.exports = require('./dist/…')`): the source is the component
-    let ts_source = ordered
-        .iter()
-        .filter(|m| is_ts(m))
-        .find(|m| exists(m))
-        .cloned();
+    let ts_source = ordered.iter().filter(|m| is_ts(m)).find(|m| exists(m)).cloned();
     let main_file = match npm_main_file(&root.join(dir), &pj, package.as_deref()) {
-        Some(m) if !is_ts(&m) && ts_source.is_some() && pj["source"].as_str().is_none() => {
-            ts_source
-        }
+        Some(m) if !is_ts(&m) && ts_source.is_some() && pj["source"].as_str().is_none() => ts_source,
         found => found,
     }
     .or_else(|| ordered.iter().find(|m| exists(m)).cloned())
     .or_else(|| {
         let ignore = std::cell::OnceCell::new();
         let ignored = |rel: &str| {
-            let ws_rel = if dir == "." || dir.is_empty() {
-                rel.to_string()
-            } else {
-                format!("{dir}/{rel}")
-            };
-            ignore
-                .get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(root, false).ok())
-                .as_ref()
-                .is_some_and(|ig| ig.is_ignored(&ws_rel))
+            let ws_rel = if dir == "." || dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") };
+            ignore.get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(root, false).ok()).as_ref().is_some_and(|ig| ig.is_ignored(&ws_rel))
         };
         fallback_entry(&root.join(dir), &ignored)
     })
     .unwrap_or_else(|| "index.ts".into());
-    Ok(Some(Discovered {
-        path: dir.to_string(),
-        name,
-        main_file,
-        source: "npm",
-        package,
-        scope,
-        declared: !pj["bit"]["name"].is_null(),
-    }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "npm", package, scope, declared: !pj["bit"]["name"].is_null() }))
 }
 
 const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -915,20 +565,7 @@ const BUILD_DIRS: &[&str] = &["dist", "build", "lib", "out", "esm", "cjs", "dist
 /// directories packages keep their source in, tried for a build output's stem (`src/`, sindresorhus' `source/`)
 const SOURCE_DIRS: &[&str] = &["src/", "source/", ""];
 /// format/target sub-directories inside a build directory (`dist/esm/index.js`)
-const BUILD_SUBDIRS: &[&str] = &[
-    "esm",
-    "cjs",
-    "es",
-    "mjs",
-    "module",
-    "types",
-    "node",
-    "browser",
-    "legacy",
-    "modern",
-    "development",
-    "production",
-];
+const BUILD_SUBDIRS: &[&str] = &["esm", "cjs", "es", "mjs", "module", "types", "node", "browser", "legacy", "modern", "development", "production"];
 
 /// The source file a package's entry stands for, relative to its directory - what a consumer of `.` gets, read from
 /// source the way a bundler would: `source`; else every path the package declares for `.` (its `exports` -
@@ -939,45 +576,22 @@ const BUILD_SUBDIRS: &[&str] = &[
 pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Option<String> {
     let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
-    let ext_of = |p: &str| {
-        p.rsplit_once('.')
-            .map(|(_, e)| e.to_string())
-            .unwrap_or_default()
-    };
-    let in_build = |p: &str| {
-        p.split('/')
-            .next()
-            .is_some_and(|first| BUILD_DIRS.contains(&first))
-    };
-    let is_source =
-        |p: &str| !is_decl(p) && SOURCE_EXTS.contains(&ext_of(p).as_str()) && !in_build(p);
+    let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+    let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));
+    let is_source = |p: &str| !is_decl(p) && SOURCE_EXTS.contains(&ext_of(p).as_str()) && !in_build(p);
 
-    if let Some(s) = pj["source"]
-        .as_str()
-        .map(|s| s.trim_start_matches("./").to_string())
-        .filter(|s| exists(s))
-    {
+    if let Some(s) = pj["source"].as_str().map(|s| s.trim_start_matches("./").to_string()).filter(|s| exists(s)) {
         return Some(s);
     }
     // a classic (v1) Ember addon: `main` is its build hook (`index.js`), its API the `addon/` tree's entry
     if !pj["ember-addon"].is_null() && pj["ember-addon"]["version"].as_u64() != Some(2) {
-        if let Some(f) = [
-            "addon/index.ts",
-            "addon/index.js",
-            "addon/index.gts",
-            "addon/index.gjs",
-        ]
-        .iter()
-        .find(|f| exists(f))
-        {
+        if let Some(f) = ["addon/index.ts", "addon/index.js", "addon/index.gts", "addon/index.gjs"].iter().find(|f| exists(f)) {
             return Some(f.to_string());
         }
     }
     let exports = &pj["exports"];
     let dot = match exports {
-        Value::Object(m) if m.keys().any(|k| k.starts_with('.')) => {
-            m.get(".").cloned().unwrap_or(Value::Null)
-        }
+        Value::Object(m) if m.keys().any(|k| k.starts_with('.')) => m.get(".").cloned().unwrap_or(Value::Null),
         // `"exports": "./index.js"` or `"exports": { "import": …, "require": … }` - conditions for `.` itself
         other => other.clone(),
     };
@@ -990,24 +604,12 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
             fields.push(s.to_string());
         }
     }
-    let clean = |v: Vec<String>| -> Vec<String> {
-        v.into_iter()
-            .map(|s| s.trim_start_matches("./").to_string())
-            .filter(|s| !s.is_empty() && !s.contains('*'))
-            .collect()
-    };
-    let (from_exports, fields, env_specific) =
-        (clean(from_exports), clean(fields), clean(env_specific));
+    let clean = |v: Vec<String>| -> Vec<String> { v.into_iter().map(|s| s.trim_start_matches("./").to_string()).filter(|s| !s.is_empty() && !s.contains('*')).collect() };
+    let (from_exports, fields, env_specific) = (clean(from_exports), clean(fields), clean(env_specific));
     let leaf_name = package.map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
     let conventional = || -> Option<String> {
         let mut c: Vec<String> = Vec::new();
-        for base in [
-            "src/index",
-            "index",
-            "src/main",
-            "source/index",
-            "lib/index",
-        ] {
+        for base in ["src/index", "index", "src/main", "source/index", "lib/index"] {
             c.extend(SOURCE_EXTS.iter().map(|e| format!("{base}.{e}")));
         }
         if let Some(l) = &leaf_name {
@@ -1020,15 +622,8 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
     // with an `exports` map, it (then the conventional entry) outranks the legacy fields - packages leave `main`
     // pointing at one runtime's build (solid-js: `main` is its server build); without one, the fields lead
     let has_exports = !from_exports.is_empty();
-    let tiers: Vec<&Vec<String>> = if has_exports {
-        vec![&from_exports]
-    } else {
-        vec![&fields]
-    };
-    if let Some(s) = tiers
-        .iter()
-        .find_map(|t| source_of(t, &exists, &is_source, false))
-    {
+    let tiers: Vec<&Vec<String>> = if has_exports { vec![&from_exports] } else { vec![&fields] };
+    if let Some(s) = tiers.iter().find_map(|t| source_of(t, &exists, &is_source, false)) {
         return Some(s);
     }
     if has_exports {
@@ -1036,11 +631,7 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
             return Some(c);
         }
     }
-    let rest: Vec<String> = if has_exports {
-        fields.iter().chain(env_specific.iter()).cloned().collect()
-    } else {
-        env_specific.clone()
-    };
+    let rest: Vec<String> = if has_exports { fields.iter().chain(env_specific.iter()).cloned().collect() } else { env_specific.clone() };
     if let Some(s) = source_of(&rest, &exists, &is_source, false) {
         return Some(s);
     }
@@ -1048,11 +639,7 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
         return Some(c);
     }
     // only declarations exist (a JS package with hand-written types): its .d.ts is its API
-    from_exports
-        .into_iter()
-        .chain(fields)
-        .chain(env_specific)
-        .find(|s| is_decl(s) && exists(s))
+    from_exports.into_iter().chain(fields).chain(env_specific).find(|s| is_decl(s) && exists(s))
 }
 
 /// `rel` is a file under `dir` with exactly that name's case - a case-insensitive disk (macOS, Windows) also opens
@@ -1068,9 +655,7 @@ fn file_exists_exact(dir: &Path, rel: &str) -> bool {
             at.push(seg);
             continue;
         }
-        let found = std::fs::read_dir(&at)
-            .ok()
-            .is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str() == Some(seg)));
+        let found = std::fs::read_dir(&at).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str() == Some(seg)));
         if !found {
             return false;
         }
@@ -1084,42 +669,23 @@ fn file_exists_exact(dir: &Path, rel: &str) -> bool {
 /// builds last, build output mapped back to source) - no conventional fallback: a subpath whose source can't be found
 /// is left out. Wildcard subpaths (`./*`), `./package.json` and non-code ones (styles, JSON) aren't listed.
 pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String)> {
-    let Value::Object(map) = &pj["exports"] else {
-        return Vec::new();
-    };
+    let Value::Object(map) = &pj["exports"] else { return Vec::new() };
     if !map.keys().any(|k| k.starts_with('.')) {
         return Vec::new();
     }
     let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
-    let ext_of = |p: &str| {
-        p.rsplit_once('.')
-            .map(|(_, e)| e.to_string())
-            .unwrap_or_default()
-    };
-    let in_build = |p: &str| {
-        p.split('/')
-            .next()
-            .is_some_and(|first| BUILD_DIRS.contains(&first))
-    };
-    let is_source =
-        |p: &str| !is_decl(p) && SOURCE_EXTS.contains(&ext_of(p).as_str()) && !in_build(p);
-    let clean = |v: Vec<String>| -> Vec<String> {
-        v.into_iter()
-            .map(|s| s.trim_start_matches("./").to_string())
-            .filter(|s| !s.is_empty() && !s.contains('*'))
-            .collect()
-    };
+    let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
+    let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));
+    let is_source = |p: &str| !is_decl(p) && SOURCE_EXTS.contains(&ext_of(p).as_str()) && !in_build(p);
+    let clean = |v: Vec<String>| -> Vec<String> { v.into_iter().map(|s| s.trim_start_matches("./").to_string()).filter(|s| !s.is_empty() && !s.contains('*')).collect() };
     let mut out = Vec::new();
     for (sub, node) in map {
         if sub == "." || !sub.starts_with("./") || sub.contains('*') || sub == "./package.json" {
             continue;
         }
         let leaf = sub.rsplit('/').next().unwrap_or(sub);
-        if [".css", ".scss", ".json", ".svg", ".png", ".wasm"]
-            .iter()
-            .any(|e| leaf.ends_with(e))
-        {
+        if [".css", ".scss", ".json", ".svg", ".png", ".wasm"].iter().any(|e| leaf.ends_with(e)) {
             continue;
         }
         let (mut primary, mut env) = (Vec::new(), Vec::new());
@@ -1128,13 +694,7 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
         let found = source_of(&primary, &exists, &is_source, true)
             .or_else(|| source_of(&env, &exists, &is_source, true))
             // a JS package with hand-written types for the subpath: its .d.ts is the API
-            .or_else(|| {
-                primary
-                    .iter()
-                    .chain(env.iter())
-                    .find(|s| is_decl(s) && exists(s))
-                    .cloned()
-            });
+            .or_else(|| primary.iter().chain(env.iter()).find(|s| is_decl(s) && exists(s)).cloned());
         if let Some(file) = found {
             out.push((sub.clone(), file));
         }
@@ -1143,42 +703,16 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
 }
 
 /// conditions naming one runtime's build rather than what a default consumer (and a type checker) gets
-const ENV_CONDITIONS: &[&str] = &[
-    "node",
-    "worker",
-    "workerd",
-    "deno",
-    "bun",
-    "react-server",
-    "edge-light",
-    "edge-routine",
-    "react-native",
-    "electron",
-    "netlify",
-    "server",
-    "ssr",
-];
+const ENV_CONDITIONS: &[&str] = &["node", "worker", "workerd", "deno", "bun", "react-server", "edge-light", "edge-routine", "react-native", "electron", "netlify", "server", "ssr"];
 
 /// The paths of an exports value in priority order: everything under a runtime-specific condition goes to `env`.
-fn collect_conditions(
-    v: &Value,
-    under_env: bool,
-    primary: &mut Vec<String>,
-    env: &mut Vec<String>,
-) {
+fn collect_conditions(v: &Value, under_env: bool, primary: &mut Vec<String>, env: &mut Vec<String>) {
     match v {
         Value::String(s) => (if under_env { &mut *env } else { &mut *primary }).push(s.clone()),
-        Value::Array(a) => a
-            .iter()
-            .for_each(|x| collect_conditions(x, under_env, primary, env)),
+        Value::Array(a) => a.iter().for_each(|x| collect_conditions(x, under_env, primary, env)),
         Value::Object(m) => {
             for (k, x) in m {
-                collect_conditions(
-                    x,
-                    under_env || ENV_CONDITIONS.contains(&k.as_str()),
-                    primary,
-                    env,
-                );
+                collect_conditions(x, under_env || ENV_CONDITIONS.contains(&k.as_str()), primary, env);
             }
         }
         _ => {}
@@ -1186,33 +720,16 @@ fn collect_conditions(
 }
 
 /// The first of `declared` that is a source file, or whose build output maps back to one.
-fn source_of(
-    declared: &[String],
-    exists: &dyn Fn(&str) -> bool,
-    is_source: &dyn Fn(&str) -> bool,
-    keep_subdir_first: bool,
-) -> Option<String> {
+fn source_of(declared: &[String], exists: &dyn Fn(&str) -> bool, is_source: &dyn Fn(&str) -> bool, keep_subdir_first: bool) -> Option<String> {
     if let Some(s) = declared.iter().find(|s| is_source(s) && exists(s)) {
         return Some(s.clone());
     }
     // build output mapped back to source: the runtime files first, declarations last - a declaration bundle is often
     // named for what it is (`dist/types.d.ts`), not for the entry (`src/index.ts`), and `src/types/` is a common folder
-    let is_decl =
-        |p: &&String| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
-    for s in declared
-        .iter()
-        .filter(|p| !is_decl(p))
-        .chain(declared.iter().filter(|p| is_decl(p)))
-    {
-        let stem = s
-            .trim_end_matches(".d.ts")
-            .trim_end_matches(".d.mts")
-            .trim_end_matches(".d.cts");
-        let stem = stem
-            .rsplit_once('.')
-            .filter(|(_, e)| SOURCE_EXTS.contains(e) || *e == "json")
-            .map(|(b, _)| b)
-            .unwrap_or(stem);
+    let is_decl = |p: &&String| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
+    for s in declared.iter().filter(|p| !is_decl(p)).chain(declared.iter().filter(|p| is_decl(p))) {
+        let stem = s.trim_end_matches(".d.ts").trim_end_matches(".d.mts").trim_end_matches(".d.cts");
+        let stem = stem.rsplit_once('.').filter(|(_, e)| SOURCE_EXTS.contains(e) || *e == "json").map(|(b, _)| b).unwrap_or(stem);
         let mut parts: Vec<&str> = stem.split('/').collect();
         // the stem with a format sub-directory kept (`esm/index` - a subpath named `esm`) and dropped (`index` - the
         // ESM build of the main entry): a subpath tries its own name first, the main entry the build layout first
@@ -1231,25 +748,10 @@ fn source_of(
             (None, _) => vec![rest],
         };
         // `dist/src/index.js` (outDir with rootDir .) → `src/index`; a CJS/ESM-suffixed bundle name → its base
-        let bases: Vec<String> = rests
-            .iter()
-            .flat_map(|r| {
-                [
-                    r.clone(),
-                    r.trim_end_matches(".cjs")
-                        .trim_end_matches(".esm")
-                        .trim_end_matches(".umd")
-                        .to_string(),
-                ]
-            })
-            .collect();
+        let bases: Vec<String> = rests.iter().flat_map(|r| [r.clone(), r.trim_end_matches(".cjs").trim_end_matches(".esm").trim_end_matches(".umd").to_string()]).collect();
         for base in &bases {
             for prefix in SOURCE_DIRS {
-                let b = if base.starts_with("src/") || base.starts_with("source/") {
-                    base.clone()
-                } else {
-                    format!("{prefix}{base}")
-                };
+                let b = if base.starts_with("src/") || base.starts_with("source/") { base.clone() } else { format!("{prefix}{base}") };
                 for ext in SOURCE_EXTS {
                     for cand in [format!("{b}.{ext}"), format!("{b}/index.{ext}")] {
                         if is_source(&cand) && exists(&cand) {
@@ -1263,13 +765,8 @@ fn source_of(
     // a build directory below the package's own folders (`lib/dist/es5/main/ts-utils.js`, its source in
     // `lib/src/index.ts`): the source folder beside it (its candidates name `src/` themselves, so a first folder named
     // like a build directory - `lib/` - doesn't disqualify them)
-    let is_decl_path =
-        |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
-    declared
-        .iter()
-        .filter(|p| p.contains('/'))
-        .flat_map(|p| built_to_source(p))
-        .find(|c| !is_decl_path(c) && exists(c))
+    let is_decl_path = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
+    declared.iter().filter(|p| p.contains('/')).flat_map(|p| built_to_source(p)).find(|c| !is_decl_path(c) && exists(c))
 }
 
 fn leaf(dir: &str) -> String {
@@ -1279,30 +776,14 @@ fn leaf(dir: &str) -> String {
 /// A package's entry by layout, when its manifest names none that exists (an unbuilt repo's `main` is build
 /// output): the root's index, else the common source directories', else an app's main.
 const ENTRY_FILES: &[&str] = &[
-    "index.ts",
-    "index.tsx",
-    "index.js",
-    "index.mjs",
-    "src/index.ts",
-    "src/index.tsx",
-    "src/index.js",
-    "src/index.mjs",
-    "src/main.ts",
-    "src/main.tsx",
-    "src/main.js",
-    "lib/index.ts",
-    "lib/index.js",
-    "src/lib.ts",
+    "index.ts", "index.tsx", "index.js", "index.mjs", "src/index.ts", "src/index.tsx", "src/index.js", "src/index.mjs", "src/main.ts",
+    "src/main.tsx", "src/main.js", "lib/index.ts", "lib/index.js", "src/lib.ts",
 ];
 
 /// The entry files a package.json names, source first: `source`, then `exports["."]`'s strings that are source
 /// files (a custom condition like `"@acme/source": "./src/index.ts"`), then `main` and `module`.
 fn entry_candidates(pj: &Value) -> Vec<String> {
-    let mut out: Vec<String> = pj["source"]
-        .as_str()
-        .map(String::from)
-        .into_iter()
-        .collect();
+    let mut out: Vec<String> = pj["source"].as_str().map(String::from).into_iter().collect();
     let root_export = match &pj["exports"] {
         Value::Object(o) => o.get(".").cloned().unwrap_or(Value::Null),
         other => other.clone(),
@@ -1317,30 +798,16 @@ fn entry_candidates(pj: &Value) -> Vec<String> {
         }
     }
     walk(&root_export, &mut strings);
-    let is_source = |s: &str| {
-        [".ts", ".tsx", ".mts", ".cts"]
-            .iter()
-            .any(|e| s.ends_with(e))
-            && !s.ends_with(".d.ts")
-            && !s.ends_with(".d.mts")
-            && !s.ends_with(".d.cts")
-    };
+    let is_source = |s: &str| [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| s.ends_with(e)) && !s.ends_with(".d.ts") && !s.ends_with(".d.mts") && !s.ends_with(".d.cts");
     out.extend(strings.iter().filter(|s| is_source(s)).cloned());
-    out.extend(
-        ["main", "module"]
-            .iter()
-            .filter_map(|k| pj[*k].as_str().map(String::from)),
-    );
+    out.extend(["main", "module"].iter().filter_map(|k| pj[*k].as_str().map(String::from)));
     out
 }
 
 /// Every path the package.json names that can lead to its source: `types`/`typings`, `bin`, and all of `exports`
 /// (`main`, `module` and `exports["."]` are `entry_candidates`').
 fn manifest_paths(pj: &Value) -> Vec<String> {
-    let mut out: Vec<String> = ["types", "typings"]
-        .iter()
-        .filter_map(|k| pj[*k].as_str().map(String::from))
-        .collect();
+    let mut out: Vec<String> = ["types", "typings"].iter().filter_map(|k| pj[*k].as_str().map(String::from)).collect();
     fn walk(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) => out.push(s.clone()),
@@ -1358,14 +825,10 @@ fn manifest_paths(pj: &Value) -> Vec<String> {
 /// The source files a build output path may come from: its build directory (and a format directory under it,
 /// like `build/legacy`) swapped for `src`, with source extensions. `dist/node/index.js` → `src/node/index.ts`, …
 fn built_to_source(path: &str) -> Vec<String> {
-    const BUILD_DIRS: &[&str] = &[
-        "dist", "build", "lib", "out", "esm", "cjs", "es", "types", "bin",
-    ];
+    const BUILD_DIRS: &[&str] = &["dist", "build", "lib", "out", "esm", "cjs", "es", "types", "bin"];
     const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs"];
     let path = path.trim_start_matches("./");
-    let stem = [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"]
-        .iter()
-        .find_map(|e| path.strip_suffix(e));
+    let stem = [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"].iter().find_map(|e| path.strip_suffix(e));
     let Some(stem) = stem else { return Vec::new() };
     let parts: Vec<&str> = stem.split('/').collect();
     // the build directory may sit below the package's own folders (`lib/dist/es5/main/x.js`, source in `lib/src`):
@@ -1376,11 +839,7 @@ fn built_to_source(path: &str) -> Vec<String> {
         if i + 1 >= parts.len() || !BUILD_DIRS.contains(part) {
             continue;
         }
-        let prefix = if i == 0 {
-            String::new()
-        } else {
-            format!("{}/", parts[..i].join("/"))
-        };
+        let prefix = if i == 0 { String::new() } else { format!("{}/", parts[..i].join("/")) };
         // the path under the build directory, and under each format directory beneath it (`es5/main/`)
         for skip in (i + 1)..parts.len() {
             let rest = parts[skip..].join("/");
@@ -1407,55 +866,12 @@ fn built_to_source(path: &str) -> Vec<String> {
 /// Config files only when there's nothing else, and a package with no code at all is its most index-like file.
 /// `ignored`: a path (relative to `dir`) .gitignore excludes - build output (storybook-static/, .next/) is never an entry
 fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> {
-    const CODE: &[&str] = &[
-        "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro",
-    ];
-    const STEMS: &[&str] = &[
-        "index",
-        "main",
-        "app",
-        "server",
-        "entry",
-        "entry-client",
-        "page",
-        "+page",
-        "layout",
-        "+layout",
-        "client",
-        "cli",
-        "mod",
-    ];
-    const SKIP: &[&str] = &[
-        "node_modules",
-        "dist",
-        "build",
-        "out",
-        "coverage",
-        "__tests__",
-        "__mocks__",
-        "__fixtures__",
-        "test",
-        "tests",
-        "fixtures",
-        "public",
-        "static",
-        "assets",
-    ];
-    let is_config = |name: &str| {
-        name.contains(".config.")
-            || name.starts_with("vite.config")
-            || name.ends_with(".d.ts")
-            || name.ends_with(".d.mts")
-            || name.ends_with(".d.cts")
-    };
-    let is_test = |name: &str| {
-        name.contains(".test.") || name.contains(".spec.") || name.contains(".stories.")
-    };
-    let code = |name: &str| {
-        name.rsplit_once('.')
-            .is_some_and(|(_, e)| CODE.contains(&e))
-            && !is_test(name)
-    };
+    const CODE: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro"];
+    const STEMS: &[&str] = &["index", "main", "app", "server", "entry", "entry-client", "page", "+page", "layout", "+layout", "client", "cli", "mod"];
+    const SKIP: &[&str] = &["node_modules", "dist", "build", "out", "coverage", "__tests__", "__mocks__", "__fixtures__", "test", "tests", "fixtures", "public", "static", "assets"];
+    let is_config = |name: &str| name.contains(".config.") || name.starts_with("vite.config") || name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts");
+    let is_test = |name: &str| name.contains(".test.") || name.contains(".spec.") || name.contains(".stories.");
+    let code = |name: &str| name.rsplit_once('.').is_some_and(|(_, e)| CODE.contains(&e)) && !is_test(name);
     let rank = |name: &str| {
         let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
         STEMS.iter().position(|s| *s == stem).unwrap_or(STEMS.len())
@@ -1465,24 +881,12 @@ fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> 
     let mut configs: Vec<String> = Vec::new();
     // files that aren't code (styles, markup, docs), the shallowest level that has any
     let mut others: Vec<String> = Vec::new();
-    let not_meta = |n: &str| {
-        !matches!(
-            n,
-            "package.json"
-                | "README.md"
-                | "LICENSE"
-                | "LICENSE.md"
-                | "CHANGELOG.md"
-                | "tsconfig.json"
-        )
-    };
+    let not_meta = |n: &str| !matches!(n, "package.json" | "README.md" | "LICENSE" | "LICENSE.md" | "CHANGELOG.md" | "tsconfig.json");
     for _ in 0..4 {
         let mut files: Vec<String> = Vec::new();
         let mut next = Vec::new();
         for d in &level {
-            let Ok(entries) = fs::read_dir(d) else {
-                continue;
-            };
+            let Ok(entries) = fs::read_dir(d) else { continue };
             let mut entries: Vec<_> = entries.flatten().collect();
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
@@ -1491,11 +895,7 @@ fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> 
                     continue;
                 }
                 let path = e.path();
-                let rel = path
-                    .strip_prefix(dir)
-                    .ok()?
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = path.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
                 if path.is_dir() && ignored(&rel) {
                     continue;
                 }
@@ -1511,19 +911,13 @@ fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> 
                     } else {
                         files.push(rel);
                     }
-                } else if not_meta(&name)
-                    && (others.is_empty()
-                        || others[0].matches('/').count() == rel.matches('/').count())
-                {
+                } else if not_meta(&name) && (others.is_empty() || others[0].matches('/').count() == rel.matches('/').count()) {
                     others.push(rel);
                 }
             }
         }
         if let Some(best) = files.iter().min_by(|a, b| {
-            let (na, nb) = (
-                a.rsplit('/').next().unwrap_or(a),
-                b.rsplit('/').next().unwrap_or(b),
-            );
+            let (na, nb) = (a.rsplit('/').next().unwrap_or(a), b.rsplit('/').next().unwrap_or(b));
             rank(na).cmp(&rank(nb)).then(a.cmp(b))
         }) {
             return Some(best.clone());
@@ -1535,10 +929,7 @@ fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> 
     }
     // no code: the package's most index-like file (styles, markup, docs), the shallowest
     others.sort_by(|a, b| {
-        let (na, nb) = (
-            a.rsplit('/').next().unwrap_or(a),
-            b.rsplit('/').next().unwrap_or(b),
-        );
+        let (na, nb) = (a.rsplit('/').next().unwrap_or(a), b.rsplit('/').next().unwrap_or(b));
         rank(na).cmp(&rank(nb)).then(a.cmp(b))
     });
     others.into_iter().next()
@@ -1550,34 +941,20 @@ pub fn strip_bom(src: &str) -> &str {
 }
 
 fn first_existing(root: &Path, dir: &str, cands: &[&str]) -> Option<String> {
-    cands
-        .iter()
-        .find(|c| root.join(dir).join(c).is_file())
-        .map(|c| c.to_string())
+    cands.iter().find(|c| root.join(dir).join(c).is_file()).map(|c| c.to_string())
 }
 
 fn json_list(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 /// Member patterns (`crates/*`, `libs/**`, plain paths) → existing directories, relative.
 /// Directories matching `patterns`; `!pattern` entries exclude (npm, yarn and pnpm all allow them).
 pub(crate) fn expand_dirs(root: &Path, patterns: &[String]) -> Result<Vec<String>> {
-    let (excludes, includes): (Vec<&String>, Vec<&String>) =
-        patterns.iter().partition(|p| p.starts_with('!'));
+    let (excludes, includes): (Vec<&String>, Vec<&String>) = patterns.iter().partition(|p| p.starts_with('!'));
     let mut exclude = globset::GlobSetBuilder::new();
     for p in &excludes {
-        exclude.add(globset::Glob::new(
-            p.trim_start_matches('!')
-                .trim_end_matches('/')
-                .trim_start_matches("./"),
-        )?);
+        exclude.add(globset::Glob::new(p.trim_start_matches('!').trim_end_matches('/').trim_start_matches("./"))?);
     }
     let exclude = exclude.build()?;
     let mut out = BTreeSet::new();
@@ -1591,11 +968,7 @@ pub(crate) fn expand_dirs(root: &Path, patterns: &[String]) -> Result<Vec<String
         }
         let glob = globset::Glob::new(p)?.compile_matcher();
         // walk only as deep as the pattern can match
-        let depth = if p.contains("**") {
-            8
-        } else {
-            p.split('/').count()
-        };
+        let depth = if p.contains("**") { 8 } else { p.split('/').count() };
         let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
         while let Some((abs, rel, d)) = stack.pop() {
             if d >= depth {
@@ -1604,18 +977,10 @@ pub(crate) fn expand_dirs(root: &Path, patterns: &[String]) -> Result<Vec<String
             let Ok(rd) = fs::read_dir(&abs) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.')
-                    || name == "node_modules"
-                    || name == "target"
-                    || !e.file_type().is_ok_and(|t| t.is_dir())
-                {
+                if name.starts_with('.') || name == "node_modules" || name == "target" || !e.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
-                let r = if rel.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel}/{name}")
-                };
+                let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
                 if glob.is_match(&r) {
                     out.insert(r.clone());
                 }
@@ -1626,10 +991,7 @@ pub(crate) fn expand_dirs(root: &Path, patterns: &[String]) -> Result<Vec<String
     // (a package folder git ignores - a fixture generated by a test, an output - isn't a package of the repo: all its
     // files are ignored)
     let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
-    Ok(out
-        .into_iter()
-        .filter(|d| !exclude.is_match(d) && !ignore.as_ref().is_some_and(|ig| ig.is_ignored(d)))
-        .collect())
+    Ok(out.into_iter().filter(|d| !exclude.is_match(d) && !ignore.as_ref().is_some_and(|ig| ig.is_ignored(d))).collect())
 }
 
 // ---- bit.lock --------------------------------------------------------------------------------------
@@ -1641,45 +1003,20 @@ pub(crate) fn expand_dirs(root: &Path, patterns: &[String]) -> Result<Vec<String
 /// `packages` is what install resolved itself (not from components' stored graphs): the workspace's
 /// versions, identical on every machine. `.bitmap` workspaces have only that section.
 pub(crate) fn read_lock_value(root: &Path) -> Result<Value> {
-    let Ok(src) = fs::read_to_string(root.join(LOCK)) else {
-        return Ok(Value::Null);
-    };
-    super::jsonc::parse(
-        &src.lines()
-            .filter(|l| !l.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .context("parsing bit.lock")
+    let Ok(src) = fs::read_to_string(root.join(LOCK)) else { return Ok(Value::Null) };
+    super::jsonc::parse(&src.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).context("parsing bit.lock")
 }
 
 /// bit.lock's `components` from its text (a commit's, from git): empty when it doesn't parse.
 pub fn parse_lock_components(src: &str) -> BTreeMap<String, Value> {
-    let v = super::jsonc::parse(
-        &src.lines()
-            .filter(|l| !l.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-    .unwrap_or(Value::Null);
-    v["components"]
-        .as_object()
-        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
+    let v = super::jsonc::parse(&src.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).unwrap_or(Value::Null);
+    v["components"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
 /// bit.lock's tracked components: (path, entry), released deletions' records (`deleted`) left out.
 pub fn read_lock(root: &Path) -> Result<BTreeMap<String, Value>> {
     let v = read_lock_value(root)?;
-    Ok(v["components"]
-        .as_object()
-        .map(|o| {
-            o.iter()
-                .filter(|(_, v)| !is_released_deletion(v))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default())
+    Ok(v["components"].as_object().map(|o| o.iter().filter(|(_, v)| !is_released_deletion(v)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default())
 }
 
 /// A released deletion's record in bit.lock: its path, id and the version that recorded the deletion - kept so a
@@ -1695,17 +1032,7 @@ pub fn released_deletion_record(id: &str, version: &str) -> Value {
 
 /// bit.lock's released deletions' records: (path, entry).
 fn read_released_deletions(root: &Path) -> Vec<(String, Value)> {
-    read_lock_value(root)
-        .ok()
-        .and_then(|v| {
-            v["components"].as_object().map(|o| {
-                o.iter()
-                    .filter(|(_, v)| is_released_deletion(v))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-        })
-        .unwrap_or_default()
+    read_lock_value(root).ok().and_then(|v| v["components"].as_object().map(|o| o.iter().filter(|(_, v)| is_released_deletion(v)).map(|(k, v)| (k.clone(), v.clone())).collect())).unwrap_or_default()
 }
 
 /// The `packages` section (Null when there is none). In pnpm mode (workspace.jsonc `"installer": "pnpm"`) the
@@ -1728,9 +1055,7 @@ pub fn read_packages(root: &Path) -> Result<Value> {
 
 /// Whether the workspace installs with pnpm (workspace.jsonc `"installer": "pnpm"`).
 pub fn pnpm_installer(root: &Path) -> bool {
-    let Ok(src) = fs::read_to_string(root.join("workspace.jsonc")) else {
-        return false;
-    };
+    let Ok(src) = fs::read_to_string(root.join("workspace.jsonc")) else { return false };
     crate::install::pnpm_lock::enabled(super::jsonc::parse(&src).ok().as_ref())
 }
 
@@ -1751,46 +1076,30 @@ pub fn drop_packages(root: &Path) -> Result<()> {
 pub fn write_packages(root: &Path, packages: &Value) -> Result<()> {
     let v = read_lock_value(root)?;
     let components = v["components"].as_object().cloned();
-    fs::write(
-        root.join(LOCK),
-        render_lock(components.as_ref(), Some(packages))?,
-    )?;
+    fs::write(root.join(LOCK), render_lock(components.as_ref(), Some(packages))?)?;
     Ok(())
 }
 
 /// The lock text: components pretty-printed, packages one entry per line (readable diffs, easy merges).
-fn render_lock(
-    components: Option<&Map<String, Value>>,
-    packages: Option<&Value>,
-) -> Result<String> {
+fn render_lock(components: Option<&Map<String, Value>>, packages: Option<&Value>) -> Result<String> {
     // 2: packages record npm aliases (version 1 locks didn't, see install's migration)
     let mut out = format!("{LOCK_HEADER}{{\n  \"lockfileVersion\": 2");
     if let Some(c) = components {
         let pretty = crate::json::stringify_indent(&Value::Object(c.clone()), 2)?;
-        out.push_str(&format!(
-            ",\n  \"components\": {}",
-            pretty.replace('\n', "\n  ")
-        ));
+        out.push_str(&format!(",\n  \"components\": {}", pretty.replace('\n', "\n  ")));
     }
     if let Some(p) = packages.filter(|p| p.is_object()) {
         out.push_str(",\n  \"packages\": {");
         let mut first_section = true;
         for section in ["roots", "resolved", "overrides", "integrity"] {
-            let Some(m) = p[section].as_object() else {
-                continue;
-            };
+            let Some(m) = p[section].as_object() else { continue };
             out.push_str(if first_section { "\n" } else { ",\n" });
             first_section = false;
             out.push_str(&format!("    \"{section}\": {{"));
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort();
             for (i, k) in keys.iter().enumerate() {
-                out.push_str(&format!(
-                    "{}\n      {}: {}",
-                    if i == 0 { "" } else { "," },
-                    serde_json::to_string(k)?,
-                    serde_json::to_string(&m[k.as_str()])?
-                ));
+                out.push_str(&format!("{}\n      {}: {}", if i == 0 { "" } else { "," }, serde_json::to_string(k)?, serde_json::to_string(&m[k.as_str()])?));
             }
             out.push_str(if keys.is_empty() { "}" } else { "\n    }" });
         }
@@ -1809,31 +1118,16 @@ const ENVS_ASPECT: &str = "teambit.envs/envs";
 /// written by `bitx init`): React when it uses React or JSX, TypeScript when it's TS, else JavaScript.
 pub fn default_env_kind(root: &Path, d: &Discovered) -> Option<&'static str> {
     // (a crate, a Python project: built by its own toolchain, no env)
-    if crate::core_envs::all()
-        .iter()
-        .any(|e| e.toolchain().name() == d.source)
-    {
+    if crate::core_envs::all().iter().any(|e| e.toolchain().name() == d.source) {
         return None;
     }
     let dir = root.join(&d.path);
-    let pj: Value = fs::read_to_string(dir.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(strip_bom(&s)).ok())
-        .unwrap_or(Value::Null);
-    let uses_react = ["dependencies", "peerDependencies", "devDependencies"]
-        .iter()
-        .any(|k| pj[*k].get("react").is_some());
-    let mut ts = d.main_file.ends_with(".ts")
-        || d.main_file.ends_with(".mts")
-        || d.main_file.ends_with(".cts")
-        || dir.join("tsconfig.json").is_file();
+    let pj: Value = fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
+    let uses_react = ["dependencies", "peerDependencies", "devDependencies"].iter().any(|k| pj[*k].get("react").is_some());
+    let mut ts = d.main_file.ends_with(".ts") || d.main_file.ends_with(".mts") || d.main_file.ends_with(".cts") || dir.join("tsconfig.json").is_file();
     let mut jsx = d.main_file.ends_with(".tsx") || d.main_file.ends_with(".jsx");
     if !jsx || !ts {
-        for e in ignore::WalkBuilder::new(&dir)
-            .max_depth(Some(4))
-            .build()
-            .flatten()
-        {
+        for e in ignore::WalkBuilder::new(&dir).max_depth(Some(4)).build().flatten() {
             let n = e.file_name().to_string_lossy();
             jsx |= n.ends_with(".tsx") || n.ends_with(".jsx");
             ts |= (n.ends_with(".ts") && !n.ends_with(".d.ts")) || n.ends_with(".tsx");
@@ -1842,13 +1136,7 @@ pub fn default_env_kind(root: &Path, d: &Discovered) -> Option<&'static str> {
             }
         }
     }
-    Some(if uses_react || jsx {
-        "react"
-    } else if ts {
-        "typescript"
-    } else {
-        "javascript"
-    })
+    Some(if uses_react || jsx { "react" } else if ts { "typescript" } else { "javascript" })
 }
 
 /// Config a package's own manifest implies: its package.json `name` as pkg config (like a legacy
@@ -1857,44 +1145,25 @@ pub fn default_env_kind(root: &Path, d: &Discovered) -> Option<&'static str> {
 /// The version workspace.jsonc pins an env at (a root key `<env>@<version>`, how legacy configures an aspect's
 /// version): `teambit.rspack/envs/react-env` → `teambit.rspack/envs/react-env@1.0.15`
 pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
-    ws_config?
-        .as_object()?
-        .keys()
-        .find(|k| k.split('@').next() == Some(env) && k.contains('@'))
-        .cloned()
+    ws_config?.as_object()?.keys().find(|k| k.split('@').next() == Some(env) && k.contains('@')).cloned()
 }
 
 fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
     let mut out = Vec::new();
-    let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(strip_bom(&s)).ok())
-        .unwrap_or(Value::Null);
+    let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
     // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
     // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
     // modified and stop their exports)
     let core = crate::core_envs::all()
         .into_iter()
-        .find(|e| {
-            e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo
-        })
+        .find(|e| e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo)
         .map(|e| crate::core_envs::env_id(e.toolchain()));
-    let env = core
-        .or_else(|| pj["bit"]["env"].as_str().map(String::from))
-        .or_else(|| {
-            let kind = default_env_kind(root, d)?;
-            ws_config?[ENVS_ASPECT]["defaultEnvs"][kind]
-                .as_str()
-                .map(String::from)
-        });
-    // `bit.env` names the env; its version is pinned once in workspace.jsonc (`"<env>@<version>": {}`)
-    let env = env.map(|e| {
-        if e.contains('@') {
-            e
-        } else {
-            pinned_env(ws_config, &e).unwrap_or(e)
-        }
+    let env = core.or_else(|| pj["bit"]["env"].as_str().map(String::from)).or_else(|| {
+        let kind = default_env_kind(root, d)?;
+        ws_config?[ENVS_ASPECT]["defaultEnvs"][kind].as_str().map(String::from)
     });
+    // `bit.env` names the env; its version is pinned once in workspace.jsonc (`"<env>@<version>": {}`)
+    let env = env.map(|e| if e.contains('@') { e } else { pinned_env(ws_config, &e).unwrap_or(e) });
     if let Some(env) = env {
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         if !crate::env_policy::is_core_env(&bare) {
@@ -1908,11 +1177,7 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
         let layout = BuildLayout::of(&root.join(&d.path), &d.main_file);
         for key in CARRIED_FIELDS {
             if let Some(v) = pj.get(*key).filter(|v| !v.is_null()) {
-                let v = if PATH_FIELDS.contains(key) {
-                    layout.translate(v)
-                } else {
-                    v.clone()
-                };
+                let v = if PATH_FIELDS.contains(key) { layout.translate(v) } else { v.clone() };
                 package_json.insert((*key).to_string(), v);
             }
         }
@@ -1929,35 +1194,12 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
 /// package.json fields a package's published package.json keeps (the rest — dependencies, scripts,
 /// version — Bit generates).
 const CARRIED_FIELDS: &[&str] = &[
-    "description",
-    "keywords",
-    "license",
-    "author",
-    "contributors",
-    "homepage",
-    "repository",
-    "bugs",
-    "funding",
-    "type",
-    "main",
-    "module",
-    "types",
-    "typings",
-    "exports",
-    "imports",
-    "bin",
-    "browser",
-    "files",
-    "sideEffects",
-    "engines",
-    "os",
-    "cpu",
-    "publishConfig",
+    "description", "keywords", "license", "author", "contributors", "homepage", "repository", "bugs", "funding",
+    "type", "main", "module", "types", "typings", "exports", "imports", "bin", "browser", "files", "sideEffects",
+    "engines", "os", "cpu", "publishConfig",
 ];
 /// fields holding paths into the package's build output
-const PATH_FIELDS: &[&str] = &[
-    "main", "module", "types", "typings", "exports", "imports", "bin", "browser", "files",
-];
+const PATH_FIELDS: &[&str] = &["main", "module", "types", "typings", "exports", "imports", "bin", "browser", "files"];
 
 /// Where a package's own build puts its output (tsconfig `outDir` from `rootDir`), so paths in its
 /// package.json can be pointed at the env's layout, `dist/<path in the component>`.
@@ -1968,34 +1210,15 @@ struct BuildLayout {
 
 impl BuildLayout {
     fn of(dir: &Path, main_file: &str) -> Self {
-        let tsconfig: Value = fs::read_to_string(dir.join("tsconfig.json"))
-            .ok()
-            .and_then(|s| crate::workspace::jsonc::parse(&s).ok())
-            .unwrap_or(Value::Null);
+        let tsconfig: Value = fs::read_to_string(dir.join("tsconfig.json")).ok().and_then(|s| crate::workspace::jsonc::parse(&s).ok()).unwrap_or(Value::Null);
         let norm = |s: &str| s.trim_start_matches("./").trim_end_matches('/').to_string();
-        let out_dir = tsconfig["compilerOptions"]["outDir"]
-            .as_str()
-            .map(norm)
-            .filter(|s| !s.is_empty() && s != ".");
+        let out_dir = tsconfig["compilerOptions"]["outDir"].as_str().map(norm).filter(|s| !s.is_empty() && s != ".");
         // tsc's default rootDir is the sources' common directory: `src` when the main file lives there
         let root_dir = tsconfig["compilerOptions"]["rootDir"]
             .as_str()
             .map(norm)
-            .unwrap_or_else(|| {
-                if main_file.starts_with("src/") {
-                    "src".into()
-                } else {
-                    String::new()
-                }
-            });
-        BuildLayout {
-            out_dir,
-            root_dir: if root_dir == "." {
-                String::new()
-            } else {
-                root_dir
-            },
-        }
+            .unwrap_or_else(|| if main_file.starts_with("src/") { "src".into() } else { String::new() });
+        BuildLayout { out_dir, root_dir: if root_dir == "." { String::new() } else { root_dir } }
     }
 
     /// Paths into the package's own output (`./dist/index.js`) → the env's (`./dist/src/index.js`);
@@ -2004,40 +1227,24 @@ impl BuildLayout {
         match v {
             Value::String(s) => Value::String(self.path(s)),
             Value::Array(a) => Value::Array(a.iter().map(|x| self.translate(x)).collect()),
-            Value::Object(m) => Value::Object(
-                m.iter()
-                    .map(|(k, x)| (k.clone(), self.translate(x)))
-                    .collect(),
-            ),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), self.translate(x))).collect()),
             other => other.clone(),
         }
     }
 
     fn path(&self, s: &str) -> String {
-        let Some(out) = &self.out_dir else {
-            return s.to_string();
-        };
+        let Some(out) = &self.out_dir else { return s.to_string() };
         let dot = s.starts_with("./");
         let p = s.trim_start_matches("./");
-        let rest = if p == out {
-            Some("")
-        } else {
-            p.strip_prefix(&format!("{out}/"))
-        };
-        let Some(rest) = rest else {
-            return s.to_string();
-        };
+        let rest = if p == out { Some("") } else { p.strip_prefix(&format!("{out}/")) };
+        let Some(rest) = rest else { return s.to_string() };
         let mapped = match (self.root_dir.is_empty(), rest.is_empty()) {
             (_, true) if self.root_dir.is_empty() => "dist".to_string(),
             (_, true) => format!("dist/{}", self.root_dir),
             (true, false) => format!("dist/{rest}"),
             (false, false) => format!("dist/{}/{rest}", self.root_dir),
         };
-        if dot {
-            format!("./{mapped}")
-        } else {
-            mapped
-        }
+        if dot { format!("./{mapped}") } else { mapped }
     }
 }
 
@@ -2070,23 +1277,8 @@ enum PackageAt {
 /// The package name a Version records (its pkg config's `packageJson.name`, else the dependency resolver's
 /// `packageName`); None for one that records neither (a legacy-made Version may not).
 fn recorded_package_name(v: &Value) -> Option<String> {
-    let ext = |aspect: &str| {
-        v["extensions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| crate::models::ext_id(e).as_deref() == Some(aspect))
-            .cloned()
-            .unwrap_or(Value::Null)
-    };
-    ext("teambit.pkg/pkg")["config"]["packageJson"]["name"]
-        .as_str()
-        .map(String::from)
-        .or_else(|| {
-            ext("teambit.dependencies/dependency-resolver")["data"]["packageName"]
-                .as_str()
-                .map(String::from)
-        })
+    let ext = |aspect: &str| v["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
+    ext("teambit.pkg/pkg")["config"]["packageJson"]["name"].as_str().map(String::from).or_else(|| ext("teambit.dependencies/dependency-resolver")["data"]["packageName"].as_str().map(String::from))
 }
 
 /// Whether `package` is the component's own name: the one its Version records, else (none recorded) the one Bit
@@ -2095,51 +1287,24 @@ fn named_as(package: &str, recorded: Option<&str>, derived: &str) -> bool {
     package == derived || recorded == Some(package)
 }
 
-fn package_at(
-    root: &Path,
-    scope_path: &Path,
-    path: &str,
-    id: &str,
-    l: &Value,
-    package: &str,
-) -> PackageAt {
+fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, package: &str) -> PackageAt {
     let cid = crate::models::ComponentId::parse_scoped(id).0;
     let derived = crate::deps::detect::default_package_name(&cid);
     if cid.scope.is_empty() || package == derived {
         return PackageAt::Same;
     }
-    let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else {
-        return PackageAt::Same;
-    };
-    let Ok(repo) = crate::repo::Repository::open(scope_path) else {
-        return PackageAt::Unsure;
-    };
-    let Some(model) = crate::models::ModelComponent::load(&repo, &cid)
-        .ok()
-        .flatten()
-    else {
-        return PackageAt::Unsure;
-    };
-    let Some(v) = model
-        .resolve(version)
-        .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
-    else {
-        return PackageAt::Unsure;
-    };
+    let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else { return PackageAt::Same };
+    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return PackageAt::Unsure };
+    let Some(model) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten() else { return PackageAt::Unsure };
+    let Some(v) = model.resolve(version).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return PackageAt::Unsure };
     // (no name recorded - a legacy-made Version: the derived one, which it isn't - on to the checks below)
-    if named_as(
-        package,
-        recorded_package_name(&v.value).as_deref(),
-        &derived,
-    ) {
+    if named_as(package, recorded_package_name(&v.value).as_deref(), &derived) {
         return PackageAt::Same;
     }
     // another name: deleted (its head, or the soft tag a release pull request released) - never the same component,
     // whatever its files; the scope can't say whether: unsure
     let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
-    let soft = l["nextVersion"]["version"]
-        .as_str()
-        .and_then(|n| model.resolve(n));
+    let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
     for h in [head, soft].into_iter().flatten() {
         match crate::import::deleted_state(&repo, &h) {
             Some(true) => return PackageAt::Another,
@@ -2151,20 +1316,12 @@ fn package_at(
         return PackageAt::Another;
     }
     // live: renamed in place keeps its main file as its version has it
-    if crate::snap::main_file_matches_version(root, path, &repo, &v.hash) {
-        PackageAt::Same
-    } else {
-        PackageAt::Another
-    }
+    if crate::snap::main_file_matches_version(root, path, &repo, &v.hash) { PackageAt::Same } else { PackageAt::Another }
 }
 
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
-    if l["exported"].as_bool() != Some(true)
-        || l["isAvailableOnCurrentLane"] == false
-        || l["packageRoot"] == true
-        || path == crate::workspace::files::WORKSPACE_ROOT_DIR
-    {
+    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
         return None;
     }
     let id = l["id"].as_str()?;
@@ -2173,39 +1330,21 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     value.insert("name".into(), json!(name));
     value.insert("scope".into(), json!(scope));
     value.insert("version".into(), json!(version));
-    value.insert(
-        "mainFile".into(),
-        json!(l["mainFile"].as_str().unwrap_or("index.ts")),
-    );
+    value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
     value.insert("rootDir".into(), json!(path));
     for (k, v) in l.as_object().into_iter().flatten() {
-        if !matches!(
-            k.as_str(),
-            "id" | "version" | "exported" | "mainFile" | "config"
-        ) {
+        if !matches!(k.as_str(), "id" | "version" | "exported" | "mainFile" | "config") {
             value.insert(k.clone(), v.clone());
         }
     }
     let mut config = l["config"].as_object().cloned().unwrap_or_default();
     // (on a lane, an entry `bitx delete` marked keeps its own marker - it knows whether main records the removal too;
     // on main it's `{removed: true}`, a lane's `removeOnMain` dropped, as snap and settle expect there)
-    if !on_lane
-        || config
-            .get("teambit.component/remove")
-            .is_none_or(|r| r["removed"] != true)
-    {
-        config.extend(
-            deleted_config(on_lane)
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-        );
+    if !on_lane || config.get("teambit.component/remove").is_none_or(|r| r["removed"] != true) {
+        config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
     }
     value.insert("config".into(), Value::Object(config));
-    Some(BitMapEntry {
-        key: name.to_string(),
-        value: Value::Object(value),
-    })
+    Some(BitMapEntry { key: name.to_string(), value: Value::Object(value) })
 }
 
 /// A new package's bit.lock entry (no version) whose soft tag a release pull request released - its exact version is
@@ -2213,26 +1352,17 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
 /// committed back) still says new. Deleted after it, it's then a deletion of a released component, not a new
 /// package removed.
 fn first_released(root: &Path, scope_path: &Path, path: &str, l: &Value) -> Option<Value> {
-    if l["version"].as_str().is_some_and(|v| !v.is_empty()) || l["exported"].as_bool() == Some(true)
-    {
+    if l["version"].as_str().is_some_and(|v| !v.is_empty()) || l["exported"].as_bool() == Some(true) {
         return None;
     }
-    let next = l["nextVersion"]["version"]
-        .as_str()
-        .filter(|v| crate::semver::Semver::parse(v).is_some())?;
+    let next = l["nextVersion"]["version"].as_str().filter(|v| crate::semver::Semver::parse(v).is_some())?;
     let id = crate::models::ComponentId::parse_scoped(l["id"].as_str()?).0;
     if id.scope.is_empty() {
         return None;
     }
     let repo = crate::repo::Repository::open(scope_path).ok()?;
-    let model = crate::models::ModelComponent::load(&repo, &id)
-        .ok()
-        .flatten()?;
-    let (_, hash) = model
-        .tags()
-        .into_iter()
-        .find(|(t, _)| t == next)
-        .filter(|(_, h)| repo.has(h))?;
+    let model = crate::models::ModelComponent::load(&repo, &id).ok().flatten()?;
+    let (_, hash) = model.tags().into_iter().find(|(t, _)| t == next).filter(|(_, h)| repo.has(h))?;
     // (its own release: the files of one of the last commits that had the package - not another component's)
     if !crate::snap::released_files_match(root, path, &repo, &hash) {
         return None;
@@ -2254,27 +1384,16 @@ fn recovered_config() -> Value {
 /// Of the tracked packages in the workspace (not `absent`), those whose version records their deletion. Only on a lane:
 /// there a package's version is the lane's head, which a snap of its deletion moved (bit.lock has main's), or - one the
 /// lane doesn't have - main's, a recovery of a deletion released there. On main a recovery keeps its marker in bit.lock.
-fn restored(
-    scope_path: &Path,
-    lock: &BTreeMap<String, Value>,
-    absent: &HashSet<String>,
-) -> HashSet<String> {
+fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<String>) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some(lane) = read_state(scope_path).ok().and_then(|s| {
         let id = &s["lane"]["id"];
-        Some(crate::heads::LaneId {
-            scope: id["scope"].as_str()?.to_string(),
-            name: id["name"].as_str()?.to_string(),
-        })
+        Some(crate::heads::LaneId { scope: id["scope"].as_str()?.to_string(), name: id["name"].as_str()?.to_string() })
     }) else {
         return out;
     };
-    let Ok(repo) = crate::repo::Repository::open(scope_path) else {
-        return out;
-    };
-    let Some(lane) = crate::heads::Lane::load(&repo, &lane).ok().flatten() else {
-        return out;
-    };
+    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return out };
+    let Some(lane) = crate::heads::Lane::load(&repo, &lane).ok().flatten() else { return out };
     for (path, l) in lock {
         if absent.contains(path) {
             continue;
@@ -2287,10 +1406,7 @@ fn restored(
         let marked = l["config"]["teambit.component/remove"]["removed"] == false;
         let at = lane.head_of(&cid).cloned().or_else(|| {
             let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
-            crate::models::ModelComponent::load(&repo, &cid)
-                .ok()
-                .flatten()?
-                .resolve(v)
+            crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
         });
         if at.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
             out.insert(path.clone());
@@ -2301,52 +1417,32 @@ fn restored(
 
 /// bit.lock's packages whose directory is gone for a reason git can't vouch for (not deleted, not moved): (path, id).
 pub fn uncertain_gone(root: &Path, ws_config: Option<&Value>) -> Vec<(String, String)> {
-    let Ok(lock) = read_lock(root) else {
-        return Vec::new();
-    };
+    let Ok(lock) = read_lock(root) else { return Vec::new() };
     let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
     let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).collect();
     if gone.is_empty() {
         return Vec::new();
     }
-    let Ok(discovered) = discover(root, ws_config) else {
-        return Vec::new();
-    };
-    let default_scope = ws_config
-        .and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str())
-        .unwrap_or_default();
+    let Ok(discovered) = discover(root, ws_config) else { return Vec::new() };
+    let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str()).unwrap_or_default();
     let classes = super::gone::classify(root, &gone, &lock, &discovered, default_scope);
     let mut out: Vec<(String, String)> = gone
         .iter()
         .filter(|(p, _)| classes.get(*p) == Some(&super::gone::Gone::Uncertain))
-        .map(|(p, l)| {
-            (
-                p.to_string(),
-                l["id"].as_str().unwrap_or_default().to_string(),
-            )
-        })
+        .map(|(p, l)| (p.to_string(), l["id"].as_str().unwrap_or_default().to_string()))
         .collect();
     out.sort();
     out
 }
 
-pub fn synthesize(
-    root: &Path,
-    scope_path: &Path,
-    default_scope: &str,
-    ws_config: Option<&Value>,
-) -> Result<BitMap> {
+pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config: Option<&Value>) -> Result<BitMap> {
     let mut lock = read_lock(root)?;
     let discovered = discover(root, ws_config)?;
     // tracked paths whose directory is gone: moved (the entry goes with the package), deleted (soft-removed, legacy
     // `bit delete`), or uncertain (left out here, bit.lock keeps it)
     // (a directory with only what git ignores left in it - a package manager's node_modules - is gone too)
     let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
-    let gone_entries: Vec<(String, Value)> = lock
-        .iter()
-        .filter(|(p, _)| absent.contains(*p))
-        .map(|(p, l)| (p.clone(), l.clone()))
-        .collect();
+    let gone_entries: Vec<(String, Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).map(|(p, l)| (p.clone(), l.clone())).collect();
     let gone_refs: Vec<(&String, &Value)> = gone_entries.iter().map(|(p, l)| (p, l)).collect();
     let gone = super::gone::classify(root, &gone_refs, &lock, &discovered, default_scope);
     for (path, l) in &gone_entries {
@@ -2360,14 +1456,9 @@ pub fn synthesize(
     // ids two tracked paths share (a bit.lock written before ids were kept distinct)
     let mut lock_ids: HashMap<&str, usize> = HashMap::new();
     for l in lock.values() {
-        *lock_ids
-            .entry(l["id"].as_str().unwrap_or_default())
-            .or_default() += 1;
+        *lock_ids.entry(l["id"].as_str().unwrap_or_default()).or_default() += 1;
     }
-    let on_lane = gone.values().any(|g| *g == super::gone::Gone::Deleted)
-        && read_state(scope_path)?["lane"]["id"]["name"]
-            .as_str()
-            .is_some_and(|n| !n.is_empty() && n != "main");
+    let on_lane = gone.values().any(|g| *g == super::gone::Gone::Deleted) && read_state(scope_path)?["lane"]["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main");
     let mut displaced: Vec<(String, Value)> = Vec::new();
     let mut unsure: Vec<String> = Vec::new();
     for (path, l) in &lock {
@@ -2386,11 +1477,7 @@ pub fn synthesize(
         // package renamed in place): that one is new, and bit.lock's entry stays as it was - not adopted, so neither a
         // deletion waiting for its release is undone nor another package's code released under this id. A tag of the
         // new package is refused while the entry is there (make_versions)
-        let at = discovered
-            .iter()
-            .find(|d| d.path == *path && d.path != crate::workspace::files::WORKSPACE_ROOT_DIR)
-            .and_then(|d| d.package.as_deref())
-            .map(|p| package_at(root, scope_path, path, id, l, p));
+        let at = discovered.iter().find(|d| d.path == *path && d.path != crate::workspace::files::WORKSPACE_ROOT_DIR).and_then(|d| d.package.as_deref()).map(|p| package_at(root, scope_path, path, id, l, p));
         if at == Some(PackageAt::Another) {
             displaced.push((path.clone(), l.clone()));
             continue;
@@ -2399,11 +1486,8 @@ pub fn synthesize(
             unsure.push(path.clone());
         }
         // a shared id on a path never versioned takes the one discovery gives it now
-        let unversioned = l["version"].as_str().is_none_or(str::is_empty)
-            && l["exported"].as_bool() != Some(true);
-        let rediscovered = (lock_ids[id] > 1 && unversioned)
-            .then(|| discovered.iter().find(|d| d.path == *path))
-            .flatten();
+        let unversioned = l["version"].as_str().is_none_or(str::is_empty) && l["exported"].as_bool() != Some(true);
+        let rediscovered = (lock_ids[id] > 1 && unversioned).then(|| discovered.iter().find(|d| d.path == *path)).flatten();
         let name = rediscovered.map(|d| d.name.as_str()).unwrap_or(name);
         let mut value = Map::new();
         value.insert("name".into(), json!(name));
@@ -2414,26 +1498,12 @@ pub fn synthesize(
             value.insert("defaultScope".into(), json!(scope));
         }
         value.insert("version".into(), l["version"].clone());
-        let main = l["mainFile"]
-            .as_str()
-            .map(String::from)
-            .or_else(|| {
-                discovered
-                    .iter()
-                    .find(|d| d.path == *path)
-                    .map(|d| d.main_file.clone())
-            })
-            .or_else(|| {
-                // a tracked package root stays one when the repo becomes a monorepo (and root discovery stops): its
-                // entry is still its package.json's
-                (l["packageRoot"] == true)
-                    .then(|| root_package_main(root))
-                    .flatten()
-            });
-        value.insert(
-            "mainFile".into(),
-            json!(main.unwrap_or_else(|| "index.ts".into())),
-        );
+        let main = l["mainFile"].as_str().map(String::from).or_else(|| discovered.iter().find(|d| d.path == *path).map(|d| d.main_file.clone())).or_else(|| {
+            // a tracked package root stays one when the repo becomes a monorepo (and root discovery stops): its
+            // entry is still its package.json's
+            (l["packageRoot"] == true).then(|| root_package_main(root)).flatten()
+        });
+        value.insert("mainFile".into(), json!(main.unwrap_or_else(|| "index.ts".into())));
         value.insert("rootDir".into(), json!(path));
         for (k, v) in l.as_object().into_iter().flatten() {
             if !matches!(k.as_str(), "id" | "version" | "exported" | "mainFile") {
@@ -2443,20 +1513,11 @@ pub fn synthesize(
         // back in the repo while its version records its deletion: recovered by the next snap or tag
         if restored.contains(path) {
             let config = value.entry("config").or_insert_with(|| json!({}));
-            if let Some(c) = config
-                .as_object_mut()
-                .filter(|c| !c.contains_key("teambit.component/remove"))
-            {
+            if let Some(c) = config.as_object_mut().filter(|c| !c.contains_key("teambit.component/remove")) {
                 c.extend(recovered_config().as_object().cloned().unwrap_or_default());
             }
         }
-        entries.insert(
-            path.clone(),
-            BitMapEntry {
-                key: name.to_string(),
-                value: Value::Object(value),
-            },
-        );
+        entries.insert(path.clone(), BitMapEntry { key: name.to_string(), value: Value::Object(value) });
     }
     for d in &discovered {
         let is_root_package = d.path == crate::workspace::files::WORKSPACE_ROOT_DIR;
@@ -2471,18 +1532,10 @@ pub fn synthesize(
         }
         // a name a tracked component already has (in the same scope): its path, like discovery's own collisions
         let d_scope = d.scope.as_deref().unwrap_or(default_scope);
-        let taken = entries.values().any(|e| {
-            e.value["name"] == json!(d.name)
-                && [&e.value["scope"], &e.value["defaultScope"]]
-                    .iter()
-                    .any(|s| s.as_str() == Some(d_scope))
-        });
+        let taken = entries.values().any(|e| e.value["name"] == json!(d.name) && [&e.value["scope"], &e.value["defaultScope"]].iter().any(|s| s.as_str() == Some(d_scope)));
         let renamed;
         let d = if taken && renamable(d) {
-            renamed = Discovered {
-                name: d.path.replace('.', "-"),
-                ..d.clone()
-            };
+            renamed = Discovered { name: d.path.replace('.', "-"), ..d.clone() };
             &renamed
         } else {
             d
@@ -2497,18 +1550,14 @@ pub fn synthesize(
     }
     // what the package's own manifest implies (its package name, its env), as component config
     for d in &discovered {
-        let Some(e) = entries.get_mut(&d.path) else {
-            continue;
-        };
+        let Some(e) = entries.get_mut(&d.path) else { continue };
         let implied = implied_config(root, d, ws_config);
         if implied.is_empty() {
             continue;
         }
         let v = e.value.as_object_mut().unwrap();
         let config = v.entry("config").or_insert_with(|| json!({}));
-        let Some(c) = config.as_object_mut() else {
-            continue;
-        };
+        let Some(c) = config.as_object_mut() else { continue };
         // an env set on the component (bitx env set, staged config) wins over the implied one
         let has_env = c.contains_key(ENVS_ASPECT);
         for (k, val) in implied {
@@ -2526,53 +1575,25 @@ pub fn synthesize(
     let lane = read_state(scope_path)?["lane"].clone();
     let entries: Vec<BitMapEntry> = entries.into_values().collect();
     // released deletions' records whose path no package took again
-    let released_deletions = read_released_deletions(root)
-        .into_iter()
-        .filter(|(p, _)| !lock.contains_key(p) && !entries.iter().any(|e| e.root_dir() == p))
-        .collect();
-    Ok(BitMap {
-        schema: String::new(),
-        lane: (!lane.is_null()).then_some(lane),
-        entries,
-        released_deletions,
-        displaced,
-        unsure_packages: unsure,
-    })
+    let released_deletions = read_released_deletions(root).into_iter().filter(|(p, _)| !lock.contains_key(p) && !entries.iter().any(|e| e.root_dir() == p)).collect();
+    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions, displaced, unsure_packages: unsure })
 }
 
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.
-pub fn persist(
-    root: &Path,
-    scope_path: &Path,
-    bitmap: &BitMap,
-    ws_config: Option<&Value>,
-) -> Result<Vec<(PathBuf, String)>> {
+pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Option<&Value>) -> Result<Vec<(PathBuf, String)>> {
     // the current lane's components (none on main)
     let lane_components: HashSet<crate::models::ComponentId> = bitmap
         .lane
         .as_ref()
-        .and_then(|l| {
-            Some(crate::heads::LaneId {
-                scope: l["id"]["scope"].as_str()?.to_string(),
-                name: l["id"]["name"].as_str()?.to_string(),
-            })
-        })
-        .and_then(|l| {
-            crate::heads::Lane::load(&crate::repo::Repository::open(scope_path).ok()?, &l)
-                .ok()
-                .flatten()
-        })
+        .and_then(|l| Some(crate::heads::LaneId { scope: l["id"]["scope"].as_str()?.to_string(), name: l["id"]["name"].as_str()?.to_string() }))
+        .and_then(|l| crate::heads::Lane::load(&crate::repo::Repository::open(scope_path).ok()?, &l).ok().flatten())
         .map(|l| l.components.into_keys().collect())
         .unwrap_or_default();
     let lane_has = |id: &crate::models::ComponentId| lane_components.contains(id);
     let discovered = discover(root, ws_config)?;
     let lock = read_lock(root)?;
     let mut paths: Vec<&String> = lock.keys().collect();
-    let entry_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
+    let entry_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     paths.extend(entry_dirs.iter());
     let absent = super::gone::absent(root, &paths);
     let mut components = Map::new();
@@ -2601,10 +1622,7 @@ pub fn persist(
             })
             .collect();
         for (k, v) in e.value.as_object().into_iter().flatten() {
-            if matches!(
-                k.as_str(),
-                "name" | "scope" | "defaultScope" | "version" | "rootDir" | "mainFile"
-            ) {
+            if matches!(k.as_str(), "name" | "scope" | "defaultScope" | "version" | "rootDir" | "mainFile") {
                 continue;
             }
             if k == "config" {
@@ -2619,14 +1637,7 @@ pub fn persist(
                     // as is a deletion; on main it's one added back after its deletion was released - status synced
                     // it with its scope's head, the deletion - and bit.lock keeps it until a tag records it)
                     // (one the lane doesn't have keeps it: `bitx recover`'s, of a deletion released on main)
-                    if !absent.contains(e.root_dir())
-                        && bitmap.lane.as_ref().is_some_and(|l| {
-                            l["id"]["name"]
-                                .as_str()
-                                .is_some_and(|n| !n.is_empty() && n != "main")
-                        })
-                        && lane_has(&e.id())
-                    {
+                    if !absent.contains(e.root_dir()) && bitmap.lane.as_ref().is_some_and(|l| l["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main")) && lane_has(&e.id()) {
                         for (dk, dv) in recovered_config().as_object().into_iter().flatten() {
                             if m.get(dk) == Some(dv) {
                                 m.shift_remove(dk);
@@ -2636,9 +1647,7 @@ pub fn persist(
                     // (a package deleted from the repo: its directory being gone says so, not bit.lock)
                     if absent.contains(e.root_dir()) {
                         for on_lane in [false, true] {
-                            for (dk, dv) in
-                                deleted_config(on_lane).as_object().into_iter().flatten()
-                            {
+                            for (dk, dv) in deleted_config(on_lane).as_object().into_iter().flatten() {
                                 if m.get(dk) == Some(dv) {
                                     m.shift_remove(dk);
                                 }
@@ -2658,28 +1667,13 @@ pub fn persist(
     }
     // a tracked package whose directory is gone for a reason git can't vouch for (a sparse checkout, a submodule not
     // checked out, no git): kept as bit.lock has it - neither deleted nor forgotten
-    let gone: Vec<(&String, &Value)> = lock
-        .iter()
-        .filter(|(p, _)| !components.contains_key(p.as_str()) && absent.contains(*p))
-        .collect();
+    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| !components.contains_key(p.as_str()) && absent.contains(*p)).collect();
     if !gone.is_empty() {
-        let default_scope = ws_config
-            .and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str())
-            .map(String::from)
-            .or_else(|| {
-                bitmap
-                    .entries
-                    .iter()
-                    .map(|e| e.default_scope().to_string())
-                    .find(|s| !s.is_empty())
-            })
-            .unwrap_or_default();
+        let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str()).map(String::from).or_else(|| bitmap.entries.iter().map(|e| e.default_scope().to_string()).find(|s| !s.is_empty())).unwrap_or_default();
         let classes = super::gone::classify(root, &gone, &lock, &discovered, &default_scope);
         let ids: HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
         for (p, l) in gone {
-            if classes.get(p) == Some(&super::gone::Gone::Uncertain)
-                && !l["id"].as_str().is_some_and(|id| ids.contains(id))
-            {
+            if classes.get(p) == Some(&super::gone::Gone::Uncertain) && !l["id"].as_str().is_some_and(|id| ids.contains(id)) {
                 components.insert(p.clone(), l.clone());
             }
         }
@@ -2688,10 +1682,7 @@ pub fn persist(
     // an entry whose directory another package holds now (synthesize): kept as it was, over that package's entry
     // while it's new (discovery finds it again) - not over a versioned one
     for (p, l) in &bitmap.displaced {
-        if !components
-            .get(p.as_str())
-            .is_some_and(|c| c["version"].as_str().is_some_and(|v| !v.is_empty()))
-        {
+        if !components.get(p.as_str()).is_some_and(|c| c["version"].as_str().is_some_and(|v| !v.is_empty())) {
             components.insert(p.clone(), l.clone());
         }
     }
@@ -2701,10 +1692,7 @@ pub fn persist(
     let ids: HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
     let mut kept_deletion = false;
     for (p, l) in &bitmap.released_deletions {
-        if !components.contains_key(p.as_str())
-            && !root.join(p).is_dir()
-            && !l["id"].as_str().is_some_and(|id| ids.contains(id))
-        {
+        if !components.contains_key(p.as_str()) && !root.join(p).is_dir() && !l["id"].as_str().is_some_and(|id| ids.contains(id)) {
             components.insert(p.clone(), l.clone());
             kept_deletion = true;
         }
@@ -2716,25 +1704,15 @@ pub fn persist(
     let packages = read_lock_value(root)?["packages"].clone();
     let state = json!({ "lane": bitmap.lane.clone().unwrap_or(Value::Null) });
     Ok(vec![
-        (
-            root.join(LOCK),
-            render_lock(Some(&components), Some(&packages))?,
-        ),
-        (
-            scope_path.join(STATE),
-            crate::json::stringify_indent(&state, 2)?,
-        ),
+        (root.join(LOCK), render_lock(Some(&components), Some(&packages))?),
+        (scope_path.join(STATE), crate::json::stringify_indent(&state, 2)?),
     ])
 }
 
 /// The current lane (`scope/name`) of a manifest-mode workspace from its local state; `None` on main.
 pub fn current_lane(scope_path: &Path) -> Option<String> {
     let id = read_state(scope_path).ok()?["lane"]["id"].clone();
-    Some(format!(
-        "{}/{}",
-        id["scope"].as_str()?,
-        id["name"].as_str()?
-    ))
+    Some(format!("{}/{}", id["scope"].as_str()?, id["name"].as_str()?))
 }
 
 fn read_state(scope_path: &Path) -> Result<Value> {
@@ -2748,39 +1726,16 @@ mod tests {
     /// package of the derived name, is.
     #[test]
     fn a_version_without_a_recorded_package_name_is_compared_with_the_derived_one() {
-        let legacy =
-            serde_json::json!({ "extensions": [ { "name": "teambit.envs/envs", "config": {} } ] });
+        let legacy = serde_json::json!({ "extensions": [ { "name": "teambit.envs/envs", "config": {} } ] });
         assert_eq!(super::recorded_package_name(&legacy), None);
-        assert!(!super::named_as(
-            "zed",
-            super::recorded_package_name(&legacy).as_deref(),
-            "@acme/shop.b"
-        ));
-        assert!(super::named_as(
-            "@acme/shop.b",
-            super::recorded_package_name(&legacy).as_deref(),
-            "@acme/shop.b"
-        ));
+        assert!(!super::named_as("zed", super::recorded_package_name(&legacy).as_deref(), "@acme/shop.b"));
+        assert!(super::named_as("@acme/shop.b", super::recorded_package_name(&legacy).as_deref(), "@acme/shop.b"));
         let recorded = serde_json::json!({ "extensions": [ { "name": "teambit.pkg/pkg", "config": { "packageJson": { "name": "b" } } } ] });
-        assert_eq!(
-            super::recorded_package_name(&recorded).as_deref(),
-            Some("b")
-        );
-        assert!(super::named_as(
-            "b",
-            super::recorded_package_name(&recorded).as_deref(),
-            "@acme/shop.b"
-        ));
-        assert!(!super::named_as(
-            "zed",
-            super::recorded_package_name(&recorded).as_deref(),
-            "@acme/shop.b"
-        ));
+        assert_eq!(super::recorded_package_name(&recorded).as_deref(), Some("b"));
+        assert!(super::named_as("b", super::recorded_package_name(&recorded).as_deref(), "@acme/shop.b"));
+        assert!(!super::named_as("zed", super::recorded_package_name(&recorded).as_deref(), "@acme/shop.b"));
         let resolver = serde_json::json!({ "extensions": [ { "name": "teambit.dependencies/dependency-resolver", "config": {}, "data": { "packageName": "b" } } ] });
-        assert_eq!(
-            super::recorded_package_name(&resolver).as_deref(),
-            Some("b")
-        );
+        assert_eq!(super::recorded_package_name(&resolver).as_deref(), Some("b"));
     }
 
     /// `bitx delete --update-main` on a lane marks `{removed, removeOnMain}`: kept on a lane, `{removed: true}` once the
@@ -2790,39 +1745,21 @@ mod tests {
         let l = serde_json::json!({ "id": "acme/sauce", "version": "0.0.2", "exported": true, "mainFile": "index.js",
             "config": { "teambit.component/remove": { "removed": true, "removeOnMain": true }, "teambit.react/react": {} } });
         let main = super::deleted_entry("packages/sauce", &l, false).unwrap();
-        assert_eq!(
-            main.value["config"]["teambit.component/remove"],
-            serde_json::json!({ "removed": true })
-        );
+        assert_eq!(main.value["config"]["teambit.component/remove"], serde_json::json!({ "removed": true }));
         assert!(main.value["config"].get("teambit.react/react").is_some());
         let lane = super::deleted_entry("packages/sauce", &l, true).unwrap();
-        assert_eq!(
-            lane.value["config"]["teambit.component/remove"],
-            serde_json::json!({ "removed": true, "removeOnMain": true })
-        );
+        assert_eq!(lane.value["config"]["teambit.component/remove"], serde_json::json!({ "removed": true, "removeOnMain": true }));
         // a lane entry without a marker gets the lane's
         let plain = serde_json::json!({ "id": "acme/sauce", "version": "0.0.2", "exported": true });
-        assert_eq!(
-            super::deleted_entry("packages/sauce", &plain, true)
-                .unwrap()
-                .value["config"]["teambit.component/remove"]["removeOnMain"],
-            true
-        );
+        assert_eq!(super::deleted_entry("packages/sauce", &plain, true).unwrap().value["config"]["teambit.component/remove"]["removeOnMain"], true);
     }
 
     #[test]
     fn build_output_under_the_packages_own_folder_maps_to_its_source() {
         // ts-utils: `lib/dist/es5/main/ts-utils.js`, built by rollup from `lib/src/index.ts`
         let c = super::built_to_source("lib/dist/es5/main/ts-utils.js");
-        assert!(
-            c.contains(&"lib/src/ts-utils.ts".to_string())
-                && c.contains(&"lib/src/index.ts".to_string()),
-            "{c:?}"
-        );
-        assert!(
-            c.iter().position(|x| x == "lib/src/ts-utils.ts")
-                < c.iter().position(|x| x == "lib/src/index.ts")
-        );
+        assert!(c.contains(&"lib/src/ts-utils.ts".to_string()) && c.contains(&"lib/src/index.ts".to_string()), "{c:?}");
+        assert!(c.iter().position(|x| x == "lib/src/ts-utils.ts") < c.iter().position(|x| x == "lib/src/index.ts"));
         assert!(super::built_to_source("dist/index.js").contains(&"src/index.ts".to_string()));
     }
 
@@ -2830,26 +1767,14 @@ mod tests {
 
     #[test]
     fn package_paths_follow_the_env_layout() {
-        let l = BuildLayout {
-            out_dir: Some("dist".into()),
-            root_dir: "src".into(),
-        };
+        let l = BuildLayout { out_dir: Some("dist".into()), root_dir: "src".into() };
         assert_eq!(l.path("./dist/index.js"), "./dist/src/index.js");
         assert_eq!(l.path("dist/index.d.ts"), "dist/src/index.d.ts");
         assert_eq!(l.path("dist"), "dist/src");
         assert_eq!(l.path("./package.json"), "./package.json");
-        let flat = BuildLayout {
-            out_dir: Some("lib".into()),
-            root_dir: String::new(),
-        };
-        assert_eq!(
-            flat.translate(&json!({ ".": { "import": "./lib/index.js" } })),
-            json!({ ".": { "import": "./dist/index.js" } })
-        );
-        let js = BuildLayout {
-            out_dir: None,
-            root_dir: String::new(),
-        };
+        let flat = BuildLayout { out_dir: Some("lib".into()), root_dir: String::new() };
+        assert_eq!(flat.translate(&json!({ ".": { "import": "./lib/index.js" } })), json!({ ".": { "import": "./dist/index.js" } }));
+        let js = BuildLayout { out_dir: None, root_dir: String::new() };
         assert_eq!(js.path("index.js"), "index.js");
     }
 
@@ -2857,52 +1782,22 @@ mod tests {
     fn package_names_to_ids() {
         // a defaultScope the user set: every package goes there
         let ds = Some("cocycles.slice");
-        assert_eq!(
-            package_to_id("@slice/oven", ds),
-            Some(("cocycles.slice".into(), "oven".into()))
-        );
-        assert_eq!(
-            package_to_id("@slice/ui.button", ds),
-            Some(("cocycles.slice".into(), "ui/button".into()))
-        );
+        assert_eq!(package_to_id("@slice/oven", ds), Some(("cocycles.slice".into(), "oven".into())));
+        assert_eq!(package_to_id("@slice/ui.button", ds), Some(("cocycles.slice".into(), "ui/button".into())));
         // Bit's own form for that scope: its scope part isn't repeated in the name
-        assert_eq!(
-            package_to_id("@cocycles/slice.ui.button", ds),
-            Some(("cocycles.slice".into(), "ui/button".into()))
-        );
-        assert_eq!(
-            package_to_id("@cocycles/other.ui.button", ds),
-            Some(("cocycles.slice".into(), "other/ui/button".into()))
-        );
-        assert_eq!(
-            package_to_id("oven-utils", ds),
-            Some(("cocycles.slice".into(), "oven-utils".into()))
-        );
-        assert_eq!(
-            package_to_id("lodash.merge", ds),
-            Some(("cocycles.slice".into(), "lodash/merge".into()))
-        );
+        assert_eq!(package_to_id("@cocycles/slice.ui.button", ds), Some(("cocycles.slice".into(), "ui/button".into())));
+        assert_eq!(package_to_id("@cocycles/other.ui.button", ds), Some(("cocycles.slice".into(), "other/ui/button".into())));
+        assert_eq!(package_to_id("oven-utils", ds), Some(("cocycles.slice".into(), "oven-utils".into())));
+        assert_eq!(package_to_id("lodash.merge", ds), Some(("cocycles.slice".into(), "lodash/merge".into())));
         assert_eq!(package_to_id("@Slice/Oven", ds), None);
         // a defaultScope without an owner (a local scope)
-        assert_eq!(
-            package_to_id("@my-scope/ui.demo-button", Some("my-scope")),
-            Some(("my-scope".into(), "ui/demo-button".into()))
-        );
+        assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("my-scope")), Some(("my-scope".into(), "ui/demo-button".into())));
         // none: Bit Cloud's registry mapping
-        assert_eq!(
-            package_to_id("@acme/billing.ui.button", None),
-            Some(("acme.billing".into(), "ui/button".into()))
-        );
-        assert_eq!(
-            package_to_id("@acme/button", None),
-            Some(("acme.general".into(), "button".into()))
-        );
+        assert_eq!(package_to_id("@acme/billing.ui.button", None), Some(("acme.billing".into(), "ui/button".into())));
+        assert_eq!(package_to_id("@acme/button", None), Some(("acme.general".into(), "button".into())));
         assert_eq!(package_to_id("lodash-utils", None), None);
         assert_eq!(package_to_id("@Acme/Hello", None), None);
-        assert_eq!(
-            split_bit_name("my-org.billing/ui/button"),
-            (Some("my-org.billing".into()), "ui/button".into())
-        );
+        assert_eq!(split_bit_name("my-org.billing/ui/button"), (Some("my-org.billing".into()), "ui/button".into()));
         assert_eq!(split_bit_name("ui/button"), (None, "ui/button".into()));
     }
 
@@ -2910,8 +1805,7 @@ mod tests {
     #[test]
     fn npm_entry_from_declared_outputs() {
         let case = |files: &[&str], pj: Value| {
-            let dir =
-                std::env::temp_dir().join(format!("bitx-entry-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir().join(format!("bitx-entry-{}", uuid::Uuid::new_v4().simple()));
             for f in files {
                 let p = dir.join(f);
                 fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -2929,66 +1823,29 @@ mod tests {
         // a custom condition pointing at the source (@tanstack/solid-query-devtools)
         assert_eq!(case(&["src/index.tsx", "src/devtools.tsx"], json!({ "main": "./build/index.cjs", "exports": { ".": { "@tanstack/custom-condition": "./src/index.tsx", "import": "./build/index.js" } } })).as_deref(), Some("src/index.tsx"));
         // JS source next to hand-written types (@emotion/server)
-        assert_eq!(
-            case(
-                &["src/index.js", "src/index.d.ts"],
-                json!({ "main": "dist/emotion-server.cjs.js", "types": "types/index.d.ts" })
-            )
-            .as_deref(),
-            Some("src/index.js")
-        );
+        assert_eq!(case(&["src/index.js", "src/index.d.ts"], json!({ "main": "dist/emotion-server.cjs.js", "types": "types/index.d.ts" })).as_deref(), Some("src/index.js"));
         // entry named after the package, output at the package root (lit-html)
         assert_eq!(case(&["src/lit-html.ts", "src/directive.ts"], json!({ "name": "lit-html", "main": "lit-html.js", "exports": { ".": { "types": "./development/lit-html.d.ts", "default": "./lit-html.js" } } })).as_deref(), Some("src/lit-html.ts"));
         // dist/esm/<file> → src/<file>
-        assert_eq!(
-            case(
-                &["src/core.ts", "src/index.ts"],
-                json!({ "module": "./dist/esm/core.js" })
-            )
-            .as_deref(),
-            Some("src/core.ts")
-        );
+        assert_eq!(case(&["src/core.ts", "src/index.ts"], json!({ "module": "./dist/esm/core.js" })).as_deref(), Some("src/core.ts"));
         // a source main that exists is taken as is (express-style lib/ isn't a build dir when it holds the source main)
-        assert_eq!(
-            case(
-                &["index.js", "lib/express.js"],
-                json!({ "main": "index.js" })
-            )
-            .as_deref(),
-            Some("index.js")
-        );
+        assert_eq!(case(&["index.js", "lib/express.js"], json!({ "main": "index.js" })).as_deref(), Some("index.js"));
         // only declarations: the .d.ts is the API (a JS package with typings and a build-only main)
-        assert_eq!(
-            case(
-                &["index.d.ts"],
-                json!({ "main": "dist/index.js", "types": "index.d.ts" })
-            )
-            .as_deref(),
-            Some("index.d.ts")
-        );
+        assert_eq!(case(&["index.d.ts"], json!({ "main": "dist/index.js", "types": "index.d.ts" })).as_deref(), Some("index.d.ts"));
         // a declaration bundle named `types.d.ts` beside a `src/types/` folder: the runtime build names the entry
         assert_eq!(case(&["src/index.ts", "src/types/index.ts"], json!({ "name": "@scope/core", "main": "./dist/cjs/index.js", "exports": { "types": "./dist/types.d.ts", "import": "./dist/esm/index.js", "default": "./dist/cjs/index.js" }, "types": "./dist/types.d.ts" })).as_deref(), Some("src/index.ts"));
         // nothing exists: None, not a made-up index.ts
-        assert_eq!(
-            case(&["README.md"], json!({ "main": "dist/index.js" })),
-            None
-        );
+        assert_eq!(case(&["README.md"], json!({ "main": "dist/index.js" })), None);
         // runtime-specific builds come last, and with an exports map the conventional entry outranks a `main` that
         // points at one runtime's build (solid-js: main/module/node/worker are dist/server.*, default is dist/solid.js)
         let solid = json!({ "name": "solid-js", "main": "./dist/server.cjs", "module": "./dist/server.js", "types": "types/index.d.ts",
             "exports": { ".": { "worker": { "import": "./dist/server.js" }, "browser": { "import": "./dist/solid.js" }, "node": { "import": "./dist/server.js" }, "types": "./types/index.d.ts", "import": "./dist/solid.js" } } });
-        assert_eq!(
-            case(&["src/index.ts", "src/server/index.ts"], solid).as_deref(),
-            Some("src/index.ts")
-        );
+        assert_eq!(case(&["src/index.ts", "src/server/index.ts"], solid).as_deref(), Some("src/index.ts"));
         // source/ built into distribution/ (ky)
         assert_eq!(case(&["source/index.ts", "source/core/Ky.ts"], json!({ "name": "ky", "main": "./distribution/index.js", "exports": { "types": "./distribution/index.d.ts", "default": "./distribution/index.js" } })).as_deref(), Some("source/index.ts"));
         // `react-server` first in the map (@trpc/tanstack-react-query)
         let rsc = json!({ "exports": { ".": { "react-server": { "import": "./dist/index.react-server.mjs" }, "import": { "types": "./dist/index.d.mts", "default": "./dist/index.mjs" } } } });
-        assert_eq!(
-            case(&["src/index.ts", "src/index.react-server.ts"], rsc).as_deref(),
-            Some("src/index.ts")
-        );
+        assert_eq!(case(&["src/index.ts", "src/index.react-server.ts"], rsc).as_deref(), Some("src/index.ts"));
     }
 
     /// monorepos that list their packages outside the package manager's workspaces: Lerna (`lerna.json`, its default
@@ -2996,8 +1853,7 @@ mod tests {
     #[test]
     fn lerna_bolt_and_ember_packages_are_discovered() {
         let repo = |files: &[(&str, &str)]| {
-            let dir =
-                std::env::temp_dir().join(format!("bitx-mono-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir().join(format!("bitx-mono-{}", uuid::Uuid::new_v4().simple()));
             for (f, src) in files {
                 let p = dir.join(f);
                 fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -3005,65 +1861,21 @@ mod tests {
             }
             let found = discover(&dir, None).unwrap();
             fs::remove_dir_all(&dir).ok();
-            found
-                .into_iter()
-                .map(|d| (d.path, d.main_file))
-                .collect::<Vec<_>>()
+            found.into_iter().map(|d| (d.path, d.main_file)).collect::<Vec<_>>()
         };
         let pkg = r#"{ "name": "@ds/button", "main": "dist/index.js" }"#;
-        assert_eq!(
-            repo(&[
-                ("package.json", r#"{ "private": true }"#),
-                ("lerna.json", r#"{ "version": "1.0.0" }"#),
-                ("packages/button/package.json", pkg),
-                ("packages/button/src/index.ts", "")
-            ]),
-            vec![("packages/button".to_string(), "src/index.ts".to_string())]
-        );
-        assert_eq!(
-            repo(&[
-                ("package.json", r#"{ "private": true }"#),
-                ("lerna.json", r#"{ "packages": ["libs/*"] }"#),
-                ("libs/button/package.json", pkg),
-                ("libs/button/src/index.ts", "")
-            ]),
-            vec![("libs/button".to_string(), "src/index.ts".to_string())]
-        );
-        assert_eq!(
-            repo(&[
-                (
-                    "package.json",
-                    r#"{ "private": true, "bolt": { "workspaces": ["components/*"] } }"#
-                ),
-                ("components/button/package.json", pkg),
-                ("components/button/src/index.ts", "")
-            ]),
-            vec![("components/button".to_string(), "src/index.ts".to_string())]
-        );
+        assert_eq!(repo(&[("package.json", r#"{ "private": true }"#), ("lerna.json", r#"{ "version": "1.0.0" }"#), ("packages/button/package.json", pkg), ("packages/button/src/index.ts", "")]), vec![("packages/button".to_string(), "src/index.ts".to_string())]);
+        assert_eq!(repo(&[("package.json", r#"{ "private": true }"#), ("lerna.json", r#"{ "packages": ["libs/*"] }"#), ("libs/button/package.json", pkg), ("libs/button/src/index.ts", "")]), vec![("libs/button".to_string(), "src/index.ts".to_string())]);
+        assert_eq!(repo(&[("package.json", r#"{ "private": true, "bolt": { "workspaces": ["components/*"] } }"#), ("components/button/package.json", pkg), ("components/button/src/index.ts", "")]), vec![("components/button".to_string(), "src/index.ts".to_string())]);
         let ember = r#"{ "name": "ember-ds", "main": "index.js", "ember-addon": { "configPath": "tests/dummy/config" } }"#;
-        assert_eq!(
-            repo(&[
-                (
-                    "package.json",
-                    r#"{ "private": true, "workspaces": ["addons/*"] }"#
-                ),
-                ("addons/ds/package.json", ember),
-                (
-                    "addons/ds/index.js",
-                    "module.exports = { name: 'ember-ds' };"
-                ),
-                ("addons/ds/addon/index.ts", "")
-            ]),
-            vec![("addons/ds".to_string(), "addon/index.ts".to_string())]
-        );
+        assert_eq!(repo(&[("package.json", r#"{ "private": true, "workspaces": ["addons/*"] }"#), ("addons/ds/package.json", ember), ("addons/ds/index.js", "module.exports = { name: 'ember-ds' };"), ("addons/ds/addon/index.ts", "")]), vec![("addons/ds".to_string(), "addon/index.ts".to_string())]);
     }
 
     /// a single-package repo's own package is discovered at "."; private packages and monorepo roots aren't
     #[test]
     fn root_package_discovery() {
         let repo = |pj: Value, files: &[&str]| {
-            let dir = std::env::temp_dir()
-                .join(format!("bitx-rootpkg-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir().join(format!("bitx-rootpkg-{}", uuid::Uuid::new_v4().simple()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("package.json"), pj.to_string()).unwrap();
             for f in files {
@@ -3073,46 +1885,16 @@ mod tests {
             }
             dir
         };
-        let found = |dir: &Path| {
-            discover(dir, None)
-                .unwrap()
-                .into_iter()
-                .map(|d| (d.path, d.name, d.main_file, d.package))
-                .collect::<Vec<_>>()
-        };
-        let ky = repo(
-            json!({ "name": "ky", "main": "distribution/index.js", "exports": { "types": "./distribution/index.d.ts", "default": "./distribution/index.js" } }),
-            &["source/index.ts", "src/index.ts"],
-        );
-        assert_eq!(
-            found(&ky),
-            vec![(
-                ".".into(),
-                "ky".into(),
-                "src/index.ts".into(),
-                Some("ky".into())
-            )]
-        );
+        let found = |dir: &Path| discover(dir, None).unwrap().into_iter().map(|d| (d.path, d.name, d.main_file, d.package)).collect::<Vec<_>>();
+        let ky = repo(json!({ "name": "ky", "main": "distribution/index.js", "exports": { "types": "./distribution/index.d.ts", "default": "./distribution/index.js" } }), &["source/index.ts", "src/index.ts"]);
+        assert_eq!(found(&ky), vec![(".".into(), "ky".into(), "src/index.ts".into(), Some("ky".into()))]);
         // dots aren't allowed in component names; Bit's own package naming maps to an id
-        let dotted = repo(
-            json!({ "name": "lodash.merge", "main": "index.js" }),
-            &["index.js"],
-        );
+        let dotted = repo(json!({ "name": "lodash.merge", "main": "index.js" }), &["index.js"]);
         assert_eq!(found(&dotted)[0].1, "lodash-merge");
-        let named = repo(
-            json!({ "name": "@acme/billing.utils", "main": "dist/index.js" }),
-            &["src/index.ts"],
-        );
+        let named = repo(json!({ "name": "@acme/billing.utils", "main": "dist/index.js" }), &["src/index.ts"]);
         assert_eq!(found(&named)[0].1, "utils");
         // a private package that's the repo's only one (no workspace declared): the repo's app - a component
-        assert_eq!(
-            found(&repo(
-                json!({ "name": "app", "private": true, "main": "index.js" }),
-                &["index.js"]
-            ))
-            .len(),
-            1
-        );
+        assert_eq!(found(&repo(json!({ "name": "app", "private": true, "main": "index.js" }), &["index.js"])).len(), 1);
         // a private monorepo root (a workspace declared, not published): just the workspace
         assert!(found(&repo(json!({ "name": "mono-root", "private": true, "main": "index.js", "workspaces": ["packages/*"] }), &["index.js"])).is_empty());
         // private only against publishing the source folder: published by a script or with a publishConfig (typeorm,
@@ -3121,32 +1903,15 @@ mod tests {
         assert_eq!(found(&repo(json!({ "name": "@apollo/client", "private": true, "main": "./index.js", "publishConfig": { "access": "public" } }), &["index.js"])).len(), 1);
         // an app deployed to Vercel isn't published - but as the repo's only package it's still its component
         assert_eq!(found(&repo(json!({ "name": "site", "private": true, "main": "index.js", "scripts": { "deploy": "vercel --prod" } }), &["index.js"])).len(), 1);
-        assert!(!publishes(
-            &json!({ "name": "site", "private": true, "scripts": { "deploy": "vercel --prod" } })
-        ));
+        assert!(!publishes(&json!({ "name": "site", "private": true, "scripts": { "deploy": "vercel --prod" } })));
         // a monorepo root (workspaces) is just the workspace unless its package.json declares an entry of its own
-        assert!(found(&repo(
-            json!({ "name": "mono", "workspaces": ["packages/*"] }),
-            &["index.js"]
-        ))
-        .is_empty());
+        assert!(found(&repo(json!({ "name": "mono", "workspaces": ["packages/*"] }), &["index.js"])).is_empty());
         assert_eq!(found(&repo(json!({ "name": "both", "workspaces": ["demo"], "exports": { ".": { "default": "./dist/both.mjs" } } }), &["src/index.ts"]))[0].0, ".");
         // a pnpm-workspace.yaml holding only settings doesn't make the root a mere workspace (redux, nanoid)
-        let pnpm = repo(
-            json!({ "name": "redux", "main": "dist/cjs/redux.cjs", "exports": { ".": { "types": "./dist/redux.d.mts", "import": "./dist/redux.mjs" } } }),
-            &["src/index.ts"],
-        );
-        fs::write(
-            pnpm.join("pnpm-workspace.yaml"),
-            "allowBuilds:\n  esbuild: true\n",
-        )
-        .unwrap();
+        let pnpm = repo(json!({ "name": "redux", "main": "dist/cjs/redux.cjs", "exports": { ".": { "types": "./dist/redux.d.mts", "import": "./dist/redux.mjs" } } }), &["src/index.ts"]);
+        fs::write(pnpm.join("pnpm-workspace.yaml"), "allowBuilds:\n  esbuild: true\n").unwrap();
         assert_eq!(found(&pnpm)[0].2, "src/index.ts");
-        assert!(found(&repo(
-            json!({ "name": "nothing", "main": "dist/index.js" }),
-            &["README.md"]
-        ))
-        .is_empty());
+        assert!(found(&repo(json!({ "name": "nothing", "main": "dist/index.js" }), &["README.md"])).is_empty());
         assert!(found(&repo(json!({ "main": "index.js" }), &["index.js"])).is_empty());
     }
 
@@ -3154,24 +1919,15 @@ mod tests {
     /// (bit.lock lists components) never gains it by upgrading - and once tracked, bit.lock keeps it
     #[test]
     fn root_package_only_in_a_fresh_workspace() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-rootpkg-ws-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-rootpkg-ws-{}", uuid::Uuid::new_v4().simple()));
         let scope = dir.join(".git/bit");
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(&scope).unwrap();
-        fs::write(
-            dir.join("package.json"),
-            json!({ "name": "ky", "main": "dist/index.js" }).to_string(),
-        )
-        .unwrap();
+        fs::write(dir.join("package.json"), json!({ "name": "ky", "main": "dist/index.js" }).to_string()).unwrap();
         fs::write(dir.join("src/index.ts"), "export const ky = 1;\n").unwrap();
         // fresh: no bit.lock
         let bm = synthesize(&dir, &scope, "acme.oss", None).unwrap();
-        let root = bm
-            .entries
-            .iter()
-            .find(|e| e.root_dir() == ".")
-            .expect("the root package");
+        let root = bm.entries.iter().find(|e| e.root_dir() == ".").expect("the root package");
         assert!(root.is_package_root() && !root.is_workspace_root());
         assert_eq!(root.main_file(), "src/index.ts");
         // persisted, it stays tracked and marked
@@ -3179,39 +1935,25 @@ mod tests {
             fs::write(path, content).unwrap();
         }
         let again = synthesize(&dir, &scope, "acme.oss", None).unwrap();
-        assert!(again
-            .entries
-            .iter()
-            .any(|e| e.root_dir() == "." && e.is_package_root()));
+        assert!(again.entries.iter().any(|e| e.root_dir() == "." && e.is_package_root()));
         // an existing workspace that tracks other components: no root package appears
-        let other = std::env::temp_dir().join(format!(
-            "bitx-rootpkg-old-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let other = std::env::temp_dir().join(format!("bitx-rootpkg-old-{}", uuid::Uuid::new_v4().simple()));
         let other_scope = other.join(".git/bit");
         fs::create_dir_all(other.join("lib/a")).unwrap();
         fs::create_dir_all(other.join("src")).unwrap();
         fs::create_dir_all(&other_scope).unwrap();
-        fs::write(
-            other.join("package.json"),
-            json!({ "name": "ky", "main": "dist/index.js" }).to_string(),
-        )
-        .unwrap();
+        fs::write(other.join("package.json"), json!({ "name": "ky", "main": "dist/index.js" }).to_string()).unwrap();
         fs::write(other.join("src/index.ts"), "export const ky = 1;\n").unwrap();
         fs::write(other.join(LOCK), format!("{LOCK_HEADER}{}", json!({ "lockfileVersion": 2, "components": { "lib/a": { "id": "acme.oss/a", "version": "" } } }))).unwrap();
         let old = synthesize(&other, &other_scope, "acme.oss", None).unwrap();
-        assert!(
-            old.entries.iter().all(|e| e.root_dir() != "."),
-            "an existing workspace must not gain a root component"
-        );
+        assert!(old.entries.iter().all(|e| e.root_dir() != "."), "an existing workspace must not gain a root component");
         fs::remove_dir_all(&dir).ok();
         fs::remove_dir_all(&other).ok();
     }
 
     #[test]
     fn unbuilt_packages_find_their_source_entry() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
         let pkg = |path: &str, pj: &str, files: &[&str]| {
             fs::create_dir_all(dir.join(path)).unwrap();
             // a byte order mark, as some editors save: Node reads it, so must we
@@ -3223,135 +1965,39 @@ mod tests {
             }
         };
         // main is build output that isn't there; exports' custom condition names the source
-        pkg(
-            "packages/core",
-            r#"{ "name": "core", "main": "build/index.cjs", "exports": { ".": { "@acme/source": "./src/index.ts", "import": { "types": "./build/index.d.ts", "default": "./build/index.js" } } } }"#,
-            &["src/index.ts"],
-        );
+        pkg("packages/core", r#"{ "name": "core", "main": "build/index.cjs", "exports": { ".": { "@acme/source": "./src/index.ts", "import": { "types": "./build/index.d.ts", "default": "./build/index.js" } } } }"#, &["src/index.ts"]);
         // an example app: its entry by layout
-        pkg(
-            "examples/basic",
-            r#"{ "name": "basic", "type": "module" }"#,
-            &["src/main.tsx"],
-        );
+        pkg("examples/basic", r#"{ "name": "basic", "type": "module" }"#, &["src/main.tsx"]);
         // main is a CommonJS stub requiring build output: the source is the component
-        pkg(
-            "packages/runtime",
-            r#"{ "name": "runtime", "main": "index.js", "module": "dist/runtime.esm.js" }"#,
-            &["index.js", "src/index.ts"],
-        );
+        pkg("packages/runtime", r#"{ "name": "runtime", "main": "index.js", "module": "dist/runtime.esm.js" }"#, &["index.js", "src/index.ts"]);
         // plain JavaScript: main as it names
-        pkg(
-            "packages/js",
-            r#"{ "name": "js", "main": "lib/entry.js" }"#,
-            &["lib/entry.js"],
-        );
+        pkg("packages/js", r#"{ "name": "js", "main": "lib/entry.js" }"#, &["lib/entry.js"]);
         // a TypeScript main stays first
-        pkg(
-            "packages/ts-main",
-            r#"{ "name": "ts-main", "main": "entry.ts" }"#,
-            &["entry.ts", "src/index.ts"],
-        );
+        pkg("packages/ts-main", r#"{ "name": "ts-main", "main": "entry.ts" }"#, &["entry.ts", "src/index.ts"]);
         // `source` wins whatever its extension
-        pkg(
-            "packages/js-source",
-            r#"{ "name": "js-source", "source": "src/entry.js", "main": "dist/index.js" }"#,
-            &["src/entry.js", "index.ts"],
-        );
+        pkg("packages/js-source", r#"{ "name": "js-source", "source": "src/entry.js", "main": "dist/index.js" }"#, &["src/entry.js", "index.ts"]);
         // build output under a format directory, mapped back to its source
-        pkg(
-            "packages/vite",
-            r#"{ "name": "vite", "main": "./dist/node/index.js", "types": "./dist/node/index.d.ts" }"#,
-            &["src/node/index.ts", "src/client/client.ts"],
-        );
+        pkg("packages/vite", r#"{ "name": "vite", "main": "./dist/node/index.js", "types": "./dist/node/index.d.ts" }"#, &["src/node/index.ts", "src/client/client.ts"]);
         // a CLI: its bin
-        pkg(
-            "tooling/release",
-            r#"{ "name": "release", "bin": { "release": "./dist/bin/release.js" } }"#,
-            &["src/bin/release.ts", "src/changes.ts"],
-        );
+        pkg("tooling/release", r#"{ "name": "release", "bin": { "release": "./dist/bin/release.js" } }"#, &["src/bin/release.ts", "src/changes.ts"]);
         // framework apps: their entries by the framework's naming
-        pkg(
-            "apps/next-app",
-            r#"{ "name": "next-app" }"#,
-            &[
-                "next.config.js",
-                "next-env.d.ts",
-                "app/layout.tsx",
-                "app/page.tsx",
-                "app/providers.tsx",
-            ],
-        );
-        pkg(
-            "apps/next-pages",
-            r#"{ "name": "next-pages" }"#,
-            &[
-                "next.config.js",
-                "src/pages/index.tsx",
-                "src/pages/_app.tsx",
-                "src/services/api.ts",
-            ],
-        );
-        pkg(
-            "apps/sveltekit",
-            r#"{ "name": "sveltekit" }"#,
-            &[
-                "vite.config.ts",
-                "src/app.d.ts",
-                "src/routes/+page.svelte",
-                "src/lib/api.ts",
-            ],
-        );
-        pkg(
-            "apps/nuxt",
-            r#"{ "name": "nuxt" }"#,
-            &["nuxt.config.ts", "app/app.vue", "app/pages/index.vue"],
-        );
-        pkg(
-            "apps/native",
-            r#"{ "name": "native" }"#,
-            &["babel.config.js", "App.tsx", "src/screens/Home.tsx"],
-        );
-        pkg(
-            "examples/server",
-            r#"{ "name": "server" }"#,
-            &["src/client.ts", "src/router.ts", "src/server.ts"],
-        );
+        pkg("apps/next-app", r#"{ "name": "next-app" }"#, &["next.config.js", "next-env.d.ts", "app/layout.tsx", "app/page.tsx", "app/providers.tsx"]);
+        pkg("apps/next-pages", r#"{ "name": "next-pages" }"#, &["next.config.js", "src/pages/index.tsx", "src/pages/_app.tsx", "src/services/api.ts"]);
+        pkg("apps/sveltekit", r#"{ "name": "sveltekit" }"#, &["vite.config.ts", "src/app.d.ts", "src/routes/+page.svelte", "src/lib/api.ts"]);
+        pkg("apps/nuxt", r#"{ "name": "nuxt" }"#, &["nuxt.config.ts", "app/app.vue", "app/pages/index.vue"]);
+        pkg("apps/native", r#"{ "name": "native" }"#, &["babel.config.js", "App.tsx", "src/screens/Home.tsx"]);
+        pkg("examples/server", r#"{ "name": "server" }"#, &["src/client.ts", "src/router.ts", "src/server.ts"]);
         // tests and fixtures aren't entries
-        pkg(
-            "examples/tested",
-            r#"{ "name": "tested" }"#,
-            &["__tests__/a.test.ts", "src/widget.ts"],
-        );
+        pkg("examples/tested", r#"{ "name": "tested" }"#, &["__tests__/a.test.ts", "src/widget.ts"]);
         // only a config file; no code at all
-        pkg(
-            "fixtures/config",
-            r#"{ "name": "config" }"#,
-            &["vite.config.ts"],
-        );
-        pkg(
-            "fixtures/styles",
-            r#"{ "name": "styles" }"#,
-            &["theme.css", "index.css"],
-        );
+        pkg("fixtures/config", r#"{ "name": "config" }"#, &["vite.config.ts"]);
+        pkg("fixtures/styles", r#"{ "name": "styles" }"#, &["theme.css", "index.css"]);
         // a nested package's files are its own: the parent is its markup, not the child's code
-        pkg(
-            "playground/json",
-            r#"{ "name": "json" }"#,
-            &["index.html", "data.json"],
-        );
+        pkg("playground/json", r#"{ "name": "json" }"#, &["index.html", "data.json"]);
         pkg("playground/json/dep", r#"{ "name": "dep" }"#, &["index.js"]);
         // only nested packages and a folder of assets
-        pkg(
-            "fixtures/packages",
-            r#"{ "name": "packages" }"#,
-            &["build-project/asset.txt", "build-project/index.html"],
-        );
-        pkg(
-            "fixtures/packages/child",
-            r#"{ "name": "child" }"#,
-            &["index.js"],
-        );
+        pkg("fixtures/packages", r#"{ "name": "packages" }"#, &["build-project/asset.txt", "build-project/index.html"]);
+        pkg("fixtures/packages/child", r#"{ "name": "child" }"#, &["index.js"]);
         let found = |path: &str| npm_component(&dir, path, None).unwrap().unwrap().main_file;
         assert_eq!(found("packages/vite"), "src/node/index.ts");
         assert_eq!(found("tooling/release"), "src/bin/release.ts");
@@ -3377,120 +2023,56 @@ mod tests {
 
     #[test]
     fn single_package_repos_are_their_root_package() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
         // an npm package at the root, no workspace declared
         fs::create_dir_all(dir.join("lib/src")).unwrap();
-        fs::write(
-            dir.join("lib/package.json"),
-            r#"{ "name": "zod", "main": "lib/index.js" }"#,
-        )
-        .unwrap();
+        fs::write(dir.join("lib/package.json"), r#"{ "name": "zod", "main": "lib/index.js" }"#).unwrap();
         fs::write(dir.join("lib/src/index.ts"), "export const z = 1;\n").unwrap();
         let found = discover(&dir.join("lib"), None).unwrap();
-        assert_eq!(
-            found
-                .iter()
-                .map(|d| (d.path.as_str(), d.name.as_str(), d.main_file.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(".", "zod", "src/index.ts")]
-        );
+        assert_eq!(found.iter().map(|d| (d.path.as_str(), d.name.as_str(), d.main_file.as_str())).collect::<Vec<_>>(), vec![(".", "zod", "src/index.ts")]);
         // a package.json alone (a new workspace's) isn't a component
         fs::create_dir_all(dir.join("empty")).unwrap();
-        fs::write(
-            dir.join("empty/package.json"),
-            r#"{ "name": "my-workspace" }"#,
-        )
-        .unwrap();
+        fs::write(dir.join("empty/package.json"), r#"{ "name": "my-workspace" }"#).unwrap();
         assert!(discover(&dir.join("empty"), None).unwrap().is_empty());
         // a Cargo workspace whose root is a crate too: the root crate and the members
         fs::create_dir_all(dir.join("cargo/src")).unwrap();
         fs::create_dir_all(dir.join("cargo/derive/src")).unwrap();
-        fs::write(
-            dir.join("cargo/Cargo.toml"),
-            "[package]\nname = \"clap\"\n[workspace]\nmembers = [\"derive\"]\n",
-        )
-        .unwrap();
+        fs::write(dir.join("cargo/Cargo.toml"), "[package]\nname = \"clap\"\n[workspace]\nmembers = [\"derive\"]\n").unwrap();
         fs::write(dir.join("cargo/src/lib.rs"), "").unwrap();
-        fs::write(
-            dir.join("cargo/derive/Cargo.toml"),
-            "[package]\nname = \"clap_derive\"\n",
-        )
-        .unwrap();
+        fs::write(dir.join("cargo/derive/Cargo.toml"), "[package]\nname = \"clap_derive\"\n").unwrap();
         fs::write(dir.join("cargo/derive/src/lib.rs"), "").unwrap();
         let found = discover(&dir.join("cargo"), None).unwrap();
-        assert_eq!(
-            found
-                .iter()
-                .map(|d| (d.path.as_str(), d.name.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(".", "clap"), ("derive", "clap_derive")]
-        );
+        assert_eq!(found.iter().map(|d| (d.path.as_str(), d.name.as_str())).collect::<Vec<_>>(), vec![(".", "clap"), ("derive", "clap_derive")]);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn pnpm_workspace_packages() {
         let block = "# pnpm\npackages:\n  - \"packages/*\"\n  - 'apps/*' # apps\n  - \"!**/test/**\"\ncatalog:\n  react: ^18\n";
-        assert_eq!(
-            pnpm_packages(block),
-            ["packages/*", "apps/*", "!**/test/**"]
-        );
-        assert_eq!(
-            pnpm_packages("packages: ['libs/*', \"tools/cli\"]\n"),
-            ["libs/*", "tools/cli"]
-        );
+        assert_eq!(pnpm_packages(block), ["packages/*", "apps/*", "!**/test/**"]);
+        assert_eq!(pnpm_packages("packages: ['libs/*', \"tools/cli\"]\n"), ["libs/*", "tools/cli"]);
     }
     #[test]
     fn cargo_members_round_trip() {
-        let dir =
-            std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("bitx-manifest-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(dir.join("crates/core/src")).unwrap();
         fs::create_dir_all(dir.join("crates/cli/src")).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/*\"]\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("crates/core/Cargo.toml"),
-            "[package]\nname = \"core\"\n[package.metadata.bit]\nname = \"bitx/core\"\n",
-        )
-        .unwrap();
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        fs::write(dir.join("crates/core/Cargo.toml"), "[package]\nname = \"core\"\n[package.metadata.bit]\nname = \"bitx/core\"\n").unwrap();
         fs::write(dir.join("crates/core/src/lib.rs"), "").unwrap();
-        fs::write(
-            dir.join("crates/cli/Cargo.toml"),
-            "[package]\nname = \"cli\"\n",
-        )
-        .unwrap();
+        fs::write(dir.join("crates/cli/Cargo.toml"), "[package]\nname = \"cli\"\n").unwrap();
         fs::write(dir.join("crates/cli/src/main.rs"), "").unwrap();
         // crates of only targets: a declared bench, an example Cargo discovers
         fs::create_dir_all(dir.join("crates/benches")).unwrap();
-        fs::write(
-            dir.join("crates/benches/Cargo.toml"),
-            "[package]\nname = \"benches\"\n[[bench]]\nname = \"spawn\"\npath = \"spawn.rs\"\n",
-        )
-        .unwrap();
+        fs::write(dir.join("crates/benches/Cargo.toml"), "[package]\nname = \"benches\"\n[[bench]]\nname = \"spawn\"\npath = \"spawn.rs\"\n").unwrap();
         fs::write(dir.join("crates/benches/spawn.rs"), "").unwrap();
         fs::create_dir_all(dir.join("crates/stress/examples")).unwrap();
-        fs::write(
-            dir.join("crates/stress/Cargo.toml"),
-            "[package]\nname = \"stress\"\n",
-        )
-        .unwrap();
+        fs::write(dir.join("crates/stress/Cargo.toml"), "[package]\nname = \"stress\"\n").unwrap();
         fs::write(dir.join("crates/stress/examples/echo.rs"), "").unwrap();
         let found = discover(&dir, None).unwrap();
         assert_eq!(
-            found
-                .iter()
-                .map(|d| (d.path.as_str(), d.name.as_str(), d.main_file.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("crates/benches", "benches", "spawn.rs"),
-                ("crates/cli", "cli", "src/main.rs"),
-                ("crates/core", "bitx/core", "src/lib.rs"),
-                ("crates/stress", "stress", "examples/echo.rs")
-            ]
+            found.iter().map(|d| (d.path.as_str(), d.name.as_str(), d.main_file.as_str())).collect::<Vec<_>>(),
+            vec![("crates/benches", "benches", "spawn.rs"), ("crates/cli", "cli", "src/main.rs"), ("crates/core", "bitx/core", "src/lib.rs"), ("crates/stress", "stress", "examples/echo.rs")]
         );
         fs::remove_dir_all(dir.join("crates/benches")).unwrap();
         fs::remove_dir_all(dir.join("crates/stress")).unwrap();
@@ -3504,15 +2086,8 @@ mod tests {
             fs::write(p, c).unwrap();
         }
         let again = synthesize(&dir, &scope, "teambit.bitx", None).unwrap();
-        let core = again
-            .entries
-            .iter()
-            .find(|e| e.root_dir() == "crates/core")
-            .unwrap();
-        assert_eq!(
-            (core.id().to_string(), core.version()),
-            ("teambit.bitx/bitx/core".to_string(), "abc")
-        );
+        let core = again.entries.iter().find(|e| e.root_dir() == "crates/core").unwrap();
+        assert_eq!((core.id().to_string(), core.version()), ("teambit.bitx/bitx/core".to_string(), "abc"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

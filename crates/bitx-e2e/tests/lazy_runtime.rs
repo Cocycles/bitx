@@ -52,30 +52,17 @@ fn framework_workspace(h: &Helper) {
 /// runtime): Bit's package with its entry point, harmony, legacy and every core aspect at the top of a flat
 /// node_modules, and the marker of a finished install. Returns its node_modules.
 fn fake_bvm(h: &Helper) -> PathBuf {
-    let nm = h
-        .root
-        .join(format!("home/.bvm/versions/{BIT}/bit-{BIT}/node_modules"));
+    let nm = h.root.join(format!("home/.bvm/versions/{BIT}/bit-{BIT}/node_modules"));
     let pkg = |name: &str, version: &str| {
         fs::create_dir_all(nm.join(name)).unwrap();
-        fs::write(
-            nm.join(name).join("package.json"),
-            json!({ "name": name, "version": version }).to_string(),
-        )
-        .unwrap();
+        fs::write(nm.join(name).join("package.json"), json!({ "name": name, "version": version }).to_string()).unwrap();
     };
     pkg("@teambit/bit", BIT);
     fs::create_dir_all(nm.join("@teambit/bit/dist")).unwrap();
-    fs::write(
-        nm.join("@teambit/bit/dist/load-bit.js"),
-        "module.exports = {};\n",
-    )
-    .unwrap();
+    fs::write(nm.join("@teambit/bit/dist/load-bit.js"), "module.exports = {};\n").unwrap();
     pkg("@teambit/harmony", "0.4.12");
     pkg("@teambit/legacy", BIT);
-    for name in core_aspect_packages()
-        .iter()
-        .filter(|n| *n != "@teambit/bit")
-    {
+    for name in core_aspect_packages().iter().filter(|n| *n != "@teambit/bit") {
         pkg(name, "1.0.0");
     }
     fs::create_dir_all(nm.join("@teambit/preview/dist")).unwrap();
@@ -88,11 +75,7 @@ fn core_aspect_packages() -> Vec<String> {
     let src = include_str!("../../bit-core/src/deps/core_aspects.rs");
     let list = &src[src.find("CORE_ASPECT_PACKAGES").unwrap()..];
     let list = &list[..list.find("];").unwrap()];
-    list.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(String::from)
-        .collect()
+    list.split('"').skip(1).step_by(2).map(String::from).collect()
 }
 
 /// A stand-in for bitx's install of Bit's runtime in the case's HOME (`~/.bitx/runtime/bit-<version>`, complete):
@@ -100,18 +83,9 @@ fn core_aspect_packages() -> Vec<String> {
 fn standin_runtime(h: &Helper) -> PathBuf {
     let project = h.root.join(format!("home/.bitx/runtime/bit-{BIT}"));
     let nm = project.join("node_modules");
-    for (name, version) in [
-        ("@teambit/bit", BIT),
-        ("@teambit/react", "1.0.0"),
-        ("@teambit/component", "1.0.0"),
-        ("@teambit/envs", "1.0.0"),
-    ] {
+    for (name, version) in [("@teambit/bit", BIT), ("@teambit/react", "1.0.0"), ("@teambit/component", "1.0.0"), ("@teambit/envs", "1.0.0")] {
         fs::create_dir_all(nm.join(name)).unwrap();
-        fs::write(
-            nm.join(name).join("package.json"),
-            json!({ "name": name, "version": version }).to_string(),
-        )
-        .unwrap();
+        fs::write(nm.join(name).join("package.json"), json!({ "name": name, "version": version }).to_string()).unwrap();
     }
     fs::write(project.join(".bitx-complete"), "").unwrap();
     nm
@@ -122,12 +96,7 @@ fn standin_runtime(h: &Helper) -> PathBuf {
 fn standin_runtime_registry(h: &Helper) -> NpmRegistry {
     let reg = h.npm_registry(&[]);
     reg.route_all(h);
-    reg.publish(
-        h,
-        &Package::new("@teambit/bit", BIT).manifest(
-            json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } }),
-        ),
-    );
+    reg.publish(h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
     reg.publish(h, &Package::new("@teambit/react", "1.0.0"));
     reg.publish(h, &Package::new("@teambit/component", "1.0.0"));
     reg
@@ -137,10 +106,7 @@ fn standin_runtime_registry(h: &Helper) -> NpmRegistry {
 fn wait_until(secs: u64, what: &str, done: impl Fn() -> bool) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while !done() {
-        assert!(
-            std::time::Instant::now() < until,
-            "timed out waiting for {what}"
-        );
+        assert!(std::time::Instant::now() < until, "timed out waiting for {what}");
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -172,10 +138,7 @@ fn native_commands_never_install_bits_runtime() {
     without_runtime(&h);
     framework_workspace(&h);
     let out = h.bit("install");
-    assert!(
-        out.contains("core aspects are linked once Bit's runtime is installed"),
-        "{out}"
-    );
+    assert!(out.contains("core aspects are linked once Bit's runtime is installed"), "{out}");
     assert!(h.path("node_modules/.bitx-core-aspects-pending").exists());
     assert!(resolved(&h, "@teambit/component").is_none());
     h.bit("status");
@@ -200,10 +163,7 @@ fn pending_core_aspects_are_linked_once_the_runtime_is_there() {
     let nm = standin_runtime(&h);
     let out = h.bit("install");
     assert!(!out.contains("core aspects are linked once"), "{out}");
-    assert_eq!(
-        resolved(&h, "@teambit/component"),
-        Some(canonical(&nm.join("@teambit/component")))
-    );
+    assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&nm.join("@teambit/component"))));
     assert!(!h.path("node_modules/.bitx-core-aspects-pending").exists());
 
     let other = h.another_workspace("ws2", "my-scope");
@@ -216,10 +176,7 @@ fn pending_core_aspects_are_linked_once_the_runtime_is_there() {
     assert!(resolved(&other, "@teambit/component").is_none());
     fs::rename(&aside, &project).unwrap();
     other.bit("link");
-    assert_eq!(
-        resolved(&other, "@teambit/component"),
-        Some(canonical(&nm.join("@teambit/component")))
-    );
+    assert_eq!(resolved(&other, "@teambit/component"), Some(canonical(&nm.join("@teambit/component"))));
 }
 
 /// The aspect-based env of aspect_env_tester.rs (an aspect whose provider registers a composed node env), as its
@@ -251,25 +208,11 @@ fn aspect_env_workspace(h: &Helper) {
         &json!({ "name": "@teambit/dot-symphony.envs.symphony-node", "version": "0.0.2", "main": "dist/index.js", "componentId": { "scope": "teambit.dot-symphony", "name": "envs/symphony-node", "version": "0.0.2" } }).to_string(),
     );
     h.write(&format!("{ASPECT_ENV_PKG}/dist/index.js"), "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.default = require(\"./node.extension\").NodeExtension;\n");
-    h.write(
-        &format!("{ASPECT_ENV_PKG}/dist/node.extension.js"),
-        ASPECT_ENV_EXTENSION,
-    );
-    h.write(
-        &format!("{ASPECT_ENV_PKG}/dist/typescript/tsconfig.json"),
-        r#"{ "compilerOptions": { "experimentalDecorators": true } }"#,
-    );
-    add_ext_to_variant(
-        h,
-        "comp1",
-        "teambit.envs/envs",
-        json!({ "env": ASPECT_ENV }),
-    );
+    h.write(&format!("{ASPECT_ENV_PKG}/dist/node.extension.js"), ASPECT_ENV_EXTENSION);
+    h.write(&format!("{ASPECT_ENV_PKG}/dist/typescript/tsconfig.json"), r#"{ "compilerOptions": { "experimentalDecorators": true } }"#);
+    add_ext_to_variant(h, "comp1", "teambit.envs/envs", json!({ "env": ASPECT_ENV }));
     h.write("comp1/comp1.spec.ts", "it('works', () => {});\n");
-    h.write(
-        "comp1/comp1.composition.ts",
-        "export const Basic = () => null;\n",
-    );
+    h.write("comp1/comp1.composition.ts", "export const Basic = () => null;\n");
 }
 
 /// What a snap recorded about comp1's env: its Version's aspects, by id (the env-independent ones too)
@@ -277,11 +220,7 @@ fn recorded_env_data(h: &Helper) -> Value {
     let v = h.json("cat-component remote-scope/comp1@latest");
     let mut out = serde_json::Map::new();
     for e in v["extensions"].as_array().into_iter().flatten() {
-        let id = e["extensionId"]["name"]
-            .as_str()
-            .map(|n| format!("{}/{n}", e["extensionId"]["scope"].as_str().unwrap_or("")))
-            .or_else(|| e["name"].as_str().map(String::from))
-            .unwrap_or_default();
+        let id = e["extensionId"]["name"].as_str().map(|n| format!("{}/{n}", e["extensionId"]["scope"].as_str().unwrap_or(""))).or_else(|| e["name"].as_str().map(String::from)).unwrap_or_default();
         out.insert(id, json!({ "config": e["config"], "data": e["data"] }));
     }
     Value::Object(out)
@@ -294,9 +233,7 @@ fn recorded_env_data(h: &Helper) -> Value {
 #[test]
 fn a_snap_on_an_aspect_based_env_installs_the_runtime_for_its_env_data() {
     let with = Helper::new_with_scope("remote-scope");
-    let Ok(runtime) = fs::read_link(with.root.join(format!("home/.bitx/runtime/bit-{BIT}"))) else {
-        return;
-    };
+    let Ok(runtime) = fs::read_link(with.root.join(format!("home/.bitx/runtime/bit-{BIT}"))) else { return };
     aspect_env_workspace(&with);
     with.bit("snap --message first");
     let expected = recorded_env_data(&with);
@@ -306,16 +243,8 @@ fn a_snap_on_an_aspect_based_env_installs_the_runtime_for_its_env_data() {
     fake_bvm(&without);
     aspect_env_workspace(&without);
     without.bit("status");
-    assert!(
-        bit_runtimes(&without).is_empty(),
-        "{:?}",
-        bit_runtimes(&without)
-    );
-    symlink(
-        &runtime,
-        without.root.join(format!("home/.bitx/runtime/bit-{BIT}")),
-    )
-    .unwrap();
+    assert!(bit_runtimes(&without).is_empty(), "{:?}", bit_runtimes(&without));
+    symlink(&runtime, without.root.join(format!("home/.bitx/runtime/bit-{BIT}"))).unwrap();
     without.bit("snap --message first");
     assert_eq!(recorded_env_data(&without), expected);
 
@@ -323,25 +252,13 @@ fn a_snap_on_an_aspect_based_env_installs_the_runtime_for_its_env_data() {
     let blocked = Helper::new_with_scope("remote-scope");
     without_runtime(&blocked);
     aspect_env_workspace(&blocked);
-    fs::write(
-        blocked.root.join("home/.npmrc"),
-        "registry=http://127.0.0.1:9/\n",
-    )
-    .unwrap();
+    fs::write(blocked.root.join("home/.npmrc"), "registry=http://127.0.0.1:9/\n").unwrap();
     fake_bvm(&blocked);
     // (bit.cloud off: else its registry, not the blocked one, can install the runtime)
     let r = blocked.run_with("snap --message first", &[("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("Bit's runtime couldn't be installed"),
-        "{}",
-        r.out
-    );
-    assert_ne!(
-        recorded_env_data(&blocked),
-        expected,
-        "the env's data without Bit's runtime is the same: the case doesn't tell them apart"
-    );
+    assert!(r.out.contains("Bit's runtime couldn't be installed"), "{}", r.out);
+    assert_ne!(recorded_env_data(&blocked), expected, "the env's data without Bit's runtime is the same: the case doesn't tell them apart");
 }
 
 /// An install whose workspace needs Bit's runtime, with none on the machine, installs it in the foreground, as part of
@@ -354,45 +271,18 @@ fn install_gets_the_runtime_for_a_workspace_that_needs_it() {
         without_runtime(&h);
         let _reg = standin_runtime_registry(&h);
         framework_workspace(&h);
-        let r = h.run_with(
-            "install",
-            &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")],
-        );
+        let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")]);
         assert!(r.ok, "{}", r.out);
-        assert!(
-            r.out
-                .contains("· getting Bit's runtime (first time, ~1 GB)…"),
-            "{}",
-            r.out
-        );
-        assert!(
-            r.out.contains("Bit's runtime ready · core aspects linked"),
-            "{}",
-            r.out
-        );
+        assert!(r.out.contains("· getting Bit's runtime (first time, ~1 GB)…"), "{}", r.out);
+        assert!(r.out.contains("Bit's runtime ready · core aspects linked"), "{}", r.out);
         assert!(!r.out.contains("core aspects are linked once"), "{}", r.out);
         assert!(runtime_complete(&h));
         assert!(!h.path("node_modules/.bitx-core-aspects-pending").exists());
         let rt = runtime_project(&h).join("node_modules");
-        assert_eq!(
-            resolved(&h, "@teambit/component"),
-            Some(canonical(&rt.join("@teambit/component")))
-        );
-        assert_eq!(
-            resolved(&h, "@teambit/bit"),
-            Some(canonical(&rt.join("@teambit/bit")))
-        );
-        let again = h.run_with(
-            "install",
-            &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")],
-        );
-        assert!(
-            again.ok
-                && !again.out.contains("Bit's runtime")
-                && !again.out.contains("core aspects are linked once"),
-            "{}",
-            again.out
-        );
+        assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&rt.join("@teambit/component"))));
+        assert_eq!(resolved(&h, "@teambit/bit"), Some(canonical(&rt.join("@teambit/bit"))));
+        let again = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")]);
+        assert!(again.ok && !again.out.contains("Bit's runtime") && !again.out.contains("core aspects are linked once"), "{}", again.out);
     }
 }
 
@@ -407,12 +297,7 @@ fn lazy_and_workspaces_without_bit_envs_never_prefetch() {
     for ci in ["0", "1"] {
         let r = h.run_with("install --force", &[("BITX_RUNTIME", "lazy"), ("CI", ci)]);
         assert!(r.ok, "{}", r.out);
-        assert!(
-            r.out
-                .contains("core aspects are linked once Bit's runtime is installed"),
-            "{}",
-            r.out
-        );
+        assert!(r.out.contains("core aspects are linked once Bit's runtime is installed"), "{}", r.out);
         assert!(!r.out.contains("getting Bit's runtime"), "{}", r.out);
     }
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -429,11 +314,7 @@ fn lazy_and_workspaces_without_bit_envs_never_prefetch() {
         assert!(!r.out.contains("Bit's runtime"), "{}", r.out);
     }
     std::thread::sleep(std::time::Duration::from_secs(2));
-    assert!(
-        bit_runtimes(&plain).is_empty(),
-        "{:?}",
-        bit_runtimes(&plain)
-    );
+    assert!(bit_runtimes(&plain).is_empty(), "{:?}", bit_runtimes(&plain));
 }
 
 /// A build started while another bitx installs Bit's runtime (an install in another terminal) waits for that install
@@ -443,21 +324,14 @@ fn lazy_and_workspaces_without_bit_envs_never_prefetch() {
 fn a_build_during_another_install_of_the_runtime_waits_for_it() {
     use std::io::Read;
     let h = Helper::new();
-    let Ok(runtime) = fs::read_link(runtime_project(&h)) else {
-        return;
-    };
+    let Ok(runtime) = fs::read_link(runtime_project(&h)) else { return };
     without_runtime(&h);
     framework_workspace(&h);
     h.bit("install");
     assert!(h.path("node_modules/.bitx-core-aspects-pending").exists());
 
     let rt_dir = h.root.join("home/.bitx/runtime");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(rt_dir.join(format!("bit-{BIT}.lock")))
-        .unwrap();
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(rt_dir.join(format!("bit-{BIT}.lock"))).unwrap();
     lock.lock().unwrap();
 
     let mut build = h.spawn_with("build", &[]);
@@ -470,9 +344,7 @@ fn a_build_during_another_install_of_the_runtime_waits_for_it() {
             if n == 0 {
                 break;
             }
-            sink.lock()
-                .unwrap()
-                .push_str(&String::from_utf8_lossy(&buf[..n]));
+            sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
         }
     });
     let mut stdout = build.stdout.take().unwrap();
@@ -481,17 +353,9 @@ fn a_build_during_another_install_of_the_runtime_waits_for_it() {
         let _ = stdout.read_to_string(&mut s);
         s
     });
-    wait_until(60, "the build to wait for the other install", || {
-        err.lock().unwrap().contains(&format!(
-            "waiting for another bitx installing Bit {BIT}'s runtime"
-        ))
-    });
+    wait_until(60, "the build to wait for the other install", || err.lock().unwrap().contains(&format!("waiting for another bitx installing Bit {BIT}'s runtime")));
     std::thread::sleep(std::time::Duration::from_secs(1));
-    assert!(
-        build.try_wait().unwrap().is_none(),
-        "the build didn't wait:\n{}",
-        err.lock().unwrap()
-    );
+    assert!(build.try_wait().unwrap().is_none(), "the build didn't wait:\n{}", err.lock().unwrap());
     // (nothing installed by the build meanwhile)
     assert!(!runtime_project(&h).exists());
 
@@ -508,10 +372,7 @@ fn a_build_during_another_install_of_the_runtime_waits_for_it() {
     assert!(!err.contains("installing Bit's runtime"), "{err}");
     // (and the core aspects the workspace waited for are linked from it)
     assert!(!h.path("node_modules/.bitx-core-aspects-pending").exists());
-    assert_eq!(
-        resolved(&h, "@teambit/component"),
-        Some(canonical(&runtime.join("node_modules/@teambit/component")))
-    );
+    assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&runtime.join("node_modules/@teambit/component"))));
 }
 
 /// A Bit installed by bvm (`~/.bvm`) is never bitx's runtime, even a complete one of the very version: an install
@@ -533,21 +394,10 @@ fn a_bit_installed_by_bvm_is_never_used() {
         }
     };
     let into_bvm = || -> Vec<String> {
-        fs::read_dir(h.path("node_modules/@teambit"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| {
-                fs::read_link(e.path()).is_ok_and(|t| t.starts_with(h.root.join("home/.bvm")))
-            })
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect()
+        fs::read_dir(h.path("node_modules/@teambit")).into_iter().flatten().flatten().filter(|e| fs::read_link(e.path()).is_ok_and(|t| t.starts_with(h.root.join("home/.bvm")))).map(|e| e.file_name().to_string_lossy().into_owned()).collect()
     };
     h.bit("install");
-    assert!(
-        resolved(&h, "@teambit/component").is_none(),
-        "linked from bvm's Bit"
-    );
+    assert!(resolved(&h, "@teambit/component").is_none(), "linked from bvm's Bit");
     assert!(h.path("node_modules/.bitx-core-aspects-pending").exists());
     link_into_bvm();
     // (an install that's up to date otherwise replaces them too)
@@ -559,44 +409,25 @@ fn a_bit_installed_by_bvm_is_never_used() {
     link_into_bvm();
     h.bit("install");
     assert!(into_bvm().is_empty(), "{:?}", into_bvm());
-    assert_eq!(
-        resolved(&h, "@teambit/component"),
-        Some(canonical(&rt.join("@teambit/component")))
-    );
-    assert_eq!(
-        resolved(&h, "@teambit/bit"),
-        Some(canonical(&rt.join("@teambit/bit")))
-    );
+    assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&rt.join("@teambit/component"))));
+    assert_eq!(resolved(&h, "@teambit/bit"), Some(canonical(&rt.join("@teambit/bit"))));
     link_into_bvm();
     h.bit("link");
-    assert_eq!(
-        resolved(&h, "@teambit/bit"),
-        Some(canonical(&rt.join("@teambit/bit")))
-    );
+    assert_eq!(resolved(&h, "@teambit/bit"), Some(canonical(&rt.join("@teambit/bit"))));
     // (only links were read: bvm's install is as it was)
-    assert!(bvm
-        .join("@teambit/preview/dist")
-        .read_dir()
-        .unwrap()
-        .next()
-        .is_none());
+    assert!(bvm.join("@teambit/preview/dist").read_dir().unwrap().next().is_none());
     assert_eq!(bit_runtimes(&h), vec![format!("bit-{BIT}")]);
 }
 
 /// A pnpm-lock.yaml (v9) of the stand-in runtime of [`an_outdated_runtime_is_updated_in_place`]: Bit at `BIT` with the
 /// React env and `@teambit/component` at `component`, their integrities the registry's
 fn standin_runtime_lock(reg: &NpmRegistry, component: &str) -> String {
-    let integrity = |name: &str, v: &str| {
-        reg.packument(name).unwrap()["versions"][v]["dist"]["integrity"]
-            .as_str()
-            .map(String::from)
-    };
+    let integrity = |name: &str, v: &str| reg.packument(name).unwrap()["versions"][v]["dist"]["integrity"].as_str().map(String::from);
     let bit = integrity("@teambit/bit", BIT).unwrap();
     // (a version the registry doesn't have: its fetch fails. Its integrity is no content's - not another version's: the
     // store is content-addressed and shared by the cases (~/.bitx/store), and another case's identical tarball (packed
     // in the same second) there would install it without a fetch)
-    let comp = integrity("@teambit/component", component)
-        .unwrap_or_else(|| format!("sha512-{}==", "A".repeat(86)));
+    let comp = integrity("@teambit/component", component).unwrap_or_else(|| format!("sha512-{}==", "A".repeat(86)));
     let react = integrity("@teambit/react", "1.0.0").unwrap();
     format!(
         "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@teambit/bit':\n        specifier: {BIT}\n        version: {BIT}\n\npackages:\n\n  '@teambit/bit@{BIT}':\n    resolution: {{integrity: {bit}}}\n\n  '@teambit/component@{component}':\n    resolution: {{integrity: {comp}}}\n\n  '@teambit/react@1.0.0':\n    resolution: {{integrity: {react}}}\n\nsnapshots:\n\n  '@teambit/bit@{BIT}':\n    dependencies:\n      '@teambit/component': {component}\n      '@teambit/react': 1.0.0\n\n  '@teambit/component@{component}': {{}}\n\n  '@teambit/react@1.0.0': {{}}\n"
@@ -620,37 +451,13 @@ fn an_outdated_runtime_is_updated_in_place() {
     reg.publish(&h, &Package::new("@teambit/component", "1.0.1"));
     framework_workspace(&h);
     let rt = runtime_project(&h);
-    let version = |p: PathBuf| -> String {
-        serde_json::from_str::<Value>(&fs::read_to_string(p.join("package.json")).unwrap()).unwrap()
-            ["version"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    let pnpm_nodes = || -> Vec<String> {
-        fs::read_dir(rt.join("node_modules/.pnpm"))
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("@teambit+"))
-            .collect()
-    };
+    let version = |p: PathBuf| -> String { serde_json::from_str::<Value>(&fs::read_to_string(p.join("package.json")).unwrap()).unwrap()["version"].as_str().unwrap().to_string() };
+    let pnpm_nodes = || -> Vec<String> { fs::read_dir(rt.join("node_modules/.pnpm")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("@teambit+")).collect() };
 
     // installed without a release lockfile (BITX_BIT_CLOUD=off: none applies), as before bitx installed from one
-    let mut env = vec![
-        ("BITX_RUNTIME", ""),
-        ("CI", "1"),
-        ("BITX_BIT_CLOUD", "off"),
-        ("BITX_MIN_RELEASE_AGE", "0"),
-    ];
+    let mut env = vec![("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0")];
     let r = h.run_with("install", &env);
-    assert!(
-        r.ok && r
-            .out
-            .contains("· getting Bit's runtime (first time, ~1 GB)"),
-        "{}",
-        r.out
-    );
+    assert!(r.ok && r.out.contains("· getting Bit's runtime (first time, ~1 GB)"), "{}", r.out);
     assert_eq!(version(rt.join("node_modules/@teambit/component")), "1.0.1");
     assert!(!rt.join(".bitx-release-lock").exists());
 
@@ -661,22 +468,14 @@ fn an_outdated_runtime_is_updated_in_place() {
     env.push(("BITX_RUNTIME_LOCK", &lock_env));
 
     // something works in it: not now
-    let mut user = std::process::Command::new("sleep")
-        .arg("60")
-        .current_dir(rt.join("node_modules/@teambit/component"))
-        .spawn()
-        .unwrap();
+    let mut user = std::process::Command::new("sleep").arg("60").current_dir(rt.join("node_modules/@teambit/component")).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     let r = h.run_with("install", &env);
     let _ = user.kill();
     let _ = user.wait();
     assert!(r.ok, "{}", r.out);
     // (nothing to act on: not in the output - the log has it, with the process holding the runtime)
-    assert!(
-        !r.out.contains("Bit's runtime will update") && !r.out.contains("in use now by"),
-        "{}",
-        r.out
-    );
+    assert!(!r.out.contains("Bit's runtime will update") && !r.out.contains("in use now by"), "{}", r.out);
     let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains(&format!("install: Bit's runtime update to Bit {BIT}'s release deferred to the next install: in use now by sleep 60 in ")), "{log}");
     assert_eq!(version(rt.join("node_modules/@teambit/component")), "1.0.1");
@@ -693,25 +492,10 @@ fn an_outdated_runtime_is_updated_in_place() {
     assert!(r.ok, "{}", r.out);
     // (one line: what's missing from where - not the nested install's own output)
     assert!(r.out.contains(&format!("Bit's runtime couldn't be installed from {}: 1 package couldn't be fetched (1 not found there)", reg.url)), "{}", r.out);
-    assert!(
-        r.out
-            .contains("(the runtime on this machine, if any, is as it was)"),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("(the runtime on this machine, if any, is as it was)"), "{}", r.out);
     assert!(!r.out.contains("install failed"), "{}", r.out);
-    assert_eq!(
-        fs::read(rt.join("bit.lock")).unwrap(),
-        bit_lock,
-        "bit.lock changed"
-    );
-    for gone in [
-        "bit.lock.pre-update",
-        "node_modules/.bitx-resolved.json.pre-update",
-        "pnpm-lock.yaml",
-        ".bitx-installing",
-        ".bitx-release-lock",
-    ] {
+    assert_eq!(fs::read(rt.join("bit.lock")).unwrap(), bit_lock, "bit.lock changed");
+    for gone in ["bit.lock.pre-update", "node_modules/.bitx-resolved.json.pre-update", "pnpm-lock.yaml", ".bitx-installing", ".bitx-release-lock"] {
         assert!(!rt.join(gone).exists(), "{gone} was left");
     }
     assert!(rt.join(".bitx-complete").exists());
@@ -722,37 +506,14 @@ fn an_outdated_runtime_is_updated_in_place() {
     // nothing uses it: updated in place
     let r = h.run_with("install", &env);
     assert!(r.ok, "{}", r.out);
-    assert!(
-        r.out
-            .contains(&format!("· updating Bit's runtime to Bit {BIT}'s release…")),
-        "{}",
-        r.out
-    );
-    assert!(
-        r.out
-            .contains(&format!("Bit's runtime updated to Bit {BIT}'s release")),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains(&format!("· updating Bit's runtime to Bit {BIT}'s release…")), "{}", r.out);
+    assert!(r.out.contains(&format!("Bit's runtime updated to Bit {BIT}'s release")), "{}", r.out);
     assert_eq!(version(rt.join("node_modules/@teambit/component")), "1.0.0");
-    assert!(
-        !pnpm_nodes()
-            .iter()
-            .any(|n| n.starts_with("@teambit+component@1.0.1")),
-        "the replaced version stayed: {:?}",
-        pnpm_nodes()
-    );
-    assert!(
-        rt.join(".bitx-release-lock").exists()
-            && rt.join(".bitx-complete").exists()
-            && !rt.join(".bitx-installing").exists()
-    );
+    assert!(!pnpm_nodes().iter().any(|n| n.starts_with("@teambit+component@1.0.1")), "the replaced version stayed: {:?}", pnpm_nodes());
+    assert!(rt.join(".bitx-release-lock").exists() && rt.join(".bitx-complete").exists() && !rt.join(".bitx-installing").exists());
     // (the workspace's link follows: Bit's runtime's component, the version it has now)
     assert_eq!(version(h.path("node_modules/@teambit/component")), "1.0.0");
-    assert_eq!(
-        resolved(&h, "@teambit/component"),
-        Some(canonical(&rt.join("node_modules/@teambit/component")))
-    );
+    assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&rt.join("node_modules/@teambit/component"))));
 
     // once: the next install finds it current
     let r = h.run_with("install", &env);
@@ -764,17 +525,11 @@ fn runtime_snapshot(project: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)
     fn walk(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
-                continue;
-            };
+            let Ok(m) = fs::symlink_metadata(&p) else { continue };
             if m.is_dir() {
                 walk(&p, base, out);
             } else if p.file_name().is_some_and(|n| n != ".bitx-last-used") {
-                out.push((
-                    p.strip_prefix(base).unwrap().to_path_buf(),
-                    m.len(),
-                    m.modified().unwrap(),
-                ));
+                out.push((p.strip_prefix(base).unwrap().to_path_buf(), m.len(), m.modified().unwrap()));
             }
         }
     }
@@ -797,11 +552,7 @@ fn init_and_impact_never_touch_the_runtime() {
     let lock = h.root.join("release-pnpm-lock.yaml");
     fs::write(&lock, "lockfileVersion: '9.0'\n").unwrap();
     let lock_value = lock.to_string_lossy().into_owned();
-    let env = [
-        ("BITX_RUNTIME", ""),
-        ("CI", "0"),
-        ("BITX_RUNTIME_LOCK", lock_value.as_str()),
-    ];
+    let env = [("BITX_RUNTIME", ""), ("CI", "0"), ("BITX_RUNTIME_LOCK", lock_value.as_str())];
     let before = runtime_snapshot(&project);
     for cmd in ["init", "impact --offline", "status", "compile"] {
         let r = h.run_with(cmd, &env);
@@ -823,16 +574,9 @@ fn no_update_with_bit_cloud_off() {
     fs::write(project.join("bit.lock"), "{}").unwrap();
     let before = runtime_snapshot(&project);
     for args in ["install", "install --force", "link"] {
-        let r = h.run_with(
-            args,
-            &[("BITX_RUNTIME", ""), ("CI", "0"), ("BITX_BIT_CLOUD", "off")],
-        );
+        let r = h.run_with(args, &[("BITX_RUNTIME", ""), ("CI", "0"), ("BITX_BIT_CLOUD", "off")]);
         assert!(r.ok, "bitx {args}: {}", r.out);
-        assert!(
-            !r.out.contains("updating Bit's runtime"),
-            "bitx {args}: {}",
-            r.out
-        );
+        assert!(!r.out.contains("updating Bit's runtime"), "bitx {args}: {}", r.out);
     }
     assert_eq!(runtime_snapshot(&project), before);
 }
@@ -844,11 +588,7 @@ fn no_update_with_bit_cloud_off() {
 /// registry has to proxy - never the nested install's own output; the workspace's install still succeeds.
 #[test]
 fn a_company_registry_never_installs_from_the_release_lockfile() {
-    let env = [
-        ("BITX_RUNTIME", ""),
-        ("CI", "1"),
-        ("BITX_MIN_RELEASE_AGE", "0"),
-    ];
+    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0")];
 
     // installed before the release lockfile (no marker): left as it is
     let h = Helper::new();
@@ -863,11 +603,7 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     for args in ["install", "link"] {
         let r = h.run_with(args, &env);
         assert!(r.ok, "bitx {args}: {}", r.out);
-        assert!(
-            !r.out.contains("updating Bit's runtime") && !r.out.contains("Bit's runtime couldn't"),
-            "bitx {args}: {}",
-            r.out
-        );
+        assert!(!r.out.contains("updating Bit's runtime") && !r.out.contains("Bit's runtime couldn't"), "bitx {args}: {}", r.out);
     }
     assert_eq!(runtime_snapshot(&project), before);
     assert!(!project.join(".bitx-release-lock").exists());
@@ -877,12 +613,7 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     without_runtime(&h);
     let reg = h.npm_registry(&[]);
     reg.route_all(&h);
-    reg.publish(
-        &h,
-        &Package::new("@teambit/bit", BIT).manifest(
-            json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } }),
-        ),
-    );
+    reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
     reg.publish(&h, &Package::new("@teambit/react", "1.0.0"));
     framework_workspace(&h);
     let r = h.run_with("install", &env);
@@ -890,18 +621,8 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     let url = reg.url.trim_end_matches('/');
     assert!(r.out.contains(&format!("Bit's runtime couldn't be installed from {url}: 1 package couldn't be fetched (1 not found there)")), "{}", r.out);
     assert!(r.out.contains(&format!("{url} has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign (and npm for the rest)")), "{}", r.out);
-    assert!(
-        !r.out.contains("install failed") && !r.out.contains("accept-registry-integrity"),
-        "{}",
-        r.out
-    );
-    assert!(
-        !r.out.contains("couldn't be installed or updated")
-            && r.out
-                .contains("(the runtime on this machine, if any, is as it was)"),
-        "{}",
-        r.out
-    );
+    assert!(!r.out.contains("install failed") && !r.out.contains("accept-registry-integrity"), "{}", r.out);
+    assert!(!r.out.contains("couldn't be installed or updated") && r.out.contains("(the runtime on this machine, if any, is as it was)"), "{}", r.out);
     assert!(!runtime_complete(&h));
     // (the whole story in the log)
     let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
@@ -926,31 +647,14 @@ fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
             deps[name] = json!(range);
             reg.publish(&h, &Package::new(name, "1.0.0"));
         }
-        reg.publish(
-            &h,
-            &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": deps })),
-        );
+        reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": deps })));
         reg.publish(&h, &Package::new("@teambit/react", "1.0.0"));
         reg.publish(&h, &Package::new("@teambit/component", "1.0.0"));
         framework_workspace(&h);
         (h, reg)
     };
-    let env = |reg: &NpmRegistry| {
-        vec![
-            ("BITX_RUNTIME".to_string(), String::new()),
-            ("CI".into(), "1".into()),
-            ("BITX_BIT_CLOUD".into(), "off".into()),
-            ("BITX_NPM_REGISTRY_URL".into(), reg.url.clone()),
-        ]
-    };
-    let run = |h: &Helper, env: &[(String, String)]| {
-        h.run_with(
-            "install",
-            &env.iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect::<Vec<_>>(),
-        )
-    };
+    let env = |reg: &NpmRegistry| vec![("BITX_RUNTIME".to_string(), String::new()), ("CI".into(), "1".into()), ("BITX_BIT_CLOUD".into(), "off".into()), ("BITX_NPM_REGISTRY_URL".into(), reg.url.clone())];
+    let run = |h: &Helper, env: &[(String, String)]| h.run_with("install", &env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
 
     // Bit's own packages, fresh: taken (no BITX_MIN_RELEASE_AGE - the default policy)
     let (h, reg) = case(None);
@@ -958,22 +662,13 @@ fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
     assert!(r.ok, "{}", r.out);
     assert!(r.out.contains("Bit's runtime ready"), "{}", r.out);
     assert!(runtime_complete(&h));
-    assert!(runtime_project(&h)
-        .join("node_modules/@teambit/component/package.json")
-        .exists());
+    assert!(runtime_project(&h).join("node_modules/@teambit/component/package.json").exists());
 
     // another package, fresh: still held back - the runtime's install stops, saying why
     let (h, reg) = case(Some(("fresh-npm-dep", "^1.0.0")));
     let r = run(&h, &env(&reg));
     assert!(r.ok, "{}", r.out);
-    assert!(
-        r.out.contains("Bit's runtime couldn't be installed from")
-            && r.out.contains(
-                "1 package couldn't be fetched (1 newer than the minimum release age allows)"
-            ),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("Bit's runtime couldn't be installed from") && r.out.contains("1 package couldn't be fetched (1 newer than the minimum release age allows)"), "{}", r.out);
     assert!(!runtime_complete(&h));
 
     // an explicit BITX_MIN_RELEASE_AGE wins, for Bit's own packages too
@@ -981,13 +676,7 @@ fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
     let mut explicit = env(&reg);
     explicit.push(("BITX_MIN_RELEASE_AGE".into(), "1440".into()));
     let r = run(&h, &explicit);
-    assert!(
-        r.out.contains(
-            "1 package couldn't be fetched (1 newer than the minimum release age allows)"
-        ),
-        "{}",
-        r.out
-    );
+    assert!(r.out.contains("1 package couldn't be fetched (1 newer than the minimum release age allows)"), "{}", r.out);
     assert!(!runtime_complete(&h));
 
     // a workspace's first install: a component's dependency on a range only a version published now satisfies
@@ -995,28 +684,10 @@ fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
     let wreg = w.npm_registry(&[]);
     wreg.route_all(&w);
     wreg.publish(&w, &Package::new("fresh-dep", "1.0.0"));
-    w.write(
-        "comp1/index.ts",
-        "import fresh from 'fresh-dep';\nexport const comp1 = fresh;\n",
-    );
+    w.write("comp1/index.ts", "import fresh from 'fresh-dep';\nexport const comp1 = fresh;\n");
     w.bit("add comp1");
     w.bit("deps set comp1 fresh-dep@^1.0.0");
-    let r = w.run_with(
-        "install",
-        &[
-            ("BITX_BIT_CLOUD", "off"),
-            ("BITX_NPM_REGISTRY_URL", wreg.url.as_str()),
-        ],
-    );
-    assert!(
-        r.out
-            .contains("only versions published in the last 24 hours satisfy it"),
-        "{}",
-        r.out
-    );
-    assert!(
-        !w.path("node_modules/fresh-dep/package.json").exists(),
-        "{}",
-        r.out
-    );
+    let r = w.run_with("install", &[("BITX_BIT_CLOUD", "off"), ("BITX_NPM_REGISTRY_URL", wreg.url.as_str())]);
+    assert!(r.out.contains("only versions published in the last 24 hours satisfy it"), "{}", r.out);
+    assert!(!w.path("node_modules/fresh-dep/package.json").exists(), "{}", r.out);
 }

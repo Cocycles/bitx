@@ -40,13 +40,7 @@ pub struct EnvHost {
 
 /// How long the host may go without a word during a request (`BITX_ENV_HOST_TIMEOUT`, seconds; 10 minutes)
 fn idle_limit() -> Duration {
-    Duration::from_secs(
-        std::env::var("BITX_ENV_HOST_TIMEOUT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|n: &u64| *n > 0)
-            .unwrap_or(600),
-    )
+    Duration::from_secs(std::env::var("BITX_ENV_HOST_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(600))
 }
 
 /// How often the host says it's alive during a request: often enough for any idle limit
@@ -67,19 +61,12 @@ impl EnvHost {
             *guard = Some(spawn(heartbeat_every(idle))?);
         }
         let started = std::time::Instant::now();
-        let what = format!(
-            "{} {} {}",
-            job["type"].as_str().unwrap_or_default(),
-            job["writerId"].as_str().unwrap_or_default(),
-            job["envId"].as_str().unwrap_or_default()
-        );
+        let what = format!("{} {} {}", job["type"].as_str().unwrap_or_default(), job["writerId"].as_str().unwrap_or_default(), job["envId"].as_str().unwrap_or_default());
         let p = guard.as_mut().unwrap();
         p.next_id += 1;
         job["id"] = Value::from(p.next_id);
         // one job per line: Node's readline also breaks lines at U+2028/U+2029, which JSON leaves unescaped
-        let line = serde_json::to_string(&job)?
-            .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029");
+        let line = serde_json::to_string(&job)?.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
         writeln!(p.stdin, "{line}").context("writing to the env host")?;
         p.stdin.flush()?;
         // the answer, past the host's heartbeats (`{"alive":<id>}`)
@@ -109,16 +96,10 @@ impl EnvHost {
         };
         let r: Value = serde_json::from_str(&line).context("env host response")?;
         if started.elapsed().as_millis() > 1000 {
-            crate::progress::log(&format!(
-                "env host: {what} took {} ms",
-                started.elapsed().as_millis()
-            ));
+            crate::progress::log(&format!("env host: {what} took {} ms", started.elapsed().as_millis()));
         }
         match r["error"].as_str() {
-            Some(e) => Err(anyhow!(
-                "{}",
-                e.lines().take(8).collect::<Vec<_>>().join("\n")
-            )),
+            Some(e) => Err(anyhow!("{}", e.lines().take(8).collect::<Vec<_>>().join("\n"))),
             None => Ok(r),
         }
     }
@@ -167,9 +148,7 @@ fn finish(mut p: Proc) {
             Ok(None) if std::time::Instant::now() >= deadline => {
                 crate::children::kill_tree(&mut p.child);
                 if let Ok(status) = p.child.wait() {
-                    crate::progress::log_file(
-                        "env host: didn't end within 5 s of its input closing: killed",
-                    );
+                    crate::progress::log_file("env host: didn't end within 5 s of its input closing: killed");
                     p.tracked.finish(&status);
                 }
                 break;
@@ -183,14 +162,8 @@ fn finish(mut p: Proc) {
 }
 
 fn spawn(heartbeat: Duration) -> Result<Proc> {
-    let node = node_binary().ok_or_else(|| {
-        anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)")
-    })?;
-    let script = std::env::temp_dir().join(format!(
-        "bitx-env-host-{}-{}.cjs",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let node = node_binary().ok_or_else(|| anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)"))?;
+    let script = std::env::temp_dir().join(format!("bitx-env-host-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, SCRIPT).context("writing the env host script")?;
     // (removed when the host ends - and when a signal ends bitx, as one always ends `start` and `watch`: each left
     // its script in the temp dir)
@@ -205,25 +178,14 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
     if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
-    cmd.env(
-        "BITX_ENV_HOST_HEARTBEAT_MS",
-        heartbeat.as_millis().to_string(),
-    );
-    cmd.arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string());
+    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     // (its own process group, stopped with bitx however bitx ends - what the env's code started too)
     crate::children::own_tree(&mut cmd);
-    let child = crate::diag::proc::spawn(&mut cmd)
-        .with_context(|| format!("starting {}", node.display()))?;
+    let child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
     crate::children::register_tree(&child);
     let tracked = crate::diag::proc::track(&cmd, child.id());
-    crate::progress::debug(&format!(
-        "env host: {} (pid {})",
-        node.display(),
-        child.id()
-    ));
+    crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
     Ok(start(child, script, tracked))
 }
 
@@ -239,22 +201,13 @@ fn start(mut child: Child, script: PathBuf, tracked: crate::diag::proc::Tracked)
             }
         }
     });
-    Proc {
-        child,
-        script,
-        stdin,
-        lines,
-        next_id: 0,
-        tracked,
-    }
+    Proc { child, script, stdin, lines, next_id: 0, tracked }
 }
 
 /// Where the Node processes bitx starts keep their compile cache (Node's `NODE_COMPILE_CACHE`): one dir per Node
 /// version and flags inside it, made by Node.
 pub fn node_compile_cache() -> PathBuf {
-    crate::platform::bitx_dir()
-        .join("cache")
-        .join("node-compile")
+    crate::platform::bitx_dir().join("cache").join("node-compile")
 }
 
 /// A Node process to start (`node`: its binary), with Node's compile cache on: the V8 code of the modules it loads
@@ -279,28 +232,14 @@ fn prune_compile_cache(dir: &std::path::Path) {
     let dir = dir.to_path_buf();
     ONCE.call_once(|| {
         let stamp = dir.join(".pruned");
-        let age = |p: &std::path::Path| {
-            std::fs::metadata(p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-        };
+        let age = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if age(&stamp).is_some_and(|a| a < DAY) || !dir.is_dir() {
             return;
         }
         std::thread::spawn(move || {
             let _ = std::fs::write(&stamp, "");
-            for version in std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            {
-                for entry in std::fs::read_dir(version.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                {
+            for version in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+                for entry in std::fs::read_dir(version.path()).into_iter().flatten().flatten() {
                     if age(&entry.path()).is_some_and(|a| a > 30 * DAY) {
                         let _ = std::fs::remove_file(entry.path());
                     }
@@ -319,9 +258,7 @@ fn prune_compile_cache(dir: &std::path::Path) {
 /// read, wherever they point. Their names, sorted.
 pub fn dangling_global_bit_links(root: &Path) -> Vec<String> {
     let nm = root.join("node_modules");
-    let Ok(rd) = std::fs::read_dir(nm.join("@teambit")) else {
-        return Vec::new();
-    };
+    let Ok(rd) = std::fs::read_dir(nm.join("@teambit")) else { return Vec::new() };
     let outside = |t: &Path| t.is_absolute() && !t.starts_with(&nm) && !t.starts_with(root);
     let mut out: Vec<String> = rd
         .flatten()
@@ -343,22 +280,13 @@ mod tests {
 
     /// a stand-in host (`sh -c <script>`) for `call`, silent for at most `idle`
     fn stand_in(script: &str, idle: Duration) -> EnvHost {
-        let path = std::env::temp_dir().join(format!(
-            "bitx-env-host-standin-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let path = std::env::temp_dir().join(format!("bitx-env-host-standin-{}", uuid::Uuid::new_v4().simple()));
         std::fs::write(&path, "").unwrap();
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let child = cmd.spawn().unwrap();
         let tracked = crate::diag::proc::track(&cmd, child.id());
-        EnvHost {
-            proc: Mutex::new(Some(start(child, path, tracked))),
-            idle: Some(idle),
-        }
+        EnvHost { proc: Mutex::new(Some(start(child, path, tracked))), idle: Some(idle) }
     }
 
     /// the stand-in's script file
@@ -372,10 +300,7 @@ mod tests {
         let host = stand_in("read line; exit 3", Duration::from_secs(30));
         let script = script_of(&host);
         assert!(script.exists());
-        let e = host
-            .call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/gone" }))
-            .unwrap_err()
-            .to_string();
+        let e = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/gone" })).unwrap_err().to_string();
         assert!(e.contains("exited"), "{e}");
         assert!(!script.exists(), "{}", script.display());
     }
@@ -388,18 +313,8 @@ mod tests {
         let pid = host.proc.lock().unwrap().as_ref().unwrap().child.id();
         let started = std::time::Instant::now();
         let e = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/stuck", "componentId": "acme.ui/button" })).unwrap_err().to_string();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(
-            e.contains("acme.envs/stuck")
-                && e.contains("env-compile")
-                && e.contains("acme.ui/button")
-                && e.contains("BITX_ENV_HOST_TIMEOUT"),
-            "{e}"
-        );
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(e.contains("acme.envs/stuck") && e.contains("env-compile") && e.contains("acme.ui/button") && e.contains("BITX_ENV_HOST_TIMEOUT"), "{e}");
         assert!(host.proc.lock().unwrap().is_none());
         // (killed and reaped: no such process anymore)
         assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0);
@@ -410,9 +325,7 @@ mod tests {
     fn a_long_request_that_shows_life_is_waited_for() {
         let script = r#"read line; for i in 1 2 3 4 5 6; do echo '{"alive":1}'; sleep 0.5; done; echo '{"id":1,"ok":true}'; read line"#;
         let host = stand_in(script, Duration::from_secs(1));
-        let r = host
-            .call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/slow" }))
-            .unwrap();
+        let r = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/slow" })).unwrap();
         assert_eq!(r["ok"], true);
     }
 
@@ -429,20 +342,9 @@ mod tests {
         // workspace that's gone (an install's own business, not a missing Bit install)
         std::os::unix::fs::symlink(global.join("harmony"), teambit.join("harmony")).unwrap();
         std::os::unix::fs::symlink(global.join("generator"), teambit.join("generator")).unwrap();
-        std::os::unix::fs::symlink(
-            base.join("home/.bvm/links/bit/node_modules/@teambit/cli"),
-            teambit.join("cli"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            root.join("node_modules/.pnpm/x/node_modules/@teambit/y"),
-            teambit.join("y"),
-        )
-        .unwrap();
-        assert_eq!(
-            dangling_global_bit_links(&root),
-            vec!["@teambit/cli".to_string(), "@teambit/generator".to_string()]
-        );
+        std::os::unix::fs::symlink(base.join("home/.bvm/links/bit/node_modules/@teambit/cli"), teambit.join("cli")).unwrap();
+        std::os::unix::fs::symlink(root.join("node_modules/.pnpm/x/node_modules/@teambit/y"), teambit.join("y")).unwrap();
+        assert_eq!(dangling_global_bit_links(&root), vec!["@teambit/cli".to_string(), "@teambit/generator".to_string()]);
         assert!(dangling_global_bit_links(&root.join("nothing-here")).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }

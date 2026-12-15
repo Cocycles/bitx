@@ -81,10 +81,7 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// The stand-in for legacy's core `component-generator` template (see the header): a generator env package in
@@ -117,9 +114,7 @@ fn with_component_generator(h: &Helper) {
 module.exports = GenEnv;
 "#,
     );
-    edit_workspace_jsonc(h, |v| {
-        v["teambit.generator/generator"] = json!({ "envs": [GEN_ENV] })
-    });
+    edit_workspace_jsonc(h, |v| v["teambit.generator/generator"] = json!({ "envs": [GEN_ENV] }));
 }
 
 /// `helper.command.create('component-generator', name, flags)`.
@@ -129,12 +124,7 @@ fn create(h: &Helper, name: &str, flags: &str) -> Run {
 
 fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array()
-        .into_iter()
-        .flatten()
-        .find(|f| f["title"] == title)
-        .map(|f| f["json"].clone())
-        .unwrap_or(Value::Null)
+    show.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or(Value::Null)
 }
 
 fn ws_with_generator() -> Helper {
@@ -150,26 +140,9 @@ fn outside_a_workspace_fails() {
     let h = Helper::new();
     let outside = h.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
-    let out = Command::new(bin())
-        .current_dir(&outside)
-        .args(["create", "aspect", "my-aspect"])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .output()
-        .unwrap();
-    assert!(
-        !out.status.success(),
-        "create outside a workspace succeeded"
-    );
-    assert!(
-        !outside.join("my-aspect").exists() && fs::read_dir(&outside).unwrap().next().is_none(),
-        "nothing is written outside a workspace"
-    );
+    let out = Command::new(bin()).current_dir(&outside).args(["create", "aspect", "my-aspect"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+    assert!(!out.status.success(), "create outside a workspace succeeded");
+    assert!(!outside.join("my-aspect").exists() && fs::read_dir(&outside).unwrap().next().is_none(), "nothing is written outside a workspace");
 }
 
 // ---------- the legacy core template ----------
@@ -178,13 +151,7 @@ fn outside_a_workspace_fails() {
 fn core_component_generator_template_is_registered() {
     let h = Helper::with_remote(REMOTE);
     let list = h.json("templates --show-all");
-    assert!(
-        list.as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "component-generator"),
-        "{list}"
-    );
+    assert!(list.as_array().unwrap().iter().any(|t| t["name"] == "component-generator"), "{list}");
     h.bit("create component-generator my-aspect");
     assert!(h.path("remote-scope/my-aspect/index.ts").is_file());
 }
@@ -211,11 +178,7 @@ fn namespace_creates_the_directories() {
 #[test]
 fn namespace_adds_the_component() {
     let h = namespaced();
-    assert!(
-        h.bitmap().get("another/level/ui/my-aspect").is_some(),
-        "{}",
-        h.bitmap()
-    );
+    assert!(h.bitmap().get("another/level/ui/my-aspect").is_some(), "{}", h.bitmap());
 }
 
 // ---------- when a component already exist on that dir ----------
@@ -239,10 +202,7 @@ fn invalid_name_leaves_nothing_behind() {
     let r = create(&h, "myAspect", "");
     assert!(!r.ok, "create myAspect succeeded:\n{}", r.out);
     assert!(!h.path("remote-scope/my-aspect").exists());
-    assert!(
-        !h.path("remote-scope/myAspect").exists(),
-        "the generated component was rolled back"
-    );
+    assert!(!h.path("remote-scope/myAspect").exists(), "the generated component was rolled back");
     assert!(h.bitmap().get("myAspect").is_none());
 }
 
@@ -321,10 +281,7 @@ fn scope_in_name_is_not_part_of_the_component_name() {
 #[test]
 fn scope_in_name_is_the_default_scope() {
     let h = scope_in_name();
-    assert_eq!(
-        h.bitmap()["hooks/my-hook"]["defaultScope"],
-        "my-org.my-scope"
-    );
+    assert_eq!(h.bitmap()["hooks/my-hook"]["defaultScope"], "my-org.my-scope");
 }
 
 // ---------- env inside the template vs the variants ----------
@@ -332,9 +289,7 @@ fn scope_in_name_is_the_default_scope() {
 #[test]
 fn variant_env_wins_over_the_template_env() {
     let h = ws_with_generator();
-    edit_workspace_jsonc(&h, |v| {
-        v["teambit.workspace/variants"] = json!({ "*": { "teambit.react/react": {} } })
-    });
+    edit_workspace_jsonc(&h, |v| v["teambit.workspace/variants"] = json!({ "*": { "teambit.react/react": {} } }));
     assert!(create(&h, "my-aspect", &format!("--scope {REMOTE}")).ok);
     assert_eq!(show_fragment(&h, "my-aspect", "env"), "teambit.react/react");
 }
@@ -343,10 +298,7 @@ fn variant_env_wins_over_the_template_env() {
 fn template_env_applies_without_a_variant() {
     let h = ws_with_generator();
     assert!(create(&h, "my-aspect", &format!("--scope {REMOTE}")).ok);
-    assert_eq!(
-        show_fragment(&h, "my-aspect", "env"),
-        "teambit.harmony/aspect"
-    );
+    assert_eq!(show_fragment(&h, "my-aspect", "env"), "teambit.harmony/aspect");
 }
 
 // ---------- from an inner dir ----------
@@ -358,21 +310,11 @@ fn create_from_an_inner_dir() {
     let out = Command::new(bin())
         .current_dir(h.path("inner-dir"))
         .args(["create", "component-generator", "my-aspect"])
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(h.bitmap().get("my-aspect").is_some());
 }
 
@@ -383,29 +325,12 @@ fn external_pm() -> (Helper, Value) {
     let ws = h.root.join("ext");
     fs::create_dir_all(&ws).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(bin())
-            .current_dir(&ws)
-            .args(args)
-            .env("HOME", h.root.join("home"))
-            .env("USERPROFILE", h.root.join("home"))
-            .env(
-                "LOCALAPPDATA",
-                h.root.join("home").join("AppData").join("Local"),
-            )
-            .env("CI", "1")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new(bin()).current_dir(&ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     };
     run(&["init", "--external-package-manager"]);
     run(&["create", "module", "simple"]);
-    let pkg: Value =
-        serde_json::from_str(&fs::read_to_string(ws.join("package.json")).unwrap()).unwrap();
+    let pkg: Value = serde_json::from_str(&fs::read_to_string(ws.join("package.json")).unwrap()).unwrap();
     (h, pkg)
 }
 
@@ -413,10 +338,7 @@ fn external_pm() -> (Helper, Value) {
 #[ignore = "needs: bit.cloud (the module template's env bitdev.node/node-env)"]
 fn external_pm_writes_component_dependencies_to_package_json() {
     let (_h, pkg) = external_pm();
-    assert!(
-        !pkg["dependencies"]["@bitdev/node.node-env"].is_null(),
-        "{pkg}"
-    );
+    assert!(!pkg["dependencies"]["@bitdev/node.node-env"].is_null(), "{pkg}");
 }
 
 #[test]
@@ -447,23 +369,8 @@ fn a_new_react_component_builds_in_a_new_workspace() {
     let ws = h.root.join("first-run");
     fs::create_dir_all(&ws).unwrap();
     let run = |args: &[&str]| -> String {
-        let out = Command::new(bin())
-            .current_dir(&ws)
-            .args(args)
-            .env("HOME", h.root.join("home"))
-            .env("USERPROFILE", h.root.join("home"))
-            .env(
-                "LOCALAPPDATA",
-                h.root.join("home").join("AppData").join("Local"),
-            )
-            .env("CI", "1")
-            .output()
-            .unwrap();
-        let text = strip_ansi(&format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        let out = Command::new(bin()).current_dir(&ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+        let text = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         assert!(out.status.success(), "bitx {args:?} failed:\n{text}");
         text
     };
@@ -471,17 +378,10 @@ fn a_new_react_component_builds_in_a_new_workspace() {
     run(&["create", "react", "ui/button"]);
     run(&["install"]);
     let version = |pkg: &str| -> String {
-        let pj: Value = serde_json::from_str(
-            &fs::read_to_string(ws.join("node_modules").join(pkg).join("package.json")).unwrap(),
-        )
-        .unwrap();
+        let pj: Value = serde_json::from_str(&fs::read_to_string(ws.join("node_modules").join(pkg).join("package.json")).unwrap()).unwrap();
         pj["version"].as_str().unwrap_or_default().to_string()
     };
-    assert_eq!(
-        version("react"),
-        version("react-dom"),
-        "react and react-dom at different versions"
-    );
+    assert_eq!(version("react"), version("react-dom"), "react and react-dom at different versions");
     let built = run(&["build"]);
     assert!(!built.contains("error TS"), "{built}");
 }

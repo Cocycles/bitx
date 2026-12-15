@@ -91,10 +91,7 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `addKeyVal(key, val)`.
@@ -131,8 +128,7 @@ fn policy_deps(h: &Helper) -> Value {
 }
 
 fn installed_version(h: &Helper, pkg: &str) -> String {
-    let v: Value =
-        serde_json::from_str(&h.read(&format!("node_modules/{pkg}/package.json"))).unwrap();
+    let v: Value = serde_json::from_str(&h.read(&format!("node_modules/{pkg}/package.json"))).unwrap();
     v["version"].as_str().unwrap_or_default().to_string()
 }
 
@@ -162,10 +158,7 @@ fn component_in_bitmap_and_policy_duplicate_issue() {
     let body = h.read("comp1/index.js");
     h.write("comp1/index.js", &format!("{body}\n"));
     let issues = all_issues(&h);
-    assert!(
-        issues.iter().any(|i| i == "DuplicateComponentAndPackage"),
-        "{issues:?}"
-    );
+    assert!(issues.iter().any(|i| i == "DuplicateComponentAndPackage"), "{issues:?}");
 }
 
 // ---------------------------------------------------------------- install with old envs in the workspace
@@ -208,10 +201,7 @@ const ANOTHER_INSTALL_REQUIRED: &str = "Bit was not able to install all dependen
 /// with the env set on every component by variant, node_modules removed. Returns the env id.
 fn old_env_ws() -> (Helper, String) {
     let h = Helper::with_remote(R);
-    h.write(
-        "env-add-dependencies/add-deps-env.extension.ts",
-        ENV_ADD_DEPS_EXT,
-    );
+    h.write("env-add-dependencies/add-deps-env.extension.ts", ENV_ADD_DEPS_EXT);
     h.write("env-add-dependencies/index.ts", ENV_ADD_DEPS_INDEX);
     h.bit("add env-add-dependencies");
     add_to_variant(&h, "env-add-dependencies", "teambit.envs/env", json!({}));
@@ -282,11 +272,7 @@ fn generator_envs_installed() {
     // legacy's CI routes @teambit packages to bit.cloud (.circleci/config.yml › set_bit_cloud_registry): offline
     // stand-ins from the case's registry instead (`common::standins`)
     h.serve_standins();
-    add_key_val(
-        &h,
-        "teambit.generator/generator",
-        json!({ "envs": ["teambit.react/react-env", "teambit.react/react"] }),
-    );
+    add_key_val(&h, "teambit.generator/generator", json!({ "envs": ["teambit.react/react-env", "teambit.react/react"] }));
     h.bit("install");
     assert!(h.path("node_modules/@teambit/react.react-env").exists());
 }
@@ -304,17 +290,9 @@ fn no_optional_skips_optional_deps() {
     reg.route_all(&h);
     h.keep(reg);
     h.bit("install @pnpm.e2e/pkg-with-good-optional --no-optional");
-    let dirs: Vec<String> = std::fs::read_dir(h.path("node_modules/.pnpm"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
+    let dirs: Vec<String> = std::fs::read_dir(h.path("node_modules/.pnpm")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     assert!(!dirs.iter().any(|d| d == "is-positive@1.0.0"), "{dirs:?}");
-    assert!(
-        dirs.iter()
-            .any(|d| d == "@pnpm.e2e+pkg-with-good-optional@1.0.0"),
-        "{dirs:?}"
-    );
+    assert!(dirs.iter().any(|d| d == "@pnpm.e2e+pkg-with-good-optional@1.0.0"), "{dirs:?}");
 }
 
 // ---------------------------------------------------------------- install --update
@@ -324,13 +302,7 @@ fn update_ws() -> Helper {
     let h = Helper::with_remote(R);
     set_dr(&h, "minimumReleaseAge", json!(0));
     let reg = h.npm_registry(&[]);
-    reg.publish_pnpm_e2e(
-        &h,
-        &[
-            "@pnpm.e2e/dep-of-pkg-with-1-dep",
-            "@pnpm.e2e/parent-of-pkg-with-1-dep",
-        ],
-    );
+    reg.publish_pnpm_e2e(&h, &["@pnpm.e2e/dep-of-pkg-with-1-dep", "@pnpm.e2e/parent-of-pkg-with-1-dep"]);
     reg.add_dist_tag("@pnpm.e2e/pkg-with-1-dep", "100.0.0", "latest");
     reg.add_dist_tag("@pnpm.e2e/dep-of-pkg-with-1-dep", "100.0.0", "latest");
     h.bit("install @pnpm.e2e/dep-of-pkg-with-1-dep @pnpm.e2e/parent-of-pkg-with-1-dep");
@@ -346,10 +318,7 @@ fn update_ws() -> Helper {
 #[ignore = "bitx missing: install --update (the registry-mock packages and dist-tags are the case's registry's: common::pnpm_e2e)"]
 fn update_direct_dependency_in_range() {
     let h = update_ws();
-    assert_eq!(
-        installed_version(&h, "@pnpm.e2e/dep-of-pkg-with-1-dep"),
-        "100.1.0"
-    );
+    assert_eq!(installed_version(&h, "@pnpm.e2e/dep-of-pkg-with-1-dep"), "100.1.0");
 }
 
 /// 'install --update' > 'using pnpm' > 'should update subdependency inside existing range'
@@ -357,9 +326,7 @@ fn update_direct_dependency_in_range() {
 #[ignore = "bitx missing: install --update (the registry-mock packages and dist-tags are the case's registry's: common::pnpm_e2e)"]
 fn update_subdependency_in_range() {
     let h = update_ws();
-    assert!(h
-        .path("node_modules/.pnpm/@pnpm.e2e+pkg-with-1-dep@100.1.0")
-        .exists());
+    assert!(h.path("node_modules/.pnpm/@pnpm.e2e+pkg-with-1-dep@100.1.0").exists());
 }
 
 // ---------------------------------------------------------------- install new dependencies
@@ -398,14 +365,7 @@ fn new_deps_caret_for_other_range() {
 #[test]
 fn new_deps_caret_by_default() {
     let h = new_deps_ws();
-    assert!(
-        policy_deps(&h)["is-negative"]
-            .as_str()
-            .unwrap()
-            .starts_with('^'),
-        "{}",
-        policy_deps(&h)
-    );
+    assert!(policy_deps(&h)["is-negative"].as_str().unwrap().starts_with('^'), "{}", policy_deps(&h));
 }
 
 /// 'install new dependencies' > 'should add prerelease version as exact version'
@@ -551,10 +511,7 @@ fn comments_line_comment_preserved() {
 fn comments_block_comments_preserved() {
     let (_h, after) = comments_ws();
     assert!(after.contains("/**"), "{after}");
-    assert!(
-        after.contains("main configuration for component dependency resolution"),
-        "{after}"
-    );
+    assert!(after.contains("main configuration for component dependency resolution"), "{after}");
 }
 
 /// 'comment preservation during install' > 'should have added the lodash dependency to policy'
@@ -568,10 +525,7 @@ fn comments_lodash_added() {
 #[test]
 fn comments_policy_entry_comment_preserved() {
     let (_h, after) = comments_ws();
-    assert!(
-        after.contains("// this dependency must stay pinned"),
-        "{after}"
-    );
+    assert!(after.contains("// this dependency must stay pinned"), "{after}");
 }
 
 // ---------------------------------------------------------------- repeat install with nothing changed
@@ -583,10 +537,7 @@ fn repeat_install_returns_early() {
     h.populate_in(R, 1);
     h.bit("install");
     let second = h.bit("install");
-    assert!(
-        second.to_lowercase().contains("already up to date"),
-        "{second}"
-    );
+    assert!(second.to_lowercase().contains("already up to date"), "{second}");
 }
 
 // ---------------------------------------------------------------- injected copy of a workspace env
@@ -612,11 +563,7 @@ fn injected_env_copy_recreated_install_succeeds() {
     let h = Helper::with_remote(R);
     set_dr(&h, "rootComponents", json!(true));
     set_ws(&h, "resolveEnvsFromRoots", json!(true));
-    add_key_val(
-        &h,
-        "teambit.workspace/workspace-config-files",
-        json!({ "enableWorkspaceConfigWrite": true }),
-    );
+    add_key_val(&h, "teambit.workspace/workspace-config-files", json!({ "enableWorkspaceConfigWrite": true }));
     // (bit.cloud's TypeScript compiler from the case's registry: an offline stand-in, `common::standins`)
     let reg = h.npm_registry_over_npm(&[]);
     reg.publish_standins(&h);
@@ -641,10 +588,7 @@ export default new MyEnv();
     );
     h.write("comp1/index.ts", "export const compName = 'my-env';");
     h.write("my-env/my-env.bit-env.ts", &env_code);
-    h.write(
-        "my-env/index.ts",
-        "export { MyEnv } from './my-env.bit-env';",
-    );
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';");
     h.write("my-env/config/tsconfig.json", INJECTED_ENV_TSCONFIG);
     h.bit("add comp1");
     h.bit("add my-env");

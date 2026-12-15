@@ -36,39 +36,18 @@ pub fn start(build: &str) {
     bit_pnpm::set_log_sink(|line| progress::log_file(line));
     let level = std::env::var("BITX_LOG").ok().or_else(|| {
         let args: Vec<String> = std::env::args().collect();
-        args.iter()
-            .position(|a| a == "--log")
-            .and_then(|i| args.get(i + 1).cloned())
-            .or_else(|| {
-                args.iter()
-                    .find_map(|a| a.strip_prefix("--log=").map(String::from))
-            })
+        args.iter().position(|a| a == "--log").and_then(|i| args.get(i + 1).cloned()).or_else(|| args.iter().find_map(|a| a.strip_prefix("--log=").map(String::from)))
     });
-    if level
-        .as_deref()
-        .is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "debug" | "trace" | "silly"))
-    {
+    if level.as_deref().is_some_and(|l| matches!(l.to_ascii_lowercase().as_str(), "debug" | "trace" | "silly")) {
         progress::set_debug(true);
     }
-    if let Some(ms) = std::env::var("BITX_HEARTBEAT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-    {
+    if let Some(ms) = std::env::var("BITX_HEARTBEAT_MS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0) {
         HEARTBEAT_MS.store(ms, Ordering::Relaxed);
     }
     let cwd = std::env::current_dir().ok();
     let ws = cwd.as_deref().and_then(workspace_root);
-    let version = if build.is_empty() {
-        crate::remote::CLIENT_VERSION.to_string()
-    } else {
-        format!("{}+{build}", crate::remote::CLIENT_VERSION)
-    };
-    let mut line = format!(
-        "bitx {version} {}/{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let version = if build.is_empty() { crate::remote::CLIENT_VERSION.to_string() } else { format!("{}+{build}", crate::remote::CLIENT_VERSION) };
+    let mut line = format!("bitx {version} {}/{}", std::env::consts::OS, std::env::consts::ARCH);
     if let Some(c) = &cwd {
         line.push_str(&format!(" cwd {}", c.display()));
     }
@@ -82,17 +61,12 @@ pub fn start(build: &str) {
 
 /// The nearest directory from `dir` up with a workspace.jsonc (stat calls only).
 fn workspace_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    dir.ancestors()
-        .find(|d| d.join("workspace.jsonc").is_file())
-        .map(|d| d.to_path_buf())
+    dir.ancestors().find(|d| d.join("workspace.jsonc").is_file()).map(|d| d.to_path_buf())
 }
 
 /// How long the command has run.
 pub fn uptime() -> Duration {
-    STARTED
-        .get()
-        .map(|t| t.elapsed())
-        .unwrap_or_else(progress::elapsed)
+    STARTED.get().map(|t| t.elapsed()).unwrap_or_else(progress::elapsed)
 }
 
 /// The command's last lines (once): its error's whole chain, the HTTP and process summaries, then
@@ -103,10 +77,7 @@ pub fn end(code: i32, error: Option<&anyhow::Error>) {
     }
     if let Some(e) = error {
         let chain: Vec<String> = e.chain().map(|c| c.to_string()).collect();
-        progress::log_file(&format!(
-            "error: {}",
-            chain.first().map(String::as_str).unwrap_or_default()
-        ));
+        progress::log_file(&format!("error: {}", chain.first().map(String::as_str).unwrap_or_default()));
         for cause in chain.iter().skip(1) {
             progress::log_file(&format!("  caused by: {cause}"));
         }
@@ -128,24 +99,10 @@ pub fn exit(code: i32) -> ! {
 
 /// A line for a panic: its message, where, and the backtrace (the panic hook's).
 pub fn panicked(info: &std::panic::PanicHookInfo) {
-    let msg = info
-        .payload()
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| info.payload().downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "(no message)".into());
-    let at = info
-        .location()
-        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-        .unwrap_or_else(|| "?".into());
-    let thread = std::thread::current()
-        .name()
-        .unwrap_or("unnamed")
-        .to_string();
-    progress::log_file(&format!(
-        "panic in thread '{thread}' at {at}: {msg}\n{}",
-        std::backtrace::Backtrace::force_capture()
-    ));
+    let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into());
+    let at = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "?".into());
+    let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+    progress::log_file(&format!("panic in thread '{thread}' at {at}: {msg}\n{}", std::backtrace::Backtrace::force_capture()));
     if thread == "main" {
         // (the process ends with 101 after the hook)
         ENDED.store(true, Ordering::SeqCst);
@@ -167,34 +124,16 @@ pub fn on_signal(name: &str) {
         return;
     }
     let mut buf = [0u8; 512];
-    let mut w = Buf {
-        buf: &mut buf,
-        len: 0,
-    };
+    let mut w = Buf { buf: &mut buf, len: 0 };
     let ms = uptime().as_millis();
-    let _ = std::fmt::Write::write_fmt(
-        &mut w,
-        format_args!(
-            "{ms:>8} ms [{}]  {name}: stopped after {}.{}s",
-            std::process::id(),
-            ms / 1000,
-            (ms % 1000) / 100
-        ),
-    );
+    let _ = std::fmt::Write::write_fmt(&mut w, format_args!("{ms:>8} ms [{}]  {name}: stopped after {}.{}s", std::process::id(), ms / 1000, (ms % 1000) / 100));
     let mut phase = [0u8; 160];
     let n = progress::try_current_phase(&mut phase);
     if n > 0 {
         w.push(b", phase: ");
         w.push(&phase[..n]);
     }
-    let _ = std::fmt::Write::write_fmt(
-        &mut w,
-        format_args!(
-            " (in flight: {} HTTP requests, {} processes)\n",
-            http::in_flight_count(),
-            proc::in_flight_count()
-        ),
-    );
+    let _ = std::fmt::Write::write_fmt(&mut w, format_args!(" (in flight: {} HTTP requests, {} processes)\n", http::in_flight_count(), proc::in_flight_count()));
     let len = w.len;
     unsafe {
         libc::write(fd, buf.as_ptr() as *const libc::c_void, len);
@@ -207,15 +146,8 @@ pub fn on_signal(name: &str) {
     if ENDED.load(Ordering::Relaxed) {
         return;
     }
-    let phase = progress::current_phase()
-        .map(|(p, _)| format!(", phase: {p}"))
-        .unwrap_or_default();
-    progress::log_file(&format!(
-        "{name}: stopped after {}{phase} (in flight: {} HTTP requests, {} processes)",
-        human(uptime()),
-        http::in_flight_count(),
-        proc::in_flight_count()
-    ));
+    let phase = progress::current_phase().map(|(p, _)| format!(", phase: {p}")).unwrap_or_default();
+    progress::log_file(&format!("{name}: stopped after {}{phase} (in flight: {} HTTP requests, {} processes)", human(uptime()), http::in_flight_count(), proc::in_flight_count()));
 }
 
 /// A fixed buffer `fmt::Write` writes into (truncating), for the signal handler.
@@ -246,27 +178,7 @@ impl std::fmt::Write for Buf<'_> {
 /// The commands that may run long (install, build, snap, tag, export, import, sign, ci, start's startup, test,
 /// compile, …): a heartbeat line every 30 s while they run. (`start` stops it once it serves: [`heartbeat_stop`].)
 pub fn long_running(command: &str) -> bool {
-    matches!(
-        command,
-        "install"
-            | "i"
-            | "build"
-            | "snap"
-            | "tag"
-            | "export"
-            | "import"
-            | "sign"
-            | "ci"
-            | "start"
-            | "test"
-            | "compile"
-            | "update"
-            | "checkout"
-            | "merge"
-            | "upgrade"
-            | "clone"
-            | "uninstall"
-    )
+    matches!(command, "install" | "i" | "build" | "snap" | "tag" | "export" | "import" | "sign" | "ci" | "start" | "test" | "compile" | "update" | "checkout" | "merge" | "upgrade" | "clone" | "uninstall")
 }
 
 /// Start the heartbeat: every 30 s a line with the current phase and how long it has lasted, the elapsed time, and
@@ -286,23 +198,21 @@ pub fn heartbeat_stop() {
 pub(crate) fn watch() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("bitx-diag-watch".into())
-            .spawn(|| {
-                let mut last_beat = Instant::now();
-                loop {
-                    let every = Duration::from_millis(HEARTBEAT_MS.load(Ordering::Relaxed));
-                    std::thread::sleep(every.min(Duration::from_secs(5)));
-                    if ENDED.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    proc::report_slow();
-                    if HEARTBEAT.load(Ordering::Relaxed) && last_beat.elapsed() >= every {
-                        last_beat = Instant::now();
-                        progress::log_file(&heartbeat_line());
-                    }
+        let _ = std::thread::Builder::new().name("bitx-diag-watch".into()).spawn(|| {
+            let mut last_beat = Instant::now();
+            loop {
+                let every = Duration::from_millis(HEARTBEAT_MS.load(Ordering::Relaxed));
+                std::thread::sleep(every.min(Duration::from_secs(5)));
+                if ENDED.load(Ordering::Relaxed) {
+                    return;
                 }
-            });
+                proc::report_slow();
+                if HEARTBEAT.load(Ordering::Relaxed) && last_beat.elapsed() >= every {
+                    last_beat = Instant::now();
+                    progress::log_file(&heartbeat_line());
+                }
+            }
+        });
     });
 }
 
@@ -316,31 +226,13 @@ pub fn heartbeat_line() -> String {
     }
     let reqs = http::in_flight();
     if !reqs.is_empty() {
-        let shown: Vec<String> = reqs
-            .iter()
-            .take(5)
-            .map(|(what, d)| format!("{what} {}", human(*d)))
-            .collect();
-        line.push_str(&format!(
-            "; HTTP in flight {} ({}{})",
-            reqs.len(),
-            shown.join(", "),
-            if reqs.len() > 5 { ", …" } else { "" }
-        ));
+        let shown: Vec<String> = reqs.iter().take(5).map(|(what, d)| format!("{what} {}", human(*d))).collect();
+        line.push_str(&format!("; HTTP in flight {} ({}{})", reqs.len(), shown.join(", "), if reqs.len() > 5 { ", …" } else { "" }));
     }
     let procs = proc::in_flight();
     if !procs.is_empty() {
-        let shown: Vec<String> = procs
-            .iter()
-            .take(5)
-            .map(|(what, pid, d)| format!("{what} {} pid {pid}", human(*d)))
-            .collect();
-        line.push_str(&format!(
-            "; processes {} ({}{})",
-            procs.len(),
-            shown.join(", "),
-            if procs.len() > 5 { ", …" } else { "" }
-        ));
+        let shown: Vec<String> = procs.iter().take(5).map(|(what, pid, d)| format!("{what} {} pid {pid}", human(*d))).collect();
+        line.push_str(&format!("; processes {} ({}{})", procs.len(), shown.join(", "), if procs.len() > 5 { ", …" } else { "" }));
     }
     line
 }
@@ -397,9 +289,6 @@ mod tests {
     fn the_heartbeat_says_the_phase() {
         progress::mark("fetching packages");
         let line = heartbeat_line();
-        assert!(
-            line.starts_with("heartbeat: ") && line.contains("phase \"fetching packages\" for"),
-            "{line}"
-        );
+        assert!(line.starts_with("heartbeat: ") && line.contains("phase \"fetching packages\" for"), "{line}");
     }
 }

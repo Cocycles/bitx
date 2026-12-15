@@ -20,32 +20,14 @@ use std::process::Command;
 const EMPTY_ENV: &str = "teambit.harmony/empty-env";
 
 fn publish_packages(h: &Helper, reg: &NpmRegistry) {
-    reg.publish(
-        h,
-        &Package::new("@ci/babel-types", "1.0.0").file("index.js", "module.exports = {};\n"),
-    );
-    reg.publish(
-        h,
-        &Package::new("@ci/babel-types", "1.1.0").file(
-            "index.js",
-            "module.exports = { getAssignmentIdentifiers: () => 'assignment identifiers' };\n",
-        ),
-    );
-    reg.publish(
-        h,
-        &Package::new("@ci/babel-types", "2.0.0").file(
-            "index.js",
-            "module.exports = { getAssignmentIdentifiers: () => 'v2' };\n",
-        ),
-    );
+    reg.publish(h, &Package::new("@ci/babel-types", "1.0.0").file("index.js", "module.exports = {};\n"));
+    reg.publish(h, &Package::new("@ci/babel-types", "1.1.0").file("index.js", "module.exports = { getAssignmentIdentifiers: () => 'assignment identifiers' };\n"));
+    reg.publish(h, &Package::new("@ci/babel-types", "2.0.0").file("index.js", "module.exports = { getAssignmentIdentifiers: () => 'v2' };\n"));
     reg.publish(
         h,
         &Package::new("@ci/babel-core", "1.0.0")
             .manifest(json!({ "dependencies": { "@ci/babel-types": "^1.0.0" } }))
-            .file(
-                "index.js",
-                "exports.types = require('@ci/babel-types');\nexports.version = '1.0.0';\n",
-            ),
+            .file("index.js", "exports.types = require('@ci/babel-types');\nexports.version = '1.0.0';\n"),
     );
     reg.publish(
         h,
@@ -59,12 +41,7 @@ fn publish_packages(h: &Helper, reg: &NpmRegistry) {
             .manifest(json!({ "dependencies": { "@ci/babel-core": "1.0.0", "@ci/class-plugin": "^1.0.0" } }))
             .file("index.js", "module.exports = { plugin: require('@ci/class-plugin') };\n"),
     );
-    reg.publish(
-        h,
-        &Package::new("@ci/pin", "1.0.0")
-            .manifest(json!({ "dependencies": { "@ci/babel-types": "1.0.0" } }))
-            .file("index.js", "module.exports = require('@ci/babel-types');\n"),
-    );
+    reg.publish(h, &Package::new("@ci/pin", "1.0.0").manifest(json!({ "dependencies": { "@ci/babel-types": "1.0.0" } })).file("index.js", "module.exports = require('@ci/babel-types');\n"));
 }
 
 /// A plain-JS env whose compiler runs the preset's plugin on each .js file, as an env's Babel compiler runs its config's
@@ -106,10 +83,7 @@ fn an_env_s_old_core_gets_the_newest_types_its_range_allows_and_its_plugin_compi
     // (no `"type": "module"` package.json: the env and the component are CommonJS)
     h.remove("package.json");
     h.write("plugin-env/plugin-env.bit-env.js", ENV_JS);
-    h.write(
-        "plugin-env/index.js",
-        "module.exports = require('./plugin-env.bit-env');\n",
-    );
+    h.write("plugin-env/index.js", "module.exports = require('./plugin-env.bit-env');\n");
     h.bit("add plugin-env");
     h.bit(&format!("envs set plugin-env {EMPTY_ENV}"));
     h.write("comp1/index.js", "module.exports = 1;\n");
@@ -122,25 +96,15 @@ fn an_env_s_old_core_gets_the_newest_types_its_range_allows_and_its_plugin_compi
             h.bit("install");
         }
         // the old core's own @ci/babel-types, as pnpm links it: the newest 1.x
-        let types = h.path(
-            "node_modules/.pnpm/@ci+babel-core@1.0.0/node_modules/@ci/babel-types/package.json",
-        );
-        let pj: Value = serde_json::from_str(
-            &std::fs::read_to_string(&types).unwrap_or_else(|e| panic!("{}: {e}", types.display())),
-        )
-        .unwrap();
+        let types = h.path("node_modules/.pnpm/@ci+babel-core@1.0.0/node_modules/@ci/babel-types/package.json");
+        let pj: Value = serde_json::from_str(&std::fs::read_to_string(&types).unwrap_or_else(|e| panic!("{}: {e}", types.display()))).unwrap();
         assert_eq!(pj["version"], "1.1.0", "fresh: {fresh}");
         // (and @ci/pin keeps the version it pins)
-        let pinned =
-            h.path("node_modules/.pnpm/@ci+pin@1.0.0/node_modules/@ci/babel-types/package.json");
+        let pinned = h.path("node_modules/.pnpm/@ci+pin@1.0.0/node_modules/@ci/babel-types/package.json");
         let pj: Value = serde_json::from_str(&std::fs::read_to_string(&pinned).unwrap()).unwrap();
         assert_eq!(pj["version"], "1.0.0", "fresh: {fresh}");
         let out = h.bit("compile");
         assert!(!out.contains("not a function"), "{out}");
-        assert_eq!(
-            h.read("node_modules/@my-scope/comp1/dist/index.js"),
-            "module.exports = 1;\n// assignment identifiers\n",
-            "{out}"
-        );
+        assert_eq!(h.read("node_modules/@my-scope/comp1/dist/index.js"), "module.exports = 1;\n// assignment identifiers\n", "{out}");
     }
 }

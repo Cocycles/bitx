@@ -6,8 +6,8 @@
 //! Sources, in order: a workspace env component's env.jsonc, an installed env package's env.jsonc,
 //! Bit's core envs (embedded below).
 
-use crate::platform::Canonical;
 use std::path::Path;
+use crate::platform::Canonical;
 
 use serde_json::Value;
 
@@ -33,13 +33,7 @@ pub struct PolicyEntry {
 }
 
 impl PolicyEntry {
-    pub(crate) fn new(
-        name: &str,
-        version: &str,
-        lifecycle: &str,
-        force: bool,
-        source: &str,
-    ) -> Self {
+    pub(crate) fn new(name: &str, version: &str, lifecycle: &str, force: bool, source: &str) -> Self {
         Self {
             name: name.into(),
             version: version.into(),
@@ -70,9 +64,7 @@ impl PolicyEntry {
         m.insert("dependencyId".into(), self.name.clone().into());
         m.insert(
             "value".into(),
-            self.value.clone().unwrap_or_else(
-                || serde_json::json!({ "version": self.version, "resolveFromEnv": false }),
-            ),
+            self.value.clone().unwrap_or_else(|| serde_json::json!({ "version": self.version, "resolveFromEnv": false })),
         );
         m.insert("lifecycleType".into(), self.lifecycle.clone().into());
         serde_json::Value::Object(m)
@@ -105,19 +97,9 @@ pub fn parse_env_jsonc(src: &str) -> Option<Value> {
 /// Policy applied to components that use the env.
 pub fn component_policy(config: &Value) -> Vec<PolicyEntry> {
     let mut legacy = Vec::new();
-    for (key, lifecycle) in [
-        ("dependencies", "runtime"),
-        ("devDependencies", "dev"),
-        ("peerDependencies", "peer"),
-    ] {
+    for (key, lifecycle) in [("dependencies", "runtime"), ("devDependencies", "dev"), ("peerDependencies", "peer")] {
         for (name, ver) in config[key].as_object().into_iter().flatten() {
-            let mut p = PolicyEntry::new(
-                name,
-                ver.as_str().unwrap_or_default(),
-                lifecycle,
-                true,
-                "env",
-            );
+            let mut p = PolicyEntry::new(name, ver.as_str().unwrap_or_default(), lifecycle, true, "env");
             p.hidden = Some(false);
             p.force_first = true;
             legacy.push(p);
@@ -126,13 +108,7 @@ pub fn component_policy(config: &Value) -> Vec<PolicyEntry> {
     let mut newer = Vec::new();
     for e in config["peers"].as_array().into_iter().flatten() {
         if let (Some(name), Some(range)) = (e["name"].as_str(), e["supportedRange"].as_str()) {
-            let mut p = PolicyEntry::new(
-                name,
-                range,
-                "peer",
-                e["force"].as_bool().unwrap_or(false),
-                "env",
-            );
+            let mut p = PolicyEntry::new(name, range, "peer", e["force"].as_bool().unwrap_or(false), "env");
             p.optional = Some(e["optional"].as_bool().unwrap_or(false));
             p.value = Some(entry_value(e, range));
             newer.push(p);
@@ -141,13 +117,7 @@ pub fn component_policy(config: &Value) -> Vec<PolicyEntry> {
     for (key, lifecycle) in [("dev", "dev"), ("runtime", "runtime")] {
         for e in config[key].as_array().into_iter().flatten() {
             if let (Some(name), Some(ver)) = (e["name"].as_str(), e["version"].as_str()) {
-                let mut p = PolicyEntry::new(
-                    name,
-                    ver,
-                    lifecycle,
-                    e["force"].as_bool().unwrap_or(false),
-                    "env",
-                );
+                let mut p = PolicyEntry::new(name, ver, lifecycle, e["force"].as_bool().unwrap_or(false), "env");
                 p.optional = Some(e["optional"].as_bool().unwrap_or(false));
                 p.hidden = e["hidden"].as_bool();
                 p.value = Some(entry_value(e, ver));
@@ -198,8 +168,7 @@ pub fn env_jsonc_policy(dir: &Path) -> Option<Value> {
 
 /// The version `dir`'s package.json pins `pkg` to (dependencies, then peer and dev dependencies): an exact version only.
 pub fn pinned_dependency(dir: &Path, pkg: &str) -> Option<String> {
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+    let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
     ["dependencies", "peerDependencies", "devDependencies"]
         .iter()
         .find_map(|k| manifest[*k][pkg].as_str())
@@ -221,10 +190,7 @@ pub fn env_jsonc_patterns(dir: &Path) -> Option<Vec<String>> {
 
 /// Dev patterns declared in an env.jsonc (with what it `extends`), by name as it declares them.
 pub fn env_jsonc_named_patterns(dir: &Path) -> Option<serde_json::Map<String, Value>> {
-    resolved_env_jsonc(dir)?["patterns"]
-        .as_object()
-        .filter(|p| !p.is_empty())
-        .cloned()
+    resolved_env_jsonc(dir)?["patterns"].as_object().filter(|p| !p.is_empty()).cloned()
 }
 
 /// The env.jsonc at `dir`, merged with the env it `extends` (recursively), like legacy's
@@ -236,10 +202,7 @@ pub fn resolved_env_jsonc(dir: &Path) -> Option<Value> {
 
 /// [`resolved_env_jsonc`] of an env package that isn't installed (in the package store, before an install): a parent it
 /// `extends` found by `resolve` (the env package's directory, the parent's package name), where node_modules has none.
-pub fn resolved_env_jsonc_with(
-    dir: &Path,
-    resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>,
-) -> Option<Value> {
+pub fn resolved_env_jsonc_with(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>) -> Option<Value> {
     resolved_env_jsonc_full(dir, resolve).map(|(v, _)| v)
 }
 
@@ -249,35 +212,26 @@ pub fn workspace_env_jsonc(dir: &Path) -> Option<(Value, bool)> {
     resolved_env_jsonc_full(dir, &|from: &Path, pkg: &str| package_dir_from(from, pkg))
 }
 
-fn resolved_env_jsonc_full(
-    dir: &Path,
-    resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>,
-) -> Option<(Value, bool)> {
+fn resolved_env_jsonc_full(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>) -> Option<(Value, bool)> {
     let src = std::fs::read_to_string(dir.join("env.jsonc")).ok()?;
     let mut v = parse_env_jsonc(&src)?;
     let mut from = dir.canonical().unwrap_or_else(|_| dir.to_path_buf());
     for _ in 0..8 {
-        let Some(parent_ref) = v["extends"].as_str().map(String::from) else {
-            break;
-        };
+        let Some(parent_ref) = v["extends"].as_str().map(String::from) else { break };
         let parent = if is_core_env(&parent_ref) {
             Some((serde_json::json!({}), from.clone()))
         } else {
             let pkg = if parent_ref.starts_with('@') {
                 parent_ref.split('@').take(2).collect::<Vec<_>>().join("@")
             } else {
-                crate::deps::detect::component_package_name(
-                    &crate::models::ComponentId::parse_scoped(&parent_ref).0,
-                )
+                crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(&parent_ref).0)
             };
             resolve(&from, &pkg).and_then(|d| {
                 let src = std::fs::read_to_string(d.join("env.jsonc")).ok()?;
                 Some((parse_env_jsonc(&src)?, d))
             })
         };
-        let Some((parent, parent_dir)) = parent else {
-            return Some((v, false));
-        };
+        let Some((parent, parent_dir)) = parent else { return Some((v, false)) };
         v = merge_env_jsonc(&parent, &v);
         from = parent_dir;
     }
@@ -290,8 +244,7 @@ fn resolved_env_jsonc_full(
 fn merge_env_jsonc(parent: &Value, child: &Value) -> Value {
     let mut policy = serde_json::Map::new();
     for key in ["peers", "dev", "runtime"] {
-        let child_entries: Vec<Value> =
-            child["policy"][key].as_array().cloned().unwrap_or_default();
+        let child_entries: Vec<Value> = child["policy"][key].as_array().cloned().unwrap_or_default();
         let mut entries: Vec<Value> = parent["policy"][key]
             .as_array()
             .cloned()
@@ -353,11 +306,7 @@ pub const BITX_ENVS_SCOPE: &str = "cocycles.envs";
 
 /// Whether `id` is one of bitx's built-in envs (`cocycles.envs/python`): built in, never loaded as a package.
 pub fn is_bitx_env(id: &str) -> bool {
-    id.split('@')
-        .next()
-        .unwrap_or(id)
-        .strip_prefix(BITX_ENVS_SCOPE)
-        .is_some_and(|r| r.starts_with('/'))
+    id.split('@').next().unwrap_or(id).strip_prefix(BITX_ENVS_SCOPE).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Core envs' `getDependencies()`, from the Bit source this release mirrors.
@@ -414,40 +363,13 @@ mod tests {
             "dev": [{ "name": "@types/x", "version": "1.0.0" }],
             "devDependencies": { "@types/node": "20" }
         });
-        let key = |p: &PolicyEntry| {
-            (
-                p.name.clone(),
-                p.version.clone(),
-                p.lifecycle.clone(),
-                p.force,
-                p.source.clone(),
-            )
-        };
+        let key = |p: &PolicyEntry| (p.name.clone(), p.version.clone(), p.lifecycle.clone(), p.force, p.source.clone());
         let users: Vec<_> = component_policy(&cfg).iter().map(key).collect();
-        assert!(users.contains(&key(&PolicyEntry::new(
-            "react",
-            "^18.3.0 || ^19.2.0",
-            "peer",
-            false,
-            "env"
-        ))));
-        assert!(users.contains(&key(&PolicyEntry::new(
-            "@types/x", "1.0.0", "dev", false, "env"
-        ))));
-        assert!(users.contains(&key(&PolicyEntry::new(
-            "@types/node",
-            "20",
-            "dev",
-            true,
-            "env"
-        ))));
+        assert!(users.contains(&key(&PolicyEntry::new("react", "^18.3.0 || ^19.2.0", "peer", false, "env"))));
+        assert!(users.contains(&key(&PolicyEntry::new("@types/x", "1.0.0", "dev", false, "env"))));
+        assert!(users.contains(&key(&PolicyEntry::new("@types/node", "20", "dev", true, "env"))));
         let own: Vec<_> = self_policy(&cfg).iter().map(key).collect();
-        assert_eq!(
-            own,
-            vec![key(&PolicyEntry::new(
-                "react", "~19.2.0", "runtime", true, "env-own"
-            ))]
-        );
+        assert_eq!(own, vec![key(&PolicyEntry::new("react", "~19.2.0", "runtime", true, "env-own"))]);
     }
 
     /// A policy entry's keys as legacy creates them: an env's object-form maps give `{ source, force, hidden }`,
@@ -455,38 +377,10 @@ mod tests {
     #[test]
     fn policy_entry_keys_follow_how_the_entry_was_made() {
         let cfg = serde_json::json!({ "dependencies": { "react": "-" }, "runtime": [{ "name": "lodash", "version": "4.17.21", "hidden": true }] });
-        let keys = |p: &PolicyEntry| {
-            p.to_recorded()
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let keys = |p: &PolicyEntry| p.to_recorded().as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         let policy = component_policy(&cfg);
-        assert_eq!(
-            keys(&policy[0]),
-            [
-                "source",
-                "force",
-                "hidden",
-                "dependencyId",
-                "value",
-                "lifecycleType"
-            ]
-        );
-        assert_eq!(
-            keys(&policy[1]),
-            [
-                "source",
-                "hidden",
-                "force",
-                "optional",
-                "dependencyId",
-                "value",
-                "lifecycleType"
-            ]
-        );
+        assert_eq!(keys(&policy[0]), ["source", "force", "hidden", "dependencyId", "value", "lifecycleType"]);
+        assert_eq!(keys(&policy[1]), ["source", "hidden", "force", "optional", "dependencyId", "value", "lifecycleType"]);
     }
 
     /// An env's own peers: a peer listed twice counts where it's first (VariantPolicy's uniqEntries), and its merged
@@ -503,9 +397,6 @@ mod tests {
         let own = self_policy(&cfg);
         let names = |v: &[PolicyEntry]| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(&own), ["react", "react-dom", "vite", "graphql"]);
-        assert_eq!(
-            names(&recorded_self_policy(&own)),
-            ["graphql", "vite", "react-dom", "react"]
-        );
+        assert_eq!(names(&recorded_self_policy(&own)), ["graphql", "vite", "react-dom", "react"]);
     }
 }

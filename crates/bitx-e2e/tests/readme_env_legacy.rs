@@ -22,27 +22,16 @@ fn docs_file(h: &Helper, id: &str) -> String {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| {
-            f["json"]
-                .as_array()
-                .and_then(|a| a.iter().find(|e| e["id"] == DEV_FILES))
-                .cloned()
-        })
+        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DEV_FILES)).cloned())
         .unwrap_or_else(|| panic!("no {DEV_FILES} in show {id}: {show}"));
-    entry["data"]["devFiles"]["teambit.docs/docs"][0]
-        .as_str()
-        .unwrap_or_else(|| panic!("no docs dev-file: {entry}"))
-        .to_string()
+    entry["data"]["devFiles"]["teambit.docs/docs"][0].as_str().unwrap_or_else(|| panic!("no docs dev-file: {entry}")).to_string()
 }
 
 /// `populateComponents(1)` + an empty `comp1/comp1.docs.mdx` + `envs set comp1 teambit.mdx/readme` + tag.
 fn readme_env() -> Helper {
     let h = Helper::with_remote(R);
     h.populate_in(R, 1);
-    h.write(
-        "app.js",
-        "const comp1 = require('./comp1');\nconsole.log(comp1())",
-    );
+    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
     h.write("comp1/comp1.docs.mdx", "");
     h.bit("envs set comp1 teambit.mdx/readme");
     h.bit("tag");

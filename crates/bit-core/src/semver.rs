@@ -25,12 +25,7 @@ impl Semver {
         if it.next().is_some() {
             return None;
         }
-        Some(Self {
-            major,
-            minor,
-            patch,
-            pre,
-        })
+        Some(Self { major, minor, patch, pre })
     }
 
     /// The next version for a release type, like node-semver's `inc(release, identifier)` (what legacy
@@ -102,8 +97,7 @@ impl Semver {
             }
         }
         if let Some(id) = pre_id {
-            let on_it =
-                self.pre[0] == id && self.pre.get(1).is_some_and(|p| p.parse::<u64>().is_ok());
+            let on_it = self.pre[0] == id && self.pre.get(1).is_some_and(|p| p.parse::<u64>().is_ok());
             if !on_it {
                 self.pre = vec![id.to_string(), "0".into()];
             }
@@ -164,9 +158,7 @@ mod tests {
         let a = Semver::parse("1.0.0-beta.2").unwrap();
         let b = Semver::parse("1.0.0").unwrap();
         assert!(a < b);
-        let inc = |v: &str, r: &str, id: Option<&str>| {
-            Semver::parse(v).unwrap().inc(r, id).unwrap().to_string()
-        };
+        let inc = |v: &str, r: &str, id: Option<&str>| Semver::parse(v).unwrap().inc(r, id).unwrap().to_string();
         assert_eq!(inc("1.0.0", "patch", None), "1.0.1");
         assert_eq!(inc("1.0.0-beta.2", "patch", None), "1.0.0");
         assert_eq!(inc("1.0.0", "minor", None), "1.1.0");
@@ -190,9 +182,7 @@ mod tests {
 fn valid_pre_id(id: &str) -> bool {
     !id.is_empty()
         && id.split('.').all(|p| {
-            !p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !(p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !(p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
         })
 }
 
@@ -203,12 +193,7 @@ mod pre_id_tests {
     #[test]
     fn invalid_pre_release_identifiers_give_no_version() {
         let v = Semver::parse("0.0.1").unwrap();
-        assert_eq!(
-            v.inc("prerelease", Some("dev"))
-                .map(|v| v.to_string())
-                .as_deref(),
-            Some("0.0.2-dev.0")
-        );
+        assert_eq!(v.inc("prerelease", Some("dev")).map(|v| v.to_string()).as_deref(), Some("0.0.2-dev.0"));
         assert!(v.inc("prerelease", Some("h?h")).is_none());
         assert!(v.inc("prerelease", Some("a..b")).is_none());
         assert!(v.inc("prerelease", Some("01")).is_none());

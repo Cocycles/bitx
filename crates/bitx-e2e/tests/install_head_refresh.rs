@@ -27,16 +27,11 @@ fn exported() -> Helper {
 /// The head refresh's fetch lines in a `--log` run: (ids asked, objects answered) per request.
 fn fetches(out: &str, scope: &str) -> Vec<(usize, usize)> {
     out.lines()
-        .filter(|l| {
-            l.starts_with(&format!("fetch {scope} ")) || l.starts_with(&format!("fetch {scope}:"))
-        })
+        .filter(|l| l.starts_with(&format!("fetch {scope} ")) || l.starts_with(&format!("fetch {scope}:")))
         .filter_map(|l| {
             let tail = l.rsplit_once(": ")?.1;
             let (ids, objs) = tail.split_once(" ids → ")?;
-            Some((
-                ids.trim().parse().ok()?,
-                objs.trim_end_matches(" objects").trim().parse().ok()?,
-            ))
+            Some((ids.trim().parse().ok()?, objs.trim_end_matches(" objects").trim().parse().ok()?))
         })
         .collect()
 }
@@ -48,10 +43,7 @@ fn a_no_op_install_fetches_no_objects() {
     let out = h.run("install --skip-compile --log").out;
     let f = fetches(&out, R);
     assert_eq!(f, vec![(2, 0)], "{out}");
-    assert!(
-        out.contains("head refresh: 2 components in 1 requests, 0 moved, 0 failed"),
-        "{out}"
-    );
+    assert!(out.contains("head refresh: 2 components in 1 requests, 0 moved, 0 failed"), "{out}");
 }
 
 /// A new version exported elsewhere: only that component comes back (its Component, head Version, files and
@@ -62,10 +54,7 @@ fn only_the_moved_component_comes_back() {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 -x"));
     let dir = b.bitmap()["comp1"]["rootDir"].as_str().unwrap().to_string();
-    b.write(
-        &format!("{dir}/index.js"),
-        "module.exports = () => 'comp1 v2';",
-    );
+    b.write(&format!("{dir}/index.js"), "module.exports = () => 'comp1 v2';");
     b.bit("tag -m second");
     b.bit("export");
     let out = h.run("install --skip-compile --log").out;
@@ -73,14 +62,8 @@ fn only_the_moved_component_comes_back() {
     assert_eq!(f.len(), 1, "{out}");
     assert_eq!(f[0].0, 2, "{out}");
     assert!(f[0].1 > 0, "{out}");
-    assert!(
-        out.contains("head refresh: 2 components in 1 requests, 1 moved, 0 failed"),
-        "{out}"
-    );
-    assert_eq!(
-        h.status()["outdatedComponents"],
-        json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }])
-    );
+    assert!(out.contains("head refresh: 2 components in 1 requests, 1 moved, 0 failed"), "{out}");
+    assert_eq!(h.status()["outdatedComponents"], json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }]));
     // (and the next install asks again, for nothing)
     let out = h.run("install --skip-compile --log").out;
     assert_eq!(fetches(&out, R), vec![(2, 0)], "{out}");
@@ -93,27 +76,10 @@ fn an_unreachable_remote_does_not_stall_install() {
     let h = exported();
     h.connect_url(R, "http://10.255.255.1:9");
     let t = Instant::now();
-    let out = h
-        .run_with(
-            "install --skip-compile --log",
-            &[("BITX_REMOTE_CONNECT_TIMEOUT", "2")],
-        )
-        .out;
-    assert!(
-        t.elapsed() < Duration::from_secs(30),
-        "install took {:?}\n{out}",
-        t.elapsed()
-    );
-    assert_eq!(
-        out.matches("couldn't fetch the workspace's components from their remotes")
-            .count(),
-        1,
-        "{out}"
-    );
-    assert!(
-        out.contains("1 requests") && out.contains("unreachable"),
-        "{out}"
-    );
+    let out = h.run_with("install --skip-compile --log", &[("BITX_REMOTE_CONNECT_TIMEOUT", "2")]).out;
+    assert!(t.elapsed() < Duration::from_secs(30), "install took {:?}\n{out}", t.elapsed());
+    assert_eq!(out.matches("couldn't fetch the workspace's components from their remotes").count(), 1, "{out}");
+    assert!(out.contains("1 requests") && out.contains("unreachable"), "{out}");
 }
 
 /// One scope denying access (a scope server requiring a token this workspace doesn't have): said, and the other
@@ -130,10 +96,7 @@ fn one_denied_scope_does_not_fail_the_refresh() {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 -x"));
     let dir = b.bitmap()["comp1"]["rootDir"].as_str().unwrap().to_string();
-    b.write(
-        &format!("{dir}/index.js"),
-        "module.exports = () => 'comp1 v2';",
-    );
+    b.write(&format!("{dir}/index.js"), "module.exports = () => 'comp1 v2';");
     b.bit("tag -m second");
     b.bit("export");
     // R2 now behind a token
@@ -141,15 +104,9 @@ fn one_denied_scope_does_not_fail_the_refresh() {
     h.connect_url(R2, &server.url);
     h.keep(server);
     let out = h.run("install --skip-compile --log").out;
-    assert!(
-        out.contains("couldn't fetch the workspace's components from their remotes"),
-        "{out}"
-    );
+    assert!(out.contains("couldn't fetch the workspace's components from their remotes"), "{out}");
     assert!(out.contains(R2), "{out}");
-    assert_eq!(
-        h.status()["outdatedComponents"],
-        json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }])
-    );
+    assert_eq!(h.status()["outdatedComponents"], json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }]));
 }
 
 /// One host that can't be connected to drops only its own requests: another remote's moved head still comes.
@@ -164,37 +121,17 @@ fn an_unreachable_host_does_not_stop_the_other_remotes() {
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 -x"));
     let dir = b.bitmap()["comp1"]["rootDir"].as_str().unwrap().to_string();
-    b.write(
-        &format!("{dir}/index.js"),
-        "module.exports = () => 'comp1 v2';",
-    );
+    b.write(&format!("{dir}/index.js"), "module.exports = () => 'comp1 v2';");
     b.bit("tag -m second");
     b.bit("export");
     // R2 blackholed
     h.connect_url(R2, "http://10.255.255.1:9");
     let t = Instant::now();
-    let out = h
-        .run_with(
-            "install --skip-compile --log",
-            &[("BITX_REMOTE_CONNECT_TIMEOUT", "2")],
-        )
-        .out;
-    assert!(
-        t.elapsed() < Duration::from_secs(30),
-        "install took {:?}\n{out}",
-        t.elapsed()
-    );
-    assert_eq!(
-        out.matches("couldn't fetch the workspace's components from their remotes")
-            .count(),
-        1,
-        "{out}"
-    );
+    let out = h.run_with("install --skip-compile --log", &[("BITX_REMOTE_CONNECT_TIMEOUT", "2")]).out;
+    assert!(t.elapsed() < Duration::from_secs(30), "install took {:?}\n{out}", t.elapsed());
+    assert_eq!(out.matches("couldn't fetch the workspace's components from their remotes").count(), 1, "{out}");
     assert!(out.contains("1 moved"), "{out}");
-    assert_eq!(
-        h.status()["outdatedComponents"],
-        json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }])
-    );
+    assert_eq!(h.status()["outdatedComponents"], json!([{ "id": format!("{R}/comp1"), "headVersion": "0.0.2", "latestVersion": "0.0.2" }]));
 }
 
 /// A stand-in for bit.cloud's scope lookup (`getScope(id) { apis { url } }` on `/graphql`): each scope at the URL
@@ -247,10 +184,7 @@ fn a_dead_scope_host_does_not_drop_the_scopes_behind_the_lookup() {
     let h = Helper::new_with_scope(BETA);
     let dirs: Vec<std::path::PathBuf> = [ALPHA, BETA, GAMMA].iter().map(|s| h.remote(s)).collect();
     for (name, scope) in [("comp1", BETA), ("comp2", GAMMA), ("comp3", ALPHA)] {
-        h.write(
-            &format!("{name}/index.js"),
-            &format!("module.exports = () => '{name}';"),
-        );
+        h.write(&format!("{name}/index.js"), &format!("module.exports = () => '{name}';"));
         h.bit(&format!("add {name} --scope {scope}"));
     }
     h.bit("tag -m first");
@@ -260,10 +194,7 @@ fn a_dead_scope_host_does_not_drop_the_scopes_behind_the_lookup() {
     b.bit(&format!("import {BETA}/comp1 {GAMMA}/comp2 -x"));
     for name in ["comp1", "comp2"] {
         let dir = b.bitmap()[name]["rootDir"].as_str().unwrap().to_string();
-        b.write(
-            &format!("{dir}/index.js"),
-            &format!("module.exports = () => '{name} v2';"),
-        );
+        b.write(&format!("{dir}/index.js"), &format!("module.exports = () => '{name} v2';"));
     }
     b.bit("tag -m second");
     b.bit("export");
@@ -273,15 +204,7 @@ fn a_dead_scope_host_does_not_drop_the_scopes_behind_the_lookup() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dead = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
     drop(closed);
-    let lookup = lookup_server(
-        [
-            (ALPHA.to_string(), dead),
-            (BETA.to_string(), beta.url.clone()),
-            (GAMMA.to_string(), gamma.url.clone()),
-        ]
-        .into_iter()
-        .collect(),
-    );
+    let lookup = lookup_server([(ALPHA.to_string(), dead), (BETA.to_string(), beta.url.clone()), (GAMMA.to_string(), gamma.url.clone())].into_iter().collect());
     h.keep(beta);
     h.keep(gamma);
     let p = h.path(".bit/scope.json");
@@ -290,28 +213,10 @@ fn a_dead_scope_host_does_not_drop_the_scopes_behind_the_lookup() {
         v["remotes"].as_object_mut().unwrap().remove(s);
     }
     std::fs::write(p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-    let out = h
-        .run_with(
-            "install --skip-compile --log",
-            &[("BIT_CONFIG_SYMPHONY_URL", &lookup)],
-        )
-        .out;
-    assert_eq!(
-        out.matches("couldn't fetch the workspace's components from their remotes")
-            .count(),
-        1,
-        "{out}"
-    );
+    let out = h.run_with("install --skip-compile --log", &[("BIT_CONFIG_SYMPHONY_URL", &lookup)]).out;
+    assert_eq!(out.matches("couldn't fetch the workspace's components from their remotes").count(), 1, "{out}");
     assert!(out.contains("2 moved"), "{out}");
-    let mut outdated: Vec<String> = h.status()["outdatedComponents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap().to_string())
-        .collect();
+    let mut outdated: Vec<String> = h.status()["outdatedComponents"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
     outdated.sort();
-    assert_eq!(
-        outdated,
-        vec![format!("{BETA}/comp1"), format!("{GAMMA}/comp2")]
-    );
+    assert_eq!(outdated, vec![format!("{BETA}/comp1"), format!("{GAMMA}/comp2")]);
 }

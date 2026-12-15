@@ -3,8 +3,8 @@
 //! the request body (`{ "args": [...], "options": {...} }`) comes on stdin (or `--body`), and stdout gets the JSON
 //! the server would have responded with. What the method prints along the way goes to stderr (the IDE's log).
 
-use bit_core::program::BIT;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bit_core::program::BIT;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -29,11 +29,7 @@ pub fn run(endpoint: &str, body: Option<String>) -> Result<()> {
             s
         }
     };
-    let body: Value = if body.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&body).context("the request body isn't JSON")?
-    };
+    let body: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(&body).context("the request body isn't JSON")? };
     let args: Vec<Value> = body["args"].as_array().cloned().unwrap_or_default();
     let options = body["options"].as_object().cloned().unwrap_or_default();
     let result = {
@@ -126,8 +122,7 @@ fn listed(bitmap: &BitMap) -> Vec<&BitMapEntry> {
 }
 
 fn entry<'a>(ws: &Workspace, bitmap: &'a BitMap, id: &str) -> Result<&'a BitMapEntry> {
-    bit_core::show::find_entry(ws, &bitmap.entries, id)
-        .ok_or_else(|| anyhow!("component \"{id}\" was not found in the workspace"))
+    bit_core::show::find_entry(ws, &bitmap.entries, id).ok_or_else(|| anyhow!("component \"{id}\" was not found in the workspace"))
 }
 
 fn comp_dir(ws: &Workspace, e: &BitMapEntry) -> PathBuf {
@@ -165,26 +160,15 @@ fn version_of(ws: &Workspace, repo: &Repository, id: &str) -> Result<(ComponentI
     let (parsed, version) = ComponentId::parse(id);
     let entry = bit_core::show::find_entry(ws, &bitmap.entries, id);
     let cid = entry.map(|e| e.id()).unwrap_or(parsed);
-    let version = version
-        .or_else(|| entry.map(|e| e.version().to_string()))
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow!("{cid} has no version yet (a new component)"))?;
+    let version = version.or_else(|| entry.map(|e| e.version().to_string())).filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("{cid} has no version yet (a new component)"))?;
     let hash = if bit_core::hash::is_hash(&version) && repo.has(&version) {
         version
     } else {
-        let model = ModelComponent::load(repo, &cid)?.ok_or_else(|| {
-            anyhow!("unable to find {cid} in the local scope, please run \"bit import\"")
-        })?;
-        model.resolve(&version).ok_or_else(|| {
-            anyhow!(
-                "unable to find the Version object of {cid}@{version}, please run \"bit import\""
-            )
-        })?
+        let model = ModelComponent::load(repo, &cid)?.ok_or_else(|| anyhow!("unable to find {cid} in the local scope, please run \"bit import\""))?;
+        model.resolve(&version).ok_or_else(|| anyhow!("unable to find the Version object of {cid}@{version}, please run \"bit import\""))?
     };
     ensure_version(repo, &cid, &hash);
-    let v = Version::load(repo, &hash)?.ok_or_else(|| {
-        anyhow!("unable to find the Version object of {cid}@{hash}, please run \"bit import\"")
-    })?;
+    let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow!("unable to find the Version object of {cid}@{hash}, please run \"bit import\""))?;
     Ok((cid, v))
 }
 
@@ -192,69 +176,44 @@ fn version_of(ws: &Workspace, repo: &Repository, id: &str) -> Result<(ComponentI
 /// lacks them (history fetched for `log` brings Versions without their files). Failing that, what's local is used.
 fn ensure_version(repo: &Repository, id: &ComponentId, hash: &str) {
     if !id.scope.is_empty() {
-        let _ =
-            bit_core::checkout::ensure_version(repo, &bit_core::remote::Remote::new(), id, hash);
+        let _ = bit_core::checkout::ensure_version(repo, &bit_core::remote::Remote::new(), id, hash);
     }
 }
 
 pub(crate) fn source(repo: &Repository, hash: &str) -> String {
-    repo.load(hash)
-        .ok()
-        .flatten()
-        .map(|o| String::from_utf8_lossy(&o.body).to_string())
-        .unwrap_or_default()
+    repo.load(hash).ok().flatten().map(|o| String::from_utf8_lossy(&o.body).to_string()).unwrap_or_default()
 }
 
 /// The .bitmap's components and their versions (to tell what a command changed).
 fn versions(ws: &Workspace) -> BTreeMap<String, String> {
-    ws.bitmap()
-        .map(|b| {
-            b.entries
-                .iter()
-                .map(|e| (e.id().to_string(), e.version().to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+    ws.bitmap().map(|b| b.entries.iter().map(|e| (e.id().to_string(), e.version().to_string())).collect()).unwrap_or_default()
 }
 
 /// Runs a bitx command in this process, as the CLI would (its output goes to stderr).
 pub(crate) fn run_cli(args: &[&str]) -> Result<()> {
-    let cli =
-        crate::commands::Cli::try_parse_from(std::iter::once("bitx").chain(args.iter().copied()))
-            .map_err(|e| anyhow!("{e}"))?;
+    let cli = crate::commands::Cli::try_parse_from(std::iter::once("bitx").chain(args.iter().copied())).map_err(|e| anyhow!("{e}"))?;
     cli.run()
 }
 
 /// Runs a bitx command with `--json` in a child process: its stdout parsed (its stderr goes through).
 pub(crate) fn run_json(args: &[&str]) -> Result<Value> {
     let exe = std::env::current_exe()?;
-    let out = std::process::Command::new(exe)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
+    let out = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
         bail!("{BIT} {} failed", args.join(" "));
     }
-    serde_json::from_slice(&out.stdout)
-        .with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
 /// [`run_json`] in read-only mode (`BITX_READ_ONLY=1`, crate::read_only): the command writes nothing in the workspace
 /// or its scope.
 fn run_json_read_only(args: &[&str]) -> Result<Value> {
     let exe = std::env::current_exe()?;
-    let out = std::process::Command::new(exe)
-        .args(args)
-        .env("BITX_READ_ONLY", "1")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
+    let out = std::process::Command::new(exe).args(args).env("BITX_READ_ONLY", "1").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
         bail!("{BIT} {} failed", args.join(" "));
     }
-    serde_json::from_slice(&out.stdout)
-        .with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed
@@ -263,11 +222,7 @@ fn checkout_results(before: &BTreeMap<String, String>, after: &BTreeMap<String, 
     let mut succeed = Vec::new();
     let mut skipped = Vec::new();
     for (id, v) in after {
-        let with_version = if v.is_empty() {
-            id.clone()
-        } else {
-            format!("{id}@{v}")
-        };
+        let with_version = if v.is_empty() { id.clone() } else { format!("{id}@{v}") };
         if before.get(id) != Some(v) {
             succeed.push(with_version);
         } else {
@@ -278,20 +233,14 @@ fn checkout_results(before: &BTreeMap<String, String>, after: &BTreeMap<String, 
 }
 
 fn changed_ids(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<String> {
-    after
-        .iter()
-        .filter(|(id, v)| before.get(*id) != Some(*v) && !v.is_empty())
-        .map(|(id, v)| format!("{id}@{v}"))
-        .collect()
+    after.iter().filter(|(id, v)| before.get(*id) != Some(*v) && !v.is_empty()).map(|(id, v)| format!("{id}@{v}")).collect()
 }
 
 // ---- cli/<command> ----
 
 fn cli(cmd: &str, args: &[Value], options: &Map<String, Value>) -> Result<Value> {
     match cmd {
-        "version" => Ok(
-            json!({ "bit": bit_core::install::bit_runtime_version(), "bitx": env!("CARGO_PKG_VERSION") }),
-        ),
+        "version" => Ok(json!({ "bit": bit_core::install::bit_runtime_version(), "bitx": env!("CARGO_PKG_VERSION") })),
         // (read-only: the IDE's status writes nothing - no bit.lock settle, no .bitmap sync)
         "status" => run_json_read_only(&["status", "--json"]),
         "mini-status" => mini_status(arg_str(args, 0).as_deref()),
@@ -311,12 +260,7 @@ fn cli(cmd: &str, args: &[Value], options: &Map<String, Value>) -> Result<Value>
             a.extend(dirs.iter().map(String::as_str));
             a.push("--json");
             let added = run_json(&a)?;
-            let added: Vec<Value> = added
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| json!({ "id": c["id"], "files": c["files"] }))
-                .collect();
+            let added: Vec<Value> = added.as_array().into_iter().flatten().map(|c| json!({ "id": c["id"], "files": c["files"] })).collect();
             Ok(json!({ "addedComponents": added, "warnings": {} }))
         }
         other => {
@@ -324,9 +268,7 @@ fn cli(cmd: &str, args: &[Value], options: &Map<String, Value>) -> Result<Value>
             let mut a: Vec<String> = vec![other.to_string()];
             for v in args {
                 match v {
-                    Value::Array(items) => {
-                        a.extend(items.iter().filter_map(|x| x.as_str().map(String::from)))
-                    }
+                    Value::Array(items) => a.extend(items.iter().filter_map(|x| x.as_str().map(String::from))),
                     Value::String(s) => a.push(s.clone()),
                     _ => {}
                 }
@@ -362,10 +304,7 @@ fn kebab(s: &str) -> String {
 
 fn string_list(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         Some(Value::String(s)) => vec![s.clone()],
         _ => vec![],
     }
@@ -382,11 +321,7 @@ fn import(args: &[Value], options: &Map<String, Value>) -> Result<Value> {
     let ids = string_list(args.first());
     let mut a: Vec<&str> = vec!["import"];
     a.extend(ids.iter().map(String::as_str));
-    if options
-        .get("skipDependencyInstallation")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if options.get("skipDependencyInstallation").and_then(Value::as_bool) == Some(true) {
         a.push("--skip-dependency-installation");
     }
     if options.get("writeToEmptyDir").and_then(Value::as_bool) == Some(true) && !ids.is_empty() {
@@ -395,16 +330,7 @@ fn import(args: &[Value], options: &Map<String, Value>) -> Result<Value> {
     run_cli(&a)?;
     let ws = workspace()?;
     let bitmap = ws.bitmap()?;
-    let wanted: Vec<String> = if ids.is_empty() {
-        bitmap
-            .entries
-            .iter()
-            .filter(|e| !e.version().is_empty())
-            .map(|e| e.id().to_string())
-            .collect()
-    } else {
-        ids
-    };
+    let wanted: Vec<String> = if ids.is_empty() { bitmap.entries.iter().filter(|e| !e.version().is_empty()).map(|e| e.id().to_string()).collect() } else { ids };
     let mut details = Vec::new();
     let mut missing = Vec::new();
     for id in wanted {
@@ -424,12 +350,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         "listIdsWithPaths" => {
             let ws = workspace()?;
             let bitmap = ws.bitmap()?;
-            Ok(Value::Object(
-                listed(&bitmap)
-                    .into_iter()
-                    .map(|e| (e.id().to_string(), json!(path_str(&comp_dir(&ws, e)))))
-                    .collect(),
-            ))
+            Ok(Value::Object(listed(&bitmap).into_iter().map(|e| (e.id().to_string(), json!(path_str(&comp_dir(&ws, e))))).collect()))
         }
         "getMainFilePath" => {
             let ws = workspace()?;
@@ -442,9 +363,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             let bitmap = ws.bitmap()?;
             let e = entry(&ws, &bitmap, &req_str(args, 0, "a component id")?)?;
             let files = FilesReader::new(&ws, &bitmap)?.on_disk(e)?;
-            Ok(
-                json!({ "dirAbs": path_str(&comp_dir(&ws, e)), "filesRelative": files.iter().map(|f| f.relative_path.clone()).collect::<Vec<_>>() }),
-            )
+            Ok(json!({ "dirAbs": path_str(&comp_dir(&ws, e)), "filesRelative": files.iter().map(|f| f.relative_path.clone()).collect::<Vec<_>>() }))
         }
         "getFilesStatus" => {
             let ws = workspace()?;
@@ -461,10 +380,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             let repo = Repository::open(&ws.scope_path)?;
             let (cid, v) = version_of(&ws, &repo, &req_str(args, 0, "a component id")?)?;
             let model = ModelComponent::load(&repo, &cid)?;
-            let version = model
-                .as_ref()
-                .and_then(|m| m.tag_of(&v.hash))
-                .unwrap_or_else(|| v.hash.clone());
+            let version = model.as_ref().and_then(|m| m.tag_of(&v.hash)).unwrap_or_else(|| v.hash.clone());
             let mut c = config_for_diff(&v.value, &[]);
             c["version"] = json!(version);
             Ok(c)
@@ -473,13 +389,11 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         "getCurrentLaneName" => {
             let include_scope = args.first().and_then(Value::as_bool).unwrap_or(false);
             let ws = workspace()?;
-            Ok(json!(
-                match ws.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l)) {
-                    None => bit_core::heads::DEFAULT_LANE.to_string(),
-                    Some(l) if include_scope => l.to_string(),
-                    Some(l) => l.name,
-                }
-            ))
+            Ok(json!(match ws.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l)) {
+                None => bit_core::heads::DEFAULT_LANE.to_string(),
+                Some(l) if include_scope => l.to_string(),
+                Some(l) => l.name,
+            }))
         }
         "getDefaultScope" => Ok(json!(workspace()?.default_scope()?)),
         "setDefaultScope" => {
@@ -493,9 +407,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             }
             let l = bit_core::lanes::get(&ws, None)?;
-            let id =
-                l.id.as_ref()
-                    .ok_or_else(|| anyhow!("the current lane has no id"))?;
+            let id = l.id.as_ref().ok_or_else(|| anyhow!("the current lane has no id"))?;
             let mut lane = json!({
                 "name": id.name,
                 "scope": id.scope,
@@ -509,13 +421,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             }
             Ok(lane)
         }
-        "listLanes" => Ok(Value::Array(
-            bit_core::lanes::list(&workspace()?, false)?
-                .0
-                .iter()
-                .map(|l| l.to_json())
-                .collect(),
-        )),
+        "listLanes" => Ok(Value::Array(bit_core::lanes::list(&workspace()?, false)?.0.iter().map(|l| l.to_json()).collect())),
         "createLane" => {
             let name = req_str(args, 0, "a lane name")?;
             match name.split_once('/') {
@@ -523,12 +429,8 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
                 None => run_cli(&["lane", "create", &name])?,
             }
             let l = bit_core::lanes::get(&workspace()?, None)?;
-            let id =
-                l.id.as_ref()
-                    .ok_or_else(|| anyhow!("the lane wasn't created"))?;
-            Ok(
-                json!({ "laneId": { "name": id.name, "scope": id.scope }, "hash": l.hash, "alias": l.alias }),
-            )
+            let id = l.id.as_ref().ok_or_else(|| anyhow!("the lane wasn't created"))?;
+            Ok(json!({ "laneId": { "name": id.name, "scope": id.scope }, "hash": l.hash, "alias": l.alias }))
         }
         "switchLane" => {
             let name = req_str(args, 0, "a lane name")?;
@@ -538,32 +440,17 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         }
         "importLane" => {
             let name = req_str(args, 0, "a lane name")?;
-            let skip = args
-                .get(1)
-                .and_then(|o| o["skipDependencyInstallation"].as_bool())
-                .unwrap_or(false);
+            let skip = args.get(1).and_then(|o| o["skipDependencyInstallation"].as_bool()).unwrap_or(false);
             let mut a = vec!["lane", "import", name.as_str()];
             if skip {
                 a.push("--skip-dependency-installation");
             }
             run_cli(&a)?;
-            Ok(json!(versions(&workspace()?)
-                .iter()
-                .map(|(id, v)| if v.is_empty() {
-                    id.clone()
-                } else {
-                    format!("{id}@{v}")
-                })
-                .collect::<Vec<_>>()))
+            Ok(json!(versions(&workspace()?).iter().map(|(id, v)| if v.is_empty() { id.clone() } else { format!("{id}@{v}") }).collect::<Vec<_>>()))
         }
         "checkoutHead" => {
             let before = versions(&workspace()?);
-            run_cli(&[
-                "checkout",
-                "head",
-                "--all",
-                "--skip-dependency-installation",
-            ])?;
+            run_cli(&["checkout", "head", "--all", "--skip-dependency-installation"])?;
             Ok(checkout_results(&before, &versions(&workspace()?)))
         }
         "getLaneHistoryForIDE" => lane_history(arg_str(args, 0).as_deref()),
@@ -575,13 +462,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             if lane.is_none() && ws.bitmap()?.lane_id().is_none() {
                 bail!("lane history diff is not available on main");
             }
-            let r = bit_core::lane_diff::history_diff(
-                &ws,
-                &bit_core::remote::Remote::new(),
-                lane.as_deref(),
-                &[from, to],
-                None,
-            )?;
+            let r = bit_core::lane_diff::history_diff(&ws, &bit_core::remote::Remote::new(), lane.as_deref(), &[from, to], None)?;
             lane_diff_for_ide(&ws, &r)
         }
         "getLaneDiffForIDE" => {
@@ -589,59 +470,37 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             if ws.bitmap()?.lane_id().is_none() {
                 bail!("lane diff is not available on main");
             }
-            let r =
-                bit_core::lane_diff::lane_diff(&ws, &bit_core::remote::Remote::new(), &[], None)?;
+            let r = bit_core::lane_diff::lane_diff(&ws, &bit_core::remote::Remote::new(), &[], None)?;
             lane_diff_for_ide(&ws, &r)
         }
         "getWorkspaceHistory" => {
             let ws = workspace()?;
             let dir = ws.scope_path.join("bitmap-history");
             let meta = history_metadata(&ws.scope_path.join("bitmap-history-metadata.txt"));
-            Ok(
-                json!({ "current": path_str(&ws.root.join(".bitmap")), "history": history(&dir, |f| f.strip_prefix(".bitmap-").map(String::from), &meta) }),
-            )
+            Ok(json!({ "current": path_str(&ws.root.join(".bitmap")), "history": history(&dir, |f| f.strip_prefix(".bitmap-").map(String::from), &meta) }))
         }
         "getConfigHistory" => {
             let ws = workspace()?;
             let base = ws.scope_path.join("workspace-config-history");
             let meta = history_metadata(&base.join("metadata.txt"));
-            Ok(
-                json!({ "current": path_str(&ws.root.join("workspace.jsonc")), "history": history(&base.join("files"), |f| Some(f.to_string()), &meta) }),
-            )
+            Ok(json!({ "current": path_str(&ws.root.join("workspace.jsonc")), "history": history(&base.join("files"), |f| Some(f.to_string()), &meta) }))
         }
         "catObject" => {
             let hash = req_str(args, 0, "an object hash")?;
             let ws = workspace()?;
             let repo = Repository::open(&ws.scope_path)?;
-            let o = repo
-                .load(&hash)?
-                .ok_or_else(|| anyhow!("object {hash} was not found in the local scope"))?;
+            let o = repo.load(&hash)?.ok_or_else(|| anyhow!("object {hash} was not found in the local scope"))?;
             // legacy's JSON.stringify(object.content.toString()), sent as JSON
-            Ok(json!(serde_json::to_string(&String::from_utf8_lossy(
-                &o.body
-            ))?))
+            Ok(json!(serde_json::to_string(&String::from_utf8_lossy(&o.body))?))
         }
-        "logFile" => Ok(Value::Array(
-            file_history(&req_str(args, 0, "a file path")?)?
-                .into_iter()
-                .map(|f| f.json)
-                .collect(),
-        )),
+        "logFile" => Ok(Value::Array(file_history(&req_str(args, 0, "a file path")?)?.into_iter().map(|f| f.json).collect())),
         "blame" => blame(&req_str(args, 0, "a file path")?),
         "changedFilesFromParent" => changed_files_from_parent(&req_str(args, 0, "a component id")?),
         "getGraphIdsAsSVG" => {
             let id = arg_str(args, 0);
-            let local_only = args
-                .get(1)
-                .and_then(|o| o["includeLocalOnly"].as_bool())
-                .unwrap_or(false);
+            let local_only = args.get(1).and_then(|o| o["includeLocalOnly"].as_bool()).unwrap_or(false);
             let ws = workspace()?;
-            Ok(json!(crate::graph_view::svg(
-                &ws,
-                id.as_deref(),
-                !local_only,
-                false
-            )?))
+            Ok(json!(crate::graph_view::svg(&ws, id.as_deref(), !local_only, false)?))
         }
         "getTemplates" => {
             let ws = workspace()?;
@@ -653,9 +512,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         "createComponent" => {
             let template = req_str(args, 0, "a template name")?;
             let id = req_str(args, 1, "the component id (with its scope)")?;
-            let (scope, name) = id
-                .split_once('/')
-                .ok_or_else(|| anyhow!("id should include the scope name"))?;
+            let (scope, name) = id.split_once('/').ok_or_else(|| anyhow!("id should include the scope name"))?;
             let before = versions(&workspace()?);
             run_cli(&["create", &template, name, "--scope", scope])?;
             let ws = workspace()?;
@@ -669,14 +526,8 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             let before = versions(&workspace()?);
             run_cli(&["remove", &pattern, "--force", "--silent"])?;
             let after = versions(&workspace()?);
-            let removed: Vec<String> = before
-                .keys()
-                .filter(|id| !after.contains_key(*id))
-                .cloned()
-                .collect();
-            Ok(
-                json!({ "removedComponentIds": removed, "missingComponents": [], "dependentBits": {}, "removedFromLane": [], "removedLanes": [] }),
-            )
+            let removed: Vec<String> = before.keys().filter(|id| !after.contains_key(*id)).cloned().collect();
+            Ok(json!({ "removedComponentIds": removed, "missingComponents": [], "dependentBits": {}, "removedFromLane": [], "removedLanes": [] }))
         }
         "deleteComponents" => {
             let pattern = req_str(args, 0, "a component pattern")?;
@@ -686,11 +537,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             // legacy's API calls deleteComps directly, without the CLI's "on a lane, pass --lane or --update-main":
             // on a lane it deletes from the lane unless the IDE asks for updateMain
             let opts = args.get(1).cloned().unwrap_or(Value::Null);
-            let mut a = vec![
-                "delete".to_string(),
-                pattern.clone(),
-                "--silent".to_string(),
-            ];
+            let mut a = vec!["delete".to_string(), pattern.clone(), "--silent".to_string()];
             if opts["updateMain"].as_bool() == Some(true) {
                 a.push("--update-main".into());
             } else if ws.bitmap()?.lane_id().is_some() {
@@ -700,13 +547,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
                 a.extend(["--range".to_string(), r.to_string()]);
             }
             run_cli(&a.iter().map(String::as_str).collect::<Vec<_>>())?;
-            Ok(json!(ids
-                .iter()
-                .map(|id| match before.get(id).filter(|v| !v.is_empty()) {
-                    Some(v) => format!("{id}@{v}"),
-                    None => id.clone(),
-                })
-                .collect::<Vec<_>>()))
+            Ok(json!(ids.iter().map(|id| match before.get(id).filter(|v| !v.is_empty()) { Some(v) => format!("{id}@{v}"), None => id.clone() }).collect::<Vec<_>>()))
         }
         "deprecateComponent" => {
             let id = req_str(args, 0, "a component id")?;
@@ -736,9 +577,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         }
         "export" => {
             let r = run_json(&["export", "--json"])?;
-            Ok(
-                json!({ "componentsIds": r["componentsIds"], "removedIds": [], "exportedLanes": r["exportedLanes"], "rippleJobs": r["rippleJobUrls"], "rippleJobUrls": r["rippleJobUrls"] }),
-            )
+            Ok(json!({ "componentsIds": r["componentsIds"], "removedIds": [], "exportedLanes": r["exportedLanes"], "rippleJobs": r["rippleJobUrls"], "rippleJobUrls": r["rippleJobUrls"] }))
         }
         "install" => {
             let opts = args.first().cloned().unwrap_or(Value::Null);
@@ -758,11 +597,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
         "warmWorkspaceCache" => Ok(Value::Null),
         "importObjectsIfOutdatedAgainstBitmap" => {
             let ws = workspace()?;
-            if bit_core::status::status(&ws)?
-                .components
-                .iter()
-                .any(|c| c.import_pending)
-            {
+            if bit_core::status::status(&ws)?.components.iter().any(|c| c.import_pending) {
                 run_cli(&["import"])?;
             }
             Ok(Value::Null)
@@ -783,65 +618,32 @@ struct FilesReader {
 
 impl FilesReader {
     fn new(ws: &Workspace, bitmap: &BitMap) -> Result<Self> {
-        let cache = if ws.scope_path.is_dir() {
-            StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
-        } else {
-            StatCache::disabled()
-        };
+        let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
         Ok(FilesReader {
             ignore: WorkspaceIgnore::new(&ws.root, false)?,
             cache,
-            root_dirs: bitmap
-                .entries
-                .iter()
-                .map(|e| e.root_dir().to_string())
-                .collect(),
+            root_dirs: bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect(),
             repo: Repository::open(&ws.scope_path).ok(),
         })
     }
 
     fn on_disk(&self, e: &BitMapEntry) -> Result<Vec<bit_core::workspace::files::ComponentFile>> {
         let prefix = format!("{}/", e.root_dir());
-        let nested: Vec<String> = self
-            .root_dirs
-            .iter()
-            .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
-            .cloned()
-            .collect();
+        let nested: Vec<String> = self.root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
         component_files(&self.ignore, e.root_dir(), &nested)
     }
 
     /// relative path → new | modified | deleted | unchanged, and the files of the .bitmap version (path, hash)
-    fn status(
-        &self,
-        e: &BitMapEntry,
-    ) -> Result<(BTreeMap<String, &'static str>, Vec<(String, String)>)> {
-        let stored: Vec<(String, String)> = stored_version(self.repo.as_ref(), e)
-            .map(|v| {
-                v.files()
-                    .into_iter()
-                    .map(|f| (f.relative_path, f.hash))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let by_path: HashMap<&str, &str> = stored
-            .iter()
-            .map(|(p, h)| (p.as_str(), h.as_str()))
-            .collect();
+    fn status(&self, e: &BitMapEntry) -> Result<(BTreeMap<String, &'static str>, Vec<(String, String)>)> {
+        let stored: Vec<(String, String)> = stored_version(self.repo.as_ref(), e).map(|v| v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default();
+        let by_path: HashMap<&str, &str> = stored.iter().map(|(p, h)| (p.as_str(), h.as_str())).collect();
         let prefix = format!("{}/", e.root_dir());
         let mut out = BTreeMap::new();
         let mut seen = HashSet::new();
         for f in self.on_disk(e)? {
             let status = match by_path.get(f.relative_path.as_str()) {
                 None => "new",
-                Some(h)
-                    if *h
-                        != self
-                            .cache
-                            .hash(&format!("{prefix}{}", f.relative_path), &f.abs)? =>
-                {
-                    "modified"
-                }
+                Some(h) if *h != self.cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)? => "modified",
                 Some(_) => "unchanged",
             };
             seen.insert(f.relative_path.clone());
@@ -865,15 +667,7 @@ fn data_to_init_scm() -> Result<Value> {
         let (status, stored) = reader.status(e)?;
         let comp_dir = e.root_dir().to_string();
         let object_paths: Map<String, Value> = match &reader.repo {
-            Some(repo) => stored
-                .iter()
-                .map(|(p, h)| {
-                    (
-                        join_linux(&comp_dir, p),
-                        json!(path_str(&repo.object_path(h))),
-                    )
-                })
-                .collect(),
+            Some(repo) => stored.iter().map(|(p, h)| (join_linux(&comp_dir, p), json!(path_str(&repo.object_path(h))))).collect(),
             None => Map::new(),
         };
         out.insert(e.id().to_string(), json!({ "filesStatus": status, "pathsFromLastSnap": {}, "objectPathsFromLastSnap": object_paths, "compDir": comp_dir }));
@@ -896,9 +690,7 @@ fn api_impact(options: &Value) -> Result<Value> {
         Ok(ws) => (ws, None),
         Err(e) => {
             let cwd = std::env::current_dir()?;
-            let scope = crate::component_cmds::TempDir(
-                std::env::temp_dir().join(format!("bitx-ide-impact-{}", std::process::id())),
-            );
+            let scope = crate::component_cmds::TempDir(std::env::temp_dir().join(format!("bitx-ide-impact-{}", std::process::id())));
             match Workspace::unmanaged(&cwd, &scope.0)? {
                 Some(ws) => (ws, Some(scope)),
                 None => return Err(e),
@@ -906,20 +698,14 @@ fn api_impact(options: &Value) -> Result<Value> {
         }
     };
     let bitmap = ws.bitmap()?;
-    let by_id: HashMap<ComponentId, &BitMapEntry> =
-        bitmap.entries.iter().map(|e| (e.id(), e)).collect();
+    let by_id: HashMap<ComponentId, &BitMapEntry> = bitmap.entries.iter().map(|e| (e.id(), e)).collect();
     // (commit, label): the git revision the changes are measured from
-    let base: Option<(String, String)> =
-        match options["base"].as_str().filter(|b| !b.trim().is_empty()) {
-            Some(b) => Some((b.trim().to_string(), b.trim().to_string())),
-            None => crate::component_cmds::default_base(&ws),
-        };
+    let base: Option<(String, String)> = match options["base"].as_str().filter(|b| !b.trim().is_empty()) {
+        Some(b) => Some((b.trim().to_string(), b.trim().to_string())),
+        None => crate::component_cmds::default_base(&ws),
+    };
     // the changes, and the exports TypeScript couldn't compare (types left to inference: a change behind them can't be seen)
-    let (st, mut api, not_compared): (
-        bit_core::status::StatusReport,
-        BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>>,
-        BTreeMap<String, Vec<String>>,
-    ) = match &base {
+    let (st, mut api, not_compared): (bit_core::status::StatusReport, BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>>, BTreeMap<String, Vec<String>>) = match &base {
         Some((commit, _)) => {
             // the comparison with the revision and the status don't need each other: side by side
             let (since, st) = std::thread::scope(|s| {
@@ -928,13 +714,8 @@ fn api_impact(options: &Value) -> Result<Value> {
                 (since, status.join().map_err(|_| anyhow!("status panicked")))
             });
             let since = since?;
-            let ids: HashMap<String, &ComponentId> =
-                by_id.keys().map(|id| (id.to_string(), id)).collect();
-            let api = since
-                .api_changes
-                .into_iter()
-                .filter_map(|(id, c)| ids.get(&id).map(|i| ((*i).clone(), c)))
-                .collect();
+            let ids: HashMap<String, &ComponentId> = by_id.keys().map(|id| (id.to_string(), id)).collect();
+            let api = since.api_changes.into_iter().filter_map(|(id, c)| ids.get(&id).map(|i| ((*i).clone(), c))).collect();
             (st??, api, since.types.uncompared)
         }
         None => {
@@ -962,60 +743,32 @@ fn api_impact(options: &Value) -> Result<Value> {
     // the uses of what changed, each direct dependent scanned once for all the changes (TypeScript given the changed
     // components' old sources, as `bitx impact`); a use's specifier (`lib`, `lib/sub`) names the component it's of:
     // its package name, as `consumers` names it (package.json's `name`, else Bit's package name)
-    let all_changes: BTreeMap<String, Vec<bit_core::api::ApiChange>> = api
-        .iter()
-        .map(|(id, c)| (id.to_string(), c.clone()))
-        .collect();
+    let all_changes: BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.iter().map(|(id, c)| (id.to_string(), c.clone())).collect();
     let seed_strs: Vec<String> = all_changes.keys().cloned().collect();
-    let targets = bit_core::consumers::targets_for(
-        &ws,
-        &all_changes,
-        &seed_strs,
-        base.as_ref().map(|(commit, _)| commit.as_str()),
-    );
+    let targets = bit_core::consumers::targets_for(&ws, &all_changes, &seed_strs, base.as_ref().map(|(commit, _)| commit.as_str()));
     let mut owners: Vec<(String, &ComponentId)> = api
         .keys()
         .filter_map(|id| {
             let e = by_id.get(id)?;
-            let name = bit_core::impact::read_package_json(&comp_dir(&ws, e))["name"]
-                .as_str()
-                .map(String::from);
-            Some((
-                name.unwrap_or_else(|| bit_core::deps::detect::component_package_name(id)),
-                id,
-            ))
+            let name = bit_core::impact::read_package_json(&comp_dir(&ws, e))["name"].as_str().map(String::from);
+            Some((name.unwrap_or_else(|| bit_core::deps::detect::component_package_name(id)), id))
         })
         .collect();
     // the longest name first: `@acme/ui` doesn't take `@acme/ui-kit`'s uses, nor `@acme/ui/sub`'s owner a shorter one
     owners.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
-    let owner_of = |spec: &str| {
-        owners
-            .iter()
-            .find(|(name, _)| {
-                spec == name
-                    || spec
-                        .strip_prefix(name.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-            .map(|(_, id)| (*id).clone())
-    };
+    let owner_of = |spec: &str| owners.iter().find(|(name, _)| spec == name || spec.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'))).map(|(_, id)| (*id).clone());
     let mut uses: BTreeMap<ComponentId, Vec<Value>> = BTreeMap::new();
     let scanned: BTreeSet<&ComponentId> = direct.values().flatten().collect();
     for dependent in scanned {
-        let Some(de) = by_id.get(dependent) else {
-            continue;
-        };
+        let Some(de) = by_id.get(dependent) else { continue };
         let ddir = comp_dir(&ws, de);
         for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses {
-            let Some(id) = owner_of(&u.package) else {
-                continue;
-            };
+            let Some(id) = owner_of(&u.package) else { continue };
             uses.entry(id).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
         }
     }
     // bit.cloud's dependents of the changed components, broken down as `bitx impact` does
-    let remote_impact: Option<Result<bit_core::impact::Impact>> =
-        remote.then(|| bit_core::impact::impact_for(&ws, &st, &seeds, st.lane.as_ref(), false));
+    let remote_impact: Option<Result<bit_core::impact::Impact>> = remote.then(|| bit_core::impact::impact_for(&ws, &st, &seeds, st.lane.as_ref(), false));
     // the package names of the changed components and their dependents: how a repository without Bit names them
     let mut packages = Map::new();
     let mut components = Vec::new();
@@ -1027,11 +780,7 @@ fn api_impact(options: &Value) -> Result<Value> {
             packages.insert(id.to_string(), json!(name));
         }
         // the entry as the comparison read it (a manifest's `types`/`exports` entry when measured from a revision)
-        let main_file = if base.is_some() {
-            bit_core::api::entry_file_at(&dir, e.main_file(), &package_json)
-        } else {
-            e.main_file().to_string()
-        };
+        let main_file = if base.is_some() { bit_core::api::entry_file_at(&dir, e.main_file(), &package_json) } else { e.main_file().to_string() };
         let now = bit_core::api::package_api(&id.to_string(), &dir, &main_file);
         let located = bit_core::api_locate::locate(&dir, &now, changes);
         let changes_json: Vec<Value> = changes
@@ -1047,11 +796,7 @@ fn api_impact(options: &Value) -> Result<Value> {
                 v
             })
             .collect();
-        let users: BTreeSet<String> = dependents
-            .iter()
-            .filter(|(_, reached)| reached.contains(&id.to_string()))
-            .map(|(d, _)| d.to_string())
-            .collect();
+        let users: BTreeSet<String> = dependents.iter().filter(|(_, reached)| reached.contains(&id.to_string())).map(|(d, _)| d.to_string()).collect();
         let mut comp = json!({
             "id": id.to_string(),
             "bump": bit_core::api::bump(changes),
@@ -1064,26 +809,13 @@ fn api_impact(options: &Value) -> Result<Value> {
         }
         // the dependents only bit.cloud knows: its count includes the workspace's own
         if let Some(Ok(r)) = &remote_impact {
-            let on_cloud = r
-                .changes
-                .iter()
-                .find(|c| c.component_id.split('@').next() == Some(id.to_string().as_str()))
-                .map(|c| {
-                    c.component_ids
-                        .iter()
-                        .filter(|d| !users.contains(d.split('@').next().unwrap_or(d)))
-                        .count()
-                })
-                .unwrap_or(0);
+            let on_cloud = r.changes.iter().find(|c| c.component_id.split('@').next() == Some(id.to_string().as_str())).map(|c| c.component_ids.iter().filter(|d| !users.contains(d.split('@').next().unwrap_or(d))).count()).unwrap_or(0);
             comp["remoteDependents"] = json!(on_cloud);
         }
         components.push(comp);
     }
     for id in dependents.keys().filter(|id| !api.contains_key(*id)) {
-        if let Some(name) = by_id
-            .get(id)
-            .and_then(|e| bit_core::impact::package_name(&comp_dir(&ws, e)))
-        {
+        if let Some(name) = by_id.get(id).and_then(|e| bit_core::impact::package_name(&comp_dir(&ws, e))) {
             packages.insert(id.to_string(), json!(name));
         }
     }
@@ -1091,11 +823,7 @@ fn api_impact(options: &Value) -> Result<Value> {
     match remote_impact {
         // the breakdown: your scope, the rest of your organization (by scope), other organizations
         Some(Ok(r)) => {
-            let entities = |list: &[bit_core::impact::ImpactEntity]| {
-                list.iter()
-                    .map(|x| json!({ "id": x.id, "count": x.count }))
-                    .collect::<Vec<_>>()
-            };
+            let entities = |list: &[bit_core::impact::ImpactEntity]| list.iter().map(|x| json!({ "id": x.id, "count": x.count })).collect::<Vec<_>>();
             out["remote"] = json!({
                 "total": r.total,
                 "laneScope": r.lane_scope,
@@ -1124,37 +852,18 @@ fn join_linux(dir: &str, rel: &str) -> String {
 /// legacy's getConfigForDiffByCompObject: the dependencies as `id@version (lifecycle) (source)` sorted (a dependency
 /// on one of `modified`: `@<modified>`), and the aspects' configs (not the builder's or the dependency-resolver's).
 fn config_for_diff(version: &Value, modified: &[String]) -> Value {
-    let exts = version["extensions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let dr = exts
-        .iter()
-        .find(|e| ext_id(e).as_deref() == Some("teambit.dependencies/dependency-resolver"));
+    let exts = version["extensions"].as_array().cloned().unwrap_or_default();
+    let dr = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.dependencies/dependency-resolver"));
     let mut deps: Vec<String> = dr
         .and_then(|e| e["data"]["dependencies"].as_array())
         .into_iter()
         .flatten()
         .map(|d| {
             let id = d["id"].as_str().unwrap_or_default();
-            let id = if d["__type"] == "package" {
-                id.to_string()
-            } else {
-                id.split('@').next().unwrap_or(id).to_string()
-            };
-            let version = if modified.contains(&id) {
-                "<modified>".to_string()
-            } else {
-                d["version"].as_str().unwrap_or_default().to_string()
-            };
-            let source = d["source"]
-                .as_str()
-                .map(|s| format!("({s})"))
-                .unwrap_or_default();
-            format!(
-                "{id}@{version} ({}) {source}",
-                d["lifecycle"].as_str().unwrap_or_default()
-            )
+            let id = if d["__type"] == "package" { id.to_string() } else { id.split('@').next().unwrap_or(id).to_string() };
+            let version = if modified.contains(&id) { "<modified>".to_string() } else { d["version"].as_str().unwrap_or_default().to_string() };
+            let source = d["source"].as_str().map(|s| format!("({s})")).unwrap_or_default();
+            format!("{id}@{version} ({}) {source}", d["lifecycle"].as_str().unwrap_or_default())
         })
         .collect();
     deps.sort();
@@ -1162,20 +871,14 @@ fn config_for_diff(version: &Value, modified: &[String]) -> Value {
         .iter()
         .filter_map(|e| {
             let id = ext_id(e)?;
-            if id == "teambit.pipelines/builder" || id == "teambit.dependencies/dependency-resolver"
-            {
+            if id == "teambit.pipelines/builder" || id == "teambit.dependencies/dependency-resolver" {
                 return None;
             }
             let id = match e["extensionId"]["version"].as_str() {
                 Some(v) if !v.is_empty() => format!("{id}@{v}"),
                 _ => id,
             };
-            let cfg: Map<String, Value> = e["config"]
-                .as_object()?
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let cfg: Map<String, Value> = e["config"].as_object()?.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect();
             (!cfg.is_empty()).then(|| (id, Value::Object(cfg)))
         })
         .collect();
@@ -1184,40 +887,16 @@ fn config_for_diff(version: &Value, modified: &[String]) -> Value {
 }
 
 /// The workspace's Version of each entry (as snap would build it), with the model it came from.
-pub(crate) fn built(
-    ws: &Workspace,
-    bitmap: &BitMap,
-    entries: &[&BitMapEntry],
-) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
-    let ctx = bit_core::fs_version::WorkspaceContext::new(
-        &ws.root,
-        &bitmap.entries,
-        ws.config()?.as_ref(),
-    );
+pub(crate) fn built(ws: &Workspace, bitmap: &BitMap, entries: &[&BitMapEntry]) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
+    let ctx = bit_core::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let root_dirs: Vec<String> = bitmap
-        .entries
-        .iter()
-        .map(|e| e.root_dir().to_string())
-        .collect();
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let repo = Repository::open(&ws.scope_path).ok();
     entries
         .iter()
         .map(|e| {
-            let model = repo
-                .as_ref()
-                .and_then(|r| ModelComponent::load(r, &e.id()).ok().flatten());
-            Ok((
-                e.id(),
-                bit_core::show::build_from_workspace(
-                    &ctx,
-                    &ignore,
-                    &root_dirs,
-                    e,
-                    repo.as_ref(),
-                    model.as_ref(),
-                )?,
-            ))
+            let model = repo.as_ref().and_then(|r| ModelComponent::load(r, &e.id()).ok().flatten());
+            Ok((e.id(), bit_core::show::build_from_workspace(&ctx, &ignore, &root_dirs, e, repo.as_ref(), model.as_ref())?))
         })
         .collect()
 }
@@ -1225,19 +904,10 @@ pub(crate) fn built(
 fn modified_by_config() -> Result<Value> {
     let ws = workspace()?;
     let report = bit_core::status::status(&ws)?;
-    let ids: Vec<ComponentId> = report
-        .components
-        .iter()
-        .filter(|c| !c.is_new && (c.is_modified() || c.auto_tag_pending || c.pending_delete))
-        .map(|c| c.id.clone())
-        .collect();
+    let ids: Vec<ComponentId> = report.components.iter().filter(|c| !c.is_new && (c.is_modified() || c.auto_tag_pending || c.pending_delete)).map(|c| c.id.clone()).collect();
     let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
     let bitmap = ws.bitmap()?;
-    let entries: Vec<&BitMapEntry> = bitmap
-        .entries
-        .iter()
-        .filter(|e| ids.contains(&e.id()))
-        .collect();
+    let entries: Vec<&BitMapEntry> = bitmap.entries.iter().filter(|e| ids.contains(&e.id())).collect();
     let mut out = Vec::new();
     for (id, b) in built(&ws, &bitmap, &entries)? {
         let Some(stored) = &b.stored else { continue };
@@ -1248,16 +918,10 @@ fn modified_by_config() -> Result<Value> {
         if same_deps && same_aspects {
             continue;
         }
-        let version = bitmap
-            .entries
-            .iter()
-            .find(|e| e.id() == id)
-            .map(|e| e.version().to_string())
-            .unwrap_or_default();
+        let version = bitmap.entries.iter().find(|e| e.id() == id).map(|e| e.version().to_string()).unwrap_or_default();
         let mut r = json!({ "id": id.to_string(), "version": version });
         if !same_deps {
-            r["dependencies"] =
-                json!({ "workspace": wsc["dependencies"], "scope": scope["dependencies"] });
+            r["dependencies"] = json!({ "workspace": wsc["dependencies"], "scope": scope["dependencies"] });
         }
         if !same_aspects {
             r["aspects"] = json!({ "workspace": wsc["aspects"], "scope": scope["aspects"] });
@@ -1273,28 +937,14 @@ fn comps_metadata() -> Result<Value> {
     let ws = workspace()?;
     let bitmap = ws.bitmap()?;
     let entries = listed(&bitmap);
-    let apps = bit_core::apps::list(&ws)
-        .map(|a| a.apps)
-        .unwrap_or_default();
+    let apps = bit_core::apps::list(&ws).map(|a| a.apps).unwrap_or_default();
     let icons_dir = ws.scope_path.join("env-icons");
     let mut out = Vec::new();
     for (id, b) in built(&ws, &bitmap, &entries)? {
-        let ext = |name: &str| {
-            b.value["extensions"]
-                .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .find(|e| ext_id(e).as_deref() == Some(name))
-                        .cloned()
-                })
-                .unwrap_or(Value::Null)
-        };
+        let ext = |name: &str| b.value["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(name)).cloned()).unwrap_or(Value::Null);
         let envs = ext("teambit.envs/envs");
         let deprecated = ext("teambit.component/deprecation")["config"]["deprecate"] == true;
-        let icon = envs["data"]["icon"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        let icon = envs["data"]["icon"].as_str().unwrap_or_default().to_string();
         let mut env = json!({ "id": envs["data"]["id"], "icon": icon });
         if let Some(name) = envs["data"]["name"].as_str() {
             env["name"] = json!(name);
@@ -1320,16 +970,8 @@ fn env_icon(dir: &Path, url: &str) -> Option<PathBuf> {
         return Some(path);
     }
     // (bounded: a stalled download leaves the icon out rather than holding the IDE's component list)
-    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ide", |c| {
-        c.timeout_global(Some(std::time::Duration::from_secs(10)))
-    });
-    let svg = agent
-        .get(url)
-        .call()
-        .ok()?
-        .into_body()
-        .read_to_string()
-        .ok()?;
+    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ide", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))));
+    let svg = agent.get(url).call().ok()?.into_body().read_to_string().ok()?;
     std::fs::create_dir_all(dir).ok()?;
     std::fs::write(&path, svg).ok()?;
     Some(path)
@@ -1337,9 +979,7 @@ fn env_icon(dir: &Path, url: &str) -> Option<PathBuf> {
 
 /// filenamify(s, { replacement: '-' }): each run of reserved characters becomes one `-`.
 fn filenamify(s: &str) -> String {
-    let reserved = |c: char| {
-        matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
-    };
+    let reserved = |c: char| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20;
     let mut out = String::new();
     let mut in_run = false;
     for c in s.chars() {
@@ -1371,11 +1011,7 @@ fn history_metadata(path: &Path) -> HashMap<String, String> {
 }
 
 /// A backup directory's files, newest first: { path, fileId, reason }.
-fn history(
-    dir: &Path,
-    file_id: impl Fn(&str) -> Option<String>,
-    meta: &HashMap<String, String>,
-) -> Vec<Value> {
+fn history(dir: &Path, file_id: impl Fn(&str) -> Option<String>, meta: &HashMap<String, String>) -> Vec<Value> {
     let mut items: Vec<(Vec<i64>, Value)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -1414,31 +1050,14 @@ fn lane_history(lane: Option<&str>) -> Result<Value> {
 /// legacy's toLaneDiffForIDEResult: each changed file with both sides' contents, the fields that changed.
 fn lane_diff_for_ide(ws: &Workspace, r: &bit_core::lane_diff::LaneDiffReport) -> Result<Value> {
     let repo = Repository::open(&ws.scope_path)?;
-    let flags = crate::diff_view::Flags {
-        name_only: false,
-        stat: false,
-        files_only: false,
-        configs_only: false,
-        json: true,
-        no_pager: true,
-    };
+    let flags = crate::diff_view::Flags { name_only: false, stat: false, files_only: false, configs_only: false, json: true, no_pager: true };
     let files_at = |id: &ComponentId, label: &str| -> HashMap<String, String> {
         let hash = if bit_core::hash::is_hash(label) && repo.has(label) {
             Some(label.to_string())
         } else {
-            ModelComponent::load(&repo, id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.resolve(label))
+            ModelComponent::load(&repo, id).ok().flatten().and_then(|m| m.resolve(label))
         };
-        hash.and_then(|h| Version::load(&repo, &h).ok().flatten())
-            .map(|v| {
-                v.files()
-                    .into_iter()
-                    .map(|f| (f.relative_path, f.hash))
-                    .collect()
-            })
-            .unwrap_or_default()
+        hash.and_then(|h| Version::load(&repo, &h).ok().flatten()).map(|v| v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default()
     };
     let comps: Vec<Value> = r
         .diffs
@@ -1489,36 +1108,16 @@ pub(crate) struct FileLog {
 
 /// The component and the component-relative path of a workspace file.
 fn file_in_component(ws: &Workspace, bitmap: &BitMap, file: &str) -> Option<(String, String)> {
-    let abs = if Path::new(file).is_absolute() {
-        PathBuf::from(file)
-    } else {
-        std::env::current_dir().ok()?.join(file)
-    };
+    let abs = if Path::new(file).is_absolute() { PathBuf::from(file) } else { std::env::current_dir().ok()?.join(file) };
     // the IDE's path may go through a symlink the workspace root doesn't (macOS's /var → /private/var); a deleted
     // file: its directory's real path
-    let real = abs
-        .canonicalize()
-        .ok()
-        .or_else(|| Some(abs.parent()?.canonicalize().ok()?.join(abs.file_name()?)));
-    let rel = abs
-        .strip_prefix(&ws.root)
-        .ok()
-        .or_else(|| real.as_deref()?.strip_prefix(&ws.root).ok())?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let real = abs.canonicalize().ok().or_else(|| Some(abs.parent()?.canonicalize().ok()?.join(abs.file_name()?)));
+    let rel = abs.strip_prefix(&ws.root).ok().or_else(|| real.as_deref()?.strip_prefix(&ws.root).ok())?.to_string_lossy().replace('\\', "/");
     let e = bitmap
         .entries
         .iter()
-        .filter(|e| {
-            matches!(e.root_dir(), "" | ".") || rel.starts_with(&format!("{}/", e.root_dir()))
-        })
-        .max_by_key(|e| {
-            if matches!(e.root_dir(), "" | ".") {
-                0
-            } else {
-                e.root_dir().len()
-            }
-        })?;
+        .filter(|e| matches!(e.root_dir(), "" | ".") || rel.starts_with(&format!("{}/", e.root_dir())))
+        .max_by_key(|e| if matches!(e.root_dir(), "" | ".") { 0 } else { e.root_dir().len() })?;
     let in_comp = match e.root_dir() {
         "" | "." => rel.clone(),
         d => rel[d.len() + 1..].to_string(),
@@ -1531,48 +1130,28 @@ fn file_in_component(ws: &Workspace, bitmap: &BitMap, file: &str) -> Option<(Str
 pub(crate) fn file_history(file: &str) -> Result<Vec<FileLog>> {
     let ws = workspace()?;
     let bitmap = ws.bitmap()?;
-    let Some((id, rel)) = file_in_component(&ws, &bitmap, file) else {
-        return Ok(vec![]);
-    };
-    let Some(d) = crate::workspace_cmds::log_data(&ws, &id)? else {
-        return Ok(vec![]);
-    };
+    let Some((id, rel)) = file_in_component(&ws, &bitmap, file) else { return Ok(vec![]) };
+    let Some(d) = crate::workspace_cmds::log_data(&ws, &id)? else { return Ok(vec![]) };
     let logs = crate::workspace_cmds::log_entries(&ws, &id, &d, None);
-    let by_hash: HashMap<&str, &Version> =
-        d.versions.iter().map(|v| (v.hash.as_str(), v)).collect();
+    let by_hash: HashMap<&str, &Version> = d.versions.iter().map(|v| (v.hash.as_str(), v)).collect();
     let file_hash_in = |hash: &str| -> Option<String> {
         let files = match by_hash.get(hash) {
             Some(v) => v.files(),
             None => Version::load(&d.repo, hash).ok().flatten()?.files(),
         };
-        files
-            .into_iter()
-            .find(|f| f.relative_path == rel)
-            .map(|f| f.hash)
+        files.into_iter().find(|f| f.relative_path == rel).map(|f| f.hash)
     };
     let mut out = Vec::new();
     for log in logs {
         let hash = log["hash"].as_str().unwrap_or_default().to_string();
-        let Some(file_hash) = file_hash_in(&hash) else {
-            continue;
-        };
-        let parents: Vec<String> = log["parents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| p.as_str().map(String::from))
-            .collect();
+        let Some(file_hash) = file_hash_in(&hash) else { continue };
+        let parents: Vec<String> = log["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
         let from_parents: Vec<Option<String>> = parents.iter().map(|p| file_hash_in(p)).collect();
         let parent_file_hash = match from_parents.len() {
             0 => None,
             1 => from_parents[0].clone(),
             // a merge snap one of whose parents has the file as it is didn't change it
-            _ if from_parents
-                .iter()
-                .any(|h| h.as_deref() == Some(file_hash.as_str())) =>
-            {
-                Some(file_hash.clone())
-            }
+            _ if from_parents.iter().any(|h| h.as_deref() == Some(file_hash.as_str())) => Some(file_hash.clone()),
             _ => from_parents[0].clone(),
         };
         if parent_file_hash.as_deref() == Some(file_hash.as_str()) {
@@ -1587,30 +1166,15 @@ pub(crate) fn file_history(file: &str) -> Result<Vec<FileLog>> {
             json["parentFileHash"] = json!(p);
         }
         json["parentHashes"] = json!(parents);
-        out.push(FileLog {
-            file_hash,
-            parent_file_hash,
-            json,
-        });
+        out.push(FileLog { file_hash, parent_file_hash, json });
     }
     // a lean import brings older versions' files later: what the history points to is fetched now, as legacy
     // imports a missing version with its files (the IDE opens these by hash with catObject; blame reads them)
-    let mut missing: Vec<String> = out
-        .iter()
-        .flat_map(|l| std::iter::once(&l.file_hash).chain(l.parent_file_hash.as_ref()))
-        .filter(|h| !d.repo.has(h))
-        .cloned()
-        .collect();
+    let mut missing: Vec<String> = out.iter().flat_map(|l| std::iter::once(&l.file_hash).chain(l.parent_file_hash.as_ref())).filter(|h| !d.repo.has(h)).cloned().collect();
     missing.sort();
     missing.dedup();
     if let (false, Some((scope, _))) = (missing.is_empty(), id.split_once('/')) {
-        if let Err(e) = bit_core::import::fetch_objects_into(
-            &d.repo,
-            &bit_core::remote::Remote::new(),
-            scope,
-            None,
-            &missing,
-        ) {
+        if let Err(e) = bit_core::import::fetch_objects_into(&d.repo, &bit_core::remote::Remote::new(), scope, None, &missing) {
             eprintln!("unable to fetch the file history's objects from {scope}: {e:#}");
         }
     }
@@ -1627,31 +1191,12 @@ pub(crate) fn blame_cmd(file: &str, include_message: bool) -> Result<()> {
         .flatten()
         .map(|l| {
             let text = |k: &str| l[k].as_str().unwrap_or_default().to_string();
-            let message = if include_message {
-                text("message")
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_string()
-            } else {
-                String::new()
-            };
-            vec![
-                text("hash").chars().take(9).collect(),
-                text("tag"),
-                text("username"),
-                text("date"),
-                message,
-                format!("{})", l["lineNumber"]),
-                text("lineContent"),
-            ]
+            let message = if include_message { text("message").lines().next().unwrap_or_default().to_string() } else { String::new() };
+            vec![text("hash").chars().take(9).collect(), text("tag"), text("username"), text("date"), message, format!("{})", l["lineNumber"]), text("lineContent")]
         })
         .collect();
     if rows.is_empty() {
-        println!(
-            "{}",
-            crate::pretty::Style::detect().yellow("no results found")
-        );
+        println!("{}", crate::pretty::Style::detect().yellow("no results found"));
         return Ok(());
     }
     print!("{}", blame_table(&rows));
@@ -1660,16 +1205,10 @@ pub(crate) fn blame_cmd(file: &str, include_message: bool) -> Result<()> {
 
 /// Rows as legacy's getEmptyTableWithoutStyle prints them: each column padded to its widest cell, one space apart.
 fn blame_table(rows: &[Vec<String>]) -> String {
-    let widths: Vec<usize> = (0..rows[0].len())
-        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
-        .collect();
+    let widths: Vec<usize> = (0..rows[0].len()).map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0)).collect();
     let mut out = String::new();
     for r in rows {
-        let cells: Vec<String> = r
-            .iter()
-            .zip(&widths)
-            .map(|(cell, w)| format!("{cell:<w$}"))
-            .collect();
+        let cells: Vec<String> = r.iter().zip(&widths).map(|(cell, w)| format!("{cell:<w$}")).collect();
         out.push_str(cells.join(" ").trim_end());
         out.push('\n');
     }
@@ -1686,19 +1225,14 @@ fn blame(file: &str) -> Result<Value> {
     logs.reverse();
     let ws = workspace()?;
     let repo = Repository::open(&ws.scope_path)?;
-    let lines: Vec<String> = source(&repo, &logs[0].file_hash)
-        .split('\n')
-        .map(String::from)
-        .collect();
+    let lines: Vec<String> = source(&repo, &logs[0].file_hash).split('\n').map(String::from).collect();
     let mut blamed: Vec<Option<usize>> = vec![None; lines.len()];
     let mut previous: Vec<Option<String>> = vec![None; lines.len()];
     for (i, log) in logs.iter().enumerate() {
         if blamed.iter().all(Option::is_some) {
             break;
         }
-        let Some(parent) = &log.parent_file_hash else {
-            continue;
-        };
+        let Some(parent) = &log.parent_file_hash else { continue };
         let (current, parent) = (source(&repo, &log.file_hash), source(&repo, parent));
         let mut line = 0usize;
         let mut removed: HashMap<usize, String> = HashMap::new();
@@ -1761,27 +1295,14 @@ fn changed_files_from_parent(id: &str) -> Result<Value> {
         ensure_version(&repo, &cid, p);
         Version::load(&repo, p).ok().flatten()
     });
-    let parent_files: HashMap<String, String> = parent
-        .map(|p| {
-            p.files()
-                .into_iter()
-                .map(|f| (f.relative_path, f.hash))
-                .collect()
-        })
-        .unwrap_or_default();
-    let dir = bitmap
-        .entries
-        .iter()
-        .find(|e| e.id() == cid)
-        .map(|e| comp_dir(&ws, e))
-        .unwrap_or_else(|| ws.root.clone());
+    let parent_files: HashMap<String, String> = parent.map(|p| p.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default();
+    let dir = bitmap.entries.iter().find(|e| e.id() == cid).map(|e| comp_dir(&ws, e)).unwrap_or_else(|| ws.root.clone());
     let files = v.files();
     let mut out: Vec<Value> = files
         .iter()
         .filter(|f| parent_files.get(&f.relative_path) != Some(&f.hash))
         .map(|f| {
-            let mut x =
-                json!({ "filePath": path_str(&dir.join(&f.relative_path)), "hash": f.hash });
+            let mut x = json!({ "filePath": path_str(&dir.join(&f.relative_path)), "hash": f.hash });
             if let Some(p) = parent_files.get(&f.relative_path) {
                 x["parentHash"] = json!(p);
             }
@@ -1789,16 +1310,9 @@ fn changed_files_from_parent(id: &str) -> Result<Value> {
         })
         .collect();
     let names: HashSet<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
-    let mut parent_only: Vec<(&String, &String)> = parent_files
-        .iter()
-        .filter(|(p, _)| !names.contains(p.as_str()))
-        .collect();
+    let mut parent_only: Vec<(&String, &String)> = parent_files.iter().filter(|(p, _)| !names.contains(p.as_str())).collect();
     parent_only.sort();
-    out.extend(
-        parent_only
-            .into_iter()
-            .map(|(p, h)| json!({ "filePath": p, "parentHash": h })),
-    );
+    out.extend(parent_only.into_iter().map(|(p, h)| json!({ "filePath": p, "parentHash": h })));
     Ok(Value::Array(out))
 }
 
@@ -1808,10 +1322,7 @@ mod tests {
 
     #[test]
     fn path_str_uses_the_platform_separators_for_a_linux_style_root_dir() {
-        let p = std::env::temp_dir()
-            .join("ws")
-            .join("ui/button")
-            .join("index.ts");
+        let p = std::env::temp_dir().join("ws").join("ui/button").join("index.ts");
         let s = path_str(&p);
         if cfg!(windows) {
             assert!(!s.contains('/'), "{s}");

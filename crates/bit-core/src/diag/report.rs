@@ -13,28 +13,9 @@ use super::redact;
 /// The environment variables a report shows the value of: bitx's switches and the terminal's, nothing a credential
 /// can be in.
 const SAFE_ENV: &[&str] = &[
-    "BITX_LOG",
-    "BITX_BIT_CLOUD",
-    "BITX_RUNTIME",
-    "BITX_STORE",
-    "BITX_IMPORTER",
-    "BITX_DEPS_GRAPH",
-    "BITX_HEARTBEAT_MS",
-    "BITX_BUILD_IDLE_TIMEOUT",
-    "BITX_REGISTRY_RESPONSE_TIMEOUT",
-    "BITX_REMOTE_CONNECT_TIMEOUT",
-    "BITX_ENV_PROBE_TIMEOUT",
-    "BITX_BUILD_OUTPUT",
-    "BITX_CI_FORMAT",
-    "BITX_INVOKED_AS",
-    "BITX_COMMAND",
-    "BITX_NO_KEYCHAIN",
-    "BITX_ERROR_TRACE",
-    "CI",
-    "SHELL",
-    "TERM",
-    "LANG",
-    "TZ",
+    "BITX_LOG", "BITX_BIT_CLOUD", "BITX_RUNTIME", "BITX_STORE", "BITX_IMPORTER", "BITX_DEPS_GRAPH", "BITX_HEARTBEAT_MS", "BITX_BUILD_IDLE_TIMEOUT",
+    "BITX_REGISTRY_RESPONSE_TIMEOUT", "BITX_REMOTE_CONNECT_TIMEOUT", "BITX_ENV_PROBE_TIMEOUT", "BITX_BUILD_OUTPUT", "BITX_CI_FORMAT", "BITX_INVOKED_AS",
+    "BITX_COMMAND", "BITX_NO_KEYCHAIN", "BITX_ERROR_TRACE", "CI", "SHELL", "TERM", "LANG", "TZ",
 ];
 
 /// The commands' lines it keeps from the log.
@@ -73,45 +54,22 @@ pub fn collect(cwd: &Path, build: &str) -> Vec<Entry> {
     if let Some(t) = crate::remote::GlobalConfig::load().file_token() {
         redact::register(&t);
     }
-    let root = cwd
-        .ancestors()
-        .find(|d| d.join("workspace.jsonc").is_file())
-        .map(Path::to_path_buf);
+    let root = cwd.ancestors().find(|d| d.join("workspace.jsonc").is_file()).map(Path::to_path_buf);
     let mut out = vec![
         Entry { name: "commands.log", about: "the last commands' lines of ~/.bitx/logs/bitx.log", text: last_commands(&crate::progress::log_path(), COMMANDS) },
         Entry { name: "environment.json", about: "bitx's version and build, the OS, Node and npm, bitx's environment variables (secrets masked)", text: environment(build) },
     ];
     if let Some(root) = &root {
-        for (name, about) in [
-            ("workspace.jsonc", "the workspace's config"),
-            (".bitmap", "the workspace's .bitmap"),
-            ("package.json", "the workspace's package.json"),
-        ] {
+        for (name, about) in [("workspace.jsonc", "the workspace's config"), (".bitmap", "the workspace's .bitmap"), ("package.json", "the workspace's package.json")] {
             if let Ok(t) = std::fs::read_to_string(root.join(name)) {
-                out.push(Entry {
-                    name,
-                    about,
-                    text: redact_lines(&t),
-                });
+                out.push(Entry { name, about, text: redact_lines(&t) });
             }
         }
     }
     out.push(Entry { name: "npm-registry.txt", about: "the npm registry settings installs use, and the registry lines of the npmrc files (credentials masked)", text: npm_registry(root.as_deref().unwrap_or(cwd)) });
-    out.push(Entry {
-        name: "processes.txt",
-        about: "the bitx and Node processes running, with their ages",
-        text: processes(root.as_deref()),
-    });
-    out.push(Entry {
-        name: "locks.txt",
-        about: "bitx's lock files, who holds them and since when",
-        text: locks(root.as_deref()),
-    });
-    out.push(Entry {
-        name: "disk.txt",
-        about: "the disk space left where bitx writes",
-        text: disk(root.as_deref()),
-    });
+    out.push(Entry { name: "processes.txt", about: "the bitx and Node processes running, with their ages", text: processes(root.as_deref()) });
+    out.push(Entry { name: "locks.txt", about: "bitx's lock files, who holds them and since when", text: locks(root.as_deref()) });
+    out.push(Entry { name: "disk.txt", about: "the disk space left where bitx writes", text: disk(root.as_deref()) });
     out
 }
 
@@ -120,10 +78,7 @@ pub fn write(path: &Path, entries: &[Entry]) -> Result<()> {
     let f = std::fs::File::create(path).with_context(|| format!("writing {}", path.display()))?;
     let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut add = |name: &str, data: &[u8]| -> Result<()> {
         let mut h = tar::Header::new_gnu();
         h.set_size(data.len() as u64);
@@ -148,30 +103,18 @@ pub fn write(path: &Path, entries: &[Entry]) -> Result<()> {
 
 /// Each line of a file, redacted.
 fn redact_lines(text: &str) -> String {
-    text.lines()
-        .map(redact::text)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
+    text.lines().map(redact::text).collect::<Vec<_>>().join("\n") + "\n"
 }
 
 /// A header line of a command in the log: `[<unix time>] bitx …`.
 fn is_header(line: &str) -> bool {
-    line.strip_prefix('[')
-        .and_then(|r| r.split_once("] bitx"))
-        .is_some_and(|(t, _)| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+    line.strip_prefix('[').and_then(|r| r.split_once("] bitx")).is_some_and(|(t, _)| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The log from the `n`th last command's header on (the rotated file's end first, when the log has fewer), capped.
 pub fn last_commands(log: &Path, n: usize) -> String {
     // (a regular file only: reading a FIFO there would hang)
-    let read = |p: &Path| {
-        if p.is_file() {
-            std::fs::read_to_string(p).unwrap_or_default()
-        } else {
-            String::new()
-        }
-    };
+    let read = |p: &Path| if p.is_file() { std::fs::read_to_string(p).unwrap_or_default() } else { String::new() };
     let current = read(log);
     let mut text = current;
     if text.lines().filter(|l| is_header(l)).count() < n {
@@ -193,11 +136,7 @@ pub fn last_commands(log: &Path, n: usize) -> String {
         }
         v
     };
-    let from = if starts.len() > n {
-        starts[starts.len() - n]
-    } else {
-        0
-    };
+    let from = if starts.len() > n { starts[starts.len() - n] } else { 0 };
     let mut from = from.max(text.len().saturating_sub(MAX_LOG));
     while !text.is_char_boundary(from) {
         from += 1;
@@ -208,12 +147,7 @@ pub fn last_commands(log: &Path, n: usize) -> String {
 fn environment(build: &str) -> String {
     let version = |prog: &str| -> Option<String> {
         let bin = crate::platform::which(prog)?;
-        let out = std::process::Command::new(bin)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
+        let out = std::process::Command::new(bin).arg("--version").stdin(std::process::Stdio::null()).output().ok().filter(|o| o.status.success())?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     // values only of the variables known to hold nothing secret; of the others bitx reads, their names (an unknown
@@ -226,20 +160,7 @@ fn environment(build: &str) -> String {
         let upper = k.to_ascii_uppercase();
         if SAFE_ENV.contains(&upper.as_str()) {
             vars.insert(k, Value::String(redact::text(&v)));
-        } else if upper.starts_with("BITX_")
-            || upper.starts_with("BIT_")
-            || upper.starts_with("NPM_CONFIG_")
-            || upper.starts_with("PNPM_")
-            || matches!(
-                upper.as_str(),
-                "NODE_OPTIONS"
-                    | "NODE_EXTRA_CA_CERTS"
-                    | "HTTP_PROXY"
-                    | "HTTPS_PROXY"
-                    | "NO_PROXY"
-                    | "ALL_PROXY"
-            )
-        {
+        } else if upper.starts_with("BITX_") || upper.starts_with("BIT_") || upper.starts_with("NPM_CONFIG_") || upper.starts_with("PNPM_") || matches!(upper.as_str(), "NODE_OPTIONS" | "NODE_EXTRA_CA_CERTS" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY") {
             set_names.push(k);
         }
     }
@@ -260,21 +181,13 @@ fn environment(build: &str) -> String {
 
 fn os_version() -> Option<String> {
     let out = if cfg!(target_os = "macos") {
-        std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
+        std::process::Command::new("sw_vers").arg("-productVersion").output().ok()
     } else if cfg!(unix) {
         std::process::Command::new("uname").arg("-sr").output().ok()
     } else {
-        std::process::Command::new("cmd")
-            .args(["/C", "ver"])
-            .output()
-            .ok()
+        std::process::Command::new("cmd").args(["/C", "ver"]).output().ok()
     }?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// The npm settings an install uses (`bitx doctor`'s diagnosis: never a credential), then the registry, auth, proxy
@@ -283,12 +196,7 @@ fn npm_registry(root: &Path) -> String {
     let mut out = String::new();
     let t = crate::doctor::Target::local(root);
     if let Ok(r) = crate::doctor::examine(crate::doctor::NPM_REGISTRY, &t) {
-        for l in r
-            .data
-            .as_ref()
-            .and_then(|d| d["settings"].as_array().cloned())
-            .unwrap_or_default()
-        {
+        for l in r.data.as_ref().and_then(|d| d["settings"].as_array().cloned()).unwrap_or_default() {
             if let Some(l) = l.as_str() {
                 out.push_str(l);
                 out.push('\n');
@@ -305,41 +213,15 @@ fn npm_registry(root: &Path) -> String {
         }
         out.push_str(&format!("\n# {file}\n"));
         // (a source is named `<what> <path>`: the path is the part after a space that's a file)
-        let path = std::iter::once(0)
-            .chain(file.match_indices(' ').map(|(i, _)| i + 1))
-            .map(|i| &file[i..])
-            .find(|p| Path::new(p).is_file());
-        let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
-            continue;
-        };
+        let path = std::iter::once(0).chain(file.match_indices(' ').map(|(i, _)| i + 1)).map(|i| &file[i..]).find(|p| Path::new(p).is_file());
+        let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else { continue };
         for line in text.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
                 continue;
             }
-            let key = l
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let wanted = [
-                "registry",
-                "auth",
-                "token",
-                "proxy",
-                "ssl",
-                "cafile",
-                "ca",
-                "cert",
-                "always-auth",
-                "username",
-                "password",
-                "noproxy",
-                "network",
-            ]
-            .iter()
-            .any(|w| key.contains(w));
+            let key = l.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+            let wanted = ["registry", "auth", "token", "proxy", "ssl", "cafile", "ca", "cert", "always-auth", "username", "password", "noproxy", "network"].iter().any(|w| key.contains(w));
             if !wanted {
                 continue;
             }
@@ -358,11 +240,7 @@ fn npm_registry(root: &Path) -> String {
 fn is_secret_npmrc_key(k: &str) -> bool {
     let k = k.trim().to_ascii_lowercase();
     let last = k.rsplit(':').next().unwrap_or(&k);
-    matches!(
-        last,
-        "_auth" | "_authtoken" | "_password" | "password" | "token" | "keyfile" | "key"
-    ) || last.contains("token")
-        || last.contains("secret")
+    matches!(last, "_auth" | "_authtoken" | "_password" | "password" | "token" | "keyfile" | "key") || last.contains("token") || last.contains("secret")
 }
 
 /// The bitx processes and everything they started, and the Node processes working on this workspace or in ~/.bitx:
@@ -370,31 +248,14 @@ fn is_secret_npmrc_key(k: &str) -> bool {
 fn processes(root: Option<&Path>) -> String {
     #[cfg(unix)]
     {
-        let Ok(out) = std::process::Command::new("ps")
-            .args(["-axo", "pid=,ppid=,etime=,command="])
-            .stdin(std::process::Stdio::null())
-            .output()
-        else {
-            return "(ps didn't run)\n".into();
-        };
-        let table: Vec<PsLine> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(PsLine::parse)
-            .collect();
+        let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,command="]).stdin(std::process::Stdio::null()).output() else { return "(ps didn't run)\n".into() };
+        let table: Vec<PsLine> = String::from_utf8_lossy(&out.stdout).lines().filter_map(PsLine::parse).collect();
         let mut lines = vec![format!("{:>7} {:>7} {:>12}  command", "pid", "ppid", "age")];
-        let roots: Vec<String> = root
-            .map(|r| r.display().to_string())
-            .into_iter()
-            .chain([crate::platform::bitx_dir().display().to_string()])
-            .collect();
+        let roots: Vec<String> = root.map(|r| r.display().to_string()).into_iter().chain([crate::platform::bitx_dir().display().to_string()]).collect();
         for p in shown_processes(&table, &roots) {
             let args: Vec<String> = p.command.split_whitespace().map(String::from).collect();
             let shown = redact::args(&args).join(" ");
-            let shown: String = if shown.chars().count() > 200 {
-                format!("{}…", shown.chars().take(200).collect::<String>())
-            } else {
-                shown
-            };
+            let shown: String = if shown.chars().count() > 200 { format!("{}…", shown.chars().take(200).collect::<String>()) } else { shown };
             lines.push(format!("{:>7} {:>7} {:>12}  {shown}", p.pid, p.ppid, p.age));
         }
         lines.join("\n") + "\n"
@@ -422,12 +283,7 @@ impl PsLine {
         let ppid = parts.next()?.parse().ok()?;
         let age = parts.next()?.to_string();
         let command = parts.collect::<Vec<_>>().join(" ");
-        (!command.is_empty()).then_some(PsLine {
-            pid,
-            ppid,
-            age,
-            command,
-        })
+        (!command.is_empty()).then_some(PsLine { pid, ppid, age, command })
     }
 
     fn program(&self) -> &str {
@@ -439,11 +295,7 @@ impl PsLine {
 /// The processes a report lists: every bitx (or bit) process and its descendants, and the Node processes whose
 /// command line names a path under `roots` (the workspace, ~/.bitx).
 fn shown_processes<'a>(table: &'a [PsLine], roots: &[String]) -> Vec<&'a PsLine> {
-    let mut keep: std::collections::HashSet<u32> = table
-        .iter()
-        .filter(|p| matches!(p.program(), "bit" | "bitx" | "bit.exe" | "bitx.exe"))
-        .map(|p| p.pid)
-        .collect();
+    let mut keep: std::collections::HashSet<u32> = table.iter().filter(|p| matches!(p.program(), "bit" | "bitx" | "bit.exe" | "bitx.exe")).map(|p| p.pid).collect();
     loop {
         let before = keep.len();
         for p in table {
@@ -455,16 +307,7 @@ fn shown_processes<'a>(table: &'a [PsLine], roots: &[String]) -> Vec<&'a PsLine>
             break;
         }
     }
-    table
-        .iter()
-        .filter(|p| {
-            keep.contains(&p.pid)
-                || (matches!(p.program(), "node" | "node.exe")
-                    && roots
-                        .iter()
-                        .any(|r| !r.is_empty() && p.command.contains(r.as_str())))
-        })
-        .collect()
+    table.iter().filter(|p| keep.contains(&p.pid) || (matches!(p.program(), "node" | "node.exe") && roots.iter().any(|r| !r.is_empty() && p.command.contains(r.as_str())))).collect()
 }
 
 /// The lock files bitx uses for this workspace and its runtime: each one's holder (the pid in it, alive or not),
@@ -474,12 +317,7 @@ fn locks(root: Option<&Path>) -> String {
     if let Some(root) = root {
         paths.push(root.join("node_modules").join(".bitx-install.lock"));
         for scope in [root.join(".bit"), root.join(".git").join("bit")] {
-            for f in [
-                ".bitx-background.lock",
-                ".bitx-api-refresh.lock",
-                ".bitx-export.lock",
-                ".bitx-journal.lock",
-            ] {
+            for f in [".bitx-background.lock", ".bitx-api-refresh.lock", ".bitx-export.lock", ".bitx-journal.lock"] {
                 paths.push(scope.join(f));
             }
         }
@@ -487,10 +325,7 @@ fn locks(root: Option<&Path>) -> String {
             paths.push(crate::build_pipeline::capsules_root(&ws).with_extension("lock"));
         }
     }
-    for dir in [
-        crate::platform::bitx_dir().join("runtime"),
-        crate::platform::bitx_dir(),
-    ] {
+    for dir in [crate::platform::bitx_dir().join("runtime"), crate::platform::bitx_dir()] {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             if e.file_name().to_string_lossy().ends_with(".lock") {
                 paths.push(e.path());
@@ -500,12 +335,7 @@ fn locks(root: Option<&Path>) -> String {
     let mut lines = Vec::new();
     for p in paths.into_iter().filter(|p| p.is_file()) {
         let holder = super::lock::holder(&p);
-        let age = std::fs::metadata(&p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(super::human)
-            .unwrap_or_else(|| "?".into());
+        let age = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(super::human).unwrap_or_else(|| "?".into());
         // locked now (flock): asked without waiting, and let go at once
         let locked = std::fs::File::open(&p).ok().map(|f| match f.try_lock() {
             Ok(()) => "free",
@@ -517,11 +347,7 @@ fn locks(root: Option<&Path>) -> String {
             Some(pid) => format!("pid {pid} (not running)"),
             None => "no pid".into(),
         };
-        lines.push(format!(
-            "{}  {}  {holder}  modified {age} ago",
-            p.display(),
-            locked.unwrap_or("?")
-        ));
+        lines.push(format!("{}  {}  {holder}  modified {age} ago", p.display(), locked.unwrap_or("?")));
     }
     if lines.is_empty() {
         return "(no lock files)\n".into();
@@ -531,25 +357,13 @@ fn locks(root: Option<&Path>) -> String {
 
 /// Free space where bitx writes: the workspace, ~/.bitx, the package store, the temp directory.
 fn disk(root: Option<&Path>) -> String {
-    let mut dirs: Vec<(&str, PathBuf)> = vec![
-        ("~/.bitx", crate::platform::bitx_dir()),
-        ("store", crate::platform::store_dir()),
-        ("temp", std::env::temp_dir()),
-    ];
+    let mut dirs: Vec<(&str, PathBuf)> = vec![("~/.bitx", crate::platform::bitx_dir()), ("store", crate::platform::store_dir()), ("temp", std::env::temp_dir())];
     if let Some(r) = root {
         dirs.insert(0, ("workspace", r.to_path_buf()));
     }
     let mut out = String::new();
     for (what, d) in dirs {
-        let free = free_space(&d)
-            .map(|(free, total)| {
-                format!(
-                    "{:.1} GB free of {:.1} GB",
-                    free as f64 / 1e9,
-                    total as f64 / 1e9
-                )
-            })
-            .unwrap_or_else(|| "unknown".into());
+        let free = free_space(&d).map(|(free, total)| format!("{:.1} GB free of {:.1} GB", free as f64 / 1e9, total as f64 / 1e9)).unwrap_or_else(|| "unknown".into());
         out.push_str(&format!("{what:<10} {}  {free}\n", d.display()));
     }
     out
@@ -587,19 +401,11 @@ mod tests {
         let log = d.join("bitx.log");
         let mut text = String::new();
         for i in 0..5 {
-            text.push_str(&format!(
-                "\n[{}] bitx status (pid {i})\n       0 ms [{i}]  line {i}\n",
-                1000 + i
-            ));
+            text.push_str(&format!("\n[{}] bitx status (pid {i})\n       0 ms [{i}]  line {i}\n", 1000 + i));
         }
         std::fs::write(&log, &text).unwrap();
         let last = last_commands(&log, 2);
-        assert!(
-            last.starts_with("[1003] bitx status")
-                && last.contains("line 4")
-                && !last.contains("line 2"),
-            "{last}"
-        );
+        assert!(last.starts_with("[1003] bitx status") && last.contains("line 4") && !last.contains("line 2"), "{last}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -623,10 +429,7 @@ mod tests {
         .iter()
         .filter_map(|l| PsLine::parse(l))
         .collect();
-        let pids: Vec<u32> = shown_processes(&t, &["/home/u/ws".into(), "/home/u/.bitx".into()])
-            .iter()
-            .map(|p| p.pid)
-            .collect();
+        let pids: Vec<u32> = shown_processes(&t, &["/home/u/ws".into(), "/home/u/.bitx".into()]).iter().map(|p| p.pid).collect();
         assert_eq!(pids, vec![10, 11, 12, 21]);
     }
 

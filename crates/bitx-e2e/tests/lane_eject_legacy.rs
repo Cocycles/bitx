@@ -29,17 +29,9 @@ fn lane_eject_without_a_main_version_fails() {
     h.bit("export");
     let bitmap = h.bitmap();
     let out = h.fails("lane eject comp1");
-    assert!(
-        out.contains("no main version"),
-        "not the no-main-version error:\n{out}"
-    );
+    assert!(out.contains("no main version"), "not the no-main-version error:\n{out}");
     assert_eq!(h.bitmap(), bitmap, ".bitmap changed");
     assert!(h.path("comp1/index.js").is_file());
     let status = h.status();
-    assert!(
-        status["locallySoftRemoved"]
-            .as_array()
-            .map_or(true, Vec::is_empty),
-        "{status}"
-    );
+    assert!(status["locallySoftRemoved"].as_array().map_or(true, Vec::is_empty), "{status}");
 }

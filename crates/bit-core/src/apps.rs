@@ -27,47 +27,10 @@ pub const PACKAGE_SCRIPT_APP: &str = "package-script";
 const RUN_SCRIPTS: &[&str] = &["dev", "start"];
 /// `<name>.<x>.ts` suffixes that are never app types: not looked up in installed packages.
 const NOT_APP_TYPES: &[&str] = &[
-    "spec",
-    "test",
-    "e2e",
-    "docs",
-    "composition",
-    "compositions",
-    "module",
-    "aspect",
-    "main",
-    "ui",
-    "preview",
-    "runtime",
-    "config",
-    "d",
-    "stories",
-    "story",
-    "fixture",
-    "fixtures",
-    "mock",
-    "mocks",
-    "types",
-    "type",
-    "graphql",
-    "schema",
-    "app-root",
-    "cmd",
-    "service",
-    "env",
-    "styles",
-    "style",
-    "setup",
-    "mdx",
-    "json",
-    "min",
-    "esm",
-    "cjs",
-    "worker",
-    "app-type",
-    "routes",
-    "utils",
-    "constants",
+    "spec", "test", "e2e", "docs", "composition", "compositions", "module", "aspect", "main", "ui", "preview", "runtime",
+    "config", "d", "stories", "story", "fixture", "fixtures", "mock", "mocks", "types", "type", "graphql", "schema",
+    "app-root", "cmd", "service", "env", "styles", "style", "setup", "mdx", "json", "min", "esm", "cjs", "worker",
+    "app-type", "routes", "utils", "constants",
 ];
 
 #[derive(Debug, Clone)]
@@ -108,22 +71,14 @@ pub struct AppList {
 
 pub fn list(ws: &Workspace) -> Result<AppList> {
     let bitmap = ws.bitmap()?;
-    let entries: Vec<_> = bitmap
-        .entries
-        .iter()
-        .filter(|e| e.root_dir() != "." && e.is_available_on_current_lane())
-        .collect();
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let files: Vec<Vec<String>> = entries
         .par_iter()
         .map(|e| {
             let prefix = format!("{}/", e.root_dir());
-            let nested: Vec<String> = root_dirs
-                .iter()
-                .filter(|d| d.starts_with(&prefix))
-                .cloned()
-                .collect();
+            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix)).cloned().collect();
             component_files(&ignore, e.root_dir(), &nested)
                 .map(|fs| fs.into_iter().map(|f| f.relative_path).collect())
                 .unwrap_or_default()
@@ -133,10 +88,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
     // app types: core ones plus those registered by workspace aspects
     let mut types: BTreeSet<String> = CORE_APP_TYPES.iter().map(|s| s.to_string()).collect();
     for (e, fs_list) in entries.iter().zip(&files) {
-        for f in fs_list
-            .iter()
-            .filter(|f| f.ends_with(".main.runtime.ts") || f.contains("app-type"))
-        {
+        for f in fs_list.iter().filter(|f| f.ends_with(".main.runtime.ts") || f.contains("app-type")) {
             if let Ok(src) = fs::read_to_string(ws.root.join(e.root_dir()).join(f)) {
                 types.extend(registered_app_types(&src));
             }
@@ -172,21 +124,12 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
             continue;
         }
         let root_dir = entries[i].root_dir();
-        let Ok(src) = fs::read_to_string(ws.root.join(root_dir).join(&f)) else {
-            continue;
-        };
+        let Ok(src) = fs::read_to_string(ws.root.join(root_dir).join(&f)) else { continue };
         for pkg in imported_packages(&src) {
-            let Some(dir) = [
-                ws.root.join(root_dir).join("node_modules").join(&pkg),
-                ws.root.join("node_modules").join(&pkg),
-            ]
-            .into_iter()
-            .find(|d| d.is_dir()) else {
+            let Some(dir) = [ws.root.join(root_dir).join("node_modules").join(&pkg), ws.root.join("node_modules").join(&pkg)].into_iter().find(|d| d.is_dir()) else {
                 continue;
             };
-            let registered = seen_packages
-                .entry(dir.clone())
-                .or_insert_with(|| installed_app_types(&dir));
+            let registered = seen_packages.entry(dir.clone()).or_insert_with(|| installed_app_types(&dir));
             if registered.iter().any(|r| *r == t) {
                 types.insert(t.clone());
                 static_types.insert(t.clone());
@@ -215,34 +158,23 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         .flat_map_iter(|(e, fs_list)| {
             let mut found = Vec::new();
             for f in fs_list {
-                let Some((t, _)) = matchers.iter().find(|(_, m)| m.is_match(f)) else {
-                    continue;
-                };
-                let mut src =
-                    fs::read_to_string(ws.root.join(e.root_dir()).join(f)).unwrap_or_default();
+                let Some((t, _)) = matchers.iter().find(|(_, m)| m.is_match(f)) else { continue };
+                let mut src = fs::read_to_string(ws.root.join(e.root_dir()).join(f)).unwrap_or_default();
                 // `export default new DefaultGateway()`: the name is in the class's file
                 if app_name(&src).is_none() {
-                    if let Some(class_src) =
-                        default_export_class_source(&ws.root.join(e.root_dir()), f, &src)
-                    {
+                    if let Some(class_src) = default_export_class_source(&ws.root.join(e.root_dir()), f, &src) {
                         src = class_src;
                     }
                 }
                 let id = e.id();
                 let (name, inferred) = match app_name(&src) {
                     Some(n) => (n, false),
-                    None => (
-                        id.name.rsplit('/').next().unwrap_or(&id.name).to_string(),
-                        true,
-                    ),
+                    None => (id.name.rsplit('/').next().unwrap_or(&id.name).to_string(), true),
                 };
                 let version = repo
                     .as_ref()
                     .and_then(|r| ModelComponent::load(r, &id).ok().flatten().map(|m| (r, m)))
-                    .and_then(|(r, m)| {
-                        m.resolve(e.version())
-                            .and_then(|h| Version::load(r, &h).ok().flatten())
-                    });
+                    .and_then(|(r, m)| m.resolve(e.version()).and_then(|h| Version::load(r, &h).ok().flatten()));
                 let env = version.as_ref().and_then(|v| v.env());
                 let aspects = configured_aspects(&ws.root, &ws_config, e, version.as_ref());
                 let application_type = application_type(t, &src);
@@ -274,11 +206,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         let scripted: Vec<App> = bitmap
             .entries
             .iter()
-            .filter(|e| {
-                e.is_available_on_current_lane()
-                    && !e.is_workspace_root()
-                    && !with_file.contains(&e.id())
-            })
+            .filter(|e| e.is_available_on_current_lane() && !e.is_workspace_root() && !with_file.contains(&e.id()))
             .filter_map(|e| package_script_app(&ws.root, e.root_dir(), e.id(), e.version()))
             .collect();
         if !scripted.is_empty() {
@@ -286,34 +214,22 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         }
         apps.extend(scripted);
     }
-    apps.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then_with(|| a.id.to_string().cmp(&b.id.to_string()))
-    });
-    Ok(AppList {
-        apps,
-        app_types: types,
-    })
+    apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.to_string().cmp(&b.id.to_string())));
+    Ok(AppList { apps, app_types: types })
 }
 
 /// The package at `root_dir` as a package-script app: an app or a service (its kind) with a `dev` or `start` script.
 /// Named after the last part of its component name (`web` for `slice/web`).
 fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &str) -> Option<App> {
     let src = fs::read_to_string(root.join(root_dir).join("package.json")).ok()?;
-    let pj: serde_json::Value =
-        serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
+    let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
     // (detect_kind reads the folder too: vite and the index.html it serves make an app)
     let _ = &pj;
     let kind = crate::units::detect_kind(&root.join(root_dir), root_dir, 0).kind;
     if !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) {
         return None;
     }
-    let script = RUN_SCRIPTS.iter().find(|s| {
-        pj["scripts"][**s]
-            .as_str()
-            .is_some_and(|c| !c.trim().is_empty())
-    })?;
+    let script = RUN_SCRIPTS.iter().find(|s| pj["scripts"][**s].as_str().is_some_and(|c| !c.trim().is_empty()))?;
     Some(App {
         name: id.name.rsplit('/').next().unwrap_or(&id.name).to_string(),
         app_type: PACKAGE_SCRIPT_APP.to_string(),
@@ -337,17 +253,11 @@ fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &st
 fn app_file_type(f: &str) -> Option<&str> {
     let base = f.rsplit('/').next().unwrap_or(f);
     let parts: Vec<&str> = base.split('.').collect();
-    if parts.len() < 3
-        || parts[0].is_empty()
-        || !["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&parts[parts.len() - 1])
-    {
+    if parts.len() < 3 || parts[0].is_empty() || !["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&parts[parts.len() - 1]) {
         return None;
     }
     let t = parts[parts.len() - 2];
-    let ok = t.len() > 1
-        && t.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && t.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let ok = t.len() > 1 && t.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     ok.then_some(t)
 }
 
@@ -361,14 +271,8 @@ fn imported_packages(src: &str) -> Vec<String> {
         let mut rest = src;
         while let Some(i) = rest.find(marker) {
             rest = &rest[i + marker.len()..];
-            let Some(spec) = leading_string(rest) else {
-                continue;
-            };
-            if spec.starts_with('.')
-                || spec.starts_with('/')
-                || spec.starts_with("node:")
-                || spec.is_empty()
-            {
+            let Some(spec) = leading_string(rest) else { continue };
+            if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("node:") || spec.is_empty() {
                 continue;
             }
             let mut segs = spec.split('/');
@@ -436,9 +340,7 @@ fn strip_comments(src: &str) -> String {
 /// field, `this.name = 'x'`, or Babel's `_defineProperty(this, "name", 'x')`). Only the dist's file list is read
 /// when there is no such file.
 fn installed_app_types(pkg_dir: &Path) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(pkg_dir.join("dist")) else {
-        return vec![];
-    };
+    let Ok(rd) = fs::read_dir(pkg_dir.join("dist")) else { return vec![] };
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -450,9 +352,7 @@ fn installed_app_types(pkg_dir: &Path) -> Vec<String> {
         if !runtime && !app_type {
             continue;
         }
-        let Ok(src) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
+        let Ok(src) = fs::read_to_string(entry.path()) else { continue };
         out.extend(registered_app_types(&src));
         if app_type {
             out.extend(app_type_name(&src));
@@ -463,20 +363,11 @@ fn installed_app_types(pkg_dir: &Path) -> Vec<String> {
 
 /// An app-type class's `name`, in its source or compiled forms.
 fn app_type_name(src: &str) -> Option<String> {
-    let valid = |s: &String| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
+    let valid = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if let Some(s) = class_field_string(src, "name").filter(valid) {
         return Some(s);
     }
-    for marker in [
-        "this.name =",
-        "this.name=",
-        "(this, \"name\",",
-        "(this, 'name',",
-    ] {
+    for marker in ["this.name =", "this.name=", "(this, \"name\",", "(this, 'name',"] {
         if let Some(i) = src.find(marker) {
             if let Some(s) = leading_string(&src[i + marker.len()..]).filter(valid) {
                 return Some(s);
@@ -489,23 +380,14 @@ fn app_type_name(src: &str) -> Option<String> {
 /// An installed package's component id (`scope/name`, from its package.json `componentId`) and version.
 fn package_component_id(pkg_dir: &Path) -> Option<(String, Option<String>)> {
     let src = fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-    let pj: serde_json::Value =
-        serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
+    let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
     let c = &pj["componentId"];
-    Some((
-        format!("{}/{}", c["scope"].as_str()?, c["name"].as_str()?),
-        c["version"].as_str().map(String::from),
-    ))
+    Some((format!("{}/{}", c["scope"].as_str()?, c["name"].as_str()?), c["version"].as_str().map(String::from)))
 }
 
 /// The aspects a component is configured with, ids without versions: its Version's extensions, then the matching
 /// variants', its component.json's and its .bitmap config's (each later one wins; `"-"` removes an aspect).
-fn configured_aspects(
-    root: &Path,
-    ws_config: &Value,
-    e: &crate::workspace::bitmap::BitMapEntry,
-    version: Option<&Version>,
-) -> BTreeSet<String> {
+fn configured_aspects(root: &Path, ws_config: &Value, e: &crate::workspace::bitmap::BitMapEntry, version: Option<&Version>) -> BTreeSet<String> {
     let bare = |id: &str| id.split('@').next().unwrap_or(id).to_string();
     let mut out: BTreeSet<String> = version
         .and_then(|v| v.value["extensions"].as_array().cloned())
@@ -522,17 +404,9 @@ fn configured_aspects(
         }
     };
     let id = e.id();
-    let variant_keys: BTreeSet<&String> = ws_config["teambit.workspace/variants"]
-        .as_object()
-        .into_iter()
-        .flat_map(|v| v.values())
-        .filter_map(|c| c.as_object())
-        .flat_map(|c| c.keys())
-        .collect();
+    let variant_keys: BTreeSet<&String> = ws_config["teambit.workspace/variants"].as_object().into_iter().flat_map(|v| v.values()).filter_map(|c| c.as_object()).flat_map(|c| c.keys()).collect();
     for key in variant_keys {
-        if let Some(cfg) =
-            crate::fs_version::variant_aspect_config(ws_config, &id, e.root_dir(), key)
-        {
+        if let Some(cfg) = crate::fs_version::variant_aspect_config(ws_config, &id, e.root_dir(), key) {
             apply(key, &cfg);
         }
     }
@@ -560,35 +434,18 @@ pub fn legacy_registers(ws: &Workspace, app: &App, aspects: &BTreeSet<String>) -
         .config()
         .ok()
         .flatten()
-        .and_then(|c| {
-            c.as_object().map(|o| {
-                o.keys()
-                    .filter(|k| k.contains('/'))
-                    .map(|k| k.split('@').next().unwrap_or(k).to_string())
-                    .collect()
-            })
-        })
+        .and_then(|c| c.as_object().map(|o| o.keys().filter(|k| k.contains('/')).map(|k| k.split('@').next().unwrap_or(k).to_string()).collect()))
         .unwrap_or_default();
     if let Some(a) = &app.type_aspect {
-        if crate::deps::core_aspects::is_core_aspect_id(a)
-            || ws_keys.contains(a)
-            || aspects.contains(a)
-        {
+        if crate::deps::core_aspects::is_core_aspect_id(a) || ws_keys.contains(a) || aspects.contains(a) {
             return true;
         }
     }
     let t = app.app_type.as_str();
-    let loaded = ws_keys
-        .iter()
-        .chain(aspects.iter())
-        .chain(app.env.iter())
-        .filter(|a| !crate::deps::core_aspects::is_core_aspect_id(a));
+    let loaded = ws_keys.iter().chain(aspects.iter()).chain(app.env.iter()).filter(|a| !crate::deps::core_aspects::is_core_aspect_id(a));
     for a in loaded {
         let (cid, _) = ComponentId::parse_scoped(a);
-        let dir = ws
-            .root
-            .join("node_modules")
-            .join(crate::deps::detect::component_package_name(&cid));
+        let dir = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&cid));
         if !dir.is_dir() {
             continue;
         }
@@ -601,11 +458,7 @@ pub fn legacy_registers(ws: &Workspace, app: &App, aspects: &BTreeSet<String>) -
 
 /// The apps legacy registers ([`legacy_registers`], each with its own configured aspects): what snap and install use.
 pub fn legacy_apps(ws: &Workspace) -> Result<Vec<App>> {
-    Ok(list(ws)?
-        .apps
-        .into_iter()
-        .filter(|a| legacy_registers(ws, a, &a.aspects))
-        .collect())
+    Ok(list(ws)?.apps.into_iter().filter(|a| legacy_registers(ws, a, &a.aspects)).collect())
 }
 
 /// An env whose `apps()` provides app type `t`: its env file (compiled `*.bit-env.js` / `*.env.js`, or the source
@@ -632,14 +485,9 @@ fn env_provides(pkg_dir: &Path, t: &str, depth: usize) -> bool {
             return true;
         }
         for pkg in imported_packages(&src) {
-            let Some(dir) = resolve_package(&base, &pkg) else {
-                continue;
-            };
+            let Some(dir) = resolve_package(&base, &pkg) else { continue };
             if own_apps {
-                if package_sources(&dir, |n| n.contains("app-type"))
-                    .iter()
-                    .any(|s| names(s))
-                {
+                if package_sources(&dir, |n| n.contains("app-type")).iter().any(|s| names(s)) {
                     return true;
                 }
             } else if depth > 0 && env_provides(&dir, t, depth - 1) {
@@ -659,14 +507,11 @@ fn is_env_file(name: &str) -> bool {
 /// component not compiled yet - its own source files (`.ts`, `.tsx`, `.js`), never declarations or maps.
 fn package_sources(pkg_dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<String> {
     let read = |dir: &Path, exts: &[&str]| -> Vec<String> {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return vec![];
-        };
+        let Ok(rd) = fs::read_dir(dir) else { return vec![] };
         let mut out = Vec::new();
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(".d.ts") || !exts.iter().any(|e| name.ends_with(e)) || !matches(&name)
-            {
+            if name.ends_with(".d.ts") || !exts.iter().any(|e| name.ends_with(e)) || !matches(&name) {
                 continue;
             }
             if let Ok(src) = fs::read_to_string(entry.path()) {
@@ -686,11 +531,7 @@ fn package_sources(pkg_dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<String
 /// ancestor, or a sibling when an ancestor is itself a node_modules (pnpm's layout).
 fn resolve_package(from: &Path, pkg: &str) -> Option<PathBuf> {
     for dir in from.ancestors() {
-        let candidate = if dir.file_name().is_some_and(|n| n == "node_modules") {
-            dir.join(pkg)
-        } else {
-            dir.join("node_modules").join(pkg)
-        };
+        let candidate = if dir.file_name().is_some_and(|n| n == "node_modules") { dir.join(pkg) } else { dir.join("node_modules").join(pkg) };
         if candidate.join("package.json").is_file() {
             return Some(candidate);
         }
@@ -709,10 +550,7 @@ fn registered_app_types(src: &str) -> Vec<String> {
         while let Some(i) = rest.find(marker) {
             rest = &rest[i + marker.len()..];
             if let Some(s) = leading_string(rest) {
-                if !s.is_empty()
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                {
+                if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                     out.push(s);
                 }
             }
@@ -725,9 +563,7 @@ fn registered_app_types(src: &str) -> Vec<String> {
 /// field `name = '…'` (`readonly name = 'default-gateway'`); else an `appName: '…'` option, which app types such as
 /// Svelte's and Vue's make the app instance's name (`new SvelteApp(options.appName, …)`, the name Bit registers).
 fn app_name(src: &str) -> Option<String> {
-    property_string(src, "name")
-        .or_else(|| class_field_string(src, "name"))
-        .or_else(|| property_string(src, "appName"))
+    property_string(src, "name").or_else(|| class_field_string(src, "name")).or_else(|| property_string(src, "appName"))
 }
 
 /// The type an app of type `t` reports (`app.applicationType`): node and react apps set theirs; a generic
@@ -736,8 +572,7 @@ fn application_type(t: &str, src: &str) -> Option<String> {
     match t {
         "node-app" => Some("node".into()),
         "react-app" => Some("react-common-js".into()),
-        "bit-app" => property_string(src, "applicationType")
-            .or_else(|| class_field_string(src, "applicationType")),
+        "bit-app" => property_string(src, "applicationType").or_else(|| class_field_string(src, "applicationType")),
         other => Some(other.into()),
     }
 }
@@ -752,10 +587,7 @@ fn class_field_string(src: &str, key: &str) -> Option<String> {
         }
         if let Some(rest) = t.strip_prefix(key) {
             let rest = rest.trim_start();
-            let rest = rest
-                .strip_prefix(':')
-                .map(|r| r.split_once('=').map(|(_, v)| v).unwrap_or(""))
-                .unwrap_or(rest);
+            let rest = rest.strip_prefix(':').map(|r| r.split_once('=').map(|(_, v)| v).unwrap_or("")).unwrap_or(rest);
             if let Some(v) = rest.trim_start().strip_prefix('=') {
                 if let Some(s) = leading_string(v) {
                     return Some(s);
@@ -770,37 +602,22 @@ fn class_field_string(src: &str, key: &str) -> Option<String> {
 /// X imported from a relative file).
 fn default_export_class_source(dir: &Path, app_file: &str, src: &str) -> Option<String> {
     let i = src.find("export default new ")?;
-    let class: String = src[i + "export default new ".len()..]
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
-        .collect();
-    let line = src.lines().find(|l| {
-        l.trim_start().starts_with("import ") && l.contains(&class) && l.contains("from")
-    })?;
+    let class: String = src[i + "export default new ".len()..].chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+    let line = src.lines().find(|l| l.trim_start().starts_with("import ") && l.contains(&class) && l.contains("from"))?;
     let q = line.rfind(['\'', '"'])?;
     let start = line[..q].rfind(['\'', '"'])? + 1;
     let spec = &line[start..q];
     if !spec.starts_with('.') {
         return None;
     }
-    let base = dir
-        .join(Path::new(app_file).parent().unwrap_or(Path::new("")))
-        .join(spec);
+    let base = dir.join(Path::new(app_file).parent().unwrap_or(Path::new(""))).join(spec);
     let stem = base.to_string_lossy().trim_end_matches(".js").to_string();
-    [".ts", ".tsx", ".js", ".mjs", ".cjs"]
-        .iter()
-        .map(|ext| PathBuf::from(format!("{stem}{ext}")))
-        .find(|p| p.is_file())
-        .and_then(|p| fs::read_to_string(p).ok())
+    [".ts", ".tsx", ".js", ".mjs", ".cjs"].iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file()).and_then(|p| fs::read_to_string(p).ok())
 }
 
 fn app_port(src: &str) -> Option<u16> {
     let i = find_property(src, "port")?;
-    let digits: String = src[i..]
-        .chars()
-        .skip_while(|c| c.is_whitespace())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let digits: String = src[i..].chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
 }
 
@@ -818,9 +635,7 @@ fn find_property(src: &str, key: &str) -> Option<usize> {
             let mut search = 0;
             while let Some(j) = line[search..].find(key) {
                 let at = search + j;
-                let before_ok = line[..at].chars().last().map_or(true, |c| {
-                    !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
-                });
+                let before_ok = line[..at].chars().last().map_or(true, |c| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$'));
                 let after = line[at + key.len()..].trim_start();
                 let quoted_key = line[..at].ends_with('\'') || line[..at].ends_with('"');
                 if before_ok && !quoted_key && after.starts_with(':') {
@@ -860,10 +675,7 @@ mod tests {
         };
         let pj = |n: &str| format!(r#"{{ "name": "{n}", "version": "1.0.0" }}"#);
         write("node_modules/@a/app-type/package.json", &pj("@a/app-type"));
-        write(
-            "node_modules/@a/app-type/dist/x.app-type.js",
-            "const name = o.name || 'rn-app';\n",
-        );
+        write("node_modules/@a/app-type/dist/x.app-type.js", "const name = o.name || 'rn-app';\n");
         write("node_modules/@a/base/package.json", &pj("@a/base"));
         write("node_modules/@a/base/dist/base.bit-env.js", "const t = require(\"@a/app-type\");\nclass Base {\n  apps() {\n    return [t.from()];\n  }\n}\n");
         write("node_modules/@a/mid/package.json", &pj("@a/mid"));
@@ -872,85 +684,34 @@ mod tests {
         write("node_modules/@a/own/dist/own.bit-env.js", "const b = require(\"@a/base\");\nclass Own extends b.Base {\n  apps() {\n    return [];\n  }\n}\n");
         // a workspace env, source only
         write("envs/my-env/package.json", &pj("@ws/my-env"));
-        write(
-            "envs/my-env/my-env.bit-env.ts",
-            "import { Mid } from '@a/mid';\n\nexport class MyEnv extends Mid {}\n",
-        );
-        assert!(env_provides_app_type(
-            &root.join("node_modules/@a/base"),
-            "rn-app"
-        ));
-        assert!(env_provides_app_type(
-            &root.join("node_modules/@a/mid"),
-            "rn-app"
-        ));
+        write("envs/my-env/my-env.bit-env.ts", "import { Mid } from '@a/mid';\n\nexport class MyEnv extends Mid {}\n");
+        assert!(env_provides_app_type(&root.join("node_modules/@a/base"), "rn-app"));
+        assert!(env_provides_app_type(&root.join("node_modules/@a/mid"), "rn-app"));
         assert!(env_provides_app_type(&root.join("envs/my-env"), "rn-app"));
-        assert!(!env_provides_app_type(
-            &root.join("node_modules/@a/own"),
-            "rn-app"
-        ));
-        assert!(!env_provides_app_type(
-            &root.join("node_modules/@a/base"),
-            "other-app"
-        ));
+        assert!(!env_provides_app_type(&root.join("node_modules/@a/own"), "rn-app"));
+        assert!(!env_provides_app_type(&root.join("node_modules/@a/base"), "other-app"));
         let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn statics() {
-        assert_eq!(
-            class_field_string(
-                "class A {\n  /** name */\n  readonly name = 'default-gateway'\n}",
-                "name"
-            )
-            .as_deref(),
-            Some("default-gateway")
-        );
-        assert_eq!(
-            class_field_string("class B {\n  name = 'bit-app';\n}", "name").as_deref(),
-            Some("bit-app")
-        );
+        assert_eq!(class_field_string("class A {\n  /** name */\n  readonly name = 'default-gateway'\n}", "name").as_deref(), Some("default-gateway"));
+        assert_eq!(class_field_string("class B {\n  name = 'bit-app';\n}", "name").as_deref(), Some("bit-app"));
         let src = "import x from 'y';\n// name: 'nope'\nexport const A: Opts = {\n  name: 'community-cloud',\n  port: 3000,\n  appName: 'x',\n};";
         assert_eq!(app_name(src).as_deref(), Some("community-cloud"));
         assert_eq!(app_port(src), Some(3000));
         let svelte = "import { SvelteApp } from '@acme/svelte-app-type';\n\nexport default SvelteApp.from({\n  appName: 'my-svelte-app',\n  entry: './my-svelte-app.app-root'\n});";
         assert_eq!(app_name(svelte).as_deref(), Some("my-svelte-app"));
         assert_eq!(application_type("node-app", "").as_deref(), Some("node"));
-        assert_eq!(
-            application_type("react-app", "").as_deref(),
-            Some("react-common-js")
-        );
-        assert_eq!(
-            application_type("bit-app", "export default new App({ name: 'x' });"),
-            None
-        );
-        assert_eq!(
-            application_type(
-                "bit-app",
-                "class G {\n  readonly applicationType = 'gateway'\n}"
-            )
-            .as_deref(),
-            Some("gateway")
-        );
-        assert_eq!(
-            application_type(
-                "bit-app",
-                "const o = {\n  name: 'x',\n  applicationType: 'svc',\n};"
-            )
-            .as_deref(),
-            Some("svc")
-        );
-        assert_eq!(
-            application_type("react-native-app", "").as_deref(),
-            Some("react-native-app")
-        );
+        assert_eq!(application_type("react-app", "").as_deref(), Some("react-common-js"));
+        assert_eq!(application_type("bit-app", "export default new App({ name: 'x' });"), None);
+        assert_eq!(application_type("bit-app", "class G {\n  readonly applicationType = 'gateway'\n}").as_deref(), Some("gateway"));
+        assert_eq!(application_type("bit-app", "const o = {\n  name: 'x',\n  applicationType: 'svc',\n};").as_deref(), Some("svc"));
+        assert_eq!(application_type("react-native-app", "").as_deref(), Some("react-native-app"));
         assert_eq!(
             registered_app_types("const t = new NodeAppType('node-app', env); x = new CloudAppType(react?.getReactAppType('bit-cloud'), c);"),
             vec!["node-app".to_string(), "bit-cloud".to_string()]
         );
-        assert_eq!(
-            app_file_type("src/community-cloud.bit-cloud.ts"),
-            Some("bit-cloud")
-        );
+        assert_eq!(app_file_type("src/community-cloud.bit-cloud.ts"), Some("bit-cloud"));
         assert_eq!(app_file_type("index.ts"), None);
         assert_eq!(app_file_type("Foo.Bar.tsx"), None);
         assert_eq!(
@@ -959,14 +720,7 @@ mod tests {
         );
         assert_eq!(imported_packages("// import { X } from '@acme/off';\n/* import '@acme/block'; */\nimport { Y } from '@acme/on'; // from 'trailing'\nconst u = 'http://x';"), vec!["@acme/on".to_string()]);
         assert_eq!(app_type_name("class C {\n  constructor(r) {\n    this.r = r;\n    _defineProperty(this, \"name\", 'bit-cloud');\n  }\n}").as_deref(), Some("bit-cloud"));
-        assert_eq!(
-            app_type_name("class C {\n  constructor() {\n    this.name = 'svc';\n  }\n}")
-                .as_deref(),
-            Some("svc")
-        );
-        assert_eq!(
-            app_type_name("export class C {\n  name = 'edge';\n}").as_deref(),
-            Some("edge")
-        );
+        assert_eq!(app_type_name("class C {\n  constructor() {\n    this.name = 'svc';\n  }\n}").as_deref(), Some("svc"));
+        assert_eq!(app_type_name("export class C {\n  name = 'edge';\n}").as_deref(), Some("edge"));
     }
 }

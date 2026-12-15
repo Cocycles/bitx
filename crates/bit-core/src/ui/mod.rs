@@ -15,8 +15,8 @@ pub mod runtime;
 pub mod schema;
 pub mod server;
 
-use crate::program::BIT;
 use std::net::TcpStream;
+use crate::program::BIT;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -54,15 +54,7 @@ impl Ui {
     pub fn new(ws: Workspace) -> Result<Ui> {
         let public = runtime::ui_bundle(&ws.root)?;
         let model = model::Model::load(ws)?;
-        Ok(Ui {
-            model,
-            public,
-            subscribers: Mutex::new(Vec::new()),
-            cloud: cloud::Cloud::default(),
-            logged: Mutex::new(Default::default()),
-            schemas: Mutex::new(Default::default()),
-            previews: std::sync::OnceLock::new(),
-        })
+        Ok(Ui { model, public, subscribers: Mutex::new(Vec::new()), cloud: cloud::Cloud::default(), logged: Mutex::new(Default::default()), schemas: Mutex::new(Default::default()), previews: std::sync::OnceLock::new() })
     }
 
     /// where an env's preview is served
@@ -76,10 +68,7 @@ impl Ui {
     }
 
     pub fn publish(&self, e: Event) {
-        self.subscribers
-            .lock()
-            .unwrap()
-            .retain(|s| s.send(e.clone()).is_ok());
+        self.subscribers.lock().unwrap().retain(|s| s.send(e.clone()).is_ok());
     }
 
     fn graphql(self: &Arc<Self>, body: &Value) -> Value {
@@ -150,14 +139,7 @@ fn start_preview(ui: &Arc<Ui>, i: usize) {
 /// Node runs each env's code - without touching running servers; then a new server starts, a server the env
 /// joined rebuilds, and the UI refetches the env's components (their preview server changed).
 fn plan_new_envs(ui: &Arc<Ui>, snap: &model::Snapshot) {
-    let Some(envs) = ui
-        .previews
-        .get()
-        .map(|p| p.unplanned(snap))
-        .filter(|e| !e.is_empty())
-    else {
-        return;
-    };
+    let Some(envs) = ui.previews.get().map(|p| p.unplanned(snap)).filter(|e| !e.is_empty()) else { return };
     let ui = ui.clone();
     std::thread::spawn(move || {
         let Some(p) = ui.previews.get() else { return };
@@ -165,42 +147,23 @@ fn plan_new_envs(ui: &Arc<Ui>, snap: &model::Snapshot) {
         let planned = p.plan_new(&snap, &envs);
         let console = console::get();
         for e in &planned.missing {
-            console.line(&format!(
-                " {} new env {e} isn't installed: run {BIT} install to preview its components",
-                console.yellow("⚠")
-            ));
+            console.line(&format!(" {} new env {e} isn't installed: run {BIT} install to preview its components", console.yellow("⚠")));
         }
         for (e, why) in &planned.failed {
-            console.line(&format!(
-                " {} new env {e} has no preview server: {why}",
-                console.yellow("⚠")
-            ));
+            console.line(&format!(" {} new env {e} has no preview server: {why}", console.yellow("⚠")));
         }
         if planned.envs.is_empty() {
             return;
         }
         for (e, server) in &planned.envs {
-            console.line(&format!(
-                " {} new env {}: previewed by {server}",
-                console.green("+"),
-                console::short_env(e)
-            ));
+            console.line(&format!(" {} new env {}: previewed by {server}", console.green("+"), console::short_env(e)));
         }
         p.refresh(&snap);
         for (i, name) in &planned.servers {
-            console.add_server(
-                name,
-                p.components_of(*i, &snap),
-                console::State::Compiling(std::time::Instant::now()),
-            );
+            console.add_server(name, p.components_of(*i, &snap), console::State::Compiling(std::time::Instant::now()));
             start_preview(&ui, *i);
         }
-        for c in snap.comps.iter().filter(|c| {
-            c.report
-                .env
-                .as_ref()
-                .is_some_and(|e| planned.envs.iter().any(|(p, _)| p == e))
-        }) {
+        for c in snap.comps.iter().filter(|c| c.report.env.as_ref().is_some_and(|e| planned.envs.iter().any(|(p, _)| p == e))) {
             ui.publish(Event::ComponentChanged(c.key()));
         }
     });
@@ -208,9 +171,7 @@ fn plan_new_envs(ui: &Arc<Ui>, snap: &model::Snapshot) {
 
 /// The page a preview frame shows for a component bitx can't preview (yet)
 fn no_preview() -> &'static str {
-    crate::cmds!(
-        r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#6b7280;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa"><div style="text-align:center;max-width:420px"><div style="font-size:15px;color:#374151;margin-bottom:6px">No live preview</div><div style="font-size:13px">This component's env runs on Bit's runtime (a core or aspect env), which {BIT} start doesn't run natively yet. <code>{BIT} start --bit-runtime</code> previews it.</div></div></body></html>"#
-    )
+    crate::cmds!(r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#6b7280;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa"><div style="text-align:center;max-width:420px"><div style="font-size:15px;color:#374151;margin-bottom:6px">No live preview</div><div style="font-size:13px">This component's env runs on Bit's runtime (a core or aspect env), which {BIT} start doesn't run natively yet. <code>{BIT} start --bit-runtime</code> previews it.</div></div></body></html>"#)
 }
 
 pub struct App(pub Arc<Ui>);
@@ -258,13 +219,10 @@ impl server::App for App {
                 let path = server::query_param(&req.query, "path").unwrap_or_default();
                 let state = match ui.previews.get().and_then(|p| p.poll(&path)) {
                     Some((preview::Poll::Ready(_), _)) => "ready".to_string(),
-                    Some((preview::Poll::Failed(e), _)) => {
-                        format!("failed: {}", e.lines().next().unwrap_or(""))
-                    }
+                    Some((preview::Poll::Failed(e), _)) => format!("failed: {}", e.lines().next().unwrap_or("")),
                     _ => "starting".to_string(),
                 };
-                Response::new(200, "text/plain; charset=utf-8", state)
-                    .with_header("Cache-Control", "no-store")
+                Response::new(200, "text/plain; charset=utf-8", state).with_header("Cache-Control", "no-store")
             }
             (_, p) if p.starts_with("/preview/") => {
                 let failed = match ui.previews.get().and_then(|pv| pv.poll(p)) {
@@ -272,27 +230,11 @@ impl server::App for App {
                     _ => None,
                 };
                 match failed {
-                    Some(e) => Response::new(
-                        502,
-                        "text/plain; charset=utf-8",
-                        format!("this preview server couldn't start: {e}"),
-                    ),
-                    None if p.rsplit('/').next().unwrap_or("").contains('.')
-                        && !p.ends_with(".html") =>
-                    {
-                        Response::new(
-                            503,
-                            "text/plain; charset=utf-8",
-                            "the preview server is starting",
-                        )
-                        .with_header("Retry-After", "1")
+                    Some(e) => Response::new(502, "text/plain; charset=utf-8", format!("this preview server couldn't start: {e}")),
+                    None if p.rsplit('/').next().unwrap_or("").contains('.') && !p.ends_with(".html") => {
+                        Response::new(503, "text/plain; charset=utf-8", "the preview server is starting").with_header("Retry-After", "1")
                     }
-                    None => Response::new(
-                        200,
-                        "text/html; charset=utf-8",
-                        STARTING.replace("__PATH__", &p.replace('"', "")),
-                    )
-                    .with_header("Cache-Control", "no-store"),
+                    None => Response::new(200, "text/html; charset=utf-8", STARTING.replace("__PATH__", &p.replace('"', ""))).with_header("Cache-Control", "no-store"),
                 }
             }
             // built previews from the scope (components without a running preview server)
@@ -306,9 +248,7 @@ impl server::App for App {
             ("GET" | "HEAD", p) => match ui.file(p) {
                 Some(r) => r,
                 // a client-side route: the app's page
-                None if !p.rsplit('/').next().unwrap_or("").contains('.') => ui
-                    .file("workspace.html")
-                    .unwrap_or_else(Response::not_found),
+                None if !p.rsplit('/').next().unwrap_or("").contains('.') => ui.file("workspace.html").unwrap_or_else(Response::not_found),
                 None => Response::not_found(),
             },
             _ => Response::not_found(),
@@ -325,11 +265,7 @@ impl server::App for App {
 }
 
 /// Components added to or removed from the workspace: linked, the model reloaded, the previews and the UI told.
-fn components_changed(
-    watching: &Arc<Ui>,
-    added: Vec<crate::models::ComponentId>,
-    removed: Vec<crate::models::ComponentId>,
-) {
+fn components_changed(watching: &Arc<Ui>, added: Vec<crate::models::ComponentId>, removed: Vec<crate::models::ComponentId>) {
     let console = console::get();
     // added components are linked (their package.json: a CommonJS component isn't read as an ES module of the
     // workspace's package) - only linked, never a full install: an install can take long (or wait on another one),
@@ -341,24 +277,12 @@ fn components_changed(
         }
     }
     let before = watching.model.snapshot();
-    let Ok(snap) = watching.model.reload() else {
-        return;
-    };
+    let Ok(snap) = watching.model.reload() else { return };
     for id in &added {
-        console.line(&format!(
-            " {} {}/{} added",
-            console.green("+"),
-            id.scope,
-            id.name
-        ));
+        console.line(&format!(" {} {}/{} added", console.green("+"), id.scope, id.name));
     }
     for id in &removed {
-        console.line(&format!(
-            " {} {}/{} removed",
-            console.red("-"),
-            id.scope,
-            id.name
-        ));
+        console.line(&format!(" {} {}/{} removed", console.red("-"), id.scope, id.name));
     }
     if let Some(p) = watching.previews.get() {
         p.refresh(&snap);
@@ -369,10 +293,7 @@ fn components_changed(
     }
     for id in removed {
         let key = format!("{}/{}", id.scope, id.name);
-        let version = before
-            .find(&key)
-            .map(|c| c.version.clone())
-            .unwrap_or_default();
+        let version = before.find(&key).map(|c| c.version.clone()).unwrap_or_default();
         watching.publish(Event::ComponentRemoved(key, version));
     }
 }
@@ -381,9 +302,7 @@ fn components_changed(
 /// changed is changed - every one of them when `compiled` (their output changed), else only those whose files did.
 fn refresh_components(ui: &Arc<Ui>, ids: &[crate::models::ComponentId], compiled: bool) {
     let before = ui.model.snapshot();
-    let Ok(snap) = ui.model.refresh(ids) else {
-        return;
-    };
+    let Ok(snap) = ui.model.refresh(ids) else { return };
     if let Some(p) = ui.previews.get() {
         p.refresh(&snap);
     }
@@ -393,9 +312,7 @@ fn refresh_components(ui: &Arc<Ui>, ids: &[crate::models::ComponentId], compiled
         let Some(now) = snap.find(&key) else { continue };
         match before.find(&key) {
             None => ui.publish(Event::ComponentAdded(key)),
-            Some(was) if compiled || was.hashes != now.hashes => {
-                ui.publish(Event::ComponentChanged(key))
-            }
+            Some(was) if compiled || was.hashes != now.hashes => ui.publish(Event::ComponentChanged(key)),
             Some(_) => {}
         }
     }
@@ -407,17 +324,13 @@ fn subscriptions(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
     use tungstenite::Message;
     let (tx, rx) = mpsc::channel();
     ui.subscribers.lock().unwrap().push(tx);
-    let _ = socket
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = socket.get_ref().set_read_timeout(Some(Duration::from_millis(250)));
     let mut active: Vec<(String, Value)> = Vec::new();
     let mut last_ka = std::time::Instant::now();
     loop {
         match socket.read() {
             Ok(Message::Text(t)) => {
-                let Ok(msg) = serde_json::from_str::<Value>(t.as_str()) else {
-                    continue;
-                };
+                let Ok(msg) = serde_json::from_str::<Value>(t.as_str()) else { continue };
                 let id = msg["id"].as_str().unwrap_or_default().to_string();
                 let reply = match msg["type"].as_str() {
                     Some("connection_init") => Some(json!({ "type": "connection_ack" })),
@@ -440,22 +353,13 @@ fn subscriptions(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
             }
             Ok(Message::Close(_)) => return,
             Ok(_) => {}
-            Err(tungstenite::Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => return,
         }
         while let Ok(event) = rx.try_recv() {
             for (id, payload) in &active {
                 if let Some(data) = event_data(ui, &event, payload) {
-                    if socket
-                        .send(Message::text(
-                            json!({ "type": "data", "id": id, "payload": data }).to_string(),
-                        ))
-                        .is_err()
-                    {
+                    if socket.send(Message::text(json!({ "type": "data", "id": id, "payload": data }).to_string())).is_err() {
                         return;
                     }
                 }
@@ -474,51 +378,22 @@ fn subscriptions(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
     let query = payload["query"].as_str()?;
     let (field, root) = match event {
-        Event::ComponentChanged(id) => (
-            "componentChanged",
-            schema::SubscriptionRoot {
-                ui: ui.clone(),
-                component: id.clone(),
-                removed: None,
-            },
-        ),
-        Event::ComponentAdded(id) => (
-            "componentAdded",
-            schema::SubscriptionRoot {
-                ui: ui.clone(),
-                component: id.clone(),
-                removed: None,
-            },
-        ),
-        Event::ComponentRemoved(id, version) => (
-            "componentRemoved",
-            schema::SubscriptionRoot {
-                ui: ui.clone(),
-                component: id.clone(),
-                removed: Some(version.clone()),
-            },
-        ),
+        Event::ComponentChanged(id) => ("componentChanged", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
+        Event::ComponentAdded(id) => ("componentAdded", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
+        Event::ComponentRemoved(id, version) => ("componentRemoved", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: Some(version.clone()) }),
     };
     if !query.contains(field) {
         return None;
     }
     let doc = gql::parse(query).ok()?;
     let op = gql::operation(&doc, payload["operationName"].as_str()).ok()?;
-    let vars = payload["variables"]
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let vars = payload["variables"].as_object().cloned().unwrap_or_default();
     Some(gql::execute(&op, &vars, &root).to_json())
 }
 
 /// Serve the workspace UI; `on_url` gets the address once it's listening.
 /// `ready`: called once, right before the first line is printed (a caller's progress line ends there).
-pub fn start(
-    ws: Workspace,
-    port: Option<u16>,
-    ready: impl FnOnce(),
-    mut on_url: impl FnMut(&str),
-) -> Result<()> {
+pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url: impl FnMut(&str)) -> Result<()> {
     let t0 = std::time::Instant::now();
     // what the dev servers print, and details the terminal doesn't need
     let log = ws.root.join("node_modules/.cache/bitx/start.log");
@@ -539,10 +414,7 @@ pub fn start(
     let n = snap.comps.len();
     ready();
     // (started: the server runs for hours, the heartbeat was for its startup)
-    crate::progress::log_file(&format!(
-        "start: serving {n} components at {addr} after {:.1}s",
-        t0.elapsed().as_secs_f64()
-    ));
+    crate::progress::log_file(&format!("start: serving {n} components at {addr} after {:.1}s", t0.elapsed().as_secs_f64()));
     crate::diag::heartbeat_stop();
     console.line(&format!(
         " {} {} {}",
@@ -553,34 +425,14 @@ pub fn start(
             snap.name,
             if n == 1 { "" } else { "s" },
             previews.server_count(),
-            if previews.server_count() == 1 {
-                ""
-            } else {
-                "s"
-            },
+            if previews.server_count() == 1 { "" } else { "s" },
             t0.elapsed().as_secs_f64()
         ))
     ));
     let url = format!("http://localhost:{}", addr.port());
     console.line(&format!(" {} {}", console.green("✓"), console.cyan(&url)));
     let warm_set: std::collections::HashSet<usize> = warm.iter().copied().collect();
-    console.servers(
-        previews
-            .listing(&snap)
-            .into_iter()
-            .map(|(i, name, comps)| {
-                (
-                    name,
-                    comps,
-                    if warm_set.contains(&i) {
-                        console::State::Compiling(std::time::Instant::now())
-                    } else {
-                        console::State::Lazy
-                    },
-                )
-            })
-            .collect(),
-    );
+    console.servers(previews.listing(&snap).into_iter().map(|(i, name, comps)| (name, comps, if warm_set.contains(&i) { console::State::Compiling(std::time::Instant::now()) } else { console::State::Lazy })).collect());
     let _ = ui.previews.set(previews);
     for i in warm {
         start_preview(&ui, i);
@@ -589,31 +441,15 @@ pub fn start(
     let watching = ui.clone();
     std::thread::spawn(move || {
         let watched = crate::watch::watch(&watching.model.ws, |e| {
-            if let crate::watch::Event::Compiled {
-                ids, errors, ms, ..
-            } = e
-            {
+            if let crate::watch::Event::Compiled { ids, errors, ms, .. } = e {
                 let console = console::get();
                 for (id, err) in &errors {
-                    console.line(&format!(
-                        " {} {id} failed to compile: {}",
-                        console.red("✗"),
-                        err.lines().next().unwrap_or(err)
-                    ));
+                    console.line(&format!(" {} {id} failed to compile: {}", console.red("✗"), err.lines().next().unwrap_or(err)));
                     console.detail(&format!("{id}: {err}"));
                 }
-                let ok: Vec<String> = ids
-                    .iter()
-                    .filter(|i| !errors.iter().any(|(e, _)| e == *i))
-                    .map(|i| format!("{}/{}", i.scope, i.name))
-                    .collect();
+                let ok: Vec<String> = ids.iter().filter(|i| !errors.iter().any(|(e, _)| e == *i)).map(|i| format!("{}/{}", i.scope, i.name)).collect();
                 if !ok.is_empty() {
-                    console.line(&format!(
-                        " {} {} {}",
-                        console.cyan("↻"),
-                        ok.join(", "),
-                        console.dim(&format!("recompiled {ms}ms"))
-                    ));
+                    console.line(&format!(" {} {} {}", console.cyan("↻"), ok.join(", "), console.dim(&format!("recompiled {ms}ms"))));
                 }
                 if let Some(p) = watching.previews.get() {
                     p.compiled(&ids);
@@ -627,22 +463,9 @@ pub fn start(
                 // what changed between the model's first build and the watch's start (a busy machine starts the
                 // watch late) comes as no event: the components the watch found, against the model's
                 let snap = watching.model.snapshot();
-                let known: std::collections::BTreeSet<&crate::models::ComponentId> = snap
-                    .comps
-                    .iter()
-                    .filter(|c| c.root_dir.as_deref() != Some("."))
-                    .map(|c| &c.id)
-                    .collect();
-                let added: Vec<crate::models::ComponentId> = found
-                    .iter()
-                    .filter(|id| !known.contains(id))
-                    .cloned()
-                    .collect();
-                let removed: Vec<crate::models::ComponentId> = known
-                    .iter()
-                    .filter(|id| !found.contains(id))
-                    .map(|id| (*id).clone())
-                    .collect();
+                let known: std::collections::BTreeSet<&crate::models::ComponentId> = snap.comps.iter().filter(|c| c.root_dir.as_deref() != Some(".")).map(|c| &c.id).collect();
+                let added: Vec<crate::models::ComponentId> = found.iter().filter(|id| !known.contains(id)).cloned().collect();
+                let removed: Vec<crate::models::ComponentId> = known.iter().filter(|id| !found.contains(id)).map(|id| (*id).clone()).collect();
                 if !added.is_empty() || !removed.is_empty() {
                     let only: Vec<String> = added.iter().map(|i| i.to_string()).collect();
                     let _ = crate::compile::compile(&watching.model.ws, &only, false);
@@ -655,10 +478,7 @@ pub fn start(
         // never silently: without the watcher the UI stops following changes
         if let Err(e) = watched {
             let console = console::get();
-            console.line(&format!(
-                " {} stopped watching for changes: {e:#} (restart {BIT} start)",
-                console.red("✗")
-            ));
+            console.line(&format!(" {} stopped watching for changes: {e:#} (restart {BIT} start)", console.red("✗")));
         }
     });
     on_url(&url);

@@ -51,10 +51,7 @@ fn assert_clean(status: &Value) {
         "snappedComponents",
         "componentsWithIssues",
     ] {
-        assert!(
-            status[key].as_array().map_or(true, Vec::is_empty),
-            "{key} not empty: {status}"
-        );
+        assert!(status[key].as_array().map_or(true, Vec::is_empty), "{key} not empty: {status}");
     }
 }
 
@@ -65,11 +62,7 @@ fn default_eject_succeeds() {
     let h = exported_three();
     let r = h.run("eject comp1 -x");
     assert!(r.ok, "eject failed:\n{}", r.out);
-    assert!(
-        h.bitmap().get("comp1").is_none(),
-        "comp1 still in .bitmap: {}",
-        h.bitmap()
-    );
+    assert!(h.bitmap().get("comp1").is_none(), "comp1 still in .bitmap: {}", h.bitmap());
 }
 
 /// … › eject with the default options › should delete the original component files from the file-system.
@@ -87,14 +80,8 @@ fn default_eject_removes_the_component_from_the_bitmap() {
     let h = exported_three();
     h.bit("eject comp1 -x");
     let bitmap = h.bitmap();
-    assert!(
-        bitmap.get("comp1").is_none(),
-        "comp1 still in .bitmap: {bitmap}"
-    );
-    assert!(
-        bitmap.get("comp2").is_some() && bitmap.get("comp3").is_some(),
-        "{bitmap}"
-    );
+    assert!(bitmap.get("comp1").is_none(), "comp1 still in .bitmap: {bitmap}");
+    assert!(bitmap.get("comp2").is_some() && bitmap.get("comp3").is_some(), "{bitmap}");
 }
 
 /// … › eject with the default options › bit status should show a clean state.
@@ -111,10 +98,7 @@ fn default_eject_keeps_the_scope_objects() {
     let h = exported_three();
     h.bit("eject comp1 -x");
     let comp = h.json(&format!("cat-component {R}/comp1"));
-    assert!(
-        comp["versions"]["0.0.1"].is_string(),
-        "comp1's model lost its version: {comp}"
-    );
+    assert!(comp["versions"]["0.0.1"].is_string(), "comp1's model lost its version: {comp}");
 }
 
 /// … › eject with --keep-files flag › should keep the original component files from the file-system intact.
@@ -125,9 +109,5 @@ fn eject_keep_files_keeps_the_component_files() {
     h.bit("eject comp1 --keep-files -x");
     assert!(h.path("comp1").is_dir(), "comp1 dir removed");
     assert_eq!(h.read("comp1/index.js"), before);
-    assert!(
-        h.bitmap().get("comp1").is_none(),
-        "comp1 still in .bitmap: {}",
-        h.bitmap()
-    );
+    assert!(h.bitmap().get("comp1").is_none(), "comp1 still in .bitmap: {}", h.bitmap());
 }

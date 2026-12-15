@@ -20,10 +20,7 @@ fn setup() -> Helper {
     h.bit("tag");
     h.bit("export");
     let model = h.json("cat-component comp2");
-    let hash = model["versions"]["0.0.1"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{model}"))
-        .to_string();
+    let hash = model["versions"]["0.0.1"].as_str().unwrap_or_else(|| panic!("{model}")).to_string();
     fs::remove_file(h.path(&format!(".bit/objects/{}/{}", &hash[..2], &hash[2..]))).unwrap();
     h.write("comp1/index.js", "module.exports = () => 'comp1 v2';");
     h
@@ -33,20 +30,14 @@ fn setup() -> Helper {
 fn snap_of_another_component_fails_with_outdated_objects() {
     let h = setup();
     let out = h.fails("snap comp1");
-    assert!(
-        out.contains("outdated objects") && out.contains("comp2@0.0.1"),
-        "{out}"
-    );
+    assert!(out.contains("outdated objects") && out.contains("comp2@0.0.1"), "{out}");
 }
 
 #[test]
 fn tag_of_another_component_fails_with_outdated_objects() {
     let h = setup();
     let out = h.fails("tag comp1");
-    assert!(
-        out.contains("outdated objects") && out.contains("comp2@0.0.1"),
-        "{out}"
-    );
+    assert!(out.contains("outdated objects") && out.contains("comp2@0.0.1"), "{out}");
 }
 
 #[test]

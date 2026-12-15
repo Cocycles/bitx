@@ -28,10 +28,7 @@ impl Toolchain {
         // (the root's Cargo.toml is often only the Cargo workspace - no `[package]`: a Python or Java project there
         // is the root's component)
         let root_dir = same_dir(root, dir);
-        if dir.join("Cargo.toml").is_file()
-            && (!dir.join("package.json").is_file() || root_dir)
-            && (!root_dir || crate::cargo::is_package(dir))
-        {
+        if dir.join("Cargo.toml").is_file() && (!dir.join("package.json").is_file() || root_dir) && (!root_dir || crate::cargo::is_package(dir)) {
             return Some(Toolchain::Cargo);
         }
         if dir.join("package.json").is_file() {
@@ -40,17 +37,10 @@ impl Toolchain {
         // (a workspace taking no Python, Java or Go components - every one made before them - probes nothing more:
         // this is asked for every component by most commands)
         let langs = languages(root);
-        if langs
-            .as_ref()
-            .is_some_and(|l| !l.iter().any(|x| x == "python" || x == "java" || x == "go"))
-        {
+        if langs.as_ref().is_some_and(|l| !l.iter().any(|x| x == "python" || x == "java" || x == "go")) {
             return None;
         }
-        Toolchain::of_dir(dir).filter(|t| {
-            langs
-                .as_ref()
-                .is_none_or(|l| l.iter().any(|x| x == t.name()))
-        })
+        Toolchain::of_dir(dir).filter(|t| langs.as_ref().is_none_or(|l| l.iter().any(|x| x == t.name())))
     }
 
     /// The toolchain `dir`'s manifests make it, whatever the workspace enables: a folder with a package.json is an
@@ -120,11 +110,7 @@ impl Toolchain {
 /// pyproject.toml, pom.xml or go.mod into a component, or hands an existing component to another toolchain. A
 /// directory that isn't a workspace yet (`bitx init`, `bitx impact` without one) has them all.
 pub fn languages(root: &Path) -> Option<Vec<String>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, Option<Vec<String>>)>,
-        >,
-    > = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, Option<Vec<String>>)>>> = std::sync::OnceLock::new();
     let file = root.join(crate::workspace::WORKSPACE_JSONC);
     let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
@@ -137,16 +123,8 @@ pub fn languages(root: &Path) -> Option<Vec<String>> {
         Ok(src) => Some(
             crate::workspace::jsonc::parse(&src)
                 .ok()
-                .and_then(|c| {
-                    c["teambit.workspace/workspace"]["languages"]
-                        .as_array()
-                        .cloned()
-                })
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
+                .and_then(|c| c["teambit.workspace/workspace"]["languages"].as_array().cloned())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
         ),
     };
@@ -171,19 +149,13 @@ pub fn enabled_in_config(ws_config: Option<&serde_json::Value>, t: Toolchain) ->
 pub fn enabled_in(ws_config: Option<&serde_json::Value>, lang: &str) -> bool {
     match ws_config {
         None => true,
-        Some(c) => c["teambit.workspace/workspace"]["languages"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x == lang)),
+        Some(c) => c["teambit.workspace/workspace"]["languages"].as_array().is_some_and(|a| a.iter().any(|x| x == lang)),
     }
 }
 
 /// `a` and `b` are the same directory (`root/.` is `root`).
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect::<std::path::PathBuf>()
-    };
+    let norm = |p: &Path| p.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect::<std::path::PathBuf>();
     norm(a) == norm(b)
 }
 
@@ -198,43 +170,17 @@ pub enum Installed {
 
 /// Every manifest file that declares a component, whatever its language (watch re-reads the components when
 /// one changes).
-pub const MANIFESTS: &[&str] = &[
-    "package.json",
-    "Cargo.toml",
-    "pyproject.toml",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "settings.gradle",
-    "settings.gradle.kts",
-    "go.mod",
-    "go.work",
-];
+pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "go.mod", "go.work"];
 
 /// The manifest a repo's root has, for messages ("keeps your package.json"): package.json, else Cargo.toml,
 /// pyproject.toml, pom.xml, the Gradle build file, go.mod.
 pub fn root_manifest(root: &Path) -> &'static str {
-    [
-        "package.json",
-        "Cargo.toml",
-        "pyproject.toml",
-        "pom.xml",
-        "build.gradle.kts",
-        "build.gradle",
-        "go.mod",
-    ]
-    .into_iter()
-    .find(|m| root.join(m).is_file())
-    .unwrap_or("package.json")
+    ["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle.kts", "build.gradle", "go.mod"].into_iter().find(|m| root.join(m).is_file()).unwrap_or("package.json")
 }
 
 /// A directory with its own manifest is a package of its own (its files aren't its parent's).
 pub fn has_manifest(dir: &Path) -> bool {
-    dir.join("package.json").is_file()
-        || dir.join("Cargo.toml").is_file()
-        || crate::python::is_project(dir)
-        || crate::java::is_module(dir)
-        || crate::go::is_module(dir)
+    dir.join("package.json").is_file() || dir.join("Cargo.toml").is_file() || crate::python::is_project(dir) || crate::java::is_module(dir) || crate::go::is_module(dir)
 }
 
 // ---- dependencies between components ---------------------------------------------------------------------------
@@ -262,17 +208,9 @@ fn facts(root: &Path, components: &[(ComponentId, String)], with_imports: bool) 
                 env,
                 names: env.names(root, &dir),
                 refs: env.refs(root, d),
-                provides: if with_imports {
-                    env.provides(&dir)
-                } else {
-                    Vec::new()
-                },
+                provides: if with_imports { env.provides(&dir) } else { Vec::new() },
                 // (a component on a published release of the workspace's packages imports that release)
-                imports: if with_imports && !env.uses_published_workspace(&dir) {
-                    env.imports(&dir)
-                } else {
-                    Vec::new()
-                },
+                imports: if with_imports && !env.uses_published_workspace(&dir) { env.imports(&dir) } else { Vec::new() },
             })
         })
         .collect()
@@ -297,12 +235,7 @@ pub fn manifest_graph(root: &Path, components: &[(ComponentId, String)]) -> Mani
         }
         d.sort();
     }
-    ManifestGraph {
-        deps,
-        dev_only,
-        undeclared,
-        test_only,
-    }
+    ManifestGraph { deps, dev_only, undeclared, test_only }
 }
 
 /// What the manifests say about the dependencies between core env components.
@@ -320,15 +253,8 @@ pub struct ManifestGraph {
 
 type Graph = HashMap<ComponentId, Vec<ComponentId>>;
 
-fn graph(
-    _root: &Path,
-    components: &[(ComponentId, String)],
-    facts: &[Facts],
-) -> (Graph, std::collections::HashSet<(ComponentId, ComponentId)>) {
-    let by_dir: HashMap<String, &ComponentId> = components
-        .iter()
-        .map(|(id, d)| (crate::core_envs::normalize(d), id))
-        .collect();
+fn graph(_root: &Path, components: &[(ComponentId, String)], facts: &[Facts]) -> (Graph, std::collections::HashSet<(ComponentId, ComponentId)>) {
+    let by_dir: HashMap<String, &ComponentId> = components.iter().map(|(id, d)| (crate::core_envs::normalize(d), id)).collect();
     // (env, name) → the component going by it
     let mut by_name: HashMap<(Toolchain, &str), &ComponentId> = HashMap::new();
     for f in facts {
@@ -343,12 +269,8 @@ fn graph(
         let mut deps: Vec<(ComponentId, bool)> = Vec::new();
         for r in &f.refs {
             let dep = match &r.to {
-                crate::core_envs::Ref::Dir(p) => {
-                    by_dir.get(&crate::core_envs::normalize(p)).copied()
-                }
-                crate::core_envs::Ref::Name(n) => {
-                    by_name.get(&(f.env.toolchain(), n.as_str())).copied()
-                }
+                crate::core_envs::Ref::Dir(p) => by_dir.get(&crate::core_envs::normalize(p)).copied(),
+                crate::core_envs::Ref::Name(n) => by_name.get(&(f.env.toolchain(), n.as_str())).copied(),
             };
             if let Some(dep) = dep.filter(|dep| **dep != f.id) {
                 match deps.iter_mut().find(|(d, _)| d == dep) {
@@ -374,12 +296,8 @@ fn graph(
 /// `src/test/…`, Go's `x_test.go` and `testdata/…`): what only its tests need.
 pub fn is_test_path(rel: &str) -> bool {
     let file = rel.rsplit('/').next().unwrap_or(rel);
-    rel.split('/').any(|seg| {
-        matches!(
-            seg,
-            "tests" | "test" | "testing" | "integration_tests" | "testFixtures" | "testdata"
-        )
-    }) || file.starts_with("test_")
+    rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "integration_tests" | "testFixtures" | "testdata"))
+        || file.starts_with("test_")
         || file.ends_with("_test.py")
         || file.ends_with("_test.go")
         || file == "conftest.py"
@@ -387,10 +305,7 @@ pub fn is_test_path(rel: &str) -> bool {
 
 /// Undeclared imports of other workspace components: those in code (`file -> import (component)` lines, an issue),
 /// and those only tests make (component → the components they import: dev dependencies, recorded as such).
-type Undeclared = (
-    HashMap<ComponentId, Vec<String>>,
-    HashMap<ComponentId, Vec<ComponentId>>,
-);
+type Undeclared = (HashMap<ComponentId, Vec<String>>, HashMap<ComponentId, Vec<ComponentId>>);
 
 fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) -> Undeclared {
     let mut out: HashMap<ComponentId, Vec<String>> = HashMap::new();
@@ -399,10 +314,7 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
     let mut providers: HashMap<(Toolchain, &str), Vec<&ComponentId>> = HashMap::new();
     for f in facts {
         for n in &f.provides {
-            providers
-                .entry((f.env.toolchain(), n.as_str()))
-                .or_default()
-                .push(&f.id);
+            providers.entry((f.env.toolchain(), n.as_str())).or_default().push(&f.id);
         }
     }
     if providers.is_empty() {
@@ -423,17 +335,9 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
             // (`com.acme.money` of `com.acme.money.Money`), the env saying whether it matches, and the most specific
             // one anyone provides decides - the component's own (its class in a package another module shares too)
             // or a declared dependency's is fine
-            let mut prefixes: Vec<&str> = import
-                .char_indices()
-                .filter(|(_, c)| *c == '.')
-                .map(|(i, _)| &import[..i])
-                .chain(std::iter::once(import.as_str()))
-                .collect();
+            let mut prefixes: Vec<&str> = import.char_indices().filter(|(_, c)| *c == '.').map(|(i, _)| &import[..i]).chain(std::iter::once(import.as_str())).collect();
             prefixes.reverse();
-            let owners = prefixes
-                .into_iter()
-                .filter(|p| f.env.import_matches(import, p))
-                .find_map(|p| providers.get(&(f.env.toolchain(), p)));
+            let owners = prefixes.into_iter().filter(|p| f.env.import_matches(import, p)).find_map(|p| providers.get(&(f.env.toolchain(), p)));
             let Some(owners) = owners else { continue };
             // (a dependency's dependencies come along wherever it's installed: Maven's compile scope, Python's
             // requirements)
@@ -471,31 +375,14 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
 /// optionally (dev, test, an extra): what its version records as its component dependencies. `components`: every
 /// workspace component's id → (version, rootDir). The other components' names (what manifests refer to them by) are
 /// read once per workspace and process.
-pub fn manifest_deps_of(
-    root: &Path,
-    components: &HashMap<ComponentId, (String, String)>,
-    dir: &Path,
-) -> Vec<(ComponentId, bool)> {
+pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, String)>, dir: &Path) -> Vec<(ComponentId, bool)> {
     type Names = HashMap<(Toolchain, String), ComponentId>;
-    static NAMES: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<Names>)>>,
-    > = std::sync::OnceLock::new();
-    let Some(env) = crate::core_envs::for_dir(root, dir) else {
-        return Vec::new();
-    };
-    let rel = dir
-        .strip_prefix(root)
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<Names>)>>> = std::sync::OnceLock::new();
+    let Some(env) = crate::core_envs::for_dir(root, dir) else { return Vec::new() };
+    let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
     // (the caches are read and filled under their lock, never computed under it: the computing can run rayon jobs,
     // and a worker waiting in them can be handed another component's call here - which would wait on the lock forever)
-    let cached = NAMES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .get(root)
-        .filter(|(n, _)| *n == components.len())
-        .map(|(_, m)| m.clone());
+    let cached = NAMES.get_or_init(Default::default).lock().unwrap().get(root).filter(|(n, _)| *n == components.len()).map(|(_, m)| m.clone());
     let names = match cached {
         Some(m) => m,
         None => {
@@ -509,32 +396,18 @@ pub fn manifest_deps_of(
                 }
             }
             let m = std::sync::Arc::new(m);
-            NAMES
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap()
-                .insert(root.to_path_buf(), (components.len(), m.clone()));
+            NAMES.get_or_init(Default::default).lock().unwrap().insert(root.to_path_buf(), (components.len(), m.clone()));
             m
         }
     };
-    let own = components
-        .iter()
-        .find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(&rel))
-        .map(|(id, _)| id.clone());
+    let own = components.iter().find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(&rel)).map(|(id, _)| id.clone());
     let mut out: Vec<(ComponentId, bool)> = Vec::new();
     for r in env.refs(root, &rel) {
         let dep = match &r.to {
-            crate::core_envs::Ref::Dir(p) => components
-                .iter()
-                .find(|(_, (_, d))| {
-                    crate::core_envs::normalize(d) == crate::core_envs::normalize(p)
-                })
-                .map(|(id, _)| id.clone()),
+            crate::core_envs::Ref::Dir(p) => components.iter().find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(p)).map(|(id, _)| id.clone()),
             crate::core_envs::Ref::Name(n) => names.get(&(env.toolchain(), n.clone())).cloned(),
         };
-        let Some(dep) = dep.filter(|d| Some(d) != own.as_ref()) else {
-            continue;
-        };
+        let Some(dep) = dep.filter(|d| Some(d) != own.as_ref()) else { continue };
         match out.iter_mut().find(|(d, _)| *d == dep) {
             Some(e) => e.1 &= r.dev,
             None => out.push((dep, r.dev)),
@@ -544,30 +417,15 @@ pub fn manifest_deps_of(
     // read once per workspace and process)
     if let Some(own) = &own {
         type TestOnly = HashMap<ComponentId, Vec<ComponentId>>;
-        static TEST_ONLY: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<TestOnly>)>>,
-        > = std::sync::OnceLock::new();
-        let cached = TEST_ONLY
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .get(root)
-            .filter(|(n, _)| *n == components.len())
-            .map(|(_, m)| m.clone());
+        static TEST_ONLY: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<TestOnly>)>>> = std::sync::OnceLock::new();
+        let cached = TEST_ONLY.get_or_init(Default::default).lock().unwrap().get(root).filter(|(n, _)| *n == components.len()).map(|(_, m)| m.clone());
         let test_only = match cached {
             Some(m) => m,
             None => {
                 // (manifest_graph runs rayon jobs: not under the lock)
-                let list: Vec<(ComponentId, String)> = components
-                    .iter()
-                    .map(|(id, (_, d))| (id.clone(), d.clone()))
-                    .collect();
+                let list: Vec<(ComponentId, String)> = components.iter().map(|(id, (_, d))| (id.clone(), d.clone())).collect();
                 let m = std::sync::Arc::new(manifest_graph(root, &list).test_only);
-                TEST_ONLY
-                    .get_or_init(Default::default)
-                    .lock()
-                    .unwrap()
-                    .insert(root.to_path_buf(), (components.len(), m.clone()));
+                TEST_ONLY.get_or_init(Default::default).lock().unwrap().insert(root.to_path_buf(), (components.len(), m.clone()));
                 m
             }
         };
@@ -589,34 +447,14 @@ pub fn manifest_deps_of(
 /// isolated build (a crate's `Cargo.toml`); `workspace`: what its workspace root sets for it (a Cargo workspace's
 /// `[patch]` and `[profile]`). Its `schemaVersion` isn't legacy Bit's (`2.0`): legacy skips it ("If
 /// the schema version is not supported, then we just ignore the data") and never turns it into a pnpm lockfile.
-pub fn version_graph(
-    lock: &serde_json::Value,
-    root: &str,
-    components: &HashMap<String, (String, String)>,
-    toolchains: &serde_json::Value,
-    manifests: &serde_json::Map<String, serde_json::Value>,
-    workspace: &serde_json::Map<String, serde_json::Value>,
-) -> Option<Vec<u8>> {
+pub fn version_graph(lock: &serde_json::Value, root: &str, components: &HashMap<String, (String, String)>, toolchains: &serde_json::Value, manifests: &serde_json::Map<String, serde_json::Value>, workspace: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
     let all = lock["packages"].as_object()?;
     all.get(root)?;
     // the component's own node without its version (its Version says which): consecutive versions whose
     // dependencies didn't change share one graph object
-    let own = root
-        .rsplit_once('@')
-        .map(|(p, _)| p.to_string())
-        .unwrap_or_else(|| root.to_string());
-    let rename = |id: &str| {
-        if id == root {
-            own.clone()
-        } else {
-            components
-                .get(id)
-                .map(|(_, p)| p.clone())
-                .unwrap_or_else(|| id.to_string())
-        }
-    };
-    let mut packages: std::collections::BTreeMap<String, serde_json::Value> =
-        std::collections::BTreeMap::new();
+    let own = root.rsplit_once('@').map(|(p, _)| p.to_string()).unwrap_or_else(|| root.to_string());
+    let rename = |id: &str| if id == root { own.clone() } else { components.get(id).map(|(_, p)| p.clone()).unwrap_or_else(|| id.to_string()) };
+    let mut packages: std::collections::BTreeMap<String, serde_json::Value> = std::collections::BTreeMap::new();
     let mut todo = vec![root.to_string()];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = todo.pop() {
@@ -628,14 +466,7 @@ pub fn version_graph(
         out.remove("workspace");
         if let Some((component, _)) = components.get(&id) {
             // (its own: the component's id; another's: at its version)
-            let c = if id == root {
-                component
-                    .rsplit_once('@')
-                    .map(|(c, _)| c)
-                    .unwrap_or(component)
-            } else {
-                component
-            };
+            let c = if id == root { component.rsplit_once('@').map(|(c, _)| c).unwrap_or(component) } else { component };
             out.insert("component".into(), serde_json::json!(c));
         }
         if let Some(deps) = out.get_mut("dependencies").and_then(|d| d.as_array_mut()) {
@@ -659,16 +490,10 @@ pub fn version_graph(
     // the component's manifests as it builds outside the workspace (a crate's Cargo.toml with what it inherits
     // written in): what an isolated build - bitx sign - writes in place of the stored ones
     if !manifests.is_empty() {
-        graph.insert(
-            "manifests".into(),
-            serde_json::Value::Object(manifests.clone()),
-        );
+        graph.insert("manifests".into(), serde_json::Value::Object(manifests.clone()));
     }
     if !workspace.is_empty() {
-        graph.insert(
-            "workspace".into(),
-            serde_json::Value::Object(workspace.clone()),
-        );
+        graph.insert("workspace".into(), serde_json::Value::Object(workspace.clone()));
     }
     serde_json::to_vec(&canonical(serde_json::Value::Object(graph))).ok()
 }
@@ -676,25 +501,17 @@ pub fn version_graph(
 /// Dependency edges in one order: by the package they point to, then by their canonical form (an optional edge with
 /// extras and a plain one to the same package).
 pub(crate) fn sort_edges(edges: &mut [serde_json::Value]) {
-    edges.sort_by_cached_key(|e| {
-        (
-            e["id"].as_str().unwrap_or_default().to_string(),
-            canonical(e.clone()).to_string(),
-        )
-    });
+    edges.sort_by_cached_key(|e| (e["id"].as_str().unwrap_or_default().to_string(), canonical(e.clone()).to_string()));
 }
 
 /// `v` with every object's keys sorted (serde_json keeps insertion order here): one serialization per graph.
 fn canonical(v: serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => {
-            let sorted: std::collections::BTreeMap<String, serde_json::Value> =
-                m.into_iter().map(|(k, v)| (k, canonical(v))).collect();
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = m.into_iter().map(|(k, v)| (k, canonical(v))).collect();
             serde_json::Value::Object(sorted.into_iter().collect())
         }
-        serde_json::Value::Array(a) => {
-            serde_json::Value::Array(a.into_iter().map(canonical).collect())
-        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(canonical).collect()),
         other => other,
     }
 }

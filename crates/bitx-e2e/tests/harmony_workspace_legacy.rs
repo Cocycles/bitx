@@ -25,10 +25,7 @@ fn the_first_tag_has_its_own_files() {
     h.bit("tag");
     let out = h.bit("cat-component comp1@0.0.1");
     let version: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
-    let hash = version["files"][0]["file"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no file: {version}"))
-        .to_string();
+    let hash = version["files"][0]["file"].as_str().unwrap_or_else(|| panic!("no file: {version}")).to_string();
     let content = h.bit(&format!("cat-object {hash} --raw"));
     assert!(content.contains("comp1"), "{content}");
     assert!(!content.contains("v2"), "{content}");

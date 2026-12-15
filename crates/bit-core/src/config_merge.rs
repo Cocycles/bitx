@@ -61,20 +61,12 @@ struct Ext<'a> {
 impl<'a> Ext<'a> {
     fn of(e: &'a Value) -> Option<Self> {
         let bare = ext_id(e)?;
-        let version = e["extensionId"]["version"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(String::from);
+        let version = e["extensionId"]["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
         let string_id = match &version {
             Some(v) => format!("{bare}@{v}"),
             None => bare.clone(),
         };
-        Some(Self {
-            string_id,
-            bare,
-            version,
-            raw: e,
-        })
+        Some(Self { string_id, bare, version, raw: e })
     }
 
     /// legacy getConfig: the raw config without `__specific` ("-" when removed)
@@ -96,12 +88,7 @@ impl<'a> Ext<'a> {
 }
 
 fn exts(v: &Version) -> Vec<Ext<'_>> {
-    v.value["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Ext::of)
-        .collect()
+    v.value["extensions"].as_array().into_iter().flatten().filter_map(Ext::of).collect()
 }
 
 /// legacy findExtension(id, ignoreVersion = true): an entry whose id without version equals `id`. The config merger
@@ -170,17 +157,9 @@ fn config_policy(config: &Value) -> Vec<PolicyEntry> {
             }
             Value::Object(m) => {
                 for (name, v) in m {
-                    let version = v
-                        .as_str()
-                        .map(String::from)
-                        .or_else(|| v["version"].as_str().map(String::from));
+                    let version = v.as_str().map(String::from).or_else(|| v["version"].as_str().map(String::from));
                     let Some(version) = version else { continue };
-                    out.push(PolicyEntry {
-                        name: name.clone(),
-                        version,
-                        lifecycle: lifecycle_of(key),
-                        force: true,
-                    });
+                    out.push(PolicyEntry { name: name.clone(), version, lifecycle: lifecycle_of(key), force: true });
                 }
             }
             _ => {}
@@ -202,12 +181,7 @@ struct DataDep {
 }
 
 fn data_deps(v: &Version) -> Vec<DataDep> {
-    let Some(dr) = v.value["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))
-    else {
+    let Some(dr) = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER)) else {
         return vec![];
     };
     let policy = dr["data"]["policy"].as_array().cloned().unwrap_or_default();
@@ -218,11 +192,7 @@ fn data_deps(v: &Version) -> Vec<DataDep> {
         .map(|d| {
             let is_component = d["__type"] == "component";
             let raw_id = d["id"].as_str().unwrap_or_default();
-            let id = if is_component {
-                raw_id.split('@').next().unwrap_or(raw_id).to_string()
-            } else {
-                raw_id.to_string()
-            };
+            let id = if is_component { raw_id.split('@').next().unwrap_or(raw_id).to_string() } else { raw_id.to_string() };
             let version = d["version"].as_str().unwrap_or_default().to_string();
             let policy_ver = if is_component {
                 match policy.iter().find(|p| p["dependencyId"] == id.as_str()) {
@@ -286,8 +256,7 @@ pub(crate) struct ConfigMerger<'a> {
 
 impl ConfigMerger<'_> {
     fn in_workspace_or_other_lane(&self, id: &str, version_on_other: Option<&str>) -> bool {
-        self.workspace_ids.contains_key(id)
-            || version_on_other.is_some_and(|v| self.other_lane_ids.contains(&format!("{id}@{v}")))
+        self.workspace_ids.contains_key(id) || version_on_other.is_some_and(|v| self.other_lane_ids.contains(&format!("{id}@{v}")))
     }
 
     pub fn merge(&self) -> ConfigMergeResult {
@@ -297,17 +266,11 @@ impl ConfigMerger<'_> {
         // populateEnvs
         let env_of = |list: &[Ext]| -> Option<String> {
             let e = list.iter().find(|e| e.bare == ENVS)?;
-            e.raw["config"]["env"]
-                .as_str()
-                .or_else(|| e.raw["data"]["id"].as_str())
-                .map(String::from)
+            e.raw["config"]["env"].as_str().or_else(|| e.raw["data"]["id"].as_str()).map(String::from)
         };
         let env = |list: &[Ext], record: bool, handled: &mut Vec<String>| -> Option<EnvData> {
             let id = env_of(list)?;
-            let mut d = EnvData {
-                id: id.clone(),
-                version: None,
-            };
+            let mut d = EnvData { id: id.clone(), version: None };
             if let Some(e) = find(list, &id) {
                 if record {
                     handled.push(e.string_id.clone());
@@ -332,8 +295,7 @@ impl ConfigMerger<'_> {
                 let r = if c.bare == DEP_RESOLVER {
                     Some(self.deps_merge(c, o, b, &is_env))
                 } else {
-                    self.basic(&c.string_id, c.config(), o.config(), b.map(|b| b.config()))
-                        .map(|r| keep_specific(r, o.specific()))
+                    self.basic(&c.string_id, c.config(), o.config(), b.map(|b| b.config())).map(|r| keep_specific(r, o.specific()))
                 };
                 results.extend(r);
                 continue;
@@ -341,20 +303,9 @@ impl ConfigMerger<'_> {
             if b.is_some() {
                 // removed on other
                 match self.strategy {
-                    Some(Strategy::Theirs) => results.push(AspectResult {
-                        id: c.string_id.clone(),
-                        merged: Some("-".into()),
-                        conflict: None,
-                    }),
+                    Some(Strategy::Theirs) => results.push(AspectResult { id: c.string_id.clone(), merged: Some("-".into()), conflict: None }),
                     Some(Strategy::Ours) => {}
-                    _ => results.push(AspectResult {
-                        id: c.string_id.clone(),
-                        merged: None,
-                        conflict: Some(Conflict::Basic {
-                            current: c.config(),
-                            other: "-".into(),
-                        }),
-                    }),
+                    _ => results.push(AspectResult { id: c.string_id.clone(), merged: None, conflict: Some(Conflict::Basic { current: c.config(), other: "-".into() }) }),
                 }
             }
         }
@@ -375,47 +326,19 @@ impl ConfigMerger<'_> {
             }
             if find(&base, &id).is_some() {
                 // removed on current
-                results.push(AspectResult {
-                    id,
-                    merged: None,
-                    conflict: Some(Conflict::Basic {
-                        current: "-".into(),
-                        other: o.config(),
-                    }),
-                });
+                results.push(AspectResult { id, merged: None, conflict: Some(Conflict::Basic { current: "-".into(), other: o.config() }) });
                 continue;
             }
-            results.push(keep_specific(
-                AspectResult {
-                    id,
-                    merged: Some(o.config()),
-                    conflict: None,
-                },
-                o.specific(),
-            ));
+            results.push(keep_specific(AspectResult { id, merged: Some(o.config()), conflict: None }, o.specific()));
         }
-        let other_envs_specific = oth
-            .iter()
-            .find(|e| e.bare == ENVS)
-            .is_some_and(|e| e.specific());
+        let other_envs_specific = oth.iter().find(|e| e.bare == ENVS).is_some_and(|e| e.specific());
         if let Some(r) = self.env_strategy(&current_env, &other_env, base_env.as_ref()) {
             results.push(keep_specific(r, other_envs_specific));
         }
-        ConfigMergeResult {
-            comp_id: self.comp_id.clone(),
-            current_label: self.current_label.clone(),
-            other_label: self.other_label.clone(),
-            results,
-        }
+        ConfigMergeResult { comp_id: self.comp_id.clone(), current_label: self.current_label.clone(), other_label: self.other_label.clone(), results }
     }
 
-    fn basic(
-        &self,
-        id: &str,
-        current: Value,
-        other: Value,
-        base: Option<Value>,
-    ) -> Option<AspectResult> {
+    fn basic(&self, id: &str, current: Value, other: Value, base: Option<Value>) -> Option<AspectResult> {
         if same(&current, &other) {
             return None;
         }
@@ -423,83 +346,41 @@ impl ConfigMerger<'_> {
             return None;
         }
         if base.as_ref().is_some_and(|b| same(b, &current)) {
-            return Some(AspectResult {
-                id: id.into(),
-                merged: Some(other),
-                conflict: None,
-            });
+            return Some(AspectResult { id: id.into(), merged: Some(other), conflict: None });
         }
         match self.strategy {
-            Some(Strategy::Theirs) => Some(AspectResult {
-                id: id.into(),
-                merged: Some(other),
-                conflict: None,
-            }),
+            Some(Strategy::Theirs) => Some(AspectResult { id: id.into(), merged: Some(other), conflict: None }),
             Some(Strategy::Ours) => None,
-            _ => Some(AspectResult {
-                id: id.into(),
-                merged: None,
-                conflict: Some(Conflict::Basic { current, other }),
-            }),
+            _ => Some(AspectResult { id: id.into(), merged: None, conflict: Some(Conflict::Basic { current, other }) }),
         }
     }
 
-    fn env_strategy(
-        &self,
-        current: &EnvData,
-        other: &EnvData,
-        base: Option<&EnvData>,
-    ) -> Option<AspectResult> {
+    fn env_strategy(&self, current: &EnvData, other: &EnvData, base: Option<&EnvData>) -> Option<AspectResult> {
         if current.id == other.id && current.version == other.version {
             return None;
         }
         let current_changed_from_base = match base {
             None => true,
-            Some(b) => {
-                b.id != current.id
-                    || matches!((&b.version, &current.version), (Some(bv), Some(cv)) if bv != cv)
-            }
+            Some(b) => b.id != current.id || matches!((&b.version, &current.version), (Some(bv), Some(cv)) if bv != cv),
         };
         let env_id_changed = current.id != other.id;
-        if (current_changed_from_base || !env_id_changed)
-            && self.in_workspace_or_other_lane(&current.id, current.version.as_deref())
-        {
+        if (current_changed_from_base || !env_id_changed) && self.in_workspace_or_other_lane(&current.id, current.version.as_deref()) {
             return None;
         }
         if !env_id_changed && self.strategy == Some(Strategy::Ours) {
-            if let (Some(cv), Some(ov)) = (
-                current.version.as_deref().and_then(Semver::parse),
-                other.version.as_deref().and_then(Semver::parse),
-            ) {
+            if let (Some(cv), Some(ov)) = (current.version.as_deref().and_then(Semver::parse), other.version.as_deref().and_then(Semver::parse)) {
                 let base_str = base.map(|b| b.as_str());
-                let conflict_shape = base_str
-                    .as_ref()
-                    .is_none_or(|b| *b != current.as_str() && *b != other.as_str());
+                let conflict_shape = base_str.as_ref().is_none_or(|b| *b != current.as_str() && *b != other.as_str());
                 if conflict_shape {
-                    return (ov > cv).then(|| AspectResult {
-                        id: ENVS.into(),
-                        merged: Some(json!({ "env": other.as_str() })),
-                        conflict: None,
-                    });
+                    return (ov > cv).then(|| AspectResult { id: ENVS.into(), merged: Some(json!({ "env": other.as_str() })), conflict: None });
                 }
             }
         }
-        self.basic(
-            ENVS,
-            json!({ "env": current.as_str() }),
-            json!({ "env": other.as_str() }),
-            base.map(|b| json!({ "env": b.as_str() })),
-        )
+        self.basic(ENVS, json!({ "env": current.as_str() }), json!({ "env": other.as_str() }), base.map(|b| json!({ "env": b.as_str() })))
     }
 
     /// legacy depResolverStrategy
-    fn deps_merge(
-        &self,
-        cur_ext: &Ext,
-        oth_ext: &Ext,
-        base_ext: Option<&Ext>,
-        is_env: &dyn Fn(&str) -> bool,
-    ) -> AspectResult {
+    fn deps_merge(&self, cur_ext: &Ext, oth_ext: &Ext, base_ext: Option<&Ext>, is_env: &dyn Fn(&str) -> bool) -> AspectResult {
         let current_config = cur_ext.config();
         let other_config = oth_ext.config();
         let base_config = base_ext.map(|b| b.config());
@@ -508,45 +389,14 @@ impl ConfigMerger<'_> {
         let base_policy = base_config.as_ref().map(config_policy);
 
         let current_all = data_deps(self.current);
-        let current_auto: Vec<DataDep> = current_all
-            .iter()
-            .filter(|d| d.source == "auto")
-            .cloned()
-            .collect();
+        let current_auto: Vec<DataDep> = current_all.iter().filter(|d| d.source == "auto").cloned().collect();
         let current_data_policy = data_policy(self.current);
-        let other_data: Vec<DataDep> = data_deps(self.other)
-            .into_iter()
-            .filter(|d| d.source == "auto")
-            .collect();
-        let base_data: Vec<DataDep> = data_deps(self.base)
-            .into_iter()
-            .filter(|d| d.source == "auto")
-            .collect();
+        let other_data: Vec<DataDep> = data_deps(self.other).into_iter().filter(|d| d.source == "auto").collect();
+        let base_data: Vec<DataDep> = data_deps(self.base).into_iter().filter(|d| d.source == "auto").collect();
         let mut seen = HashSet::new();
-        let current_and_other: Vec<DataDep> = current_auto
-            .iter()
-            .chain(other_data.iter())
-            .filter(|d| seen.insert(d.id.clone()))
-            .cloned()
-            .collect();
-        let comp_id_by_pkg = |pkg: &str| {
-            current_and_other
-                .iter()
-                .find(|d| d.is_component && d.package_name.as_deref() == Some(pkg))
-                .map(|d| d.id.clone())
-        };
-        let from_current_data_by_pkg = |pkg: &str| {
-            current_all
-                .iter()
-                .find(|d| {
-                    if d.is_component {
-                        d.package_name.as_deref() == Some(pkg)
-                    } else {
-                        d.id == pkg
-                    }
-                })
-                .cloned()
-        };
+        let current_and_other: Vec<DataDep> = current_auto.iter().chain(other_data.iter()).filter(|d| seen.insert(d.id.clone())).cloned().collect();
+        let comp_id_by_pkg = |pkg: &str| current_and_other.iter().find(|d| d.is_component && d.package_name.as_deref() == Some(pkg)).map(|d| d.id.clone());
+        let from_current_data_by_pkg = |pkg: &str| current_all.iter().find(|d| if d.is_component { d.package_name.as_deref() == Some(pkg) } else { d.id == pkg }).cloned();
         let _ = &current_data_policy;
 
         let mut merged: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
@@ -554,66 +404,44 @@ impl ConfigMerger<'_> {
         let mut has_conflict = false;
 
         // config (explicit) policy
-        let add_policy_entry =
-            |dep: &PolicyEntry, merged: &mut BTreeMap<&'static str, Vec<Value>>| {
-                if let Some(cid) = comp_id_by_pkg(&dep.name) {
-                    if self.in_workspace_or_other_lane(&cid, Some(&dep.version)) {
+        let add_policy_entry = |dep: &PolicyEntry, merged: &mut BTreeMap<&'static str, Vec<Value>>| {
+            if let Some(cid) = comp_id_by_pkg(&dep.name) {
+                if self.in_workspace_or_other_lane(&cid, Some(&dep.version)) {
+                    return;
+                }
+            }
+            if let Some(fcd) = from_current_data_by_pkg(&dep.name) {
+                if !dep.force {
+                    if fcd.version == dep.version {
+                        return;
+                    }
+                    if !is_hash(&fcd.version) && !is_hash(&dep.version) && satisfies(&fcd.version, &dep.version) {
                         return;
                     }
                 }
-                if let Some(fcd) = from_current_data_by_pkg(&dep.name) {
-                    if !dep.force {
-                        if fcd.version == dep.version {
-                            return;
-                        }
-                        if !is_hash(&fcd.version)
-                            && !is_hash(&dep.version)
-                            && satisfies(&fcd.version, &dep.version)
-                        {
-                            return;
-                        }
-                    }
-                }
-                merged
-                    .entry(dep_type_of(dep.lifecycle))
-                    .or_default()
-                    .push(json!({ "name": dep.name, "version": dep.version, "force": dep.force }));
-            };
+            }
+            merged.entry(dep_type_of(dep.lifecycle)).or_default().push(json!({ "name": dep.name, "version": dep.version, "force": dep.force }));
+        };
         let configs_equal = same(&current_config, &other_config);
         let changed_on_current = base_config.as_ref().is_some_and(|b| same(b, &other_config));
         if !configs_equal && !changed_on_current && current_config != "-" && other_config != "-" {
-            if base_config
-                .as_ref()
-                .is_some_and(|b| same(b, &current_config))
-            {
+            if base_config.as_ref().is_some_and(|b| same(b, &current_config)) {
                 // changed on other
                 for dep in &other_policy {
                     add_policy_entry(dep, &mut merged);
                 }
                 for cd in &current_policy {
-                    let in_base = base_policy
-                        .as_ref()
-                        .is_some_and(|bp| bp.iter().any(|d| d.name == cd.name));
+                    let in_base = base_policy.as_ref().is_some_and(|bp| bp.iter().any(|d| d.name == cd.name));
                     let in_other = other_policy.iter().any(|d| d.name == cd.name);
                     if in_base && !in_other {
-                        merged
-                            .entry(dep_type_of(cd.lifecycle))
-                            .or_default()
-                            .push(json!({ "name": cd.name, "version": "-" }));
+                        merged.entry(dep_type_of(cd.lifecycle)).or_default().push(json!({ "name": cd.name, "version": "-" }));
                     }
                 }
             } else if !current_config["policy"].is_null() || !other_config["policy"].is_null() {
                 let mut seen = HashSet::new();
-                let both: Vec<PolicyEntry> = current_policy
-                    .iter()
-                    .chain(other_policy.iter())
-                    .filter(|d| seen.insert(d.name.clone()))
-                    .cloned()
-                    .collect();
+                let both: Vec<PolicyEntry> = current_policy.iter().chain(other_policy.iter()).filter(|d| seen.insert(d.name.clone())).cloned().collect();
                 for dep in both {
-                    let Some(od) = other_policy.iter().find(|d| d.name == dep.name) else {
-                        continue;
-                    };
+                    let Some(od) = other_policy.iter().find(|d| d.name == dep.name) else { continue };
                     let Some(cd) = current_policy.iter().find(|d| d.name == dep.name) else {
                         add_policy_entry(od, &mut merged);
                         continue;
@@ -621,10 +449,7 @@ impl ConfigMerger<'_> {
                     if cd.version == od.version {
                         continue;
                     }
-                    let bv = base_policy
-                        .as_ref()
-                        .and_then(|bp| bp.iter().find(|d| d.name == dep.name))
-                        .map(|d| d.version.clone());
+                    let bv = base_policy.as_ref().and_then(|bp| bp.iter().find(|d| d.name == dep.name)).map(|d| d.version.clone());
                     if bv.as_deref() == Some(od.version.as_str()) {
                         continue;
                     }
@@ -654,19 +479,10 @@ impl ConfigMerger<'_> {
         }
 
         // data (auto-detected) dependencies
-        let has_config_for =
-            |merged: &BTreeMap<&'static str, Vec<Value>>, dep_type: &str, name: &str| {
-                merged
-                    .get(dep_type)
-                    .is_some_and(|l| l.iter().any(|d| d["name"] == name))
-            };
-        let pkg_name = |d: &DataDep| {
-            if d.is_component {
-                d.package_name.clone().unwrap_or_default()
-            } else {
-                d.id.clone()
-            }
+        let has_config_for = |merged: &BTreeMap<&'static str, Vec<Value>>, dep_type: &str, name: &str| {
+            merged.get(dep_type).is_some_and(|l| l.iter().any(|d| d["name"] == name))
         };
+        let pkg_name = |d: &DataDep| if d.is_component { d.package_name.clone().unwrap_or_default() } else { d.id.clone() };
         let add_data_dep = |d: &DataDep, merged: &mut BTreeMap<&'static str, Vec<Value>>| {
             let dep_type = dep_type_of(&d.lifecycle);
             if d.is_component && self.in_workspace_or_other_lane(&d.id, Some(&d.version)) {
@@ -682,9 +498,7 @@ impl ConfigMerger<'_> {
                 continue;
             }
             let cd = current_all.iter().find(|d| d.id == dd.id);
-            let Some(od) = other_data.iter().find(|d| d.id == dd.id) else {
-                continue;
-            };
+            let Some(od) = other_data.iter().find(|d| d.id == dd.id) else { continue };
             let bd = base_data.iter().find(|d| d.id == dd.id);
             let Some(cd) = cd else {
                 if bd.is_none() {
@@ -755,10 +569,7 @@ fn keep_specific(r: AspectResult, other_specific: bool) -> AspectResult {
         (Some(Value::Object(m)), true) => {
             let mut m = m.clone();
             m.insert("__specific".into(), true.into());
-            AspectResult {
-                merged: Some(Value::Object(m)),
-                ..r
-            }
+            AspectResult { merged: Some(Value::Object(m)), ..r }
         }
         _ => r,
     }
@@ -770,11 +581,7 @@ impl ConfigMergeResult {
     }
 
     pub fn conflicted_aspects(&self) -> Vec<String> {
-        self.results
-            .iter()
-            .filter(|r| r.conflict.is_some())
-            .map(|r| r.id.clone())
-            .collect()
+        self.results.iter().filter(|r| r.conflict.is_some()).map(|r| r.id.clone()).collect()
     }
 
     /// legacy getSuccessfullyMergedConfig
@@ -794,12 +601,7 @@ impl ConfigMergeResult {
 
     /// legacy generateMergeConflictFile: this component's block of the merge-conflict file
     pub fn conflict_block(&self) -> Option<String> {
-        let blocks: Vec<String> = self
-            .results
-            .iter()
-            .filter_map(|r| self.conflict_string(r))
-            .map(|c| format_conflict(&c))
-            .collect();
+        let blocks: Vec<String> = self.results.iter().filter_map(|r| self.conflict_string(r)).map(|c| format_conflict(&c)).collect();
         if blocks.is_empty() {
             return None;
         }
@@ -840,27 +642,11 @@ impl ConfigMergeResult {
                 };
                 let id = &r.id;
                 Some(if current == "-" {
-                    format!(
-                        "{lt} {}\n\"{id}\": \"-\"\n=======\n\"{id}\": {}\n{gt} {}",
-                        self.current_label,
-                        pretty(other),
-                        self.other_label
-                    )
+                    format!("{lt} {}\n\"{id}\": \"-\"\n=======\n\"{id}\": {}\n{gt} {}", self.current_label, pretty(other), self.other_label)
                 } else if other == "-" {
-                    format!(
-                        "{lt} {}\n\"{id}\": {}\n=======\n\"{id}\": \"-\"\n{gt} {}",
-                        self.current_label,
-                        pretty(current),
-                        self.other_label
-                    )
+                    format!("{lt} {}\n\"{id}\": {}\n=======\n\"{id}\": \"-\"\n{gt} {}", self.current_label, pretty(current), self.other_label)
                 } else {
-                    format!(
-                        "\"{id}\": {{\n{lt} {}\n{}\n=======\n{}\n{gt} {}\n}}",
-                        self.current_label,
-                        inner(current),
-                        inner(other),
-                        self.other_label
-                    )
+                    format!("\"{id}\": {{\n{lt} {}\n{}\n=======\n{}\n{gt} {}\n}}", self.current_label, inner(current), inner(other), self.other_label)
                 })
             }
         }
@@ -872,10 +658,7 @@ fn format_conflict(c: &str) -> String {
         .map(|l| {
             let l = format!("  {l}");
             let trimmed = l.trim_start();
-            if trimmed.starts_with("<<<<<<<")
-                || trimmed.starts_with(">>>>>>>")
-                || trimmed.starts_with("=======")
-            {
+            if trimmed.starts_with("<<<<<<<") || trimmed.starts_with(">>>>>>>") || trimmed.starts_with("=======") {
                 trimmed.to_string()
             } else {
                 l
@@ -910,13 +693,7 @@ fn concatenate_conflicts(conflicts: &[String]) -> String {
 /// legacy writeMergeConflictFile for all components: `<ws>/merge-conflict`, or nothing without conflicts.
 pub(crate) fn conflict_file(results: &[ConfigMergeResult]) -> Option<String> {
     let divider = "-".repeat(80);
-    let blocks: Vec<String> = results
-        .iter()
-        .filter_map(|r| {
-            r.conflict_block()
-                .map(|b| format!("{divider}\n[*] {}\n{divider}\n{b}", r.comp_id))
-        })
-        .collect();
+    let blocks: Vec<String> = results.iter().filter_map(|r| r.conflict_block().map(|b| format!("{divider}\n[*] {}\n{divider}\n{b}", r.comp_id))).collect();
     if blocks.is_empty() {
         return None;
     }
@@ -940,13 +717,7 @@ impl ConfigMergeResult {
 /// legacy applyVersion's processing of a merged config: the current component's own (forced) dependency policy
 /// kept alongside the merged one (mergeScopeSpecificDepsPolicy), then deletion markers dropped.
 fn finalize_merged_config(merged: &mut Map<String, Value>, current: &Version) {
-    let Some(policy) = merged
-        .get_mut(DEP_RESOLVER)
-        .and_then(|c| c.get_mut("policy"))
-        .and_then(|p| p.as_object_mut())
-    else {
-        return;
-    };
+    let Some(policy) = merged.get_mut(DEP_RESOLVER).and_then(|c| c.get_mut("policy")).and_then(|p| p.as_object_mut()) else { return };
     let current_policy = current.value["extensions"]
         .as_array()
         .into_iter()
@@ -955,13 +726,9 @@ fn finalize_merged_config(merged: &mut Map<String, Value>, current: &Version) {
         .and_then(|e| e["config"]["policy"].as_object().cloned());
     if let Some(scope_policy) = current_policy {
         for (dep_type, deps) in &scope_policy {
-            let Some(deps) = deps.as_object() else {
-                continue;
-            };
+            let Some(deps) = deps.as_object() else { continue };
             let list = policy.entry(dep_type.clone()).or_insert_with(|| json!([]));
-            let Some(list) = list.as_array_mut() else {
-                continue;
-            };
+            let Some(list) = list.as_array_mut() else { continue };
             for (name, v) in deps {
                 if list.iter().any(|d| d["name"] == name.as_str()) {
                     continue;
@@ -972,13 +739,7 @@ fn finalize_merged_config(merged: &mut Map<String, Value>, current: &Version) {
     }
     let keys: Vec<String> = policy.keys().cloned().collect();
     for k in keys {
-        let list: Vec<Value> = policy[&k]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| d["version"] != "-")
-            .collect();
+        let list: Vec<Value> = policy[&k].as_array().cloned().unwrap_or_default().into_iter().filter(|d| d["version"] != "-").collect();
         if list.is_empty() {
             policy.shift_remove(&k);
         } else {
@@ -1003,40 +764,24 @@ pub struct WorkspaceDepsUpdate {
 /// Aggregate the merged (non-forced) dependency versions of all merged components and apply the agreed ones to the
 /// workspace policy entries that already list them; conflicting ones go into workspace.jsonc as conflict markers.
 /// The deps handled here leave the components' conflicts.
-pub(crate) fn update_workspace_policy(
-    results: &mut [ConfigMergeResult],
-    ws_config: &Value,
-) -> WorkspaceDepsUpdate {
+pub(crate) fn update_workspace_policy(results: &mut [ConfigMergeResult], ws_config: &Value) -> WorkspaceDepsUpdate {
     let mut out = WorkspaceDepsUpdate::default();
     // name → [(component, version)]
-    let collect = |results: &[ConfigMergeResult],
-                   conflict: bool|
-     -> BTreeMap<String, Vec<(String, String)>> {
+    let collect = |results: &[ConfigMergeResult], conflict: bool| -> BTreeMap<String, Vec<(String, String)>> {
         let mut m: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         for r in results {
-            let Some(d) = r.results.iter().find(|x| x.id == DEP_RESOLVER) else {
-                continue;
-            };
+            let Some(d) = r.results.iter().find(|x| x.id == DEP_RESOLVER) else { continue };
             let lists: Option<Map<String, Value>> = if conflict {
                 match &d.conflict {
                     Some(Conflict::Deps(c)) => Some(c.clone()),
                     _ => None,
                 }
             } else {
-                d.merged
-                    .as_ref()
-                    .filter(|m| *m != "-")
-                    .map(|m| m["policy"].as_object().cloned().unwrap_or_default())
+                d.merged.as_ref().filter(|m| *m != "-").map(|m| m["policy"].as_object().cloned().unwrap_or_default())
             };
             for field in DEP_FIELDS {
-                for p in lists
-                    .as_ref()
-                    .and_then(|l| l.get(field))
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                {
+                for p in lists.as_ref().and_then(|l| l.get(field)).and_then(|v| v.as_array()).into_iter().flatten() {
                     if p["force"] == true {
                         continue;
                     }
@@ -1044,10 +789,7 @@ pub(crate) fn update_workspace_policy(
                     if !m.contains_key(&name) {
                         order.push(name.clone());
                     }
-                    m.entry(name).or_default().push((
-                        r.comp_id.clone(),
-                        p["version"].as_str().unwrap_or_default().to_string(),
-                    ));
+                    m.entry(name).or_default().push((r.comp_id.clone(), p["version"].as_str().unwrap_or_default().to_string()));
                 }
             }
         }
@@ -1065,29 +807,13 @@ pub(crate) fn update_workspace_policy(
     let multiple = |uses: &[(String, String)]| -> String {
         let mut per: Vec<(String, Vec<String>)> = Vec::new();
         for (c, v) in uses {
-            let v = if v.contains("::") {
-                v.split("::").nth(2).unwrap_or(v).to_string()
-            } else {
-                v.clone()
-            };
+            let v = if v.contains("::") { v.split("::").nth(2).unwrap_or(v).to_string() } else { v.clone() };
             match per.iter_mut().find(|(pv, _)| *pv == v) {
                 Some((_, cs)) => cs.push(c.clone()),
                 None => per.push((v, vec![c.clone()])),
             }
         }
-        let s: Vec<String> = per
-            .iter()
-            .map(|(v, cs)| {
-                format!(
-                    "{v} (by {})",
-                    if cs.len() > 1 {
-                        format!("{} and {} more", cs[0], cs.len() - 1)
-                    } else {
-                        cs[0].clone()
-                    }
-                )
-            })
-            .collect();
+        let s: Vec<String> = per.iter().map(|(v, cs)| format!("{v} (by {})", if cs.len() > 1 { format!("{} and {} more", cs[0], cs.len() - 1) } else { cs[0].clone() })).collect();
         format!("multiple versions found. {}", s.join(", "))
     };
     // the policy as the updates leave it: legacy sets each update on the policy object before it looks at the
@@ -1096,9 +822,7 @@ pub(crate) fn update_workspace_policy(
     let mut updated: HashMap<(&str, String), String> = HashMap::new();
     for (name, uses) in &non_conflict {
         for field in DEP_FIELDS {
-            let Some(current) = policy[field][name].as_str() else {
-                continue;
-            };
+            let Some(current) = policy[field][name].as_str() else { continue };
             if !uses.iter().all(|(_, v)| *v == uses[0].1) {
                 out.unchanged.insert(name.clone(), multiple(uses));
                 continue;
@@ -1107,15 +831,8 @@ pub(crate) fn update_workspace_policy(
             if current == new {
                 continue;
             }
-            crate::progress::log(&format!(
-                "update workspace.jsonc: {name} from {current} to {new}. Triggered by: {}",
-                uses.iter()
-                    .map(|(c, _)| c.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            out.updates
-                .insert(name.clone(), (current.to_string(), new.clone()));
+            crate::progress::log(&format!("update workspace.jsonc: {name} from {current} to {new}. Triggered by: {}", uses.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ")));
+            out.updates.insert(name.clone(), (current.to_string(), new.clone()));
             updated.insert((field, name.clone()), new.clone());
         }
     }
@@ -1127,34 +844,23 @@ pub(crate) fn update_workspace_policy(
         }
         let other = uses[0].1.split("::").nth(2).unwrap_or_default().to_string();
         for field in ["dependencies", "peerDependencies"] {
-            let Some(current) = updated
-                .get(&(field, name.clone()))
-                .map(String::as_str)
-                .or_else(|| policy[field][name].as_str())
-            else {
-                continue;
-            };
+            let Some(current) = updated.get(&(field, name.clone())).map(String::as_str).or_else(|| policy[field][name].as_str()) else { continue };
             handled_conflicts.insert(name.clone());
             let other_semver = snap_to_semver(&other);
             if satisfies(&other_semver, current) {
                 continue;
             }
             crate::progress::log(&format!("conflict workspace.jsonc: {name} current: {current}, other: {other_semver}. Triggered by: {}", uses.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ")));
-            out.conflicts
-                .insert(name.clone(), (current.to_string(), other.clone()));
+            out.conflicts.insert(name.clone(), (current.to_string(), other.clone()));
         }
     }
     if !handled_conflicts.is_empty() {
         for r in results.iter_mut() {
-            let Some(d) = r.deps_result_mut() else {
-                continue;
-            };
+            let Some(d) = r.deps_result_mut() else { continue };
             if let Some(Conflict::Deps(c)) = &mut d.conflict {
                 for field in DEP_FIELDS {
                     if let Some(list) = c.get_mut(field).and_then(|l| l.as_array_mut()) {
-                        list.retain(|p| {
-                            !handled_conflicts.contains(p["name"].as_str().unwrap_or_default())
-                        });
+                        list.retain(|p| !handled_conflicts.contains(p["name"].as_str().unwrap_or_default()));
                         if list.is_empty() {
                             c.shift_remove(field);
                         }
@@ -1173,12 +879,7 @@ pub(crate) fn update_workspace_policy(
 /// written components' auto-detected dependencies that the policy lists at another version. A newer exact version
 /// is a conflict (`theirs`: an update); a higher range, or a version the policy's range allows, an update; an older
 /// one is left. `ours` leaves workspace.jsonc as it is.
-pub(crate) fn checkout_policy_update(
-    ws_config: &Value,
-    versions: &[Version],
-    ours: bool,
-    theirs: bool,
-) -> WorkspaceDepsUpdate {
+pub(crate) fn checkout_policy_update(ws_config: &Value, versions: &[Version], ours: bool, theirs: bool) -> WorkspaceDepsUpdate {
     use crate::install::range::Range;
     let mut out = WorkspaceDepsUpdate::default();
     let policy = &ws_config[DEP_RESOLVER]["policy"];
@@ -1187,44 +888,22 @@ pub(crate) fn checkout_policy_update(
     }
     let ws_version = |field: &str, name: &str| -> Option<String> {
         let v = &policy[field][name];
-        v.as_str()
-            .or_else(|| v["version"].as_str())
-            .map(String::from)
+        v.as_str().or_else(|| v["version"].as_str()).map(String::from)
     };
     let in_policy = |name: &str| -> Option<(String, &'static str)> {
-        ["dependencies", "peerDependencies"]
-            .into_iter()
-            .find_map(|f| ws_version(f, name).map(|v| (v, f)))
+        ["dependencies", "peerDependencies"].into_iter().find_map(|f| ws_version(f, name).map(|v| (v, f)))
     };
     // package → the versions the written components have (other than the policy's), in order
     let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for v in versions {
-        let deps = v.value["extensions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))
-            .map(|e| e["data"]["dependencies"].clone());
-        for d in deps
-            .as_ref()
-            .and_then(|d| d.as_array())
-            .into_iter()
-            .flatten()
-        {
+        let deps = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER)).map(|e| e["data"]["dependencies"].clone());
+        for d in deps.as_ref().and_then(|d| d.as_array()).into_iter().flatten() {
             if d["source"] != "auto" {
                 continue;
             }
-            let name = if d["__type"] == "component" {
-                d["packageName"].as_str()
-            } else {
-                d["id"].as_str()
-            };
-            let (Some(name), Some(ver)) = (name, d["version"].as_str()) else {
-                continue;
-            };
-            let Some((ws, _)) = in_policy(name) else {
-                continue;
-            };
+            let name = if d["__type"] == "component" { d["packageName"].as_str() } else { d["id"].as_str() };
+            let (Some(name), Some(ver)) = (name, d["version"].as_str()) else { continue };
+            let Some((ws, _)) = in_policy(name) else { continue };
             if ws == ver {
                 continue;
             }
@@ -1237,26 +916,15 @@ pub(crate) fn checkout_policy_update(
     for (name, vers) in wanted {
         // components disagreeing on the version: left alone
         let [comp] = vers.as_slice() else { continue };
-        let Some((ws, _)) = in_policy(&name) else {
-            continue;
-        };
+        let Some((ws, _)) = in_policy(&name) else { continue };
         let (comp_v, ws_v) = (Semver::parse(comp), Semver::parse(&ws));
-        let (comp_r, ws_r) = (
-            comp_v.is_none().then(|| Range::parse(comp)).flatten(),
-            ws_v.is_none().then(|| Range::parse(&ws)).flatten(),
-        );
+        let (comp_r, ws_r) = (comp_v.is_none().then(|| Range::parse(comp)).flatten(), ws_v.is_none().then(|| Range::parse(&ws)).flatten());
         enum Act {
             Update(String),
             Conflict,
         }
         // a newer version than the policy's: a conflict, unless the incoming side wins (`theirs`)
-        let newer = || {
-            if theirs {
-                Act::Update(comp.clone())
-            } else {
-                Act::Conflict
-            }
-        };
+        let newer = || if theirs { Act::Update(comp.clone()) } else { Act::Conflict };
         let act = match (&comp_v, &ws_v, &comp_r, &ws_r) {
             (Some(c), Some(w), _, _) => (c > w).then(newer),
             (None, None, Some(cr), Some(wr)) => match (cr.min_version(), wr.min_version()) {
@@ -1267,12 +935,7 @@ pub(crate) fn checkout_policy_update(
                 Some(wm) if wm > *c => None,
                 // the policy's range operator over the component's version
                 Some(_) if wr.satisfies(c) => {
-                    let op = ws
-                        .chars()
-                        .next()
-                        .filter(|ch| !ch.is_ascii_digit())
-                        .map(String::from)
-                        .unwrap_or_default();
+                    let op = ws.chars().next().filter(|ch| !ch.is_ascii_digit()).map(String::from).unwrap_or_default();
                     let new = format!("{op}{comp}");
                     Range::parse(&new).is_some().then_some(Act::Update(new))
                 }
@@ -1296,8 +959,7 @@ pub(crate) fn checkout_policy_update(
                 out.updates.insert(name.clone(), (ws.clone(), to));
             }
             Some(Act::Conflict) => {
-                out.conflicts
-                    .insert(name.clone(), (ws.clone(), comp.clone()));
+                out.conflicts.insert(name.clone(), (ws.clone(), comp.clone()));
             }
             _ => {}
         }
@@ -1329,16 +991,10 @@ pub(crate) fn apply_workspace_policy(src: &str, update: &mut WorkspaceDepsUpdate
             continue;
         }
         // spelled otherwise (legacy sets the policy object and writes the whole file): the entry by its JSON path
-        let Ok(cfg) = crate::workspace::jsonc::parse(&out) else {
-            continue;
-        };
+        let Ok(cfg) = crate::workspace::jsonc::parse(&out) else { continue };
         for field in ["dependencies", "peerDependencies", "devDependencies"] {
             if cfg[DEP_RESOLVER]["policy"][field][name].as_str() == Some(from.as_str()) {
-                if let Ok(set) = crate::workspace::jsonc::set_string(
-                    &out,
-                    &[DEP_RESOLVER, "policy", field, name],
-                    to,
-                ) {
+                if let Ok(set) = crate::workspace::jsonc::set_string(&out, &[DEP_RESOLVER, "policy", field, name], to) {
                     out = set;
                 }
             }
@@ -1350,11 +1006,7 @@ pub(crate) fn apply_workspace_policy(src: &str, update: &mut WorkspaceDepsUpdate
     match conflicts_text(&out, &update.conflicts) {
         Ok(with_conflicts) => with_conflicts,
         Err(e) => {
-            let list: Vec<String> = update
-                .conflicts
-                .iter()
-                .map(|(name, (ours, theirs))| format!("{name}: ours: {ours}, theirs: {theirs}"))
-                .collect();
+            let list: Vec<String> = update.conflicts.iter().map(|(name, (ours, theirs))| format!("{name}: ours: {ours}, theirs: {theirs}")).collect();
             update.conflict_write_error = Some(format!(
                 "unable to write workspace.jsonc with conflicts, due to an error: \"{e}\".\nsee the conflicts below and edit your workspace.jsonc as you see fit.\n{}",
                 list.join("\n")
@@ -1382,10 +1034,7 @@ fn conflicts_text(ours: &str, conflicts: &BTreeMap<String, (String, String)>) ->
 
 /// After planning a merge's diverged components: workspace.jsonc's policy updated (or left with conflict markers)
 /// from their merged dependencies, and their config conflicts written to `<ws>/merge-conflict`.
-pub(crate) fn write_outcome(
-    ws: &crate::workspace::Workspace,
-    results: &mut [ConfigMergeResult],
-) -> Result<WorkspaceDepsUpdate> {
+pub(crate) fn write_outcome(ws: &crate::workspace::Workspace, results: &mut [ConfigMergeResult]) -> Result<WorkspaceDepsUpdate> {
     let mut update = WorkspaceDepsUpdate::default();
     let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);
     if let Some(cfg) = ws.config()? {
@@ -1403,20 +1052,11 @@ pub(crate) fn write_outcome(
 
 /// After a snap (legacy removeMergeConfigFromComponents): the snapped components' entries leave the merge-conflict
 /// file; it's deleted once nothing is during a merge.
-pub(crate) fn remove_snapped_conflicts(
-    root: &std::path::Path,
-    snapped: &[crate::models::ComponentId],
-    still_unmerged: bool,
-) -> Result<()> {
+pub(crate) fn remove_snapped_conflicts(root: &std::path::Path, snapped: &[crate::models::ComponentId], still_unmerged: bool) -> Result<()> {
     let path = root.join("merge-conflict");
-    let Ok(src) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
+    let Ok(src) = std::fs::read_to_string(&path) else { return Ok(()) };
     let divider = "-".repeat(80);
-    let kept: Vec<&str> = src
-        .split('\n')
-        .filter(|l| *l != divider && !l.starts_with('#'))
-        .collect();
+    let kept: Vec<&str> = src.split('\n').filter(|l| *l != divider && !l.starts_with('#')).collect();
     let mut blocks: Vec<(String, String)> = Vec::new();
     for item in kept.join("\n").split("[*]") {
         let mut lines = item.split('\n');
@@ -1431,10 +1071,7 @@ pub(crate) fn remove_snapped_conflicts(
         std::fs::remove_file(&path)?;
         return Ok(());
     }
-    let body: Vec<String> = blocks
-        .iter()
-        .map(|(id, c)| format!("{divider}\n[*] {id}\n{divider}\n{c}"))
-        .collect();
+    let body: Vec<String> = blocks.iter().map(|(id, c)| format!("{divider}\n[*] {id}\n{divider}\n{c}")).collect();
     std::fs::write(&path, format!("# Resolve configuration conflicts per component and make sure the Component ID remain in place\n\n{}", body.join("\n\n")))?;
     Ok(())
 }
@@ -1445,20 +1082,9 @@ mod tests {
 
     const WS: &str = "{\n  \"teambit.dependencies/dependency-resolver\": {\n    \"policy\": {\n      \"dependencies\": {\n        \"a\": \"^1.0.0\",\n        \"b\": \"2.0.0\",\n        \"c\": \"3.0.0\"\n      }\n    }\n  }\n}\n";
 
-    fn update(
-        updates: &[(&str, &str, &str)],
-        conflicts: &[(&str, &str, &str)],
-    ) -> WorkspaceDepsUpdate {
-        let map = |l: &[(&str, &str, &str)]| {
-            l.iter()
-                .map(|(n, a, b)| (n.to_string(), (a.to_string(), b.to_string())))
-                .collect()
-        };
-        WorkspaceDepsUpdate {
-            updates: map(updates),
-            conflicts: map(conflicts),
-            ..Default::default()
-        }
+    fn update(updates: &[(&str, &str, &str)], conflicts: &[(&str, &str, &str)]) -> WorkspaceDepsUpdate {
+        let map = |l: &[(&str, &str, &str)]| l.iter().map(|(n, a, b)| (n.to_string(), (a.to_string(), b.to_string()))).collect();
+        WorkspaceDepsUpdate { updates: map(updates), conflicts: map(conflicts), ..Default::default() }
     }
 
     /// a package updated and conflicted: the conflict is against the updated version (legacy sets the update first)
@@ -1466,11 +1092,7 @@ mod tests {
     fn a_conflict_after_an_update_of_the_same_package() {
         let mut u = update(&[("a", "^1.0.0", "1.0.0")], &[("a", "1.0.0", "0.9.0")]);
         let out = apply_workspace_policy(WS, &mut u);
-        assert!(
-            u.conflict_write_error.is_none(),
-            "{:?}",
-            u.conflict_write_error
-        );
+        assert!(u.conflict_write_error.is_none(), "{:?}", u.conflict_write_error);
         assert!(out.contains("<<<<<<< ours\n        \"a\": \"1.0.0\",\n=======\n        \"a\": \"0.9.0\",\n>>>>>>> theirs\n"), "{out}");
         assert!(!out.contains("^1.0.0"), "{out}");
     }
@@ -1503,10 +1125,7 @@ mod tests {
         let mut u = update(&[], &[("b", "2.0.0", "2.0.0")]);
         let out = apply_workspace_policy(WS, &mut u);
         assert_eq!(out, WS);
-        assert!(u
-            .conflict_write_error
-            .unwrap()
-            .contains("unable to generate conflict from the workspace.jsonc file"));
+        assert!(u.conflict_write_error.unwrap().contains("unable to generate conflict from the workspace.jsonc file"));
     }
 
     /// an update to an entry spelled without the space: set by its JSON path

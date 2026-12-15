@@ -31,14 +31,7 @@ fn tagged_with_peer() -> Helper {
 fn status_not_modified() {
     let h = tagged_with_peer();
     let s = h.status();
-    assert!(
-        !s["modifiedComponents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c == &json!(format!("{R}/comp1"))),
-        "{s}"
-    );
+    assert!(!s["modifiedComponents"].as_array().unwrap().iter().any(|c| c == &json!(format!("{R}/comp1"))), "{s}");
 }
 
 /// … › bit diff should not show a phantom peer-dependency change.
@@ -48,10 +41,6 @@ fn diff_has_no_phantom_peer_change() {
     let out = h.bit("diff comp1");
     assert!(!out.contains("peerDependencies"), "{out}");
     let json = h.json("diff comp1");
-    let entry = json
-        .as_array()
-        .and_then(|a| a.iter().find(|e| e["id"] == format!("{R}/comp1")))
-        .cloned()
-        .unwrap_or(json.clone());
+    let entry = json.as_array().and_then(|a| a.iter().find(|e| e["id"] == format!("{R}/comp1"))).cloned().unwrap_or(json.clone());
     assert_eq!(entry["hasDiff"], false, "{json}");
 }

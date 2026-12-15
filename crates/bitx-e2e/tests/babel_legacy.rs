@@ -72,10 +72,7 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `addExtensionToVariant(variant, ext, config)`.
@@ -142,10 +139,7 @@ fn setup() -> Helper {
     );
     h.bit("install");
     h.bit("compile");
-    h.write(
-        "bar/foo.js",
-        r#"export function sayHello() { console.log("hello"); }; sayHello();"#,
-    );
+    h.write("bar/foo.js", r#"export function sayHello() { console.log("hello"); }; sayHello();"#);
     h.bit("add bar");
     add_to_variant(&h, "bar", &format!("{R}/{ENV}"), json!({}));
     h.bit("compile");
@@ -168,19 +162,10 @@ fn generates_dists_on_the_workspace() {
 #[test]
 fn generates_source_maps_with_the_paths_to_the_sources() {
     let h = setup();
-    let map: Value =
-        serde_json::from_str(&std::fs::read_to_string(dist(&h).join("foo.js.map")).unwrap())
-            .unwrap();
-    let root = map["sourceRoot"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no sourceRoot: {map}"));
+    let map: Value = serde_json::from_str(&std::fs::read_to_string(dist(&h).join("foo.js.map")).unwrap()).unwrap();
+    let root = map["sourceRoot"].as_str().unwrap_or_else(|| panic!("no sourceRoot: {map}"));
     // (legacy's `path.sep`: `\bar` on Windows, where Babel writes the component dir as the OS spells it)
-    assert!(
-        root.trim_end_matches(['/', '\\'])
-            .ends_with(&format!("{}bar", std::path::MAIN_SEPARATOR))
-            || root.trim_end_matches('/').ends_with("/bar"),
-        "{map}"
-    );
+    assert!(root.trim_end_matches(['/', '\\']).ends_with(&format!("{}bar", std::path::MAIN_SEPARATOR)) || root.trim_end_matches('/').ends_with("/bar"), "{map}");
     assert!(map.get("sources").is_some(), "{map}");
 }
 
@@ -188,14 +173,8 @@ fn generates_source_maps_with_the_paths_to_the_sources() {
 #[test]
 fn the_dist_file_runs() {
     let h = setup();
-    let out = Command::new("node")
-        .arg(dist(&h).join("foo.js"))
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("hello"),
-        "{out:?}"
-    );
+    let out = Command::new("node").arg(dist(&h).join("foo.js")).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello"), "{out:?}");
 }
 
 /// compile on capsules › should generate the dists on the capsule

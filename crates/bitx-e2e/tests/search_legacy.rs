@@ -12,22 +12,14 @@ fn workspace() -> Helper {
     let h = Helper::new();
     h.bar_foo();
     h.bit("tag bar/foo");
-    h.write(
-        "is-type/is-type.js",
-        "module.exports = function isType() { return 'got is-type'; };",
-    );
+    h.write("is-type/is-type.js", "module.exports = function isType() { return 'got is-type'; };");
     h.bit("add is-type -i utils/is-type");
     h.bit("tag utils/is-type");
     h
 }
 
 fn local_ids(j: &Value) -> Vec<String> {
-    j["local"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect()
+    j["local"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
 }
 
 /// should find a component by matching keyword
@@ -57,11 +49,7 @@ fn matches_case_insensitively() {
 fn several_queries_are_unioned_and_deduplicated() {
     let j = workspace().json("search foo bar is-type --local-only");
     let ids = local_ids(&j);
-    assert_eq!(
-        ids.iter().filter(|i| i.contains("bar/foo")).count(),
-        1,
-        "{j}"
-    );
+    assert_eq!(ids.iter().filter(|i| i.contains("bar/foo")).count(), 1, "{j}");
     assert!(ids.iter().any(|i| i.contains("is-type")), "{j}");
 }
 

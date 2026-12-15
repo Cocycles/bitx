@@ -115,40 +115,14 @@ impl MergeFromScopeResult {
         o.insert("mergedNow".into(), ids(&self.merged_now));
         o.insert("mergedPreviously".into(), ids(&self.merged_previously));
         o.insert("exportResult".into(), Value::Object(export));
-        o.insert(
-            "unmerged".into(),
-            Value::Array(
-                self.unmerged
-                    .iter()
-                    .map(|(id, reason)| json!({ "id": id, "reason": reason }))
-                    .collect(),
-            ),
-        );
-        o.insert(
-            "conflicts".into(),
-            Value::Array(
-                self.conflicts
-                    .iter()
-                    .map(|c| json!({ "id": c.id, "files": c.files, "config": c.config }))
-                    .collect(),
-            ),
-        );
+        o.insert("unmerged".into(), Value::Array(self.unmerged.iter().map(|(id, reason)| json!({ "id": id, "reason": reason })).collect()));
+        o.insert("conflicts".into(), Value::Array(self.conflicts.iter().map(|c| json!({ "id": c.id, "files": c.files, "config": c.config })).collect()));
         o.insert("snappedIds".into(), ids(&self.snapped_ids));
         o.insert("autoSnappedIds".into(), ids(&self.auto_snapped_ids));
         if let Some(e) = &self.merge_snap_error {
-            o.insert(
-                "mergeSnapError".into(),
-                json!({ "message": e, "stack": format!("Error: {e}") }),
-            );
+            o.insert("mergeSnapError".into(), json!({ "message": e, "stack": format!("Error: {e}") }));
         }
-        o.insert(
-            "exportedIds".into(),
-            ids(self
-                .export
-                .as_ref()
-                .map(|e| e.exported.as_slice())
-                .unwrap_or_default()),
-        );
+        o.insert("exportedIds".into(), ids(self.export.as_ref().map(|e| e.exported.as_slice()).unwrap_or_default()));
         Value::Object(o)
     }
 }
@@ -172,11 +146,7 @@ enum Status {
         diverged: bool,
     },
     /// both moved: a 3-way merge
-    Diverged {
-        current: String,
-        common: String,
-        target_only: Vec<String>,
-    },
+    Diverged { current: String, common: String, target_only: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -202,39 +172,19 @@ impl CompStatus {
 /// `main` → None; `scope/name`; else a lane the scope tracks or has by that name (legacy parseLaneIdFromString).
 fn parse_lane_id(repo: &Repository, s: &str) -> Result<Option<LaneId>> {
     if s.contains('/') {
-        return Ok(Some(
-            LaneId::parse(s).ok_or_else(|| anyhow!("invalid lane id \"{s}\""))?,
-        ));
+        return Ok(Some(LaneId::parse(s).ok_or_else(|| anyhow!("invalid lane id \"{s}\""))?));
     }
     if s == DEFAULT_LANE {
         return Ok(None);
     }
     if let Some(sj) = repo.scope_json()? {
-        if let Some(t) = sj["lanes"]["tracking"]
-            .as_array()
-            .and_then(|t| t.iter().find(|t| t["localLane"] == s))
-        {
-            if let (Some(scope), Some(name)) = (t["remoteScope"].as_str(), t["remoteLane"].as_str())
-            {
-                return Ok(Some(LaneId {
-                    scope: scope.into(),
-                    name: name.into(),
-                }));
+        if let Some(t) = sj["lanes"]["tracking"].as_array().and_then(|t| t.iter().find(|t| t["localLane"] == s)) {
+            if let (Some(scope), Some(name)) = (t["remoteScope"].as_str(), t["remoteLane"].as_str()) {
+                return Ok(Some(LaneId { scope: scope.into(), name: name.into() }));
             }
         }
     }
-    let found: Vec<LaneId> = repo
-        .read_index()?
-        .lanes
-        .iter()
-        .filter(|l| l.name == s)
-        .filter_map(|l| {
-            Some(LaneId {
-                scope: l.scope.clone()?,
-                name: l.name.clone(),
-            })
-        })
-        .collect();
+    let found: Vec<LaneId> = repo.read_index()?.lanes.iter().filter(|l| l.name == s).filter_map(|l| Some(LaneId { scope: l.scope.clone()?, name: l.name.clone() })).collect();
     match found.as_slice() {
         [one] => Ok(Some(one.clone())),
         [] => bail!("lane \"{s}\" was not found locally. Please try with scope name, e.g. my-org.my-scope/{s}"),
@@ -249,46 +199,26 @@ fn fetch_lane_with_components(repo: &Repository, remote: &Remote, lane: &LaneId)
     let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("not found") || msg.contains("was not found") {
-            anyhow!(
-                "lane \"{}\" was not found in scope \"{}\"",
-                lane.name,
-                lane.scope
-            )
+            anyhow!("lane \"{}\" was not found in scope \"{}\"", lane.name, lane.scope)
         } else {
             e
         }
     })?;
     let mut heads = fetched.components.clone();
-    heads.extend(
-        fetched.value["updateDependents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|u| u.as_str())
-            .filter_map(|u| {
-                let (id, v) = ComponentId::parse_scoped(u);
-                Some((id, v?))
-            }),
-    );
+    heads.extend(fetched.value["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str()).filter_map(|u| {
+        let (id, v) = ComponentId::parse_scoped(u);
+        Some((id, v?))
+    }));
     crate::import::register_lane(repo, lane, &fetched.hash, &heads)
 }
 
 /// A lane's components in the Lane object's order; with `include_update_dependents`, its hidden updateDependents
 /// after them (legacy toComponentIdsIncludeUpdateDependents).
-fn lane_ids(
-    repo: &Repository,
-    lane: &Lane,
-    include_update_dependents: bool,
-) -> Result<Vec<(ComponentId, String)>> {
+fn lane_ids(repo: &Repository, lane: &Lane, include_update_dependents: bool) -> Result<Vec<(ComponentId, String)>> {
     let mut out = crate::lane_merge::lane_components(repo, lane)?;
     if include_update_dependents {
         let v = repo.load_required(&lane.hash)?.json_value()?;
-        for u in v["updateDependents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|u| u.as_str())
-        {
+        for u in v["updateDependents"].as_array().into_iter().flatten().filter_map(|u| u.as_str()) {
             let (id, ver) = ComponentId::parse_scoped(u);
             if let Some(ver) = ver {
                 if !out.iter().any(|(x, _)| *x == id) {
@@ -301,50 +231,20 @@ fn lane_ids(
 }
 
 /// The Version `hash` of `id`, fetched (with its files) from the lane's scope, else the component's, when missing.
-fn ensure_version(
-    repo: &Repository,
-    remote: &Remote,
-    id: &ComponentId,
-    hash: &str,
-    lane: Option<&LaneId>,
-) -> Result<Version> {
+fn ensure_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str, lane: Option<&LaneId>) -> Result<Version> {
     if !repo.has(hash) {
         if let Some(l) = lane {
-            let _ = crate::import::fetch_objects_into(
-                repo,
-                remote,
-                &l.scope,
-                Some(&l.to_string()),
-                &[hash.to_string()],
-            );
+            let _ = crate::import::fetch_objects_into(repo, remote, &l.scope, Some(&l.to_string()), &[hash.to_string()]);
         }
         if !repo.has(hash) {
-            let _ = crate::import::fetch_objects_into(
-                repo,
-                remote,
-                &id.scope,
-                None,
-                &[hash.to_string()],
-            );
+            let _ = crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()]);
         }
     }
-    let v = Version::load(repo, hash)?
-        .ok_or_else(|| anyhow!("the Version {hash} of {id} was not found"))?;
-    let missing: Vec<String> = v
-        .files()
-        .into_iter()
-        .map(|f| f.hash)
-        .filter(|h| !repo.has(h))
-        .collect();
+    let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} of {id} was not found"))?;
+    let missing: Vec<String> = v.files().into_iter().map(|f| f.hash).filter(|h| !repo.has(h)).collect();
     if !missing.is_empty() {
         if let Some(l) = lane {
-            let _ = crate::import::fetch_objects_into(
-                repo,
-                remote,
-                &l.scope,
-                Some(&l.to_string()),
-                &missing,
-            );
+            let _ = crate::import::fetch_objects_into(repo, remote, &l.scope, Some(&l.to_string()), &missing);
         }
         let still: Vec<String> = missing.into_iter().filter(|h| !repo.has(h)).collect();
         if !still.is_empty() {
@@ -355,13 +255,7 @@ fn ensure_version(
 }
 
 fn remove_config(v: &Version) -> Value {
-    v.value["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| ext_id(e).as_deref() == Some("teambit.component/remove"))
-        .map(|e| e["config"].clone())
-        .unwrap_or(Value::Null)
+    v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"].clone()).unwrap_or(Value::Null)
 }
 
 /// legacy Version.isRemoved
@@ -382,12 +276,7 @@ fn no_common_snap(id: &ComponentId) -> String {
 }
 
 /// legacy getDivergeData between two heads: (common snap, source-only, target-only), or NoCommonSnap.
-fn divergence(
-    repo: &Repository,
-    id: &ComponentId,
-    source: Option<&str>,
-    target: &str,
-) -> Result<std::result::Result<(Option<String>, Vec<String>, Vec<String>), String>> {
+fn divergence(repo: &Repository, id: &ComponentId, source: Option<&str>, target: &str) -> Result<std::result::Result<(Option<String>, Vec<String>, Vec<String>), String>> {
     let graph = VersionGraph::load(repo, id)?;
     let Some(source) = source else {
         return Ok(Ok((None, vec![], graph.ancestors(target)?)));
@@ -395,23 +284,15 @@ fn divergence(
     if source == target {
         return Ok(Ok((Some(source.to_string()), vec![], vec![])));
     }
-    let Some(common) = graph.common(source, target)? else {
-        return Ok(Err(no_common_snap(id)));
-    };
+    let Some(common) = graph.common(source, target)? else { return Ok(Err(no_common_snap(id))) };
     let d = crate::heads::diverge(&graph, Some(source), Some(target))?;
     Ok(Ok((Some(common), d.source_only, d.target_only)))
 }
 
 /// The flattened dependencies of a Version (legacy loadFlattenedDependencies): `flattenedDependencies`, else the
 /// object `flattenedDependenciesRef` points to.
-pub(crate) fn flattened_deps(
-    repo: &Repository,
-    v: &Version,
-) -> Result<Vec<(ComponentId, Option<String>)>> {
-    let mut vals: Vec<Value> = v.value["flattenedDependencies"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
+    let mut vals: Vec<Value> = v.value["flattenedDependencies"].as_array().cloned().unwrap_or_default();
     if let Some(r) = v.value["flattenedDependenciesRef"].as_str() {
         if let Some(o) = repo.load(r)? {
             vals = serde_json::from_slice(&o.body)?;
@@ -424,10 +305,7 @@ pub(crate) fn flattened_deps(
                 let (id, ver) = ComponentId::parse_scoped(s);
                 Some((id, ver))
             }
-            None => Some((
-                ComponentId::new(d["scope"].as_str()?, d["name"].as_str()?),
-                d["version"].as_str().map(String::from),
-            )),
+            None => Some((ComponentId::new(d["scope"].as_str()?, d["name"].as_str()?), d["version"].as_str().map(String::from))),
         })
         .collect())
 }
@@ -439,13 +317,7 @@ fn filter_by_pattern(pattern: &str, ids: &[ComponentId]) -> Result<Vec<Component
     if patterns.iter().all(|p| p.starts_with('!')) {
         patterns.insert(0, "**".into());
     }
-    let matcher = |p: &str| -> Option<globset::GlobMatcher> {
-        globset::GlobBuilder::new(p)
-            .literal_separator(true)
-            .build()
-            .ok()
-            .map(|g| g.compile_matcher())
-    };
+    let matcher = |p: &str| -> Option<globset::GlobMatcher> { globset::GlobBuilder::new(p).literal_separator(true).build().ok().map(|g| g.compile_matcher()) };
     let mut out: Vec<ComponentId> = Vec::new();
     for p in &patterns {
         let p = p.split('@').next().unwrap_or_default();
@@ -472,50 +344,25 @@ fn filter_by_pattern(pattern: &str, ids: &[ComponentId]) -> Result<Vec<Component
 
 /// legacy isIdOnLane: whether `version` of `id` was made on the lane (`lane_head`: the lane's head of it, from its
 /// components) rather than on main.
-fn is_id_on_lane(
-    repo: &Repository,
-    id: &ComponentId,
-    version: Option<&str>,
-    lane_head: Option<&String>,
-) -> Result<bool> {
-    let Some(main_head) = ModelComponent::load(repo, id)?.and_then(|m| m.head()) else {
-        return Ok(true);
-    };
-    let Some(version) = version else {
-        return Ok(false);
-    };
+fn is_id_on_lane(repo: &Repository, id: &ComponentId, version: Option<&str>, lane_head: Option<&String>) -> Result<bool> {
+    let Some(main_head) = ModelComponent::load(repo, id)?.and_then(|m| m.head()) else { return Ok(true) };
+    let Some(version) = version else { return Ok(false) };
     if main_head == version || !crate::hash::is_hash(version) {
         return Ok(false);
     }
-    let Some(lane_head) = lane_head else {
-        return Ok(false);
-    };
+    let Some(lane_head) = lane_head else { return Ok(false) };
     crate::lane_merge::is_id_on_lane(repo, id, version, lane_head)
 }
 
 /// The merge from the bare scope at `scope_dir`.
-pub fn merge_from_scope(
-    scope_dir: &Path,
-    remote: &Remote,
-    opts: &MergeFromScopeOptions,
-) -> Result<MergeFromScopeResult> {
+pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScopeOptions) -> Result<MergeFromScopeResult> {
     crate::from_scope::require_bare_scope(scope_dir, "unable to run this command from a workspace, please create a new bare-scope and run it from there")?;
     let repo = Repository::open(scope_dir)?;
     let scope_name = crate::from_scope::scope_name(&repo);
     let from_id = parse_lane_id(&repo, &opts.from)?;
     let to_str = opts.to.as_deref().unwrap_or(DEFAULT_LANE);
-    let to_id = if to_str == DEFAULT_LANE {
-        None
-    } else {
-        Some(LaneId::parse(to_str).ok_or_else(|| {
-            anyhow!("invalid lane id \"{to_str}\", expect \"/\" to separate scope and name")
-        })?)
-    };
-    let lane_str = |l: &Option<LaneId>| {
-        l.as_ref()
-            .map(|l| l.to_string())
-            .unwrap_or_else(|| format!("{scope_name}/{DEFAULT_LANE}"))
-    };
+    let to_id = if to_str == DEFAULT_LANE { None } else { Some(LaneId::parse(to_str).ok_or_else(|| anyhow!("invalid lane id \"{to_str}\", expect \"/\" to separate scope and name"))?) };
+    let lane_str = |l: &Option<LaneId>| l.as_ref().map(|l| l.to_string()).unwrap_or_else(|| format!("{scope_name}/{DEFAULT_LANE}"));
     let from_str = lane_str(&from_id);
     // legacy validateMergeFlags
     if from_id == to_id {
@@ -530,41 +377,23 @@ pub fn merge_from_scope(
         fetch_lane_with_components(&repo, remote, t)?;
     }
     let current_lane = match &to_id {
-        Some(t) => Some(Lane::load(&repo, t)?.ok_or_else(|| {
-            anyhow!("lane \"{}\" was not found in scope \"{}\"", t.name, t.scope)
-        })?),
+        Some(t) => Some(Lane::load(&repo, t)?.ok_or_else(|| anyhow!("lane \"{}\" was not found in scope \"{}\"", t.name, t.scope))?),
         None => None,
     };
     let other_lane = match &from_id {
         None => {
-            let lane = current_lane
-                .as_ref()
-                .expect("merging main goes into a lane");
-            let ids: Vec<ComponentId> = lane_ids(&repo, lane, false)?
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            crate::progress::phase(
-                format!("fetching main's heads of {} components", ids.len()),
-                0,
-            );
+            let lane = current_lane.as_ref().expect("merging main goes into a lane");
+            let ids: Vec<ComponentId> = lane_ids(&repo, lane, false)?.into_iter().map(|(id, _)| id).collect();
+            crate::progress::phase(format!("fetching main's heads of {} components", ids.len()), 0);
             crate::import::fetch_main_heads(&repo, remote, &ids)?;
             None
         }
         Some(f) => {
             fetch_lane_with_components(&repo, remote, f)?;
-            let lane = Lane::load(&repo, f)?.ok_or_else(|| {
-                anyhow!("lane \"{}\" was not found in scope \"{}\"", f.name, f.scope)
-            })?;
+            let lane = Lane::load(&repo, f)?.ok_or_else(|| anyhow!("lane \"{}\" was not found in scope \"{}\"", f.name, f.scope))?;
             if to_main {
-                let ids: Vec<ComponentId> = lane_ids(&repo, &lane, include_update_dependents)?
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect();
-                crate::progress::phase(
-                    format!("fetching main's heads of {} components", ids.len()),
-                    0,
-                );
+                let ids: Vec<ComponentId> = lane_ids(&repo, &lane, include_update_dependents)?.into_iter().map(|(id, _)| id).collect();
+                crate::progress::phase(format!("fetching main's heads of {} components", ids.len()), 0);
                 crate::import::fetch_main_heads(&repo, remote, &ids)?;
             }
             Some(lane)
@@ -575,8 +404,7 @@ pub fn merge_from_scope(
             let lane = current_lane.as_ref().expect("a lane");
             let mut out = Vec::new();
             for (id, _) in lane_ids(&repo, lane, false)? {
-                let model = ModelComponent::load(&repo, &id)?
-                    .ok_or_else(|| anyhow!("component \"{id}\" was not found"))?;
+                let model = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" was not found"))?;
                 // (probably never merged to main)
                 if let Some(h) = model.head() {
                     out.push((id, h));
@@ -590,23 +418,11 @@ pub fn merge_from_scope(
     let current_head_of = |id: &ComponentId| -> Option<String> {
         match &current_lane {
             Some(l) => l.head_of(id).cloned(),
-            None => ModelComponent::load(&repo, id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.head()),
+            None => ModelComponent::load(&repo, id).ok().flatten().and_then(|m| m.head()),
         }
     };
-    let pairs: Vec<(ComponentId, String, String)> = ids_to_merge
-        .iter()
-        .filter_map(|(id, h)| Some((id.clone(), current_head_of(id)?, h.clone())))
-        .collect();
-    crate::lane_merge::prefetch_for_compare(
-        &repo,
-        remote,
-        &pairs,
-        to_id.as_ref(),
-        from_id.as_ref(),
-    );
+    let pairs: Vec<(ComponentId, String, String)> = ids_to_merge.iter().filter_map(|(id, h)| Some((id.clone(), current_head_of(id)?, h.clone()))).collect();
+    crate::lane_merge::prefetch_for_compare(&repo, remote, &pairs, to_id.as_ref(), from_id.as_ref());
 
     // 2. legacy throwIfNotUpToDate: a lane merged must have every snap of the target (lanes.diffStatus' upToDate)
     if let Some(other) = &other_lane {
@@ -620,47 +436,30 @@ pub fn merge_from_scope(
                 Some(l) => l.components.get(&id).cloned(),
                 None => ModelComponent::load(&repo, &id)?.and_then(|m| m.head()),
             };
-            let Some(target_head) = target_head else {
-                continue;
-            };
+            let Some(target_head) = target_head else { continue };
             let target = ensure_version(&repo, remote, &id, &target_head, to_id.as_ref())?;
             if is_removed(&target) {
                 continue;
             }
             // (no snap in common: legacy's SnapsDistance with the error isn't target-ahead)
-            if let Ok((_, _, target_only)) =
-                divergence(&repo, &id, Some(&source_head), &target_head)?
-            {
+            if let Ok((_, _, target_only)) = divergence(&repo, &id, Some(&source_head), &target_head)? {
                 if !target_only.is_empty() {
                     not_up_to_date.push(id.to_string());
                 }
             }
         }
         if !not_up_to_date.is_empty() {
-            bail!(
-                "unable to merge, the following components are not up-to-date:\n{}",
-                not_up_to_date.join("\n")
-            );
+            bail!("unable to merge, the following components are not up-to-date:\n{}", not_up_to_date.join("\n"));
         }
     }
 
     // 3. legacy getMergeStatus: per component, in order; the diverged ones first
-    crate::progress::phase(
-        format!(
-            "comparing {} components with {from_str}",
-            ids_to_merge.len()
-        ),
-        ids_to_merge.len(),
-    );
+    crate::progress::phase(format!("comparing {} components with {from_str}", ids_to_merge.len()), ids_to_merge.len());
     let mut need_merge: Vec<CompStatus> = Vec::new();
     let mut not_need_merge: Vec<CompStatus> = Vec::new();
     for (id, other_head) in &ids_to_merge {
         crate::progress::tick();
-        let st = |status: Status| CompStatus {
-            id: id.clone(),
-            other_head: other_head.clone(),
-            status,
-        };
+        let st = |status: Status| CompStatus { id: id.clone(), other_head: other_head.clone(), status };
         let unchanged = |msg: String, legit: bool| st(Status::Unchanged { msg, legit });
         let Some(model) = ModelComponent::load(&repo, id)? else {
             not_need_merge.push(unchanged(format!("component {id}@{other_head} is on the lane/main but its objects were not found, please re-import the lane"), false));
@@ -669,8 +468,7 @@ pub fn merge_from_scope(
         let other = ensure_version(&repo, remote, id, other_head, from_id.as_ref())?;
         let id_on_current = current_lane.as_ref().and_then(|l| l.head_of(id).cloned());
         if is_removed(&other) {
-            let should_merge =
-                id_on_current.is_some() || (remove_on_main(&other) && model.head().is_some());
+            let should_merge = id_on_current.is_some() || (remove_on_main(&other) && model.head().is_some());
             if !should_merge {
                 not_need_merge.push(unchanged(REMOVED.into(), true));
                 continue;
@@ -682,19 +480,14 @@ pub fn merge_from_scope(
         };
         let Some(current) = current_id else {
             // not on the target: compared with main's head (legacy getDivergeData without a source head)
-            let (common, target_only, diverged) =
-                match divergence(&repo, id, model.head().as_deref(), other_head)? {
-                    Ok((c, s, t)) => {
-                        let diverged = !s.is_empty() && !t.is_empty();
-                        (c, t, diverged)
-                    }
-                    Err(_) => (None, vec![], false),
-                };
-            not_need_merge.push(st(Status::TakeOther {
-                common,
-                target_only,
-                diverged,
-            }));
+            let (common, target_only, diverged) = match divergence(&repo, id, model.head().as_deref(), other_head)? {
+                Ok((c, s, t)) => {
+                    let diverged = !s.is_empty() && !t.is_empty();
+                    (c, t, diverged)
+                }
+                Err(_) => (None, vec![], false),
+            };
+            not_need_merge.push(st(Status::TakeOther { common, target_only, diverged }));
             continue;
         };
         let current_v = ensure_version(&repo, remote, id, &current, to_id.as_ref())?;
@@ -702,39 +495,23 @@ pub fn merge_from_scope(
             // legacy: removed on the target - it stays removed unless the source (a lane) is ahead, i.e. recovered it;
             // main: unless it was removed with --update-main
             let target_not_ahead = matches!(divergence(&repo, id, model.head().as_deref(), other_head)?, Ok((_, _, ref t)) if t.is_empty());
-            let ignore = if other_lane.is_some() {
-                target_not_ahead
-            } else {
-                !remove_on_main(&current_v)
-            };
+            let ignore = if other_lane.is_some() { target_not_ahead } else { !remove_on_main(&current_v) };
             if ignore {
                 not_need_merge.push(unchanged(REMOVED.into(), true));
                 continue;
             }
         }
         match divergence(&repo, id, Some(&current), other_head)? {
-            Err(e) => not_need_merge.push(unchanged(
-                format!("unable to traverse history. error: {e}"),
-                false,
-            )),
+            Err(e) => not_need_merge.push(unchanged(format!("unable to traverse history. error: {e}"), false)),
             Ok((common, source_only, target_only)) => {
-                let (source_ahead, target_ahead) =
-                    (!source_only.is_empty(), !target_only.is_empty());
+                let (source_ahead, target_ahead) = (!source_only.is_empty(), !target_only.is_empty());
                 if source_ahead && target_ahead {
                     let common = common.expect("diverged with a common snap");
-                    need_merge.push(st(Status::Diverged {
-                        current,
-                        common,
-                        target_only,
-                    }));
+                    need_merge.push(st(Status::Diverged { current, common, target_only }));
                 } else if source_ahead || !target_ahead {
                     not_need_merge.push(unchanged(ALREADY_MERGED.into(), true));
                 } else {
-                    not_need_merge.push(st(Status::TakeOther {
-                        common,
-                        target_only,
-                        diverged: false,
-                    }));
+                    not_need_merge.push(st(Status::TakeOther { common, target_only, diverged: false }));
                 }
             }
         }
@@ -746,171 +523,50 @@ pub fn merge_from_scope(
     if let Some(pattern) = &opts.pattern {
         let pool: Vec<ComponentId> = ids_to_merge.iter().map(|(id, _)| id.clone()).collect();
         let picked = filter_by_pattern(pattern, &pool)?;
-        statuses = filter_components_status(
-            &repo,
-            remote,
-            &statuses,
-            &picked,
-            &pool,
-            opts.include_deps,
-            other_lane.as_ref(),
-            from_id.as_ref(),
-            should_squash,
-        )?;
+        statuses = filter_components_status(&repo, remote, &statuses, &picked, &pool, opts.include_deps, other_lane.as_ref(), from_id.as_ref(), should_squash)?;
         for (id, h) in &ids_to_merge {
             if !statuses.iter().any(|c| c.id == *id) {
-                statuses.push(CompStatus {
-                    id: id.clone(),
-                    other_head: h.clone(),
-                    status: Status::Unchanged {
-                        msg: EXCLUDED_BY_PATTERN.into(),
-                        legit: true,
-                    },
-                });
+                statuses.push(CompStatus { id: id.clone(), other_head: h.clone(), status: Status::Unchanged { msg: EXCLUDED_BY_PATTERN.into(), legit: true } });
             }
         }
     }
     // legacy throwForFailures
-    let failures: Vec<String> = statuses
-        .iter()
-        .filter_map(|c| {
-            c.unchanged()
-                .filter(|(_, legit)| !legit)
-                .map(|(msg, _)| format!("{} - {msg}", c.id_str()))
-        })
-        .collect();
+    let failures: Vec<String> = statuses.iter().filter_map(|c| c.unchanged().filter(|(_, legit)| !legit).map(|(msg, _)| format!("{} - {msg}", c.id_str()))).collect();
     if !failures.is_empty() {
-        bail!(
-            "unable to proceed due to the following failures:\n{}",
-            failures.join("\n")
-        );
+        bail!("unable to proceed due to the following failures:\n{}", failures.join("\n"));
     }
-    let succeeded: Vec<&CompStatus> = statuses
-        .iter()
-        .filter(|c| c.unchanged().is_none())
-        .collect();
+    let succeeded: Vec<&CompStatus> = statuses.iter().filter(|c| c.unchanged().is_none()).collect();
 
     // 5. the diverged: 3-way merged (files and config, as legacy's threeWayMerge and ComponentConfigMerger)
-    let current_name = to_id
-        .as_ref()
-        .map(|l| l.to_string())
-        .unwrap_or_else(|| DEFAULT_LANE.to_string());
-    let other_name = from_id
-        .as_ref()
-        .map(|l| l.to_string())
-        .unwrap_or_else(|| DEFAULT_LANE.to_string());
+    let current_name = to_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| DEFAULT_LANE.to_string());
+    let other_name = from_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| DEFAULT_LANE.to_string());
     let mut conflicts_of: BTreeMap<ComponentId, (Vec<String>, bool)> = BTreeMap::new();
     let mut diverged: Vec<Diverged> = Vec::new();
     {
-        let workspace_ids: BTreeMap<String, String> = current_lane
-            .as_ref()
-            .map(|l| crate::lane_merge::lane_components(&repo, l))
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, h)| (id.to_string(), format!("{id}@{h}")))
-            .collect();
-        let other_lane_ids: HashSet<String> = other_lane
-            .as_ref()
-            .map(|l| crate::lane_merge::lane_components(&repo, l))
-            .transpose()?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, h)| format!("{id}@{h}"))
-            .collect();
-        let ctx = crate::merge::MergeContext {
-            workspace_ids,
-            other_lane_ids,
-        };
+        let workspace_ids: BTreeMap<String, String> = current_lane.as_ref().map(|l| crate::lane_merge::lane_components(&repo, l)).transpose()?.unwrap_or_default().into_iter().map(|(id, h)| (id.to_string(), format!("{id}@{h}"))).collect();
+        let other_lane_ids: HashSet<String> = other_lane.as_ref().map(|l| crate::lane_merge::lane_components(&repo, l)).transpose()?.unwrap_or_default().into_iter().map(|(id, h)| format!("{id}@{h}")).collect();
+        let ctx = crate::merge::MergeContext { workspace_ids, other_lane_ids };
         for c in &succeeded {
-            let Status::Diverged {
-                current, common, ..
-            } = &c.status
-            else {
-                continue;
-            };
-            let load =
-                |h: &str, lane: Option<&LaneId>| ensure_version(&repo, remote, &c.id, h, lane);
-            let (base, cur, oth) = (
-                load(common, to_id.as_ref().or(from_id.as_ref()))?,
-                load(current, to_id.as_ref())?,
-                load(&c.other_head, from_id.as_ref())?,
-            );
-            let current_label = format!(
-                "{current} ({})",
-                if current_name == other_name {
-                    "current"
-                } else {
-                    &current_name
-                }
-            );
-            let other_label = format!(
-                "{} ({})",
-                c.other_head,
-                if other_name == current_name {
-                    "incoming"
-                } else {
-                    &other_name
-                }
-            );
-            let lane_key = from_id
-                .as_ref()
-                .map(|l| (l.scope.clone(), l.name.clone()))
-                .unwrap_or_else(|| (c.id.scope.clone(), DEFAULT_LANE.into()));
-            let plan = crate::merge::plan_merge(
-                &repo,
-                &c.id,
-                "",
-                &(current_label, other_label),
-                &c.other_head,
-                lane_key,
-                &base,
-                &cur,
-                &oth,
-                Some(crate::merge::Strategy::Manual),
-                &ctx,
-                None,
-            )?;
-            conflicts_of.insert(
-                c.id.clone(),
-                (plan.conflicts.clone(), plan.config.has_conflicts()),
-            );
-            diverged.push(Diverged {
-                id: c.id.clone(),
-                current: current.clone(),
-                other: c.other_head.clone(),
-                base,
-                cur,
-                oth,
-                plan,
-            });
+            let Status::Diverged { current, common, .. } = &c.status else { continue };
+            let load = |h: &str, lane: Option<&LaneId>| ensure_version(&repo, remote, &c.id, h, lane);
+            let (base, cur, oth) = (load(common, to_id.as_ref().or(from_id.as_ref()))?, load(current, to_id.as_ref())?, load(&c.other_head, from_id.as_ref())?);
+            let current_label = format!("{current} ({})", if current_name == other_name { "current" } else { &current_name });
+            let other_label = format!("{} ({})", c.other_head, if other_name == current_name { "incoming" } else { &other_name });
+            let lane_key = from_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (c.id.scope.clone(), DEFAULT_LANE.into()));
+            let plan = crate::merge::plan_merge(&repo, &c.id, "", &(current_label, other_label), &c.other_head, lane_key, &base, &cur, &oth, Some(crate::merge::Strategy::Manual), &ctx, None)?;
+            conflicts_of.insert(c.id.clone(), (plan.conflicts.clone(), plan.config.has_conflicts()));
+            diverged.push(Diverged { id: c.id.clone(), current: current.clone(), other: c.other_head.clone(), base, cur, oth, plan });
         }
     }
-    let left_conflicts = conflicts_of
-        .values()
-        .any(|(files, config)| !files.is_empty() || *config);
+    let left_conflicts = conflicts_of.values().any(|(files, config)| !files.is_empty() || *config);
     // the merge snaps (legacy snapFromScope), checked before anything changes: aspects whose data both sides changed
     // need the aspects loaded to calculate it again, which a bare scope does with Bit's runtime
     let snap_merges = !left_conflicts && !diverged.is_empty();
     if snap_merges {
         if to_main {
-            bail!(
-                "unable to merge {other_name} into main: the following components diverged:\n{}",
-                diverged
-                    .iter()
-                    .map(|d| d.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            bail!("unable to merge {other_name} into main: the following components diverged:\n{}", diverged.iter().map(|d| d.id.to_string()).collect::<Vec<_>>().join("\n"));
         }
-        let conflicted: Vec<String> = diverged
-            .iter()
-            .flat_map(|d| {
-                data_conflicts(&d.base, &d.cur, &d.oth)
-                    .into_iter()
-                    .map(move |(aspect, why)| format!("{} ({aspect}: {why})", d.id))
-            })
-            .collect();
+        let conflicted: Vec<String> = diverged.iter().flat_map(|d| data_conflicts(&d.base, &d.cur, &d.oth).into_iter().map(move |(aspect, why)| format!("{} ({aspect}: {why})", d.id))).collect();
         if !conflicted.is_empty() {
             bail!(
                 "unable to merge {other_name} into {current_name}: the data of these aspects changed on both sides, and calculating it again needs the aspects loaded, which {BIT} _merge-lane doesn't do from a bare scope (merge them in a workspace with \"{BIT} lane merge\"):\n{}",
@@ -928,56 +584,22 @@ pub fn merge_from_scope(
         let other_lane_json = json!({ "scope": other.scope, "name": other.name });
         for c in &succeeded {
             // (diverged ones aren't squashed here: their merge snap would be)
-            let Status::TakeOther {
-                common,
-                target_only,
-                diverged: false,
-            } = &c.status
-            else {
-                continue;
-            };
+            let Status::TakeOther { common, target_only, diverged: false } = &c.status else { continue };
             if target_only.is_empty() {
                 continue;
             }
             let replace = match &opts.snap_message {
                 Some(title) => {
-                    let missing: Vec<String> = target_only
-                        .iter()
-                        .filter(|h| !repo.has(h))
-                        .cloned()
-                        .collect();
+                    let missing: Vec<String> = target_only.iter().filter(|h| !repo.has(h)).cloned().collect();
                     if !missing.is_empty() {
-                        let _ = crate::import::fetch_objects_into(
-                            &repo,
-                            remote,
-                            &other.scope,
-                            Some(&other.to_string()),
-                            &missing,
-                        );
+                        let _ = crate::import::fetch_objects_into(&repo, remote, &other.scope, Some(&other.to_string()), &missing);
                     }
-                    let messages: Vec<String> = target_only
-                        .iter()
-                        .filter_map(|h| Version::load(&repo, h).ok().flatten())
-                        .map(|v| v.message().to_string())
-                        .filter(|m| !m.is_empty())
-                        .map(|m| format!("[*] {m}"))
-                        .collect();
+                    let messages: Vec<String> = target_only.iter().filter_map(|h| Version::load(&repo, h).ok().flatten()).map(|v| v.message().to_string()).filter(|m| !m.is_empty()).map(|m| format!("[*] {m}")).collect();
                     Some(format!("{title}\n{}", messages.join("\n")))
                 }
                 None => None,
             };
-            if let Some(obj) = crate::lane_merge::squash_version(
-                &repo,
-                &c.id,
-                &c.other_head,
-                common.as_deref(),
-                target_only.len(),
-                !to_main,
-                &other_lane_json,
-                &who,
-                &date,
-                replace.as_deref(),
-            )? {
+            if let Some(obj) = crate::lane_merge::squash_version(&repo, &c.id, &c.other_head, common.as_deref(), target_only.len(), !to_main, &other_lane_json, &who, &date, replace.as_deref())? {
                 let (vh_hash, mut vh) = crate::export::load_version_history(&repo, &c.id)?;
                 crate::export::add_to_version_history(&mut vh, &c.other_head, &obj.json_value()?)?;
                 txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
@@ -992,15 +614,9 @@ pub fn merge_from_scope(
 
     // 8. legacy applyVersion: the heads move
     let mut result = MergeFromScopeResult::default();
-    let mut lane_value = current_lane
-        .as_ref()
-        .map(|l| repo.load_required(&l.hash).and_then(|o| o.json_value()))
-        .transpose()?;
+    let mut lane_value = current_lane.as_ref().map(|l| repo.load_required(&l.hash).and_then(|o| o.json_value())).transpose()?;
     let display = |id: &ComponentId, hash: &str| -> String {
-        let tag = ModelComponent::load(&repo, id)
-            .ok()
-            .flatten()
-            .and_then(|m| m.tag_of(hash));
+        let tag = ModelComponent::load(&repo, id).ok().flatten().and_then(|m| m.tag_of(hash));
         format!("{id}@{}", tag.unwrap_or_else(|| hash.to_string()))
     };
     for c in &succeeded {
@@ -1009,11 +625,7 @@ pub fn merge_from_scope(
                 // left during a merge (legacy's unmerged entry), not moved
                 let (files, config) = conflicts_of.get(&c.id).cloned().unwrap_or_default();
                 if !files.is_empty() || config {
-                    result.conflicts.push(ConflictPerId {
-                        id: display(&c.id, current),
-                        files,
-                        config,
-                    });
+                    result.conflicts.push(ConflictPerId { id: display(&c.id, current), files, config });
                 } else {
                     result.merged_now.push(display(&c.id, current));
                 }
@@ -1022,38 +634,23 @@ pub fn merge_from_scope(
                 match lane_value.as_mut() {
                     Some(lv) => add_to_lane(lv, &c.id, &c.other_head, from_id.is_none()),
                     None => {
-                        let m = ModelComponent::load(&repo, &c.id)?
-                            .ok_or_else(|| anyhow!("component \"{}\" was not found", c.id))?;
+                        let m = ModelComponent::load(&repo, &c.id)?.ok_or_else(|| anyhow!("component \"{}\" was not found", c.id))?;
                         // the lane's snaps the merge brings into main are unexported there (heads::merged_into_main)
-                        let brought = crate::heads::merged_into_main(
-                            &repo,
-                            &c.id,
-                            &c.other_head,
-                            m.head().as_deref(),
-                        )?;
+                        let brought = crate::heads::merged_into_main(&repo, &c.id, &c.other_head, m.head().as_deref())?;
                         let mut v = m.value.clone();
                         // legacy setHead + markVersionAsLocal (key order: ..., state, head)
                         let o = v.as_object_mut().expect("a component");
                         o.shift_remove("head");
                         let state = o.entry("state").or_insert_with(|| json!({}));
-                        let versions = state
-                            .as_object_mut()
-                            .expect("state")
-                            .entry("versions")
-                            .or_insert_with(|| json!({}));
+                        let versions = state.as_object_mut().expect("state").entry("versions").or_insert_with(|| json!({}));
                         if let Some(vs) = versions.as_object_mut() {
                             for b in &brought {
-                                vs.entry(m.tag_of(b).unwrap_or_else(|| b.clone()))
-                                    .or_insert_with(|| json!({ "local": true }));
+                                vs.entry(m.tag_of(b).unwrap_or_else(|| b.clone())).or_insert_with(|| json!({ "local": true }));
                             }
                             vs.insert(c.other_head.clone(), json!({ "local": true }));
                         }
                         o.insert("head".into(), c.other_head.clone().into());
-                        txn.replace_object(RawObject::json(
-                            ObjectType::Component,
-                            m.hash.clone(),
-                            &v,
-                        )?);
+                        txn.replace_object(RawObject::json(ObjectType::Component, m.hash.clone(), &v)?);
                     }
                 }
                 result.merged_now.push(display(&c.id, &c.other_head));
@@ -1063,20 +660,13 @@ pub fn merge_from_scope(
     }
     // the target lane records the merge (legacy mergeSnaps: `merge from "<source>"`), moved or not
     if let (Some(lane), Some(lv)) = (&current_lane, &lane_value) {
-        txn.replace_object(crate::lane::history_with_entry(
-            &repo,
-            lane,
-            lv,
-            &who,
-            &format!("merge from \"{from_str}\""),
-        )?);
+        txn.replace_object(crate::lane::history_with_entry(&repo, lane, lv, &who, &format!("merge from \"{from_str}\""))?);
         txn.replace_object(RawObject::json(ObjectType::Lane, lane.hash.clone(), lv)?);
     }
     txn.commit(&repo)?;
     // legacy snapResolvedComponents: the merge snaps, and the lane's components that depend on them snapped along
     if snap_merges {
-        let lane = Lane::load(&repo, to_id.as_ref().expect("a lane"))?
-            .ok_or_else(|| anyhow!("the lane {current_name} vanished"))?;
+        let lane = Lane::load(&repo, to_id.as_ref().expect("a lane"))?.ok_or_else(|| anyhow!("the lane {current_name} vanished"))?;
         // the components the merge updated, at the versions applyVersion loaded them (legacy's updatedComponents)
         let updated: Vec<(ComponentId, String)> = succeeded
             .iter()
@@ -1086,35 +676,17 @@ pub fn merge_from_scope(
                 Status::Unchanged { .. } => None,
             })
             .collect();
-        let ctx = SnapContext {
-            scope_dir,
-            remote,
-            lane: &lane,
-            updated: &updated,
-            other_lane: from_id.as_ref(),
-            message: opts.snap_message.as_deref(),
-            build: opts.build,
-            partial: opts.partial,
-            who: &who,
-        };
+        let ctx = SnapContext { scope_dir, remote, lane: &lane, updated: &updated, other_lane: from_id.as_ref(), message: opts.snap_message.as_deref(), build: opts.build, partial: opts.partial, who: &who };
         match snap_merged(&repo, &ctx, &diverged) {
             Ok(snapped) => {
                 for (id, hash) in &snapped.merged {
                     let s = format!("{id}@{hash}");
-                    if let Some(m) = result
-                        .merged_now
-                        .iter_mut()
-                        .find(|m| ComponentId::parse_scoped(m).0 == *id)
-                    {
+                    if let Some(m) = result.merged_now.iter_mut().find(|m| ComponentId::parse_scoped(m).0 == *id) {
                         *m = s.clone();
                     }
                     result.snapped_ids.push(s);
                 }
-                result.auto_snapped_ids = snapped
-                    .auto
-                    .iter()
-                    .map(|(id, h)| format!("{id}@{h}"))
-                    .collect();
+                result.auto_snapped_ids = snapped.auto.iter().map(|(id, h)| format!("{id}@{h}")).collect();
             }
             Err(e) => result.merge_snap_error = Some(format!("{e:#}")),
         }
@@ -1143,12 +715,7 @@ pub fn merge_from_scope(
     // 11. --push (not with conflicts left)
     if opts.push && result.conflicts.is_empty() && result.merge_snap_error.is_none() {
         // (the components snapped along go too: the lane references their new snaps)
-        let only: BTreeSet<ComponentId> = result
-            .merged_now
-            .iter()
-            .chain(&result.auto_snapped_ids)
-            .map(|s| ComponentId::parse_scoped(s).0)
-            .collect();
+        let only: BTreeSet<ComponentId> = result.merged_now.iter().chain(&result.auto_snapped_ids).map(|s| ComponentId::parse_scoped(s).0).collect();
         result.export = Some(push(scope_dir, remote, to_id.as_ref(), only)?);
     }
     Ok(result)
@@ -1177,41 +744,25 @@ fn filter_components_status(
     let mut missing_from_history: Vec<String> = Vec::new();
     let mut to_check: Vec<(ComponentId, Vec<String>)> = Vec::new();
     for id in picked {
-        let st = statuses.iter().find(|c| c.id == *id).ok_or_else(|| {
-            anyhow!("filterComponentsStatus: unable to find {id} in component-status")
-        })?;
+        let st = statuses.iter().find(|c| c.id == *id).ok_or_else(|| anyhow!("filterComponentsStatus: unable to find {id} in component-status"))?;
         filtered.push(st.clone());
         let Some(lane) = other_lane else { continue };
         let target_only = match &st.status {
             Status::Unchanged { .. } => continue,
-            Status::TakeOther { target_only, .. } | Status::Diverged { target_only, .. } => {
-                target_only.clone()
-            }
+            Status::TakeOther { target_only, .. } | Status::Diverged { target_only, .. } => target_only.clone(),
         };
         if target_only.is_empty() {
             continue;
         }
-        let versions = if should_squash {
-            vec![lane
-                .head_of(id)
-                .cloned()
-                .ok_or_else(|| anyhow!("filterComponentsStatus: unable to find head for {id}"))?]
-        } else {
-            target_only
-        };
+        let versions = if should_squash { vec![lane.head_of(id).cloned().ok_or_else(|| anyhow!("filterComponentsStatus: unable to find head for {id}"))?] } else { target_only };
         to_check.push((id.clone(), versions));
     }
-    let Some(lane) = other_lane else {
-        return Ok(filtered);
-    };
+    let Some(lane) = other_lane else { return Ok(filtered) };
     for (id, versions) in &to_check {
         for version in versions {
             let v = ensure_version(repo, remote, id, version, other_id)?;
             let deps = flattened_deps(repo, &v)?;
-            let outside: Vec<&(ComponentId, Option<String>)> = deps
-                .iter()
-                .filter(|(d, _)| not_picked.contains(&d))
-                .collect();
+            let outside: Vec<&(ComponentId, Option<String>)> = deps.iter().filter(|(d, _)| not_picked.contains(&d)).collect();
             let mut on_lane: Vec<ComponentId> = Vec::new();
             for (dep, ver) in outside {
                 if is_id_on_lane(repo, dep, ver.as_deref(), lane.components.get(dep))? {
@@ -1248,18 +799,10 @@ fn filter_components_status(
         } else {
             format!(
                 "The following are missing dependencies from the head version:\n{}",
-                missing_from_head
-                    .iter()
-                    .map(|(d, of)| format!("{d} => (dependency of: {})", of.join(", ")))
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                missing_from_head.iter().map(|(d, of)| format!("{d} => (dependency of: {})", of.join(", "))).collect::<Vec<_>>().join("\n")
             )
         };
-        let history = if uniq.is_empty() {
-            String::new()
-        } else {
-            format!("\nThe following are dependencies from previous versions, which you can avoid merging by using --squash flag:\n{}", uniq.join("\n"))
-        };
+        let history = if uniq.is_empty() { String::new() } else { format!("\nThe following are dependencies from previous versions, which you can avoid merging by using --squash flag:\n{}", uniq.join("\n")) };
         bail!("Failed to merge the lane partially as some components have dependencies which were not included.\nconsider adding \"--include-deps\" flag to include them.\n\n{head}\n{history}");
     }
     let mut added: Vec<ComponentId> = Vec::new();
@@ -1267,9 +810,7 @@ fn filter_components_status(
         if added.contains(&dep) {
             continue;
         }
-        let st = statuses.iter().find(|c| c.id == dep).ok_or_else(|| {
-            anyhow!("filterComponentsStatus: unable to find {dep} in component-status")
-        })?;
+        let st = statuses.iter().find(|c| c.id == dep).ok_or_else(|| anyhow!("filterComponentsStatus: unable to find {dep} in component-status"))?;
         filtered.push(st.clone());
         added.push(dep);
     }
@@ -1279,16 +820,10 @@ fn filter_components_status(
 /// legacy addToCurrentLane: the lane's entry of `id` gets `head` - a hidden updateDependent stays hidden; merging main,
 /// a component the lane doesn't have isn't added.
 fn add_to_lane(lv: &mut Value, id: &ComponentId, head: &str, from_main: bool) {
-    let same =
-        |c: &Value| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str();
+    let same = |c: &Value| c["id"]["scope"] == id.scope.as_str() && c["id"]["name"] == id.name.as_str();
     let entry = format!("{id}@");
-    let on_lane = lv["components"]
-        .as_array()
-        .is_some_and(|cs| cs.iter().any(same));
-    let hidden = lv["updateDependents"].as_array().is_some_and(|u| {
-        u.iter()
-            .any(|x| x.as_str().is_some_and(|s| s.starts_with(&entry)))
-    });
+    let on_lane = lv["components"].as_array().is_some_and(|cs| cs.iter().any(same));
+    let hidden = lv["updateDependents"].as_array().is_some_and(|u| u.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with(&entry))));
     if from_main && !on_lane && !hidden {
         return;
     }
@@ -1312,25 +847,15 @@ fn add_to_lane(lv: &mut Value, id: &ComponentId, head: &str, from_main: bool) {
 
 /// legacy importHeadArtifactsFromLane (throwIfMissing): the artifacts of the source lane's heads, from the lane's
 /// scope, else the components' own.
-fn import_head_artifacts(
-    repo: &Repository,
-    remote: &Remote,
-    lane: &LaneId,
-    statuses: &[CompStatus],
-) -> Result<()> {
+fn import_head_artifacts(repo: &Repository, remote: &Remote, lane: &LaneId, statuses: &[CompStatus]) -> Result<()> {
     let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for c in statuses {
-        let Some(v) = Version::load(repo, &c.other_head)? else {
-            continue;
-        };
+        let Some(v) = Version::load(repo, &c.other_head)? else { continue };
         for e in v.value["extensions"].as_array().into_iter().flatten() {
             for a in e["data"]["artifacts"].as_array().into_iter().flatten() {
                 for f in a["files"].as_array().into_iter().flatten() {
                     if let Some(h) = f["file"].as_str().filter(|h| !repo.has(h)) {
-                        missing
-                            .entry(c.id.scope.clone())
-                            .or_default()
-                            .push(h.to_string());
+                        missing.entry(c.id.scope.clone()).or_default().push(h.to_string());
                     }
                 }
             }
@@ -1340,8 +865,7 @@ fn import_head_artifacts(
         return Ok(());
     }
     let all: Vec<String> = missing.values().flatten().cloned().collect();
-    let _ =
-        crate::import::fetch_objects_into(repo, remote, &lane.scope, Some(&lane.to_string()), &all);
+    let _ = crate::import::fetch_objects_into(repo, remote, &lane.scope, Some(&lane.to_string()), &all);
     for (scope, hashes) in &missing {
         let left: Vec<String> = hashes.iter().filter(|h| !repo.has(h)).cloned().collect();
         if !left.is_empty() {
@@ -1350,13 +874,7 @@ fn import_head_artifacts(
     }
     let left: Vec<&String> = all.iter().filter(|h| !repo.has(h)).collect();
     if !left.is_empty() {
-        bail!(
-            "failed fetching artifacts for lane {lane}, the following objects are missing: {}",
-            left.iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        bail!("failed fetching artifacts for lane {lane}, the following objects are missing: {}", left.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
     }
     Ok(())
 }
@@ -1364,26 +882,15 @@ fn import_head_artifacts(
 /// legacy importMissingReferencedDeps: same-scope snaps the merged components' main heads reference (flattened) that
 /// the scope doesn't have - kept on the lane scope after a squash - fetched from the lane's scope with what they
 /// reference, so the export can send them.
-fn import_missing_referenced_deps(
-    repo: &Repository,
-    remote: &Remote,
-    lane: &LaneId,
-    merged: &[String],
-) -> Result<()> {
+fn import_missing_referenced_deps(repo: &Repository, remote: &Remote, lane: &LaneId, merged: &[String]) -> Result<()> {
     let mut checked: HashSet<String> = HashSet::new();
     let mut candidates: Vec<String> = Vec::new();
     for s in merged {
         let id = ComponentId::parse_scoped(s).0;
-        let Some(head) = ModelComponent::load(repo, &id)?.and_then(|m| m.head()) else {
-            continue;
-        };
-        let Some(v) = Version::load(repo, &head)? else {
-            continue;
-        };
+        let Some(head) = ModelComponent::load(repo, &id)?.and_then(|m| m.head()) else { continue };
+        let Some(v) = Version::load(repo, &head)? else { continue };
         for (dep, ver) in flattened_deps(repo, &v)? {
-            let Some(ver) = ver.filter(|v| crate::hash::is_hash(v)) else {
-                continue;
-            };
+            let Some(ver) = ver.filter(|v| crate::hash::is_hash(v)) else { continue };
             if dep.scope != id.scope || !checked.insert(ver.clone()) {
                 continue;
             }
@@ -1400,21 +907,8 @@ fn import_missing_referenced_deps(
     for h in &missing {
         let Some(o) = repo.load(h)? else { continue };
         let v = o.json_value()?;
-        let mut refs: Vec<String> = v["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|f| f["file"].as_str().map(String::from))
-            .collect();
-        refs.extend(
-            [
-                "flattenedEdgesRef",
-                "dependenciesGraphRef",
-                "flattenedDependenciesRef",
-            ]
-            .iter()
-            .filter_map(|k| v[*k].as_str().map(String::from)),
-        );
+        let mut refs: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["file"].as_str().map(String::from)).collect();
+        refs.extend(["flattenedEdgesRef", "dependenciesGraphRef", "flattenedDependenciesRef"].iter().filter_map(|k| v[*k].as_str().map(String::from)));
         for r in refs {
             if checked.insert(r.clone()) && !repo.has(&r) {
                 sub.push(r);
@@ -1429,39 +923,20 @@ fn import_missing_referenced_deps(
 
 /// legacy pushToScopes from the bare scope (`exportOrigin: lane-merge`): the merged components to their scopes, or
 /// the target lane with them to the lane's scope.
-fn push(
-    scope_dir: &Path,
-    remote: &Remote,
-    lane: Option<&LaneId>,
-    only: BTreeSet<ComponentId>,
-) -> Result<PushResult> {
+fn push(scope_dir: &Path, remote: &Remote, lane: Option<&LaneId>, only: BTreeSet<ComponentId>) -> Result<PushResult> {
     let tmp = crate::from_scope::TempWs::new(scope_dir, "export")?;
     if let Some(l) = lane {
         let bitmap = json!({ "_bit_lane": { "id": { "name": l.name, "scope": l.scope }, "exported": true }, "$schema-version": "17.0.0" });
-        std::fs::write(
-            tmp.ws.root.join(".bitmap"),
-            format!(
-                "/* THIS IS A BIT-AUTO-GENERATED FILE. DO NOT EDIT. */\n\n{}\n",
-                serde_json::to_string_pretty(&bitmap)?
-            ),
-        )?;
+        std::fs::write(tmp.ws.root.join(".bitmap"), format!("/* THIS IS A BIT-AUTO-GENERATED FILE. DO NOT EDIT. */\n\n{}\n", serde_json::to_string_pretty(&bitmap)?))?;
     }
-    let opts = crate::export::ExportOptions {
-        origin: Some("lane-merge"),
-        only: Some(only),
-        ..Default::default()
-    };
+    let opts = crate::export::ExportOptions { origin: Some("lane-merge"), only: Some(only), ..Default::default() };
     let report = crate::export::export_with(&tmp.ws, remote, &opts)?;
-    let mut out = PushResult {
-        ripple_jobs: report.ripple_jobs.clone(),
-        ..Default::default()
-    };
+    let mut out = PushResult { ripple_jobs: report.ripple_jobs.clone(), ..Default::default() };
     let mut exported: BTreeSet<String> = BTreeSet::new();
     for comps in report.by_scope.values() {
         for c in comps {
             exported.insert(c.id.to_string());
-            out.new_ids_on_remote
-                .extend(c.version_names.iter().map(|v| format!("{}@{v}", c.id)));
+            out.new_ids_on_remote.extend(c.version_names.iter().map(|v| format!("{}@{v}", c.id)));
         }
     }
     out.exported = exported.into_iter().collect();
@@ -1512,10 +987,7 @@ const ENVS: &str = "teambit.envs/envs";
 /// legacy ExtensionDataEntry.stringId: a core aspect's name, else the id with its version
 fn string_id(e: &Value) -> String {
     let bare = ext_id(e).unwrap_or_default();
-    match e["extensionId"]["version"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-    {
+    match e["extensionId"]["version"].as_str().filter(|v| !v.is_empty()) {
         Some(v) if e["name"].as_str().is_none() => format!("{bare}@{v}"),
         _ => bare,
     }
@@ -1526,26 +998,16 @@ fn find_ext<'a>(exts: &'a [Value], bare: &str) -> Option<&'a Value> {
 }
 
 fn ext_version(e: &Value) -> Option<String> {
-    e["extensionId"]["version"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(String::from)
+    e["extensionId"]["version"].as_str().filter(|v| !v.is_empty()).map(String::from)
 }
 
 fn exts_of(v: &Version) -> Vec<Value> {
-    v.value["extensions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    v.value["extensions"].as_array().cloned().unwrap_or_default()
 }
 
 /// legacy mergeExtensionsData: the current aspects with the data only the other side changed copied over, and the
 /// aspects whose data can't be merged that way (aspect, reason).
-fn merge_extensions_data(
-    base: &Version,
-    cur: &Version,
-    oth: &Version,
-) -> (Vec<Value>, Vec<(String, String)>) {
+fn merge_extensions_data(base: &Version, cur: &Version, oth: &Version) -> (Vec<Value>, Vec<(String, String)>) {
     let (be, mut ce, oe) = (exts_of(base), exts_of(cur), exts_of(oth));
     let mut conflicts: Vec<(String, String)> = Vec::new();
     let null = Value::Null;
@@ -1564,21 +1026,10 @@ fn merge_extensions_data(
             if b.and_then(ext_version) == ext_version(o) {
                 continue;
             }
-            conflicts.push((
-                sid,
-                format!(
-                    "version changed. base: {}, other: {}",
-                    b.and_then(ext_version)
-                        .unwrap_or_else(|| "undefined".into()),
-                    ext_version(o).unwrap_or_else(|| "undefined".into())
-                ),
-            ));
+            conflicts.push((sid, format!("version changed. base: {}, other: {}", b.and_then(ext_version).unwrap_or_else(|| "undefined".into()), ext_version(o).unwrap_or_else(|| "undefined".into()))));
             continue;
         }
-        let (cd, od) = (
-            c.get("data").unwrap_or(&null),
-            o.get("data").unwrap_or(&null),
-        );
+        let (cd, od) = (c.get("data").unwrap_or(&null), o.get("data").unwrap_or(&null));
         if cd == od {
             continue;
         }
@@ -1610,21 +1061,11 @@ fn data_conflicts(base: &Version, cur: &Version, oth: &Version) -> Vec<(String, 
 
 /// The dependency-resolver data's entries of a Version.
 fn dr_entries(v: &Value) -> Vec<Value> {
-    v["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))
-        .and_then(|e| e["data"]["dependencies"].as_array().cloned())
-        .unwrap_or_default()
+    v["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER)).and_then(|e| e["data"]["dependencies"].as_array().cloned()).unwrap_or_default()
 }
 
 fn dep_key(d: &Value) -> String {
-    format!(
-        "{}/{}",
-        d["id"]["scope"].as_str().unwrap_or_default(),
-        d["id"]["name"].as_str().unwrap_or_default()
-    )
+    format!("{}/{}", d["id"]["scope"].as_str().unwrap_or_default(), d["id"]["name"].as_str().unwrap_or_default())
 }
 
 fn dep_id_str(d: &Value) -> String {
@@ -1644,11 +1085,7 @@ fn comp_deps_of(v: &Version) -> Vec<(String, Value)> {
             let mut d = d.clone();
             if d["packageName"].as_str().is_none() {
                 let id = dep_id_str(&d);
-                if let Some(p) = entries
-                    .iter()
-                    .find(|e| e["id"].as_str() == Some(id.as_str()))
-                    .and_then(|e| e["packageName"].as_str())
-                {
+                if let Some(p) = entries.iter().find(|e| e["id"].as_str() == Some(id.as_str())).and_then(|e| e["packageName"].as_str()) {
                     d["packageName"] = json!(p);
                 }
             }
@@ -1660,11 +1097,7 @@ fn comp_deps_of(v: &Version) -> Vec<(String, Value)> {
 
 fn pkg_deps_of(v: &Version) -> Vec<(String, String, Value)> {
     let mut out = Vec::new();
-    for field in [
-        "packageDependencies",
-        "devPackageDependencies",
-        "peerPackageDependencies",
-    ] {
+    for field in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
         for (name, ver) in v.value[field].as_object().into_iter().flatten() {
             out.push((name.clone(), field.to_string(), ver.clone()));
         }
@@ -1673,12 +1106,7 @@ fn pkg_deps_of(v: &Version) -> Vec<(String, String, Value)> {
 }
 
 /// legacy mergeValue: the 3-way result of one key (none: absent)
-fn merge_value<T: Clone>(
-    base: Option<&T>,
-    cur: Option<&T>,
-    oth: Option<&T>,
-    eq: &dyn Fn(&T, &T) -> bool,
-) -> Option<T> {
+fn merge_value<T: Clone>(base: Option<&T>, cur: Option<&T>, oth: Option<&T>, eq: &dyn Fn(&T, &T) -> bool) -> Option<T> {
     let equal = |a: Option<&T>, b: Option<&T>| match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => eq(a, b),
@@ -1698,36 +1126,14 @@ fn merge_value<T: Clone>(
 
 /// legacy mergeDependencies (manual strategy): the resolved dependencies of the sides, 3-way merged per dependency
 /// (its field part of what's compared). A dependency on a component of the current lane isn't compared by version.
-fn merge_dependencies(
-    base: &Version,
-    cur: &Version,
-    oth: &Version,
-    lane_ids: &HashSet<String>,
-    imports: Option<&Imports>,
-) -> (Vec<(String, Value)>, Vec<(String, String, Value)>) {
-    let to_map = |v: Vec<(String, Value)>| -> Vec<(String, (String, Value))> {
-        v.into_iter().map(|(f, d)| (dep_key(&d), (f, d))).collect()
-    };
-    let (b, c, o) = (
-        to_map(comp_deps_of(base)),
-        to_map(comp_deps_of(cur)),
-        to_map(comp_deps_of(oth)),
-    );
-    let get = |m: &Vec<(String, (String, Value))>, k: &str| {
-        m.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone())
-    };
+fn merge_dependencies(base: &Version, cur: &Version, oth: &Version, lane_ids: &HashSet<String>, imports: Option<&Imports>) -> (Vec<(String, Value)>, Vec<(String, String, Value)>) {
+    let to_map = |v: Vec<(String, Value)>| -> Vec<(String, (String, Value))> { v.into_iter().map(|(f, d)| (dep_key(&d), (f, d))).collect() };
+    let (b, c, o) = (to_map(comp_deps_of(base)), to_map(comp_deps_of(cur)), to_map(comp_deps_of(oth)));
+    let get = |m: &Vec<(String, (String, Value))>, k: &str| m.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
     let same = |a: &(String, Value), b: &(String, Value)| -> bool {
         let (da, db) = (&a.1, &b.1);
-        let ids = if lane_ids.contains(&dep_key(da)) {
-            dep_key(da) == dep_key(db)
-        } else {
-            da["id"] == db["id"]
-        };
-        a.0 == b.0
-            && ids
-            && da["packageName"] == db["packageName"]
-            && da["versionRange"] == db["versionRange"]
-            && da["relativePaths"] == db["relativePaths"]
+        let ids = if lane_ids.contains(&dep_key(da)) { dep_key(da) == dep_key(db) } else { da["id"] == db["id"] };
+        a.0 == b.0 && ids && da["packageName"] == db["packageName"] && da["versionRange"] == db["versionRange"] && da["relativePaths"] == db["relativePaths"]
     };
     let mut keys: Vec<String> = c.iter().map(|(k, _)| k.clone()).collect();
     for (k, _) in &o {
@@ -1735,44 +1141,16 @@ fn merge_dependencies(
             keys.push(k.clone());
         }
     }
-    let mut comps: Vec<(String, Value)> = keys
-        .iter()
-        .filter_map(|k| {
-            merge_value(
-                get(&b, k).as_ref(),
-                get(&c, k).as_ref(),
-                get(&o, k).as_ref(),
-                &same,
-            )
-        })
-        .collect();
+    let mut comps: Vec<(String, Value)> = keys.iter().filter_map(|k| merge_value(get(&b, k).as_ref(), get(&c, k).as_ref(), get(&o, k).as_ref(), &same)).collect();
     if let Some(imports) = imports {
-        let triple = |v: Vec<(String, (String, Value))>| -> Vec<(String, String, Value)> {
-            v.into_iter().map(|(k, (f, d))| (k, f, d)).collect()
-        };
-        let entries: Vec<(String, String, Value)> = comps
-            .into_iter()
-            .map(|(f, d)| (dep_key(&d), f, d))
-            .collect();
+        let triple = |v: Vec<(String, (String, Value))>| -> Vec<(String, String, Value)> { v.into_iter().map(|(k, (f, d))| (k, f, d)).collect() };
+        let entries: Vec<(String, String, Value)> = comps.into_iter().map(|(f, d)| (dep_key(&d), f, d)).collect();
         let (to, tc, tb) = (triple(o.clone()), triple(c.clone()), triple(b.clone()));
         let name_of = |_k: &str, d: &Value| d["packageName"].as_str().map(String::from);
-        comps = apply_imports(
-            entries,
-            [&to, &tc, &tb],
-            &name_of,
-            ["dependencies", "devDependencies", "peerDependencies"],
-            imports,
-        )
-        .into_iter()
-        .map(|(_, f, d)| (f, d))
-        .collect();
+        comps = apply_imports(entries, [&to, &tc, &tb], &name_of, ["dependencies", "devDependencies", "peerDependencies"], imports).into_iter().map(|(_, f, d)| (f, d)).collect();
     }
     let (pb, pc, po) = (pkg_deps_of(base), pkg_deps_of(cur), pkg_deps_of(oth));
-    let pget = |m: &Vec<(String, String, Value)>, k: &str| {
-        m.iter()
-            .find(|(x, _, _)| x == k)
-            .map(|(_, f, v)| (f.clone(), v.clone()))
-    };
+    let pget = |m: &Vec<(String, String, Value)>, k: &str| m.iter().find(|(x, _, _)| x == k).map(|(_, f, v)| (f.clone(), v.clone()));
     let mut pkeys: Vec<String> = pc.iter().map(|(k, _, _)| k.clone()).collect();
     for (k, _, _) in &po {
         if !pkeys.contains(k) {
@@ -1780,31 +1158,10 @@ fn merge_dependencies(
         }
     }
     let peq = |a: &(String, Value), b: &(String, Value)| a == b;
-    let mut pkgs: Vec<(String, String, Value)> = pkeys
-        .iter()
-        .filter_map(|k| {
-            merge_value(
-                pget(&pb, k).as_ref(),
-                pget(&pc, k).as_ref(),
-                pget(&po, k).as_ref(),
-                &peq,
-            )
-            .map(|(f, v)| (k.clone(), f, v))
-        })
-        .collect();
+    let mut pkgs: Vec<(String, String, Value)> = pkeys.iter().filter_map(|k| merge_value(pget(&pb, k).as_ref(), pget(&pc, k).as_ref(), pget(&po, k).as_ref(), &peq).map(|(f, v)| (k.clone(), f, v))).collect();
     if let Some(imports) = imports {
         let name_of = |k: &str, _v: &Value| Some(k.to_string());
-        pkgs = apply_imports(
-            pkgs,
-            [&po, &pc, &pb],
-            &name_of,
-            [
-                "packageDependencies",
-                "devPackageDependencies",
-                "peerPackageDependencies",
-            ],
-            imports,
-        );
+        pkgs = apply_imports(pkgs, [&po, &pc, &pb], &name_of, ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"], imports);
     }
     (comps, pkgs)
 }
@@ -1817,16 +1174,12 @@ fn merged_files(repo: &Repository, d: &Diverged) -> Result<(Vec<Value>, Vec<RawO
     let mut sources: Vec<RawObject> = Vec::new();
     let read = |h: &str| -> Option<Vec<u8>> { repo.load(h).ok().flatten().map(|o| o.body) };
     for (path, content) in &d.plan.writes {
-        let in_other = other_files
-            .iter()
-            .find(|f| f["relativePath"].as_str() == Some(path.as_str()));
+        let in_other = other_files.iter().find(|f| f["relativePath"].as_str() == Some(path.as_str()));
         match content {
             None => files.retain(|f| f["relativePath"].as_str() != Some(path.as_str())),
             Some(bytes) => {
                 // the other side's object when the content is its (legacy writes the file it took from there)
-                let hash = match in_other.and_then(|f| f["file"].as_str()).filter(|h| {
-                    read(h).is_some_and(|b| crate::workspace::files::normalize_eol(b) == *bytes)
-                }) {
+                let hash = match in_other.and_then(|f| f["file"].as_str()).filter(|h| read(h).is_some_and(|b| crate::workspace::files::normalize_eol(b) == *bytes)) {
                     Some(h) => h.to_string(),
                     None => {
                         let obj = RawObject::source(bytes.clone());
@@ -1835,10 +1188,7 @@ fn merged_files(repo: &Repository, d: &Diverged) -> Result<(Vec<Value>, Vec<RawO
                         h
                     }
                 };
-                match files
-                    .iter_mut()
-                    .find(|f| f["relativePath"].as_str() == Some(path.as_str()))
-                {
+                match files.iter_mut().find(|f| f["relativePath"].as_str() == Some(path.as_str())) {
                     Some(f) => f["file"] = json!(hash),
                     None => {
                         let mut entry = in_other.cloned().unwrap_or_else(|| json!({ "relativePath": path, "name": path.rsplit('/').next().unwrap_or(path), "test": false }));
@@ -1855,19 +1205,12 @@ fn merged_files(repo: &Repository, d: &Diverged) -> Result<(Vec<Value>, Vec<RawO
 /// legacy ExtensionDataList.adjustEnvsOnConfigObject + fromConfigObject + extractAutoDepsFromConfig + mergeConfigs
 /// with the component's own (addAspectsFromConfigObject): the merged config's aspects first, with their data kept,
 /// then the rest; the dependency-resolver policy's auto-detected entries (`force: false`) returned, by package name.
-fn apply_merged_config(
-    exts: Vec<Value>,
-    mut conf: Map<String, Value>,
-) -> (Vec<Value>, BTreeMap<String, String>) {
+fn apply_merged_config(exts: Vec<Value>, mut conf: Map<String, Value>) -> (Vec<Value>, BTreeMap<String, String>) {
     let mut auto: BTreeMap<String, String> = BTreeMap::new();
     if conf.is_empty() {
         return (exts, auto);
     }
-    if let Some(env) = conf
-        .get(ENVS)
-        .and_then(|e| e["env"].as_str())
-        .map(String::from)
-    {
+    if let Some(env) = conf.get(ENVS).and_then(|e| e["env"].as_str()).map(String::from) {
         let id = env.split('@').next().unwrap_or(&env).to_string();
         let specific = conf[ENVS]["__specific"] == true;
         let mut e = Map::new();
@@ -1876,14 +1219,7 @@ fn apply_merged_config(
             e.insert("__specific".into(), json!(true));
         }
         conf.insert(ENVS.into(), Value::Object(e));
-        conf.insert(
-            env.clone(),
-            if specific {
-                json!({ "__specific": true })
-            } else {
-                json!({})
-            },
-        );
+        conf.insert(env.clone(), if specific { json!({ "__specific": true }) } else { json!({}) });
     }
     let core = |k: &str| crate::fs_version::is_core_aspect_id(k);
     let mut from_conf: Vec<Value> = Vec::new();
@@ -1895,9 +1231,7 @@ fn apply_merged_config(
         if k == DEP_RESOLVER {
             if let Some(policy) = cfg.get_mut("policy").and_then(|p| p.as_object_mut()) {
                 for key in ["dependencies", "devDependencies", "peerDependencies"] {
-                    let Some(list) = policy.get(key).and_then(|l| l.as_array()).cloned() else {
-                        continue;
-                    };
+                    let Some(list) = policy.get(key).and_then(|l| l.as_array()).cloned() else { continue };
                     for d in list.iter().filter(|d| d["force"] != true) {
                         if let (Some(n), Some(v)) = (d["name"].as_str(), d["version"].as_str()) {
                             auto.insert(n.to_string(), v.to_string());
@@ -1909,10 +1243,7 @@ fn apply_merged_config(
                     } else {
                         let mut m = Map::new();
                         for d in forced {
-                            m.insert(
-                                d["name"].as_str().unwrap_or_default().to_string(),
-                                d["version"].clone(),
-                            );
+                            m.insert(d["name"].as_str().unwrap_or_default().to_string(), d["version"].clone());
                         }
                         policy.insert(key.into(), Value::Object(m));
                     }
@@ -1934,16 +1265,8 @@ fn apply_merged_config(
         from_conf.push(entry);
     }
     // (the env the merged config replaces leaves, as a workspace drops the env of a config of lower precedence)
-    let new_env = conf
-        .get(ENVS)
-        .and_then(|e| e["env"].as_str())
-        .map(String::from);
-    let current_env = find_ext(&exts, ENVS).and_then(|e| {
-        e["config"]["env"]
-            .as_str()
-            .or(e["data"]["id"].as_str())
-            .map(String::from)
-    });
+    let new_env = conf.get(ENVS).and_then(|e| e["env"].as_str()).map(String::from);
+    let current_env = find_ext(&exts, ENVS).and_then(|e| e["config"]["env"].as_str().or(e["data"]["id"].as_str()).map(String::from));
     let replaced = match (&new_env, &current_env) {
         (Some(n), Some(c)) if n != c => Some(c.clone()),
         _ => None,
@@ -1960,11 +1283,7 @@ fn apply_merged_config(
     }
     for e in exts {
         let bare = ext_id(&e).unwrap_or_default();
-        if replaced.as_deref() == Some(bare.as_str())
-            || out
-                .iter()
-                .any(|o| ext_id(o).as_deref() == Some(bare.as_str()))
-        {
+        if replaced.as_deref() == Some(bare.as_str()) || out.iter().any(|o| ext_id(o).as_deref() == Some(bare.as_str())) {
             continue;
         }
         out.push(e);
@@ -1979,61 +1298,17 @@ fn apply_merged_config(
 fn rebuild_dr_data(v: &mut Value, other: &Version) {
     let comp_lifecycle: Vec<(String, String, Value)> = ["dependencies", "devDependencies"]
         .iter()
-        .flat_map(|f| {
-            v[*f]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(move |d| {
-                    (
-                        dep_key(&d),
-                        if *f == "dependencies" {
-                            "runtime".to_string()
-                        } else {
-                            "dev".to_string()
-                        },
-                        d,
-                    )
-                })
-        })
+        .flat_map(|f| v[*f].as_array().cloned().unwrap_or_default().into_iter().map(move |d| (dep_key(&d), if *f == "dependencies" { "runtime".to_string() } else { "dev".to_string() }, d)))
         .collect();
-    let pkgs: Vec<(String, String, Value)> = [
-        ("packageDependencies", "runtime"),
-        ("devPackageDependencies", "dev"),
-        ("peerPackageDependencies", "peer"),
-    ]
-    .iter()
-    .flat_map(|(f, l)| {
-        v[*f]
-            .as_object()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(move |(n, ver)| (n, l.to_string(), ver))
-    })
-    .collect();
+    let pkgs: Vec<(String, String, Value)> = [("packageDependencies", "runtime"), ("devPackageDependencies", "dev"), ("peerPackageDependencies", "peer")]
+        .iter()
+        .flat_map(|(f, l)| v[*f].as_object().cloned().unwrap_or_default().into_iter().map(move |(n, ver)| (n, l.to_string(), ver)))
+        .collect();
     let other_entries = dr_entries(&other.value);
-    let Some(ext) = v["extensions"].as_array_mut().and_then(|a| {
-        a.iter_mut()
-            .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))
-    }) else {
-        return;
-    };
-    let current: Vec<Value> = ext["data"]["dependencies"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let comp_key = |e: &Value| {
-        format!(
-            "{}/{}",
-            e["componentId"]["scope"].as_str().unwrap_or_default(),
-            e["componentId"]["name"].as_str().unwrap_or_default()
-        )
-    };
-    let is_comp = |e: &Value| {
-        e["__type"] == "component" && e["isExtension"] != true && e["lifecycle"] != "peer"
-    };
+    let Some(ext) = v["extensions"].as_array_mut().and_then(|a| a.iter_mut().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))) else { return };
+    let current: Vec<Value> = ext["data"]["dependencies"].as_array().cloned().unwrap_or_default();
+    let comp_key = |e: &Value| format!("{}/{}", e["componentId"]["scope"].as_str().unwrap_or_default(), e["componentId"]["name"].as_str().unwrap_or_default());
+    let is_comp = |e: &Value| e["__type"] == "component" && e["isExtension"] != true && e["lifecycle"] != "peer";
     let set_comp = |e: &mut Value, lifecycle: &str, d: &Value| {
         let ver = d["id"]["version"].clone();
         e["componentId"]["version"] = ver.clone();
@@ -2068,10 +1343,7 @@ fn rebuild_dr_data(v: &mut Value, other: &Version) {
             out.push(e.clone());
         }
     }
-    for (k, l, d) in comp_lifecycle
-        .iter()
-        .filter(|(k, _, _)| !done_comps.contains(k))
-    {
+    for (k, l, d) in comp_lifecycle.iter().filter(|(k, _, _)| !done_comps.contains(k)) {
         let mut e = other_entries.iter().find(|e| is_comp(e) && comp_key(e) == *k).cloned().unwrap_or_else(|| {
             json!({ "id": "", "version": "", "__type": "component", "lifecycle": l, "source": "auto", "componentId": { "scope": d["id"]["scope"], "name": d["id"]["name"] }, "isExtension": false, "packageName": d["packageName"] })
         });
@@ -2092,13 +1364,7 @@ fn rebuild_dr_data(v: &mut Value, other: &Version) {
 fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> Result<Snapped> {
     let lane_ids_all: Vec<(ComponentId, String)> = lane_ids(repo, ctx.lane, true)?;
     let lane_keys: HashSet<String> = lane_ids_all.iter().map(|(id, _)| id.to_string()).collect();
-    let tag_or = |id: &ComponentId, h: &str| {
-        ModelComponent::load(repo, id)
-            .ok()
-            .flatten()
-            .and_then(|m| m.tag_of(h))
-            .unwrap_or_else(|| h.to_string())
-    };
+    let tag_or = |id: &ComponentId, h: &str| ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tag_of(h)).unwrap_or_else(|| h.to_string());
     let batch_id = uuid::Uuid::new_v4().to_string();
     let date = crate::lane::now_ms();
     let (user, email) = (ctx.who.username.as_deref(), ctx.who.email.as_deref());
@@ -2117,16 +1383,8 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
                 repo.write(src)?;
             }
         }
-        let imports = imports_of_merge(
-            repo,
-            d,
-            v["files"]
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or_default(),
-        );
-        let (comps, pkgs) =
-            merge_dependencies(&d.base, &d.cur, &d.oth, &lane_keys, imports.as_ref());
+        let imports = imports_of_merge(repo, d, v["files"].as_array().map(|a| a.as_slice()).unwrap_or_default());
+        let (comps, pkgs) = merge_dependencies(&d.base, &d.cur, &d.oth, &lane_keys, imports.as_ref());
         for field in ["dependencies", "devDependencies"] {
             let list: Vec<Value> = comps
                 .iter()
@@ -2134,10 +1392,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
                 .map(|(_, dep)| {
                     let mut dep = dep.clone();
                     // legacy setLaneVersionsOfDeps: a dependency on a lane component gets the lane's version
-                    let id = ComponentId::new(
-                        dep["id"]["scope"].as_str().unwrap_or_default(),
-                        dep["id"]["name"].as_str().unwrap_or_default(),
-                    );
+                    let id = ComponentId::new(dep["id"]["scope"].as_str().unwrap_or_default(), dep["id"]["name"].as_str().unwrap_or_default());
                     if let Some(h) = ctx.lane.head_of(&id) {
                         dep["id"]["version"] = json!(tag_or(&id, h));
                     }
@@ -2146,11 +1401,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
                 .collect();
             v[field] = Value::Array(list);
         }
-        for field in [
-            "packageDependencies",
-            "devPackageDependencies",
-            "peerPackageDependencies",
-        ] {
+        for field in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
             let mut m = Map::new();
             for (n, _, ver) in pkgs.iter().filter(|(_, f, _)| f == field) {
                 m.insert(n.clone(), ver.clone());
@@ -2163,11 +1414,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
         v["extensions"] = Value::Array(exts);
         // the components the merge updated, at their versions (snapFromScope's snapData.dependencies), then the
         // auto-detected versions of the merged config (addDeps)
-        let updated: Vec<(String, String)> = ctx
-            .updated
-            .iter()
-            .map(|(id, h)| (id.to_string(), tag_or(id, h)))
-            .collect();
+        let updated: Vec<(String, String)> = ctx.updated.iter().map(|(id, h)| (id.to_string(), tag_or(id, h))).collect();
         for field in ["dependencies", "devDependencies"] {
             for dep in v[field].as_array_mut().into_iter().flatten() {
                 if let Some((_, ver)) = updated.iter().find(|(k, _)| *k == dep_key(dep)) {
@@ -2178,11 +1425,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
                 }
             }
         }
-        for field in [
-            "packageDependencies",
-            "devPackageDependencies",
-            "peerPackageDependencies",
-        ] {
+        for field in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
             if let Some(m) = v[field].as_object_mut() {
                 for (n, ver) in m.iter_mut() {
                     if let Some(a) = auto.get(n) {
@@ -2192,9 +1435,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
             }
         }
         for e in v["extensions"].as_array_mut().into_iter().flatten() {
-            let Some(bare) = e["extensionId"].is_object().then(|| ext_id(e)).flatten() else {
-                continue;
-            };
+            let Some(bare) = e["extensionId"].is_object().then(|| ext_id(e)).flatten() else { continue };
             if let Some((_, ver)) = updated.iter().find(|(k, _)| *k == bare) {
                 e["extensionId"]["version"] = json!(ver);
             }
@@ -2211,40 +1452,14 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
             Some(l) => l.to_string(),
             None => format!("{}/{DEFAULT_LANE}", d.id.scope),
         };
-        let message = ctx
-            .message
-            .filter(|m| !m.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| format!("merge {other_lane}"));
-        crate::from_scope::new_version_fields(
-            &mut v,
-            &d.id,
-            crate::from_scope::log_entry(&message, &date, user, email),
-            &d.current,
-            Some((&ctx.lane.id, ctx.lane.hash.as_str())),
-            Some(&batch_id),
-        );
+        let message = ctx.message.filter(|m| !m.is_empty()).map(String::from).unwrap_or_else(|| format!("merge {other_lane}"));
+        crate::from_scope::new_version_fields(&mut v, &d.id, crate::from_scope::log_entry(&message, &date, user, email), &d.current, Some((&ctx.lane.id, ctx.lane.hash.as_str())), Some(&batch_id));
         if let Some(ps) = v["parents"].as_array_mut() {
             ps.push(json!(d.other));
         }
-        let model = ModelComponent::load(repo, &d.id)?
-            .ok_or_else(|| anyhow!("component \"{}\" was not found", d.id))?;
+        let model = ModelComponent::load(repo, &d.id)?.ok_or_else(|| anyhow!("component \"{}\" was not found", d.id))?;
         let hash = crate::hash::random_hash();
-        planned.push(crate::from_scope::Planned {
-            id: d.id.clone(),
-            model,
-            base_hash: d.current.clone(),
-            base: Version {
-                hash: d.cur.hash.clone(),
-                value: d.cur.value.clone(),
-            },
-            name: hash.clone(),
-            tag: None,
-            hash,
-            value: v,
-            changed: Vec::new(),
-            parent: d.current.clone(),
-        });
+        planned.push(crate::from_scope::Planned { id: d.id.clone(), model, base_hash: d.current.clone(), base: Version { hash: d.cur.hash.clone(), value: d.cur.value.clone() }, name: hash.clone(), tag: None, hash, value: v, changed: Vec::new(), parent: d.current.clone() });
     }
     let merged_ids: Vec<ComponentId> = planned.iter().map(|p| p.id.clone()).collect();
 
@@ -2262,22 +1477,8 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
         candidates.push((id.clone(), head.clone(), v));
     }
     let deps_of = |v: &Version| -> Vec<ComponentId> {
-        let mut out: Vec<ComponentId> = ["dependencies", "devDependencies"]
-            .iter()
-            .flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default())
-            .map(|d| ComponentId::parse_scoped(&dep_key(&d)).0)
-            .collect();
-        out.extend(
-            dr_entries(&v.value)
-                .iter()
-                .filter(|e| e["__type"] == "component" && e["lifecycle"] == "peer")
-                .filter_map(|e| {
-                    Some(ComponentId::new(
-                        e["componentId"]["scope"].as_str()?,
-                        e["componentId"]["name"].as_str()?,
-                    ))
-                }),
-        );
+        let mut out: Vec<ComponentId> = ["dependencies", "devDependencies"].iter().flat_map(|f| v.value[*f].as_array().cloned().unwrap_or_default()).map(|d| ComponentId::parse_scoped(&dep_key(&d)).0).collect();
+        out.extend(dr_entries(&v.value).iter().filter(|e| e["__type"] == "component" && e["lifecycle"] == "peer").filter_map(|e| Some(ComponentId::new(e["componentId"]["scope"].as_str()?, e["componentId"]["name"].as_str()?))));
         out
     };
     let triggered = |start: &ComponentId| -> bool {
@@ -2296,15 +1497,8 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
         }
         false
     };
-    let auto_ids: Vec<ComponentId> = candidates
-        .iter()
-        .filter(|(id, _, _)| triggered(id))
-        .map(|(id, _, _)| id.clone())
-        .collect();
-    for (id, head, base) in candidates
-        .into_iter()
-        .filter(|(id, _, _)| auto_ids.contains(id))
-    {
+    let auto_ids: Vec<ComponentId> = candidates.iter().filter(|(id, _, _)| triggered(id)).map(|(id, _, _)| id.clone()).collect();
+    for (id, head, base) in candidates.into_iter().filter(|(id, _, _)| auto_ids.contains(id)) {
         let mut v = base.value.clone();
         // (not one of the components snapped: no planned tasks of its own, legacy getPlannedTasks has none for it)
         for e in v["extensions"].as_array_mut().into_iter().flatten() {
@@ -2316,35 +1510,13 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
             Some(m) => format!("{m} (bump dependencies versions)"),
             None => "bump dependencies versions".to_string(),
         };
-        crate::from_scope::new_version_fields(
-            &mut v,
-            &id,
-            crate::from_scope::log_entry(&message, &date, user, email),
-            &head,
-            Some((&ctx.lane.id, ctx.lane.hash.as_str())),
-            Some(&batch_id),
-        );
-        let model = ModelComponent::load(repo, &id)?
-            .ok_or_else(|| anyhow!("component \"{id}\" was not found"))?;
+        crate::from_scope::new_version_fields(&mut v, &id, crate::from_scope::log_entry(&message, &date, user, email), &head, Some((&ctx.lane.id, ctx.lane.hash.as_str())), Some(&batch_id));
+        let model = ModelComponent::load(repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" was not found"))?;
         let hash = crate::hash::random_hash();
-        planned.push(crate::from_scope::Planned {
-            id,
-            model,
-            base_hash: head.clone(),
-            base,
-            name: hash.clone(),
-            tag: None,
-            hash,
-            value: v,
-            changed: Vec::new(),
-            parent: head,
-        });
+        planned.push(crate::from_scope::Planned { id, model, base_hash: head.clone(), base, name: hash.clone(), tag: None, hash, value: v, changed: Vec::new(), parent: head });
     }
     // legacy updateDependenciesVersions: the batch's components depended on at their new versions
-    let batch: Vec<(ComponentId, String)> = planned
-        .iter()
-        .map(|p| (p.id.clone(), p.hash.clone()))
-        .collect();
+    let batch: Vec<(ComponentId, String)> = planned.iter().map(|p| (p.id.clone(), p.hash.clone())).collect();
     for p in planned.iter_mut() {
         crate::from_scope::apply_dep_versions(&mut p.value, &p.id, &batch)?;
     }
@@ -2358,11 +1530,7 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
             Ok(r) if r.build_status == crate::sign::SUCCEED || ctx.partial => {}
             Ok(r) => {
                 undo.apply(repo);
-                bail!(
-                    "{}",
-                    r.error
-                        .unwrap_or_else(|| "the build of the merge snaps failed".into())
-                );
+                bail!("{}", r.error.unwrap_or_else(|| "the build of the merge snaps failed".into()));
             }
             Err(e) => {
                 undo.apply(repo);
@@ -2375,18 +1543,11 @@ fn snap_merged(repo: &Repository, ctx: &SnapContext, diverged: &[Diverged]) -> R
         None => "snap".to_string(),
     };
     crate::from_scope::add_lane_history(repo, ctx.scope_dir, &ctx.lane.id, &msg)?;
-    let auto = planned
-        .iter()
-        .filter(|p| !merged_ids.contains(&p.id))
-        .map(|p| (p.id.clone(), p.hash.clone()))
-        .collect();
-    let merged = planned
-        .iter()
-        .filter(|p| merged_ids.contains(&p.id))
-        .map(|p| (p.id.clone(), p.hash.clone()))
-        .collect();
+    let auto = planned.iter().filter(|p| !merged_ids.contains(&p.id)).map(|p| (p.id.clone(), p.hash.clone())).collect();
+    let merged = planned.iter().filter(|p| merged_ids.contains(&p.id)).map(|p| (p.id.clone(), p.hash.clone())).collect();
     Ok(Snapped { merged, auto })
 }
+
 
 /// legacy getImportsOfMerge: the packages the merged files import (name → runtime/dev, by legacy's dev files), and
 /// the ones each side's files import. None when a file can't be parsed (legacy leaves the dependencies uncorrected).
@@ -2397,18 +1558,11 @@ struct Imports {
     of_policy: HashSet<String>,
 }
 
-fn imported_packages(
-    files: &[(String, Vec<u8>)],
-    is_dev: &dyn Fn(&str) -> bool,
-) -> Option<Vec<(String, &'static str)>> {
+fn imported_packages(files: &[(String, Vec<u8>)], is_dev: &dyn Fn(&str) -> bool) -> Option<Vec<(String, &'static str)>> {
     let mut out: Vec<(String, &'static str)> = Vec::new();
     for (path, content) in files {
         let src = String::from_utf8_lossy(content);
-        let ext = path
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
         let specs = crate::deps::scan_file(path, &src).unwrap_or_default();
         let style = ["css", "scss", "sass", "less", "styl"].contains(&ext.as_str());
         let kind = if is_dev(path) { "dev" } else { "runtime" };
@@ -2416,14 +1570,7 @@ fn imported_packages(
             if style && !spec.starts_with('~') {
                 continue;
             }
-            if spec.starts_with('.')
-                || spec.starts_with('/')
-                || spec.starts_with('#')
-                || spec.contains('!')
-                || spec.starts_with("http:")
-                || spec.starts_with("https:")
-                || crate::deps::is_builtin(&spec)
-            {
+            if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('#') || spec.contains('!') || spec.starts_with("http:") || spec.starts_with("https:") || crate::deps::is_builtin(&spec) {
                 continue;
             }
             let name = crate::deps::package_name(spec.trim_start_matches('~')).to_string();
@@ -2441,92 +1588,31 @@ fn imported_packages(
 }
 
 fn file_contents(repo: &Repository, files: &[Value]) -> Vec<(String, Vec<u8>)> {
-    files
-        .iter()
-        .filter_map(|f| {
-            Some((
-                f["relativePath"].as_str()?.to_string(),
-                repo.load(f["file"].as_str()?).ok().flatten()?.body,
-            ))
-        })
-        .collect()
+    files.iter().filter_map(|f| Some((f["relativePath"].as_str()?.to_string(), repo.load(f["file"].as_str()?).ok().flatten()?.body))).collect()
 }
 
 /// legacy's dev files of a component: its dev-files data (the files, and each aspect's patterns)
 fn dev_file_matcher(v: &Value) -> impl Fn(&str) -> bool {
-    let data = v["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| ext_id(e).as_deref() == Some("teambit.component/dev-files"))
-        .map(|e| e["data"].clone())
-        .unwrap_or(Value::Null);
-    let files: HashSet<String> = data["devFiles"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .flat_map(|(_, l)| l.as_array().cloned().unwrap_or_default())
-        .filter_map(|x| x.as_str().map(String::from))
-        .collect();
+    let data = v["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some("teambit.component/dev-files")).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+    let files: HashSet<String> = data["devFiles"].as_object().into_iter().flatten().flat_map(|(_, l)| l.as_array().cloned().unwrap_or_default()).filter_map(|x| x.as_str().map(String::from)).collect();
     let patterns: Vec<(Vec<globset::GlobMatcher>, Vec<globset::GlobMatcher>)> = data["devPatterns"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(_, l)| {
-            let all: Vec<String> = l
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect();
-            let m = |p: &str| {
-                globset::GlobBuilder::new(p)
-                    .literal_separator(false)
-                    .build()
-                    .ok()
-                    .map(|g| g.compile_matcher())
-            };
-            (
-                all.iter()
-                    .filter(|p| !p.starts_with('!'))
-                    .filter_map(|p| m(p))
-                    .collect(),
-                all.iter()
-                    .filter_map(|p| p.strip_prefix('!'))
-                    .filter_map(m)
-                    .collect(),
-            )
+            let all: Vec<String> = l.as_array().cloned().unwrap_or_default().into_iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            let m = |p: &str| globset::GlobBuilder::new(p).literal_separator(false).build().ok().map(|g| g.compile_matcher());
+            (all.iter().filter(|p| !p.starts_with('!')).filter_map(|p| m(p)).collect(), all.iter().filter_map(|p| p.strip_prefix('!')).filter_map(m).collect())
         })
         .collect();
-    move |p: &str| {
-        files.contains(p)
-            || patterns.iter().any(|(inc, exc)| {
-                inc.iter().any(|g| g.is_match(p)) && !exc.iter().any(|g| g.is_match(p))
-            })
-    }
+    move |p: &str| files.contains(p) || patterns.iter().any(|(inc, exc)| inc.iter().any(|g| g.is_match(p)) && !exc.iter().any(|g| g.is_match(p)))
 }
 
 fn policy_sets(v: &Version) -> (HashSet<String>, HashSet<String>) {
-    let policy: Vec<Value> = v.value["extensions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER))
-        .and_then(|e| e["data"]["policy"].as_array().cloned())
-        .unwrap_or_default();
+    let policy: Vec<Value> = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER)).and_then(|e| e["data"]["policy"].as_array().cloned()).unwrap_or_default();
     let ignored = |e: &Value| e["value"]["version"] == "-";
-    let names = |f: &dyn Fn(&Value) -> bool| {
-        policy
-            .iter()
-            .filter(|e| f(e))
-            .filter_map(|e| e["dependencyId"].as_str().map(String::from))
-            .collect::<HashSet<String>>()
-    };
-    (
-        names(&|e| ignored(e)),
-        names(&|e| e["force"] == true && !ignored(e)),
-    )
+    let names = |f: &dyn Fn(&Value) -> bool| policy.iter().filter(|e| f(e)).filter_map(|e| e["dependencyId"].as_str().map(String::from)).collect::<HashSet<String>>();
+    (names(&|e| ignored(e)), names(&|e| e["force"] == true && !ignored(e)))
 }
 
 fn imports_of_merge(repo: &Repository, d: &Diverged, merged_files: &[Value]) -> Option<Imports> {
@@ -2535,41 +1621,13 @@ fn imports_of_merge(repo: &Repository, d: &Diverged, merged_files: &[Value]) -> 
     let mut sides: HashSet<String> = HashSet::new();
     for v in [&d.base, &d.cur, &d.oth] {
         let files: Vec<Value> = v.value["files"].as_array().cloned().unwrap_or_default();
-        sides.extend(
-            imported_packages(&file_contents(repo, &files), &|_| false)?
-                .into_iter()
-                .map(|(n, _)| n),
-        );
+        sides.extend(imported_packages(&file_contents(repo, &files), &|_| false)?.into_iter().map(|(n, _)| n));
     }
-    let (bp, cp, op) = (
-        policy_sets(&d.base),
-        policy_sets(&d.cur),
-        policy_sets(&d.oth),
-    );
-    let set_on_merge = |b: bool, c: bool, o: bool| {
-        merge_value(Some(&b), Some(&c), Some(&o), &|x: &bool, y: &bool| x == y).unwrap_or(false)
-    };
-    let all: HashSet<String> =
-        bp.0.iter()
-            .chain(&bp.1)
-            .chain(&cp.0)
-            .chain(&cp.1)
-            .chain(&op.0)
-            .chain(&op.1)
-            .cloned()
-            .collect();
-    let of_policy = all
-        .into_iter()
-        .filter(|n| {
-            set_on_merge(bp.0.contains(n), cp.0.contains(n), op.0.contains(n))
-                || set_on_merge(bp.1.contains(n), cp.1.contains(n), op.1.contains(n))
-        })
-        .collect();
-    Some(Imports {
-        merged,
-        sides,
-        of_policy,
-    })
+    let (bp, cp, op) = (policy_sets(&d.base), policy_sets(&d.cur), policy_sets(&d.oth));
+    let set_on_merge = |b: bool, c: bool, o: bool| merge_value(Some(&b), Some(&c), Some(&o), &|x: &bool, y: &bool| x == y).unwrap_or(false);
+    let all: HashSet<String> = bp.0.iter().chain(&bp.1).chain(&cp.0).chain(&cp.1).chain(&op.0).chain(&op.1).cloned().collect();
+    let of_policy = all.into_iter().filter(|n| set_on_merge(bp.0.contains(n), cp.0.contains(n), op.0.contains(n)) || set_on_merge(bp.1.contains(n), cp.1.contains(n), op.1.contains(n))).collect();
+    Some(Imports { merged, sides, of_policy })
 }
 
 /// "@types/foo" → "foo", "@types/scope__foo" → "@scope/foo"
@@ -2590,18 +1648,10 @@ fn types_package_name(name: &str) -> String {
 
 /// legacy applyImports: the dependencies that come from imports follow the merged files (`entries`: (key, field,
 /// value) in order; `sides`: other, current and base, to take a dependency from when the 3-way merge dropped it).
-fn apply_imports(
-    entries: Vec<(String, String, Value)>,
-    sides: [&Vec<(String, String, Value)>; 3],
-    name_of: &dyn Fn(&str, &Value) -> Option<String>,
-    fields: [&str; 3],
-    imports: &Imports,
-) -> Vec<(String, String, Value)> {
+fn apply_imports(entries: Vec<(String, String, Value)>, sides: [&Vec<(String, String, Value)>; 3], name_of: &dyn Fn(&str, &Value) -> Option<String>, fields: [&str; 3], imports: &Imports) -> Vec<(String, String, Value)> {
     let merged_get = |n: &str| imports.merged.iter().find(|(x, _)| x == n).map(|(_, t)| *t);
     let imported_name = |n: &str| typed_package_name(n).unwrap_or_else(|| n.to_string());
-    let from_imports = |n: &str| {
-        merged_get(&imported_name(n)).is_some() || imports.sides.contains(&imported_name(n))
-    };
+    let from_imports = |n: &str| merged_get(&imported_name(n)).is_some() || imports.sides.contains(&imported_name(n));
     let with_field = |mut e: (String, String, Value), n: &str| {
         if let Some(t) = merged_get(n) {
             if e.1 != fields[2] {
@@ -2627,22 +1677,12 @@ fn apply_imports(
         names.insert(name.clone());
         out.push(with_field(e, &name));
     }
-    let imported: Vec<String> = imports
-        .merged
-        .iter()
-        .flat_map(|(n, _)| [n.clone(), types_package_name(n)])
-        .collect();
+    let imported: Vec<String> = imports.merged.iter().flat_map(|(n, _)| [n.clone(), types_package_name(n)]).collect();
     for name in imported {
         if names.contains(&name) || imports.of_policy.contains(&name) {
             continue;
         }
-        let Some(from_side) = sides.iter().find_map(|s| {
-            s.iter()
-                .find(|(k, _, v)| name_of(k, v).as_deref() == Some(name.as_str()))
-                .cloned()
-        }) else {
-            continue;
-        };
+        let Some(from_side) = sides.iter().find_map(|s| s.iter().find(|(k, _, v)| name_of(k, v).as_deref() == Some(name.as_str())).cloned()) else { continue };
         names.insert(name.clone());
         out.push(with_field(from_side, &name));
     }
@@ -2655,76 +1695,30 @@ mod tests {
 
     #[test]
     fn json_shape_without_push() {
-        let r = MergeFromScopeResult {
-            merged_now: vec!["s/a@1".into()],
-            unmerged: vec![("s/b@x".into(), ALREADY_MERGED.into())],
-            merged_previously: vec!["s/b@x".into()],
-            ..Default::default()
-        };
+        let r = MergeFromScopeResult { merged_now: vec!["s/a@1".into()], unmerged: vec![("s/b@x".into(), ALREADY_MERGED.into())], merged_previously: vec!["s/b@x".into()], ..Default::default() };
         let v = r.to_json();
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-        assert_eq!(
-            keys,
-            [
-                "mergedNow",
-                "mergedPreviously",
-                "exportResult",
-                "unmerged",
-                "conflicts",
-                "snappedIds",
-                "autoSnappedIds",
-                "exportedIds"
-            ]
-        );
+        assert_eq!(keys, ["mergedNow", "mergedPreviously", "exportResult", "unmerged", "conflicts", "snappedIds", "autoSnappedIds", "exportedIds"]);
         assert_eq!(v["exportResult"], json!({ "exported": [] }));
-        assert_eq!(
-            v["unmerged"],
-            json!([{ "id": "s/b@x", "reason": "component is already merged" }])
-        );
+        assert_eq!(v["unmerged"], json!([{ "id": "s/b@x", "reason": "component is already merged" }]));
     }
 
     #[test]
     fn json_shape_with_push() {
-        let r = MergeFromScopeResult {
-            export: Some(PushResult {
-                new_ids_on_remote: vec!["s/a@h".into()],
-                exported: vec!["s/a".into()],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let r = MergeFromScopeResult { export: Some(PushResult { new_ids_on_remote: vec!["s/a@h".into()], exported: vec!["s/a".into()], ..Default::default() }), ..Default::default() };
         let v = r.to_json();
         let keys: Vec<&String> = v["exportResult"].as_object().unwrap().keys().collect();
-        assert_eq!(
-            keys,
-            ["newIdsOnRemote", "exported", "updatedLocally", "rippleJobs"]
-        );
+        assert_eq!(keys, ["newIdsOnRemote", "exported", "updatedLocally", "rippleJobs"]);
         assert_eq!(v["exportedIds"], json!(["s/a"]));
     }
 
     #[test]
     fn patterns_follow_multimatch() {
-        let ids = vec![
-            ComponentId::new("s", "a"),
-            ComponentId::new("s", "ui/b"),
-            ComponentId::new("t", "c"),
-        ];
+        let ids = vec![ComponentId::new("s", "a"), ComponentId::new("s", "ui/b"), ComponentId::new("t", "c")];
         let names = |v: Vec<ComponentId>| v.into_iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            names(filter_by_pattern("t/c, s/a@abc", &ids).unwrap()),
-            ["t/c", "s/a"]
-        );
-        assert_eq!(
-            names(filter_by_pattern("s/**", &ids).unwrap()),
-            ["s/a", "s/ui/b"]
-        );
-        assert_eq!(
-            names(filter_by_pattern("!s/a", &ids).unwrap()),
-            ["s/ui/b", "t/c"]
-        );
-        assert!(filter_by_pattern("x/y", &ids)
-            .unwrap_err()
-            .to_string()
-            .contains("unable to find any component matching the \"x/y\" pattern"));
+        assert_eq!(names(filter_by_pattern("t/c, s/a@abc", &ids).unwrap()), ["t/c", "s/a"]);
+        assert_eq!(names(filter_by_pattern("s/**", &ids).unwrap()), ["s/a", "s/ui/b"]);
+        assert_eq!(names(filter_by_pattern("!s/a", &ids).unwrap()), ["s/ui/b", "t/c"]);
+        assert!(filter_by_pattern("x/y", &ids).unwrap_err().to_string().contains("unable to find any component matching the \"x/y\" pattern"));
     }
 }

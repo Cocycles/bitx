@@ -37,10 +37,7 @@ fn fixture() -> Helper {
     w2.bit("export");
 
     let w3 = h.another_workspace("ws3", R);
-    sw(
-        &w3,
-        &format!("lane import {R}/lane-a --pattern {R}/comp2 -x"),
-    );
+    sw(&w3, &format!("lane import {R}/lane-a --pattern {R}/comp2 -x"));
     w3.bit(&format!("import {SCOPE_B}/comp1 -x"));
     w3.bit("snap --unmodified -m s2");
     w3.bit("export");
@@ -51,12 +48,8 @@ fn fixture() -> Helper {
 #[test]
 fn the_remote_lane_keeps_both_components_of_the_same_name() {
     let h = fixture();
-    let text = h.bit(&format!(
-        "cat-lane lane-a --scope {}",
-        h.root.join(R).display()
-    ));
-    let lane: Value = serde_json::from_str(&text[text.find('{').unwrap_or(0)..])
-        .unwrap_or_else(|e| panic!("{e}: {text}"));
+    let text = h.bit(&format!("cat-lane lane-a --scope {}", h.root.join(R).display()));
+    let lane: Value = serde_json::from_str(&text[text.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}: {text}"));
     assert_eq!(len(&lane["components"]), 3, "{lane}");
 }
 
@@ -89,8 +82,5 @@ fn importing_the_lane_excluding_one_of_the_duplicates() {
     let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
     v["remotes"].as_object_mut().unwrap().remove(SCOPE_B);
     fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-    sw(
-        &w,
-        &format!("lane import {R}/lane-a --pattern \"!{SCOPE_B}/comp1\" -x"),
-    );
+    sw(&w, &format!("lane import {R}/lane-a --pattern \"!{SCOPE_B}/comp1\" -x"));
 }

@@ -18,22 +18,11 @@ pub fn set_default_scope(ws: &Workspace, scope: &str) -> Result<String> {
     ensure_valid_scope_name(scope)?;
     let path = ws.root.join(WORKSPACE_JSONC);
     let src = std::fs::read_to_string(&path)?;
-    std::fs::write(
-        &path,
-        crate::workspace::jsonc::set_string(
-            &src,
-            &["teambit.workspace/workspace", "defaultScope"],
-            scope,
-        )?,
-    )?;
+    std::fs::write(&path, crate::workspace::jsonc::set_string(&src, &["teambit.workspace/workspace", "defaultScope"], scope)?)?;
     if !ws.is_manifest_mode() {
         let mut bitmap = ws.bitmap()?;
         let mut changed = false;
-        for e in bitmap
-            .entries
-            .iter_mut()
-            .filter(|e| e.is_new() && e.default_scope() == old)
-        {
+        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() && e.default_scope() == old) {
             e.value["defaultScope"] = Value::String(scope.to_string());
             changed = true;
         }
@@ -46,29 +35,18 @@ pub fn set_default_scope(ws: &Workspace, scope: &str) -> Result<String> {
 
 /// The default scope of the new components `pattern` matches set to `scope` in .bitmap (legacy
 /// setDefaultScopeToComponents: versioned components keep theirs). Returns the components changed.
-pub fn set_components_scope(
-    ws: &Workspace,
-    scope: &str,
-    pattern: &str,
-) -> Result<Vec<ComponentId>> {
+pub fn set_components_scope(ws: &Workspace, scope: &str, pattern: &str) -> Result<Vec<ComponentId>> {
     ensure_valid_scope_name(scope)?;
     let mut bitmap = ws.bitmap()?;
     let ids = crate::deprecation::matching_any(ws, &bitmap.entries, pattern)?;
     let mut changed = Vec::new();
-    for e in bitmap
-        .entries
-        .iter_mut()
-        .filter(|e| ids.contains(&e.id()) && e.is_new())
-    {
+    for e in bitmap.entries.iter_mut().filter(|e| ids.contains(&e.id()) && e.is_new()) {
         e.value["defaultScope"] = Value::String(scope.to_string());
         changed.push(e.id());
     }
     if changed.is_empty() {
         let all: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-        bail!(
-            "unable to set default-scope for the following components, as they are not new:\n{}",
-            all.join(", ")
-        );
+        bail!("unable to set default-scope for the following components, as they are not new:\n{}", all.join(", "));
     }
     ws.write_bitmap(&bitmap)?;
     Ok(changed)

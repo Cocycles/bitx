@@ -85,10 +85,7 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write(
-        "workspace.jsonc",
-        &serde_json::to_string_pretty(&v).unwrap(),
-    );
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
 }
 
 /// `fixtures.generateEnvJsoncFile(dir, { policy })`.
@@ -101,10 +98,7 @@ fn generate_env_jsonc(h: &Helper, dir: &str, policy: Value) {
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(
-        &format!("{dir}/env.jsonc"),
-        &serde_json::to_string_pretty(&content).unwrap(),
-    );
+    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&content).unwrap());
 }
 
 /// The ids in `status --json`'s modifiedComponents (strings, or objects with an `id`).
@@ -113,11 +107,7 @@ fn modified_names(h: &Helper) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|c| {
-            c.as_str()
-                .map(String::from)
-                .or_else(|| c["id"].as_str().map(String::from))
-        })
+        .filter_map(|c| c.as_str().map(String::from).or_else(|| c["id"].as_str().map(String::from)))
         .collect()
 }
 
@@ -131,14 +121,8 @@ fn env_dep_on_lane(extra_snaps: usize) -> Helper {
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const comp1 = \"v1\";");
     h.bit("add comp1");
-    h.write(
-        &format!("{ENV_NAME}/{ENV_NAME}.bit-env.ts"),
-        "export class MyEnv {}\nexport default new MyEnv();\n",
-    );
-    h.write(
-        &format!("{ENV_NAME}/index.ts"),
-        &format!("export {{ MyEnv }} from './{ENV_NAME}.bit-env';"),
-    );
+    h.write(&format!("{ENV_NAME}/{ENV_NAME}.bit-env.ts"), "export class MyEnv {}\nexport default new MyEnv();\n");
+    h.write(&format!("{ENV_NAME}/index.ts"), &format!("export {{ MyEnv }} from './{ENV_NAME}.bit-env';"));
     h.bit(&format!("add {ENV_NAME}"));
     add_ext_to_variant(&h, ENV_NAME, "teambit.envs/env");
     h.write("comp2/index.ts", "export const comp2 = \"v1\";");
@@ -146,21 +130,14 @@ fn env_dep_on_lane(extra_snaps: usize) -> Helper {
     h.bit(&format!("envs set comp2 {ENV_NAME}"));
     h.bit("tag");
     let comp1_pkg = format!("@{R}/comp1");
-    generate_env_jsonc(
-        &h,
-        ENV_NAME,
-        json!({ "peers": [{ "name": comp1_pkg, "version": "0.0.1", "supportedRange": "^0.0.1" }] }),
-    );
+    generate_env_jsonc(&h, ENV_NAME, json!({ "peers": [{ "name": comp1_pkg, "version": "0.0.1", "supportedRange": "^0.0.1" }] }));
     h.bit("tag");
     h.bit("export");
     h.bit("lane create dev");
     h.write("comp1/index.ts", "export const comp1 = \"v2\";");
     h.bit("snap");
     for i in 0..extra_snaps {
-        h.write(
-            "comp1/index.ts",
-            &format!("export const comp1 = \"v{}\";", i + 3),
-        );
+        h.write("comp1/index.ts", &format!("export const comp1 = \"v{}\";", i + 3));
         h.bit("snap");
     }
     h
@@ -168,11 +145,7 @@ fn env_dep_on_lane(extra_snaps: usize) -> Helper {
 
 fn assert_env_not_modified(h: &Helper) {
     let modified = modified_names(h);
-    assert!(
-        !modified.contains(&format!("{R}/{ENV_NAME}")),
-        "{modified:?}\n{}",
-        h.status()
-    );
+    assert!(!modified.contains(&format!("{R}/{ENV_NAME}")), "{modified:?}\n{}", h.status());
 }
 
 fn assert_env_diff_has_no_tag(h: &Helper) {
@@ -231,21 +204,12 @@ fn featured(h: &Helper, line: &str) -> String {
     let out = Command::new(bin())
         .current_dir(&h.ws)
         .args(line.split_whitespace())
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
         .env("CI", "1")
         .env("BIT_FEATURES", PLUS_RANGE_VERSIONS_FEATURE)
         .output()
         .unwrap();
-    let text = strip_ansi(&format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    ));
+    let text = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
     assert!(out.status.success(), "bit {line} failed:\n{text}");
     text
 }
@@ -259,31 +223,18 @@ fn plus_peer_on_lane() -> (Helper, String, String, Vec<Value>) {
         h.write(&format!("comp{i}/index.js"), &body);
         featured(&h, &format!("add comp{i}"));
     }
-    h.write(
-        "app.js",
-        "const comp1 = require('./comp1');\nconsole.log(comp1())",
-    );
+    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
     featured(&h, "link");
     featured(&h, "compile");
     // setEmptyEnv()
-    h.write(
-        "empty-env/empty-env.bit-env.ts",
-        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
-    );
-    h.write(
-        "empty-env/index.ts",
-        "export { EmptyEnv } from './empty-env.bit-env';",
-    );
+    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
+    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
     featured(&h, "add empty-env");
     featured(&h, "envs set empty-env teambit.envs/env");
     featured(&h, "envs set comp1 empty-env");
     featured(&h, "tag");
     let comp2_pkg = format!("@{R}/comp2");
-    generate_env_jsonc(
-        &h,
-        "empty-env",
-        json!({ "peers": [{ "name": comp2_pkg, "version": "+", "supportedRange": "+^" }] }),
-    );
+    generate_env_jsonc(&h, "empty-env", json!({ "peers": [{ "name": comp2_pkg, "version": "+", "supportedRange": "+^" }] }));
     featured(&h, "tag");
     featured(&h, "export");
     featured(&h, "lane create dev");
@@ -305,12 +256,7 @@ fn plus_peer_on_lane() -> (Helper, String, String, Vec<Value>) {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| {
-            f["json"]
-                .as_array()
-                .and_then(|a| a.iter().find(|e| e["id"] == DR))
-                .cloned()
-        })
+        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DR)).cloned())
         .unwrap_or_else(|| panic!("no {DR} in show comp1: {show}"))["data"]["dependencies"]
         .as_array()
         .cloned()
@@ -323,10 +269,7 @@ fn plus_peer_on_lane() -> (Helper, String, String, Vec<Value>) {
 #[test]
 fn plus_peer_on_lane_is_the_lane_snap() {
     let (_h, comp2_pkg, snap, deps) = plus_peer_on_lane();
-    let dep = deps
-        .iter()
-        .find(|d| d["packageName"] == comp2_pkg.as_str())
-        .unwrap_or_else(|| panic!("no {comp2_pkg}: {deps:?}"));
+    let dep = deps.iter().find(|d| d["packageName"] == comp2_pkg.as_str()).unwrap_or_else(|| panic!("no {comp2_pkg}: {deps:?}"));
     assert_eq!(dep["lifecycle"], "peer", "{dep}");
     assert_eq!(dep["version"], snap.as_str(), "{dep}");
     assert_eq!(dep["versionRange"], "+^", "{dep}");

@@ -21,15 +21,7 @@ const R: &str = "remote-scope";
 
 fn capsule_ids(h: &Helper, seeder: &str) -> Vec<String> {
     let v = h.json(&format!("capsule create {seeder} --seeders-only"));
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| {
-            c["id"]
-                .as_str()
-                .map(|s| s.split('@').next().unwrap().to_string())
-        })
-        .collect()
+    v.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(|s| s.split('@').next().unwrap().to_string())).collect()
 }
 
 /// isolating cyclic dependencies › two components requiring each other, isolated seeders-only › should isolate the

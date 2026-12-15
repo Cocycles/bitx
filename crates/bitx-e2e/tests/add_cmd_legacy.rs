@@ -15,26 +15,8 @@ use std::process::Command;
 
 /// `bitx <args>` in `dir`, with the case's HOME: (ok, output).
 fn raw(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin())
-        .current_dir(dir)
-        .args(args)
-        .env("HOME", h.root.join("home"))
-        .env("USERPROFILE", h.root.join("home"))
-        .env(
-            "LOCALAPPDATA",
-            h.root.join("home").join("AppData").join("Local"),
-        )
-        .env("CI", "1")
-        .output()
-        .unwrap();
-    (
-        out.status.success(),
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    )
+    let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
 fn files(h: &Helper, id: &str) -> Vec<String> {
@@ -52,13 +34,7 @@ fn files(h: &Helper, id: &str) -> Vec<String> {
 
 /// The component entries of `.bitmap` (without `$schema-version`).
 fn ids(h: &Helper) -> Vec<String> {
-    h.bitmap()
-        .as_object()
-        .unwrap()
-        .keys()
-        .filter(|k| !k.starts_with('$'))
-        .cloned()
-        .collect()
+    h.bitmap().as_object().unwrap().keys().filter(|k| !k.starts_with('$')).cloned().collect()
 }
 
 /// `add before running "bit init" › Should return message to run "bit init"` (OutsideWorkspaceError)
@@ -72,10 +48,7 @@ fn add_before_init_fails_as_outside_a_workspace() {
     let (ok, out) = raw(&h, &dir, &["add", "bar", "-i", "bar/foo"]);
     assert!(!ok, "{out}");
     assert!(!dir.join(".bitmap").exists());
-    assert!(
-        !out.contains("not a git repository"),
-        "handed to git: {out}"
-    );
+    assert!(!out.contains("not a git repository"), "handed to git: {out}");
 }
 
 /// `bit add without bitmap and .git/bit initialized › Should find local scope inside .git/bit and add component`
@@ -83,24 +56,14 @@ fn add_before_init_fails_as_outside_a_workspace() {
 #[ignore = "bitx bug: after `bitx init` in a git repo with no .bitmap (manifests mode), `bitx add bar -i bar/foo` exits 0 but runs `git add` (bar/foo.js staged) and tracks no component (list empty)"]
 fn add_after_reinit_in_a_git_repo() {
     let h = Helper::new();
-    let git = Command::new("git")
-        .current_dir(&h.ws)
-        .args(["init", "-q"])
-        .output()
-        .unwrap();
+    let git = Command::new("git").current_dir(&h.ws).args(["init", "-q"]).output().unwrap();
     assert!(git.status.success());
     h.remove(".bitmap");
     h.remove(".bit");
     h.bit("init");
     h.bar_foo();
     let list = h.json("list");
-    assert!(
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .any(|c| c["id"].as_str().unwrap_or_default().ends_with("/bar/foo")),
-        "bar/foo not tracked: {list}"
-    );
+    assert!(list.as_array().into_iter().flatten().any(|c| c["id"].as_str().unwrap_or_default().ends_with("/bar/foo")), "bar/foo not tracked: {list}");
 }
 
 /// `add one component › Should print tracking component: id`
@@ -232,22 +195,12 @@ fn add_a_new_main_file_after_the_old_one_was_removed() {
         .filter_map(|i| i["type"].as_str().map(str::to_string))
         .collect();
     // legacy lists it under invalidComponents (MainFileRemoved); bitx may report it as an issue of that type
-    let invalid = status["invalidComponents"]
-        .to_string()
-        .contains("MainFileRemoved");
-    assert!(
-        issues.contains(&"MainFileRemoved".to_string()) || invalid,
-        "{status}"
-    );
+    let invalid = status["invalidComponents"].to_string().contains("MainFileRemoved");
+    assert!(issues.contains(&"MainFileRemoved".to_string()) || invalid, "{status}");
 
     h.write("bar/foo-main2.js", "");
     h.bit("add bar -m bar/foo-main2.js -i bar/foo");
-    assert_eq!(
-        h.bitmap()["bar/foo"]["mainFile"],
-        "foo-main2.js",
-        "{}",
-        h.bitmap()
-    );
+    assert_eq!(h.bitmap()["bar/foo"]["mainFile"], "foo-main2.js", "{}", h.bitmap());
     assert!(files(&h, "bar/foo").contains(&"foo-main2.js".to_string()));
 }
 
@@ -280,8 +233,5 @@ fn add_a_directory_outside_the_workspace_fails() {
     assert!(!ok, "{out}");
     let s = std::fs::read_to_string(outer.join("bar/.bitmap")).unwrap();
     let bm: Value = serde_json::from_str(&s[s.find('{').unwrap()..]).unwrap();
-    assert!(
-        bm.as_object().unwrap().keys().all(|k| k.starts_with('$')),
-        "{bm}"
-    );
+    assert!(bm.as_object().unwrap().keys().all(|k| k.starts_with('$')), "{bm}");
 }

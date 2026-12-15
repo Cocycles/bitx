@@ -30,66 +30,36 @@ pub struct CheckReport {
 }
 
 fn by_hash(v: &[RawFetched]) -> BTreeMap<String, (ObjectType, Vec<u8>)> {
-    v.iter()
-        .filter(|f| f.object.kind != ObjectType::ScopeMeta)
-        .map(|f| (f.hash.clone(), (f.object.kind, f.object.body.clone())))
-        .collect()
+    v.iter().filter(|f| f.object.kind != ObjectType::ScopeMeta).map(|f| (f.hash.clone(), (f.object.kind, f.object.body.clone()))).collect()
 }
 
 /// both answers to one request, compared; the scope's answer back (None when it failed too)
-fn compare(
-    remote: &Remote,
-    scope: &str,
-    ids: &[String],
-    options: Value,
-    what: &str,
-    report: &std::sync::Mutex<CheckReport>,
-) -> Option<Vec<RawFetched>> {
+fn compare(remote: &Remote, scope: &str, ids: &[String], options: Value, what: &str, report: &std::sync::Mutex<CheckReport>) -> Option<Vec<RawFetched>> {
     let (imp, direct) = std::thread::scope(|sc| {
         let h = sc.spawn(|| remote.fetch_importer_raw(scope, ids, options.clone()));
-        (
-            h.join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("panicked"))),
-            remote.fetch_direct(scope, ids, options.clone()),
-        )
+        (h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("panicked"))), remote.fetch_direct(scope, ids, options.clone()))
     });
     let mut r = report.lock().unwrap();
     match (imp, direct) {
         (Ok(a), Ok(b)) => {
             if let Err(e) = crate::remote::check_integrity(&a) {
-                r.differences
-                    .push((scope.into(), format!("{what}: integrity: {e:#}")));
+                r.differences.push((scope.into(), format!("{what}: integrity: {e:#}")));
             }
             let (ma, mb) = (by_hash(&a), by_hash(&b));
             r.objects_compared += mb.len();
             let only_imp: Vec<&String> = ma.keys().filter(|k| !mb.contains_key(*k)).collect();
             let only_scope: Vec<&String> = mb.keys().filter(|k| !ma.contains_key(*k)).collect();
-            let differ: Vec<&String> = ma
-                .iter()
-                .filter(|(k, v)| mb.get(*k).is_some_and(|w| w != *v))
-                .map(|(k, _)| k)
-                .collect();
+            let differ: Vec<&String> = ma.iter().filter(|(k, v)| mb.get(*k).is_some_and(|w| w != *v)).map(|(k, _)| k).collect();
             if !only_imp.is_empty() || !only_scope.is_empty() || !differ.is_empty() {
                 r.differences.push((scope.into(), format!("{what}: only-importer {only_imp:?} only-scope {only_scope:?} different-content {differ:?}")));
             }
             // the importer's versions against its version histories: the same parents
             let mut parents_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for f in a
-                .iter()
-                .filter(|f| f.object.kind == ObjectType::VersionHistory)
-            {
+            for f in a.iter().filter(|f| f.object.kind == ObjectType::VersionHistory) {
                 if let Ok(v) = serde_json::from_slice::<Value>(&f.object.body) {
                     for item in v["versions"].as_array().into_iter().flatten() {
                         if let Some(h) = item["hash"].as_str() {
-                            parents_of.insert(
-                                h.into(),
-                                item["parents"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|p| p.as_str().map(String::from))
-                                    .collect(),
-                            );
+                            parents_of.insert(h.into(), item["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect());
                         }
                     }
                 }
@@ -99,15 +69,7 @@ fn compare(
                 .filter(|f| f.object.kind == ObjectType::Version)
                 .filter_map(|f| {
                     let v = serde_json::from_slice::<Value>(&f.object.body).ok()?;
-                    Some((
-                        f.hash.clone(),
-                        v["parents"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|p| p.as_str().map(String::from))
-                            .collect(),
-                    ))
+                    Some((f.hash.clone(), v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()))
                 })
                 .collect();
             // a lane's copy of a version keeps its own parents where main's history has the squashed ones (the
@@ -126,20 +88,15 @@ fn compare(
                 false
             };
             for (hash, own) in &own_parents {
-                let Some(hist) = parents_of.get(hash) else {
-                    continue;
-                };
+                let Some(hist) = parents_of.get(hash) else { continue };
                 if hist != own && !(on_lane && hist.iter().all(|p| ancestor(own, p))) {
-                    r.inconsistent.push(format!(
-                        "{scope}: version {hash} parents {own:?} vs history {hist:?}"
-                    ));
+                    r.inconsistent.push(format!("{scope}: version {hash} parents {own:?} vs history {hist:?}"));
                 }
             }
             Some(b)
         }
         (Err(e), Ok(b)) => {
-            r.importer_failures
-                .push((scope.into(), format!("{what}: {e:#}")));
+            r.importer_failures.push((scope.into(), format!("{what}: {e:#}")));
             Some(b)
         }
         (Ok(_), Err(_)) | (Err(_), Err(_)) => None,
@@ -148,24 +105,14 @@ fn compare(
 
 /// Every component in `ids`: its component object + history, all its versions, every object they reference;
 /// then `lanes`. Scopes in parallel (`jobs` at a time).
-pub fn check(
-    remote: &Remote,
-    ids: &[ComponentId],
-    lanes: &[String],
-    jobs: usize,
-) -> Result<CheckReport> {
+pub fn check(remote: &Remote, ids: &[ComponentId], lanes: &[String], jobs: usize) -> Result<CheckReport> {
     let report = std::sync::Mutex::new(CheckReport::default());
     let mut by_scope: BTreeMap<String, Vec<ComponentId>> = BTreeMap::new();
     for id in ids {
-        by_scope
-            .entry(id.scope.clone())
-            .or_default()
-            .push(id.clone());
+        by_scope.entry(id.scope.clone()).or_default().push(id.clone());
     }
     report.lock().unwrap().scopes = by_scope.len();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs.max(1))
-        .build()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.max(1)).build()?;
     pool.install(|| {
         use rayon::prelude::*;
         by_scope.par_iter().for_each(|(scope, comps)| {
@@ -201,20 +148,9 @@ pub fn check(
         });
     });
     for lane in lanes {
-        let Some((scope, _)) = lane.split_once('/') else {
-            continue;
-        };
+        let Some((scope, _)) = lane.split_once('/') else { continue };
         report.lock().unwrap().lanes += 1;
-        let Some(direct) = compare(
-            remote,
-            scope,
-            std::slice::from_ref(lane),
-            json!({ "type": "lane", "includeLaneHistory": true }),
-            &format!("lane {lane}"),
-            &report,
-        ) else {
-            continue;
-        };
+        let Some(direct) = compare(remote, scope, std::slice::from_ref(lane), json!({ "type": "lane", "includeLaneHistory": true }), &format!("lane {lane}"), &report) else { continue };
         pool.install(|| check_lane_components(remote, scope, lane, &direct, &report));
     }
     Ok(report.into_inner().unwrap())
@@ -222,104 +158,47 @@ pub fn check(
 
 /// A lane's components as `fetch_lane` asks for them, from the lane's scope: full (the "component" fetch of each
 /// head) and lean (Components, heads and every object their versions reference, by hash).
-fn check_lane_components(
-    remote: &Remote,
-    scope: &str,
-    lane: &str,
-    lane_objs: &[RawFetched],
-    report: &std::sync::Mutex<CheckReport>,
-) {
+fn check_lane_components(remote: &Remote, scope: &str, lane: &str, lane_objs: &[RawFetched], report: &std::sync::Mutex<CheckReport>) {
     use rayon::prelude::*;
-    let Some(value) = lane_objs
-        .iter()
-        .find(|f| f.object.kind == ObjectType::Lane)
-        .and_then(|f| serde_json::from_slice::<Value>(&f.object.body).ok())
-    else {
-        return;
-    };
+    let Some(value) = lane_objs.iter().find(|f| f.object.kind == ObjectType::Lane).and_then(|f| serde_json::from_slice::<Value>(&f.object.body).ok()) else { return };
     let comps: Vec<(ComponentId, String)> = value["components"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| c["isDeleted"] != true)
-        .filter_map(|c| {
-            Some((
-                ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?),
-                c["head"].as_str()?.to_string(),
-            ))
-        })
+        .filter_map(|c| Some((ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?), c["head"].as_str()?.to_string())))
         .collect();
     report.lock().unwrap().lane_components += comps.len();
     let full = json!({ "type": "component", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true, "laneId": lane, "includeVersionHistory": true, "ignoreMissingHead": true });
     let obj = json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true, "laneId": lane });
-    let batches: Vec<Vec<String>> = comps
-        .chunks(10)
-        .map(|b| b.iter().map(|(id, head)| format!("{id}@{head}")).collect())
-        .collect();
+    let batches: Vec<Vec<String>> = comps.chunks(10).map(|b| b.iter().map(|(id, head)| format!("{id}@{head}")).collect()).collect();
     let versions: BTreeSet<String> = batches
         .par_iter()
-        .filter_map(|ids| {
-            compare(
-                remote,
-                scope,
-                ids,
-                full.clone(),
-                &format!("lane {lane} components"),
-                report,
-            )
-        })
+        .filter_map(|ids| compare(remote, scope, ids, full.clone(), &format!("lane {lane} components"), report))
         .flatten()
         .filter(|f| f.object.kind == ObjectType::Version)
         .map(|f| f.hash)
         .collect();
     report.lock().unwrap().versions += versions.len();
     // lean: Components and heads, then everything those versions reference
-    let mut first: Vec<String> = comps
-        .iter()
-        .flat_map(|(id, head)| [id.object_hash(), head.clone()])
-        .collect();
+    let mut first: Vec<String> = comps.iter().flat_map(|(id, head)| [id.object_hash(), head.clone()]).collect();
     first.extend(versions);
     first.sort();
     first.dedup();
     let refs: BTreeSet<String> = first
         .par_chunks(100)
-        .filter_map(|ids| {
-            compare(
-                remote,
-                scope,
-                ids,
-                obj.clone(),
-                &format!("lane {lane} versions"),
-                report,
-            )
-        })
+        .filter_map(|ids| compare(remote, scope, ids, obj.clone(), &format!("lane {lane} versions"), report))
         .flatten()
         .filter(|f| f.object.kind == ObjectType::Version)
         .filter_map(|f| serde_json::from_slice::<Value>(&f.object.body).ok())
         .flat_map(|v| {
-            let mut r: Vec<String> = v["files"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x["file"].as_str().map(String::from))
-                .collect();
-            r.extend(
-                ["flattenedEdgesRef", "dependenciesGraphRef"]
-                    .iter()
-                    .filter_map(|k| v[*k].as_str().map(String::from)),
-            );
+            let mut r: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|x| x["file"].as_str().map(String::from)).collect();
+            r.extend(["flattenedEdgesRef", "dependenciesGraphRef"].iter().filter_map(|k| v[*k].as_str().map(String::from)));
             r
         })
         .collect();
     let refs: Vec<String> = refs.into_iter().collect();
     refs.par_chunks(200).for_each(|ids| {
-        compare(
-            remote,
-            scope,
-            ids,
-            obj.clone(),
-            &format!("lane {lane} version objects"),
-            report,
-        );
+        compare(remote, scope, ids, obj.clone(), &format!("lane {lane} version objects"), report);
     });
 }

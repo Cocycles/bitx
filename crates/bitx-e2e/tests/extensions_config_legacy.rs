@@ -57,40 +57,22 @@ fn core_extension_version() -> Value {
 #[test]
 fn a_core_extension_config_is_persisted_on_tag() {
     let v = core_extension_version();
-    let entry = v["extensions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == "teambit.scope/scope")
-        .cloned();
-    assert_eq!(
-        entry.as_ref().map(|e| e["config"].clone()),
-        Some(json!({"key": "val"})),
-        "{v}"
-    );
+    let entry = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.scope/scope").cloned();
+    assert_eq!(entry.as_ref().map(|e| e["config"].clone()), Some(json!({"key": "val"})), "{v}");
 }
 
 /// … › core extensions › should not have version for core extension in the models.
 #[test]
 fn a_core_extension_has_no_version_in_the_model() {
     let v = core_extension_version();
-    assert_eq!(
-        v["extensions"][0]["name"], "teambit.scope/scope",
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["name"], "teambit.scope/scope", "{}", v["extensions"]);
 }
 
 /// … › core extensions › should not insert core extensions into the component dev deps.
 #[test]
 fn a_core_extension_is_not_a_dev_dependency() {
     let v = core_extension_version();
-    assert_eq!(
-        v["devDependencies"].as_array().map(Vec::len),
-        Some(0),
-        "{}",
-        v["devDependencies"]
-    );
+    assert_eq!(v["devDependencies"].as_array().map(Vec::len), Some(0), "{}", v["devDependencies"]);
 }
 
 // ---------------------------------------------------------------- 3rd party extensions
@@ -121,25 +103,14 @@ fn tagging_without_the_new_extension_fails() {
 }
 
 fn configured_ext_ids(h: &Helper, id: &str) -> Vec<String> {
-    show_fragment(h, id, "configuration")
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e["id"].as_str().map(str::to_string))
-        .collect()
+    show_fragment(h, id, "configuration").as_array().into_iter().flatten().filter_map(|e| e["id"].as_str().map(str::to_string)).collect()
 }
 
 /// … › removing the extension with "-" › should have the extension defined on the component.
 #[test]
 fn the_extension_is_on_the_component_before_removal() {
     let h = before_tag();
-    assert!(
-        configured_ext_ids(&h, "bar/foo")
-            .iter()
-            .any(|e| e.contains(EXT)),
-        "{:?}",
-        configured_ext_ids(&h, "bar/foo")
-    );
+    assert!(configured_ext_ids(&h, "bar/foo").iter().any(|e| e.contains(EXT)), "{:?}", configured_ext_ids(&h, "bar/foo"));
 }
 
 /// … › removing the extension with "-" › should not have the extension defined on the component.
@@ -147,13 +118,7 @@ fn the_extension_is_on_the_component_before_removal() {
 fn a_dash_removes_the_extension_from_the_component() {
     let h = before_tag();
     add_ext_to_variant(&h, "bar", &ext_id(), json!("-"));
-    assert!(
-        !configured_ext_ids(&h, "bar/foo")
-            .iter()
-            .any(|e| e.contains(EXT)),
-        "{:?}",
-        configured_ext_ids(&h, "bar/foo")
-    );
+    assert!(!configured_ext_ids(&h, "bar/foo").iter().any(|e| e.contains(EXT)), "{:?}", configured_ext_ids(&h, "bar/foo"));
 }
 
 /// `tagging extension and component together`: both tagged; bar/foo's 0.0.1 Version.
@@ -169,35 +134,21 @@ fn tagged_together() -> (Helper, Value) {
 #[test]
 fn tagged_together_the_extension_has_a_version() {
     let (_h, v) = tagged_together();
-    assert_eq!(
-        v["extensions"][0]["extensionId"]["version"], "0.0.1",
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["extensionId"]["version"], "0.0.1", "{}", v["extensions"]);
 }
 
 /// … › tagging extension and component together › should persist extension config during tag.
 #[test]
 fn tagged_together_the_extension_config_is_persisted() {
     let (_h, v) = tagged_together();
-    assert_eq!(
-        v["extensions"][0]["config"],
-        json!({"key": "val"}),
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["config"], json!({"key": "val"}), "{}", v["extensions"]);
 }
 
 /// … › tagging extension and component together › should not insert extensions into the component dev deps.
 #[test]
 fn tagged_together_the_extension_is_not_a_dev_dependency() {
     let (_h, v) = tagged_together();
-    assert_eq!(
-        v["devDependencies"].as_array().map(Vec::len),
-        Some(0),
-        "{}",
-        v["devDependencies"]
-    );
+    assert_eq!(v["devDependencies"].as_array().map(Vec::len), Some(0), "{}", v["devDependencies"]);
 }
 
 /// … › tagging extension and component together › should insert extensions flattened dependencies into the component
@@ -205,10 +156,7 @@ fn tagged_together_the_extension_is_not_a_dev_dependency() {
 #[test]
 fn tagged_together_the_extension_is_a_flattened_dependency() {
     let (_h, v) = tagged_together();
-    let flat = v["flattenedDependencies"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let flat = v["flattenedDependencies"].as_array().cloned().unwrap_or_default();
     assert_eq!(flat.len(), 1, "{flat:?}");
     assert_eq!(flat[0]["name"], EXT, "{flat:?}");
 }
@@ -235,23 +183,14 @@ fn tagged_extension_first() -> Value {
 #[test]
 fn extension_tagged_first_has_a_version() {
     let v = tagged_extension_first();
-    assert_eq!(
-        v["extensions"][0]["extensionId"]["version"], "0.0.1",
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["extensionId"]["version"], "0.0.1", "{}", v["extensions"]);
 }
 
 /// … › tagging extension then component › should not insert the pre-tagged extension into the component dev deps.
 #[test]
 fn extension_tagged_first_is_not_a_dev_dependency() {
     let v = tagged_extension_first();
-    assert_eq!(
-        v["devDependencies"].as_array().map(Vec::len),
-        Some(0),
-        "{}",
-        v["devDependencies"]
-    );
+    assert_eq!(v["devDependencies"].as_array().map(Vec::len), Some(0), "{}", v["devDependencies"]);
 }
 
 /// `exporting component with extension`: both tagged, the remote fresh (`localBeforeExport`).
@@ -262,15 +201,8 @@ fn before_export() -> Helper {
 }
 
 fn remote_has(h: &Helper, name: &str) -> bool {
-    let idx: Value = fs::read_to_string(h.root.join(R).join("index.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(Value::Null);
-    idx["components"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| c["id"]["name"] == name)
+    let idx: Value = fs::read_to_string(h.root.join(R).join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    idx["components"].as_array().into_iter().flatten().any(|c| c["id"]["name"] == name)
 }
 
 /// … › exporting component with extension › should block exporting component without exporting the extension.
@@ -288,11 +220,7 @@ fn exported_together_the_extension_has_the_remote_scope() {
     let h = before_export();
     h.bit("export");
     let v = cat_component(&h, "bar/foo@0.0.1");
-    assert_eq!(
-        v["extensions"][0]["extensionId"]["scope"], R,
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["extensionId"]["scope"], R, "{}", v["extensions"]);
 }
 
 /// … › exporting extension then exporting component › should update extension scope in the component when exporting
@@ -303,11 +231,7 @@ fn extension_exported_first_has_the_remote_scope() {
     h.bit(&format!("export {EXT}"));
     h.bit("export bar/foo");
     let v = cat_component(&h, "bar/foo@0.0.1");
-    assert_eq!(
-        v["extensions"][0]["extensionId"]["scope"], R,
-        "{}",
-        v["extensions"]
-    );
+    assert_eq!(v["extensions"][0]["extensionId"]["scope"], R, "{}", v["extensions"]);
 }
 
 /// … › 3rd party extensions › imported component › should auto-import the extensions as well.
@@ -328,13 +252,7 @@ fn importing_a_component_imports_its_extension() {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|c| {
-            format!(
-                "{}/{}",
-                c["id"]["scope"].as_str().unwrap_or(""),
-                c["id"]["name"].as_str().unwrap_or("")
-            )
-        })
+        .map(|c| format!("{}/{}", c["id"]["scope"].as_str().unwrap_or(""), c["id"]["name"].as_str().unwrap_or("")))
         .collect();
     assert!(ids.contains(&ext_id()), "{ids:?}");
 }
@@ -349,29 +267,10 @@ fn a_config_change_is_seen_after_caching() {
     no_bit_cloud(&h);
     bar_foo(&h);
     let dr = "teambit.dependencies/dependency-resolver";
-    add_ext_to_variant(
-        &h,
-        "bar",
-        dr,
-        json!({"policy": {"dependencies": {"lodash.get": "4.0.0"}}}),
-    );
+    add_ext_to_variant(&h, "bar", dr, json!({"policy": {"dependencies": {"lodash.get": "4.0.0"}}}));
     h.bit("status");
-    add_ext_to_variant(
-        &h,
-        "bar",
-        dr,
-        json!({"policy": {"dependencies": {"lodash.get": "5.0.0"}}}),
-    );
+    add_ext_to_variant(&h, "bar", dr, json!({"policy": {"dependencies": {"lodash.get": "5.0.0"}}}));
     let deps = show_fragment(&h, "bar/foo", "dependencies");
-    let dep = deps
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|d| d["id"] == "lodash.get")
-        .cloned();
-    assert_eq!(
-        dep.map(|d| d["version"].clone()),
-        Some(json!("5.0.0")),
-        "{deps}"
-    );
+    let dep = deps.as_array().into_iter().flatten().find(|d| d["id"] == "lodash.get").cloned();
+    assert_eq!(dep.map(|d| d["version"].clone()), Some(json!("5.0.0")), "{deps}");
 }

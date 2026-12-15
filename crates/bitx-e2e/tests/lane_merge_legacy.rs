@@ -34,11 +34,7 @@ fn exported_lane_switched_to_main() -> Fixture {
     sw(&h, "switch main");
     let after_switching_local = snapshot(&h, "local");
     let after_switching_remote = snapshot_remote(&h, R, "remote");
-    Fixture {
-        h,
-        after_switching_local,
-        after_switching_remote,
-    }
+    Fixture { h, after_switching_local, after_switching_remote }
 }
 
 fn merged_ahead() -> Helper {
@@ -78,10 +74,7 @@ fn tag_unmodified_after_merging_a_diverged_lane_then_export() {
     restore_remote(h, R, &f.after_switching_remote);
     populate(h, 2, "v3");
     h.bit("snap -m s2");
-    sw(
-        h,
-        &format!("lane merge {R}/dev --auto-merge-resolve ours --no-squash -x"),
-    );
+    sw(h, &format!("lane merge {R}/dev --auto-merge-resolve ours --no-squash -x"));
     assert!(lane_names(h, "--merged").contains(&"dev".to_string()));
     assert_eq!(status_len(h, "stagedComponents"), 2);
     h.bit("tag --unmodified");

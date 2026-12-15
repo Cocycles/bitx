@@ -17,13 +17,7 @@ pub const SLOW: Duration = Duration::from_secs(60);
 /// [`SLOW`], or `BITX_DIAG_SLOW_PROCESS_MS` (tests).
 fn slow() -> Duration {
     static AT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
-        std::env::var("BITX_DIAG_SLOW_PROCESS_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(SLOW)
-    })
+    *AT.get_or_init(|| std::env::var("BITX_DIAG_SLOW_PROCESS_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis).unwrap_or(SLOW))
 }
 /// The stderr lines a failure's line keeps.
 const STDERR_TAIL: usize = 20;
@@ -49,58 +43,26 @@ const MAX_FAILURE_LINES: usize = 30;
 
 static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
 static RUNNING_N: AtomicUsize = AtomicUsize::new(0);
-static STATS: Mutex<Stats> = Mutex::new(Stats {
-    count: 0,
-    failed: 0,
-    failure_lines: 0,
-    slowest: Vec::new(),
-});
+static STATS: Mutex<Stats> = Mutex::new(Stats { count: 0, failed: 0, failure_lines: 0, slowest: Vec::new() });
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// `node env_host.js --port …` - the program's file name and its first arguments, each shortened, secrets masked.
 pub fn describe(cmd: &Command) -> String {
-    let program = std::path::Path::new(cmd.get_program())
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cmd.get_program().to_string_lossy().into_owned());
-    let args: Vec<String> = cmd
-        .get_args()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let program = std::path::Path::new(cmd.get_program()).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| cmd.get_program().to_string_lossy().into_owned());
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let mut shown: Vec<String> = redact::args(&args)
         .into_iter()
         .take(6)
         .map(|a| {
             // a path argument by its last two segments
-            let a = if a.len() > 60 && a.contains(['/', '\\']) {
-                format!(
-                    "…/{}",
-                    a.rsplit(['/', '\\'])
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("/")
-                )
-            } else {
-                a
-            };
-            if a.chars().count() > 80 {
-                format!("{}…", a.chars().take(80).collect::<String>())
-            } else {
-                a
-            }
+            let a = if a.len() > 60 && a.contains(['/', '\\']) { format!("…/{}", a.rsplit(['/', '\\']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")) } else { a };
+            if a.chars().count() > 80 { format!("{}…", a.chars().take(80).collect::<String>()) } else { a }
         })
         .collect();
     if args.len() > 6 {
         shown.push(format!("(+{} args)", args.len() - 6));
     }
-    if shown.is_empty() {
-        program
-    } else {
-        format!("{program} {}", shown.join(" "))
-    }
+    if shown.is_empty() { program } else { format!("{program} {}", shown.join(" ")) }
 }
 
 /// A child being followed: [`Tracked::finish`] (or [`Tracked::finish_output`]) records how it ended; dropped without
@@ -117,32 +79,13 @@ pub struct Tracked {
 /// Follow a child the caller spawned (`cmd` as it was spawned, `child.id()`).
 pub fn track(cmd: &Command, pid: u32) -> Tracked {
     let what = describe(cmd);
-    let cwd = cmd
-        .get_current_dir()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| ".".into());
+    let cwd = cmd.get_current_dir().map(|d| d.display().to_string()).unwrap_or_else(|| ".".into());
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
-    RUNNING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push(Running {
-            id,
-            what: what.clone(),
-            pid,
-            started,
-            reported: false,
-        });
+    RUNNING.lock().unwrap_or_else(|p| p.into_inner()).push(Running { id, what: what.clone(), pid, started, reported: false });
     RUNNING_N.fetch_add(1, Ordering::Relaxed);
     super::watch();
-    Tracked {
-        id,
-        what,
-        cwd,
-        pid,
-        started,
-        done: false,
-    }
+    Tracked { id, what, cwd, pid, started, done: false }
 }
 
 impl Tracked {
@@ -172,10 +115,7 @@ impl Tracked {
         }
         self.done = true;
         let took = self.started.elapsed();
-        RUNNING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|r| r.id != self.id);
+        RUNNING.lock().unwrap_or_else(|p| p.into_inner()).retain(|r| r.id != self.id);
         RUNNING_N.fetch_sub(1, Ordering::Relaxed);
         let code = status.map(exit_text).unwrap_or_else(|| "stopped".into());
         let failed = status.is_some_and(|s| !s.success());
@@ -197,13 +137,7 @@ impl Tracked {
                 s.slowest.truncate(5);
             }
         }
-        let line = format!(
-            "process: {} (pid {}, in {}) {code} after {}",
-            self.what,
-            self.pid,
-            self.cwd,
-            human(took)
-        );
+        let line = format!("process: {} (pid {}, in {}) {code} after {}", self.what, self.pid, self.cwd, human(took));
         if show_failure {
             let mut line = line;
             if let Some(err) = stderr.filter(|e| !e.is_empty()) {
@@ -215,10 +149,7 @@ impl Tracked {
                     line.push_str("\n    ");
                     // (a tool's minified bundle or JSON blob on one line: its start is enough)
                     // (redacted before it's cut: a cut could leave a secret's start that no longer matches)
-                    line.push_str(&crate::progress::clip(
-                        &redact::text(&crate::ripple::strip_ansi(l)),
-                        1024,
-                    ));
+                    line.push_str(&crate::progress::clip(&redact::text(&crate::ripple::strip_ansi(l)), 1024));
                 }
             }
             progress::log_file(&line);
@@ -278,19 +209,11 @@ pub fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
 fn spawn_logged(cmd: &mut Command, capture: bool) -> std::io::Result<Child> {
     if capture {
         // (as `Command::output` does)
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     }
     cmd.spawn().inspect_err(|e| {
-        let cwd = cmd
-            .get_current_dir()
-            .map(|d| d.display().to_string())
-            .unwrap_or_else(|| ".".into());
-        progress::log_file(&format!(
-            "process: {} (in {cwd}) didn't start: {e}",
-            describe(cmd)
-        ));
+        let cwd = cmd.get_current_dir().map(|d| d.display().to_string()).unwrap_or_else(|| ".".into());
+        progress::log_file(&format!("process: {} (in {cwd}) didn't start: {e}", describe(cmd)));
     })
 }
 
@@ -299,17 +222,9 @@ pub(crate) fn report_slow() {
     let mut lines = Vec::new();
     {
         let mut g = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-        for r in g
-            .iter_mut()
-            .filter(|r| !r.reported && r.started.elapsed() >= slow())
-        {
+        for r in g.iter_mut().filter(|r| !r.reported && r.started.elapsed() >= slow()) {
             r.reported = true;
-            lines.push(format!(
-                "process: {} (pid {}) still running after {}",
-                r.what,
-                r.pid,
-                human(r.started.elapsed())
-            ));
+            lines.push(format!("process: {} (pid {}) still running after {}", r.what, r.pid, human(r.started.elapsed())));
         }
     }
     for l in lines {
@@ -320,15 +235,7 @@ pub(crate) fn report_slow() {
 /// Processes running now: (description, pid, for how long), the oldest first.
 pub fn in_flight() -> Vec<(String, u32, Duration)> {
     let g = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
-    g.iter()
-        .map(|r| {
-            (
-                r.what.split(' ').take(3).collect::<Vec<_>>().join(" "),
-                r.pid,
-                r.started.elapsed(),
-            )
-        })
-        .collect()
+    g.iter().map(|r| (r.what.split(' ').take(3).collect::<Vec<_>>().join(" "), r.pid, r.started.elapsed())).collect()
 }
 
 /// How many processes run now (lock-free: from a signal handler).
@@ -343,12 +250,7 @@ pub fn summary() {
         return;
     }
     let slowest: Vec<&str> = s.slowest.iter().map(|(_, l)| l.as_str()).collect();
-    progress::log_file(&format!(
-        "processes: {} run, {} failed; slowest: {}",
-        s.count,
-        s.failed,
-        slowest.join(", ")
-    ));
+    progress::log_file(&format!("processes: {} run, {} failed; slowest: {}", s.count, s.failed, slowest.join(", ")));
 }
 
 #[cfg(all(test, unix))]
@@ -358,14 +260,9 @@ mod tests {
     #[test]
     fn descriptions_are_short_and_masked() {
         let mut c = Command::new("/usr/local/bin/node");
-        c.arg("/very/long/path/that/goes/on/and/on/and/on/to/the/env/host/script/env_host.js")
-            .arg("--token")
-            .arg("abcdef123456");
+        c.arg("/very/long/path/that/goes/on/and/on/and/on/to/the/env/host/script/env_host.js").arg("--token").arg("abcdef123456");
         let d = describe(&c);
-        assert!(
-            d.starts_with("node …/script/env_host.js --token ***"),
-            "{d}"
-        );
+        assert!(d.starts_with("node …/script/env_host.js --token ***"), "{d}");
     }
 
     #[test]
@@ -376,8 +273,6 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "boom");
         assert!(STATS.lock().unwrap().failed >= 1);
-        assert!(!in_flight()
-            .iter()
-            .any(|(w, _, _)| w.starts_with("sh -c echo boom")));
+        assert!(!in_flight().iter().any(|(w, _, _)| w.starts_with("sh -c echo boom")));
     }
 }
