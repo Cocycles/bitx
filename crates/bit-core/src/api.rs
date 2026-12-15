@@ -1610,6 +1610,26 @@ fn value_keys(v: &ApiItem) -> Vec<(String, String, String)> {
 }
 
 /// Whitespace collapsed: a multi-line signature on one line.
+/// `s` (one line) with only the spaces that separate two words: `< const T extends X , U = Y >` →
+/// `<const T extends X,U=Y>` - written any way, the same text, and its words (`const`, `extends`) still apart.
+fn tight(s: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '\'');
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && word(c) && out.chars().last().is_some_and(word) {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
+}
+
 pub fn one_line(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
     joined.replace("{ }", "{}").replace(";}", " }").replace("; }", " }")
@@ -1985,6 +2005,22 @@ mod tests {
         assert_eq!(call("fn t(input: &[u64])", "fn t<T: AsRef<[u64]>>(input: T)"), Some(REVIEW));
         assert_eq!(call("fn t<T>(x: T)", "fn t(x: u32)"), Some(REVIEW));
         assert_eq!(call_shapes_accepted("fn t<T: X>(a: u32)", &["fn t(a: u32)".into()]), None);
+        // a TypeScript function's type parameter added with a default: calls naming the type arguments still compile -
+        // read past its modifier and constraint (@trpc/client 11.33: `const TLinks extends … = …`)
+        let reason = |b: &str, a: &str| callable_verdict(b, a).map(|v| v.1).unwrap_or_default();
+        let trpc = (
+            "createTRPCClient<TRouter extends AnyRouter>(opts: O): C",
+            "createTRPCClient<TRouter extends AnyRouter, const TLinks extends readonly TRPCLink<TRouter, any>[] = TRPCLink<TRouter>[]>(opts: O): C",
+        );
+        assert_eq!(callable_verdict(trpc.0, trpc.1), Some((FEATURE, "type parameter `TLinks` added, with a default: calls naming the type arguments (`f<…>(…)`) still compile".into())));
+        assert_eq!(call("f<in out T>(a: T): R", "f<in out T, U = string>(a: T): R"), Some(FEATURE));
+        // without a default, TypeScript's form of naming them - not Rust's
+        assert_eq!(reason("f<T>(a: T): R", "f<T, U>(a: T): R"), "type parameter `U` added: calls naming the type arguments (`f<…>(…)`) must name it too");
+        assert_eq!(reason("f<T, U>(a: T): R", "f<T>(a: T): R"), "type parameter `U` removed: calls naming the type arguments (`f<…>(…)`) stop compiling");
+        assert!(reason("fn t(input: &[u64; 16])", "fn t<T: FastLanes>(input: &[u64; 16])").contains("(`f::<…>(…)`)"));
+        // spaces only where they part two words: written any way, the same type parameters
+        assert_eq!(tight("< const T extends X , U = Y [ ] >"), "<const T extends X,U=Y[]>");
+        assert_eq!(call("f<T extends A,U = B>(a: T): R", "f< T extends A, U=B >(a: T): R"), Some(COMPATIBLE));
         // a callback called with fewer arguments (class-transformer 0.3.2), a closure with another arity
         assert_eq!(call("Transform(transformFn: (value: any, obj: any, type: TransformationType) => any)", "Transform(transformFn: (params: TransformFnParams) => any)"), Some(BREAKING));
         assert_eq!(call("on(cb: (a: string) => void)", "on(cb: (a: string, b: number) => void)"), Some(REVIEW));
@@ -3823,7 +3859,7 @@ fn callable(sig: &str) -> Option<(String, Vec<Param>, String)> {
     }
     let close = close?;
     let head = &s[..open];
-    let generics = head.find('<').map(|i| head[i..].replace(' ', "")).unwrap_or_default();
+    let generics = head.find('<').map(|i| tight(&head[i..])).unwrap_or_default();
     let ret = s[close + 1..].trim().trim_end_matches(';').trim();
     let ret = ret.strip_prefix("=>").or_else(|| ret.strip_prefix("->")).or_else(|| ret.strip_prefix(':')).unwrap_or(ret).trim();
     // (a union's members in any order are one type)
@@ -4177,27 +4213,34 @@ fn callback_arity_change(old: &str, new: &str) -> Option<String> {
 /// How a function's type parameters changed for its calls (`og`/`ng` as written, `<T: Bound>`). In Rust a call
 /// either lets every type parameter be inferred or names them all (`f::<T>(…)`), so: one removed that the arguments
 /// didn't determine was named by every call, and one added that neither the arguments nor the result determine must
-/// be named by every call - both break them. The rest (TypeScript's defaults to `unknown`) is to review.
+/// be named by every call - both break them. In TypeScript a call naming the type arguments (`f<A>(…)`) may leave out
+/// the ones with a default: one added with a default is a feature; the rest (an inferred one defaults to `unknown`) is
+/// to review.
 fn fn_generics_changes(og: &str, ng: &str, old_params: &str, new_params: &str, new_ret: &str, rust: bool) -> Vec<(&'static str, String)> {
-    let names = |g: &str| type_generics(&format!("f{g}")).unwrap_or_default().into_iter().map(|(n, _)| n).filter(|n| !n.starts_with('\'') && !n.is_empty()).collect::<Vec<_>>();
-    let (old, new) = (names(og), names(ng));
+    let params = |g: &str| type_generics(&format!("f{g}")).unwrap_or_default().into_iter().filter(|(n, _)| !n.starts_with('\'') && !n.is_empty()).collect::<Vec<_>>();
+    let (old, new) = (params(og), params(ng));
+    let named = |ps: &[(String, bool)], n: &str| ps.iter().any(|(p, _)| p == n);
     let uses = |s: &str, w: &str| replace_word(s, w, "\u{0}") != s;
+    // how a call names the type arguments, in the function's language
+    let call = if rust { "`f::<…>(…)`" } else { "`f<…>(…)`" };
     let mut out: Vec<(&'static str, String)> = Vec::new();
     if old.len() == new.len() {
         return vec![(REVIEW, "type parameters changed".into())];
     }
-    for o in old.iter().filter(|o| !new.contains(o)) {
+    for (o, _) in old.iter().filter(|(o, _)| !named(&new, o)) {
         if rust && !uses(old_params, o) {
-            out.push((BREAKING, format!("type parameter `{o}` removed: the arguments didn't determine it, so every call named it (`::<…>`)")));
+            out.push((BREAKING, format!("type parameter `{o}` removed: the arguments didn't determine it, so every call named it ({call})")));
         } else {
-            out.push((REVIEW, format!("type parameter `{o}` removed: calls naming the type parameters (`::<…>`) stop compiling")));
+            out.push((REVIEW, format!("type parameter `{o}` removed: calls naming the type arguments ({call}) stop compiling")));
         }
     }
-    for n in new.iter().filter(|n| !old.contains(n)) {
+    for (n, default) in new.iter().filter(|(n, _)| !named(&old, n)) {
         if rust && !uses(new_params, n) && !uses(new_ret, n) {
-            out.push((BREAKING, format!("type parameter `{n}` added that the arguments don't determine: every call must name it (`::<…>`)")));
+            out.push((BREAKING, format!("type parameter `{n}` added that the arguments don't determine: every call must name it ({call})")));
+        } else if !rust && *default {
+            out.push((FEATURE, format!("type parameter `{n}` added, with a default: calls naming the type arguments ({call}) still compile")));
         } else {
-            out.push((REVIEW, format!("type parameter `{n}` added: calls naming the type parameters (`::<…>`) must name it too")));
+            out.push((REVIEW, format!("type parameter `{n}` added: calls naming the type arguments ({call}) must name it too")));
         }
     }
     if out.is_empty() {
