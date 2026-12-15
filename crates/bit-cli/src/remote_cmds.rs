@@ -3898,7 +3898,7 @@ mod test_failure_tests {
     #[test]
     fn a_failed_group_says_what_failed() {
         let case = |status: &str| CaseResult { name: "t".into(), status: status.into(), duration: 0.0, failure: None };
-        let file = |error: Option<&str>, tests: Vec<CaseResult>| FileResult { path: "/ws/a.spec.ts".into(), start: None, error: error.map(str::to_string), tests };
+        let file = |error: Option<&str>, tests: Vec<CaseResult>| FileResult { path: "/ws/a.spec.ts".into(), start: None, error: error.map(str::to_string), tests, unreported: false };
         assert_eq!(failure_detail(&[file(None, vec![case("passed"), case("failed"), case("failed")])]), "2 failed tests");
         assert_eq!(failure_detail(&[file(Some("Cannot find module"), vec![])]), "1 spec file couldn't run: no tests ran");
         assert_eq!(failure_detail(&[file(None, vec![case("failed")]), file(Some("x"), vec![])]), "1 failed test, 1 spec file couldn't run");

@@ -294,7 +294,7 @@ fn write_unreported(group: &Group, results: &Path, code: i32, ws_root: &Path) {
         .components
         .iter()
         .flat_map(|c| &c.specs)
-        .map(|s| serde_json::json!({ "path": ws_root.join(s).to_string_lossy(), "error": why, "tests": [] }))
+        .map(|s| serde_json::json!({ "path": ws_root.join(s).to_string_lossy(), "error": why, "tests": [], "unreported": true }))
         .collect();
     let _ = std::fs::write(results, Value::Array(files).to_string());
 }
@@ -464,6 +464,10 @@ pub struct FileResult {
     /// the file couldn't run (a syntax error, a suite without tests)
     pub error: Option<String>,
     pub tests: Vec<CaseResult>,
+    /// written by bitx for a run that failed before the tester reported anything (see `write_unreported`): its error
+    /// is the run's, not the file's - the tester's output says more
+    #[serde(default)]
+    pub unreported: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -844,7 +848,7 @@ mod tests {
         write_unreported(&group, &results, 1, &dir);
         let read: Vec<FileResult> = serde_json::from_slice(&std::fs::read(&results).unwrap()).unwrap();
         assert_eq!(read.len(), 3);
-        assert!(read.iter().all(|f| f.tests.is_empty() && f.error.as_deref().is_some_and(|e| e.ends_with("Requires Babel \"^7.22.0\", but was loaded with \"7.20.2\""))), "{read:?}");
+        assert!(read.iter().all(|f| f.unreported && f.tests.is_empty() && f.error.as_deref().is_some_and(|e| e.ends_with("Requires Babel \"^7.22.0\", but was loaded with \"7.20.2\""))), "{read:?}");
         let xml = junit_xml(std::slice::from_ref(&group), &read, &dir);
         assert!(xml.contains("<testsuite name=\"acme.ui/a\" tests=\"2\" failures=\"0\" errors=\"2\" skipped=\"0\">"), "{xml}");
         assert!(xml.contains("<testsuite name=\"acme.ui/b\" tests=\"1\" failures=\"0\" errors=\"1\" skipped=\"0\">"), "{xml}");

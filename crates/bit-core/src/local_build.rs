@@ -393,11 +393,15 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                             errs.push(format!("{rel}: {} - {}", t.name, t.failure.as_deref().and_then(|x| x.lines().next()).unwrap_or("failed")));
                         }
                     }
-                    // a runner without per-file results: its exit code speaks for the whole group, its output says why
-                    if errs.is_empty() && !passed && mine.is_empty() {
-                        errs.push(format!("{}: tests failed", g.label));
-                        let tail: Vec<&str> = output.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
-                        errs.extend(tail.into_iter().map(String::from));
+                    // a runner without per-file results: its exit code speaks for the whole group, its output says why;
+                    // so does a run that failed before it reported any file (its files' errors are bitx's, the run's
+                    // message at best - none for a Vitest crash, a signal, an out-of-memory kill): the output's tail too
+                    let unreported = !mine.is_empty() && mine.iter().all(|f| f.unreported);
+                    if !passed && ((errs.is_empty() && mine.is_empty()) || unreported) {
+                        if errs.is_empty() {
+                            errs.push(format!("{}: tests failed", g.label));
+                        }
+                        errs.extend(output_tail(&output));
                     }
                     if !errs.is_empty() {
                         errors.insert(c.id.clone(), errs);
@@ -1359,9 +1363,27 @@ fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The last lines of a tester's output (what a failure that reported no file shows with it).
+fn output_tail(output: &str) -> Vec<String> {
+    const TAIL: usize = 30;
+    let lines: Vec<&str> = output.lines().collect();
+    lines[lines.len().saturating_sub(TAIL)..].iter().map(|l| l.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed run's output tail: its last 30 lines, all of a shorter one.
+    #[test]
+    fn a_failed_runs_output_tail_is_its_last_lines() {
+        let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let tail = output_tail(&long);
+        assert_eq!(tail.len(), 30);
+        assert_eq!((tail[0].as_str(), tail[29].as_str()), ("line 21", "line 50"));
+        assert_eq!(output_tail("Killed: 9\n"), vec!["Killed: 9".to_string()]);
+        assert!(output_tail("").is_empty());
+    }
 
     #[test]
     fn tarballs_are_deterministic() {
