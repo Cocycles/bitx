@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
+  that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
+  workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
+  legacy's per-component install does. Before, every dependency got the root's version and the component's preview
+  failed on a file only the old version ships.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
