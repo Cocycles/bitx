@@ -273,6 +273,40 @@ fn an_unreachable_bit_registry_is_reported_as_the_default() {
     assert!(r.out.contains("\"installFromBitDevRegistry\": false"), "{}", r.out);
 }
 
+/// bit.cloud's registry answers HTTP 400 for the tarball of a private package the token can't read, and 404 for its
+/// metadata: bit.lock's version of it is left out of the install and listed, as a version the registry doesn't have
+/// (a 404) is, and the rest installs. A 400 for a package whose metadata bit.cloud serves is no such answer: the
+/// install fails, nothing changed.
+#[test]
+fn a_bit_registry_400_for_a_private_package_leaves_it_out() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    c.bit.publish(&h, &Package::new("@acme/design.private", "1.0.0"));
+    let r = c.install(&h, "install @acme/design.button@1.0.0 @acme/design.private@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    let lock = h.read("bit.lock");
+    assert!(lock.contains("@acme/design.private"), "{lock}");
+    // a fresh machine (no node_modules, an empty store), the token no longer reads the package
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    let private = Front::private(&c.bit.url, &c.npm_front.url, "design.private", true);
+    let store = h.root.join("fresh-store").display().to_string();
+    let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &private.url)]);
+    assert!(r.ok, "{}", r.out);
+    assert!(private.asked("design.private-1.0.0.tgz"), "the tarball wasn't asked for: {:?}", private.heads());
+    assert!(r.out.contains("@acme/design.private@1.0.0") && r.out.contains("HTTP 400"), "{}", r.out);
+    assert!(r.out.contains("couldn't resolve"), "{}", r.out);
+    assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
+    assert!(!h.path("node_modules/@acme/design.private").exists());
+
+    // bit.cloud serving the package's metadata but answering 400 for its tarball: not a private package - it fails
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    let odd = Front::private(&c.bit.url, &c.npm_front.url, "design.private", false);
+    let store = h.root.join("fresh-store-2").display().to_string();
+    let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &odd.url)]);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("HTTP 400"), "{}", r.out);
+}
+
 /// `bitx doctor` names Bit's registry as the default and that it gets the bit.cloud token (never the token itself).
 #[test]
 fn doctor_names_bit_registry_as_the_default() {
@@ -443,11 +477,22 @@ struct Front {
 struct Upstreams {
     first: Option<String>,
     on_404: Option<String>,
+    /// requests for a package whose path has this marker answered by the front itself, as bit.cloud's registry answers
+    /// for a private package the token can't read: HTTP 400 for its tarball, and 404 for its metadata (`true`) or
+    /// the metadata forwarded (`false`)
+    deny: Option<(String, bool)>,
 }
 
 impl Front {
     fn start(upstream: Option<&str>) -> Self {
         Self::start_with(upstream, None, 0)
+    }
+
+    /// bit.cloud's registry ([`Front::proxy`]) answering for the package whose path has `marker` as for a private
+    /// package the token can't read: HTTP 400 for its tarball, 404 for its metadata (`metadata_404`; else the metadata
+    /// is served).
+    fn private(registry: &str, npm: &str, marker: &str, metadata_404: bool) -> Self {
+        Self::start_full(Some(registry), Some(npm), 0, Some((marker.to_lowercase(), metadata_404)))
     }
 
     /// bit.cloud's registry: `registry`'s packages, the rest from `npm` (forwarded without the user's token).
@@ -461,6 +506,10 @@ impl Front {
     }
 
     fn start_with(upstream: Option<&str>, on_404: Option<&str>, fail_first: usize) -> Self {
+        Self::start_full(upstream, on_404, fail_first, None)
+    }
+
+    fn start_full(upstream: Option<&str>, on_404: Option<&str>, fail_first: usize, deny: Option<(String, bool)>) -> Self {
         let failures_left = Arc::new(std::sync::atomic::AtomicUsize::new(fail_first));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -469,7 +518,7 @@ impl Front {
             rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()))
         };
         let path = upstream.map(|u| split(u).1).unwrap_or_default();
-        let ups = Upstreams { first: upstream.map(|u| split(u).0), on_404: on_404.map(|u| split(u).0) };
+        let ups = Upstreams { first: upstream.map(|u| split(u).0), on_404: on_404.map(|u| split(u).0), deny };
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let recorded = seen.clone();
         std::thread::spawn(move || {
@@ -530,6 +579,15 @@ fn serve_client(mut client: TcpStream, ups: &Upstreams, seen: &Mutex<Vec<String>
             return;
         };
         let lines: Vec<&str> = head.split("\r\n").collect();
+        let request_line = lines.first().map(|l| l.to_lowercase()).unwrap_or_default();
+        if let Some((_, metadata_404)) = ups.deny.as_ref().filter(|(m, _)| request_line.contains(m.as_str())) {
+            let tarball = request_line.contains("/-/");
+            if tarball || *metadata_404 {
+                let status = if tarball { "400 Bad Request" } else { "404 Not Found" };
+                let _ = client.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes());
+                return;
+            }
+        }
         let Some(mut answer) = forward(upstream, &lines, &body) else { return };
         // (not the registry's: npm's, as bit.cloud's registry proxies it - without the user's token)
         if let Some(npm) = ups.on_404.as_deref().filter(|_| answer.starts_with(b"HTTP/1.1 404")) {
