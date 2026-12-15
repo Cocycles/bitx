@@ -15,7 +15,9 @@ const R: &str = "remote-scope";
 /// `@ci/maker`'s `make()` returns `@ci/shape`'s `Shape`; the component imports only `@ci/maker`, so its inferred
 /// `made` is named through `@ci/shape`. `@ci/maker` doesn't declare `@ci/shape`: it finds it at the top of
 /// node_modules, as the packages using Bit's own aspects find those (Bit links them there, they're left out of the
-/// packages' installs). Through the workspace's install, that top is outside the build root: not portable.
+/// packages' installs). The component depends on `@ci/shape` (its policy), so the build root has it at its top, as
+/// legacy's capsules root has the components' dependencies. Through the workspace's install, that top is outside the
+/// build root: not portable.
 fn workspace_with_a_transitive_type() -> Helper {
     let h = Helper::new_with_scope(R);
     let reg = h.npm_registry(&["@ci"]);
@@ -36,6 +38,8 @@ fn workspace_with_a_transitive_type() -> Helper {
     h.write("comp1/index.ts", "import { make } from '@ci/maker';\n\nexport const made = make();\n");
     h.bit("add comp1");
     h.bit("install @ci/maker @ci/shape");
+    h.bit("deps set comp1 @ci/shape@1.0.0");
+    h.bit("install");
     h
 }
 
@@ -150,6 +154,42 @@ fn build_warns_about_an_env_bit_cannot_load() {
     h.bit("install");
     let out = h.run("build --dir build");
     assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
+}
+
+/// A package the workspace's root holds at another version than the components declare - here a deprecated, empty
+/// stub of an `@types` package the workspace's policy pins at the root, while the env gives its components the real
+/// one - is at the components' version in the build root, as legacy's isolator installs its capsules root (the
+/// components' dependencies and the workspace's peers, not the workspace's own policy). The workspace's install keeps
+/// one version of an `@types` package (the pin), so the build root takes the env's from the registry. With the root's
+/// stub, every capsule's TypeScript compile took it as an implicit type library - comp2's too, which doesn't depend on
+/// it - and failed on TS2688 ("Cannot find type definition file").
+#[test]
+fn the_build_root_holds_the_envs_version_of_a_package_not_the_workspace_roots() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    reg.publish(&h, &Package::new("@types/ci-matchers", "5.9.5").manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "declare const ciMatchers: number;\n"));
+    reg.publish(&h, &Package::new("@types/ci-matchers", "6.0.0").manifest(json!({ "deprecated": "a stub: ci-matchers has its own types now" })).file("README.md", "stub\n"));
+    h.write("node-env/index.ts", NODE_ENV_INDEX);
+    h.write("node-env/node-env.extension.ts", NODE_ENV_EXT);
+    h.write("node-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "dev": [{ "name": "@types/ci-matchers", "version": "5.9.5", "hidden": true, "force": true }] } })).unwrap());
+    h.bit("add node-env");
+    set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
+    h.write("comp1/index.ts", "export const one = 1;\n");
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit(&format!("env set comp1 {R}/node-env"));
+    // the workspace's policy pins the stub at its root
+    h.bit("install @types/ci-matchers@6.0.0");
+    let version = |pj: std::path::PathBuf| serde_json::from_str::<Value>(&fs::read_to_string(&pj).unwrap_or_else(|e| panic!("{}: {e}", pj.display()))).unwrap()["version"].as_str().unwrap().to_string();
+    assert_eq!(version(h.path("node_modules/@types/ci-matchers/package.json")), "6.0.0");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("TS2688"), "{}", out.out);
+    let capsules = ["home/Library/Caches", "home/AppData/Local"].iter().map(|b| h.root.join(b).join("bitx/capsules")).find(|d| d.is_dir()).expect("no capsules root");
+    // (the workspace's capsules root, not the preview bundle's dir beside it)
+    let root = fs::read_dir(&capsules).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().contains('.')).unwrap();
+    assert_eq!(version(root.join("node_modules/@types/ci-matchers/package.json")), "5.9.5");
 }
 
 /// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's
