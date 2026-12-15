@@ -12,7 +12,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   API (`typescript/sync`, the native compiler answering over stdio), as they do with TypeScript 5 and 6 in process.
   TypeScript 7 has no compiler API in the JS package, so its type changes were left to syntax, while the output said
   TypeScript had judged them ("0 verdicts"). TypeScript 7.0, which ships no API, is now said to be the reason: "the
-  workspace's TypeScript 7.0.2 has no compiler API".
+  workspace's TypeScript 7.0.2 has no compiler API". `bitx impact --repo` type-checks a consumer on TypeScript 7.1 the
+  same way, its uses that break reported on their lines; it couldn't check one before.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

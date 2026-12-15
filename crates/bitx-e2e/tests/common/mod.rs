@@ -641,16 +641,11 @@ pub fn strip_ansi(s: &str) -> String {
 
 /// The TypeScript package the TypeScript-path cases link into a workspace: `BITX_E2E_TYPESCRIPT` (a package
 /// directory), else the newest 5.x Bit's runtime installed under `$HOME/.bitx/runtime`, else under the user's own
-/// `~/.bitx/runtime` (when the tests run with another `HOME`) - a 5.x first (the compiler API the worker uses), then
-/// the newest other with `lib/typescript.js`. None when there's none: the case says SKIPPED
-/// ([`skipped_without_typescript`]).
+/// `~/.bitx/runtime` (when the tests run with another `HOME`) - a 5.x first, then the newest other with
+/// `lib/typescript.js`. `BITX_E2E_TYPESCRIPT` may be a TypeScript 7.1 on, which the workers use through its API. None
+/// when there's none: the case says SKIPPED ([`skipped_without_typescript`]).
 pub fn typescript_package() -> Option<PathBuf> {
-    find_typescript(false)
-}
-
-/// [`typescript_package`], a 5.x only (`BITX_E2E_TYPESCRIPT` too): for the cases written against its compiler API.
-pub fn typescript_5_package() -> Option<PathBuf> {
-    find_typescript(true)
+    find_typescript()
 }
 
 /// A version's numbers, compared as numbers (`5.10.1` after `5.9.3`): `typescript@5.10.1_x` → [5, 10, 1].
@@ -660,15 +655,12 @@ pub fn version_numbers(v: &str) -> Vec<u64> {
     v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
-fn find_typescript(only_five: bool) -> Option<PathBuf> {
+fn find_typescript() -> Option<PathBuf> {
     if let Some(ts) = std::env::var_os("BITX_E2E_TYPESCRIPT").map(PathBuf::from) {
-        let version = fs::read_to_string(ts.join("package.json")).ok().and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()).and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_default();
         // (a TypeScript 7.1 on has no lib/typescript.js: its API is `typescript/sync`, a tsc process bitx talks to)
         let native = ts.join("dist").join("api").join("sync").join("api.js").is_file();
         if !ts.join("lib").join("typescript.js").is_file() && !native {
             eprintln!("BITX_E2E_TYPESCRIPT={} has no lib/typescript.js nor TypeScript 7's API: looking under ~/.bitx/runtime", ts.display());
-        } else if only_five && !version.starts_with("5.") {
-            eprintln!("BITX_E2E_TYPESCRIPT={} is TypeScript {version}, not 5.x: looking under ~/.bitx/runtime", ts.display());
         } else {
             return Some(ts);
         }
@@ -691,7 +683,7 @@ fn find_typescript(only_five: bool) -> Option<PathBuf> {
         }
         five.sort();
         other.sort();
-        if let Some((_, ts)) = five.pop().or_else(|| if only_five { None } else { other.pop() }) {
+        if let Some((_, ts)) = five.pop().or_else(|| other.pop()) {
             return Some(ts);
         }
     }

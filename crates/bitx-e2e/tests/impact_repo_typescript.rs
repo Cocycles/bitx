@@ -23,10 +23,10 @@ fn git(h: &Helper, args: &[&str]) {
     assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
-/// A TypeScript package to link into a case's workspace: a 5.x (the compiler API the worker uses) -
-/// `BITX_E2E_TYPESCRIPT`, else the newest Bit's runtime installs (under `~/.bitx/runtime`).
+/// A TypeScript package to link into a case's workspace: `BITX_E2E_TYPESCRIPT` (a 5.x or 6.x, or a 7.1 on through its
+/// API), else the newest Bit's runtime installs (under `~/.bitx/runtime`).
 fn typescript() -> Option<PathBuf> {
-    common::typescript_5_package()
+    common::typescript_package()
 }
 
 /// (the newest TypeScript found is by version numbers: 5.10 after 5.9)
