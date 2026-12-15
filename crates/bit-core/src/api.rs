@@ -6872,6 +6872,11 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
             let internal_probe = c.probe && c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
             // (an export judged for the changed declaration its type names: its reason says which)
             let via = c.reason.as_deref().filter(|_| c.probe).and_then(|r| r.strip_prefix(DEPENDENT_PROBE_PREFIX)).map(|v| v.trim_end_matches('`').to_string());
+            // (one TypeScript couldn't judge either - types compared by identity: `type A<T> = X<T>`, its `T` each
+            // version's own - says nothing X's own change doesn't: left uncompared, it goes with the others)
+            if via.is_some() && verdict == REVIEW {
+                continue;
+            }
             apply_typescript_verdict(c, verdict, r["reason"].as_str());
             if let (Some(via), true) = (via, c.verdict != COMPATIBLE) {
                 c.reason = Some(format!("{DEPENDENT_LABEL}{via}`: {}", c.reason.clone().unwrap_or_default()));

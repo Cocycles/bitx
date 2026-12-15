@@ -6,6 +6,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `bitx impact` and `bitx api --diff` judge type changes with a workspace's TypeScript 7.1 or later, through its new
+  API (`typescript/sync`, the native compiler answering over stdio), as they do with TypeScript 5 and 6 in process.
+  TypeScript 7 has no compiler API in the JS package, so its type changes were left to syntax, while the output said
+  TypeScript had judged them ("0 verdicts"). TypeScript 7.0, which ships no API, is now said to be the reason: "the
+  workspace's TypeScript 7.0.2 has no compiler API". `bitx impact --repo` type-checks a consumer on TypeScript 7.1 the
+  same way, its uses that break reported on their lines; it couldn't check one before.
+
+### Fixed
+
+- A type parameter added with a default no longer leaves the types using it to review. A member now typed by the new
+  parameter, defaulting to the type it had (`context?: Ctx` → `context?: TContext`, `TContext = Ctx`), is compatible;
+  an unchanged export naming the changed type (`type Alias<R> = Client<R>`) that TypeScript can't judge is that type's
+  change, listed once, not a second line to review.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
