@@ -329,24 +329,6 @@ fn invalid_jest_config_build_shows_the_error() {
     assert!(out.contains("someUndefinedFunc is not defined"), "{out}");
 }
 
-/// An env whose Jest run fails before it reports any spec file (here its config throws): `--junit` writes each of its
-/// spec files as an error carrying why, and the summary counts it - a CI that reads the JUnit file sees the failure,
-/// as legacy's report has it, rather than a suite of 0 tests.
-#[test]
-fn invalid_jest_config_junit_reports_each_spec_file_as_an_error() {
-    let h = invalid_config_ws();
-    h.write("comp1/comp1.second.spec.ts", &passing("second", "should pass too"));
-    let out = h.run("test --junit junit.xml");
-    assert!(!out.ok, "{}", out.out);
-    let junit = h.read("junit.xml");
-    assert!(junit.contains("tests=\"2\"") && junit.contains("errors=\"2\""), "{junit}");
-    for spec in ["comp1.spec.ts", "comp1.second.spec.ts"] {
-        assert!(junit.contains(&format!("<testcase classname=\"{spec}\" name=\"{spec}\"")), "{junit}");
-    }
-    assert!(junit.contains("<error message=\"the tester failed before it ran this spec file: someUndefinedFunc is not defined"), "{junit}");
-    assert!(out.out.contains("2 spec files couldn't run: no tests ran"), "{}", out.out);
-}
-
 fn resolver_ws() -> Helper {
     custom_env_ws("custom-jest-resolve-env", "CustomJestResolveTesterEnv", "custom-jest-resolve-tester", false, true, RESOLVE_PKGS)
 }

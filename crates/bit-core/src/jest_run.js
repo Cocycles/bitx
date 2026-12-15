@@ -147,11 +147,5 @@ function writeLegacy(file, results, config, jestDir) {
 
 main().catch((err) => {
   process.stderr.write(`${(err && err.stack) || err}\n`);
-  // (why the run failed before it reported any spec file: bitx reports each of them as one that couldn't run, with it)
-  if (process.env.BITX_TEST_CRASH) {
-    try {
-      require('fs').writeFileSync(process.env.BITX_TEST_CRASH, String((err && err.message) || err));
-    } catch {}
-  }
   process.exit(1);
 });
