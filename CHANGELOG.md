@@ -8,22 +8,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- `bitx build`'s capsules root no longer takes the packages the workspace's own policy puts at the workspace's root.
-  It now holds what legacy's isolator installs there: the components' dependencies, each at the version most of them
-  want, and the workspace's peers. The workspace's install keeps one version of each `@types` package; where the
-  components' env declares another, the build root takes that version from the registry, as legacy's capsules get it
-  (offline, without it in bitx's store, the workspace's version as before). A deprecated, empty `@types` stub pinned
-  at the workspace's root was an implicit type library of every capsule's TypeScript compile, so components that
-  don't depend on it failed with TS2688 and the pipeline stopped before any env compiled.
-- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
-  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
-  runner's error, or its exit code, and the summary line counts them ("12 spec files couldn't run: no tests ran").
-  They used to be written as suites of 0 tests with no errors, so a CI reading the JUnit file saw no failure.
-- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
-  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
-  as not found, as a 404 for its tarball would be, and the rest installs. A 400 from another registry, or for a
-  package whose metadata bit.cloud serves, still fails the install. A package pinned to a host that can't be reached
-  is never replaced by or left out for the registry's answer, and integrity checks are unchanged.
+- `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
+  no longer takes the packages the workspace's own policy puts at the workspace's root. It now holds what legacy's
+  isolator installs there: the dependencies of the build's components (packages, and components outside the
+  workspace as their packages), each at the range legacy's dedupe gives it, and the workspace's peers. Where the
+  workspace's install keeps another version (one version of each `@types` package for the whole workspace), the
+  build takes a copy the workspace's store has, else the registry's package (offline, without it in bitx's store,
+  the workspace's version as before), and a capsule gets its own declared version where the root's doesn't allow it.
+  A deprecated, empty `@types` stub pinned at the workspace's root was an implicit type library of every capsule's
+  TypeScript compile, so components that don't depend on it failed with TS2688 and the pipeline stopped before any
+  env compiled.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
