@@ -6,7 +6,7 @@
 //! variables. `_names` are internal, as in TypeScript.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::api::ApiItem;
 
@@ -37,33 +37,7 @@ pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, Stri
         }
     }
     // (-I: isolated - the project's own modules can't shadow the standard library's; -B: no bytecode written)
-    let out = Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            problems.push((main_file.to_string(), format!("reading its API failed: {}", err.lines().last().unwrap_or("python exited with an error"))));
-            return Vec::new();
-        }
-        Err(e) => {
-            problems.push((main_file.to_string(), format!("running Python: {e}")));
-            return Vec::new();
-        }
-    };
-    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-        Ok(v) => v,
-        Err(e) => {
-            problems.push((main_file.to_string(), format!("reading its API: {e}")));
-            return Vec::new();
-        }
-    };
-    for p in v["problems"].as_array().into_iter().flatten() {
-        problems.push((p[0].as_str().unwrap_or(main_file).to_string(), p[1].as_str().unwrap_or("").to_string()));
-    }
-    serde_json::from_value(v["items"].clone()).unwrap_or_else(|e| {
-        problems.push((main_file.to_string(), format!("reading its API: {e}")));
-        Vec::new()
-    })
+    crate::api::run_reader(Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file), "Python", main_file, problems)
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ fn memo<T: serde::Serialize + serde::de::DeserializeOwned>(root: &Path, key: &st
 }
 
 /// Manifest files a package directory holds (one is enough to call it a package still there).
-const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "setup.py", "setup.cfg", "pom.xml", "build.gradle", "build.gradle.kts"];
+const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "setup.py", "setup.cfg", "pom.xml", "build.gradle", "build.gradle.kts", "go.mod"];
 
 /// Of bit.lock's `paths`, those not in the workspace: no directory, or only what git ignores is left in it (a
 /// node_modules a package manager or a CI cache leaves behind after `git rm -r`) - no manifest, and no file git

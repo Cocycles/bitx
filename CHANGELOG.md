@@ -6,6 +6,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- Go modules as components. A workspace that lists `go` in `teambit.workspace/workspace.languages` (`bitx init`
+  writes it in a new one) takes a `go.work`'s modules, or the root's module and those nested under it. `bitx status`
+  shows each with its kind (a `main` package is an app, one serving HTTP or using a server framework a service) and
+  its release's git tag (`libs/money/v1.2.0`) as its version; its dependents come from go.mod's `require`s, and an
+  import of a workspace module go.mod doesn't require is an `UndeclaredDependencies` issue. `bitx api` and `bitx tag`
+  read its public API with Go's own parser, so a tag bumps by what changed and moves the `require`s the `go.work` (or
+  a `replace`) resolves. `bitx install`, `compile`, `test` and `build` run the go command in each module. `bitx create
+  go-lib` / `go-app` write a module under the repository's module path and add it to the `go.work`. Bit settings go in
+  go.mod comments (`// bit.name = finance/money`, `// bit.kind`, `// bit.test = false`). See
+  [docs/languages.md](docs/languages.md).
+- `bitx api` lists structs (Rust's, Go's) under their own heading, not under re-exports.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

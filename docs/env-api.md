@@ -33,7 +33,7 @@ bitx builds it (to WebAssembly) and uses it; teammates, CI and Ripple use the sa
 and extended like any component.
 
 **Existing workspaces opt in.** Python and Java components are taken only where `workspace.jsonc` lists them
-(`"teambit.workspace/workspace": { "languages": ["python", "java"] }`, which `bitx init` writes): upgrading bitx never
+(`"teambit.workspace/workspace": { "languages": ["python", "java", "go"] }`, which `bitx init` writes): upgrading bitx never
 turns a folder with a stray pyproject.toml or pom.xml into a component.
 
 **Existing envs** (React, Node, TypeScript, custom) work exactly as today, in bitx and in legacy Bit.

@@ -1274,6 +1274,7 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
     let section = |kind: &str| match kind {
         "function" => "Functions",
         "class" => "Classes",
+        "struct" => "Structs",
         "variable" => "Constants & variables",
         "interface" => "Interfaces",
         "type" => "Types",

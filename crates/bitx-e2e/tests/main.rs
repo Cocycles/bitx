@@ -258,6 +258,7 @@ mod pnpm_default_hoisting_legacy;
 mod pnpm_lockfile;
 mod policies_order_legacy;
 mod polyglot_manifest;
+mod go_manifest;
 mod preview_files;
 mod publish_legacy;
 mod readme_env_legacy;

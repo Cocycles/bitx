@@ -287,7 +287,7 @@ fn init_enables_python_and_java_in_a_new_workspace() {
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && text.contains("acme.shop/acme-money"), "{text}");
     let ws = std::fs::read_to_string(dir.join("workspace.jsonc")).unwrap();
-    assert!(ws.contains("\"languages\": [") && ws.contains("\"python\"") && ws.contains("\"java\""), "{ws}");
+    assert!(ws.contains("\"languages\": [") && ws.contains("\"python\"") && ws.contains("\"java\"") && ws.contains("\"go\""), "{ws}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

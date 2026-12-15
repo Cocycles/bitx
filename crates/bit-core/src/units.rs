@@ -217,6 +217,36 @@ pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     info(None, "no signal".into())
 }
 
+/// A Go module's kind: a main package serving (a server framework, `ListenAndServe`) makes a service, a main package
+/// alone an app; importable packages a library.
+pub fn go_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
+    let info = |kind: Option<&'static str>, reason: String| KindInfo { kind, reason, manifest_type: "module" };
+    let m = crate::go::read_go_mod(dir).unwrap_or_default();
+    if let Some(k) = declared(m.bit("kind")) {
+        return info(Some(k), "declared in go.mod (// bit.kind)".into());
+    }
+    // (the module's files read once)
+    let files = crate::go::go_files(dir, false);
+    let signal = crate::go::kind_signal(&m, &files);
+    if let Some((k, why)) = signal.clone().filter(|(k, _)| *k == SERVICE) {
+        return info(Some(k), why);
+    }
+    let importable = m.module.as_deref().is_some_and(|module| !crate::go::packages(module, &files).is_empty());
+    if importable && importers > 0 {
+        return info(Some(LIBRARY), importers_reason(importers));
+    }
+    if let Some((k, why)) = signal {
+        return info(Some(k), why);
+    }
+    if let Some((k, folder)) = folder_kind(rel) {
+        return info(Some(k), format!("in {folder}"));
+    }
+    if importable {
+        return info(Some(LIBRARY), "a library module (importable packages)".into());
+    }
+    info(None, "no signal".into())
+}
+
 /// One unit of a manifest-mode workspace, as `bitx status` lists it.
 #[derive(Debug, Clone)]
 pub struct Unit {
@@ -333,7 +363,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     let api = crate::api::package_api_in(&id.to_string(), &dir, e.main_file(), &packages);
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
-                let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
+                let version = crate::workspace::manifest_version::current(&ws.root, e.root_dir(), e.version());
                 let custom_package = custom.get(&id).cloned();
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();
@@ -345,7 +375,8 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         let git = git.join().ok().flatten();
         let dirs: Vec<String> = units.iter().map(|u| u.path.clone()).collect();
         let mut git_dirty: HashSet<String> = HashSet::new();
-        for p in git.iter().flat_map(|g| g.1.iter()) {
+        // (the workspace's own files: a component at the root - a Go module, a Rust crate - isn't changed by them)
+        for p in git.iter().flat_map(|g| g.1.iter()).filter(|p| !crate::workspace::own_file(p)) {
             if let Some(d) = owner(p, &dirs) {
                 git_dirty.insert(d.clone());
             }

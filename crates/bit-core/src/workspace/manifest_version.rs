@@ -1,5 +1,5 @@
 //! A manifest-mode workspace's versions live in its manifests: the `version` of each package.json, Cargo.toml,
-//! pyproject.toml, pom.xml and Gradle build. `bitx tag` starts a package's first tag from it, and writes every tag back into it (and into the
+//! pyproject.toml, pom.xml and Gradle build (a Go module's, in its release's git tag). `bitx tag` starts a package's first tag from it, and writes every tag back into it (and into the
 //! version ranges other packages of the workspace have on it), the way `npm version` and changesets do.
 //! Formatting is kept: only the version strings change.
 
@@ -25,6 +25,24 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
         return pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
     }
     crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
+}
+
+/// The component's current version: its manifest's (`read`) - or, where that isn't in its manifest (a Go module's
+/// release tag, which a tag doesn't write), the newer of it and `locked`, the version bit.lock records.
+pub fn current(root: &Path, dir: &str, locked: &str) -> Option<String> {
+    let version = read(root, dir);
+    if crate::core_envs::for_dir(root, &root.join(dir)).is_none_or(|c| c.version_in_manifest()) {
+        return version;
+    }
+    match Semver::parse(locked) {
+        Some(l) if version.as_deref().and_then(Semver::parse).is_none_or(|m| l > m) => Some(l.to_string()),
+        _ => version,
+    }
+}
+
+/// `l` for a note: its first four, and how many more.
+fn listed(l: &[String]) -> String {
+    if l.len() > 4 { format!("{} +{} more", l[..4].join(", "), l.len() - 4) } else { l.join(", ") }
 }
 
 /// Cargo.toml `[package] version` (`version.workspace = true` read from the root's `[workspace.package]`)
@@ -122,14 +140,14 @@ pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> 
     // that's semver (Jenkins' `2.593-SNAPSHOT`): its tag started from nothing, and isn't written back
     let mut unread: Vec<String> = Vec::new();
     let mut not_semver: Vec<String> = Vec::new();
-    for (id, dir, _, _) in by_env.values().flatten() {
+    // (a version kept elsewhere - a Go module's git tag: its writer says when it has none)
+    for (id, dir, _, _) in by_env.iter().filter(|(t, _)| crate::core_envs::of(**t).version_in_manifest()).flat_map(|(_, l)| l) {
         match read(root, dir) {
             None => unread.push(id.to_string()),
             Some(v) if Semver::parse(&v).is_none() => not_semver.push(format!("{id} ({v})")),
             Some(_) => {}
         }
     }
-    let listed = |l: &[String]| if l.len() > 4 { format!("{} +{} more", l[..4].join(", "), l.len() - 4) } else { l.join(", ") };
     if !unread.is_empty() {
         out.notes.push(format!("no version in the manifest (a build plugin may set it): {} - versioned from 0.0.1, nothing written", listed(&unread)));
     }
@@ -386,6 +404,71 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
             }
             edits.set(&p, edited);
         }
+    }
+    Ok(())
+}
+
+/// Go modules: a module's version is its release's git tag (`libs/money/v1.2.0`), nothing in its go.mod to write.
+/// The requires other modules have on it move to the new version where they resolve in the repository - a replace
+/// pointing at its directory, or the workspace's go.work using both modules; one resolved from a release keeps it
+/// until the new one is tagged. A v2+ version needs the module path's `/vN` suffix: not rewritten, said so.
+pub(crate) fn go_write(w: VersionWrite) -> Result<()> {
+    let VersionWrite { root, tagged, dirs_all, edits, notes, .. } = w;
+    let norm = |d: &str| crate::core_envs::normalize(d);
+    let work: Option<Vec<String>> = crate::go::read_go_work(root).map(|w| w.uses.iter().map(|u| norm(u)).collect());
+    // module path → (new version, its directory)
+    let mut moved: HashMap<String, (Semver, String)> = HashMap::new();
+    let mut untagged: Vec<String> = Vec::new();
+    let mut majors: Vec<String> = Vec::new();
+    for (id, dir, v, _) in &tagged {
+        let Some(path) = crate::go::read_go_mod(&root.join(dir)).and_then(|m| m.module) else { continue };
+        if crate::go::module_version(&root.join(dir)).is_none() {
+            let prefix = crate::go::tag_prefix(&root.join(dir)).unwrap_or_default();
+            untagged.push(format!("{id} ({prefix}v{v})"));
+        }
+        if !crate::go::major_fits(crate::go::path_major(&path), v.major) {
+            majors.push(format!("{id} ({path} at v{v})"));
+            continue;
+        }
+        moved.insert(path, (v.clone(), norm(dir)));
+    }
+    if !untagged.is_empty() {
+        notes.push(format!("Go modules are versioned by their release's git tag, which none has yet: {} - tag the release to version them as Go does", listed(&untagged)));
+    }
+    if !majors.is_empty() {
+        notes.push(format!("a Go module at v2 or later needs its module path to end in its major version (/vN): {} - go.mod and the requires on it not changed", listed(&majors)));
+    }
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let mut waiting: Vec<String> = Vec::new();
+    for dir in dirs_all {
+        let p = root.join(dir).join(crate::go::GO_MOD);
+        let Some(src) = edits.load(&p) else { continue };
+        let m = crate::go::parse_go_mod(&src);
+        let mut changes: Vec<((usize, usize), String)> = Vec::new();
+        for r in &m.requires {
+            let Some((v, dep_dir)) = moved.get(&r.path) else { continue };
+            let new = format!("v{v}");
+            if r.version == new {
+                continue;
+            }
+            let local = m.replaces.iter().any(|x| x.from == r.path && x.local()) || work.as_ref().is_some_and(|u| u.contains(&norm(dir)) && u.contains(dep_dir));
+            if !local {
+                waiting.push(format!("{} ({})", r.path, norm(dir)));
+                continue;
+            }
+            changes.push((r.span, new));
+        }
+        changes.sort_by(|a, b| b.0 .0.cmp(&a.0 .0));
+        let mut edited = src.clone();
+        for ((s, e), new) in changes {
+            edited.replace_range(s..e, &new);
+        }
+        edits.set(&p, edited);
+    }
+    if !waiting.is_empty() {
+        notes.push(format!("go.mod requires resolved from a release not changed: {} - they move once the new version is tagged (go get)", listed(&waiting)));
     }
     Ok(())
 }

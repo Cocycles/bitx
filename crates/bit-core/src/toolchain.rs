@@ -1,8 +1,8 @@
 //! Components their language's own toolchain installs and builds - no env, no node_modules: Cargo crates, Python
-//! projects and Java modules. A component's toolchain is its manifest's: a `Cargo.toml` makes a crate; a
-//! `pyproject.toml` declaring a project (`[project]` or `[tool.poetry]`) makes a Python project and a `pom.xml` or
-//! Gradle build file a Java module - unless a `package.json` next to it makes the directory an npm package
-//! (discovery reads npm workspaces first, and agrees).
+//! projects, Java modules and Go modules. A component's toolchain is its manifest's: a `Cargo.toml` makes a crate; a
+//! `pyproject.toml` declaring a project (`[project]` or `[tool.poetry]`) makes a Python project, a `pom.xml` or Gradle
+//! build file a Java module and a `go.mod` a Go module - unless a `package.json` next to it makes the directory an npm
+//! package (discovery reads npm workspaces first, and agrees).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,11 +15,13 @@ pub enum Toolchain {
     Python,
     /// Maven or Gradle (Java, Kotlin)
     Java,
+    /// the go command (Go modules)
+    Go,
 }
 
 impl Toolchain {
     /// The toolchain of the component in `dir` of the workspace at `root`; None for an npm package (an env builds
-    /// it). Python and Java only where the workspace enables them (see `enabled`).
+    /// it). Python, Java and Go only where the workspace enables them (see `enabled`).
     pub fn of(root: &Path, dir: &Path) -> Option<Toolchain> {
         // a package folder with a package.json is an npm package, a Cargo.toml next to it (napi-rs) or not; the
         // workspace root keeps its root crate (a root package.json is often only the repo's tooling)
@@ -32,10 +34,10 @@ impl Toolchain {
         if dir.join("package.json").is_file() {
             return None;
         }
-        // (a workspace taking no Python or Java components - every one made before them - probes nothing more: this
-        // is asked for every component by most commands)
+        // (a workspace taking no Python, Java or Go components - every one made before them - probes nothing more:
+        // this is asked for every component by most commands)
         let langs = languages(root);
-        if langs.as_ref().is_some_and(|l| !l.iter().any(|x| x == "python" || x == "java")) {
+        if langs.as_ref().is_some_and(|l| !l.iter().any(|x| INIT_LANGUAGES.contains(&x.as_str()))) {
             return None;
         }
         Toolchain::of_dir(dir).filter(|t| langs.as_ref().is_none_or(|l| l.iter().any(|x| x == t.name())))
@@ -56,6 +58,9 @@ impl Toolchain {
         if crate::java::is_module(dir) {
             return Some(Toolchain::Java);
         }
+        if crate::go::is_module(dir) {
+            return Some(Toolchain::Go);
+        }
         None
     }
 
@@ -65,6 +70,7 @@ impl Toolchain {
             Toolchain::Cargo => "cargo",
             Toolchain::Python => "python",
             Toolchain::Java => "java",
+            Toolchain::Go => "go",
         }
     }
 
@@ -73,15 +79,17 @@ impl Toolchain {
             Toolchain::Cargo => "Cargo.toml",
             Toolchain::Python => "pyproject.toml",
             Toolchain::Java => "pom.xml",
+            Toolchain::Go => "go.mod",
         }
     }
 
-    /// The language's name in reports: `Rust`, `Python`, `Java`
+    /// The language's name in reports: `Rust`, `Python`, `Java`, `Go`
     pub fn language(self) -> &'static str {
         match self {
             Toolchain::Cargo => "Rust",
             Toolchain::Python => "Python",
             Toolchain::Java => "Java",
+            Toolchain::Go => "Go",
         }
     }
 
@@ -91,6 +99,7 @@ impl Toolchain {
             Toolchain::Cargo => "crate",
             Toolchain::Python => "project",
             Toolchain::Java => "module",
+            Toolchain::Go => "module",
         }
     }
 }
@@ -98,8 +107,8 @@ impl Toolchain {
 /// The languages a workspace takes components in, beyond npm packages and crates: `workspace.jsonc`'s
 /// `teambit.workspace/workspace.languages` (`bitx init` writes it). A workspace without the setting - one made before
 /// these languages, in either mode - gets none of them: upgrading bitx never turns a folder that happens to have a
-/// pyproject.toml or pom.xml into a component, or hands an existing component to another toolchain. A directory that
-/// isn't a workspace yet (`bitx init`, `bitx impact` without one) has them all.
+/// pyproject.toml, pom.xml or go.mod into a component, or hands an existing component to another toolchain. A
+/// directory that isn't a workspace yet (`bitx init`, `bitx impact` without one) has them all.
 pub fn languages(root: &Path) -> Option<Vec<String>> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, Option<Vec<String>>)>>> = std::sync::OnceLock::new();
     let file = root.join(crate::workspace::WORKSPACE_JSONC);
@@ -124,7 +133,7 @@ pub fn languages(root: &Path) -> Option<Vec<String>> {
 }
 
 /// The languages `bitx init` enables in a new workspace.
-pub const INIT_LANGUAGES: &[&str] = &["python", "java"];
+pub const INIT_LANGUAGES: &[&str] = &["python", "java", "go"];
 
 /// Whether the workspace at `root` takes `t`'s components (crates always: they were before these languages).
 pub fn enabled(root: &Path, t: Toolchain) -> bool {
@@ -161,17 +170,17 @@ pub enum Installed {
 
 /// Every manifest file that declares a component, whatever its language (watch re-reads the components when
 /// one changes).
-pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"];
+pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "go.mod", "go.work"];
 
 /// The manifest a repo's root has, for messages ("keeps your package.json"): package.json, else Cargo.toml,
-/// pyproject.toml, pom.xml, the Gradle build file.
+/// pyproject.toml, pom.xml, the Gradle build file, go.mod.
 pub fn root_manifest(root: &Path) -> &'static str {
-    ["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle.kts", "build.gradle"].into_iter().find(|m| root.join(m).is_file()).unwrap_or("package.json")
+    ["package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle.kts", "build.gradle", "go.mod"].into_iter().find(|m| root.join(m).is_file()).unwrap_or("package.json")
 }
 
 /// A directory with its own manifest is a package of its own (its files aren't its parent's).
 pub fn has_manifest(dir: &Path) -> bool {
-    dir.join("package.json").is_file() || dir.join("Cargo.toml").is_file() || crate::python::is_project(dir) || crate::java::is_module(dir)
+    dir.join("package.json").is_file() || dir.join("Cargo.toml").is_file() || crate::python::is_project(dir) || crate::java::is_module(dir) || crate::go::is_module(dir)
 }
 
 // ---- dependencies between components ---------------------------------------------------------------------------
@@ -284,12 +293,13 @@ fn graph(_root: &Path, components: &[(ComponentId, String)], facts: &[Facts]) ->
 }
 
 /// A test or test-support file of a component (`tests/…`, `test_x.py`, `x_test.py`, `conftest.py`, Maven/Gradle's
-/// `src/test/…`): what only its tests need.
+/// `src/test/…`, Go's `x_test.go` and `testdata/…`): what only its tests need.
 pub fn is_test_path(rel: &str) -> bool {
     let file = rel.rsplit('/').next().unwrap_or(rel);
-    rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "integration_tests" | "testFixtures"))
+    rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "integration_tests" | "testFixtures" | "testdata"))
         || file.starts_with("test_")
         || file.ends_with("_test.py")
+        || file.ends_with("_test.go")
         || file == "conftest.py"
 }
 

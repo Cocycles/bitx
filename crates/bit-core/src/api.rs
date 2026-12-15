@@ -4693,6 +4693,34 @@ fn soften_overload_removals(out: &mut [ApiChange], new: &[ApiItem], overload_red
 
 /// What changed from `old` to `new`: exports added, removed or with another signature, and for classes and
 /// interfaces, their public members (internal `_` members aren't API).
+/// Run an API reader written in the component's language (`what`: it, for the messages): its JSON output's items,
+/// and its problems - and its own failure - into `problems`, under `main_file` where it names no file.
+pub(crate) fn run_reader(cmd: &mut std::process::Command, what: &str, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+    let mut fail = |why: String| {
+        problems.push((main_file.to_string(), why));
+        Vec::new()
+    };
+    let out = match cmd.stdin(std::process::Stdio::null()).output() {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            return fail(format!("reading its API failed: {}", err.lines().last().unwrap_or(&format!("{what} exited with an error"))));
+        }
+        Err(e) => return fail(format!("running {what}: {e}")),
+    };
+    let v: Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("reading its API: {e}")),
+    };
+    for p in v["problems"].as_array().into_iter().flatten() {
+        problems.push((p[0].as_str().unwrap_or(main_file).to_string(), p[1].as_str().unwrap_or("").to_string()));
+    }
+    serde_json::from_value(v["items"].clone()).unwrap_or_else(|e| {
+        problems.push((main_file.to_string(), format!("reading its API: {e}")));
+        Vec::new()
+    })
+}
+
 pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
     let mut out = Vec::new();
     let change = |name: String, kind: &str, change: &str, before: Option<String>, after: Option<String>| ApiChange { name, kind: kind.to_string(), change: change.to_string(), before, after, verdict: String::new(), reason: None, probe: false };
