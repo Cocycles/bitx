@@ -253,13 +253,62 @@ pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Re
 /// per-file results there as JSON (an array of [`FileResult`]): Jest, Vitest, Mocha and an env's own tester (not a
 /// package's script, nor a core env's runner).
 pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool> {
+    if let Some(r) = results {
+        let _ = std::fs::remove_file(crash_file(r));
+    }
+    let status = run_tester(ws, group, results)?;
+    if let (Some(r), Some(code)) = (results, status) {
+        if code != 0 {
+            write_unreported(group, r, code, &ws.root);
+        }
+        let _ = std::fs::remove_file(crash_file(r));
+    }
+    Ok(status.is_none_or(|c| c == 0))
+}
+
+/// Where a tester's runner script writes why its run failed before it reported any spec file (its error's message):
+/// beside the results file.
+fn crash_file(results: &Path) -> PathBuf {
+    let mut name = results.as_os_str().to_owned();
+    name.push(".crash");
+    PathBuf::from(name)
+}
+
+/// A tester run that failed before it reported any spec file (no results written: the env's Jest config failing to
+/// load, a Babel version check, a crash): each of its spec files reported as one that couldn't run, with why - the
+/// runner's error when it said, else its exit code - as legacy's tester reports a run that threw (each file an error),
+/// so `--junit`'s report and the summary count them as failures rather than as files without tests.
+fn write_unreported(group: &Group, results: &Path, code: i32, ws_root: &Path) {
+    if !matches!(group.runner, Runner::Vitest { .. } | Runner::Jest { .. } | Runner::Mocha { .. } | Runner::EnvTester { .. }) {
+        return;
+    }
+    if std::fs::read(results).ok().and_then(|b| serde_json::from_slice::<Vec<FileResult>>(&b).ok()).is_some() {
+        return;
+    }
+    let said = std::fs::read_to_string(crash_file(results)).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let why = match said {
+        Some(m) => format!("the tester failed before it ran this spec file: {}", m.chars().take(4000).collect::<String>()),
+        None => format!("the tester exited with code {code} before it reported this spec file (its output is in the log)"),
+    };
+    let files: Vec<Value> = group
+        .components
+        .iter()
+        .flat_map(|c| &c.specs)
+        .map(|s| serde_json::json!({ "path": ws_root.join(s).to_string_lossy(), "error": why, "tests": [] }))
+        .collect();
+    let _ = std::fs::write(results, Value::Array(files).to_string());
+}
+
+/// [`run`]'s tester: its exit code (-1 when a signal ended it), None for a group nothing ran for (a tester bitx can't
+/// run) or whose runner says only whether it passed (a core env's).
+fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<Option<i32>> {
     crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
     // (only the env's testers need Node: a Python-only workspace may not have it)
     let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed ({BIT} test runs the env's tester with it)"));
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
             let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();
-            return crate::core_envs::of(*t).test(ws, &components);
+            return crate::core_envs::of(*t).test(ws, &components).map(|ok| Some(if ok { 0 } else { 1 }));
         }
         Runner::Vitest { bin, config } => {
             // Bit's VitestTester config (globals, jsdom, …) merged with the env's, like legacy
@@ -363,9 +412,9 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             legacy_json_env(ws, group, &mut cmd)?;
             exec(cmd.arg(&script).env("BITX_ENV_TESTER", job.to_string()).current_dir(&ws.root))?
         }
-        Runner::Unsupported(_) => return Ok(true),
+        Runner::Unsupported(_) => return Ok(None),
     };
-    Ok(status.success())
+    Ok(Some(status.code().unwrap_or(-1)))
 }
 
 thread_local! {
@@ -376,7 +425,7 @@ thread_local! {
 /// Where the tester writes its per spec file results ([`FileResult`]s), when asked for them.
 fn results_env(results: Option<&Path>, cmd: &mut Command) {
     if let Some(results) = results {
-        cmd.env("BITX_TEST_RESULTS", results);
+        cmd.env("BITX_TEST_RESULTS", results).env("BITX_TEST_CRASH", crash_file(results));
     }
 }
 
@@ -781,6 +830,43 @@ mod tests {
         assert_eq!(g("pytest").cant_run("no .venv"), "pytest can't run here: no .venv");
         assert_eq!(g("acme.ui/button · its test script").cant_run("x"), "acme.ui/button · its test script can't run here: x");
     }
+    /// A run that failed before it reported anything: each spec file an error with the runner's message (else its exit
+    /// code), in the JUnit report; a run that reported, or one that passed, is left as it reported.
+    #[test]
+    fn a_run_that_reported_nothing_has_each_spec_file_as_an_error() {
+        let dir = std::env::temp_dir().join(format!("bitx-unreported-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jest = Runner::Jest { jest: "jest".into(), config: "c.js".into(), snapshot_resolver: None };
+        let comp = |name: &str, specs: &[&str]| TestComponent { id: ComponentId::new("acme.ui", name), root_dir: name.into(), specs: specs.iter().map(|s| s.to_string()).collect() };
+        let group = Group { label: "acme.envs/react".into(), runner: jest, components: vec![comp("a", &["a/a.spec.tsx", "a/b.spec.tsx"]), comp("b", &["b/b.spec.tsx"])] };
+        let results = dir.join("results.json");
+        std::fs::write(crash_file(&results), "Requires Babel \"^7.22.0\", but was loaded with \"7.20.2\"\n").unwrap();
+        write_unreported(&group, &results, 1, &dir);
+        let read: Vec<FileResult> = serde_json::from_slice(&std::fs::read(&results).unwrap()).unwrap();
+        assert_eq!(read.len(), 3);
+        assert!(read.iter().all(|f| f.tests.is_empty() && f.error.as_deref().is_some_and(|e| e.ends_with("Requires Babel \"^7.22.0\", but was loaded with \"7.20.2\""))), "{read:?}");
+        let xml = junit_xml(std::slice::from_ref(&group), &read, &dir);
+        assert!(xml.contains("<testsuite name=\"acme.ui/a\" tests=\"2\" failures=\"0\" errors=\"2\" skipped=\"0\">"), "{xml}");
+        assert!(xml.contains("<testsuite name=\"acme.ui/b\" tests=\"1\" failures=\"0\" errors=\"1\" skipped=\"0\">"), "{xml}");
+        assert!(xml.contains("<testcase classname=\"b.spec.tsx\" name=\"b.spec.tsx\">"), "{xml}");
+        // without the runner's message: its exit code
+        let _ = std::fs::remove_file(&results);
+        let _ = std::fs::remove_file(crash_file(&results));
+        write_unreported(&group, &results, 134, &dir);
+        let read: Vec<FileResult> = serde_json::from_slice(&std::fs::read(&results).unwrap()).unwrap();
+        assert!(read[0].error.as_deref().unwrap().contains("exited with code 134"), "{read:?}");
+        // a run that reported keeps its results
+        std::fs::write(&results, "[]").unwrap();
+        write_unreported(&group, &results, 1, &dir);
+        assert_eq!(std::fs::read_to_string(&results).unwrap(), "[]");
+        // a package's own test script reports nothing per file: left alone
+        let script = Group { label: "acme.ui/a · its test script".into(), runner: Runner::Script("npm test".into()), components: vec![comp("a", &["a/a.spec.tsx"])] };
+        let _ = std::fs::remove_file(&results);
+        write_unreported(&script, &results, 1, &dir);
+        assert!(!results.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn commented_out_code_is_not_read() {
         let src = "// react.overrideJestConfig(require.resolve('./jest/jest.config')),\nconst u = 'http://x'; /* block\n overrideJestConfig( */ env.registerEnv(a);\n";
