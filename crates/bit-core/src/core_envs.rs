@@ -63,6 +63,16 @@ pub trait CoreEnv: Sync {
     fn declares_workspace(&self, root: &Path) -> bool;
     /// The version the component at `dir` declares.
     fn read_version(&self, root: &Path, dir: &Path) -> Option<String>;
+    /// Whether that version is in its manifest, for a tag to write (false: elsewhere - a Go module's release tag -
+    /// so after a tag the version bit.lock records is the newer one).
+    fn version_in_manifest(&self) -> bool {
+        true
+    }
+    /// The git tags marking its release at `version` its language names (`libs/money/v1.2.0`), besides the usual
+    /// ones (`v1.2.0`, `<package>@1.2.0`).
+    fn release_tags(&self, _dir: &Path, _version: &str) -> Vec<String> {
+        Vec::new()
+    }
     /// A tag's edits: its components' new versions, and the pins other components have on them.
     fn write_versions(&self, w: VersionWrite) -> anyhow::Result<()>;
     /// The names other components' manifests refer to the component at `dir` by.
@@ -633,6 +643,13 @@ impl CoreEnv for Go {
         // (a Go module's version is its release's git tag: `libs/money/v1.2.0`)
         crate::go::module_version(dir)
     }
+    fn version_in_manifest(&self) -> bool {
+        false
+    }
+    fn release_tags(&self, dir: &Path, version: &str) -> Vec<String> {
+        // (Go names a nested module's releases by its directory in the repository)
+        crate::go::tag_prefix(dir).filter(|p| !p.is_empty()).map(|p| format!("{p}v{version}")).into_iter().collect()
+    }
     fn write_versions(&self, w: VersionWrite) -> Result<()> {
         crate::workspace::manifest_version::go_write(w)
     }
@@ -659,7 +676,8 @@ impl CoreEnv for Go {
         Some(package_value("go", &crate::go::read_go_mod(dir)?.module?, Vec::new(), true))
     }
     fn provides(&self, dir: &Path) -> Vec<String> {
-        crate::go::packages(dir)
+        let Some(module) = crate::go::read_go_mod(dir).and_then(|m| m.module) else { return Vec::new() };
+        crate::go::packages(&module, &crate::go::go_files(dir, false))
     }
     fn imports(&self, dir: &Path) -> Vec<(String, String)> {
         crate::go::go_files(dir, true).into_iter().flat_map(|(rel, src)| crate::go::imported_paths(&src).into_iter().map(move |p| (rel.clone(), p))).collect()
@@ -694,13 +712,13 @@ impl CoreEnv for Go {
         Some(crate::go::TEST_PATTERNS)
     }
     fn tests_off(&self, dir: &Path) -> bool {
-        crate::go::bit_setting(dir, "test").as_deref() == Some("false")
+        crate::go::read_go_mod(dir).is_some_and(|m| m.bit("test") == Some("false"))
     }
     fn test_label(&self, _ws: &Workspace) -> String {
         "go test".into()
     }
-    fn test_ready(&self, _ws: &Workspace) -> Result<()> {
-        crate::platform::which("go").map(|_| ()).ok_or_else(|| anyhow::anyhow!("go isn't installed (install Go from https://go.dev/dl)"))
+    fn test_ready(&self, ws: &Workspace) -> Result<()> {
+        crate::go::go(&ws.root).map(|_| ())
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();

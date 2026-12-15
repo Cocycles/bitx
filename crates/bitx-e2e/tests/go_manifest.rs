@@ -93,6 +93,8 @@ fn an_existing_workspace_takes_no_go_modules_until_it_enables_them() {
     // (a module nested in the repository: no go.work needed)
     h.write("tools/cli/go.mod", "module example.com/tools/cli\n\ngo 1.22\n");
     h.write("tools/cli/main.go", "package main\n\nfunc main() {}\n");
+    // (found among git's files, committed or not)
+    git(&h, &["init", "-q"]);
     let v = h.status();
     assert!(v["units"].as_array().is_none_or(|u| u.is_empty()), "{v}");
     enable_go(&h);

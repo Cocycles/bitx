@@ -175,12 +175,11 @@ pub fn read_go_mod(dir: &Path) -> Option<GoMod> {
     Some(parse_go_mod(&std::fs::read_to_string(dir.join(GO_MOD)).ok()?))
 }
 
-/// A go.work: its `go` version, the module directories it `use`s (as written), its replaces.
+/// A go.work: its `go` version, the module directories it `use`s (as written).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GoWork {
     pub go: Option<String>,
     pub uses: Vec<String>,
-    pub replaces: Vec<Replace>,
 }
 
 pub fn parse_go_work(src: &str) -> GoWork {
@@ -189,7 +188,6 @@ pub fn parse_go_work(src: &str) -> GoWork {
         match d.verb.as_str() {
             "go" => w.go = d.args.first().map(|(_, a)| a.clone()),
             "use" => w.uses.extend(d.args.first().map(|(_, a)| a.clone())),
-            "replace" => w.replaces.extend(replace_of(&d.args)),
             _ => {}
         }
     }
@@ -217,7 +215,7 @@ pub fn ignored_dir(name: &str) -> bool {
 /// root's own module and every module nested in the repository (each with its own go.mod).
 pub fn declared_modules(root: &Path) -> Vec<String> {
     if let Some(w) = read_go_work(root) {
-        let mut out: Vec<String> = w.uses.iter().map(|u| crate::core_envs::normalize(u)).filter(|d| !d.starts_with("..") && is_module(&root.join(d))).collect();
+        let mut out: Vec<String> = w.uses.iter().map(|u| crate::core_envs::normalize(u)).filter(|d| is_module(&root.join(d))).collect();
         out.sort();
         out.dedup();
         return out;
@@ -230,17 +228,21 @@ pub fn declared_modules(root: &Path) -> Vec<String> {
     out
 }
 
-/// The modules under `root` (not `root` itself), workspace-relative, sorted.
-pub fn nested_modules(root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = ignore::WalkBuilder::new(root)
-        .hidden(true)
-        .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && ignored_dir(&e.file_name().to_string_lossy())))
-        .build()
-        .flatten()
-        .filter(|e| e.depth() > 1 && e.file_name() == GO_MOD && e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| e.path().parent()?.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+/// The modules under `root` (not `root` itself), workspace-relative, sorted: the go.mod files git has or would add,
+/// outside the directories the go command ignores. None outside git (a walk would read a whole home folder).
+fn nested_modules(root: &Path) -> Vec<String> {
+    let Ok(o) = Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*/go.mod"]).current_dir(root).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return Vec::new() };
+    if !o.status.success() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = String::from_utf8_lossy(&o.stdout)
+        .split('\0')
+        .filter_map(|f| f.strip_suffix("/go.mod"))
+        .filter(|d| !d.split('/').any(ignored_dir) && is_module(&root.join(d)))
+        .map(String::from)
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -260,10 +262,10 @@ pub fn path_major(path: &str) -> Option<u64> {
 
 /// The module's name for its id: its module path after the root module's (`github.com/acme/shop/libs/money` →
 /// `libs/money` in `github.com/acme/shop`), else its last element - without a major-version suffix either way.
-pub fn module_name(root: &Path, module: &str) -> String {
+pub fn module_name(root_module: Option<&str>, module: &str) -> String {
     let own = without_major(module);
-    if let Some(root_module) = read_go_mod(root).and_then(|m| m.module) {
-        let base = without_major(&root_module);
+    if let Some(root_module) = root_module {
+        let base = without_major(root_module);
         if let Some(rest) = own.strip_prefix(base).and_then(|r| r.strip_prefix('/')) {
             return rest.to_string();
         }
@@ -271,25 +273,35 @@ pub fn module_name(root: &Path, module: &str) -> String {
     own.rsplit('/').next().unwrap_or(own).to_string()
 }
 
-/// Bit's settings for a module (`bit.name`, `bit.scope`, `bit.kind`, `bit.test`): its go.mod's comments.
-pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
-    read_go_mod(dir)?.bit.into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
+impl GoMod {
+    /// A Bit setting (`bit.name`, `bit.scope`, `bit.kind`, `bit.test`): one of its comments.
+    pub fn bit(&self, key: &str) -> Option<&str> {
+        self.bit.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
+    }
 }
 
 /// The module's Go files (relative to it, with their content) outside the directories the go command ignores and the
 /// modules nested in it; `with_tests`: its `_test.go` files too.
 pub fn go_files(dir: &Path, with_tests: bool) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = ignore::WalkBuilder::new(dir)
+    go_paths(dir, with_tests)
+        .into_iter()
+        .filter_map(|rel| {
+            let src = std::fs::read_to_string(dir.join(&rel)).ok()?;
+            Some((rel, src))
+        })
+        .collect()
+}
+
+/// [`go_files`]' paths, unread.
+fn go_paths(dir: &Path, with_tests: bool) -> Vec<String> {
+    let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .hidden(true)
         .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && (ignored_dir(&e.file_name().to_string_lossy()) || e.path().join(GO_MOD).is_file())))
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "go"))
         .filter(|e| with_tests || !e.file_name().to_string_lossy().ends_with("_test.go"))
-        .filter_map(|e| {
-            let rel = e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
-            Some((rel, std::fs::read_to_string(e.path()).ok()?))
-        })
+        .filter_map(|e| Some(e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/")))
         .collect();
     out.sort();
     out
@@ -297,11 +309,10 @@ pub fn go_files(dir: &Path, with_tests: bool) -> Vec<(String, String)> {
 
 /// The module's entry file: a Go file of its root package (`<last element>.go`, `doc.go` first), else the shallowest
 /// one (a `cmd/x/main.go`); its go.mod when it has none.
-pub fn main_file(dir: &Path) -> String {
-    let files = go_files(dir, false);
-    let module = read_go_mod(dir).and_then(|m| m.module).unwrap_or_default();
-    let leaf = without_major(&module).rsplit('/').next().unwrap_or("").to_string();
-    let root_files: Vec<&String> = files.iter().map(|(r, _)| r).filter(|r| !r.contains('/')).collect();
+pub fn main_file(dir: &Path, module: &str) -> String {
+    let files = go_paths(dir, false);
+    let leaf = without_major(module).rsplit('/').next().unwrap_or("").to_string();
+    let root_files: Vec<&String> = files.iter().filter(|r| !r.contains('/')).collect();
     for preferred in [format!("{leaf}.go"), "doc.go".to_string(), "main.go".to_string()] {
         if let Some(f) = root_files.iter().find(|f| ***f == preferred) {
             return (*f).clone();
@@ -310,7 +321,7 @@ pub fn main_file(dir: &Path) -> String {
     if let Some(f) = root_files.first() {
         return (*f).clone();
     }
-    files.iter().map(|(r, _)| r).min_by_key(|r| (r.matches('/').count(), (*r).clone())).cloned().unwrap_or_else(|| GO_MOD.into())
+    files.iter().min_by_key(|r| (r.matches('/').count(), (*r).clone())).cloned().unwrap_or_else(|| GO_MOD.into())
 }
 
 /// Go source without its comments (strings, raw strings and runes kept).
@@ -424,21 +435,15 @@ fn last_quoted(s: &str) -> Option<String> {
     Some(body[start + 1..].to_string()).filter(|p| !p.is_empty())
 }
 
-/// The import paths of the module's packages (each directory with a non-test Go file outside `package main`): what
-/// other modules import of it.
-pub fn packages(dir: &Path) -> Vec<String> {
-    packages_in(dir, &go_files(dir, false))
-}
-
-/// [`packages`] of the module's non-test files, already read.
-pub fn packages_in(dir: &Path, files: &[(String, String)]) -> Vec<String> {
-    let Some(module) = read_go_mod(dir).and_then(|m| m.module) else { return Vec::new() };
+/// The import paths of the module `module`'s packages (each directory with a non-test Go file - of its `files` -
+/// outside `package main`): what other modules import of it.
+pub fn packages(module: &str, files: &[(String, String)]) -> Vec<String> {
     let mut out: Vec<String> = files
         .iter()
-        .filter(|(_, src)| package_clause(src).is_some_and(|p| p != "main"))
+        .filter(|(rel, src)| !rel.ends_with("_test.go") && package_clause(src).is_some_and(|p| p != "main"))
         .map(|(rel, _)| match rel.rsplit_once('/') {
             Some((d, _)) => format!("{module}/{d}"),
-            None => module.clone(),
+            None => module.to_string(),
         })
         .collect();
     out.sort();
@@ -447,8 +452,8 @@ pub fn packages_in(dir: &Path, files: &[(String, String)]) -> Vec<String> {
 }
 
 /// Whether the module has a `main` package (a command): at its root, or anywhere in it (`cmd/x`).
-pub fn has_main(dir: &Path) -> Option<String> {
-    main_dir(&go_files(dir, false))
+fn has_main(dir: &Path) -> bool {
+    main_dir(&go_files(dir, false)).is_some()
 }
 
 /// The directory of the first main package among a module's non-test files (`.` at its root).
@@ -462,16 +467,10 @@ pub const GO_SERVERS: &[&str] = &[
     "github.com/grpc-ecosystem/grpc-gateway", "github.com/julienschmidt/httprouter", "github.com/valyala/fasthttp", "github.com/beego/beego", "github.com/go-kratos/kratos",
 ];
 
-/// What makes the module a service or an app, if anything: (`service` | `app`, why). A server needs a main package
-/// to run in: a library depending on a framework (middleware) isn't one.
-pub fn kind_signal(dir: &Path) -> Option<(&'static str, String)> {
-    kind_signal_in(dir, &go_files(dir, false))
-}
-
-/// [`kind_signal`] of the module's non-test files, already read.
-pub fn kind_signal_in(dir: &Path, files: &[(String, String)]) -> Option<(&'static str, String)> {
+/// What makes the module (its go.mod, its non-test files) a service or an app, if anything: (`service` | `app`, why).
+/// A server needs a main package to run in: a library depending on a framework (middleware) isn't one.
+pub fn kind_signal(m: &GoMod, files: &[(String, String)]) -> Option<(&'static str, String)> {
     let main = main_dir(files)?;
-    let m = read_go_mod(dir).unwrap_or_default();
     if let Some(r) = m.requires.iter().filter(|r| !r.indirect).find(|r| GO_SERVERS.iter().any(|s| without_major(&r.path) == *s || r.path.starts_with(&format!("{s}/")))) {
         return Some((crate::units::SERVICE, format!("a main package, depends on {}", r.path)));
     }
@@ -484,31 +483,40 @@ pub fn kind_signal_in(dir: &Path, files: &[(String, String)]) -> Option<(&'stati
 
 // ---- versions --------------------------------------------------------------------------------------------------
 
-/// The repository's git tags, read once per repository and process: (its top-level directory, the tags).
-fn repo_tags(dir: &Path) -> Option<(PathBuf, std::sync::Arc<Vec<String>>)> {
-    type Cache = HashMap<PathBuf, (PathBuf, std::sync::Arc<Vec<String>>)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-    let key = crate::platform::Canonical::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
-        return Some(v.clone());
+/// The repository holding `dir`: its top-level directory (canonical), and `dir` relative to it.
+fn repo_of(dir: &Path) -> Option<(PathBuf, String)> {
+    let abs = crate::platform::Canonical::canonical(dir).ok()?;
+    let top = abs.ancestors().find(|d| d.join(".git").exists())?.to_path_buf();
+    let rel = abs.strip_prefix(&top).ok()?.to_string_lossy().replace('\\', "/");
+    Some((top, rel))
+}
+
+/// The git tags of the repository whose top-level directory is `top`, read once per repository and process.
+fn repo_tags(top: &Path) -> Option<std::sync::Arc<Vec<String>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<std::sync::Arc<Vec<String>>>>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap().get(top) {
+        return v.clone();
     }
-    let top = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-    let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-    let top = crate::platform::Canonical::canonical(top.as_path()).unwrap_or(top);
-    let tags = Command::new("git").arg("-C").arg(&top).args(["tag", "--list"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-    let tags: Vec<String> = String::from_utf8_lossy(&tags.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let v = (top, std::sync::Arc::new(tags));
-    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
-    Some(v)
+    let tags = Command::new("git").arg("-C").arg(top).args(["tag", "--list"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success());
+    let tags = tags.map(|o| std::sync::Arc::new(String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()));
+    cache.lock().unwrap().insert(top.to_path_buf(), tags.clone());
+    tags
 }
 
 /// The tag prefix of the module in `dir`: its directory in the repository, as Go names its releases (`libs/money/`;
 /// the repository's root module: none).
 pub fn tag_prefix(dir: &Path) -> Option<String> {
-    let (top, _) = repo_tags(dir)?;
-    let abs = crate::platform::Canonical::canonical(dir).ok()?;
-    let rel = abs.strip_prefix(&top).ok()?.to_string_lossy().replace('\\', "/");
+    let (_, rel) = repo_of(dir)?;
     Some(if rel.is_empty() { String::new() } else { format!("{rel}/") })
+}
+
+/// Whether version `major` is one a module path declaring `path_major` (its `/vN`) is released at: N, else v0 or v1.
+pub fn major_fits(path_major: Option<u64>, major: u64) -> bool {
+    match path_major {
+        Some(m) => major == m,
+        None => major < 2,
+    }
 }
 
 /// The newest release among `tags` for a module whose tags start with `prefix` (`libs/money/v1.2.0`): the highest
@@ -519,10 +527,7 @@ pub fn latest_tag(tags: &[String], prefix: &str, major: Option<u64>) -> Option<S
         .filter_map(|t| t.strip_prefix(prefix)?.strip_prefix('v'))
         .filter(|v| !v.contains('/'))
         .filter_map(crate::semver::Semver::parse)
-        .filter(|v| match major {
-            Some(m) => v.major == m,
-            None => v.major < 2,
-        })
+        .filter(|v| major_fits(major, v.major))
         .collect();
     let best = versions.iter().filter(|v| v.pre.is_empty()).max().or_else(|| versions.iter().max())?;
     Some(best.to_string())
@@ -531,8 +536,9 @@ pub fn latest_tag(tags: &[String], prefix: &str, major: Option<u64>) -> Option<S
 /// The version of the module in `dir`: its newest release tag in the repository. None before its first release.
 pub fn module_version(dir: &Path) -> Option<String> {
     let module = read_go_mod(dir)?.module?;
-    let (_, tags) = repo_tags(dir)?;
-    latest_tag(&tags, &tag_prefix(dir)?, path_major(&module))
+    let (top, rel) = repo_of(dir)?;
+    let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+    latest_tag(&repo_tags(&top)?, &prefix, path_major(&module))
 }
 
 /// The go command's version (`1.22.4`), once per process.
@@ -554,7 +560,7 @@ fn go_version_key(v: &str) -> Vec<u64> {
 
 // ---- the go command --------------------------------------------------------------------------------------------
 
-fn go(dir: &Path) -> Result<Command> {
+pub(crate) fn go(dir: &Path) -> Result<Command> {
     let program = crate::platform::which("go").context("go isn't installed (install Go from https://go.dev/dl)")?;
     let mut cmd = Command::new(program);
     cmd.current_dir(dir).stdin(Stdio::null());
@@ -615,19 +621,25 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
     for d in dirs {
         let mut cmd = go(&root.join(d))?;
         cmd.arg("build");
-        // (`-o <dir>/` fails a module with no main package: nothing would be written for it anyway)
-        if has_main(&root.join(d)).is_some() {
-            std::fs::create_dir_all(&scratch)?;
-            let mut o = scratch.to_string_lossy().to_string();
-            o.push(std::path::MAIN_SEPARATOR);
-            cmd.args(["-o", &o]);
-        }
+        binaries_to(&mut cmd, &root.join(d), &scratch)?;
         if !run_shown(cmd.arg("./..."), "go build")? {
             failed.push(d.clone());
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(failed)
+}
+
+/// `go build -o <bin>/`: the module's commands' binaries written into `bin` - when it has any (`-o <dir>/` fails a
+/// module with no main package: nothing would be written for it anyway).
+fn binaries_to(cmd: &mut Command, module: &Path, bin: &Path) -> Result<()> {
+    if has_main(module) {
+        std::fs::create_dir_all(bin)?;
+        let mut o = bin.to_string_lossy().to_string();
+        o.push(std::path::MAIN_SEPARATOR);
+        cmd.args(["-o", &o]);
+    }
+    Ok(())
 }
 
 /// Go's test files
@@ -654,14 +666,11 @@ fn closure(root: &Path, dir: &str) -> Vec<String> {
         if out.contains(&d) {
             continue;
         }
-        let m = read_go_mod(&root.join(&d)).unwrap_or_default();
-        for r in &m.requires {
-            if let Some(dep) = by_path.get(&r.path) {
-                todo.push(dep.clone());
+        for dep in crate::core_envs::CoreEnv::refs(&crate::core_envs::GO, root, &d) {
+            match dep.to {
+                crate::core_envs::Ref::Dir(x) => todo.push(x),
+                crate::core_envs::Ref::Name(n) => todo.extend(by_path.get(&n).cloned()),
             }
-        }
-        for r in m.replaces.iter().filter(|r| r.local()) {
-            todo.push(crate::core_envs::normalize(&format!("{d}/{}", r.to)));
         }
         out.push(d);
     }
@@ -685,14 +694,7 @@ pub fn build(root: &Path, dir: &str, out: &Path, name: &str) -> Result<bool> {
     std::fs::write(&work_file, work)?;
     let mut cmd = go(&root.join(dir))?;
     cmd.arg("build").env("GOWORK", &work_file);
-    // (`-o <dir>/` fails a module with no main package: nothing to write)
-    if has_main(&root.join(dir)).is_some() {
-        let bin = out.join(name);
-        std::fs::create_dir_all(&bin)?;
-        let mut o = bin.to_string_lossy().to_string();
-        o.push(std::path::MAIN_SEPARATOR);
-        cmd.args(["-o", &o]);
-    }
+    binaries_to(&mut cmd, &root.join(dir), &out.join(name))?;
     run_shown(cmd.arg("./..."), "go build")
 }
 
@@ -762,13 +764,17 @@ mod tests {
         w("libs/money/testdata/go.mod", "module fixture\n");
         w("vendor/x/go.mod", "module x\n");
         w("_old/go.mod", "module old\n");
+        // (outside git: only the root's own module - no walk)
+        assert_eq!(declared_modules(&d), vec!["."]);
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&d).status();
         assert_eq!(declared_modules(&d), vec![".", "libs/money"]);
-        assert_eq!(module_name(&d, "github.com/acme/shop/libs/money/v2"), "libs/money");
-        assert_eq!(module_name(&d, "example.com/tax"), "tax");
+        let root = Some("github.com/acme/shop");
+        assert_eq!(module_name(root, "github.com/acme/shop/libs/money/v2"), "libs/money");
+        assert_eq!(module_name(root, "example.com/tax"), "tax");
         let money = d.join("libs/money");
-        assert_eq!(main_file(&money), "money.go");
-        assert_eq!(packages(&money), vec!["github.com/acme/shop/libs/money/v2", "github.com/acme/shop/libs/money/v2/fx"]);
-        assert_eq!(has_main(&money).as_deref(), Some("libs/money/cmd/tool").map(|_| "cmd/tool"));
+        assert_eq!(main_file(&money, "github.com/acme/shop/libs/money/v2"), "money.go");
+        assert_eq!(packages("github.com/acme/shop/libs/money/v2", &go_files(&money, true)), vec!["github.com/acme/shop/libs/money/v2", "github.com/acme/shop/libs/money/v2/fx"]);
+        assert_eq!(main_dir(&go_files(&money, false)).as_deref(), Some("cmd/tool"));
         // the root module's files aren't the nested module's
         assert!(go_files(&d, true).is_empty());
         w("go.work", "go 1.22\n\nuse ./libs/money\n");

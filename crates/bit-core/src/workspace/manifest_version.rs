@@ -27,6 +27,24 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
     crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
 }
 
+/// The component's current version: its manifest's (`read`) - or, where that isn't in its manifest (a Go module's
+/// release tag, which a tag doesn't write), the newer of it and `locked`, the version bit.lock records.
+pub fn current(root: &Path, dir: &str, locked: &str) -> Option<String> {
+    let version = read(root, dir);
+    if crate::core_envs::for_dir(root, &root.join(dir)).is_none_or(|c| c.version_in_manifest()) {
+        return version;
+    }
+    match Semver::parse(locked) {
+        Some(l) if version.as_deref().and_then(Semver::parse).is_none_or(|m| l > m) => Some(l.to_string()),
+        _ => version,
+    }
+}
+
+/// `l` for a note: its first four, and how many more.
+fn listed(l: &[String]) -> String {
+    if l.len() > 4 { format!("{} +{} more", l[..4].join(", "), l.len() - 4) } else { l.join(", ") }
+}
+
 /// Cargo.toml `[package] version` (`version.workspace = true` read from the root's `[workspace.package]`)
 pub(crate) fn cargo_read(root: &Path, dir: &Path) -> Option<String> {
     let src = fs::read_to_string(dir.join("Cargo.toml")).ok()?;
@@ -122,15 +140,14 @@ pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> 
     // that's semver (Jenkins' `2.593-SNAPSHOT`): its tag started from nothing, and isn't written back
     let mut unread: Vec<String> = Vec::new();
     let mut not_semver: Vec<String> = Vec::new();
-    // (a Go module's version is a git tag, never a manifest's: its writer says when it has none)
-    for (id, dir, _, _) in by_env.iter().filter(|(t, _)| **t != crate::toolchain::Toolchain::Go).flat_map(|(_, l)| l) {
+    // (a version kept elsewhere - a Go module's git tag: its writer says when it has none)
+    for (id, dir, _, _) in by_env.iter().filter(|(t, _)| crate::core_envs::of(**t).version_in_manifest()).flat_map(|(_, l)| l) {
         match read(root, dir) {
             None => unread.push(id.to_string()),
             Some(v) if Semver::parse(&v).is_none() => not_semver.push(format!("{id} ({v})")),
             Some(_) => {}
         }
     }
-    let listed = |l: &[String]| if l.len() > 4 { format!("{} +{} more", l[..4].join(", "), l.len() - 4) } else { l.join(", ") };
     if !unread.is_empty() {
         out.notes.push(format!("no version in the manifest (a build plugin may set it): {} - versioned from 0.0.1, nothing written", listed(&unread)));
     }
@@ -409,17 +426,12 @@ pub(crate) fn go_write(w: VersionWrite) -> Result<()> {
             let prefix = crate::go::tag_prefix(&root.join(dir)).unwrap_or_default();
             untagged.push(format!("{id} ({prefix}v{v})"));
         }
-        let fits = match crate::go::path_major(&path) {
-            Some(m) => m == v.major,
-            None => v.major < 2,
-        };
-        if !fits {
+        if !crate::go::major_fits(crate::go::path_major(&path), v.major) {
             majors.push(format!("{id} ({path} at v{v})"));
             continue;
         }
         moved.insert(path, (v.clone(), norm(dir)));
     }
-    let listed = |l: &[String]| if l.len() > 4 { format!("{} +{} more", l[..4].join(", "), l.len() - 4) } else { l.join(", ") };
     if !untagged.is_empty() {
         notes.push(format!("Go modules are versioned by their release's git tag, which none has yet: {} - tag the release to version them as Go does", listed(&untagged)));
     }

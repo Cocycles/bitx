@@ -200,6 +200,12 @@ fn check_aspect_keys(config: &serde_json::Value) -> Result<()> {
 
 /// Why a command that needs a workspace can't run from `start`, and what to do - the same detection as `bitx --help`'s
 /// flows: a repository with packages gets `init` (and `impact`, which needs no init), anywhere else `init` or `clone`.
+/// A file (workspace-relative) of the workspace itself, not of a component at its root: its config, its lock, its
+/// local scope, the agent config `bitx init` writes.
+pub fn own_file(rel: &str) -> bool {
+    matches!(rel, "workspace.jsonc" | "bit.lock" | ".bitmap" | ".mcp.json") || rel.starts_with(".bit/")
+}
+
 pub fn not_a_workspace(start: &Path) -> String {
     match Workspace::unmanaged_root(start) {
         Some(root) => {

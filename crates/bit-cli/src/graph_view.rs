@@ -277,7 +277,7 @@ fn model(ws: &Workspace, include_dependencies: bool) -> Result<Model> {
                 // a manifest workspace's units have a kind (status's); a Bit workspace's are components
                 let (kind, version) = if manifest {
                     let k = bit_core::units::detect_kind(&ws.root.join(e.root_dir()), e.root_dir(), users.get(key.as_str()).copied().unwrap_or(0));
-                    (k.label().to_string(), bit_core::workspace::manifest_version::read(&ws.root, e.root_dir()))
+                    (k.label().to_string(), bit_core::workspace::manifest_version::current(&ws.root, e.root_dir(), e.version()))
                 } else {
                     ("component".to_string(), None)
                 };

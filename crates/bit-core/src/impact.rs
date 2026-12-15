@@ -434,8 +434,7 @@ pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentI
             .filter(|e| !e.is_workspace_root())
             .filter(|e| e.is_package_root() || f.starts_with(&format!("{}/", e.root_dir())))
             .max_by_key(|e| if e.is_package_root() { 0 } else { e.root_dir().len() });
-        let workspace_file = matches!(f.as_str(), "workspace.jsonc" | "bit.lock" | ".bitmap" | ".mcp.json");
-        if let Some(e) = owner.filter(|e| !(e.is_package_root() && workspace_file)) {
+        if let Some(e) = owner.filter(|e| !(e.is_package_root() && crate::workspace::own_file(f))) {
             seed_set.insert(e.id());
         }
     }
@@ -748,9 +747,8 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
     if let Some(l) = &leaf {
         candidates.push(format!("{l}@{version}"));
     }
-    // (Go names a nested module's releases by its directory in the repository)
-    if let Some(p) = crate::go::tag_prefix(&ws.root.join(dir)).filter(|p| !p.is_empty() && crate::go::is_module(&ws.root.join(dir))) {
-        candidates.push(format!("{p}v{version}"));
+    if let Some(env) = crate::core_envs::for_dir(&ws.root, &ws.root.join(dir)) {
+        candidates.extend(env.release_tags(&ws.root.join(dir), version));
     }
     candidates.push(format!("v{version}"));
     candidates.push(version.to_string());

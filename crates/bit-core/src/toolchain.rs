@@ -37,7 +37,7 @@ impl Toolchain {
         // (a workspace taking no Python, Java or Go components - every one made before them - probes nothing more:
         // this is asked for every component by most commands)
         let langs = languages(root);
-        if langs.as_ref().is_some_and(|l| !l.iter().any(|x| x == "python" || x == "java" || x == "go")) {
+        if langs.as_ref().is_some_and(|l| !l.iter().any(|x| INIT_LANGUAGES.contains(&x.as_str()))) {
             return None;
         }
         Toolchain::of_dir(dir).filter(|t| langs.as_ref().is_none_or(|l| l.iter().any(|x| x == t.name())))

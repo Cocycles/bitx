@@ -134,34 +134,20 @@ func funcSig(name string, tparams *ast.FieldList, ft *ast.FuncType) string {
 	return name + typeParams(tparams) + "(" + params(ft.Params) + ")" + results(ft.Results)
 }
 
-// receiverType is a method's receiver's type name: `*Pair[K, V]` → `Pair`.
-func receiverType(e ast.Expr) string {
+// typeName is the name of a receiver's or an embedded field's type: its last identifier (`*Pair[K, V]` → `Pair`,
+// `*io.Reader` → `Reader`).
+func typeName(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.StarExpr:
-		return receiverType(t.X)
+		return typeName(t.X)
 	case *ast.ParenExpr:
-		return receiverType(t.X)
+		return typeName(t.X)
 	case *ast.IndexExpr:
-		return receiverType(t.X)
+		return typeName(t.X)
 	case *ast.IndexListExpr:
-		return receiverType(t.X)
-	case *ast.Ident:
-		return t.Name
-	}
-	return ""
-}
-
-// embeddedName is an embedded field's name: its type's last identifier (`*io.Reader` → `Reader`).
-func embeddedName(e ast.Expr) string {
-	switch t := e.(type) {
-	case *ast.StarExpr:
-		return embeddedName(t.X)
+		return typeName(t.X)
 	case *ast.SelectorExpr:
 		return t.Sel.Name
-	case *ast.IndexExpr:
-		return embeddedName(t.X)
-	case *ast.IndexListExpr:
-		return embeddedName(t.X)
 	case *ast.Ident:
 		return t.Name
 	}
@@ -207,11 +193,14 @@ func literalType(e ast.Expr) string {
 }
 
 type pkgAPI struct {
-	prefix  string
 	items   []*item
 	byName  map[string]*item
 	methods map[string][]member
-	files   map[string]string
+}
+
+// newItem is an API item whose summary is its signature.
+func newItem(name, kind, sig, file string) *item {
+	return &item{Name: name, Kind: kind, Signature: sig, File: file, Summary: sig}
 }
 
 func (p *pkgAPI) add(it *item) {
@@ -222,8 +211,8 @@ func (p *pkgAPI) add(it *item) {
 	p.items = append(p.items, it)
 }
 
-func readPackage(dir, prefix string, files []string) *pkgAPI {
-	p := &pkgAPI{prefix: prefix, byName: map[string]*item{}, methods: map[string][]member{}, files: map[string]string{}}
+func readPackage(prefix string, files []string) *pkgAPI {
+	p := &pkgAPI{byName: map[string]*item{}, methods: map[string][]member{}}
 	fset := token.NewFileSet()
 	seenMethod := map[string]bool{}
 	for _, f := range files {
@@ -248,10 +237,10 @@ func readPackage(dir, prefix string, files []string) *pkgAPI {
 				}
 				if decl.Recv == nil || len(decl.Recv.List) == 0 {
 					sig := funcSig(decl.Name.Name, decl.Type.TypeParams, decl.Type)
-					p.add(&item{Name: decl.Name.Name, Kind: "function", Signature: sig, File: r, Summary: sig})
+					p.add(newItem(decl.Name.Name, "function", sig, r))
 					continue
 				}
-				recv := receiverType(decl.Recv.List[0].Type)
+				recv := typeName(decl.Recv.List[0].Type)
 				if !ast.IsExported(recv) || seenMethod[recv+"."+decl.Name.Name] {
 					continue
 				}
@@ -290,23 +279,19 @@ func readPackage(dir, prefix string, files []string) *pkgAPI {
 							if t != "" {
 								sig += ": " + t
 							}
-							p.add(&item{Name: n.Name, Kind: "variable", Signature: sig, File: r, Summary: sig})
+							p.add(newItem(n.Name, "variable", sig, r))
 						}
 					}
 				}
 			}
 		}
 	}
-	// methods onto their types
+	// methods onto their types; the names in the module
 	for _, it := range p.items {
 		ms := p.methods[it.Name]
 		sort.SliceStable(ms, func(a, b int) bool { return ms[a].Name < ms[b].Name })
 		it.Members = append(it.Members, ms...)
-	}
-	for _, it := range p.items {
-		if prefix != "" {
-			it.Name = prefix + it.Name
-		}
+		it.Name = prefix + it.Name
 	}
 	return p
 }
@@ -316,15 +301,15 @@ func typeItem(spec *ast.TypeSpec, file string) *item {
 	tp := typeParams(spec.TypeParams)
 	if spec.Assign.IsValid() {
 		sig := "type " + name + tp + " = " + expr(spec.Type)
-		return &item{Name: name, Kind: "type", Signature: sig, File: file, Summary: sig}
+		return newItem(name, "type", sig, file)
 	}
 	switch t := spec.Type.(type) {
 	case *ast.StructType:
 		sig := "type " + name + tp + " struct"
-		it := &item{Name: name, Kind: "struct", Signature: sig, File: file, Summary: sig}
+		it := newItem(name, "struct", sig, file)
 		for _, f := range t.Fields.List {
 			if len(f.Names) == 0 {
-				n := embeddedName(f.Type)
+				n := typeName(f.Type)
 				if ast.IsExported(n) {
 					it.Members = append(it.Members, member{Name: n, Kind: "property", Signature: n + ": " + expr(f.Type) + " (embedded)"})
 				}
@@ -367,15 +352,17 @@ func typeItem(spec *ast.TypeSpec, file string) *item {
 		}
 		if constraint {
 			sig := "type " + name + tp + " " + expr(spec.Type)
-			return &item{Name: name, Kind: "type", Signature: sig, File: file, Summary: sig}
+			return newItem(name, "type", sig, file)
 		}
 		sig := "type " + name + tp + " interface"
 		// any type outside the package can implement it - unless it has an unexported method only the package's own
 		// types can have
-		return &item{Name: name, Kind: "interface", Signature: sig, File: file, Summary: sig, Members: ms, ConsumerImplemented: !sealed, Implemented: sealed}
+		it := newItem(name, "interface", sig, file)
+		it.Members, it.ConsumerImplemented, it.Implemented = ms, !sealed, sealed
+		return it
 	default:
 		sig := "type " + name + tp + " " + expr(spec.Type)
-		return &item{Name: name, Kind: "type", Signature: sig, File: file, Summary: sig}
+		return newItem(name, "type", sig, file)
 	}
 }
 
@@ -416,7 +403,7 @@ func main() {
 		if r := rel(d); r != "." {
 			prefix = r + "/"
 		}
-		if p := readPackage(d, prefix, files); p != nil {
+		if p := readPackage(prefix, files); p != nil {
 			items = append(items, p.items...)
 		}
 	}

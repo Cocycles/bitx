@@ -197,13 +197,7 @@ fn core_templates(aspect: Option<&str>) -> Vec<TemplateInfo> {
         .iter()
         .map(|t| {
             let env = crate::core_envs::env_id(t.toolchain);
-            let title = match t.toolchain {
-                crate::toolchain::Toolchain::Python => "Python",
-                crate::toolchain::Toolchain::Cargo => "Rust",
-                crate::toolchain::Toolchain::Java => "Java",
-                crate::toolchain::Toolchain::Go => "Go",
-            };
-            TemplateInfo { aspect_id: env.clone(), title: Some(title.into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env), install_missing_dependencies: None }
+            TemplateInfo { aspect_id: env.clone(), title: Some(t.toolchain.language().into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env), install_missing_dependencies: None }
         })
         .filter(|t| aspect.is_none_or(|a| t.aspect_id == a))
         .collect()

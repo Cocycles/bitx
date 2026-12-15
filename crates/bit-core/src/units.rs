@@ -221,16 +221,17 @@ pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
 /// alone an app; importable packages a library.
 pub fn go_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     let info = |kind: Option<&'static str>, reason: String| KindInfo { kind, reason, manifest_type: "module" };
-    if let Some(k) = declared(crate::go::bit_setting(dir, "kind").as_deref()) {
+    let m = crate::go::read_go_mod(dir).unwrap_or_default();
+    if let Some(k) = declared(m.bit("kind")) {
         return info(Some(k), "declared in go.mod (// bit.kind)".into());
     }
     // (the module's files read once)
     let files = crate::go::go_files(dir, false);
-    let signal = crate::go::kind_signal_in(dir, &files);
+    let signal = crate::go::kind_signal(&m, &files);
     if let Some((k, why)) = signal.clone().filter(|(k, _)| *k == SERVICE) {
         return info(Some(k), why);
     }
-    let importable = !crate::go::packages_in(dir, &files).is_empty();
+    let importable = m.module.as_deref().is_some_and(|module| !crate::go::packages(module, &files).is_empty());
     if importable && importers > 0 {
         return info(Some(LIBRARY), importers_reason(importers));
     }
@@ -362,20 +363,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     let api = crate::api::package_api_in(&id.to_string(), &dir, e.main_file(), &packages);
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
-                let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
-                // (a Go module's manifest version is its newest release tag, which a bitx tag doesn't write: the
-                // version bit.lock records when it's newer)
-                let version = match crate::core_envs::for_dir(&ws.root, &dir).map(|c| c.toolchain()) {
-                    Some(crate::toolchain::Toolchain::Go) => {
-                        let locked = crate::semver::Semver::parse(e.version());
-                        match (version.as_deref().and_then(crate::semver::Semver::parse), locked) {
-                            (Some(m), Some(l)) if l > m => Some(l.to_string()),
-                            (None, Some(l)) => Some(l.to_string()),
-                            _ => version,
-                        }
-                    }
-                    _ => version,
-                };
+                let version = crate::workspace::manifest_version::current(&ws.root, e.root_dir(), e.version());
                 let custom_package = custom.get(&id).cloned();
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();
@@ -388,8 +376,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         let dirs: Vec<String> = units.iter().map(|u| u.path.clone()).collect();
         let mut git_dirty: HashSet<String> = HashSet::new();
         // (the workspace's own files: a component at the root - a Go module, a Rust crate - isn't changed by them)
-        let workspace_file = |p: &str| matches!(p, "workspace.jsonc" | "bit.lock" | ".bitmap") || p.starts_with(".bit/");
-        for p in git.iter().flat_map(|g| g.1.iter()).filter(|p| !workspace_file(p)) {
+        for p in git.iter().flat_map(|g| g.1.iter()).filter(|p| !crate::workspace::own_file(p)) {
             if let Some(d) = owner(p, &dirs) {
                 git_dirty.insert(d.clone());
             }

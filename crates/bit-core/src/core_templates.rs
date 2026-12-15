@@ -271,23 +271,22 @@ pub fn preferred_dir(root: &Path, t: Toolchain, leaf: &str) -> Option<String> {
             .and_then(|v| v.get("workspace")?.get("members")?.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
             .and_then(globbed),
         Toolchain::Go => {
-            // the folder the workspace's modules share (`libs/*`)
             let modules: Vec<String> = crate::go::declared_modules(root).into_iter().filter(|d| d != ".").collect();
-            let parents: Vec<&str> = modules.iter().filter_map(|m| m.rsplit_once('/').map(|(p, _)| p)).collect();
-            match parents.first() {
-                Some(p) if parents.iter().all(|x| x == p) && parents.len() == modules.len() => Some(format!("{p}/{leaf}")),
-                _ => None,
-            }
+            shared_parent(&modules, leaf)
         }
         Toolchain::Java => {
             let modules = crate::java::declared_modules(root).unwrap_or_default();
-            let parents: Vec<&str> = modules.iter().filter_map(|m| m.rsplit_once('/').map(|(p, _)| p)).collect();
-            match parents.first() {
-                Some(p) if parents.iter().all(|x| x == p) && parents.len() == modules.len() => Some(format!("{p}/{leaf}")),
-                _ if !modules.is_empty() || gradle_settings(root).is_some() => Some(leaf.to_string()),
-                _ => None,
-            }
+            shared_parent(&modules, leaf).or_else(|| (!modules.is_empty() || gradle_settings(root).is_some()).then(|| leaf.to_string()))
         }
+    }
+}
+
+/// `leaf` in the folder all of `modules` share (`libs/*`), when they do.
+fn shared_parent(modules: &[String], leaf: &str) -> Option<String> {
+    let parents: Vec<&str> = modules.iter().filter_map(|m| m.rsplit_once('/').map(|(p, _)| p)).collect();
+    match parents.first() {
+        Some(p) if parents.iter().all(|x| x == p) && parents.len() == modules.len() => Some(format!("{p}/{leaf}")),
+        _ => None,
     }
 }
 
@@ -311,12 +310,13 @@ pub fn ensure_java_root(root: &Path, scope: &str, workspace_name: &str) -> Resul
 pub fn register(root: &Path, t: Toolchain, dir: &str) -> Result<Option<String>> {
     match t {
         Toolchain::Go => {
-            let use_line = format!("./{}", crate::core_envs::normalize(dir));
+            let dir = crate::core_envs::normalize(dir);
+            let use_line = format!("./{dir}");
             let work_path = root.join(crate::go::GO_WORK);
             match std::fs::read_to_string(&work_path) {
                 Ok(src) => {
                     let work = crate::go::parse_go_work(&src);
-                    if work.uses.iter().any(|u| crate::core_envs::normalize(u) == crate::core_envs::normalize(dir)) {
+                    if work.uses.iter().any(|u| crate::core_envs::normalize(u) == dir) {
                         return Ok(None);
                     }
                     // into its `use ( … )` block, else a `use` line of its own
@@ -333,7 +333,7 @@ pub fn register(root: &Path, t: Toolchain, dir: &str) -> Result<Option<String>> 
                 Err(_) => {
                     // (a go.work only where the module has others to build with)
                     let modules = crate::go::declared_modules(root);
-                    if modules.iter().all(|m| crate::core_envs::normalize(m) == crate::core_envs::normalize(dir)) {
+                    if modules.iter().all(|m| crate::core_envs::normalize(m) == dir) {
                         return Ok(None);
                     }
                     let uses: String = modules.iter().map(|m| if m == "." { "\t.\n".to_string() } else { format!("\t./{m}\n") }).collect();
@@ -425,6 +425,8 @@ mod tests {
         };
         w("go.mod", "module github.com/acme/shop\n\ngo 1.23\n");
         w("libs/tax/go.mod", "module github.com/acme/shop/libs/tax\n\ngo 1.23\n");
+        // (nested modules are git's)
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&d).status();
         assert_eq!(preferred_dir(&d, Toolchain::Go, "money").as_deref(), Some("libs/money"));
         let files = files(&d, find("go-lib").unwrap(), &Names::of("acme-money"), "libs/money");
         let go_mod = &files.iter().find(|(p, _)| p == "go.mod").unwrap().1;

@@ -218,7 +218,7 @@ fn distinct_ids(mut found: Vec<Discovered>) -> Vec<Discovered> {
 /// Whether a colliding component's name gives way to its path: one bitx derived (its folder's; a crate's, a Python
 /// project's or a Java module's package name), not one its manifest sets for Bit, and not the root's.
 fn renamable(d: &Discovered) -> bool {
-    d.path != "." && !d.declared && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java" | "go"))
+    d.path != "." && !d.declared && (d.name == leaf(&d.path) || crate::core_envs::all().iter().any(|e| e.toolchain().name() == d.source))
 }
 
 /// A package name as a component name: lower case, and no dots (component names can't hold them).
@@ -497,13 +497,14 @@ pub(crate) fn java_component(root: &Path, dir: &str) -> Result<Option<Discovered
 pub(crate) fn go_component(root: &Path, dir: &str) -> Result<Option<Discovered>> {
     let abs = root.join(dir);
     let Some(m) = crate::go::read_go_mod(&abs) else { return Ok(None) };
-    let declared = crate::go::bit_setting(&abs, "name").is_some();
-    let (id_scope, name) = crate::go::bit_setting(&abs, "name").as_deref().map(split_bit_name).unwrap_or_else(|| {
-        let own = m.module.as_deref().map(|p| crate::go::module_name(root, p)).filter(|n| !n.is_empty()).map(|n| component_name(&n));
+    let declared = m.bit("name").is_some();
+    let (id_scope, name) = m.bit("name").map(split_bit_name).unwrap_or_else(|| {
+        let root_module = if dir == "." { m.module.clone() } else { crate::go::read_go_mod(root).and_then(|r| r.module) };
+        let own = m.module.as_deref().map(|p| crate::go::module_name(root_module.as_deref(), p)).filter(|n| !n.is_empty()).map(|n| component_name(&n));
         (None, own.unwrap_or_else(|| if dir == "." { root.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_else(|| "app".into()) } else { leaf(dir) }))
     });
-    let scope = crate::go::bit_setting(&abs, "scope").or(id_scope);
-    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::go::main_file(&abs), source: "go", package: None, scope, declared }))
+    let scope = m.bit("scope").map(String::from).or(id_scope);
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::go::main_file(&abs, m.module.as_deref().unwrap_or_default()), source: "go", package: None, scope, declared }))
 }
 
 fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<Option<Discovered>> {
