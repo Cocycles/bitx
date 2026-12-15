@@ -136,7 +136,7 @@ pub fn workspace_config(root: &Path) -> Option<String> {
 /// version), so the crates laid out together for an isolated build agree.
 pub fn at_versions(manifest: &str, crate_dir: &str, dir_versions: &std::collections::HashMap<String, String>, vendored: bool) -> String {
     let Ok(mut m) = toml::from_str::<toml::Table>(manifest) else { return manifest.to_string() };
-    // (a snap's version is a hash, not one Cargo takes: only a tag's is written)
+    // (snap records a snapped crate at `0.0.0-<hash>`, which Cargo takes; anything else isn't written)
     let semver = |v: &str| crate::semver::Semver::parse(v).is_some();
     // (a vendored crate keeps upstream's version: its Bit version is never its Cargo version)
     if !vendored {
@@ -155,10 +155,8 @@ pub fn at_versions(manifest: &str, crate_dir: &str, dir_versions: &std::collecti
             }
         }
     };
-    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-            pin(t);
-        }
+    for t in dep_sections_mut(&mut m) {
+        pin(t);
     }
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
 }
@@ -203,11 +201,6 @@ impl LaidOut {
     }
 }
 
-/// The Cargo version a snapped (untagged) crate is built at: `0.0.0-<snap hash>`, as Bit versions a snap's package.
-fn snap_version(hash: &str) -> String {
-    format!("0.0.0-{hash}")
-}
-
 /// `targets`: (component, Version hash). A workspace crate a graph names must be in `repo` (sign imports them).
 pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::models::ComponentId, String)], out: &Path) -> Result<LaidOut> {
     use crate::models::{ComponentId, ModelComponent, Version};
@@ -234,9 +227,9 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
         let mut m: toml::Table = toml::from_str(manifest)?;
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
-        // its version: the tag's (a snap's hash isn't one Cargo takes)
+        // its version: the tag's, a snap's as snap recorded it for Cargo (`0.0.0-<hash>`)
         let model = ModelComponent::load(repo, &id)?;
-        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| snap_version(&hash));
+        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| crate::config_merge::snap_to_semver(&hash));
         // (a vendored crate's recorded manifest keeps upstream's version; anyone else's gets its tag's back)
         let version = match m.get("package").and_then(|p| p.get("version")).and_then(|v| v.as_str()) {
             Some(own) => own.to_string(),
@@ -289,54 +282,6 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
                 let h = model.resolve(&ver).ok_or_else(|| anyhow::anyhow!("{id} depends on {c}, whose version isn't in the scope"))?;
                 todo.push((model.id(), h, false));
             }
-        }
-    }
-    // a snapped crate's graph node is named by its snap (`pkg:cargo/money@<hash>`), which Cargo can't take: at the
-    // version it's laid out at, in every graph's nodes and edges
-    let laid_purl = |purl: &str| -> String {
-        let Some((name, v)) = purl.strip_prefix("pkg:cargo/").and_then(|r| r.rsplit_once('@')) else { return purl.to_string() };
-        match crates.get(name) {
-            Some(laid) if crate::semver::Semver::parse(v).is_none() => format!("pkg:cargo/{name}@{laid}"),
-            _ => purl.to_string(),
-        }
-    };
-    let packages: BTreeMap<String, serde_json::Value> = packages
-        .into_iter()
-        .map(|(purl, mut node)| {
-            for e in node["dependencies"].as_array_mut().into_iter().flatten() {
-                if let Some(id) = e["id"].as_str().map(&laid_purl) {
-                    e["id"] = serde_json::Value::String(id);
-                }
-            }
-            (laid_purl(&purl), node)
-        })
-        .collect();
-    // a path dependency on a snapped crate (no version requirement, or one its tag-less version can't meet - the
-    // workspace's `version = "0.3"`): the version its crate is laid out at, as packaging needs (cargo package refuses
-    // a path dependency without one, and cargo the requirement that doesn't match)
-    for name in crates.keys() {
-        let p = out.join(name).join("Cargo.toml");
-        let mut m: toml::Table = toml::from_str(&std::fs::read_to_string(&p)?)?;
-        let mut changed = false;
-        let mut pin = |t: &mut toml::Table| {
-            for (key, spec) in t.iter_mut() {
-                let Some(spec) = spec.as_table_mut() else { continue };
-                if !spec.contains_key("path") {
-                    continue;
-                }
-                let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(key).to_string();
-                let Some(v) = crates.get(&krate) else { continue };
-                if !spec.contains_key("version") || v.starts_with("0.0.0-") {
-                    spec.insert("version".into(), toml::Value::String(format!("={v}")));
-                    changed = true;
-                }
-            }
-        };
-        for t in dep_sections_mut(&mut m) {
-            pin(t);
-        }
-        if changed {
-            std::fs::write(&p, toml::to_string(&m)?)?;
         }
     }
     // the workspace: exactly these crates, with what the root's own Cargo.toml set for them (`[patch]`,

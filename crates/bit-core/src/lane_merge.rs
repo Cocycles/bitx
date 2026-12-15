@@ -883,9 +883,12 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go
     let old_dirs: HashSet<String> = {
+        // (the record of the components: .bitmap, and bitx's bit.lock - manifest mode's only one; a snapshot taken
+        // before bitx kept bit.lock has none, and the current one stays)
         if dir.join("bitmap").exists() {
             std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
-        } else {
+        }
+        if dir.join("bit.lock").exists() {
             std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
         }
         ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect()
@@ -897,10 +900,6 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     }
     if dir.join("workspace.jsonc").exists() {
         std::fs::copy(dir.join("workspace.jsonc"), ws.root.join(crate::workspace::WORKSPACE_JSONC))?;
-    }
-    // (a snapshot taken before bitx kept bit.lock has none: the current one stays)
-    if dir.join("bit.lock").exists() {
-        std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
     }
     let mut unmerged = Unmerged::load(&repo)?;
     unmerged.remove_all();

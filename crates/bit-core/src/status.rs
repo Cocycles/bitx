@@ -493,6 +493,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     };
     let refs = repo.as_ref().map(RemoteRefs::new);
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let crates = crate::import_native::WorkspaceCrates::new(&ws.root, &root_dirs);
     let mut ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     ctx.lock_first = lock_first;
     if ws.scope_path.is_dir() {
@@ -508,7 +509,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         .entries
         .par_iter()
         .filter(|e| lane_id.is_none() || e.is_available_on_current_lane())
-        .map(|entry| component_status(ws, &ctx, repo.as_ref(), refs.as_ref(), lane.as_ref(), &unmerged, &ignore, &cache, entry, &root_dirs))
+        .map(|entry| component_status(ws, &ctx, repo.as_ref(), refs.as_ref(), lane.as_ref(), &unmerged, &ignore, &cache, entry, &root_dirs, &crates))
         .collect::<Result<_>>()?;
     components.sort_by(|a, b| a.id.cmp(&b.id));
     lap(&format!("{} components", components.len()));
@@ -978,6 +979,7 @@ fn component_status(
     cache: &StatCache,
     entry: &BitMapEntry,
     root_dirs: &[String],
+    crates: &crate::import_native::WorkspaceCrates,
 ) -> Result<ComponentStatus> {
     let mut st = ComponentStatus {
         id: entry.id(),
@@ -1122,7 +1124,7 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, crates, &model, &version)?;
     st.file_changes = file_changes;
     if on_disk.is_empty() {
         st.ignored_dir = true;
@@ -1264,7 +1266,7 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
 /// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
 /// content, as versioned), and what was added, modified or removed since the version.
 type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
-fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
+fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], crates: &crate::import_native::WorkspaceCrates, model: &ModelComponent, version: &Version) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
@@ -1292,15 +1294,13 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     }
     // an imported crate's Cargo.toml: written from the manifest its version recorded (workspace inheritance resolved,
     // path dependencies at this workspace's crates), not the file the version stores - unchanged while it's that
-    let imported_manifest = |path: &str, abs: &std::path::Path| -> bool {
-        path == "Cargo.toml"
-            && crate::import_native::crate_manifest_as_imported(ignore.root(), repo, version, &entry.id(), entry.root_dir(), root_dirs)
-                .is_some_and(|m| std::fs::read(abs).is_ok_and(|on_disk| crate::workspace::files::normalize_eol(on_disk) == m.into_bytes()))
+    let as_imported = |path: &str, hash: &str| -> bool {
+        path == "Cargo.toml" && crate::import_native::crate_manifest_as_imported(repo, model, version, entry.root_dir(), crates).is_some_and(|m| crate::object::RawObject::source(m.into_bytes()).hash == hash)
     };
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),
-            Some(h) if &h != hash && !on_disk.iter().find(|f| f.relative_path == *path).is_some_and(|f| imported_manifest(path, &f.abs)) => changes.push(FileChange::Modified(path.clone())),
+            Some(h) if &h != hash && !as_imported(path, hash) => changes.push(FileChange::Modified(path.clone())),
             Some(_) => {}
         }
     }
@@ -1321,6 +1321,7 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let crates = crate::import_native::WorkspaceCrates::new(&ws.root, &root_dirs);
     // (legacy's workspace.listIds: the entries available on the current lane)
     let found: Vec<(ComponentId, bool, bool)> = bitmap
         .entries
@@ -1341,7 +1342,7 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }
-            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
+            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &crates, &model, &version)?;
             Ok((id, false, !changes.is_empty()))
         })
         .collect::<Result<_>>()?;

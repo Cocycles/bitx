@@ -232,9 +232,6 @@ pub(crate) fn cargo_write(w: VersionWrite) -> Result<()> {
     // Cargo.lock follows (else `cargo --locked` fails on the workspace's own crates' versions)
     let lock = root.join("Cargo.lock");
     if !locked.is_empty() {
-        // (with every workspace crate in it first: one created since the last cargo command would be dropped from it
-        // and record no graph)
-        crate::cargo::ensure_lock_covers_workspace(root);
         if let Some(src) = edits.load(&lock) {
             edits.set(&lock, cargo_lock_versions(&src, &locked));
         }

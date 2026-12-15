@@ -10,8 +10,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - A crate snapped (not tagged) builds: locally after the snap and in `bitx sign` (Ripple). Its build gave Cargo the
   snap's hash as a version, and a crate depending on it a path dependency with no version requirement (or one its
-  untagged version can't meet); a snapped crate now builds at `0.0.0-<snap hash>`, and the crates depending on it
-  require exactly that.
+  untagged version can't meet). A snap now records a crate at `0.0.0-<snap hash>`, and the crates depending on it
+  require exactly that version; an import of a snap writes them so.
 - `bitx lane merge` and `bitx lane merge-abort` in a workspace without a `.bitmap` (manifest mode): the merge failed
   with `No such file or directory` before writing anything, as it kept a copy of the `.bitmap` for merge-abort;
   `bit.lock` is that record there.

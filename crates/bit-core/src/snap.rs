@@ -1001,6 +1001,19 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
     }
 
+    // each language's lock brought up to the workspace's packages (a crate created since the last cargo command isn't
+    // in Cargo.lock): the versions are written into it and each version's graph is read from it below
+    let mut refreshed = std::collections::HashSet::new();
+    for c in order.iter().filter(|c| !c.pending_delete) {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
+        let dir = ws.root.join(e.root_dir());
+        if let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) {
+            let lock_root = env.lock_root(&ws.root, &dir);
+            if refreshed.insert((env.toolchain(), lock_root.clone())) {
+                env.refresh_lock(&lock_root);
+            }
+        }
+    }
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
     // updateNextVersionOnBitmap): the release type or exact version, the message and author; no versions
     if let Some(o) = tagging.filter(|o| o.soft) {
@@ -1387,7 +1400,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let v = if vendored.contains(&dir) {
                     crate::workspace::manifest_version::cargo_read(&ws.root, &ws.root.join(e.root_dir())).unwrap_or_default()
                 } else {
-                    version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string())
+                    // (a snap's version as Cargo takes it: `0.0.0-<hash>`, what its crate is built at)
+                    crate::config_merge::snap_to_semver(&version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string()))
                 };
                 (dir, v)
             })
@@ -1419,7 +1433,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     continue;
                 }
                 // (a vendored crate's package stays at upstream's version: only its component is at the snap's)
-                let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
+                // (a snapped crate's package at the version Cargo builds it at, `0.0.0-<hash>`: a hash isn't one)
+                let purl_version = if key.0 == crate::toolchain::Toolchain::Cargo { crate::config_merge::snap_to_semver(&version) } else { version.clone() };
+                let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{purl_version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
                 components.entry(key.clone()).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
             }
         }
