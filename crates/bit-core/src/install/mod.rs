@@ -1941,8 +1941,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the peer versions they pin that the workspace version doesn't satisfy: those stay (in that component's
     // node_modules), as pnpm installs a component importer's own dependency - packages' peers still converge. (An env's
     // @types/node 12.20.4 is the component's, though jest-tester's peer @types/node is 22.10.5 workspace-wide.)
-    // (its runtime and dev component dependencies outside the workspace are its pins too: an old theme's
-    // theme at 0.0.29 while the workspace has 2.x - pnpm links it in the component's importer)
+    // (its runtime and dev component dependencies outside the workspace are its pins too: an old theme at 0.0.29
+    // while the workspace has 2.x - pnpm links it in the component's importer)
     let explicit_pins: HashMap<(ComponentId, String), String> = status_report
         .components
         .iter()
