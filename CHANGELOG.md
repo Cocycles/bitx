@@ -6,6 +6,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
+  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
+  runner's error, or its exit code, and the summary line counts them ("12 spec files couldn't run: no tests ran").
+  They used to be written as suites of 0 tests with no errors, so a CI reading the JUnit file saw no failure. `bitx
+  sign` and a native build show the tester's last 30 lines of output with those errors.
+- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
+  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
+  as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried first. A 400 from
+  another registry, or for a package whose metadata bit.cloud serves, still fails the install. A package pinned to a
+  host that can't be reached is never replaced by or left out for the registry's answer, and integrity checks are
+  unchanged.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
