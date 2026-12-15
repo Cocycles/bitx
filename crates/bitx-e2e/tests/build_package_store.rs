@@ -182,14 +182,90 @@ fn the_build_root_holds_the_envs_version_of_a_package_not_the_workspace_roots() 
     h.bit(&format!("env set comp1 {R}/node-env"));
     // the workspace's policy pins the stub at its root
     h.bit("install @types/ci-matchers@6.0.0");
-    let version = |pj: std::path::PathBuf| serde_json::from_str::<Value>(&fs::read_to_string(&pj).unwrap_or_else(|e| panic!("{}: {e}", pj.display()))).unwrap()["version"].as_str().unwrap().to_string();
-    assert_eq!(version(h.path("node_modules/@types/ci-matchers/package.json")), "6.0.0");
+    assert_eq!(package_version(&h.path("node_modules/@types/ci-matchers")), "6.0.0");
     let out = h.run("build --dir build");
     assert!(out.ok && !out.out.contains("TS2688"), "{}", out.out);
+    assert_eq!(package_version(&capsules_root(&h).join("node_modules/@types/ci-matchers")), "5.9.5");
+}
+
+/// The capsules root as legacy's isolator lays it out (the version most of the components' ranges agree on, legacy's
+/// dedupeDependencies), and each capsule its own declared version: eight components declare `@types/ci-matchers` as
+/// 6.0.0 (three), ^6.0.0, 5.9.5, ^5.9.5 (two) and ~5.9.5, and the workspace's policy pins 6.0.0. Legacy's root takes
+/// 5.9.5 - the four 5.x ranges intersect there and outcount the most common exact version (6.0.0, three) - though the
+/// workspace's install has only 6.0.0 (one `@types` version per workspace): the build root fetches 5.9.5. The
+/// components on 6.x get 6.0.0 in their own capsule.
+#[test]
+fn the_build_root_dedupes_the_components_ranges_as_legacy() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    for (v, name) in [("5.9.5", "ciMatchersFive"), ("6.0.0", "ciMatchersSix")] {
+        reg.publish(&h, &Package::new("@types/ci-matchers", v).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", &format!("declare const {name}: number;\n")));
+    }
+    let specs = ["6.0.0", "6.0.0", "6.0.0", "^6.0.0", "5.9.5", "^5.9.5", "^5.9.5", "~5.9.5"];
+    for (i, _) in specs.iter().enumerate() {
+        h.write(&format!("c{}/index.ts", i + 1), &format!("export const n{} = {};\n", i + 1, i + 1));
+        h.bit(&format!("add c{}", i + 1));
+    }
+    h.bit("install @types/ci-matchers@6.0.0");
+    for (i, spec) in specs.iter().enumerate() {
+        h.bit(&format!("deps set c{} @types/ci-matchers@{spec}", i + 1));
+    }
+    h.bit("install");
+    let out = h.run("build --dir build");
+    assert!(out.ok, "{}", out.out);
+    let root = capsules_root(&h);
+    assert_eq!(package_version(&root.join("node_modules/@types/ci-matchers")), "5.9.5");
+    // a capsule on 6.x: its own 6.0.0; one on 5.x: the root's
+    assert_eq!(package_version(&root.join("c1/node_modules/@types/ci-matchers")), "6.0.0");
+    assert_eq!(package_version(&root.join("c4/node_modules/@types/ci-matchers")), "6.0.0");
+    assert!(!root.join("c6/node_modules/@types/ci-matchers").exists());
+}
+
+/// Components' dependencies on components outside the workspace are packages of the capsules root, as legacy's
+/// isolator installs them: a workspace env whose code imports an external env package (`@ci/envs.base`, a component's
+/// package: its package.json names its componentId) and a component importing an exported component it doesn't have
+/// in the workspace (`@ci/ui.button`). Leaving them out failed every capsule's TypeScript compile on TS2307. The
+/// versions' pipeline (`snap --build`, as CI's merge and sign build) lays out its capsules root the same way.
+#[test]
+fn the_build_root_has_the_components_external_component_packages() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@ci", "@types"]);
+    reg.publish_default_env_types(&h);
+    let component = |name: &str, scope: &str, comp: &str, js: &str, dts: &str| {
+        Package::new(name, "1.0.0").manifest(json!({ "types": "index.d.ts", "componentId": { "scope": scope, "name": comp, "version": "1.0.0" } })).file("index.js", js).file("index.d.ts", dts)
+    };
+    reg.publish(&h, &component("@ci/envs.base", "ci.envs", "base", "exports.baseName = 'base';\n", "export declare const baseName: string;\n"));
+    reg.publish(&h, &component("@ci/ui.button", "ci.ui", "button", "exports.button = () => 'button';\n", "export declare function button(): string;\n"));
+    h.write("node-env/index.ts", NODE_ENV_INDEX);
+    h.write("node-env/node-env.extension.ts", NODE_ENV_EXT);
+    h.write("node-env/base.ts", "import { baseName } from '@ci/envs.base';\n\nexport const envBase: string = baseName;\n");
+    h.bit("add node-env");
+    set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
+    h.write("comp1/index.ts", "import { button } from '@ci/ui.button';\n\nexport const label: string = button();\n");
+    h.bit("add comp1");
+    h.bit(&format!("env set comp1 {R}/node-env"));
+    h.bit("install @ci/envs.base@1.0.0 @ci/ui.button@1.0.0");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+    let root = capsules_root(&h);
+    for p in ["@ci/envs.base", "@ci/ui.button"] {
+        assert_eq!(package_version(&root.join("node_modules").join(p)), "1.0.0", "{p}");
+    }
+    let out = h.run("snap --build -m first");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+}
+
+/// The workspace's capsules root (not the preview bundle's dir beside it).
+fn capsules_root(h: &Helper) -> std::path::PathBuf {
     let capsules = ["home/Library/Caches", "home/AppData/Local"].iter().map(|b| h.root.join(b).join("bitx/capsules")).find(|d| d.is_dir()).expect("no capsules root");
-    // (the workspace's capsules root, not the preview bundle's dir beside it)
-    let root = fs::read_dir(&capsules).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().contains('.')).unwrap();
-    assert_eq!(version(root.join("node_modules/@types/ci-matchers/package.json")), "5.9.5");
+    fs::read_dir(&capsules).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().contains('.')).unwrap()
+}
+
+/// A package dir's version (its package.json's), through links.
+fn package_version(dir: &std::path::Path) -> String {
+    let pj = dir.join("package.json");
+    serde_json::from_str::<Value>(&fs::read_to_string(&pj).unwrap_or_else(|e| panic!("{}: {e}", pj.display()))).unwrap()["version"].as_str().unwrap().to_string()
 }
 
 /// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's

@@ -5753,10 +5753,11 @@ fn bit_owns_root(name: &str, forced_harmony: bool) -> bool {
     name == "@teambit/legacy" || (name == "@teambit/harmony" && !forced_harmony)
 }
 
-/// [`bit_owns_root`] for the workspace's own policy: what a component's own node_modules (the build's capsules) never
-/// gets a version of - legacy installs neither into a capsule and links the running Bit's.
-pub(crate) fn bit_owns_package(ws: &Workspace, name: &str) -> bool {
-    bit_owns_root(name, ws.config().ok().flatten().is_some_and(|c| harmony_in_policy(&c)))
+/// [`bit_owns_root`] for the workspace's own policy, read once: what a component's own node_modules (the build's
+/// capsules) never gets a version of - legacy installs neither into a capsule and links the running Bit's.
+pub(crate) fn bit_owns_checker(ws: &Workspace) -> impl Fn(&str) -> bool {
+    let forced = ws.config().ok().flatten().is_some_and(|c| harmony_in_policy(&c));
+    move |name: &str| bit_owns_root(name, forced)
 }
 
 /// Never installs the runtime: when it isn't on the machine, the workspace is marked as waiting for its core aspects
