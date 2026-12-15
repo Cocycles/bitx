@@ -632,14 +632,6 @@ pub fn definitive(err: &str) -> bool {
     }
 }
 
-/// Whether a tarball's failure (`err`, for `url`) is bit.cloud's registry saying the package is private and not for
-/// this install: HTTP 400 for the tarball, on bit.cloud's registry, with the package's metadata answered 404 (`meta`,
-/// what bit.cloud answers for metadata the token can't read - or no package at all). Not another registry's 400, nor
-/// a 400 for a package whose metadata comes (or fails otherwise).
-pub fn private_on_bit_registry(url: &str, err: &str, meta: &str) -> bool {
-    on_bit_registry(url) && http_status(err) == Some(400) && http_status(meta) == Some(404)
-}
-
 /// The wait before retry `attempt` (1 = the first retry) of a request that failed with `err`: doubling from half a
 /// second (a rate limit from two seconds), with up to half of it again at random so concurrent requests don't retry in
 /// step, never past 30 s - or the registry's own `Retry-After` when it sent one (at most 60 s).
@@ -920,8 +912,8 @@ impl Downloader {
             }
             // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
             // it again only adds to what a resetting registry is sent)
-            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.packument_tarball(regs, &registry, name, version) {
-                Ok(Some(alt)) if alt != url => {
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+                Some(alt) => {
                     regs.remember_tarball(name, version, &alt);
                     let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
                     if r.is_ok() {
@@ -929,14 +921,7 @@ impl Downloader {
                     }
                     r
                 }
-                // bit.cloud's registry answers 400 for the tarball of a private package the token can't read, and 404
-                // for its metadata: not there for this install, as a 404 for the tarball would say - left out and
-                // listed, like any version the registry doesn't have. Only there: another registry's 400, or a 400
-                // for a package whose metadata it serves, is no answer about the package and still fails the install
-                Err(m) if private_on_bit_registry(&url, &format!("{e:#}"), &format!("{m:#}")) => {
-                    Err(anyhow!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)"))
-                }
-                _ => Err(e),
+                None => Err(e),
             },
             r => r,
         };
@@ -1031,14 +1016,9 @@ impl Downloader {
 
     /// A version's `dist.tarball` from its packument (resolved against the registry when relative), on any host
     fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
-        self.packument_tarball(regs, registry, name, version).ok().flatten()
-    }
-
-    /// [`Downloader::dist_tarball`], or why the packument didn't come.
-    fn packument_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Result<Option<String>> {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8")?;
-        Ok(v["versions"][version]["dist"]["tarball"].as_str().and_then(|t| resolve_url(t, registry)))
+        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8").ok()?;
+        resolve_url(v["versions"][version]["dist"]["tarball"].as_str()?, registry)
     }
 
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
@@ -1496,23 +1476,6 @@ mod retry_tests {
 
     /// What leaves a package out of an install: a registry saying it isn't there, or isn't allowed - never a 409 or a
     /// 5xx that outlasted the retries, nor no answer.
-    /// bit.cloud's 400 for a tarball whose metadata it answers 404: its private package, not there for this token.
-    /// Only there: another registry's 400, a 400 with the metadata served or failing otherwise, are no such answer.
-    #[test]
-    fn a_bit_registry_400_with_its_metadata_404_is_a_private_package() {
-        let bit = format!("{}/@acme/utils/-/utils-1.0.0.tgz", bit_registry());
-        let tgz_400 = format!("{bit} responded with HTTP 400 Bad Request");
-        let meta_404 = format!("{}/@acme%2Futils responded with HTTP 404 Not Found", bit_registry());
-        assert!(private_on_bit_registry(&bit, &tgz_400, &meta_404));
-        assert!(!private_on_bit_registry("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz", "https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request", "https://registry.example.com/@acme%2Futils responded with HTTP 404 Not Found"));
-        assert!(!private_on_bit_registry(&bit, &tgz_400, &format!("{}/@acme%2Futils responded with HTTP 503 Service Unavailable", bit_registry())));
-        assert!(!private_on_bit_registry(&bit, &tgz_400, "timeout: global"));
-        assert!(!private_on_bit_registry(&bit, &format!("{bit} responded with HTTP 500 Internal Server Error"), &meta_404));
-        // what the install then reports reads as not found (left out and listed), never as an integrity failure
-        let reported = format!("@acme/utils@1.0.0: {tgz_400}; its metadata: {meta_404} (bit.cloud's registry answers so for a private package this token can't read)");
-        assert!(reported.contains("HTTP 404") && !reported.contains("integrity"));
-    }
-
     #[test]
     fn definitive_answers() {
         for e in ["https://r/x responded with HTTP 404 Not Found", "https://r/x responded with HTTP 403 Forbidden", "https://r/x responded with HTTP 401", "https://r/x responded with HTTP 410 Gone"] {
