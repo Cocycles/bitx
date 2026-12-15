@@ -626,3 +626,55 @@ fn a_crate_records_the_registries_its_manifest_publishes_to() {
     let (t, _) = head_graph(&h, "my-scope/tool");
     assert_eq!(dr(&t)["publish"], false, "{t}");
 }
+
+#[test]
+fn a_crate_not_in_cargo_lock_yet_records_its_graph() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    // a crate created after the lock was (no cargo command since): the lock doesn't have it
+    h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n");
+    h.write("crates/cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    let out = h.run_with("tag --skip-build -m first", &env);
+    assert!(out.ok, "{}", out.out);
+    let (_, g) = head_graph(&h, "my-scope/cli");
+    assert_eq!(g["root"], "pkg:cargo/cli", "{g}");
+    assert!(g["manifests"]["Cargo.toml"].as_str().is_some_and(|m| m.contains("name = \"cli\"")), "{g}");
+    assert!(h.read("Cargo.lock").contains("name = \"cli\""));
+}
+
+#[test]
+fn a_lane_merges_into_main_in_a_manifest_mode_workspace() {
+    let h = Helper::with_remote("remote-scope");
+    h.remove(".bitmap");
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replace("\"defaultScope\": \"my-scope\"", "\"defaultScope\": \"remote-scope\""));
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    h.bit("lane create feat");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { b + a }\n");
+    // (a crate still records the default env's forced packages, which nothing installs: until its own env)
+    h.bit("snap --skip-build -m swap --ignore-issues MissingManuallyConfiguredPackages");
+    h.bit("export");
+    h.bit("switch main");
+    assert!(h.read("crates/core/src/lib.rs").contains("a + b"));
+    // no .bitmap to keep for merge-abort: bit.lock is the record
+    let out = h.bit("lane merge remote-scope/feat");
+    assert!(out.contains("fast-forwarded"), "{out}");
+    assert!(h.read("crates/core/src/lib.rs").contains("b + a"));
+    h.bit("lane merge-abort");
+    assert!(h.read("crates/core/src/lib.rs").contains("a + b"));
+    assert!(!h.ws.join(".bitmap").exists());
+}

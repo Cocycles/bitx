@@ -390,6 +390,34 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
 }
 
 #[test]
+fn sign_builds_snapped_crates_whose_versions_are_hashes() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    // as exported_unbuilt_crates, snapped instead of tagged: Cargo takes no snap hash as a version, and cli's
+    // requirement on core (`version = "0.3.1"`, from the workspace's table) can't meet an untagged core
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/cli"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/cli@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+}
+
+#[test]
 fn an_imported_crate_builds_in_the_importing_workspace() {
     if !cargo_available() {
         eprintln!("skipped: no cargo on this machine");
@@ -407,6 +435,13 @@ fn an_imported_crate_builds_in_the_importing_workspace() {
     assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
     let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+    // the Cargo.toml the import wrote isn't the file the version stores, and isn't a change; editing it is
+    let status = b.status();
+    assert_eq!(status["modifiedComponents"].as_array().map_or(0, |a| a.len()), 0, "{status}");
+    let edited = format!("{cli}\n# edited\n");
+    b.write(&format!("{R}/cli/Cargo.toml"), &edited);
+    let status = b.status();
+    assert!(status["modifiedComponents"].to_string().contains("cli"), "{status}");
 }
 
 #[test]

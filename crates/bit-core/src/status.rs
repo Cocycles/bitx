@@ -1290,10 +1290,17 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
         stored.remove(".bitmap");
     }
+    // an imported crate's Cargo.toml: written from the manifest its version recorded (workspace inheritance resolved,
+    // path dependencies at this workspace's crates), not the file the version stores - unchanged while it's that
+    let imported_manifest = |path: &str, abs: &std::path::Path| -> bool {
+        path == "Cargo.toml"
+            && crate::import_native::crate_manifest_as_imported(ignore.root(), repo, version, &entry.id(), entry.root_dir(), root_dirs)
+                .is_some_and(|m| std::fs::read(abs).is_ok_and(|on_disk| crate::workspace::files::normalize_eol(on_disk) == m.into_bytes()))
+    };
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),
-            Some(h) if &h != hash => changes.push(FileChange::Modified(path.clone())),
+            Some(h) if &h != hash && !on_disk.iter().find(|f| f.relative_path == *path).is_some_and(|f| imported_manifest(path, &f.abs)) => changes.push(FileChange::Modified(path.clone())),
             Some(_) => {}
         }
     }

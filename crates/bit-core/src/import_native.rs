@@ -126,21 +126,25 @@ fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs:
             }
         }
     };
-    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-            point(t);
-        }
-    }
-    if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-        for (_, t) in targets.iter_mut() {
-            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
-                    point(t);
-                }
-            }
-        }
+    for t in crate::cargo::dep_sections_mut(&mut m) {
+        point(t);
     }
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
+}
+
+/// The Cargo.toml an import writes for the crate at `root_dir` from its `version` (its recorded manifest, its tag, path
+/// dependencies at the workspace's crates among `root_dirs`), when the version recorded one: what status compares an
+/// imported crate's Cargo.toml with, as the file the version stores isn't the one written.
+pub fn crate_manifest_as_imported(root: &Path, repo: &Repository, version: &Version, id: &ComponentId, root_dir: &str, root_dirs: &[String]) -> Option<String> {
+    let g = version.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten()).and_then(|o| o.json_value().ok())?;
+    if g["schemaVersion"] != "bitx/1" {
+        return None;
+    }
+    let manifest = g["manifests"]["Cargo.toml"].as_str()?;
+    let model = ModelComponent::load(repo, id).ok()??;
+    let tag = model.tag_of(&version.hash).filter(|t| crate::semver::Semver::parse(t).is_some());
+    let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&root.join(d)).map(|n| (n, d.clone()))).collect();
+    Some(crate_manifest_here(manifest, root_dir, tag.as_deref(), &crate_dirs))
 }
 
 /// `to` from `from`, both workspace-relative directories.

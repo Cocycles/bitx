@@ -722,6 +722,8 @@ impl CoreEnv for Cargo {
         Some(package_value("cargo", &name, registries, publish))
     }
     fn lock_graph(&self, root: &Path) -> Option<(&'static str, serde_json::Value)> {
+        // (a crate never built yet isn't in the lock: its version would record no graph, which sign builds from)
+        crate::cargo::ensure_lock_covers_workspace(root);
         crate::cargo::lock_graph(root).map(|g| ("crates", g))
     }
     fn toolchains(&self, root: &Path, dir: &Path) -> serde_json::Value {

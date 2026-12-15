@@ -100,19 +100,8 @@ pub fn resolved_manifest(root: &Path, dir: &Path) -> Option<String> {
             *changed = true;
         }
     };
-    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-            resolve_table(t, &mut changed);
-        }
-    }
-    if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-        for (_, target) in targets.iter_mut() {
-            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(t) = target.get_mut(k).and_then(|t| t.as_table_mut()) {
-                    resolve_table(t, &mut changed);
-                }
-            }
-        }
+    for t in dep_sections_mut(&mut m) {
+        resolve_table(t, &mut changed);
     }
     if m.get("lints").is_some_and(inherits) {
         if let Some(l) = ws.get("lints") {
@@ -214,6 +203,11 @@ impl LaidOut {
     }
 }
 
+/// The Cargo version a snapped (untagged) crate is built at: `0.0.0-<snap hash>`, as Bit versions a snap's package.
+fn snap_version(hash: &str) -> String {
+    format!("0.0.0-{hash}")
+}
+
 /// `targets`: (component, Version hash). A workspace crate a graph names must be in `repo` (sign imports them).
 pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::models::ComponentId, String)], out: &Path) -> Result<LaidOut> {
     use crate::models::{ComponentId, ModelComponent, Version};
@@ -242,7 +236,7 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
         // its version: the tag's (a snap's hash isn't one Cargo takes)
         let model = ModelComponent::load(repo, &id)?;
-        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| "0.0.0".to_string());
+        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| snap_version(&hash));
         // (a vendored crate's recorded manifest keeps upstream's version; anyone else's gets its tag's back)
         let version = match m.get("package").and_then(|p| p.get("version")).and_then(|v| v.as_str()) {
             Some(own) => own.to_string(),
@@ -263,19 +257,8 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
                 }
             }
         };
-        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-                point(t);
-            }
-        }
-        if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-            for (_, t) in targets.iter_mut() {
-                for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                    if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
-                        point(t);
-                    }
-                }
-            }
+        for t in dep_sections_mut(&mut m) {
+            point(t);
         }
         let dir = out.join(&name);
         for f in v.files() {
@@ -306,6 +289,54 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
                 let h = model.resolve(&ver).ok_or_else(|| anyhow::anyhow!("{id} depends on {c}, whose version isn't in the scope"))?;
                 todo.push((model.id(), h, false));
             }
+        }
+    }
+    // a snapped crate's graph node is named by its snap (`pkg:cargo/money@<hash>`), which Cargo can't take: at the
+    // version it's laid out at, in every graph's nodes and edges
+    let laid_purl = |purl: &str| -> String {
+        let Some((name, v)) = purl.strip_prefix("pkg:cargo/").and_then(|r| r.rsplit_once('@')) else { return purl.to_string() };
+        match crates.get(name) {
+            Some(laid) if crate::semver::Semver::parse(v).is_none() => format!("pkg:cargo/{name}@{laid}"),
+            _ => purl.to_string(),
+        }
+    };
+    let packages: BTreeMap<String, serde_json::Value> = packages
+        .into_iter()
+        .map(|(purl, mut node)| {
+            for e in node["dependencies"].as_array_mut().into_iter().flatten() {
+                if let Some(id) = e["id"].as_str().map(&laid_purl) {
+                    e["id"] = serde_json::Value::String(id);
+                }
+            }
+            (laid_purl(&purl), node)
+        })
+        .collect();
+    // a path dependency on a snapped crate (no version requirement, or one its tag-less version can't meet - the
+    // workspace's `version = "0.3"`): the version its crate is laid out at, as packaging needs (cargo package refuses
+    // a path dependency without one, and cargo the requirement that doesn't match)
+    for name in crates.keys() {
+        let p = out.join(name).join("Cargo.toml");
+        let mut m: toml::Table = toml::from_str(&std::fs::read_to_string(&p)?)?;
+        let mut changed = false;
+        let mut pin = |t: &mut toml::Table| {
+            for (key, spec) in t.iter_mut() {
+                let Some(spec) = spec.as_table_mut() else { continue };
+                if !spec.contains_key("path") {
+                    continue;
+                }
+                let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(key).to_string();
+                let Some(v) = crates.get(&krate) else { continue };
+                if !spec.contains_key("version") || v.starts_with("0.0.0-") {
+                    spec.insert("version".into(), toml::Value::String(format!("={v}")));
+                    changed = true;
+                }
+            }
+        };
+        for t in dep_sections_mut(&mut m) {
+            pin(t);
+        }
+        if changed {
+            std::fs::write(&p, toml::to_string(&m)?)?;
         }
     }
     // the workspace: exactly these crates, with what the root's own Cargo.toml set for them (`[patch]`,
@@ -396,19 +427,8 @@ pub fn lay_out_from_tree(root: &Path, dirs: &[String], out: &Path) -> Result<Lai
                 }
             }
         };
-        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-                point(t);
-            }
-        }
-        if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-            for (_, t) in targets.iter_mut() {
-                for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                    if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
-                        point(t);
-                    }
-                }
-            }
+        for t in dep_sections_mut(&mut m) {
+            point(t);
         }
         std::fs::write(cap.join("Cargo.toml"), toml::to_string(&m)?)?;
     }
@@ -569,6 +589,26 @@ fn path_deps(manifest: &toml::Table, root: &Path, dir: &str) -> Vec<String> {
     out
 }
 
+/// A manifest's dependency tables, `[target.<cfg>]` ones included, to change in place (as `dep_sections` reads them).
+pub(crate) fn dep_sections_mut(manifest: &mut toml::Table) -> Vec<&mut toml::Table> {
+    const KEYS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let mut v = Vec::new();
+    for (key, value) in manifest.iter_mut() {
+        if KEYS.contains(&key.as_str()) {
+            v.extend(value.as_table_mut());
+        } else if key == "target" {
+            for (_, target) in value.as_table_mut().into_iter().flatten() {
+                for (k, t) in target.as_table_mut().into_iter().flatten() {
+                    if KEYS.contains(&k.as_str()) {
+                        v.extend(t.as_table_mut());
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 fn dep_sections(manifest: &toml::Table) -> Vec<&toml::Table> {
     let mut v = Vec::new();
     for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
@@ -625,6 +665,35 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Brings the workspace's `Cargo.lock` up to its crates when it lacks one of them (a crate created or added since the
+/// last cargo command) or there's none (a repository that commits no lock): `cargo metadata` resolves the new ones
+/// and keeps what's locked, as a `cargo build` would. Best effort: without cargo, or offline, the lock stays.
+pub fn ensure_lock_covers_workspace(root: &Path) {
+    let names: Vec<String> = crate::workspace::manifest::discover(root, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.source == "cargo")
+        .filter_map(|d| crate_name(&root.join(&d.path)))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let locked: std::collections::HashSet<String> = std::fs::read_to_string(root.join("Cargo.lock"))
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+        .and_then(|l| l.get("package")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        // (the workspace's own crates: no source)
+        .filter(|p| p.get("source").is_none())
+        .filter_map(|p| p.get("name")?.as_str().map(String::from))
+        .collect();
+    if names.iter().all(|n| locked.contains(n)) {
+        return;
+    }
+    let _ = Command::new("cargo").args(["metadata", "--format-version", "1"]).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
@@ -735,6 +804,23 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dependency_tables_include_the_targets_ones_and_nothing_else() {
+        let mut m: toml::Table = toml::from_str(
+            "[package]\nname = \"a\"\n[dependencies]\nx = \"1\"\n[dev-dependencies]\ny = \"1\"\n[target.'cfg(unix)'.build-dependencies]\nz = \"1\"\n[target.'cfg(unix)'.other]\nw = \"1\"\n[features]\nf = []\n",
+        )
+        .unwrap();
+        let mut names: Vec<String> = super::dep_sections_mut(&mut m).into_iter().flat_map(|t| t.keys().cloned().collect::<Vec<_>>()).collect();
+        names.sort();
+        assert_eq!(names, vec!["x", "y", "z"]);
+        // in place: a change through them is the manifest's
+        for t in super::dep_sections_mut(&mut m) {
+            t.insert("added".into(), toml::Value::String("2".into()));
+        }
+        assert_eq!(m["target"]["cfg(unix)"]["build-dependencies"]["added"].as_str(), Some("2"));
+        assert!(m["features"].get("added").is_none());
+    }
+
     #[test]
     fn a_crates_manifest_resolves_what_it_inherits() {
         let d = std::env::temp_dir().join(format!("bitx-cargo-resolve-{}", std::process::id()));
