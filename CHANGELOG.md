@@ -15,6 +15,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   workspace's TypeScript 7.0.2 has no compiler API". `bitx impact --repo` type-checks a consumer on TypeScript 7.1 the
   same way, its uses that break reported on their lines; it couldn't check one before.
 
+### Fixed
+
+- A type parameter added with a default no longer leaves the types using it to review. A member now typed by the new
+  parameter, defaulting to the type it had (`context?: Ctx` → `context?: TContext`, `TContext = Ctx`), is compatible;
+  an unchanged alias of the changed type (`type Alias<R> = Client<R>`) TypeScript couldn't compare is that type's
+  change, listed once, not a second line to review.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

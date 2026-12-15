@@ -464,6 +464,36 @@ function judge(ts, item, program) {
     }
     return null;
   };
+  // the names of a declaration's own type parameters (an interface's or class's are its declared type's arguments, a
+  // type alias's its alias arguments)
+  const typeParamNames = (side, name) => {
+    const sym = resolve(side.map.get(name));
+    if (!sym) return null;
+    const t = checker.getDeclaredTypeOfSymbol(sym);
+    return new Set(x.parts(t).filter((p) => p.flags & ts.TypeFlags.TypeParameter && x.symbol(p)).map((p) => String(x.symbol(p).escapedName)));
+  };
+  // whether `n` is `o` but for a type parameter `owner` gained - not one it had (code passing it would get another
+  // type) - whose default is `o`'s type, `undefined`/`null` alongside it as `o` has them
+  const defaultsToOld = (o, n, owner) => {
+    const nullish = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
+    const params = membersOf(n).filter((u) => u.flags & ts.TypeFlags.TypeParameter);
+    if (params.length !== 1 || membersOf(n).some((u) => u !== params[0] && !(u.flags & nullish))) return false;
+    const param = params[0];
+    const sym = x.symbol(param);
+    if (!sym || !x.declFiles(sym).some((f) => newRoot && f.startsWith(newRoot))) return false;
+    const [had, has] = [typeParamNames(before, owner), typeParamNames(after, owner)];
+    const pname = String(sym.escapedName);
+    if (!had || !has || had.has(pname) || !has.has(pname)) return false;
+    const fallback = checker.getDefaultFromTypeParameter(param);
+    if (!fallback) return false;
+    const nullishOf = (t) => membersOf(t).reduce((acc, u) => acc | (u.flags & nullish), 0);
+    if (nullishOf(o) !== nullishOf(n)) return false;
+    const old = nonNull(o);
+    if (old.flags & ts.TypeFlags.TypeParameter) return false;
+    if (old === fallback) return true;
+    if (!namesTreeTypes(old) && !namesTreeTypes(fallback)) return checker.isTypeAssignableTo(old, fallback) && checker.isTypeAssignableTo(fallback, old);
+    return canon(norm(text(old))) === canon(norm(text(fallback)));
+  };
   const out = [];
   // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its
   // own verdict)
@@ -552,6 +582,13 @@ function judge(ts, item, program) {
     // identity): `(size: Size) => number` reads the same when `Size` lost a literal
     if (ot === nt && ((fits && takes) || namesTreeTypes(o) || namesTreeTypes(n))) {
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: change.change === 'removed' ? 'still there, the same type: inherited or re-exported (TypeScript)' : 'same type (TypeScript)' });
+      continue;
+    }
+    // a member now typed by a type parameter its owner gained with a default of the type it had (`context?:
+    // ClientContext` → `context?: TContext`, `TContext extends object = ClientContext`): code not naming the
+    // parameter gets the default - the same type
+    if (!fits && owner && defaultsToOld(o, n, owner[0])) {
+      out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: 'now a type parameter added with a default of the type it had: code not naming the parameter gets the same type (TypeScript)', before: short(ot), after: short(nt) });
       continue;
     }
     // it doesn't fit, but the comparison crossed types compared by identity: not a verdict

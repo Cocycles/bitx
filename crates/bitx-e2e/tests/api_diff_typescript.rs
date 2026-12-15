@@ -214,3 +214,29 @@ fn typescript_judges_implementers_widened_outputs_and_internal_api() {
     assert_eq!(verdict("helper"), "internal", "{text}");
     assert!(changes.iter().all(|c| c["name"] != "Plugin.onInit" || c["verdict"] != "breaking"), "{text}");
 }
+
+/// A type parameter added with a default (trpc's `TRPCProcedureOptions<TContext extends object = Record<string,
+/// unknown>>`): a member now typed by it, defaulting to the type it had, is the same type for code not naming it; an
+/// alias of the changed type (`type Alias<T> = Client<T>`) is that type's change, listed once. A member typed by a
+/// parameter the type already had - code passing it gets another type - isn't.
+#[test]
+fn a_member_typed_by_a_type_parameter_added_with_its_old_type_as_default_is_compatible() {
+    let Some(h) = workspace(
+        "export type Ctx = Record<string, unknown>;\nexport interface Options { context?: Ctx; signal?: string }\nexport interface Box<T = string> { value: number }\nexport interface Client<R> { router: R; options: Options }\nexport type Alias<R> = Client<R>;\n",
+    ) else {
+        return;
+    };
+    h.write(
+        "comps/card/index.ts",
+        "export type Ctx = Record<string, unknown>;\nexport interface Options<TContext extends object = Record<string, unknown>> { context?: TContext; signal?: string }\nexport interface Box<T = string> { value: T }\nexport interface Client<R, TContext extends object = Ctx> { router: R; options: Options<TContext> }\nexport type Alias<R> = Client<R>;\n",
+    );
+    let v = h.json("api --diff");
+    let changes: Vec<serde_json::Value> = v.as_array().into_iter().flatten().flat_map(|c| c["changes"].as_array().cloned().unwrap_or_default()).collect();
+    let verdict = |n: &str| changes.iter().find(|c| c["name"] == n).map(|c| c["verdict"].as_str().unwrap_or_default().to_string()).unwrap_or_else(|| "absent".into());
+    let text = v.to_string();
+    assert_eq!(verdict("Options"), "feature", "{text}");
+    assert_eq!(verdict("Options.context"), "compatible", "{text}");
+    assert_eq!(verdict("Client"), "feature", "{text}");
+    assert!(verdict("Alias") == "absent" || verdict("Alias") == "compatible", "{text}");
+    assert_ne!(verdict("Box.value"), "compatible", "{text}");
+}
