@@ -3809,7 +3809,7 @@ pub fn run_action(name: &str, remote_name: &str, options: Option<&str>) -> Resul
 /// An install whose workspace needs Bit's core aspects linked while Bit's runtime isn't on the machine (an install never
 /// downloads it)
 fn core_aspects_pending_note() -> &'static str {
-    bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (~1 GB, once per machine)")
+    bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (once per machine)")
 }
 
 /// The workspace's own lifecycle scripts that ran (`postinstall`, `prepare` …): one line each; a failed one with the

@@ -306,7 +306,7 @@ fn bit_core_ready(nm: &Path) -> bool {
 /// runs Bit's code (never by native commands: status, snap, export…). Workspaces get only links to its core aspects.
 pub fn bit_core() -> Result<PathBuf> {
     let ver = crate::install::bit_runtime_version();
-    bit_core_titled(&format!("installing Bit's runtime (first time, ~1 GB, into ~/.bitx: Bit {ver})"))
+    bit_core_titled(&format!("setting up Bit's runtime (first time only, into ~/.bitx: Bit {ver})"))
 }
 
 /// [`bit_core`], `title` the line that stays above the install's progress when it's installed now
@@ -511,7 +511,7 @@ pub fn for_workspace(nm: &Path) -> Result<RuntimeStep> {
         return Ok(RuntimeStep::Nothing);
     }
     if own_bit_core().is_none() {
-        bit_core_titled("· getting Bit's runtime (first time, ~1 GB)")?;
+        bit_core_titled("· setting up Bit's runtime (first time only)")?;
         return Ok(RuntimeStep::Installed);
     }
     if outdated() {
