@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `bitx impact` and `bitx api --diff` judge type changes with a workspace's TypeScript 7.1 or later, through its new
+  API (`typescript/sync`, the native compiler answering over stdio), as they do with TypeScript 5 and 6 in process.
+  TypeScript 7 has no compiler API in the JS package, so its type changes were left to syntax, while the output said
+  TypeScript had judged them ("0 verdicts"). TypeScript 7.0, which ships no API, is now said to be the reason: "the
+  workspace's TypeScript 7.0.2 has no compiler API".
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

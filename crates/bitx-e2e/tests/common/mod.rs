@@ -663,8 +663,10 @@ pub fn version_numbers(v: &str) -> Vec<u64> {
 fn find_typescript(only_five: bool) -> Option<PathBuf> {
     if let Some(ts) = std::env::var_os("BITX_E2E_TYPESCRIPT").map(PathBuf::from) {
         let version = fs::read_to_string(ts.join("package.json")).ok().and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()).and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_default();
-        if !ts.join("lib").join("typescript.js").is_file() {
-            eprintln!("BITX_E2E_TYPESCRIPT={} has no lib/typescript.js: looking under ~/.bitx/runtime", ts.display());
+        // (a TypeScript 7.1 on has no lib/typescript.js: its API is `typescript/sync`, a tsc process bitx talks to)
+        let native = ts.join("dist").join("api").join("sync").join("api.js").is_file();
+        if !ts.join("lib").join("typescript.js").is_file() && !native {
+            eprintln!("BITX_E2E_TYPESCRIPT={} has no lib/typescript.js nor TypeScript 7's API: looking under ~/.bitx/runtime", ts.display());
         } else if only_five && !version.starts_with("5.") {
             eprintln!("BITX_E2E_TYPESCRIPT={} is TypeScript {version}, not 5.x: looking under ~/.bitx/runtime", ts.display());
         } else {
