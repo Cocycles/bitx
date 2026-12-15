@@ -536,9 +536,9 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
     let capsules = version_capsules(ws, repo, versions, &root)?;
-    crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
+    let compile_only = crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
-    let run = crate::build_pipeline::run(ws, &capsules, &root, opts)?;
+    let run = crate::build_pipeline::run(ws, &capsules, &compile_only, &root, opts)?;
     report.tasks = run.tasks;
     for t in &report.tasks {
         for (id, errs) in t.failed() {

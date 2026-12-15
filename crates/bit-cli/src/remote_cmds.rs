@@ -3298,9 +3298,9 @@ fn build_pipeline_in(ws: &Workspace, out: &Path, ids: &[bit_core::models::Compon
     let build_root = bit_core::build_pipeline::prepare_root(ws)?;
     let root = &build_root.dir;
     let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, root)?;
-    bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
+    let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
     let started = Instant::now();
-    let run = bit_core::build_pipeline::run(ws, &capsules, root, opts);
+    let run = bit_core::build_pipeline::run(ws, &capsules, &compile_only, root, opts);
     // what built, even when a task failed (its output is what there is to look at)
     bit_core::build_pipeline::mirror_capsules(&capsules, out)?;
     Ok(bit_core::local_build::BuildReport { tasks: run?.tasks, ms: started.elapsed().as_millis(), ..Default::default() })

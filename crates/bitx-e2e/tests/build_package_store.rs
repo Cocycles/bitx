@@ -201,3 +201,68 @@ fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
     assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
     assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
 }
+
+/// comp2, never exported, with a type-only export comp1 uses and a test that leaves a marker when it runs. Its
+/// workspace copy as an env pointing `types` at its dist leaves it: declarations from the workspace compile that lack
+/// the type-only export, which a dependent reading that copy misses (TS2724). Returns the marker's path.
+fn an_unexported_dependency_with_dist_types(h: &Helper, shape: &str) -> std::path::PathBuf {
+    let marker = h.root.join("comp2-tests-ran");
+    h.write("comp2/src/shape.ts", shape);
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
+    h.write(
+        "comp2/src/shape.spec.ts",
+        &format!("import {{ writeFileSync }} from 'fs';\n\nit('runs only when comp2 is built', () => {{\n  writeFileSync({:?}, 'ran');\n}});\n", marker.to_string_lossy()),
+    );
+    h.bit("add comp2 --main src/index.ts");
+    set_bitmap_config(h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
+    h.write("comp1/index.ts", "import type { Shape } from '@remote-scope/comp2';\nimport { SHAPES } from '@remote-scope/comp2';\n\nexport const first: Shape = SHAPES[0];\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    let link = "node_modules/@remote-scope/comp2";
+    let mut pj: Value = serde_json::from_str(&fs::read_to_string(h.path(&format!("{link}/package.json"))).unwrap()).unwrap();
+    pj["types"] = json!("dist/src/index.d.ts");
+    h.write(&format!("{link}/package.json"), &serde_json::to_string_pretty(&pj).unwrap());
+    h.write(&format!("{link}/dist/src/index.d.ts"), "export { SHAPES } from './shape';\n");
+    h.write(&format!("{link}/dist/src/shape.d.ts"), "export declare const SHAPES: readonly string[];\n");
+    marker
+}
+
+/// A dependency outside a partial build that has no published package (never exported; the same for a registry the
+/// build can't reach) is compiled with its own env's compiler before the build's compile, as legacy's compiler task
+/// compiles its dependency capsules: its declarations exist when comp1 type-checks against them (before, its
+/// workspace copy had none: TS2305 on the type-only export). Only its compile runs - not its tests, nor any other
+/// task - and it isn't one of the build's components.
+#[test]
+fn an_unexported_dependency_outside_the_build_is_compiled_for_its_declarations() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n");
+    let out = h.run("build comp1");
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS2724"), "{}", out.out);
+    assert!(out.out.contains("✓ 1 component ·"), "{}", out.out);
+    assert!(!out.out.contains("note:"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+    // (its compile, as legacy's `[dependency]` task, and nothing else)
+    let dependency: Vec<&str> = out.out.lines().filter(|l| l.starts_with("[dependency]") && l.contains("] ") && l.contains(": ")).collect();
+    assert!(dependency.iter().any(|l| l.contains("Compiler")), "{}", out.out);
+    assert!(!dependency.iter().any(|l| ["Tester", "Linter", "Preview", "Pkg", "Schema"].iter().any(|t| l.contains(&format!("[{t}")))), "{}", out.out);
+    // its declarations written in the build root's copy, never into the workspace's
+    assert!(!fs::read_to_string(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts")).unwrap().contains("Shape"));
+    // a full build is the same as ever: both components built, nothing compiled on the side
+    let full = h.run("build");
+    assert!(full.ok && full.out.contains("✓ 2 components ·") && !full.out.contains("[dependency]"), "{}", full.out);
+}
+
+/// The dependency's own compile fails: legacy compiles it as a dependency capsule and prints its errors. Here it isn't
+/// one of the build's components: its errors are a note, not the build's failure, and comp1 compiles against what
+/// the dependency has (what its compile emitted, or its source).
+#[test]
+fn a_dependency_outside_the_build_that_fails_to_compile_is_a_note() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n");
+    let out = h.run("build comp1");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("note: remote-scope/comp2 is outside this build") && out.out.contains("TS2322"), "{}", out.out);
+    assert!(out.out.contains("✓ 1 component ·") && !out.out.contains("TS2305") && !out.out.contains("TS2724"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+}

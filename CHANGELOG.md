@@ -6,6 +6,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
+  against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
+  company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
+  removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
+  dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
+  such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't counted, packed or snapped with the
+  build. If its compile fails, the errors print as a note, not a build failure, and its dependents compile against
+  whatever it has. The published package is still used whenever it can be.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

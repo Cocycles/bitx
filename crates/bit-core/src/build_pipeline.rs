@@ -84,6 +84,9 @@ pub struct PipelineRun {
     pub components: HashMap<ComponentId, ComponentBuild>,
     /// whether the snap/tag pipeline ran (it doesn't after a failed build pipeline)
     pub deployed: bool,
+    /// the compile errors of dependencies outside the build, compiled only for their declarations ([`run`]): notes,
+    /// never the build's failures - (component, its errors)
+    pub notes: Vec<(String, Vec<String>)>,
 }
 
 /// Where a workspace's capsules go, one dir per workspace: where legacy keeps its own (~/Library/Caches on macOS and
@@ -286,7 +289,10 @@ fn copy_dir(from: &Path, to: &Path, top: bool) -> Result<()> {
 /// other). A link into the store the install's plan doesn't have at the root (an older install's) is left out:
 /// legacy's capsules get only their components' dependencies, and a stale `@types/*` there would be an implicit type
 /// library of every capsule's compile. Each capsule gets its component's own versions too ([`link_capsule_versions`]).
-pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule]) -> Result<()> {
+/// Returns the workspace components outside the build that the root holds as their workspace copies (not their
+/// published packages), as compile-only capsules: the host compiles those the build reaches with their own envs
+/// before the build's compile ([`run`]), as legacy's isolator keeps them capsules its compiler task compiles.
+pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule]) -> Result<Vec<Capsule>> {
     let started = std::time::Instant::now();
     let nm = root.join("node_modules");
     if nm.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -319,6 +325,7 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
     for (pkg, dir) in &own {
         crate::platform::link_dir_absolute(dir, &nm.join(pkg))?;
     }
+    let mut compile_only = Vec::new();
     if let Some(store) = &store {
         link_capsule_versions(ws, capsules, store, &at_root)?;
         let bitmap = ws.bitmap()?;
@@ -345,11 +352,27 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         for (pkg, dir) in &outside {
             let at = root.join(DEPS_DIR).join(pkg);
             crate::platform::link_dir(&at, &nm.join(pkg))?;
-            let root_dir = component_of_package(dir).and_then(|id| bitmap.entries.iter().find(|e| e.id() == id).map(|e| e.root_dir().to_string()));
+            let id = component_of_package(dir);
+            let root_dir = id.as_ref().and_then(|id| bitmap.entries.iter().find(|e| &e.id() == id).map(|e| e.root_dir().to_string()));
             link_own_versions(ws, pkg, root_dir.as_deref(), &at.join("node_modules"), store, &at_root)?;
+            if let Some(id) = id.filter(|_| !published.contains_key(pkg)) {
+                // (its compile rewrites its package.json - the source `types` hidden - and writes its dist: never into
+                // a file shared with the workspace's copy, as a hard link would be where the root can't clone)
+                own_file(&at.join("package.json"))?;
+                compile_only.push(Capsule { id, dir: at, package: pkg.clone() });
+            }
         }
     }
     crate::progress::log(&format!("capsules root node_modules linked in {} ms", started.elapsed().as_millis()));
+    Ok(compile_only)
+}
+
+/// A file made the copy's own: a hard link to another copy's file replaced by a file of its own, with its content.
+fn own_file(path: &Path) -> Result<()> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(()) };
+    let tmp = path.with_extension("bitx-own");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -995,7 +1018,11 @@ fn is_native(aspect: &str, name: &str) -> bool {
 }
 
 /// Runs the build pipeline (then `opts.deploy`'s) on the capsules, the tasks' output streamed to the terminal.
-pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOptions) -> Result<PipelineRun> {
+/// `compile_only`: the workspace components outside the build the root holds as workspace copies
+/// ([`link_root_node_modules`]). Those the capsules reach are compiled first, each with its own env's compiler, as
+/// legacy's compiler task compiles its dependency capsules: their declarations exist before a dependent compiles.
+/// Nothing else runs on them, and they're no part of the build's results: a compile error of theirs is a note.
+pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root: &Path, opts: &PipelineOptions) -> Result<PipelineRun> {
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to run the build pipeline (none found on PATH)"))?;
     // Bit's builder loads the workspace as legacy does, from a .bitmap on disk: a manifest-mode workspace has its
     // components only in its manifests, so their .bitmap is written for the run (the same components bitx sees) and
@@ -1029,7 +1056,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
         std::thread::spawn(move || tee_output(err, echo, activity))
     });
     let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
-    let result = drive(ws, &mut child, &bit, capsules, root, opts, &activity, &mut cache);
+    let result = drive(ws, &mut child, &bit, capsules, compile_only, root, opts, &activity, &mut cache);
     match child.try_wait() {
         Ok(Some(status)) => tracked.finish(&status),
         _ => {
@@ -1043,12 +1070,41 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
         let _ = t.join();
     }
     let _ = std::fs::remove_file(&script);
+    if let Ok(run) = &result {
+        print_notes(&run.notes);
+    }
     result
+}
+
+/// The compile errors of the dependencies compiled only for their declarations, after the build's output: legacy
+/// prints a dependency capsule's compile, and bitx doesn't fail the build on it - the dependency isn't built here,
+/// its dependents compiled against what it emitted (or its source).
+fn print_notes(notes: &[(String, Vec<String>)]) {
+    if notes.is_empty() {
+        return;
+    }
+    crate::progress::clear();
+    let mut out = String::new();
+    for (id, errors) in notes {
+        out.push_str(&format!("note: {id} is outside this build and was compiled only for its declarations; its compile failed, and its dependents compiled against what it has:\n"));
+        for e in errors.iter().take(20) {
+            for l in e.lines() {
+                out.push_str(&format!("  {l}\n"));
+            }
+        }
+        if errors.len() > 20 {
+            out.push_str(&format!("  … and {} more (build it to see all of them)\n", errors.len() - 20));
+        }
+    }
+    eprint!("{out}");
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(output_log()) {
+        let _ = f.write_all(out.as_bytes());
+    }
 }
 
 /// The host's conversation: the job, its questions answered, its result read.
 #[allow(clippy::too_many_arguments)]
-fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: &[Capsule], root: &Path, opts: &PipelineOptions, activity: &Watch, cache: &mut crate::task_cache::BuildCache) -> Result<PipelineRun> {
+fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: &[Capsule], compile_only: &[Capsule], root: &Path, opts: &PipelineOptions, activity: &Watch, cache: &mut crate::task_cache::BuildCache) -> Result<PipelineRun> {
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the build pipeline host has no stdin"))?;
     let stdout = read_lines(child.stdout.take().ok_or_else(|| anyhow!("the build pipeline host has no stdout"))?);
     let idle = idle_timeout();
@@ -1059,8 +1115,9 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "workspaceDir": ws.root,
         "ids": capsules.iter().map(|c| c.id.to_string()).collect::<Vec<_>>(),
         "capsules": capsules.iter().map(|c| (c.id.to_string(), json!(c.dir))).collect::<serde_json::Map<String, Value>>(),
+        "compileOnly": compile_only.iter().map(|c| (c.id.to_string(), json!(c.dir))).collect::<serde_json::Map<String, Value>>(),
         "capsulesRootDir": root,
-        "envs": expected_envs(ws, capsules),
+        "envs": expected_envs(ws, capsules.iter().chain(compile_only)),
         "deploy": opts.deploy.map(|d| if d == Deploy::Snap { "snap" } else { "tag" }),
         "skipTests": opts.skip_tests,
         "skipTasks": opts.skip_tasks,
@@ -1281,11 +1338,13 @@ impl std::error::Error for HostIdle {}
 
 /// The env bitx resolves for each component built (as compile does): the host warns when Bit's runtime couldn't load
 /// it, instead of the task errors building with Bit's default env brings.
-fn expected_envs(ws: &Workspace, capsules: &[Capsule]) -> serde_json::Map<String, Value> {
+fn expected_envs<'a>(ws: &Workspace, capsules: impl Iterator<Item = &'a Capsule>) -> serde_json::Map<String, Value> {
+    let ids: std::collections::HashSet<&ComponentId> = capsules.map(|c| &c.id).collect();
     let envs = crate::compile::component_envs(ws).unwrap_or_default();
     envs.into_iter()
-        .filter(|(id, _, _)| capsules.iter().any(|c| &c.id == id))
-        .filter_map(|(id, _, env)| Some((id.to_string(), json!(env?.0))))
+        .filter(|(id, _, _)| ids.contains(id))
+        // (`<env>@<version>`: the host loads a compile-only dependency's env by it)
+        .filter_map(|(id, _, env)| env.map(|(e, v)| (id.to_string(), json!(if v.is_empty() { e } else { format!("{e}@{v}") }))))
         .collect()
 }
 
@@ -1546,7 +1605,13 @@ fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
             },
         );
     }
-    PipelineRun { tasks, components, deployed: msg["deployed"] == true }
+    let notes = msg["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| Some((n["id"].as_str()?.to_string(), n["errors"].as_array().into_iter().flatten().map(error_text).collect())))
+        .collect();
+    PipelineRun { tasks, components, deployed: msg["deployed"] == true, notes }
 }
 
 #[cfg(test)]
@@ -1713,8 +1778,8 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences"];
-        let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\n");
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "errorText", "noteCompileOnly", "notedCompileOnly", "setAsideCompileOnly"];
+        let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\nconst NO_MESSAGE = 'no message';\n");
         for n in names {
             out.push_str(&host_function(n));
             out.push('\n');
@@ -1936,6 +2001,33 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
 "#;
         let Some(out) = run_host_script("other-env", body) else { return };
         assert_eq!(out, "[[1],[0],[1]]");
+    }
+
+    /// A dependency compiled only for its declarations, rebuilt by the build's compile (a project reference): its row's
+    /// errors are notes, never the task's failure - but one in the task's own component's file goes to that component.
+    /// Its error on the dependent's row is left out when its own compile noted it already, else it's the dependent's.
+    /// A diagnostic in its files that no row has, and that its compile noted, isn't printed again.
+    #[test]
+    fn a_compile_only_dependencys_errors_are_notes_not_the_builds() {
+        let body = r#"
+const cap = (id) => ({ path: `/caps/${id}`, component: comp(`s/${id}`) });
+const [lib, app] = [cap('lib'), cap('app')];
+const network = { graphCapsules: [lib, app], seedersCapsules: [app] };
+const libError = "/caps/lib/index.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.";
+const appError = "/caps/app/index.ts(3,1): error TS2304: Cannot find name 'x'.";
+const otherLib = "/caps/lib/other.ts(2,1): error TS2551: Property 'b' does not exist.";
+const state = () => ({ compileOnly: new Set(['s/lib']), notes: new Map([['s/lib', [libError]]]), compilingDependencies: false });
+const opts = { realpath: () => undefined };
+const st = state();
+const r = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError, appError] }, { component: app.component, errors: [libError, otherLib] }] }, network, st, opts);
+const rows = r.componentsResults.map((row) => [bare(row.component.id), row.errors.length]);
+const unchanged = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError] }] }, network, { ...state(), compilingDependencies: true }, opts).componentsResults.length;
+const printed = [];
+placeReportedDiagnostics({ componentsResults: [{ component: app.component, errors: [] }] }, network, [{ text: libError, fileName: '/caps/lib/index.ts' }, { text: otherLib, fileName: '/caps/lib/other.ts' }], { ...opts, compileOnly: state(), print: (t) => printed.push(t) });
+console.log(JSON.stringify({ rows, notes: st.notes.get('s/lib').length, unchanged, printed: printed.length }));
+"#;
+        let Some(out) = run_host_script("compile-only", body) else { return };
+        assert_eq!(out, r#"{"rows":[["s/app",2]],"notes":1,"unchanged":1,"printed":1}"#);
     }
 
     /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't
