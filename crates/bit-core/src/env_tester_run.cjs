@@ -167,5 +167,11 @@ function fileResults(tests) {
 
 main().catch((err) => {
   process.stderr.write(`bitx test: the env's tester failed: ${(err && err.stack) || err}\n`);
+  // (why the run failed before it reported any spec file: bitx reports each of them as one that couldn't run, with it)
+  if (process.env.BITX_TEST_CRASH) {
+    try {
+      require('fs').writeFileSync(process.env.BITX_TEST_CRASH, String((err && err.message) || err));
+    } catch {}
+  }
   process.exit(1);
 });
