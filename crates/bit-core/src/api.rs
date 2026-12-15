@@ -2416,30 +2416,6 @@ mod tests {
         assert_eq!(pass.refined, 1);
     }
 
-    /// trpc: `TRPCClient<TRouter>` gained `TContext = …`; `type CreateTRPCClient<TRouter> = TRPCClient<TRouter>`,
-    /// unchanged, was left to review through it - its change is TRPCClient's, listed on its own
-    #[test]
-    fn an_alias_of_the_changed_declaration_left_to_review_goes() {
-        let probe = |name: &str, sig: &str, verdict: &str| ApiChange { name: name.into(), kind: "type".into(), change: "changed".into(), before: Some(sig.into()), after: Some(sig.into()), verdict: verdict.into(), reason: Some(format!("{DEPENDENT_LABEL}TRPCClient`: TypeScript compares the types it names by identity across the two versions")), probe: true };
-        let mut changes = std::collections::BTreeMap::from([(
-            "a".to_string(),
-            vec![
-                probe("CreateTRPCClient", "type CreateTRPCClient<TRouter extends AnyRouter> = TRPCClient<TRouter>", REVIEW),
-                probe("Wrapped", "type Wrapped<TRouter extends AnyRouter> = TRPCClient<TRouter> | null", REVIEW),
-                probe("Broken", "type Broken<TRouter extends AnyRouter> = TRPCClient<TRouter>", BREAKING),
-            ],
-        )]);
-        settle_probes(&mut changes, &mut TypesPass::default());
-        let names: Vec<&str> = changes["a"].iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["Wrapped", "Broken"]);
-        assert!(alias_of("type A = X", "X"));
-        assert!(alias_of("export type A<T> = X<T, () => void>;", "X"));
-        assert!(!alias_of("type A<T> = X<T>[]", "X"));
-        assert!(!alias_of("type A<T> = XY<T>", "X"));
-        assert!(!alias_of("interface A<T> extends X<T> {}", "X"));
-        assert_eq!(dependent_via(Some(&format!("{INTERNAL_LABEL}: {DEPENDENT_LABEL}X`: why"))), Some("X".into()));
-    }
-
     /// internal API's inferred types are probed too: what TypeScript finds changed is listed as internal, an
     /// unchanged or uncompared one isn't said
     #[test]
@@ -5843,47 +5819,6 @@ fn typescript_api(api: &PackageApi) -> bool {
     !crate::core_envs::all().iter().any(|e| e.reads_api_of(&api.main_file))
 }
 
-/// The declaration a dependent change TypeScript judged is through: `X` of `through \`X\`: …`
-fn dependent_via(reason: Option<&str>) -> Option<String> {
-    let r = reason?;
-    let r = r.strip_prefix(&format!("{INTERNAL_LABEL}: ")).unwrap_or(r);
-    r.strip_prefix(DEPENDENT_LABEL)?.split_once('`').map(|(via, _)| via.to_string())
-}
-
-/// Whether a type alias's declaration is `via` and nothing else: `type A<T> = X<T>`, `type A = X`
-fn alias_of(signature: &str, via: &str) -> bool {
-    let sig = one_line(signature);
-    let Some((head, target)) = sig.split_once(" = ") else { return false };
-    if !head.trim_start_matches("export ").trim_start_matches("declare ").starts_with("type ") {
-        return false;
-    }
-    let target = target.trim().trim_end_matches(';').trim();
-    let Some(args) = target.strip_prefix(via) else { return false };
-    if args.is_empty() {
-        return true;
-    }
-    // (its type arguments closing at the very end: `X<T>`, not `X<T> | Y`)
-    let mut depth = 0i32;
-    let mut prev = ' ';
-    for (i, ch) in args.char_indices() {
-        let arrow = ch == '>' && prev == '=';
-        prev = ch;
-        match ch {
-            _ if arrow => {}
-            '<' | '(' | '[' | '{' => depth += 1,
-            '>' | ')' | ']' | '}' => {
-                depth -= 1;
-                if depth == 0 && i != args.len() - 1 {
-                    return false;
-                }
-            }
-            _ if depth == 0 => return false,
-            _ => {}
-        }
-    }
-    args.starts_with('<') && depth == 0
-}
-
 const PROBE_REASON: &str = "type left to inference";
 /// A probe of internal API's inferred type
 const INTERNAL_PROBE_REASON: &str = "type left to inference (internal API)";
@@ -5911,9 +5846,6 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
                 REVIEW if c.reason.as_deref() == Some(INTERNAL_PROBE_REASON) => false,
                 // an export naming a changed declaration that TypeScript didn't compare: the change itself is listed
                 REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_PROBE_PREFIX)) => false,
-                // (and one that is that declaration under another name - `type A<T> = X<T>`, unchanged - left to
-                // review: its change is X's, listed as X's)
-                REVIEW if dependent_via(c.reason.as_deref()).is_some_and(|via| alias_of(c.before.as_deref().unwrap_or(""), &via)) => false,
                 // one it found changed through that declaration: a change of its own, its reason saying through what
                 _ if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) || r.strip_prefix(&format!("{INTERNAL_LABEL}: ")).is_some_and(|r| r.starts_with(DEPENDENT_LABEL))) => {
                     c.probe = false;
@@ -6940,6 +6872,11 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
             let internal_probe = c.probe && c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
             // (an export judged for the changed declaration its type names: its reason says which)
             let via = c.reason.as_deref().filter(|_| c.probe).and_then(|r| r.strip_prefix(DEPENDENT_PROBE_PREFIX)).map(|v| v.trim_end_matches('`').to_string());
+            // (one TypeScript couldn't judge either - types compared by identity: `type A<T> = X<T>`, its `T` each
+            // version's own - says nothing X's own change doesn't: left uncompared, it goes with the others)
+            if via.is_some() && verdict == REVIEW {
+                continue;
+            }
             apply_typescript_verdict(c, verdict, r["reason"].as_str());
             if let (Some(via), true) = (via, c.verdict != COMPATIBLE) {
                 c.reason = Some(format!("{DEPENDENT_LABEL}{via}`: {}", c.reason.clone().unwrap_or_default()));

@@ -466,32 +466,43 @@ function judge(ts, item, program) {
   };
   // the names of a declaration's own type parameters (an interface's or class's are its declared type's arguments, a
   // type alias's its alias arguments)
+  // (asked for each member of an owner: once per owner and side)
+  const typeParamsOf = new Map();
   const typeParamNames = (side, name) => {
-    const sym = resolve(side.map.get(name));
-    if (!sym) return null;
-    const t = checker.getDeclaredTypeOfSymbol(sym);
-    return new Set(x.parts(t).filter((p) => p.flags & ts.TypeFlags.TypeParameter && x.symbol(p)).map((p) => String(x.symbol(p).escapedName)));
+    const key = `${side === before ? 'old' : 'new'}\0${name}`;
+    if (!typeParamsOf.has(key)) {
+      const sym = resolve(side.map.get(name));
+      const names = sym && new Set();
+      for (const p of sym ? x.parts(checker.getDeclaredTypeOfSymbol(sym)) : []) {
+        const ps = p.flags & ts.TypeFlags.TypeParameter && x.symbol(p);
+        if (ps) names.add(String(ps.escapedName));
+      }
+      typeParamsOf.set(key, names);
+    }
+    return typeParamsOf.get(key);
   };
   // whether `n` is `o` but for a type parameter `owner` gained - not one it had (code passing it would get another
   // type) - whose default is `o`'s type, `undefined`/`null` alongside it as `o` has them
+  // (the cheap checks first: each is a request to the compiler on TypeScript 7)
   const defaultsToOld = (o, n, owner) => {
     const nullish = ts.TypeFlags.Undefined | ts.TypeFlags.Null;
-    const params = membersOf(n).filter((u) => u.flags & ts.TypeFlags.TypeParameter);
-    if (params.length !== 1 || membersOf(n).some((u) => u !== params[0] && !(u.flags & nullish))) return false;
-    const param = params[0];
+    const [om, nm] = [membersOf(o), membersOf(n)];
+    const others = nm.filter((u) => !(u.flags & nullish));
+    const param = others.length === 1 && others[0].flags & ts.TypeFlags.TypeParameter ? others[0] : null;
+    const nullishOf = (members) => members.reduce((acc, u) => acc | (u.flags & nullish), 0);
+    if (!param || nullishOf(om) !== nullishOf(nm)) return false;
+    // (the old type without its `undefined`/`null`: a union's other members as one type)
+    const rest = om.filter((u) => !(u.flags & nullish));
+    const old = rest.length === 1 ? rest[0] : nonNull(o);
+    if (old.flags & ts.TypeFlags.TypeParameter) return false;
     const sym = x.symbol(param);
     if (!sym || !x.declFiles(sym).some((f) => newRoot && f.startsWith(newRoot))) return false;
-    const [had, has] = [typeParamNames(before, owner), typeParamNames(after, owner)];
-    const pname = String(sym.escapedName);
-    if (!had || !has || had.has(pname) || !has.has(pname)) return false;
     const fallback = checker.getDefaultFromTypeParameter(param);
     if (!fallback) return false;
-    const nullishOf = (t) => membersOf(t).reduce((acc, u) => acc | (u.flags & nullish), 0);
-    if (nullishOf(o) !== nullishOf(n)) return false;
-    const old = nonNull(o);
-    if (old.flags & ts.TypeFlags.TypeParameter) return false;
-    if (old === fallback) return true;
-    if (!namesTreeTypes(old) && !namesTreeTypes(fallback)) return checker.isTypeAssignableTo(old, fallback) && checker.isTypeAssignableTo(fallback, old);
+    const pname = String(sym.escapedName);
+    const [had, has] = [typeParamNames(before, owner), typeParamNames(after, owner)];
+    if (!had || !has || had.has(pname) || !has.has(pname)) return false;
+    if (comparable(old, fallback)) return checker.isTypeAssignableTo(old, fallback) && checker.isTypeAssignableTo(fallback, old);
     return canon(norm(text(old))) === canon(norm(text(fallback)));
   };
   const out = [];

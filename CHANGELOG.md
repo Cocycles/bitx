@@ -19,7 +19,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - A type parameter added with a default no longer leaves the types using it to review. A member now typed by the new
   parameter, defaulting to the type it had (`context?: Ctx` → `context?: TContext`, `TContext = Ctx`), is compatible;
-  an unchanged alias of the changed type (`type Alias<R> = Client<R>`) TypeScript couldn't compare is that type's
+  an unchanged export naming the changed type (`type Alias<R> = Client<R>`) that TypeScript can't judge is that type's
   change, listed once, not a second line to review.
 
 ## [0.1.0-beta.1] - 2026-12-15
