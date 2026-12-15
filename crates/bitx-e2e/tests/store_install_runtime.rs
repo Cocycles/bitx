@@ -129,6 +129,50 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     assert!(!r.out.contains("getting Bit's runtime") && !r.out.contains("installing Bit's runtime"), "{}", r.out);
 }
 
+/// Through a company registry (npm's configuration names one), the default preview and the core templates come from
+/// bit.cloud's registry (a loopback stand-in here: `BITX_BIT_REGISTRY_URL`), as Bit's runtime does - each project's
+/// own `.npmrc` routing it there - so a company registry lacking their packages (a stale copy) can't stop them.
+#[test]
+fn a_company_registry_still_installs_the_preview_and_templates_from_bit_cloud() {
+    let h = Helper::new();
+    let rt = h.root.join("home/.bitx/runtime");
+    for e in fs::read_dir(&rt).into_iter().flatten().flatten() {
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            unlink(&e.path());
+        }
+    }
+    // the company registry: Bit's runtime and the store's packages, none of the preview's or the templates'
+    let company = h.npm_registry(&[]);
+    company.route_all(&h);
+    let in_store = ["@teambit/ui", "@teambit/preview", "typescript"];
+    company.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+    for (name, version) in OTHERS.iter().filter(|(n, _)| in_store.contains(n)) {
+        company.publish(&h, &Package::new(name, version));
+    }
+    // bit.cloud's stand-in: every one of them
+    let cloud = h.extra_npm_registry("bit-cloud", &[]);
+    for (name, version) in OTHERS {
+        cloud.publish(&h, &Package::new(name, version));
+    }
+    let cloud_url = cloud.url.trim_end_matches('/').to_string();
+    let env = [("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    let r = install_runtime(&h, &outside(&h), &env);
+    assert_eq!(r["installed"], true, "{r:#}");
+    let preview = rt.join("default-preview-1.0.10-2");
+    assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+    let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
+    assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
+    for project in [&preview, &generators] {
+        let rc = fs::read_to_string(project.join(".npmrc")).unwrap_or_default();
+        assert!(rc.contains(&format!("registry={cloud_url}/")) && rc.contains(&format!("@bitdev:registry={cloud_url}/")), "{}: {rc}", project.display());
+    }
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("the default preview: from {cloud_url} (bit.cloud's registry), not from ")), "{log}");
+    assert!(log.contains(&format!("the core templates: from {cloud_url} (bit.cloud's registry), not from ")), "{log}");
+}
+
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
 /// reported as updated, and current after (`BITX_RUNTIME_LOCK` names the stand-in release lockfile).
 #[test]

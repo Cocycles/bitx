@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Through a company registry, the default preview (`bitx start`, builds' previews) and the core templates (`bitx create`,
+  `bitx templates`) come from bit.cloud's registry too, as Bit's runtime does since beta.1, so a company registry's
+  stale copy of their packages no longer stops them; the company registry when bit.cloud's can't be used.
+  `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`) still installs from
+  the configured registry, which may be the only one with it.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
