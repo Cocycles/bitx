@@ -65,3 +65,50 @@ fn json_lists_the_uncompared_exports() {
     names.sort();
     assert_eq!(names, ["sum", "total"]);
 }
+
+/// pnpm's isolated layout (each package's dependencies in its own node_modules): the base's imports resolve as the
+/// workspace's, so an export whose type comes from an installed package, or from another package changed too, isn't a
+/// change when only a comment is - and an inferred type that does change still is.
+#[test]
+fn an_isolated_install_resolves_the_bases_imports() {
+    let Some(ts) = common::typescript_package() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    let link = |target: &std::path::Path, at: &std::path::Path| {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, at).unwrap();
+    };
+    let core = "export class Client { id = 1; }\n";
+    let lib = "import { createContext } from 'ctx';\nimport { Client } from 'core';\nexport * from 'ctx';\nexport const context = createContext(new Client());\nexport const useClient = () => context.value;\n";
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write(".gitignore", "node_modules\n");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/core/package.json", &json!({ "name": "core", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.write("packages/core/index.ts", core);
+    h.write("packages/lib/package.json", &json!({ "name": "lib", "version": "1.0.0", "main": "index.ts", "dependencies": { "core": "^1.0.0", "ctx": "^1.0.0" } }).to_string());
+    h.write("packages/lib/index.ts", lib);
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    h.write("node_modules/.pnpm/ctx@1.0.0/node_modules/ctx/package.json", &json!({ "name": "ctx", "version": "1.0.0", "types": "index.d.ts" }).to_string());
+    h.write("node_modules/.pnpm/ctx@1.0.0/node_modules/ctx/index.d.ts", "export interface Context<T> { value: T; }\nexport declare function createContext<T>(value: T): Context<T>;\n");
+    link(&ts, &h.ws.join("node_modules/typescript"));
+    link(&h.ws.join("node_modules/.pnpm/ctx@1.0.0/node_modules/ctx"), &h.ws.join("packages/lib/node_modules/ctx"));
+    link(&h.ws.join("packages/core"), &h.ws.join("packages/lib/node_modules/core"));
+
+    h.write("packages/core/index.ts", &format!("{core}// a comment\n"));
+    h.write("packages/lib/index.ts", &format!("{lib}// a comment\n"));
+    let v = h.json("impact --base HEAD --offline");
+    let changes = |v: &serde_json::Value| v["apiChanges"].as_object().map(|m| m.values().flat_map(|l| l.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(changes(&v).is_empty(), "{v:#}");
+
+    h.write("packages/lib/index.ts", &lib.replace("=> context.value", "=> context.value.id"));
+    let v = h.json("impact --base HEAD --offline");
+    let names: Vec<String> = changes(&v).iter().map(|c| c["name"].as_str().unwrap_or_default().to_string()).collect();
+    assert_eq!(names, ["useClient"], "{v:#}");
+}
