@@ -581,14 +581,15 @@ fn no_update_with_bit_cloud_off() {
     assert_eq!(runtime_snapshot(&project), before);
 }
 
-/// Through a company registry (npm's configuration names one that isn't bit.cloud's) Bit's release lockfile -
-/// bit.cloud's tarballs, other integrities than such a registry's copies - doesn't hold: an outdated runtime isn't
-/// updated from it (an update that failed on every install), and a first install resolves from that registry. A
-/// package of Bit's the registry lacks stops the runtime's install with one line - what's missing, and what the
-/// registry has to proxy - never the nested install's own output; the workspace's install still succeeds.
+/// Through a company registry (npm's configuration names one that isn't bit.cloud's) with the runtime kept on it
+/// (`BITX_RUNTIME_REGISTRY=company`), Bit's release lockfile - bit.cloud's tarballs, other integrities than such a
+/// registry's copies - doesn't hold: an outdated runtime isn't updated from it (an update that failed on every
+/// install), and a first install resolves from that registry. A package of Bit's the registry lacks stops the runtime's
+/// install with one line - what's missing, and what the registry has to proxy - never the nested install's own output;
+/// the workspace's install still succeeds.
 #[test]
 fn a_company_registry_never_installs_from_the_release_lockfile() {
-    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0")];
+    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_RUNTIME_REGISTRY", "company")];
 
     // installed before the release lockfile (no marker): left as it is
     let h = Helper::new();
@@ -627,6 +628,67 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     // (the whole story in the log)
     let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains("@teambit/component"), "{log}");
+}
+
+/// Through a company registry, Bit's runtime still comes from bit.cloud's registry (a loopback stand-in here:
+/// `BITX_BIT_REGISTRY_URL`), from the release lockfile, an `.npmrc` of its project's own routing it there: a company
+/// registry lacking a version of Bit's (a stale copy of its metadata) can't stop it. When bit.cloud's registry can't be
+/// reached, the runtime comes from the company registry, from scratch, as before.
+#[test]
+fn a_company_registry_still_installs_the_runtime_from_bit_cloud() {
+    let case = |cloud_url: Option<&str>, company_has_all: bool| -> (Helper, String, Run) {
+        let h = Helper::new();
+        without_runtime(&h);
+        // the company registry lacks @teambit/component (a stale copy), unless `company_has_all`
+        let company = h.npm_registry(&[]);
+        company.route_all(&h);
+        let bit = || Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } }));
+        company.publish(&h, &bit());
+        company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+        if company_has_all {
+            company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+        }
+        let cloud = h.extra_npm_registry("bit-cloud", &[]);
+        cloud.publish(&h, &bit());
+        cloud.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+        cloud.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+        let lock = h.root.join("release-pnpm-lock.yaml");
+        fs::write(&lock, standin_runtime_lock(&cloud, "1.0.0")).unwrap();
+        framework_workspace(&h);
+        let cloud_url = cloud_url.map(String::from).unwrap_or_else(|| cloud.url.trim_end_matches('/').to_string());
+        let lock = lock.to_string_lossy().into_owned();
+        let mut env = vec![("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_CLOUD", "off"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+        // (the release lockfile a stand-in's for bit.cloud's stand-in; with that unreachable, Bit's own, as anywhere -
+        // a stand-in's would hold on the company registry too: `BITX_RUNTIME_LOCK` is an explicit choice)
+        if !company_has_all {
+            env.push(("BITX_RUNTIME_LOCK", lock.as_str()));
+        }
+        let r = h.run_with("install", &env);
+        (h, cloud_url, r)
+    };
+
+    // from bit.cloud's registry: installed, from the release lockfile
+    let (h, cloud_url, r) = case(None, false);
+    assert!(r.ok && !r.out.contains("Bit's runtime couldn't"), "{}", r.out);
+    assert!(runtime_complete(&h), "{}", r.out);
+    let project = runtime_project(&h);
+    let rc = fs::read_to_string(project.join(".npmrc")).unwrap();
+    assert!(rc.contains(&format!("registry={cloud_url}/")) && rc.contains(&format!("@teambit:registry={cloud_url}/")), "{rc}");
+    assert!(project.join(".bitx-release-lock").exists());
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("Bit's runtime: from {cloud_url} (Bit's release lockfile), not from ")), "{log}");
+
+    // bit.cloud's registry unreachable: from the company registry, resolved there - no route, no release lockfile
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let (h, _, r) = case(Some(&dead_url), true);
+    assert!(r.ok && !r.out.contains("Bit's runtime couldn't"), "{}", r.out);
+    assert!(runtime_complete(&h), "{}", r.out);
+    let project = runtime_project(&h);
+    assert!(!project.join(".npmrc").exists() && !project.join(".bitx-release-lock").exists());
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("Bit's runtime: from {dead_url} failed, installing it from ")), "{log}");
 }
 
 /// bitx's own installs (Bit's runtime) take Bit's own packages (`@teambit`, `@bitdev`, `@bitdesign`) as a Bit release

@@ -20,6 +20,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   [docs/languages.md](docs/languages.md).
 - `bitx api` lists structs (Rust's, Go's) under their own heading, not under re-exports.
 
+## [0.1.0-beta.1] - 2026-12-15
+
+Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
+a company registry (it now comes from bit.cloud's registry), and package metadata that repeats a key.
+
+### Known issues
+
+- A partial build in the CI job (`bitx snap --build`, `bitx ci merge --build`, `bitx build <id>`) takes a dependency it
+  doesn't build from its published package. When that package can't be used (no registry access, a company registry
+  without credentials, or a dependency never exported), it falls back to the workspace copy, which has no type
+  declarations: a dependent whose types point at the dependency's `dist/*.d.ts` fails to type-check (TS2724). Legacy
+  compiles such a dependency with its env; bitx will in a later release.
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
 ### Fixed
 
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
@@ -39,6 +56,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   beside it.
 - An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup
   failed)`), not that connections are being cut, and a name with no DNS record isn't retried.
+- Bit's runtime installs when npm's configuration names a company registry (an Artifactory): it comes from bit.cloud's
+  registry, from Bit's release lockfile, so a company registry's stale copy of a package (a version it doesn't list
+  yet) no longer stops it. When bit.cloud's registry can't be used from the network, it installs from the company
+  registry as before; `BITX_RUNTIME_REGISTRY=company` keeps it there.
+- An install reads a registry's package metadata that repeats a key (an Artifactory's copy can carry `modified` twice)
+  as npm and pnpm do, keeping the last value, instead of failing with "duplicate field".
 - `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
   build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
   binary it can run, and each platform's in CI, carries it.
@@ -50,6 +73,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   envs and tasks it counted, not only the time ("nothing to build" when nothing was).
 - A build's progress shows a status Bit's runtime repeats (`ensuring N capsule(s) …`, once per env) once, not a line
   each time without a terminal.
+- On Windows, a build error in CI (an annotation, the pull request's comment) names the file in the workspace
+  (`comp2/index.js(1,1)`), not its path in the build capsule (`C:\…\capsules\…\comp2\index.js`), and a failed mocha
+  test is annotated with its name and assertion rather than only "its output is in the log".
+- A new component with no env configured asks for its default env's packages (`@types/jest`, `@types/node`) as soon as
+  it's added: `bitx status` reports them missing and `bitx install` installs them. Before, they were only asked for
+  once the component was tagged, so a later snap could stop on packages nobody had installed.
 
 ## [0.1.0-beta.0] - 2026-12-14
 
@@ -1784,7 +1813,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...HEAD
+[0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
 [0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19
 [0.1.0-alpha.18]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...v0.1.0-alpha.18
