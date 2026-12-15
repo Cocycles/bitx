@@ -52,7 +52,13 @@ fn b(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -73,8 +79,15 @@ fn restore(h: &Helper, snap: &Path) {
 
 /// The hash of the lane `dev` in the remote scope directory (index.json).
 fn remote_lane_hash(h: &Helper) -> String {
-    let idx: Value = serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap()).unwrap();
-    idx["lanes"].as_array().into_iter().flatten().find(|l| l["id"]["name"] == "dev").unwrap_or_else(|| panic!("no lane dev on the remote: {idx}"))["hash"]
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap())
+            .unwrap();
+    idx["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["id"]["name"] == "dev")
+        .unwrap_or_else(|| panic!("no lane dev on the remote: {idx}"))["hash"]
         .as_str()
         .unwrap()
         .to_string()
@@ -83,7 +96,11 @@ fn remote_lane_hash(h: &Helper) -> String {
 /// `catLane('dev', remotePath)`: the lane object as stored in the remote scope.
 fn remote_lane(h: &Helper) -> Value {
     let hash = remote_lane_hash(h);
-    serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {} --raw", h.root.join(R).display()))).unwrap()
+    serde_json::from_str(&h.bit(&format!(
+        "cat-object {hash} --scope {} --raw",
+        h.root.join(R).display()
+    )))
+    .unwrap()
 }
 
 /// `catLane('dev')`: the workspace's local lane object.
@@ -94,7 +111,11 @@ fn local_lane(h: &Helper) -> Value {
 /// zlib (RFC 1950) around stored deflate blocks: what bitx inflates when it reads an object.
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
-    let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(65535).collect() };
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65535).collect()
+    };
     for (i, c) in chunks.iter().enumerate() {
         out.push(u8::from(i + 1 == chunks.len()));
         let len = c.len() as u16;
@@ -118,26 +139,54 @@ fn write_remote_lane(h: &Helper, lane: &Value) {
     let len = body.encode_utf16().count();
     let mut plain = format!("Lane {hash} {len}\0").into_bytes();
     plain.extend_from_slice(body.as_bytes());
-    fs::write(h.root.join(R).join("objects").join(&hash[..2]).join(&hash[2..]), zlib_stored(&plain)).unwrap();
+    fs::write(
+        h.root
+            .join(R)
+            .join("objects")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+        zlib_stored(&plain),
+    )
+    .unwrap();
 }
 
 /// The `updateDependents` strings (`scope/name@hash`) of a lane object.
 fn uds(lane: &Value) -> Vec<String> {
-    lane["updateDependents"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+    lane["updateDependents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
 }
 
 /// The `updateDependents` entry of `name` (`scope/name@hash`).
 fn ud(lane: &Value, name: &str) -> Option<String> {
-    uds(lane).into_iter().find(|s| s.split('@').next().is_some_and(|id| id.ends_with(&format!("/{name}"))))
+    uds(lane).into_iter().find(|s| {
+        s.split('@')
+            .next()
+            .is_some_and(|id| id.ends_with(&format!("/{name}")))
+    })
 }
 
 fn ud_hash(lane: &Value, name: &str) -> String {
-    ud(lane, name).unwrap_or_else(|| panic!("{name} not in updateDependents: {lane}")).split('@').nth(1).unwrap().to_string()
+    ud(lane, name)
+        .unwrap_or_else(|| panic!("{name} not in updateDependents: {lane}"))
+        .split('@')
+        .nth(1)
+        .unwrap()
+        .to_string()
 }
 
 /// The head of `name` in `lane.components`.
 fn comp_head(lane: &Value, name: &str) -> Option<String> {
-    lane["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).and_then(|c| c["head"].as_str()).map(String::from)
+    lane["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .and_then(|c| c["head"].as_str())
+        .map(String::from)
 }
 
 /// The tail of the seed emulation: move `names` from the remote lane's `components` to its `updateDependents`
@@ -158,7 +207,10 @@ fn hide(h: &Helper, names: &[&str]) {
         }
     }
     for n in names {
-        assert!(ud(&json!({ "updateDependents": ud_list }), n).is_some(), "{n} was not on the remote lane's components: {lane}");
+        assert!(
+            ud(&json!({ "updateDependents": ud_list }), n).is_some(),
+            "{n} was not on the remote lane's components: {lane}"
+        );
     }
     lane["components"] = Value::Array(keep);
     lane["updateDependents"] = json!(ud_list);
@@ -168,17 +220,31 @@ fn hide(h: &Helper, names: &[&str]) {
 /// `getHead(id)` (the workspace's local scope).
 fn head(h: &Helper, name: &str) -> String {
     let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {R}/{name}"))).unwrap();
-    v["head"].as_str().unwrap_or_else(|| panic!("no head for {name}: {v}")).to_string()
+    v["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {name}: {v}"))
+        .to_string()
 }
 
 /// `catComponent('<id>@<hash>', remotePath)`: a Version object in the remote scope.
 fn remote_version(h: &Helper, hash: &str) -> Value {
-    serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {}", h.root.join(R).display()))).unwrap()
+    serde_json::from_str(&h.bit(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(R).display()
+    )))
+    .unwrap()
 }
 
 /// The version of the dependency `name` in a Version object.
 fn dep_version(version: &Value, name: &str) -> String {
-    version["dependencies"].as_array().into_iter().flatten().find(|d| d["id"]["name"] == name).and_then(|d| d["id"]["version"].as_str()).unwrap_or_else(|| panic!("no {name} dependency: {version}")).to_string()
+    version["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"]["name"] == name)
+        .and_then(|d| d["id"]["version"].as_str())
+        .unwrap_or_else(|| panic!("no {name} dependency: {version}"))
+        .to_string()
 }
 
 /// The emulated `snapFromScope(..., [comp], { lane: remote/dev, updateDependents: true, push: true })` for each of
@@ -191,7 +257,18 @@ fn snap_updates(h: &Helper, p: &Helper, names: &[&str]) {
         }
         // the producer's own lane still lists what it seeded before as components: the export brings them back to
         // the remote's components, so they're hidden again together with `n`
-        let mut hidden: Vec<String> = uds(&remote_lane(h)).iter().map(|s| s.split('@').next().unwrap().rsplit('/').next().unwrap().to_string()).collect();
+        let mut hidden: Vec<String> = uds(&remote_lane(h))
+            .iter()
+            .map(|s| {
+                s.split('@')
+                    .next()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
         hidden.push(n.to_string());
         b(p, &format!("snap {n} --unmodified -m snap-updates"));
         b(p, "export");
@@ -288,7 +365,10 @@ fn scenario5() -> (Helper, Helper, String, String, String) {
     assert_eq!(ud_hash(&lane, "comp2"), comp2, "{lane}");
 
     let w = lane_workspace(&h, "ws2", &["comp3"]);
-    w.write(&format!("{R}/comp3/index.js"), "module.exports = () => 'comp3-v2';");
+    w.write(
+        &format!("{R}/comp3/index.js"),
+        "module.exports = () => 'comp3-v2';",
+    );
     b(&w, "snap");
     b(&w, "export");
     let comp3 = comp_head(&local_lane(&w), "comp3").unwrap();
@@ -330,13 +410,20 @@ fn scenario5_cascaded_components_stay_out_of_the_bitmap() {
 fn scenario6_promote_on_import() {
     let (h, comp2_initial) = base();
     let w = lane_workspace(&h, "ws2", &["comp3", "comp2"]);
-    w.write(&format!("{R}/comp2/index.js"), "module.exports = () => 'comp2-v2';");
+    w.write(
+        &format!("{R}/comp2/index.js"),
+        "module.exports = () => 'comp2-v2';",
+    );
     b(&w, "snap");
     b(&w, "export");
     let lane = remote_lane(&h);
-    let comp2 = comp_head(&lane, "comp2").unwrap_or_else(|| panic!("comp2 must be in lane.components: {lane}"));
+    let comp2 = comp_head(&lane, "comp2")
+        .unwrap_or_else(|| panic!("comp2 must be in lane.components: {lane}"));
     assert_ne!(comp2, comp2_initial);
-    assert!(ud(&lane, "comp2").is_none(), "comp2 must not be in updateDependents once promoted: {lane}");
+    assert!(
+        ud(&lane, "comp2").is_none(),
+        "comp2 must not be in updateDependents once promoted: {lane}"
+    );
 }
 
 // ---------------------------------------------------------------- scenario 3
@@ -347,12 +434,18 @@ fn scenario3() -> (Helper, Helper, String, String) {
     let (h, comp2_initial) = base();
     let w = lane_workspace(&h, "ws2", &["comp3"]);
     let user_b = snapshot(&w, "user-b");
-    w.write(&format!("{R}/comp3/index.js"), "module.exports = () => 'comp3-v2-userA';");
+    w.write(
+        &format!("{R}/comp3/index.js"),
+        "module.exports = () => 'comp3-v2-userA';",
+    );
     b(&w, "snap");
     b(&w, "export");
     let after_a = ud_hash(&remote_lane(&h), "comp2");
     restore(&w, &user_b);
-    w.write(&format!("{R}/comp3/index.js"), "module.exports = () => 'comp3-v2-userB';");
+    w.write(
+        &format!("{R}/comp3/index.js"),
+        "module.exports = () => 'comp3-v2-userB';",
+    );
     b(&w, "snap");
     (h, w, comp2_initial, after_a)
 }

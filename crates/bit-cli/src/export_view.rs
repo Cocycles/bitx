@@ -24,7 +24,8 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     let started = Instant::now();
     let remote = Remote::new();
     // in CI: the export's output in a group (not with --json: stdout is the document)
-    let _group = (!f.json).then(|| bit_core::ci_format::Group::open(bit_core::cmds!("{BIT} export")));
+    let _group =
+        (!f.json).then(|| bit_core::ci_format::Group::open(bit_core::cmds!("{BIT} export")));
     let prog = (!f.json).then(|| crate::progress_view::Progress::start("export"));
     let r = bit_core::export::export_with(&ws, &remote, opts);
     if let Some(p) = prog {
@@ -33,16 +34,30 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     let r = r?;
     // like legacy: the exported components' packages in node_modules written again (their scope and version now)
     if !opts.dry_run && !r.nothing_to_export {
-        let ids: Vec<String> = r.by_scope.values().flatten().map(|c| c.id.to_string()).collect();
+        let ids: Vec<String> = r
+            .by_scope
+            .values()
+            .flatten()
+            .map(|c| c.id.to_string())
+            .collect();
         if let Err(e) = bit_core::install::link(&ws, &ids, None) {
             bit_core::progress::log(&format!("export: linking: {e:#}"));
         }
     }
-    let ripple_urls: Vec<String> = r.ripple_jobs.iter().map(|j| bit_core::export::ripple_job_url(r.lane.as_ref(), j)).collect();
+    let ripple_urls: Vec<String> = r
+        .ripple_jobs
+        .iter()
+        .map(|j| bit_core::export::ripple_job_url(r.lane.as_ref(), j))
+        .collect();
     if f.json {
         // --eject's results in the same JSON (one document on stdout, like legacy's ejectResults)
         let ejected = if f.eject && !opts.dry_run && !r.nothing_to_export {
-            let ids: Vec<String> = r.by_scope.values().flatten().map(|c| c.id.to_string()).collect();
+            let ids: Vec<String> = r
+                .by_scope
+                .values()
+                .flatten()
+                .map(|c| c.id.to_string())
+                .collect();
             let e = bit_core::eject::eject(&ws, &ids.join(","), false, false, false)?;
             if !e.ejected.is_empty() {
                 let report = bit_core::install::install(&ws, &remote, false, false, false, false)?;
@@ -50,7 +65,9 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
                     eprintln!("install: {}", report.failures.join("; "));
                 }
             }
-            Some(json!({ "ejectedComponents": e.ejected.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>(), "failedComponents": { "modifiedComponents": e.modified.iter().map(|i| i.to_string()).collect::<Vec<_>>(), "stagedComponents": e.staged.iter().map(|i| i.to_string()).collect::<Vec<_>>(), "notExportedComponents": e.not_exported.iter().map(|i| i.to_string()).collect::<Vec<_>>() } }))
+            Some(
+                json!({ "ejectedComponents": e.ejected.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>(), "failedComponents": { "modifiedComponents": e.modified.iter().map(|i| i.to_string()).collect::<Vec<_>>(), "stagedComponents": e.staged.iter().map(|i| i.to_string()).collect::<Vec<_>>(), "notExportedComponents": e.not_exported.iter().map(|i| i.to_string()).collect::<Vec<_>>() } }),
+            )
         } else {
             None
         };
@@ -69,14 +86,23 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
         }
     }
     if f.eject {
-        let ids: Vec<String> = r.by_scope.values().flatten().map(|c| c.id.to_string()).collect();
+        let ids: Vec<String> = r
+            .by_scope
+            .values()
+            .flatten()
+            .map(|c| c.id.to_string())
+            .collect();
         println!();
         crate::pkg_view::eject(&ids.join(","), false, false, false, false)?;
     }
     Ok(())
 }
 
-fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_json::Value>) -> Result<()> {
+fn print_json(
+    r: &ExportReport,
+    ripple_urls: &[String],
+    ejected: Option<serde_json::Value>,
+) -> Result<()> {
     let comps: Vec<&bit_core::export::ExportedComponent> = r.by_scope.values().flatten().collect();
     let out = json!({
         "componentsIds": comps.iter().map(|c| format!("{}@{}", c.id, c.version_names.last().cloned().unwrap_or_else(|| c.head.clone()))).collect::<Vec<_>>(),
@@ -95,14 +121,31 @@ fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_js
     Ok(())
 }
 
-fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verbose: bool, ripple_urls: &[String], started: Instant) {
+fn print_human(
+    ws: &Workspace,
+    st: &Style,
+    r: &ExportReport,
+    dry_run: bool,
+    verbose: bool,
+    ripple_urls: &[String],
+    started: Instant,
+) {
     if r.nothing_to_export {
         println!(" {} nothing to export", st.dim("·"));
         return;
     }
     let total: usize = r.by_scope.values().map(|v| v.len()).sum();
-    let new = r.by_scope.values().flatten().filter(|c| c.new_component).count();
-    let on = r.lane.as_ref().map(|l| format!(" on lane {l}")).unwrap_or_default();
+    let new = r
+        .by_scope
+        .values()
+        .flatten()
+        .filter(|c| c.new_component)
+        .count();
+    let on = r
+        .lane
+        .as_ref()
+        .map(|l| format!(" on lane {l}"))
+        .unwrap_or_default();
     let mut per_scope: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for c in r.by_scope.values().flatten() {
         *per_scope.entry(c.id.scope.as_str()).or_default() += 1;
@@ -116,29 +159,92 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
     };
     println!(
         " {} {}{}  {}",
-        if dry_run { st.cyan("◌") } else { st.green("✓") },
-        st.bold(&format!("{} {} component{}", if dry_run { "would export" } else { "exported" }, total, if total == 1 { "" } else { "s" })),
+        if dry_run {
+            st.cyan("◌")
+        } else {
+            st.green("✓")
+        },
+        st.bold(&format!(
+            "{} {} component{}",
+            if dry_run { "would export" } else { "exported" },
+            total,
+            if total == 1 { "" } else { "s" }
+        )),
         on,
-        st.dim(&format!("{one_scope}{}{} objects · {}", if new > 0 { format!("{new} new · ") } else { String::new() }, r.objects, crate::progress_view::duration(started.elapsed())))
+        st.dim(&format!(
+            "{one_scope}{}{} objects · {}",
+            if new > 0 {
+                format!("{new} new · ")
+            } else {
+                String::new()
+            },
+            r.objects,
+            crate::progress_view::duration(started.elapsed())
+        ))
     );
     let component_line = |c: &bit_core::export::ExportedComponent| {
         let detail = if verbose {
-            c.version_names.iter().map(|v| if bit_core::hash::is_hash(v) { v[..7.min(v.len())].to_string() } else { v.clone() }).collect::<Vec<_>>().join(", ")
+            c.version_names
+                .iter()
+                .map(|v| {
+                    if bit_core::hash::is_hash(v) {
+                        v[..7.min(v.len())].to_string()
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
         } else {
-            format!("{} · {} version{}", &c.head[..7.min(c.head.len())], c.versions, if c.versions == 1 { "" } else { "s" })
+            format!(
+                "{} · {} version{}",
+                &c.head[..7.min(c.head.len())],
+                c.versions,
+                if c.versions == 1 { "" } else { "s" }
+            )
         };
-        println!("     {} {}  {}{}", st.cyan("↑"), c.id, st.dim(&detail), if c.new_component { st.green("  new") } else { String::new() });
+        println!(
+            "     {} {}  {}{}",
+            st.cyan("↑"),
+            c.id,
+            st.dim(&detail),
+            if c.new_component {
+                st.green("  new")
+            } else {
+                String::new()
+            }
+        );
     };
     if !dry_run {
-        let hub = r.by_scope.keys().any(|s| matches!(bit_core::export::resolve_target(ws, s), Ok(Target::Hub)));
+        let hub = r
+            .by_scope
+            .keys()
+            .any(|s| matches!(bit_core::export::resolve_target(ws, s), Ok(Target::Hub)));
         if let (Some(l), true) = (&r.lane, hub) {
             let (org, name) = l.scope.split_once('.').unwrap_or((&l.scope, &l.scope));
-            println!("   {} {}", st.dim("lane  "), st.cyan(&format!("https://bit.cloud/{org}/{name}/~lane/{}", l.name)));
+            println!(
+                "   {} {}",
+                st.dim("lane  "),
+                st.cyan(&format!("https://bit.cloud/{org}/{name}/~lane/{}", l.name))
+            );
         }
         if per_scope.len() > 1 {
-            let shown: Vec<String> = per_scope.iter().take(5).map(|(s, n)| format!("{s} {n}")).collect();
+            let shown: Vec<String> = per_scope
+                .iter()
+                .take(5)
+                .map(|(s, n)| format!("{s} {n}"))
+                .collect();
             let more = per_scope.len().saturating_sub(5);
-            println!("   {} {}{}", st.dim("scopes"), shown.join(&st.dim(" · ")), if more > 0 { st.dim(&format!(" · +{more} more")) } else { String::new() });
+            println!(
+                "   {} {}{}",
+                st.dim("scopes"),
+                shown.join(&st.dim(" · ")),
+                if more > 0 {
+                    st.dim(&format!(" · +{more} more"))
+                } else {
+                    String::new()
+                }
+            );
         }
         // --verbose: each component and the versions sent (legacy: id - versions)
         if verbose {
@@ -147,12 +253,21 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
             }
         }
         if !r.created_scopes.is_empty() {
-            println!("   {} {}", st.dim("created"), r.created_scopes.join(&st.dim(" · ")));
+            println!(
+                "   {} {}",
+                st.dim("created"),
+                r.created_scopes.join(&st.dim(" · "))
+            );
         }
         // what bit.cloud started for it (legacy prints the same links)
         for (i, url) in ripple_urls.iter().enumerate() {
             let label = if i == 0 { "ripple" } else { "      " };
-            println!("   {} {}  {}", st.dim(label), st.cyan(url), st.dim("building"));
+            println!(
+                "   {} {}  {}",
+                st.dim(label),
+                st.cyan(url),
+                st.dim("building")
+            );
         }
         print_custom_packages(st, r);
         return;
@@ -176,7 +291,11 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
 /// Components hosted on Bit Cloud whose packages it doesn't serve: where they're published (information only)
 fn print_custom_packages(st: &Style, r: &ExportReport) {
     for (id, c) in &r.custom_packages {
-        println!("   {} {}", st.dim("·"), st.dim(&format!("{id}: {} {}", c.name, c.note())));
+        println!(
+            "   {} {}",
+            st.dim("·"),
+            st.dim(&format!("{id}: {} {}", c.name, c.note()))
+        );
     }
 }
 
@@ -184,7 +303,10 @@ fn print_custom_packages(st: &Style, r: &ExportReport) {
 /// with stdin or stdout redirected): elsewhere `--create-scopes` says yes.
 pub fn create_scope_question() -> Option<fn(&str) -> bool> {
     use std::io::IsTerminal;
-    if std::env::var_os("CI").is_some() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if std::env::var_os("CI").is_some()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
         return None;
     }
     Some(|question| {

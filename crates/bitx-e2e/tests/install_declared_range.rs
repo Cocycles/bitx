@@ -33,7 +33,8 @@ fn publish_env(h: &Helper, reg: &NpmRegistry) {
 
 /// The version of the package node_modules resolves at `rel`.
 fn version_at(h: &Helper, rel: &str) -> String {
-    let pj: Value = serde_json::from_str(&h.read(&format!("{rel}/package.json"))).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    let pj: Value = serde_json::from_str(&h.read(&format!("{rel}/package.json")))
+        .unwrap_or_else(|e| panic!("{rel}: {e}"));
     pj["version"].as_str().unwrap().to_string()
 }
 
@@ -47,7 +48,10 @@ fn on_an_env_peering_it() -> Helper {
     h.keep(reg);
     h.bit("install @ci/envs.peer-env@1.0.0");
     for c in ["comp1", "comp2"] {
-        h.write(&format!("{c}/index.js"), "module.exports = require('@ci/peer');\n");
+        h.write(
+            &format!("{c}/index.js"),
+            "module.exports = require('@ci/peer');\n",
+        );
         h.bit(&format!("add {c}"));
         h.bit(&format!("env set {c} ci.envs/peer-env@1.0.0"));
         h.bit(&format!("deps set {c} @ci/peer@^1.0.0"));
@@ -71,7 +75,10 @@ fn a_components_range_the_envs_peer_version_is_outside_of_is_resolved_again() {
     assert_eq!(version_at(&h, "node_modules/@ci/peer"), "1.1.0", "{out}");
     // (neither component has a copy of its own: both resolve the root's)
     for c in ["comp1", "comp2"] {
-        assert!(!h.path(&format!("{c}/node_modules/@ci/peer")).exists(), "{c}");
+        assert!(
+            !h.path(&format!("{c}/node_modules/@ci/peer")).exists(),
+            "{c}"
+        );
     }
     assert!(h.read("bit.lock").contains("@ci/peer@1.1.0"));
     let again = h.bit("install");
@@ -94,9 +101,16 @@ fn a_manifest_components_range_the_envs_peer_version_is_outside_of_is_resolved_a
     publish_env(&h, &reg);
     h.keep(reg);
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
     let manifest = |name: &str, range: &str| {
-        let env = if name == "a" { "teambit.harmony/node" } else { "ci.envs/peer-env@1.0.0" };
+        let env = if name == "a" {
+            "teambit.harmony/node"
+        } else {
+            "ci.envs/peer-env@1.0.0"
+        };
         json!({
             "name": format!("@my-scope/{name}"),
             "version": "1.0.0",
@@ -108,8 +122,14 @@ fn a_manifest_components_range_the_envs_peer_version_is_outside_of_is_resolved_a
         .to_string()
     };
     for name in ["a", "b"] {
-        h.write(&format!("packages/{name}/package.json"), &manifest(name, "^1.0.0"));
-        h.write(&format!("packages/{name}/index.js"), "module.exports = require('@ci/peer');\n");
+        h.write(
+            &format!("packages/{name}/package.json"),
+            &manifest(name, "^1.0.0"),
+        );
+        h.write(
+            &format!("packages/{name}/index.js"),
+            "module.exports = require('@ci/peer');\n",
+        );
     }
     h.bit("install");
     assert_eq!(version_at(&h, "node_modules/@ci/peer"), "1.0.0");
@@ -120,7 +140,10 @@ fn a_manifest_components_range_the_envs_peer_version_is_outside_of_is_resolved_a
         }
         let out = h.bit("install");
         // (what b's code gets: its own node_modules, else the root's)
-        let seen = ["packages/b/node_modules/@ci/peer", "node_modules/@ci/peer"].into_iter().find(|p| h.path(p).exists()).unwrap();
+        let seen = ["packages/b/node_modules/@ci/peer", "node_modules/@ci/peer"]
+            .into_iter()
+            .find(|p| h.path(p).exists())
+            .unwrap();
         let v = version_at(&h, seen);
         assert!(v == "1.1.0", "b gets {v} from {seen}:\n{out}");
         assert!(!out.contains("peer conflict"), "{out}");
@@ -133,9 +156,16 @@ fn manifest_ws(h: &Helper, packages: &[(&str, &str, bool)]) {
     publish_env(h, &reg);
     h.keep(reg);
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
     for (name, range, on_env) in packages {
-        let env = if *on_env { "ci.envs/peer-env@1.0.0" } else { "teambit.harmony/node" };
+        let env = if *on_env {
+            "ci.envs/peer-env@1.0.0"
+        } else {
+            "teambit.harmony/node"
+        };
         let manifest = json!({
             "name": format!("@my-scope/{name}"),
             "version": "1.0.0",
@@ -144,15 +174,28 @@ fn manifest_ws(h: &Helper, packages: &[(&str, &str, bool)]) {
             "dependencies": { "@ci/peer": range },
             "devDependencies": { "@ci/envs.peer-env": "1.0.0" }
         });
-        h.write(&format!("packages/{name}/package.json"), &manifest.to_string());
-        h.write(&format!("packages/{name}/index.js"), "module.exports = require('@ci/peer');\n");
+        h.write(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+        h.write(
+            &format!("packages/{name}/index.js"),
+            "module.exports = require('@ci/peer');\n",
+        );
     }
 }
 
 /// The version of @ci/peer a package's code gets: its own node_modules', else the root's.
 fn seen_by(h: &Helper, name: &str) -> String {
     let own = format!("packages/{name}/node_modules/@ci/peer");
-    version_at(h, if h.path(&own).exists() { &own } else { "node_modules/@ci/peer" })
+    version_at(
+        h,
+        if h.path(&own).exists() {
+            &own
+        } else {
+            "node_modules/@ci/peer"
+        },
+    )
 }
 
 /// A first install (no bit.lock, no graph: nothing votes for a version yet): a declares ^1.0.0, b - on the env, whose
@@ -183,7 +226,10 @@ fn a_first_install_gives_a_configured_range_a_version_it_allows() {
     h.keep(reg);
     h.bit("install @ci/envs.peer-env@1.0.0");
     for c in ["comp1", "comp2"] {
-        h.write(&format!("{c}/index.js"), "module.exports = require('@ci/peer');\n");
+        h.write(
+            &format!("{c}/index.js"),
+            "module.exports = require('@ci/peer');\n",
+        );
         h.bit(&format!("add {c}"));
         h.bit(&format!("env set {c} ci.envs/peer-env@1.0.0"));
     }
@@ -191,9 +237,19 @@ fn a_first_install_gives_a_configured_range_a_version_it_allows() {
     let out = h.bit("install");
     // (its package's own node_modules, else the root's: what the component's package resolves)
     let own = "node_modules/@my-scope/comp2/node_modules/@ci/peer";
-    let v = version_at(&h, if h.path(own).exists() { own } else { "node_modules/@ci/peer" });
+    let v = version_at(
+        &h,
+        if h.path(own).exists() {
+            own
+        } else {
+            "node_modules/@ci/peer"
+        },
+    );
     let src = h.path("comp2/node_modules/@ci/peer").exists();
-    assert_eq!(v, "1.1.0", "comp2 (^1.1.0), own copy in its dir: {src}:\n{out}");
+    assert_eq!(
+        v, "1.1.0",
+        "comp2 (^1.1.0), own copy in its dir: {src}:\n{out}"
+    );
 }
 
 /// The workspace policy's range moving past the locked version (edited in workspace.jsonc, as a merge brings it) is
@@ -211,7 +267,10 @@ fn a_policy_range_the_locked_version_is_outside_of_is_resolved_again() {
     assert_eq!(version_at(&h, "node_modules/@ci/peer"), "1.0.0");
     let src = h.read("workspace.jsonc");
     assert!(src.contains("\"@ci/peer\": \"1.0.0\""), "{src}");
-    h.write("workspace.jsonc", &src.replace("\"@ci/peer\": \"1.0.0\"", "\"@ci/peer\": \"^1.1.0\""));
+    h.write(
+        "workspace.jsonc",
+        &src.replace("\"@ci/peer\": \"1.0.0\"", "\"@ci/peer\": \"^1.1.0\""),
+    );
     let out = h.bit("install");
     assert_eq!(version_at(&h, "node_modules/@ci/peer"), "1.1.0", "{out}");
     let lock = h.read("bit.lock");

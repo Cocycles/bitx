@@ -103,7 +103,6 @@ fn env_id() -> String {
 
 // ---------------------------------------------------------------- helpers
 
-
 /// workspace.jsonc without its comments.
 fn strip_jsonc(s: &str) -> String {
     let (mut out, mut chars) = (String::new(), s.chars().peekable());
@@ -163,7 +162,10 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, repla
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.getComponentEnv(id)`: the `env` fragment of `show --json`.
@@ -184,7 +186,12 @@ fn issue_types(h: &Helper) -> Vec<String> {
         .into_iter()
         .flatten()
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
-        .filter_map(|i| i["type"].as_str().map(String::from).or_else(|| i.as_str().map(String::from)))
+        .filter_map(|i| {
+            i["type"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| i.as_str().map(String::from))
+        })
         .collect()
 }
 
@@ -205,21 +212,36 @@ fn populate(h: &Helper, n: usize, rewire: bool) {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
 }
 
 /// `createBitEnvPluginEnv`: an env defined solely by a `*.bit-env.*` plugin file (no env-of-env configured).
 fn create_bit_env_plugin_env(h: &Helper) {
-    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n");
-    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';");
+    h.write(
+        "my-env/my-env.bit-env.ts",
+        "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n",
+    );
+    h.write(
+        "my-env/index.ts",
+        "export { MyEnv } from './my-env.bit-env';",
+    );
     h.bit("add my-env");
     h.bit("compile");
 }
 
 /// `env.setEmptyEnv()`.
 fn set_empty_env(h: &Helper) {
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     h.bit("envs set empty-env teambit.envs/env");
 }
@@ -234,7 +256,10 @@ fn non_existing_env_status_shows_a_descriptive_error() {
     populate(&h, 1, true);
     add_ext_to_variant(&h, "*", "company.scope/envs/fake-env", json!({}), false);
     let out = h.fails("status");
-    assert!(out.contains("unable to import the following component(s): company.scope/envs/fake-env"), "{out}");
+    assert!(
+        out.contains("unable to import the following component(s): company.scope/envs/fake-env"),
+        "{out}"
+    );
     assert!(!out.contains("access denied"), "{out}");
 }
 
@@ -244,7 +269,14 @@ fn non_existing_env_status_shows_a_descriptive_error() {
 /// variants `*` → the env, then node_modules removed.
 fn non_loaded_env() -> Helper {
     let h = Helper::with_remote(R);
-    set_custom_env_opts(&h, CustomEnvOpts { skip_compile: true, skip_install: true, ..Default::default() });
+    set_custom_env_opts(
+        &h,
+        CustomEnvOpts {
+            skip_compile: true,
+            skip_install: true,
+            ..Default::default()
+        },
+    );
     populate(&h, 1, true);
     add_ext_to_variant(&h, "*", &env_id(), json!({}), false);
     let _ = fs::remove_dir_all(h.path("node_modules"));
@@ -275,7 +307,11 @@ fn non_loaded_env_envs() {
 #[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env; then no NonLoadedEnv issue"]
 fn non_loaded_env_status_issue() {
     let h = non_loaded_env();
-    assert!(issue_types(&h).contains(&"NonLoadedEnv".to_string()), "{}", h.status());
+    assert!(
+        issue_types(&h).contains(&"NonLoadedEnv".to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 // ---------------------------------------------------------------- custom env with 3 components
@@ -337,7 +373,11 @@ fn change_env_after_tag_shows_multiple_envs() {
     let h = three_components();
     h.bit("tag");
     add_ext_to_variant(&h, "*", "teambit.react/react", json!({}), true);
-    assert!(issue_types(&h).contains(&"MultipleEnvs".to_string()), "{}", h.status());
+    assert!(
+        issue_types(&h).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 /// custom env › change an env after tag2 and then change it back to the custom-env in the workspace › should have the
@@ -380,10 +420,20 @@ fn env_root() -> (Helper, Helper, String) {
     let reg = h.npm_registry_over_npm(&["@ci"]);
     reg.publish_standins(&h);
     let registry = format!("{}/", reg.url);
-    add_ext_to_variant(&h, "*", "teambit.pkg/pkg", json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }), false);
+    add_ext_to_variant(
+        &h,
+        "*",
+        "teambit.pkg/pkg",
+        json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }),
+        false,
+    );
     let mut v = workspace_jsonc(&h);
-    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]["@teambit/react.react-env"] = json!("1.3.5");
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
+        ["@teambit/react.react-env"] = json!("1.3.5");
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     for (f, c) in REACT_BASED_ENV {
         h.write(&format!("react-based-env/{f}"), c);
     }
@@ -392,7 +442,10 @@ fn env_root() -> (Helper, Helper, String) {
         "policy": { "peers": [{ "name": "react", "version": "^16.8.0", "supportedRange": "^16.8.0" }] },
         "patterns": { "compositions": ["**/*.composition.*", "**/*.preview.*"], "docs": ["**/*.docs.*"], "tests": ["**/*.spec.*", "**/*.test.*"] }
     });
-    h.write("react-based-env/env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap());
+    h.write(
+        "react-based-env/env.jsonc",
+        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
+    );
     add_ext_to_variant(&h, "react-based-env", "teambit.envs/env", json!({}), false);
     h.bit("envs set react-based-env teambit.envs/env");
     h.bit("link");
@@ -407,7 +460,10 @@ fn env_root() -> (Helper, Helper, String) {
     let mut v = workspace_jsonc(&w);
     v["teambit.dependencies/dependency-resolver"]["rootComponents"] = json!(true);
     v["teambit.workspace/workspace"]["resolveEnvsFromRoots"] = json!(true);
-    w.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    w.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     w.write("comp1/index.js", "module.exports = () => 'comp1';");
     w.bit("add comp1");
     w.bit(&format!("envs set comp1 {env}@0.0.1"));
@@ -425,7 +481,11 @@ fn root_comp_dir(h: &Helper, id: &str) -> std::path::PathBuf {
 #[test]
 fn env_root_loads_the_env() {
     let (_h, w, env) = env_root();
-    assert!(!issue_types(&w).contains(&"NonLoadedEnv".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"NonLoadedEnv".to_string()),
+        "{}",
+        w.status()
+    );
     // (`showComponent`'s output: the env fragment of show --json, the full id there)
     let shown = env_of(&w, "comp1");
     assert!(shown.contains(&env), "{shown}");
@@ -440,8 +500,15 @@ fn env_root_has_the_env_installed() {
     let root = root_comp_dir(&w, &format!("{env}@0.0.1"));
     assert!(root.is_dir(), "{} is missing", root.display());
     // (node's resolution from the root: its own node_modules, then up)
-    let found = root.ancestors().any(|d| d.join("node_modules/@ci/remote.react-based-env/package.json").exists());
-    assert!(found, "@ci/remote.react-based-env doesn't resolve from {}", root.display());
+    let found = root.ancestors().any(|d| {
+        d.join("node_modules/@ci/remote.react-based-env/package.json")
+            .exists()
+    });
+    assert!(
+        found,
+        "@ci/remote.react-based-env doesn't resolve from {}",
+        root.display()
+    );
 }
 
 /// … › should not create scope aspect capsule.
@@ -464,7 +531,11 @@ fn env_root_uninstalled_version() -> (Helper, Helper, String) {
 #[ignore = "bitx missing: NonLoadedEnv for an env version that isn't installed (status loads the installed 0.0.1 for comp2's 0.0.2)"]
 fn env_root_uninstalled_version_is_non_loaded() {
     let (_h, w, _) = env_root_uninstalled_version();
-    assert!(issue_types(&w).contains(&"NonLoadedEnv".to_string()), "{}", w.status());
+    assert!(
+        issue_types(&w).contains(&"NonLoadedEnv".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 /// … › another component uses an env version that is not installed › bit snap should be blocked.
@@ -482,7 +553,11 @@ fn env_root_uninstalled_version_blocks_snap() {
 fn env_root_install_fixes_the_uninstalled_version() {
     let (_h, w, _) = env_root_uninstalled_version();
     w.bit("install");
-    assert!(!issue_types(&w).contains(&"NonLoadedEnv".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"NonLoadedEnv".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 // ---------------------------------------------------------------- custom env installed as a package
@@ -509,7 +584,10 @@ fn external_env_without_version_tag_error() {
     populate(&w, 1, true);
     add_ext_to_variant(&w, "*", &env_id(), json!({}), false);
     let out = w.fails("tag -m msg");
-    assert!(out.contains("failed loading env - external env without a version"), "{out}");
+    assert!(
+        out.contains("failed loading env - external env without a version"),
+        "{out}"
+    );
 }
 
 /// … › set up the env using bit env set without a version › should save it with the latest version in root.
@@ -519,7 +597,12 @@ fn external_env_set_without_version_saves_the_latest() {
     populate(&w, 1, true);
     w.bit(&format!("envs set comp1 {}", env_id()));
     let b = w.bitmap();
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.2", env_id())).is_some(), "{b}");
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.2", env_id()))
+            .is_some(),
+        "{b}"
+    );
 }
 
 /// … › set up the env using bit env set with a version › should save it with a version in root but without version
@@ -530,7 +613,12 @@ fn external_env_set_with_version() {
     populate(&w, 1, true);
     w.bit(&format!("envs set comp1 {}@0.0.2", env_id()));
     let b = w.bitmap();
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.2", env_id())).is_some(), "{b}");
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.2", env_id()))
+            .is_some(),
+        "{b}"
+    );
     assert_eq!(b["comp1"]["config"][ENVS]["env"], env_id().as_str(), "{b}");
 }
 
@@ -542,7 +630,12 @@ fn external_env_create_with_env_version() {
     let (_h, w) = exported_env(R);
     w.bit(&format!("create starter comp1 --env {}@0.0.1", env_id()));
     let b = w.bitmap();
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.1", env_id())).is_some(), "{b}");
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.1", env_id()))
+            .is_some(),
+        "{b}"
+    );
     assert_eq!(b["comp1"]["config"][ENVS]["env"], env_id().as_str(), "{b}");
 }
 
@@ -566,8 +659,18 @@ fn external_env_replace_with_another_version() {
     w.bit(&format!("envs set comp1 {}@0.0.1", env_id()));
     w.bit(&format!("envs replace {} {}@0.0.2", env_id(), env_id()));
     let b = w.bitmap();
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.1", env_id())).is_none(), "{b}");
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.2", env_id())).is_some(), "{b}");
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.1", env_id()))
+            .is_none(),
+        "{b}"
+    );
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.2", env_id()))
+            .is_some(),
+        "{b}"
+    );
     assert_eq!(b["comp1"]["config"][ENVS]["env"], env_id().as_str(), "{b}");
 }
 
@@ -581,10 +684,26 @@ fn external_env_two_versions_replaced() {
     w.bit(&format!("envs set comp2 {}@0.0.2", env_id()));
     w.bit(&format!("envs replace {} teambit.react/react", env_id()));
     let b = w.bitmap();
-    assert!(b["comp1"]["config"].get(format!("{}@0.0.1", env_id())).is_none(), "{b}");
-    assert!(b["comp2"]["config"].get(format!("{}@0.0.2", env_id())).is_none(), "{b}");
-    assert!(b["comp1"]["config"].get("teambit.react/react").is_some(), "{b}");
-    assert!(b["comp2"]["config"].get("teambit.react/react").is_some(), "{b}");
+    assert!(
+        b["comp1"]["config"]
+            .get(format!("{}@0.0.1", env_id()))
+            .is_none(),
+        "{b}"
+    );
+    assert!(
+        b["comp2"]["config"]
+            .get(format!("{}@0.0.2", env_id()))
+            .is_none(),
+        "{b}"
+    );
+    assert!(
+        b["comp1"]["config"].get("teambit.react/react").is_some(),
+        "{b}"
+    );
+    assert!(
+        b["comp2"]["config"].get("teambit.react/react").is_some(),
+        "{b}"
+    );
 }
 
 /// … › tag and change the env version › bit status should show it as modified.
@@ -596,7 +715,14 @@ fn external_env_version_change_after_tag_is_modified() {
     w.bit("tag");
     w.bit(&format!("envs set comp1 {}@0.0.2", env_id()));
     let status = w.status();
-    assert!(status["modifiedComponents"].as_array().unwrap().iter().any(|c| c == "my-scope/comp1"), "{status}");
+    assert!(
+        status["modifiedComponents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "my-scope/comp1"),
+        "{status}"
+    );
 }
 
 /// `populateComponents(1)` + lane `dev` + import the env + `envs set comp1 <env>` + `snap --unmodified` + export, then
@@ -618,7 +744,11 @@ fn env_deleted_on_lane() -> (Helper, Helper) {
 #[ignore = "bitx bug: a deleted env is reported as RemovedDependencies, not RemovedEnv"]
 fn env_deleted_on_lane_shows_removed_env() {
     let (_h, w) = env_deleted_on_lane();
-    assert!(issue_types(&w).contains(&"RemovedEnv".to_string()), "{}", w.status());
+    assert!(
+        issue_types(&w).contains(&"RemovedEnv".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 /// … › snapping the env on the lane and then deleting it › bit envs should show the env as deleted.
@@ -636,7 +766,11 @@ fn env_deleted_on_lane_envs_shows_deleted() {
 fn env_deleted_on_lane_replace_fixes_it() {
     let (_h, w) = env_deleted_on_lane();
     w.bit(&format!("envs replace {} {}@0.0.2", env_id(), env_id()));
-    assert!(!issue_types(&w).contains(&"RemovedEnv".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"RemovedEnv".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 /// `populateComponents(1)`, comp1 requiring the env's package (a regular dependency, comp1 keeps its own env), the
@@ -663,7 +797,11 @@ fn env_pkg() -> String {
 #[test]
 fn env_as_dependency_deleted_on_lane_no_removed_env() {
     let (_h, w) = env_as_dependency_deleted_on_lane();
-    assert!(!issue_types(&w).contains(&"RemovedEnv".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"RemovedEnv".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 /// … › deleting an env on the lane when a component uses it as a regular dependency only › should pin the deleted env
@@ -672,7 +810,10 @@ fn env_as_dependency_deleted_on_lane_no_removed_env() {
 fn env_as_dependency_deleted_on_lane_pins_main_version() {
     let (_h, w) = env_as_dependency_deleted_on_lane();
     let policy = workspace_jsonc(&w)["teambit.dependencies/dependency-resolver"]["policy"].clone();
-    let pinned = policy["dependencies"][env_pkg()].as_str().unwrap_or_default().to_string();
+    let pinned = policy["dependencies"][env_pkg()]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     assert!(pinned.contains("0.0.2"), "{policy}");
 }
 
@@ -731,5 +872,9 @@ fn core_env_then_custom_env_no_multiple_envs() {
     w.bit("tag");
     w.bit(&format!("envs set comp1 {}", env_id()));
     w.bit("status");
-    assert!(!issue_types(&w).contains(&"MultipleEnvs".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        w.status()
+    );
 }

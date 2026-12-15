@@ -78,7 +78,10 @@ fn set_variant(h: &Helper, variant: &str, config: Value) {
         v["teambit.workspace/variants"] = json!({});
     }
     v["teambit.workspace/variants"][variant] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `bit init --no-package-json`: the workspace without the package.json init wrote.
@@ -88,7 +91,11 @@ fn no_package_json(h: &Helper) {
 
 /// `setWorkspaceWithRemoteScope()` + `addExtensionToVariant('*', 'teambit.harmony/node')` (when `node`).
 fn ws(scope: &str, node: bool) -> Helper {
-    let h = if scope == R { Helper::with_remote(R) } else { Helper::new_with_scope(scope) };
+    let h = if scope == R {
+        Helper::with_remote(R)
+    } else {
+        Helper::new_with_scope(scope)
+    };
     if scope != R {
         h.remote(R);
     }
@@ -114,9 +121,15 @@ fn populate_ts(h: &Helper, scope: &str, n: usize) -> String {
         h.bit(&format!("add comp{i}"));
     }
     h.bit("link");
-    h.write("app.js", &format!("const comp1 = require('@{scope}/comp1').default;\nconsole.log(comp1())"));
+    h.write(
+        "app.js",
+        &format!("const comp1 = require('@{scope}/comp1').default;\nconsole.log(comp1())"),
+    );
     h.bit("compile");
-    (1..=n).map(|i| format!("comp{i}")).collect::<Vec<_>>().join(" and ")
+    (1..=n)
+        .map(|i| format!("comp{i}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 fn dist(name: &str) -> String {
@@ -124,8 +137,16 @@ fn dist(name: &str) -> String {
 }
 
 fn node(h: &Helper, file: &str) -> String {
-    let out = std::process::Command::new("node").arg(file).current_dir(&h.ws).output().unwrap();
-    assert!(out.status.success(), "node {file}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("node")
+        .arg(file)
+        .current_dir(&h.ws)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node {file}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
@@ -149,14 +170,23 @@ fn assert_status_clean(h: &Helper) {
         "snappedComponents",
         "componentsWithIssues",
     ] {
-        assert!(s[k].as_array().is_none_or(|a| a.is_empty()), "status {k} not empty: {s}");
+        assert!(
+            s[k].as_array().is_none_or(|a| a.is_empty()),
+            "status {k} not empty: {s}"
+        );
     }
 }
 
 /// The builder's compiler-task artifact files of `id`'s Version (`cat-component id`).
 fn compiler_artifact_files(h: &Helper, id: &str) -> Vec<String> {
     let comp = h.json(&format!("cat-component {id}"));
-    let builder = comp["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap_or(Value::Null);
+    let builder = comp["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == "teambit.pipelines/builder")
+        .cloned()
+        .unwrap_or(Value::Null);
     builder["data"]["artifacts"]
         .as_array()
         .into_iter()
@@ -194,7 +224,11 @@ fn compile_does_not_create_a_capsule() {
     let (h, _) = compile_ws();
     h.bit("compile");
     let capsules = h.json("capsule list");
-    assert!(capsules["capsules"].as_array().unwrap().iter().all(|c| !c.as_str().unwrap().contains("comp1")));
+    assert!(capsules["capsules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !c.as_str().unwrap().contains("comp1")));
 }
 
 /// … › compile from the cmd › should write the dists files inside the node-modules of the component
@@ -204,7 +238,10 @@ fn compile_writes_dists_into_node_modules() {
     h.bit("compile");
     assert!(h.path(&dist("comp1")).is_dir());
     assert!(h.path(&format!("{}/index.js", dist("comp1"))).is_file());
-    assert!(h.path(&format!("{}/index.js.map", dist("comp1"))).is_file(), "the source map");
+    assert!(
+        h.path(&format!("{}/index.js.map", dist("comp1"))).is_file(),
+        "the source map"
+    );
 }
 
 /// (bitx) a dist file gone since the last compile (a legacy install or compile rewrote node_modules/<package>) is
@@ -267,7 +304,9 @@ fn imported_components_status_is_clean() {
 fn imported_components_have_dists_and_package_json() {
     let (_a, b) = exported_and_imported();
     assert!(b.path(&format!("{}/index.js", dist("comp1"))).is_file());
-    assert!(b.path(&format!("node_modules/@{R}/comp1/package.json")).is_file());
+    assert!(b
+        .path(&format!("node_modules/@{R}/comp1/package.json"))
+        .is_file());
 }
 
 /// … › running compile on the imported component › should generate dists also after deleting the dists
@@ -296,7 +335,10 @@ fn tag_with_a_component_without_compilation() {
     let h = with_uncompiled_bar();
     for name in ["comp1", "comp2", "comp3", "bar"] {
         let comp = h.json(&format!("cat-component {name}"));
-        assert!(comp["versions"]["0.0.1"].is_string(), "{name} tagged: {comp}");
+        assert!(
+            comp["versions"]["0.0.1"].is_string(),
+            "{name} tagged: {comp}"
+        );
     }
 }
 
@@ -350,7 +392,9 @@ fn source_map_of_a_nested_file_includes_its_dir() {
     populate_ts(&h, R, 1);
     h.write("comp1/nested/foo.ts", "");
     h.bit("compile");
-    let map: Value = serde_json::from_str(&h.read("node_modules/@my-scope/comp1/dist/nested/foo.js.map")).unwrap();
+    let map: Value =
+        serde_json::from_str(&h.read("node_modules/@my-scope/comp1/dist/nested/foo.js.map"))
+            .unwrap();
     assert_eq!(map["sources"], json!(["nested/foo.ts"]), "{map}");
 }
 
@@ -369,7 +413,10 @@ fn dists_after(h: &Helper, args: &str) -> Vec<String> {
         let _ = std::fs::remove_dir_all(h.path(&dist(&format!("comp{i}"))));
     }
     h.bit(&format!("compile {args}"));
-    (1..=3).map(|i| format!("comp{i}")).filter(|c| h.path(&format!("{}/index.js", dist(c))).is_file()).collect()
+    (1..=3)
+        .map(|i| format!("comp{i}"))
+        .filter(|c| h.path(&format!("{}/index.js", dist(c))).is_file())
+        .collect()
 }
 
 /// compile by directory path › should compile a component when given its rootDir path
@@ -383,7 +430,10 @@ fn compile_by_root_dir_path() {
 #[test]
 fn compile_by_dir_path_and_id() {
     let h = moved_ws();
-    assert_eq!(dists_after(&h, &format!("nested/comp1 {R}/comp3")), ["comp1", "comp3"]);
+    assert_eq!(
+        dists_after(&h, &format!("nested/comp1 {R}/comp3")),
+        ["comp1", "comp3"]
+    );
 }
 
 /// compile by directory path › should compile when path has ./ prefix

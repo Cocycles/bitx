@@ -23,7 +23,9 @@ pub(super) fn apply_store_dirs(config: &mut Config, overlay: &ConfigOverlay, dir
 pub(super) fn apply_registries(config: &mut Config, overlay: &ConfigOverlay) {
     if let Some(registry) = &overlay.registry {
         config.registry = normalize_registry_url(registry).into_owned();
-        config.registries_by_scope.insert("default".to_string(), config.registry.clone());
+        config
+            .registries_by_scope
+            .insert("default".to_string(), config.registry.clone());
     }
     if let Some(registries) = &overlay.registries {
         for (scope, url) in registries {
@@ -95,7 +97,9 @@ pub(super) fn apply_manifest_rewrites(config: &mut Config, overlay: &ConfigOverl
         config.public_hoist_pattern = Some(public_hoist_pattern.clone());
     }
     if let Some(external_dependencies) = &overlay.external_dependencies {
-        config.external_dependencies.clone_from(external_dependencies);
+        config
+            .external_dependencies
+            .clone_from(external_dependencies);
     }
     if let Some(overrides) = &overlay.overrides {
         config.overrides = Some(overrides.clone());
@@ -265,7 +269,10 @@ pub(super) fn pin_unkeyed_header(
             // below instead of colliding with the pinned entry later.
             let canonical_uri = canonicalize_npm_registry_url(uri);
             if canonical_uri != *uri {
-                by_uri.insert(normalize_auth_key(canonical_uri.into_owned()), header.clone());
+                by_uri.insert(
+                    normalize_auth_key(canonical_uri.into_owned()),
+                    header.clone(),
+                );
             }
             by_uri.insert(normalize_auth_key(uri.clone()), header.clone());
         }
@@ -280,7 +287,8 @@ pub(super) fn pin_unkeyed_header(
 }
 
 pub(super) fn overlay_default_registry(overlay: &ConfigOverlay) -> String {
-    overlay.registries
+    overlay
+        .registries
         .as_ref()
         .and_then(|registries| registries.get("default"))
         .or(overlay.registry.as_ref())

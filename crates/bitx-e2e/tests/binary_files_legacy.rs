@@ -30,7 +30,12 @@ fn png() -> Vec<u8> {
 }
 
 fn remote_ids(h: &Helper) -> Vec<String> {
-    h.json(&format!("list {R}")).as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect()
+    h.json(&format!("list {R}"))
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// exporting a PNG file in addition to a .js file (before): bar/foo.js + bar/png_fixture.png, tagged and exported.
@@ -57,7 +62,10 @@ fn png_and_js_export_with_no_errors() {
 fn png_and_js_import_keeps_the_binary_size() {
     let h = png_and_js();
     h.bit(&format!("import {R}/bar/foo -x"));
-    assert_eq!(fs::metadata(h.path("bar/png_fixture.png")).unwrap().len(), png().len() as u64);
+    assert_eq!(
+        fs::metadata(h.path("bar/png_fixture.png")).unwrap().len(),
+        png().len() as u64
+    );
     assert_eq!(fs::read(h.path("bar/png_fixture.png")).unwrap(), png());
 }
 

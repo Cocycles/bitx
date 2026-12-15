@@ -14,7 +14,10 @@ const LANE_SCOPE: &str = "lane-scope";
 
 fn write_all(h: &Helper, n: usize, file: &str, text: &str) {
     for i in 1..=n {
-        h.write(&format!("comp{i}/{file}"), &format!("module.exports = () => 'comp{i} {text}';\n"));
+        h.write(
+            &format!("comp{i}/{file}"),
+            &format!("module.exports = () => 'comp{i} {text}';\n"),
+        );
     }
 }
 
@@ -35,7 +38,13 @@ fn merging_main_with_deep_histories_fetches_in_bulk() {
     let a = Helper::with_remote(R);
     a.remote(LANE_SCOPE);
     write_all(&a, COMPS, "index.js", "v1");
-    a.bit(&format!("add {}", (1..=COMPS).map(|i| format!("comp{i}")).collect::<Vec<_>>().join(" ")));
+    a.bit(&format!(
+        "add {}",
+        (1..=COMPS)
+            .map(|i| format!("comp{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
     a.bit("tag -m t1");
     a.bit("export");
     // a lane in another scope, a few snaps deep (on another file: the merge is conflict-free)
@@ -62,14 +71,27 @@ fn merging_main_with_deep_histories_fetches_in_bulk() {
     assert!(out.contains(&format!("{COMPS} merge snaps")), "{out}");
     for i in [1, COMPS / 2, COMPS] {
         let merged = head_of_lane(&b, &format!("{LANE_SCOPE}/dev"), &format!("comp{i}"));
-        assert_eq!(parents(&cat_object(&b, &merged)).len(), 2, "comp{i}: a merge snap");
+        assert_eq!(
+            parents(&cat_object(&b, &merged)).len(),
+            2,
+            "comp{i}: a merge snap"
+        );
         let dir = root_dir(&b, &format!("comp{i}"));
-        assert_eq!(b.read(&format!("{dir}/index.js")).trim(), format!("module.exports = () => 'comp{i} main {MAIN_SNAPS}';"));
-        assert_eq!(b.read(&format!("{dir}/lane.js")).trim(), format!("module.exports = () => 'comp{i} lane 3';"));
+        assert_eq!(
+            b.read(&format!("{dir}/index.js")).trim(),
+            format!("module.exports = () => 'comp{i} main {MAIN_SNAPS}';")
+        );
+        assert_eq!(
+            b.read(&format!("{dir}/lane.js")).trim(),
+            format!("module.exports = () => 'comp{i} lane 3';")
+        );
     }
     // O(scopes × batches): main's heads (a handful of batches), then the bulk rounds - not ~6 per component
     // (360 here before) nor the main history of each (another 12 per component)
-    assert!(requests <= 30, "{requests} fetch requests for {COMPS} components:\n{out}");
+    assert!(
+        requests <= 30,
+        "{requests} fetch requests for {COMPS} components:\n{out}"
+    );
 }
 
 fn cat_object(h: &Helper, hash: &str) -> Value {

@@ -46,7 +46,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(&h.ws)
+        .arg(&dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -55,7 +61,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(snap)
+        .arg(&h.ws)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -74,7 +86,12 @@ fn modify_comps(h: &Helper, count: usize, suffix: &str) {
 
 /// `bit list --json` ids.
 fn ids(h: &Helper) -> Vec<String> {
-    h.json("list").as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    h.json("list")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// Ids in a `status --json` section (entries are ids or `{id}` objects; versions stripped).
@@ -84,7 +101,11 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
+        })
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -105,7 +126,9 @@ fn assert_clean(h: &Helper) {
 /// `catLane`: the lane object itself (not `lane show`, which may filter): the local lane's hash, then `cat-object`.
 fn cat_lane(h: &Helper, lane: &str) -> Value {
     let show = h.json(&format!("lane show {lane}"));
-    let hash = show["hash"].as_str().unwrap_or_else(|| panic!("lane show {lane}: no hash: {show}"));
+    let hash = show["hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("lane show {lane}: no hash: {show}"));
     serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap()
 }
 
@@ -116,7 +139,12 @@ fn lane_comp_names(lane: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .map(|c| match &c["id"] {
-            Value::String(s) => s.split('@').next().unwrap().trim_start_matches(&format!("{R}/")).to_string(),
+            Value::String(s) => s
+                .split('@')
+                .next()
+                .unwrap()
+                .trim_start_matches(&format!("{R}/"))
+                .to_string(),
             id => id["name"].as_str().unwrap_or_default().to_string(),
         })
         .collect()
@@ -125,7 +153,8 @@ fn lane_comp_names(lane: &Value) -> Vec<String> {
 /// The lane `name` as stored in the remote scope directory (its index.json → cat-object).
 fn remote_lane(h: &Helper, name: &str) -> Value {
     let dir = h.root.join(R);
-    let idx: Value = serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
     let hash = idx["lanes"]
         .as_array()
         .into_iter()
@@ -156,11 +185,27 @@ fn remove_aspect(h: &Helper, id: &str) -> Value {
 /// so the snap has something to record. `names` empty: every tracked component.
 fn snap_unmodified(h: &Helper, names: &[&str]) {
     let bm = h.bitmap();
-    let all: Vec<String> = bm.as_object().unwrap().iter().filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object()).map(|(k, _)| k.clone()).collect();
-    let targets: Vec<String> = if names.is_empty() { all } else { names.iter().map(|n| n.to_string()).collect() };
+    let all: Vec<String> = bm
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object())
+        .map(|(k, _)| k.clone())
+        .collect();
+    let targets: Vec<String> = if names.is_empty() {
+        all
+    } else {
+        names.iter().map(|n| n.to_string()).collect()
+    };
     for name in &targets {
-        let dir = bm[name]["rootDir"].as_str().unwrap_or_else(|| panic!("{name} rootDir: {bm}")).to_string();
-        let main = bm[name]["mainFile"].as_str().unwrap_or("index.js").to_string();
+        let dir = bm[name]["rootDir"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} rootDir: {bm}"))
+            .to_string();
+        let main = bm[name]["mainFile"]
+            .as_str()
+            .unwrap_or("index.js")
+            .to_string();
         let file = format!("{dir}/{main}");
         let body = h.read(&file);
         h.write(&file, &format!("{body}\n// snapped again\n"));
@@ -279,7 +324,10 @@ fn removing_a_new_component_on_a_lane_removes_it_from_the_lane() {
     h.bit("remove comp1 --silent");
     let lane = h.json("lane show dev");
     assert_eq!(len(&lane["components"]), 1, "{lane}");
-    assert!(!lane["components"][0]["id"].to_string().contains("comp1"), "{lane}");
+    assert!(
+        !lane["components"][0]["id"].to_string().contains("comp1"),
+        "{lane}"
+    );
     h.bit("export");
 }
 
@@ -351,9 +399,19 @@ fn assert_comp2_removed_by_the_merge(h: &Helper) {
     assert!(h.bitmap().get("comp2").is_none(), "{}", h.bitmap());
     assert!(!h.path("comp2").exists(), "comp2's files are deleted");
     let names = lane_comp_names(&cat_lane(h, "lane-b"));
-    assert!(names.contains(&"comp2".to_string()), "comp2 stays on lane-b: {names:?}");
-    assert_eq!(remove_aspect(h, &format!("{R}/comp2"))["config"]["removed"], true);
-    assert!(section(h, "stagedComponents").contains(&format!("{R}/comp2")), "{}", h.status());
+    assert!(
+        names.contains(&"comp2".to_string()),
+        "comp2 stays on lane-b: {names:?}"
+    );
+    assert_eq!(
+        remove_aspect(h, &format!("{R}/comp2"))["config"]["removed"],
+        true
+    );
+    assert!(
+        section(h, "stagedComponents").contains(&format!("{R}/comp2")),
+        "{}",
+        h.status()
+    );
 }
 
 /// soft remove on lane when a forked lane is merging this lane › bit status --lanes should show updates from lane-a
@@ -537,7 +595,10 @@ fn removed_with_update_main_merged_to_main() -> Helper {
 #[test]
 fn update_main_removal_merged_to_main() {
     let h = removed_with_update_main_merged_to_main();
-    assert_eq!(remove_aspect(&h, &format!("{R}/comp1"))["config"]["removed"], true);
+    assert_eq!(
+        remove_aspect(&h, &format!("{R}/comp1"))["config"]["removed"],
+        true
+    );
     assert_eq!(len(&h.status()["stagedComponents"]), 1, "{}", h.status());
     assert!(h.bitmap().get("comp1").is_none(), "{}", h.bitmap());
 }
@@ -550,7 +611,10 @@ fn update_main_removal_merged_to_main_exported_and_imported() {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     b.bit(&format!("import {R}/comp1 -x"));
-    assert_eq!(remove_aspect(&b, &format!("{R}/comp1"))["config"]["removed"], true);
+    assert_eq!(
+        remove_aspect(&b, &format!("{R}/comp1"))["config"]["removed"],
+        true
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -574,7 +638,10 @@ fn update_main_removal_merged_to_another_lane() {
     b.bit(&format!("lane merge {R}/lane-a -x"));
     let names = lane_comp_names(&cat_lane(&b, "lane-b"));
     assert!(names.contains(&"comp1".to_string()), "{names:?}");
-    assert_eq!(remove_aspect(&b, &format!("{R}/comp1"))["config"]["removeOnMain"], true);
+    assert_eq!(
+        remove_aspect(&b, &format!("{R}/comp1"))["config"]["removeOnMain"],
+        true
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -645,12 +712,24 @@ fn recovering_a_deleted_component_then_merging_main() {
     h.bit("lane merge main -x");
     let comp1_has_v3 = |h: &Helper| {
         let dir = h.bitmap()["comp1"]["rootDir"].as_str().map(String::from);
-        dir.and_then(|d| fs::read_to_string(h.path(&format!("{d}/index.js"))).ok()).is_some_and(|s| s.contains("v3"))
+        dir.and_then(|d| fs::read_to_string(h.path(&format!("{d}/index.js"))).ok())
+            .is_some_and(|s| s.contains("v3"))
     };
-    assert!(!comp1_has_v3(&h), "the deleted comp1 is not merged from main");
-    assert!(!section(&h, "stagedComponents").contains(&format!("{R}/comp1")), "{}", h.status());
+    assert!(
+        !comp1_has_v3(&h),
+        "the deleted comp1 is not merged from main"
+    );
+    assert!(
+        !section(&h, "stagedComponents").contains(&format!("{R}/comp1")),
+        "{}",
+        h.status()
+    );
 
     h.bit(&format!("recover {R}/comp1"));
     h.bit("lane merge main -x --ignore-config-changes");
-    assert!(comp1_has_v3(&h), "comp1 merged from main after recover: {}", h.bitmap());
+    assert!(
+        comp1_has_v3(&h),
+        "comp1 merged from main after recover: {}",
+        h.bitmap()
+    );
 }

@@ -8,7 +8,7 @@ mod install;
 mod log;
 
 pub use frozen::{install_frozen, lockfile_yaml, virtual_store_name, write_lockfile};
-pub use install::{install, InstallOptions, NodeApiProject};
+pub use install::{InstallOptions, NodeApiProject, install};
 pub use log::set_log_sink;
 
 /// The engine's errors, as a message (pnpm's diagnostic: code, message, hint).

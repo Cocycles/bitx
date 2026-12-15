@@ -32,7 +32,9 @@ pub fn warn(msg: &str) {
 
 /// The marker alone on its own line: a commit this reconciler wrote.
 pub fn is_sync_authored_message(message: &str) -> bool {
-    message.lines().any(|l| l.trim_end_matches('\r') == SYNC_COMMIT_MARKER)
+    message
+        .lines()
+        .any(|l| l.trim_end_matches('\r') == SYNC_COMMIT_MARKER)
 }
 
 /// The objects of every version `.bitmap` records, fetched where the local scope lacks them (legacy
@@ -41,7 +43,11 @@ pub(crate) fn import_current_objects(ws: &Workspace, remote: &crate::remote::Rem
     use crate::models::{ModelComponent, Version};
     let repo = crate::repo::Repository::open(&ws.scope_path)?;
     let bm = ws.bitmap()?;
-    let exported: Vec<_> = bm.entries.iter().filter(|e| !e.is_new() && !e.id().scope.is_empty()).collect();
+    let exported: Vec<_> = bm
+        .entries
+        .iter()
+        .filter(|e| !e.is_new() && !e.id().scope.is_empty())
+        .collect();
     // main's heads too (and refs/remotes/<scope>/main): a model that came only from a lane fetch would otherwise read
     // its main tags as local, unexported versions
     let ids: Vec<_> = exported.iter().map(|e| e.id()).collect();
@@ -50,11 +56,21 @@ pub(crate) fn import_current_objects(ws: &Workspace, remote: &crate::remote::Rem
     }
     let resolve = |e: &crate::workspace::bitmap::BitMapEntry| -> Result<Option<String>> {
         let model = ModelComponent::load(&repo, &e.id())?;
-        Ok(model.and_then(|m| m.resolve(e.version())).or_else(|| (e.version().len() == 40).then(|| e.version().to_string())))
+        Ok(model
+            .and_then(|m| m.resolve(e.version()))
+            .or_else(|| (e.version().len() == 40).then(|| e.version().to_string())))
     };
     // the versions and their files in bulk (parallel batches per scope); one by one below only what that missed
-    let complete = |hash: &str| -> Result<bool> { Ok(Version::load(&repo, hash)?.is_some_and(|v| v.files().iter().all(|f| repo.has(&f.hash)))) };
-    let wanted: Vec<(crate::models::ComponentId, String)> = exported.iter().filter_map(|e| Some((e.id(), resolve(e).ok().flatten()?))).filter(|(_, h)| !complete(h).unwrap_or(false)).collect();
+    let complete =
+        |hash: &str| -> Result<bool> {
+            Ok(Version::load(&repo, hash)?
+                .is_some_and(|v| v.files().iter().all(|f| repo.has(&f.hash))))
+        };
+    let wanted: Vec<(crate::models::ComponentId, String)> = exported
+        .iter()
+        .filter_map(|e| Some((e.id(), resolve(e).ok().flatten()?)))
+        .filter(|(_, h)| !complete(h).unwrap_or(false))
+        .collect();
     if !wanted.is_empty() {
         let _ = crate::checkout::prefetch_versions(&repo, remote, &wanted);
     }
@@ -79,7 +95,16 @@ pub struct SyncOptions {
 }
 
 fn ten(files: &[String]) -> String {
-    format!("{}{}", files.iter().take(10).cloned().collect::<Vec<_>>().join(", "), if files.len() > 10 { ", …" } else { "" })
+    format!(
+        "{}{}",
+        files
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "),
+        if files.len() > 10 { ", …" } else { "" }
+    )
 }
 
 /// The run: its summary lines joined, or an error naming the halted (or refused) targets — every target is still
@@ -103,7 +128,9 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
         }
     }
     let selectors: Vec<String> = [
-        opts.lane.as_ref().map(|l| format!("a lane argument (\"{l}\")")),
+        opts.lane
+            .as_ref()
+            .map(|l| format!("a lane argument (\"{l}\")")),
         opts.branch.as_ref().map(|b| format!("--branch (\"{b}\")")),
         opts.main.then(|| "--main".to_string()),
     ]
@@ -111,7 +138,14 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
     .flatten()
     .collect();
     if selectors.len() > 1 {
-        let winner = if opts.main { "--main".to_string() } else { format!("--branch (\"{}\")", opts.branch.as_deref().unwrap_or_default()) };
+        let winner = if opts.main {
+            "--main".to_string()
+        } else {
+            format!(
+                "--branch (\"{}\")",
+                opts.branch.as_deref().unwrap_or_default()
+            )
+        };
         bail!(
             "{} cannot be combined with {}: each selects the single target this run reconciles, and only {winner} would have run — the rest would be silently dropped, leaving a run that reports success while a target you named was never visited",
             selectors[0],
@@ -120,7 +154,10 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
     }
 
     let ws = Workspace::find(root)?;
-    let raw = ws.config()?.map(|c| c["teambit.git/ci"]["sync"].clone()).unwrap_or(serde_json::Value::Null);
+    let raw = ws
+        .config()?
+        .map(|c| c["teambit.git/ci"]["sync"].clone())
+        .unwrap_or(serde_json::Value::Null);
     let cfg = SyncConfig::resolve(&raw)?;
     let default_scope = ws.default_scope()?.unwrap_or_default();
     let g = Git::new(&ws.root);
@@ -147,11 +184,22 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
     let has_origin = g.run(&["remote", "get-url", "origin"]).is_ok_and(|o| o.ok);
     warn(&format!(
         "no git host provider is configured{} — skipping all pull request operations",
-        if has_origin { "" } else { " (and the \"origin\" remote could not be read)" }
+        if has_origin {
+            ""
+        } else {
+            " (and the \"origin\" remote could not be read)"
+        }
     ));
 
-    let main_sync = main_sync::MainSyncExecutor { root: &ws.root, git: &g, cfg: &cfg, default_branch: &default_branch, default_scope: &default_scope };
-    let lanes = lane_sync::LaneSyncExecutor::new(&ws.root, &g, &cfg, &default_branch, &default_scope);
+    let main_sync = main_sync::MainSyncExecutor {
+        root: &ws.root,
+        git: &g,
+        cfg: &cfg,
+        default_branch: &default_branch,
+        default_scope: &default_scope,
+    };
+    let lanes =
+        lane_sync::LaneSyncExecutor::new(&ws.root, &g, &cfg, &default_branch, &default_scope);
 
     if opts.main {
         return summarize(vec![main_sync.run(opts.dry_run)]);
@@ -161,10 +209,14 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
             return Ok(format!("branch {branch} is the default branch — reconcile it with \"bit ci sync --main\"; nothing to do"));
         }
         if *branch == cfg.main_sync_branch {
-            return Ok(format!("branch {branch} is the main sync branch maintained by this command; nothing to do"));
+            return Ok(format!(
+                "branch {branch} is the main sync branch maintained by this command; nothing to do"
+            ));
         }
         let Some(lane) = cfg.syncable_lane_for_branch(branch) else {
-            return Ok(format!("branch {branch} does not map to a valid lane name; nothing to do"));
+            return Ok(format!(
+                "branch {branch} does not map to a valid lane name; nothing to do"
+            ));
         };
         if let Some(skip) = not_syncable(&lane, &cfg, &default_branch)? {
             return Ok(format!("{skip} (branch {branch})"));
@@ -184,7 +236,15 @@ pub fn sync(root: &Path, opts: &SyncOptions) -> Result<String> {
     let (targets, errors) = lanes.list_lanes_to_sync();
     lines.extend(errors);
     let names: Vec<&str> = targets.iter().map(|(_, n)| n.as_str()).collect();
-    println!("Reconciling {} mapped lane(s) of {default_scope}{}", targets.len(), if names.is_empty() { String::new() } else { format!(": {}", names.join(", ")) });
+    println!(
+        "Reconciling {} mapped lane(s) of {default_scope}{}",
+        targets.len(),
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", names.join(", "))
+        }
+    );
     for t in &targets {
         lines.push(lanes.sync_lane(t, opts.dry_run, false));
     }
@@ -205,7 +265,10 @@ fn not_syncable(lane: &str, cfg: &SyncConfig, default_branch: &str) -> Result<Op
         return Ok(Some(format!("lane {lane} maps to {branch}, the main sync branch maintained by this command; nothing to do")));
     }
     if !cfg.should_sync_lane(lane) {
-        return Ok(Some(format!("lane {lane} is not matched by the sync config (lanes: {}); nothing to do", serde_json::to_string(&cfg.lanes)?)));
+        return Ok(Some(format!(
+            "lane {lane} is not matched by the sync config (lanes: {}); nothing to do",
+            serde_json::to_string(&cfg.lanes)?
+        )));
     }
     Ok(None)
 }
@@ -217,7 +280,11 @@ fn summarize(lines: Vec<String>) -> Result<String> {
     if halted > 0 {
         bail!("bit ci sync could not reconcile {halted} target(s):\n{summary}");
     }
-    let refused: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix(REFUSED)).map(str::trim).collect();
+    let refused: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(REFUSED))
+        .map(str::trim)
+        .collect();
     if !refused.is_empty() {
         bail!("{}", refused.join("\n"));
     }

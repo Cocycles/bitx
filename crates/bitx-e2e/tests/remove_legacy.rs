@@ -25,7 +25,11 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
+        })
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -53,18 +57,44 @@ fn assert_clean(h: &Helper) {
 /// `removeComponentFromRemote(id, flags)`: `delete <id> --silent --hard <flags>` with the hard-delete feature on.
 fn remove_from_remote(h: &Helper, id: &str, flags: &str) -> Run {
     let mut c = std::process::Command::new(bin());
-    c.current_dir(&h.ws).args(format!("delete {id} --silent --hard {flags}").split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BIT_FEATURES", "hard-delete");
+    c.current_dir(&h.ws)
+        .args(format!("delete {id} --silent --hard {flags}").split_whitespace())
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .env("BIT_FEATURES", "hard-delete");
     let o = c.output().unwrap();
-    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))), ok: o.status.success() }
+    Run {
+        out: strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        ok: o.status.success(),
+    }
 }
 
 fn remote_list(h: &Helper) -> Vec<String> {
-    h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    h.json(&format!("list {R}"))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 fn show_field(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array().into_iter().flatten().find(|s| s["title"] == title).map(|s| s["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
+    show.as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["title"] == title)
+        .map(|s| s["json"].clone())
+        .unwrap_or_else(|| panic!("no {title} in show {id}: {show}"))
 }
 
 fn exported_bar_foo() -> Helper {
@@ -105,7 +135,12 @@ fn soft_removed_tagged() -> Helper {
 fn remove_remote_shows_success() {
     let h = exported_bar_foo();
     let r = remove_from_remote(&h, &format!("{R}/bar/foo"), "");
-    assert!(r.ok && r.out.contains("removed components from the remote scope") && r.out.contains(&format!("{R}/bar/foo")), "{}", r.out);
+    assert!(
+        r.ok && r.out.contains("removed components from the remote scope")
+            && r.out.contains(&format!("{R}/bar/foo")),
+        "{}",
+        r.out
+    );
 }
 
 #[test]
@@ -124,7 +159,10 @@ fn remove_remote_with_dependents_needs_force() {
     h.bit("tag");
     h.bit("export");
     let out = remove_from_remote(&h, &format!("{R}/comp2"), "").out;
-    assert!(out.contains("because the following components depend on it"), "{out}");
+    assert!(
+        out.contains("because the following components depend on it"),
+        "{out}"
+    );
     assert!(remote_list(&h).contains(&format!("{R}/comp2")));
 }
 
@@ -135,7 +173,11 @@ fn remove_remote_with_dependents_and_force() {
     h.bit("tag");
     h.bit("export");
     let r = remove_from_remote(&h, &format!("{R}/comp2"), "-f");
-    assert!(r.ok && r.out.contains("removed components") && r.out.contains(&format!("{R}/comp2")), "{}", r.out);
+    assert!(
+        r.ok && r.out.contains("removed components") && r.out.contains(&format!("{R}/comp2")),
+        "{}",
+        r.out
+    );
     assert!(!remote_list(&h).contains(&format!("{R}/comp2")));
 }
 
@@ -157,7 +199,9 @@ fn removing_keeps_a_source_object_shared_with_another_component() {
     b.bit(&format!("import {R}/comp2 -x"));
     b.bit("remove comp1 --silent");
     b.status();
-    assert!(b.path(".bit/objects/b4/17426ea2f7f0e80fa2ee2e6c825e18fcb8a897").is_file());
+    assert!(b
+        .path(".bit/objects/b4/17426ea2f7f0e80fa2ee2e6c825e18fcb8a897")
+        .is_file());
 }
 
 // soft remove
@@ -166,7 +210,12 @@ fn removing_keeps_a_source_object_shared_with_another_component() {
 fn soft_remove_dependent_has_a_missing_package_issue() {
     let h = soft_removed();
     let s = h.status();
-    assert!(issue_types(&s).iter().any(|t| t == "MissingPackagesDependenciesOnFs"), "{s}");
+    assert!(
+        issue_types(&s)
+            .iter()
+            .any(|t| t == "MissingPackagesDependenciesOnFs"),
+        "{s}"
+    );
 }
 
 #[test]
@@ -178,7 +227,11 @@ fn soft_remove_is_not_unavailable_on_main() {
 #[test]
 fn soft_remove_tag_stages_the_removed_component() {
     let h = soft_removed_tagged();
-    assert!(section(&h, "stagedComponents").contains(&format!("{R}/comp2")), "{}", h.status());
+    assert!(
+        section(&h, "stagedComponents").contains(&format!("{R}/comp2")),
+        "{}",
+        h.status()
+    );
 }
 
 #[test]
@@ -254,7 +307,10 @@ fn recovered_dependency_is_not_a_removed_dependency() {
     c.bit("recover comp2");
     c.bit("install");
     let s = c.status();
-    assert!(!issue_types(&s).iter().any(|t| t == "RemovedDependencies"), "{s}");
+    assert!(
+        !issue_types(&s).iter().any(|t| t == "RemovedDependencies"),
+        "{s}"
+    );
 }
 
 // soft remove then snapping with --build
@@ -275,14 +331,23 @@ fn latest_version(h: &Helper, id: &str) -> Value {
 #[test]
 fn soft_remove_snap_skips_the_build_of_the_removed() {
     let h = soft_removed_snapped();
-    assert_eq!(latest_version(&h, &format!("{R}/comp1"))["buildStatus"], "skipped");
+    assert_eq!(
+        latest_version(&h, &format!("{R}/comp1"))["buildStatus"],
+        "skipped"
+    );
 }
 
 #[test]
 fn soft_remove_snap_records_the_removal() {
     let h = soft_removed_snapped();
     let v = latest_version(&h, &format!("{R}/comp1"));
-    let ext = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.component/remove").cloned().unwrap_or_else(|| panic!("{v}"));
+    let ext = v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "teambit.component/remove")
+        .cloned()
+        .unwrap_or_else(|| panic!("{v}"));
     assert_eq!(ext["config"]["removed"], true);
 }
 
@@ -300,10 +365,20 @@ fn remove_drops_the_aspect_from_workspace_jsonc() {
     // `bit use remote-scope/my-aspect`: the aspect id at the root of workspace.jsonc.
     let ws = h.read("workspace.jsonc");
     let at = ws.find('{').unwrap() + 1;
-    h.write("workspace.jsonc", &format!("{}\n  \"{R}/my-aspect\": {{}},{}", &ws[..at], &ws[at..]));
-    assert!(h.read("workspace.jsonc").contains(&format!("\"{R}/my-aspect\"")));
+    h.write(
+        "workspace.jsonc",
+        &format!("{}\n  \"{R}/my-aspect\": {{}},{}", &ws[..at], &ws[at..]),
+    );
+    assert!(h
+        .read("workspace.jsonc")
+        .contains(&format!("\"{R}/my-aspect\"")));
     h.bit("remove my-aspect --silent");
-    assert!(!h.read("workspace.jsonc").contains(&format!("\"{R}/my-aspect\"")), "{}", h.read("workspace.jsonc"));
+    assert!(
+        !h.read("workspace.jsonc")
+            .contains(&format!("\"{R}/my-aspect\"")),
+        "{}",
+        h.read("workspace.jsonc")
+    );
 }
 
 // a dependency soft-removed in its scope (deleted and exported from another workspace)
@@ -333,7 +408,12 @@ fn a_dependency_removed_on_the_remote_is_a_removed_dependency() {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|e| e["id"].as_str().unwrap_or_default().starts_with(&format!("{R}/comp1")))
+        .filter(|e| {
+            e["id"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with(&format!("{R}/comp1"))
+        })
         .flat_map(|e| e["issues"].as_array().cloned().unwrap_or_default())
         .find(|i| i["type"] == "RemovedDependencies")
         .unwrap_or_else(|| panic!("{s}"));
@@ -345,5 +425,8 @@ fn a_dependency_removed_on_the_remote_is_a_removed_dependency() {
 fn a_dependency_removed_on_the_remote_blocks_the_snap() {
     let (_a, c) = dependency_removed_on_the_remote();
     let out = c.fails("snap --unmodified -m blocked");
-    assert!(out.contains("RemovedDependencies") || out.contains("removed"), "{out}");
+    assert!(
+        out.contains("RemovedDependencies") || out.contains("removed"),
+        "{out}"
+    );
 }

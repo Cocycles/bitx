@@ -106,7 +106,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn add_ext_to_workspace(h: &Helper, ext: &str, config: Value) {
@@ -130,7 +133,9 @@ fn config() -> Value {
 }
 
 fn has_new_components(h: &Helper) -> bool {
-    h.status()["newComponents"].as_array().is_some_and(|a| !a.is_empty())
+    h.status()["newComponents"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
 }
 
 // ---------------------------------------------------------------- workspace extensions
@@ -138,7 +143,13 @@ fn has_new_components(h: &Helper) -> bool {
 fn simple_extension() -> Helper {
     let h = Helper::new();
     copy_fixture(&h, "dummy-extension");
-    add_ext_to_variant(&h, "dummy-extension", "teambit.harmony/aspect", json!({}), false);
+    add_ext_to_variant(
+        &h,
+        "dummy-extension",
+        "teambit.harmony/aspect",
+        json!({}),
+        false,
+    );
     h.bit("add dummy-extension");
     h.bit("install");
     h.bit("compile");
@@ -158,7 +169,13 @@ fn non_requireable() -> Helper {
     let h = Helper::new();
     copy_fixture(&h, "non-requireable-aspect");
     h.bit("add non-requireable-aspect");
-    add_ext_to_variant(&h, "non-requireable-aspect", "teambit.harmony/aspect", json!({}), false);
+    add_ext_to_variant(
+        &h,
+        "non-requireable-aspect",
+        "teambit.harmony/aspect",
+        json!({}),
+        false,
+    );
     add_ext_to_workspace(&h, "my-scope/non-requireable-aspect", config());
     h.bit("install");
     h.bit("compile");
@@ -176,7 +193,10 @@ fn workspace_non_requireable_status_without_exception() {
 fn workspace_non_requireable_warns_about_the_extension() {
     let h = non_requireable();
     let out = h.bit("status");
-    assert!(out.contains("my-scope/non-requireable-aspect") && out.contains("error by purpose"), "{out}");
+    assert!(
+        out.contains("my-scope/non-requireable-aspect") && out.contains("error by purpose"),
+        "{out}"
+    );
 }
 
 fn provider_error() -> Helper {
@@ -184,7 +204,13 @@ fn provider_error() -> Helper {
     copy_fixture(&h, "extension-provider-error");
     h.bit("add extension-provider-error");
     add_ext_to_workspace(&h, "my-scope/extension-provider-error", config());
-    add_ext_to_variant(&h, "extension-provider-error", "teambit.harmony/aspect", json!({}), false);
+    add_ext_to_variant(
+        &h,
+        "extension-provider-error",
+        "teambit.harmony/aspect",
+        json!({}),
+        false,
+    );
     h.bit("install");
     h.bit("compile");
     h
@@ -201,7 +227,10 @@ fn workspace_provider_error_status_without_exception() {
 fn workspace_provider_error_warns_about_the_extension() {
     let h = provider_error();
     let out = h.bit("status");
-    assert!(out.contains("my-scope/extension-provider-error") && out.contains("error in provider"), "{out}");
+    assert!(
+        out.contains("my-scope/extension-provider-error") && out.contains("error in provider"),
+        "{out}"
+    );
 }
 
 // ---------------------------------------------------------------- variants extensions
@@ -214,8 +243,20 @@ fn variants_extension() -> Helper {
     h.bit("add affected-comp1 -i affected/comp1");
     h.write("not-affected-comp2/comp2.js", "");
     h.bit("add not-affected-comp2 -i not-affected/comp2");
-    add_ext_to_variant(&h, "dummy-extension", "teambit.harmony/aspect", json!({}), false);
-    add_ext_to_variant(&h, "affected-comp1", "my-scope/dummy-extension", config(), true);
+    add_ext_to_variant(
+        &h,
+        "dummy-extension",
+        "teambit.harmony/aspect",
+        json!({}),
+        false,
+    );
+    add_ext_to_variant(
+        &h,
+        "affected-comp1",
+        "my-scope/dummy-extension",
+        config(),
+        true,
+    );
     h.bit("install");
     h.bit("compile");
     h

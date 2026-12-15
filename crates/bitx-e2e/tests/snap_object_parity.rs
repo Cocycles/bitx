@@ -31,7 +31,8 @@ const DR: &str = "teambit.dependencies/dependency-resolver";
 /// `bit <line>` whose output is JSON.
 fn plain(h: &Helper, line: &str) -> Value {
     let out = h.bit(line);
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
 }
 
 /// The hash of the Version `.bitmap` points `name` at.
@@ -48,11 +49,21 @@ fn version_of(h: &Helper, name: &str) -> Value {
 }
 
 fn ext<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == name || e["extensionId"]["name"] == name).unwrap_or(&Value::Null)
+    v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name || e["extensionId"]["name"] == name)
+        .unwrap_or(&Value::Null)
 }
 
 fn flattened_names(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = v["flattenedDependencies"].as_array().into_iter().flatten().filter_map(|d| d["name"].as_str().map(String::from)).collect();
+    let mut out: Vec<String> = v["flattenedDependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["name"].as_str().map(String::from))
+        .collect();
     out.sort();
     out
 }
@@ -63,7 +74,10 @@ fn set_bitmap_config(h: &Helper, name: &str, config: Value) {
     let header = text[..text.find('{').unwrap()].to_string();
     let mut bitmap = h.bitmap();
     bitmap[name]["config"] = config;
-    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&bitmap).unwrap()));
+    h.write(
+        ".bitmap",
+        &format!("{header}{}", serde_json::to_string_pretty(&bitmap).unwrap()),
+    );
 }
 
 /// An installed package in the workspace's node_modules.
@@ -72,8 +86,14 @@ fn installed(h: &Helper, name: &str, version: &str, extra: Value) {
     for (k, v) in extra.as_object().into_iter().flatten() {
         pj[k] = v.clone();
     }
-    h.write(&format!("node_modules/{name}/package.json"), &pj.to_string());
-    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &pj.to_string(),
+    );
+    h.write(
+        &format!("node_modules/{name}/index.js"),
+        "module.exports = {};",
+    );
 }
 
 fn snap(h: &Helper, args: &str) {
@@ -86,10 +106,22 @@ fn snap(h: &Helper, args: &str) {
 /// comp4 → comp1 → comp2 ⇄ comp3: comp2 and comp3 require each other.
 fn cycle_with_dependents() -> Helper {
     let h = Helper::with_remote(R);
-    h.write("comp1/index.js", &format!("const c = require('@{R}/comp2');\nmodule.exports = () => 'comp1' + c();"));
-    h.write("comp2/index.js", &format!("const c = require('@{R}/comp3');\nmodule.exports = () => 'comp2' + c;"));
-    h.write("comp3/index.js", &format!("const c = require('@{R}/comp2');\nmodule.exports = 'comp3' + typeof c;"));
-    h.write("comp4/index.js", &format!("const c = require('@{R}/comp1');\nmodule.exports = () => 'comp4' + c();"));
+    h.write(
+        "comp1/index.js",
+        &format!("const c = require('@{R}/comp2');\nmodule.exports = () => 'comp1' + c();"),
+    );
+    h.write(
+        "comp2/index.js",
+        &format!("const c = require('@{R}/comp3');\nmodule.exports = () => 'comp2' + c;"),
+    );
+    h.write(
+        "comp3/index.js",
+        &format!("const c = require('@{R}/comp2');\nmodule.exports = 'comp3' + typeof c;"),
+    );
+    h.write(
+        "comp4/index.js",
+        &format!("const c = require('@{R}/comp1');\nmodule.exports = () => 'comp4' + c();"),
+    );
     for i in 1..=4 {
         h.bit(&format!("add comp{i}"));
     }
@@ -103,8 +135,14 @@ fn cycle_with_dependents() -> Helper {
 #[test]
 fn dependents_of_a_cycle_get_the_cycles_whole_closure() {
     let h = cycle_with_dependents();
-    assert_eq!(flattened_names(&version_of(&h, "comp4")), ["comp1", "comp2", "comp3"]);
-    assert_eq!(flattened_names(&version_of(&h, "comp1")), ["comp2", "comp3"]);
+    assert_eq!(
+        flattened_names(&version_of(&h, "comp4")),
+        ["comp1", "comp2", "comp3"]
+    );
+    assert_eq!(
+        flattened_names(&version_of(&h, "comp1")),
+        ["comp2", "comp3"]
+    );
     assert_eq!(flattened_names(&version_of(&h, "comp2")), ["comp3"]);
     assert_eq!(flattened_names(&version_of(&h, "comp3")), ["comp2"]);
 }
@@ -112,7 +150,13 @@ fn dependents_of_a_cycle_get_the_cycles_whole_closure() {
 // ---- the component-config policy ----
 
 fn policy_names(v: &Value, lifecycle: &str) -> Vec<String> {
-    ext(v, DR)["data"]["policy"].as_array().into_iter().flatten().filter(|p| p["lifecycleType"] == lifecycle).filter_map(|p| p["dependencyId"].as_str().map(String::from)).collect()
+    ext(v, DR)["data"]["policy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["lifecycleType"] == lifecycle)
+        .filter_map(|p| p["dependencyId"].as_str().map(String::from))
+        .collect()
 }
 
 /// a config policy entry with no value isn't one (entriesFromObjectKey skips falsy values): the package is recorded at
@@ -121,14 +165,26 @@ fn policy_names(v: &Value, lifecycle: &str) -> Vec<String> {
 fn a_config_policy_entry_without_a_value_is_no_entry() {
     let h = Helper::with_remote(R);
     installed(&h, "pkg-null", "1.2.3", json!({}));
-    h.write("comp1/index.js", "const p = require('pkg-null');\nmodule.exports = p;");
+    h.write(
+        "comp1/index.js",
+        "const p = require('pkg-null');\nmodule.exports = p;",
+    );
     h.bit("add comp1");
-    set_bitmap_config(&h, "comp1", json!({ DR: { "policy": { "dependencies": { "pkg-null": null } } } }));
+    set_bitmap_config(
+        &h,
+        "comp1",
+        json!({ DR: { "policy": { "dependencies": { "pkg-null": null } } } }),
+    );
     snap(&h, "");
     let v = version_of(&h, "comp1");
     assert_eq!(v["packageDependencies"]["pkg-null"], "1.2.3", "{v}");
     assert!(policy_names(&v, "runtime").is_empty(), "{v}");
-    assert!(v["overrides"].get("dependencies").is_none_or(|d| d.get("pkg-null").is_none()), "{v}");
+    assert!(
+        v["overrides"]
+            .get("dependencies")
+            .is_none_or(|d| d.get("pkg-null").is_none()),
+        "{v}"
+    );
 }
 
 /// mergePolices reverses the merged list: within a lifecycle, the config's entries are recorded last-first
@@ -137,11 +193,21 @@ fn the_config_policy_is_recorded_in_reverse_config_order() {
     let h = Helper::with_remote(R);
     installed(&h, "pkg-first", "1.0.0", json!({}));
     installed(&h, "pkg-second", "2.0.0", json!({}));
-    h.write("comp1/index.js", "require('pkg-first');\nrequire('pkg-second');\nmodule.exports = 1;");
+    h.write(
+        "comp1/index.js",
+        "require('pkg-first');\nrequire('pkg-second');\nmodule.exports = 1;",
+    );
     h.bit("add comp1");
-    set_bitmap_config(&h, "comp1", json!({ DR: { "policy": { "dependencies": { "pkg-first": "^1.0.0", "pkg-second": "^2.0.0" } } } }));
+    set_bitmap_config(
+        &h,
+        "comp1",
+        json!({ DR: { "policy": { "dependencies": { "pkg-first": "^1.0.0", "pkg-second": "^2.0.0" } } } }),
+    );
     snap(&h, "");
-    assert_eq!(policy_names(&version_of(&h, "comp1"), "runtime"), ["pkg-second", "pkg-first"]);
+    assert_eq!(
+        policy_names(&version_of(&h, "comp1"), "runtime"),
+        ["pkg-second", "pkg-first"]
+    );
 }
 
 /// a package that isn't installed is a missing package (an issue) and no dependency: snapped with the issue ignored,
@@ -150,13 +216,22 @@ fn the_config_policy_is_recorded_in_reverse_config_order() {
 fn a_missing_package_is_not_recorded() {
     let h = Helper::with_remote(R);
     installed(&h, "pkg-here", "1.0.0", json!({}));
-    h.write("comp1/index.js", "require('pkg-here');\nrequire('pkg-not-installed');\nmodule.exports = 1;");
+    h.write(
+        "comp1/index.js",
+        "require('pkg-here');\nrequire('pkg-not-installed');\nmodule.exports = 1;",
+    );
     h.bit("add comp1");
     snap(&h, "--ignore-issues MissingPackagesDependenciesOnFs");
     let v = version_of(&h, "comp1");
     assert_eq!(v["packageDependencies"]["pkg-here"], "1.0.0", "{v}");
-    assert!(v["packageDependencies"].get("pkg-not-installed").is_none(), "{v}");
-    let deps = ext(&v, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default();
+    assert!(
+        v["packageDependencies"].get("pkg-not-installed").is_none(),
+        "{v}"
+    );
+    let deps = ext(&v, DR)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(!deps.iter().any(|d| d["id"] == "pkg-not-installed"), "{v}");
 }
 
@@ -164,9 +239,18 @@ fn a_missing_package_is_not_recorded() {
 
 /// A workspace env (`my-env`, its env.jsonc with `policy` and `patterns`), comp1 on it.
 fn workspace_env(h: &Helper, env_jsonc: Value) {
-    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
-    h.write("my-env/my-env.bit-env.ts", "export class MyEnv { name = 'my-env'; }\nexport default new MyEnv();\n");
-    h.write("my-env/env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap());
+    h.write(
+        "my-env/index.ts",
+        "export { MyEnv } from './my-env.bit-env';\n",
+    );
+    h.write(
+        "my-env/my-env.bit-env.ts",
+        "export class MyEnv { name = 'my-env'; }\nexport default new MyEnv();\n",
+    );
+    h.write(
+        "my-env/env.jsonc",
+        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
+    );
     h.bit("add my-env");
     h.bit("envs set my-env teambit.envs/env");
 }
@@ -184,9 +268,20 @@ fn icon_entries_with_the_env_peer(policy: Value) -> Vec<Value> {
     let h = a.another_workspace("ws2", S);
     h.bit(&format!("import {S}/icon --objects"));
     let pkg = "@acme/ui.icon";
-    installed(&h, pkg, "0.0.1", json!({ "componentId": { "scope": S, "name": "icon", "version": "0.0.1" } }));
-    workspace_env(&h, json!({ "policy": { "peers": [{ "name": pkg, "version": "^0.0.1", "supportedRange": "^0.0.1" }] }, "patterns": {} }));
-    h.write("comp1/index.js", &format!("require('{pkg}');\nmodule.exports = 1;"));
+    installed(
+        &h,
+        pkg,
+        "0.0.1",
+        json!({ "componentId": { "scope": S, "name": "icon", "version": "0.0.1" } }),
+    );
+    workspace_env(
+        &h,
+        json!({ "policy": { "peers": [{ "name": pkg, "version": "^0.0.1", "supportedRange": "^0.0.1" }] }, "patterns": {} }),
+    );
+    h.write(
+        "comp1/index.js",
+        &format!("require('{pkg}');\nmodule.exports = 1;"),
+    );
     h.bit("add comp1");
     h.bit(&format!("env set comp1 {S}/my-env"));
     let mut cfg = h.bitmap()["comp1"]["config"].clone();
@@ -198,14 +293,21 @@ fn icon_entries_with_the_env_peer(policy: Value) -> Vec<Value> {
     let hash = comp["versions"][&v].as_str().map(String::from).unwrap_or(v);
     let v = plain(&h, &format!("cat-object {hash}"));
     h.keep(a);
-    ext(&v, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default().into_iter().filter(|d| d["componentId"]["name"] == "icon").collect()
+    ext(&v, DR)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d["componentId"]["name"] == "icon")
+        .collect()
 }
 
 /// legacy's applyOverrides: the component's forced runtime entry of a component package replaces the env's peer of it
 /// (one dependency, runtime, source config - no peer entry beside it)
 #[test]
 fn a_config_runtime_dependency_isnt_also_the_envs_peer() {
-    let deps = icon_entries_with_the_env_peer(json!({ "dependencies": { "@acme/ui.icon": "^0.0.1" } }));
+    let deps =
+        icon_entries_with_the_env_peer(json!({ "dependencies": { "@acme/ui.icon": "^0.0.1" } }));
     assert_eq!(deps.len(), 1, "{deps:?}");
     assert_eq!(deps[0]["lifecycle"], "runtime", "{deps:?}");
     assert_eq!(deps[0]["source"], "config", "{deps:?}");
@@ -214,7 +316,9 @@ fn a_config_runtime_dependency_isnt_also_the_envs_peer() {
 /// a component peer the component's config lists (and its env too) is recorded with the config's source and range
 #[test]
 fn a_config_peer_component_has_the_configs_source() {
-    let deps = icon_entries_with_the_env_peer(json!({ "peerDependencies": { "@acme/ui.icon": "^0.0.1 || ^1.0.0" } }));
+    let deps = icon_entries_with_the_env_peer(
+        json!({ "peerDependencies": { "@acme/ui.icon": "^0.0.1 || ^1.0.0" } }),
+    );
     assert_eq!(deps.len(), 1, "{deps:?}");
     assert_eq!(deps[0]["lifecycle"], "peer", "{deps:?}");
     assert_eq!(deps[0]["source"], "config", "{deps:?}");
@@ -229,12 +333,23 @@ fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
 
 /// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
 fn edit_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
-    let objects = [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).unwrap();
+    let objects = [h.ws.join(".bit"), h.ws.join(".git").join("bit")]
+        .into_iter()
+        .map(|p| p.join("objects"))
+        .find(|p| p.is_dir())
+        .unwrap();
     let path = objects.join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
-    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
+    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap())
+        .read_to_end(&mut raw)
+        .unwrap();
     let nul = raw.iter().position(|b| *b == 0).unwrap();
-    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
+    let kind = String::from_utf8(raw[..nul].to_vec())
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_string();
     let mut value: Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
     edit(&mut value);
     let body = serde_json::to_string(&value).unwrap();
@@ -262,11 +377,18 @@ fn an_env_aspect_wins_over_the_fallback_env_a_version_recorded() {
                 e["data"] = json!({ "id": "teambit.harmony/node", "type": "node" });
             }
         }
-        exts.insert(0, json!({ "name": "teambit.react/react", "config": {}, "data": {} }));
+        exts.insert(
+            0,
+            json!({ "name": "teambit.react/react", "config": {}, "data": {} }),
+        );
     });
     snap(&h, "--unmodified");
     let v = version_of(&h, "comp1");
-    assert_eq!(ext(&v, "teambit.envs/envs")["data"]["id"], "teambit.react/react", "{v}");
+    assert_eq!(
+        ext(&v, "teambit.envs/envs")["data"]["id"],
+        "teambit.react/react",
+        "{v}"
+    );
     assert_eq!(ext(&v, "teambit.envs/envs")["data"]["type"], "react", "{v}");
 }
 
@@ -275,12 +397,18 @@ fn an_env_aspect_wins_over_the_fallback_env_a_version_recorded() {
 #[test]
 fn a_workspace_envs_dev_patterns_are_keyed_by_its_version() {
     let h = Helper::with_remote(R);
-    workspace_env(&h, json!({ "policy": {}, "patterns": { "fixtures": ["**/*.fixture.*"] } }));
+    workspace_env(
+        &h,
+        json!({ "policy": {}, "patterns": { "fixtures": ["**/*.fixture.*"] } }),
+    );
     h.write("comp1/index.js", "module.exports = 1;");
     h.bit("add comp1");
     h.bit(&format!("env set comp1 {R}/my-env"));
     snap(&h, "");
-    let env_version = h.bitmap()["my-env"]["version"].as_str().unwrap().to_string();
+    let env_version = h.bitmap()["my-env"]["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
     // a parent version without the env's group (an older snap), both snapped again in one run
     edit_current_version(&h, "comp1", |v| {
         for e in v["extensions"].as_array_mut().unwrap() {
@@ -294,8 +422,16 @@ fn a_workspace_envs_dev_patterns_are_keyed_by_its_version() {
     });
     snap(&h, "--unmodified");
     let v = version_of(&h, "comp1");
-    let keys: Vec<String> = ext(&v, "teambit.component/dev-files")["data"]["devPatterns"].as_object().unwrap().keys().cloned().collect();
-    assert!(keys.contains(&format!("{R}/my-env@{env_version}")), "{keys:?}");
+    let keys: Vec<String> = ext(&v, "teambit.component/dev-files")["data"]["devPatterns"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(
+        keys.contains(&format!("{R}/my-env@{env_version}")),
+        "{keys:?}"
+    );
     assert!(!keys.contains(&format!("{R}/my-env")), "{keys:?}");
 }
 
@@ -313,7 +449,12 @@ fn an_aspect_listed_twice_is_recorded_once() {
     });
     snap(&h, "--unmodified");
     let v = version_of(&h, "comp1");
-    let docs: Vec<&Value> = v["extensions"].as_array().unwrap().iter().filter(|e| e["name"] == "teambit.docs/docs").collect();
+    let docs: Vec<&Value> = v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["name"] == "teambit.docs/docs")
+        .collect();
     assert_eq!(docs.len(), 1, "{v}");
     assert!(docs[0]["data"].get("second").is_none(), "{v}");
 }
@@ -326,11 +467,17 @@ fn drop_edge(h: &Helper, name: &str, dep: &str, lost: &str) {
     let v = version_of(h, name);
     if let Some(r) = v["flattenedEdgesRef"].as_str() {
         edit_object(h, r, |edges| {
-            edges.as_array_mut().unwrap().retain(|e| !(e["source"]["name"] == dep && e["target"]["name"] == lost));
+            edges
+                .as_array_mut()
+                .unwrap()
+                .retain(|e| !(e["source"]["name"] == dep && e["target"]["name"] == lost));
         });
     }
     edit_current_version(h, name, |v| {
-        v["flattenedDependencies"].as_array_mut().unwrap().retain(|d| d["name"] != lost);
+        v["flattenedDependencies"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|d| d["name"] != lost);
     });
 }
 
@@ -341,9 +488,18 @@ fn drop_edge(h: &Helper, name: &str, dep: &str, lost: &str) {
 fn a_dependencys_edges_come_from_every_previous_graph() {
     let h = Helper::with_remote(R);
     h.write("leaf/index.js", "module.exports = 'leaf';");
-    h.write("dep/index.js", &format!("module.exports = require('@{R}/leaf');"));
-    h.write("comp-a/index.js", &format!("module.exports = require('@{R}/dep');"));
-    h.write("comp-b/index.js", &format!("module.exports = require('@{R}/dep');"));
+    h.write(
+        "dep/index.js",
+        &format!("module.exports = require('@{R}/leaf');"),
+    );
+    h.write(
+        "comp-a/index.js",
+        &format!("module.exports = require('@{R}/dep');"),
+    );
+    h.write(
+        "comp-b/index.js",
+        &format!("module.exports = require('@{R}/dep');"),
+    );
     for c in ["leaf", "dep", "comp-a", "comp-b"] {
         h.bit(&format!("add {c}"));
     }
@@ -396,7 +552,10 @@ fn env_with_package_json(runtime: bool) -> Helper {
         "my-env/my-env.bit-env.js",
         &format!("class MyEnv {{\n  constructor() {{\n    this.name = 'my-env';\n  }}\n  package() {{\n    return () => ({{ packageJsonProps: {ENV_PACKAGE_JSON}, npmIgnore: [] }});\n  }}\n}}\nmodule.exports.default = new MyEnv();\n"),
     );
-    h.write("my-env/index.js", "module.exports = require('./my-env.bit-env');");
+    h.write(
+        "my-env/index.js",
+        "module.exports = require('./my-env.bit-env');",
+    );
     h.bit("add my-env");
     h.bit("envs set my-env teambit.harmony/empty-env");
     h.write("comp1/index.js", "module.exports = 1;");
@@ -413,11 +572,25 @@ fn env_with_package_json(runtime: bool) -> Helper {
 
 /// The pkg aspect's entry as legacy records it for a component on my-env (PkgMain's onComponentLoad).
 fn legacy_pkg_entry() -> String {
-    format!(r#"{{"config":{{}},"data":{{"packageJsonModification":{ENV_PACKAGE_JSON}}},"name":"teambit.pkg/pkg"}}"#)
+    format!(
+        r#"{{"config":{{}},"data":{{"packageJsonModification":{ENV_PACKAGE_JSON}}},"name":"teambit.pkg/pkg"}}"#
+    )
 }
 
 fn ext_names(v: &Value) -> Vec<String> {
-    v["extensions"].as_array().unwrap().iter().map(|e| e["name"].as_str().map(String::from).unwrap_or_else(|| e["extensionId"]["name"].as_str().unwrap_or_default().to_string())).collect()
+    v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            e["name"].as_str().map(String::from).unwrap_or_else(|| {
+                e["extensionId"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        })
+        .collect()
 }
 
 /// comp1's first Version: its pkg aspect's entry is legacy's, byte for byte, between the dev files (and the schema, when
@@ -426,15 +599,40 @@ fn assert_new_component_pkg_entry(runtime: bool) {
     let h = env_with_package_json(runtime);
     snap(&h, "");
     let v = version_of(&h, "comp1");
-    assert_eq!(serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v}");
+    assert_eq!(
+        serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(),
+        legacy_pkg_entry(),
+        "{v}"
+    );
     let names = ext_names(&v);
-    let at = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("no {n}: {names:?}"));
-    assert!(at("teambit.component/dev-files") < at("teambit.pkg/pkg") && at("teambit.pkg/pkg") < at("teambit.compositions/compositions"), "{names:?}");
+    let at = |n: &str| {
+        names
+            .iter()
+            .position(|x| x == n)
+            .unwrap_or_else(|| panic!("no {n}: {names:?}"))
+    };
+    assert!(
+        at("teambit.component/dev-files") < at("teambit.pkg/pkg")
+            && at("teambit.pkg/pkg") < at("teambit.compositions/compositions"),
+        "{names:?}"
+    );
     for before in ["teambit.semantics/schema"] {
-        assert!(names.iter().position(|x| x == before).is_none_or(|i| i < at("teambit.pkg/pkg")), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .position(|x| x == before)
+                .is_none_or(|i| i < at("teambit.pkg/pkg")),
+            "{names:?}"
+        );
     }
     for after in ["teambit.preview/preview"] {
-        assert!(names.iter().position(|x| x == after).is_none_or(|i| i > at("teambit.pkg/pkg")), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .position(|x| x == after)
+                .is_none_or(|i| i > at("teambit.pkg/pkg")),
+            "{names:?}"
+        );
     }
 }
 
@@ -458,21 +656,40 @@ fn a_new_component_records_its_envs_package_json_props_without_bits_runtime() {
 fn a_version_without_the_pkg_data_gets_it_and_so_does_a_sibling() {
     let h = env_with_package_json(false);
     snap(&h, "");
-    edit_current_version(&h, "comp1", |v| v["extensions"].as_array_mut().unwrap().retain(|e| e["name"] != "teambit.pkg/pkg"));
+    edit_current_version(&h, "comp1", |v| {
+        v["extensions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e["name"] != "teambit.pkg/pkg")
+    });
     assert!(ext(&version_of(&h, "comp1"), "teambit.pkg/pkg").is_null());
     h.write("comp2/index.js", "module.exports = 2;");
     h.bit("add comp2");
     h.bit(&format!("envs set comp2 {R}/my-env"));
     snap(&h, "--unmodified");
     let v = version_of(&h, "comp1");
-    assert_eq!(serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v}");
+    assert_eq!(
+        serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(),
+        legacy_pkg_entry(),
+        "{v}"
+    );
     // (after the stored aspects; the preview data the version also lacked follows it, in legacy's order)
-    let tail: Vec<String> = ext_names(&v).into_iter().skip_while(|n| n != "teambit.pkg/pkg").collect();
-    assert!(tail.first().is_some_and(|n| n == "teambit.pkg/pkg") && tail[1..].iter().all(|n| n == "teambit.preview/preview"), "{v}");
+    let tail: Vec<String> = ext_names(&v)
+        .into_iter()
+        .skip_while(|n| n != "teambit.pkg/pkg")
+        .collect();
+    assert!(
+        tail.first().is_some_and(|n| n == "teambit.pkg/pkg")
+            && tail[1..].iter().all(|n| n == "teambit.preview/preview"),
+        "{v}"
+    );
     let v2 = version_of(&h, "comp2");
-    assert_eq!(serde_json::to_string(ext(&v2, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v2}");
+    assert_eq!(
+        serde_json::to_string(ext(&v2, "teambit.pkg/pkg")).unwrap(),
+        legacy_pkg_entry(),
+        "{v2}"
+    );
 }
-
 
 // ---- the env's data without Bit's runtime, as legacy records it ----
 
@@ -519,7 +736,10 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
     let h = Helper::with_remote(R);
     h.remove("package.json");
     h.write("my-env/my-env.bit-env.js", FULL_ENV);
-    h.write("my-env/index.js", "module.exports = require('./my-env.bit-env');");
+    h.write(
+        "my-env/index.js",
+        "module.exports = require('./my-env.bit-env');",
+    );
     h.write("my-env/env.jsonc", FULL_ENV_JSONC);
     h.bit("add my-env");
     h.bit("envs set my-env teambit.harmony/empty-env");
@@ -544,7 +764,14 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
     let first = version_of(&h, "comp1");
     edit_current_version(&h, "comp1", |v| {
         let exts = v["extensions"].as_array_mut().unwrap();
-        exts.retain(|e| !["teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview"].contains(&e["name"].as_str().unwrap_or_default()));
+        exts.retain(|e| {
+            ![
+                "teambit.semantics/schema",
+                "teambit.pkg/pkg",
+                "teambit.preview/preview",
+            ]
+            .contains(&e["name"].as_str().unwrap_or_default())
+        });
         for e in exts.iter_mut() {
             if e["name"] == "teambit.component/dev-files" {
                 e["data"]["devPatterns"] = json!({ "config": [], "teambit.defender/tester": ["**/*.spec.+(js|ts|jsx|tsx)", "**/*.test.+(js|ts|jsx|tsx)"], "teambit.compositions/compositions": ["**/*.composition?(s).*"], "teambit.docs/docs": ["**/*.docs.*"] });
@@ -556,8 +783,23 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
         // (the workspace env's answer, keyed by its version and its build)
         let dir = h.root.join("home/.bitx/env-data");
         let prefix = format!("{}_my-env_0.0.1_", R);
-        let cache = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix) && n.to_string_lossy().ends_with(".v4.json")));
-        let cache = cache.unwrap_or_else(|| panic!("Bit's runtime didn't answer for my-env: no {prefix}*.v4.json in {}", dir.display()));
+        let cache = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name().is_some_and(|n| {
+                    n.to_string_lossy().starts_with(&prefix)
+                        && n.to_string_lossy().ends_with(".v4.json")
+                })
+            });
+        let cache = cache.unwrap_or_else(|| {
+            panic!(
+                "Bit's runtime didn't answer for my-env: no {prefix}*.v4.json in {}",
+                dir.display()
+            )
+        });
         serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap()
     } else {
         Value::Null
@@ -579,36 +821,100 @@ fn without_bits_runtime_the_envs_data_is_what_legacy_records() {
     };
     let legacy = &legacy["aspects"];
     for v in [&native_new, &native_again] {
-        assert_eq!(ext(v, "teambit.envs/envs")["data"], legacy["teambit.envs/envs"], "{v}");
-        assert_eq!(ext(v, "teambit.component/dev-files")["data"]["devPatterns"], legacy["teambit.component/dev-files"]["devPatterns"].as_object().map(|p| {
-            // (bitx's own `*.preview.*` pattern for a component with a preview file: in both paths, see crate::previews)
-            let mut p = p.clone();
-            p["teambit.compositions/compositions"].as_array_mut().unwrap().push(json!("**/*.preview.+(ts|tsx|js|jsx)"));
-            Value::Object(p)
-        }).unwrap(), "{v}");
-        for a in ["teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview"] {
+        assert_eq!(
+            ext(v, "teambit.envs/envs")["data"],
+            legacy["teambit.envs/envs"],
+            "{v}"
+        );
+        assert_eq!(
+            ext(v, "teambit.component/dev-files")["data"]["devPatterns"],
+            legacy["teambit.component/dev-files"]["devPatterns"]
+                .as_object()
+                .map(|p| {
+                    // (bitx's own `*.preview.*` pattern for a component with a preview file: in both paths, see crate::previews)
+                    let mut p = p.clone();
+                    p["teambit.compositions/compositions"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("**/*.preview.+(ts|tsx|js|jsx)"));
+                    Value::Object(p)
+                })
+                .unwrap(),
+            "{v}"
+        );
+        for a in [
+            "teambit.semantics/schema",
+            "teambit.pkg/pkg",
+            "teambit.preview/preview",
+        ] {
             assert_eq!(ext(v, a)["data"], legacy[a], "{a}: {v}");
             assert_eq!(ext(v, a)["config"], json!({}), "{a}: {v}");
         }
         // (legacy 2.2.164's toModelObject: extensionId, config, data, legacyId, name)
         for e in v["extensions"].as_array().unwrap() {
             let keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
-            assert!(keys == ["extensionId", "config", "data"] || keys == ["config", "data", "name"], "{e}");
+            assert!(
+                keys == ["extensionId", "config", "data"] || keys == ["config", "data", "name"],
+                "{e}"
+            );
         }
     }
-    let names = |v: &Value| ext_names(v).into_iter().filter(|n| n != "teambit.pipelines/builder").collect::<Vec<_>>();
+    let names = |v: &Value| {
+        ext_names(v)
+            .into_iter()
+            .filter(|n| n != "teambit.pipelines/builder")
+            .collect::<Vec<_>>()
+    };
     // a new component: legacy's onComponentLoad order
     let new_order = names(&native_new);
-    let at = |n: &str| new_order.iter().position(|x| x == n).unwrap_or_else(|| panic!("no {n}: {new_order:?}"));
-    let env_aspects = ["teambit.envs/envs", "teambit.component/dev-files", "teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview", "teambit.compositions/compositions", "teambit.docs/docs"];
-    assert!(env_aspects.windows(2).all(|w| at(w[0]) < at(w[1])), "{new_order:?}");
+    let at = |n: &str| {
+        new_order
+            .iter()
+            .position(|x| x == n)
+            .unwrap_or_else(|| panic!("no {n}: {new_order:?}"))
+    };
+    let env_aspects = [
+        "teambit.envs/envs",
+        "teambit.component/dev-files",
+        "teambit.semantics/schema",
+        "teambit.pkg/pkg",
+        "teambit.preview/preview",
+        "teambit.compositions/compositions",
+        "teambit.docs/docs",
+    ];
+    assert!(
+        env_aspects.windows(2).all(|w| at(w[0]) < at(w[1])),
+        "{new_order:?}"
+    );
     // a Version without them: appended after the stored aspects, in that order (legacy's upsert)
-    assert!(names(&native_again).ends_with(&["teambit.semantics/schema".to_string(), "teambit.pkg/pkg".to_string(), "teambit.preview/preview".to_string()]), "{:?}", names(&native_again));
+    assert!(
+        names(&native_again).ends_with(&[
+            "teambit.semantics/schema".to_string(),
+            "teambit.pkg/pkg".to_string(),
+            "teambit.preview/preview".to_string()
+        ]),
+        "{:?}",
+        names(&native_again)
+    );
     // the same dependencies, by kind, as with the runtime; the fixture's, spec's and preview's packages are dev
-    for (native, runtime) in [(&native_new, &with_runtime), (&native_again, &with_runtime_again)] {
-        for k in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
-            assert_eq!(native[k], runtime[k], "{k}\nwithout the runtime: {native}\nwith it: {runtime}");
+    for (native, runtime) in [
+        (&native_new, &with_runtime),
+        (&native_again, &with_runtime_again),
+    ] {
+        for k in [
+            "packageDependencies",
+            "devPackageDependencies",
+            "peerPackageDependencies",
+        ] {
+            assert_eq!(
+                native[k], runtime[k],
+                "{k}\nwithout the runtime: {native}\nwith it: {runtime}"
+            );
         }
-        assert_eq!(native["packageDependencies"], json!({ "pkg-main": "1.0.0" }), "{native}");
+        assert_eq!(
+            native["packageDependencies"],
+            json!({ "pkg-main": "1.0.0" }),
+            "{native}"
+        );
     }
 }

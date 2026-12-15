@@ -3,9 +3,9 @@
 //! (`compiler()` → TypescriptCompiler + tsconfig chain / Babel / MDX), like legacy's TypescriptCompiler
 //! `transpileFile` (one file at a time, no type check) and BabelCompiler.
 
-use std::collections::{BTreeMap, HashMap};
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,11 @@ pub enum TsFrom {
 pub enum CompilerKind {
     /// TypescriptCompiler: tsconfig compilerOptions (merged through `extends`), `esm` forces ES modules, `ts` the
     /// TypeScript it compiles with
-    Typescript { options: Value, esm: bool, ts: TsFrom },
+    Typescript {
+        options: Value,
+        esm: bool,
+        ts: TsFrom,
+    },
     /// the core aspect env's Babel setup: CJS (lazy), legacy decorators + metadata, node 16
     BabelAspect,
     /// MDXMultiCompiler: run by the env's own compilers in the env host (MDX v1 + its Babel config)
@@ -108,21 +112,36 @@ pub fn compile(ws: &Workspace, only: &[String], force: bool) -> Result<CompileRe
 /// trivial file through each, as [`emit`] sends them): a watch's first edit is compiled at once, not seconds later.
 /// Errors are left to the compiles themselves.
 pub fn warm_host(ws: &Workspace, host: &crate::env_host::EnvHost) {
-    let (Ok(repo), Ok(bitmap)) = (Repository::open(&ws.scope_path), ws.bitmap()) else { return };
+    let (Ok(repo), Ok(bitmap)) = (Repository::open(&ws.scope_path), ws.bitmap()) else {
+        return;
+    };
     let nm = ws.root.join("node_modules");
     // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
+    let entries: Vec<_> = bitmap
+        .entries
+        .iter()
+        .filter(|e| {
+            e.root_dir() != "."
+                && e.is_available_on_current_lane()
+                && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()
+        })
+        .collect();
     let targets = make_targets(ws, &repo, &entries, &[]);
     // (one job per compiler: envs of different versions often share one package)
     let mut sent = std::collections::HashSet::new();
     for p in make_profiles(ws, &nm, &entries, &targets).values() {
         // (Babel reads only scripts; MDX's own compiler loads with an .mdx)
         let files: &[(&str, &str)] = match p.kind {
-            CompilerKind::Mdx => &[("bitx-warm.tsx", "export const bitx = 1;"), ("bitx-warm.mdx", "# bitx")],
+            CompilerKind::Mdx => &[
+                ("bitx-warm.tsx", "export const bitx = 1;"),
+                ("bitx-warm.mdx", "# bitx"),
+            ],
             _ => &[("bitx-warm.tsx", "export const bitx = 1;")],
         };
         for (file, content) in files {
-            if let Some(job) = host_job(p, file, &ws.root, content.to_string()).filter(|j| sent.insert(j.to_string())) {
+            if let Some(job) = host_job(p, file, &ws.root, content.to_string())
+                .filter(|j| sent.insert(j.to_string()))
+            {
                 let _ = host.call(job);
             }
         }
@@ -132,8 +151,12 @@ pub fn warm_host(ws: &Workspace, host: &crate::env_host::EnvHost) {
 /// The env host's job compiling `rel` with an MDX or Babel profile (None for other compilers).
 fn host_job(profile: &Profile, rel: &str, component_dir: &Path, content: String) -> Option<Value> {
     match &profile.kind {
-        CompilerKind::Mdx => Some(json!({ "type": "mdx", "envDir": profile.env_dir, "file": rel, "componentDir": component_dir, "content": content })),
-        CompilerKind::Babel { config } => Some(json!({ "type": "babel", "envDir": profile.env_dir, "babelConfig": config, "babelFallbackDir": aspect_runtime_dir(), "file": rel, "componentDir": component_dir, "content": content })),
+        CompilerKind::Mdx => Some(
+            json!({ "type": "mdx", "envDir": profile.env_dir, "file": rel, "componentDir": component_dir, "content": content }),
+        ),
+        CompilerKind::Babel { config } => Some(
+            json!({ "type": "babel", "envDir": profile.env_dir, "babelConfig": config, "babelFallbackDir": aspect_runtime_dir(), "file": rel, "componentDir": component_dir, "content": content }),
+        ),
         _ => None,
     }
 }
@@ -141,21 +164,31 @@ fn host_job(profile: &Profile, rel: &str, component_dir: &Path, content: String)
 /// `compile` on a running env host: a watcher keeps its own between compiles, so an edit doesn't wait for Node to
 /// start and load the env's compiler again (most of a one-file recompile). The host restarts when a compiled
 /// component is an env (its compiler setup may have changed with it).
-pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::env_host::EnvHost) -> Result<CompileReport> {
+pub fn compile_with(
+    ws: &Workspace,
+    only: &[String],
+    force: bool,
+    host: &crate::env_host::EnvHost,
+) -> Result<CompileReport> {
     let t0 = Instant::now();
     let mut report = CompileReport::default();
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
     // (a component deleted locally has no files to compile: its package, if installed, is its scope's)
-    let entries: Vec<_> = bitmap.available_on_lane().filter(|e| e.root_dir() != ".").collect();
+    let entries: Vec<_> = bitmap
+        .available_on_lane()
+        .filter(|e| e.root_dir() != ".")
+        .collect();
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
     // manifest mode: a package with its own build script builds itself (bitx build runs it) - its output is its
     // own dist/, linked as it is; compiling it here would put an env's output in its place
     let (targets, own_build): (Vec<Target>, Vec<Target>) = if ws.is_manifest_mode() {
-        targets.into_iter().partition(|t| crate::package_script::script(&ws.root.join(&t.root_dir), "build").is_none())
+        targets.into_iter().partition(|t| {
+            crate::package_script::script(&ws.root.join(&t.root_dir), "build").is_none()
+        })
     } else {
         (targets, Vec::new())
     };
@@ -164,20 +197,28 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     // pipeline (a missing toolchain fails its components, not the rest of the workspace)
     let mut targets = targets;
     for env in crate::core_envs::all() {
-        let (mine, rest): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| crate::core_envs::for_dir(&ws.root, &ws.root.join(&t.root_dir)).is_some_and(|e| e.toolchain() == env.toolchain()));
+        let (mine, rest): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| {
+            crate::core_envs::for_dir(&ws.root, &ws.root.join(&t.root_dir))
+                .is_some_and(|e| e.toolchain() == env.toolchain())
+        });
         targets = rest;
         if mine.is_empty() {
             continue;
         }
         let dirs: Vec<String> = mine.iter().map(|t| t.root_dir.clone()).collect();
-        let failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+        let failed = env
+            .compile(ws, &dirs)
+            .unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
         for t in &mine {
             if let Some((_, why)) = failed.iter().find(|(d, _)| *d == t.root_dir) {
                 report.errors.push((t.id.clone(), why.clone()));
             }
         }
         report.compiled += mine.len() - failed.len();
-        report.envs.insert(env.toolchain().name().into(), (env.compile_label(ws).into(), mine.len()));
+        report.envs.insert(
+            env.toolchain().name().into(),
+            (env.compile_label(ws).into(), mine.len()),
+        );
     }
 
     // workspace envs first: their components' compiler setup is read from the envs' compiled dist. And what the envs
@@ -197,14 +238,31 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     // only when that pass is smaller than this one: an env that is its own env (bit's teambit.harmony/node, an env
     // component on itself) or envs on each other would ask for the same pass again, forever ("thread 'main' has
     // overflowed its stack") - they compile in this pass, together
-    let envs_first = if ws_env_ids.is_empty() || ws_env_ids.len() >= targets.len() { None } else { Some(compile_with(ws, &ws_env_ids, force, host)?) };
-    let targets: Vec<Target> = targets.into_iter().filter(|t| envs_first.is_none() || !ws_env_ids.contains(&t.id.to_string())).collect();
+    let envs_first = if ws_env_ids.is_empty() || ws_env_ids.len() >= targets.len() {
+        None
+    } else {
+        Some(compile_with(ws, &ws_env_ids, force, host)?)
+    };
+    let targets: Vec<Target> = targets
+        .into_iter()
+        .filter(|t| envs_first.is_none() || !ws_env_ids.contains(&t.id.to_string()))
+        .collect();
 
     // dist goes into the component's own linked package only: one that is still the installed package (imported a
     // moment ago, its link not made yet - a watcher compiles a new component as soon as .bitmap names it) is
     // linked first
-    let unlinked: Vec<String> = targets.iter().filter(|t| !is_component_link_dir(&nm, &t.package_name)).map(|t| t.id.to_string()).collect();
-    let link_error = if unlinked.is_empty() { None } else { crate::install::link(ws, &unlinked, None).err().map(|e| format!(" ({e:#})")) };
+    let unlinked: Vec<String> = targets
+        .iter()
+        .filter(|t| !is_component_link_dir(&nm, &t.package_name))
+        .map(|t| t.id.to_string())
+        .collect();
+    let link_error = if unlinked.is_empty() {
+        None
+    } else {
+        crate::install::link(ws, &unlinked, None)
+            .err()
+            .map(|e| format!(" ({e:#})"))
+    };
 
     let mut profiles = make_profiles(ws, &nm, &entries, &targets);
     // an env whose compiler() bitx found nowhere in its class chain (one it couldn't follow) is asked itself: a
@@ -214,8 +272,18 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let mut dist_dirs: HashMap<(String, String), String> = HashMap::new();
     for ((env, version), p) in profiles.iter_mut() {
         // (and one whose compiler bitx can't read - a tsconfig it can't find: the env answers for itself)
-        let unread = matches!(p.kind, CompilerKind::NoCompiler | CompilerKind::Unreadable(_));
-        let Some(main) = p.env_dir.as_deref().filter(|_| unread || p.kind == CompilerKind::Env).and_then(env_main_file) else { continue };
+        let unread = matches!(
+            p.kind,
+            CompilerKind::NoCompiler | CompilerKind::Unreadable(_)
+        );
+        let Some(main) = p
+            .env_dir
+            .as_deref()
+            .filter(|_| unread || p.kind == CompilerKind::Env)
+            .and_then(env_main_file)
+        else {
+            continue;
+        };
         if let Ok(r) = host.call(json!({ "type": "env-compiler-probe", "envId": env, "envVersion": version, "envMain": main, "rootDir": ws.root })) {
             if r["compiler"].as_bool() == Some(true) {
                 if unread {
@@ -230,10 +298,16 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     }
     let profiles = profiles;
     // each component's directory by id, for an env's compiler asking the workspace for one (workspace.componentDir)
-    let component_dirs: serde_json::Map<String, Value> = entries.iter().map(|e| (e.id().to_string(), json!(e.root_dir()))).collect();
+    let component_dirs: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|e| (e.id().to_string(), json!(e.root_dir())))
+        .collect();
 
     let cache_path = nm.join(CACHE);
-    let cache: HashMap<String, String> = fs::read(&cache_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let cache: HashMap<String, String> = fs::read(&cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let new_cache = Mutex::new(cache.clone());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let counters = Mutex::new((0usize, 0usize, 0usize, 0usize)); // compiled, up to date, files, copied
@@ -377,7 +451,13 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let (compiled, up_to_date, files, copied) = counters.into_inner().unwrap();
     // legacy root components (opt-in): their injected copies of the components get the new dist
     if compiled > 0 {
-        crate::install::roots::refresh_dists(ws, &targets.iter().map(|t| t.package_name.clone()).collect::<Vec<_>>())?;
+        crate::install::roots::refresh_dists(
+            ws,
+            &targets
+                .iter()
+                .map(|t| t.package_name.clone())
+                .collect::<Vec<_>>(),
+        )?;
     }
     report.compiled += compiled;
     report.up_to_date = up_to_date;
@@ -386,20 +466,37 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     report.errors.extend(errors.into_inner().unwrap());
     report.unsupported = unsupported.into_inner().unwrap();
     report.skipped = skipped.into_inner().unwrap();
-    report.skipped.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+    report
+        .skipped
+        .sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
     report.host_files = host_files.into_inner();
-    report.errors.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
-    report.unsupported.sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+    report
+        .errors
+        .sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
+    report
+        .unsupported
+        .sort_by(|a, b| a.0.to_string().cmp(&b.0.to_string()));
     for t in &targets {
         let Some(k) = &t.env else { continue };
         let label = profiles.get(k).map(|p| p.label.clone()).unwrap_or_default();
-        report.envs.entry(k.0.clone()).or_insert_with(|| (label, 0)).1 += 1;
+        report
+            .envs
+            .entry(k.0.clone())
+            .or_insert_with(|| (label, 0))
+            .1 += 1;
     }
     if nm.is_dir() {
-        fs::write(&cache_path, serde_json::to_vec(&new_cache.into_inner().unwrap())?)?;
+        fs::write(
+            &cache_path,
+            serde_json::to_vec(&new_cache.into_inner().unwrap())?,
+        )?;
     }
     // an env compiled: the host's loaded compilers may be its previous version
-    if report.compiled > 0 && targets.iter().any(|t| env_main_file(&nm.join(&t.package_name)).is_some()) {
+    if report.compiled > 0
+        && targets
+            .iter()
+            .any(|t| env_main_file(&nm.join(&t.package_name)).is_some())
+    {
         host.restart();
     }
     if let Some(first) = envs_first {
@@ -418,29 +515,55 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     report.env_not_installed = envs_not_installed(&report.unsupported);
     report.ms = t0.elapsed().as_millis();
     if report.compiled > 0 && nm.is_dir() {
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = fs::write(nm.join(LAST), serde_json::to_vec(&serde_json::json!({ "by": compiled_by(), "at": at }))?);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = fs::write(
+            nm.join(LAST),
+            serde_json::to_vec(&serde_json::json!({ "by": compiled_by(), "at": at }))?,
+        );
     }
     Ok(report)
 }
 
 /// `envs` with the workspace components they import (by package name), and theirs in turn: what has to be compiled
 /// before the envs can be loaded. Only components among `targets` (this pass's), sorted.
-fn envs_workspace_closure(ws: &Workspace, targets: &[Target], all_dirs: &[String], envs: Vec<String>) -> Vec<String> {
+fn envs_workspace_closure(
+    ws: &Workspace,
+    targets: &[Target],
+    all_dirs: &[String],
+    envs: Vec<String>,
+) -> Vec<String> {
     if envs.is_empty() {
         return envs;
     }
-    let by_package: HashMap<&str, &Target> = targets.iter().map(|t| (t.package_name.as_str(), t)).collect();
-    let Ok(ignore) = WorkspaceIgnore::new(&ws.root, false) else { return envs };
+    let by_package: HashMap<&str, &Target> = targets
+        .iter()
+        .map(|t| (t.package_name.as_str(), t))
+        .collect();
+    let Ok(ignore) = WorkspaceIgnore::new(&ws.root, false) else {
+        return envs;
+    };
     let mut seen: std::collections::BTreeSet<String> = envs.iter().cloned().collect();
     let mut queue: Vec<String> = envs;
     while let Some(id) = queue.pop() {
-        let Some(t) = targets.iter().find(|t| t.id.to_string() == id) else { continue };
+        let Some(t) = targets.iter().find(|t| t.id.to_string() == id) else {
+            continue;
+        };
         let prefix = format!("{}/", t.root_dir);
-        let nested: Vec<String> = all_dirs.iter().filter(|d| d.starts_with(&prefix)).cloned().collect();
-        let Ok(files) = component_files(&ignore, &t.root_dir, &nested) else { continue };
+        let nested: Vec<String> = all_dirs
+            .iter()
+            .filter(|d| d.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let Ok(files) = component_files(&ignore, &t.root_dir, &nested) else {
+            continue;
+        };
         for f in files {
-            let Ok(src) = fs::read_to_string(&f.abs) else { continue };
+            let Ok(src) = fs::read_to_string(&f.abs) else {
+                continue;
+            };
             for spec in crate::deps::scan_file(&f.relative_path, &src).unwrap_or_default() {
                 if let Some(dep) = by_package.get(crate::deps::package_name(&spec)) {
                     let dep_id = dep.id.to_string();
@@ -460,14 +583,17 @@ const LAST: &str = ".bitx-compile-last.json";
 fn compiled_by() -> String {
     match std::env::args().nth(1).as_deref() {
         Some("watch") => "the watcher".into(),
-        Some(cmd @ ("run" | "start" | "install" | "test" | "compile" | "build" | "snap" | "tag")) => format!("bitx {cmd}"),
+        Some(
+            cmd @ ("run" | "start" | "install" | "test" | "compile" | "build" | "snap" | "tag"),
+        ) => format!("bitx {cmd}"),
         _ => "bitx".into(),
     }
 }
 
 /// When the workspace last compiled something and what did it: (by, unix seconds).
 pub fn last_compile(ws: &Workspace) -> Option<(String, u64)> {
-    let v: serde_json::Value = serde_json::from_slice(&fs::read(ws.root.join("node_modules").join(LAST)).ok()?).ok()?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(ws.root.join("node_modules").join(LAST)).ok()?).ok()?;
     Some((v["by"].as_str()?.to_string(), v["at"].as_u64()?))
 }
 
@@ -475,34 +601,75 @@ pub fn last_compile(ws: &Workspace) -> Option<(String, u64)> {
 /// workspace root or the current directory, `./` prefixed or not - legacy's `compile nested/comp1`).
 fn select(ws: &Workspace, e: &crate::workspace::BitMapEntry, only: &[String]) -> bool {
     only.is_empty()
-        || only.iter().any(|o| e.id().to_string() == *o || e.id().name == *o || e.id().to_string().ends_with(&format!("/{o}")) || crate::show::find_entry(ws, std::slice::from_ref(e), o).is_some())
+        || only.iter().any(|o| {
+            e.id().to_string() == *o
+                || e.id().name == *o
+                || e.id().to_string().ends_with(&format!("/{o}"))
+                || crate::show::find_entry(ws, std::slice::from_ref(e), o).is_some()
+        })
 }
 
 /// Every workspace component (available on the current lane) with its rootDir and env (id, version), as
 /// compile finds them.
-pub(crate) fn component_envs(ws: &Workspace) -> Result<Vec<(ComponentId, String, Option<(String, String)>)>> {
+pub(crate) fn component_envs(
+    ws: &Workspace,
+) -> Result<Vec<(ComponentId, String, Option<(String, String)>)>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
-    Ok(make_targets(ws, &repo, &entries, &[]).into_iter().map(|t| (t.id, t.root_dir, t.env)).collect())
+    let entries: Vec<_> = bitmap
+        .entries
+        .iter()
+        .filter(|e| {
+            e.root_dir() != "."
+                && e.is_available_on_current_lane()
+                && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()
+        })
+        .collect();
+    Ok(make_targets(ws, &repo, &entries, &[])
+        .into_iter()
+        .map(|t| (t.id, t.root_dir, t.env))
+        .collect())
 }
 
 /// What to compile: each selected component with its package name and env (stored, else configured).
-fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace::BitMapEntry], only: &[String]) -> Vec<Target> {
+fn make_targets(
+    ws: &Workspace,
+    repo: &Repository,
+    entries: &[&crate::workspace::BitMapEntry],
+    only: &[String],
+) -> Vec<Target> {
     // the workspace context for never-snapped components' envs: built once, on the first one
     let all: Vec<crate::workspace::BitMapEntry> = entries.iter().map(|x| (*x).clone()).collect();
     let config = std::sync::OnceLock::new();
     let ctx = std::sync::OnceLock::new();
-    let ctx = || ctx.get_or_init(|| crate::fs_version::WorkspaceContext::new(&ws.root, &all, config.get_or_init(|| ws.config().ok().flatten()).as_ref()));
+    let ctx = || {
+        ctx.get_or_init(|| {
+            crate::fs_version::WorkspaceContext::new(
+                &ws.root,
+                &all,
+                config.get_or_init(|| ws.config().ok().flatten()).as_ref(),
+            )
+        })
+    };
     entries
         .par_iter()
         .filter(|e| select(ws, e, only))
         .map(|e| {
             let id = e.id();
-            let version = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(repo, &h).ok().flatten());
+            let version = ModelComponent::load(repo, &id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.resolve(e.version()))
+                .and_then(|h| Version::load(repo, &h).ok().flatten());
             // (the workspace's current name first, as install links it)
-            let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(crate::install::recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
+            let package_name = crate::deps::detect::workspace_package_name(&id)
+                .or_else(|| {
+                    version
+                        .as_ref()
+                        .and_then(crate::install::recorded_package_name)
+                })
+                .unwrap_or_else(|| component_package_name(&id));
             let env = match &version {
                 // (an env version .bitmap sets for it - `bitx env set x env@<version>`, not snapped yet - over the
                 // stored one: the version install lays out for it and Bit's runtime loads)
@@ -510,11 +677,25 @@ fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace:
                 // .bitmap, component.json, the Version and the variants), not the env data the Version recorded - an
                 // env that didn't load when it was snapped left Bit's default env there (teambit.harmony/node) while
                 // its config names the team's env
-                Some(v) => bitmap_env_version(e).or_else(|| calculated_env(ws, ctx(), e, v)).or_else(|| crate::install::env_with_version(v)).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
+                Some(v) => bitmap_env_version(e)
+                    .or_else(|| calculated_env(ws, ctx(), e, v))
+                    .or_else(|| crate::install::env_with_version(v))
+                    .or_else(|| {
+                        v.env()
+                            .map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))
+                    }),
                 // never snapped: the env the workspace configures for it (variants / component config), else legacy's default
-                None => Some(configured_env(ctx(), e).unwrap_or_else(|| ("teambit.harmony/node".to_string(), String::new()))),
+                None => Some(
+                    configured_env(ctx(), e)
+                        .unwrap_or_else(|| ("teambit.harmony/node".to_string(), String::new())),
+                ),
             };
-            Target { id, root_dir: e.root_dir().to_string(), package_name, env }
+            Target {
+                id,
+                root_dir: e.root_dir().to_string(),
+                package_name,
+                env,
+            }
         })
         .collect()
 }
@@ -528,16 +709,30 @@ pub fn env_has_compiler(ws: &Workspace, env: &str) -> bool {
     use std::sync::OnceLock;
     static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), bool>>> = OnceLock::new();
     let key = (ws.root.clone(), env.to_string());
-    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+    if let Some(v) = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&key)
+    {
         return *v;
     }
     let has = env_has_get_compiler(ws, env);
-    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, has);
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(key, has);
     has
 }
 
 /// Core packages whose env class implements getCompiler (2.2.164: react.env, node.env, aspect.env, mdx.env).
-const GET_COMPILER_PACKAGES: [&str; 4] = ["@teambit/react", "@teambit/node", "@teambit/aspect", "@teambit/mdx"];
+const GET_COMPILER_PACKAGES: [&str; 4] = [
+    "@teambit/react",
+    "@teambit/node",
+    "@teambit/aspect",
+    "@teambit/mdx",
+];
 
 fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
     let (cid, version) = ComponentId::parse(env);
@@ -553,10 +748,20 @@ fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
     let (pid, _) = ComponentId::parse_scoped(&id);
     let pkg = component_package_name(&pid);
     let version = version.unwrap_or_default();
-    let in_ws = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id).map(|e| e.root_dir().to_string()));
+    let in_ws = ws.bitmap().ok().and_then(|b| {
+        b.entries
+            .iter()
+            .find(|e| e.id().to_string() == id)
+            .map(|e| e.root_dir().to_string())
+    });
     let dir = match in_ws {
-        Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
-        None => match find_package_version(&nm, &pkg, &version).or_else(|| find_package_version(&nm, &pkg, "")) {
+        Some(root) => nm
+            .join(&pkg)
+            .canonical()
+            .unwrap_or_else(|_| ws.root.join(root)),
+        None => match find_package_version(&nm, &pkg, &version)
+            .or_else(|| find_package_version(&nm, &pkg, ""))
+        {
             Some(d) => d,
             None => return true,
         },
@@ -570,26 +775,44 @@ fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
 /// An env package's env class has getCompiler: its env file defines it (or transforms a core env), or it extends a
 /// class that does; an aspect-style env (a `*.main.runtime.js` provider composing a core env) has it.
 fn dir_has_get_compiler(dir: &Path, depth: usize) -> bool {
-    let Some(main) = env_main_file(dir) else { return true };
-    let Ok(src) = fs::read_to_string(&main) else { return true };
+    let Some(main) = env_main_file(dir) else {
+        return true;
+    };
+    let Ok(src) = fs::read_to_string(&main) else {
+        return true;
+    };
     if LEGACY_STYLE_MARKERS.iter().any(|m| src.contains(m)) {
         return true;
     }
     match parent_env_package(&src) {
         Some(parent) if GET_COMPILER_PACKAGES.contains(&parent.as_str()) => true,
-        Some(parent) if depth < 4 => resolve_package(dir, &parent).is_some_and(|d| dir_has_get_compiler(&d, depth + 1)),
+        Some(parent) if depth < 4 => {
+            resolve_package(dir, &parent).is_some_and(|d| dir_has_get_compiler(&d, depth + 1))
+        }
         _ => false,
     }
 }
 
 /// One compiler profile per env version.
-fn make_profiles(ws: &Workspace, nm: &Path, entries: &[&crate::workspace::BitMapEntry], targets: &[Target]) -> HashMap<(String, String), Profile> {
-    let ws_envs: HashMap<String, String> = entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect();
+fn make_profiles(
+    ws: &Workspace,
+    nm: &Path,
+    entries: &[&crate::workspace::BitMapEntry],
+    targets: &[Target],
+) -> HashMap<(String, String), Profile> {
+    let ws_envs: HashMap<String, String> = entries
+        .iter()
+        .map(|e| (e.id().to_string(), e.root_dir().to_string()))
+        .collect();
     let mut profiles: HashMap<(String, String), Profile> = HashMap::new();
     for t in targets {
         let Some(key) = t.env.clone() else { continue };
         if !profiles.contains_key(&key) {
-            let p = env_profile(ws, nm, &key.0, &key.1, &ws_envs).unwrap_or_else(|e| Profile { label: "?".into(), kind: CompilerKind::Unsupported(format!("{e:#}")), env_dir: None });
+            let p = env_profile(ws, nm, &key.0, &key.1, &ws_envs).unwrap_or_else(|e| Profile {
+                label: "?".into(),
+                kind: CompilerKind::Unsupported(format!("{e:#}")),
+                env_dir: None,
+            });
             profiles.insert(key, p);
         }
     }
@@ -602,22 +825,38 @@ fn bitmap_env_version(e: &crate::workspace::BitMapEntry) -> Option<(String, Stri
     let config = e.config()?;
     let env = config.get("teambit.envs/envs")?["env"].as_str()?;
     let env = env.split('@').next().unwrap_or(env);
-    config.keys().find_map(|k| k.split_once('@').filter(|(id, v)| *id == env && !v.is_empty()).map(|(id, v)| (id.to_string(), v.to_string())))
+    config.keys().find_map(|k| {
+        k.split_once('@')
+            .filter(|(id, v)| *id == env && !v.is_empty())
+            .map(|(id, v)| (id.to_string(), v.to_string()))
+    })
 }
 
 /// A snapped component's env as legacy calculates it on load (envs.calculateEnv): the env its merged config names
 /// (with the version its extension entry pins), else the first env among its aspects - what `status` resolves, and a
 /// snap records. None: the same env the Version recorded (its stored env and version are used), or an env that isn't
 /// installed - legacy can't load it either and falls back, as the Version recorded.
-fn calculated_env(ws: &Workspace, ctx: &crate::fs_version::WorkspaceContext, e: &crate::workspace::BitMapEntry, v: &Version) -> Option<(String, String)> {
+fn calculated_env(
+    ws: &Workspace,
+    ctx: &crate::fs_version::WorkspaceContext,
+    e: &crate::workspace::BitMapEntry,
+    v: &Version,
+) -> Option<(String, String)> {
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     let recorded = v.env().map(|e| bare(&e));
     // (the Version consistent with itself and nothing on the workspace side to change it: the stored env, no load)
-    let configured = v.value["extensions"].as_array().into_iter().flatten().find(|x| ext_id(x).as_deref() == Some(crate::fs_version::ENVS_ASPECT)).and_then(|x| x["config"]["env"].as_str()).map(bare);
+    let configured = v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|x| ext_id(x).as_deref() == Some(crate::fs_version::ENVS_ASPECT))
+        .and_then(|x| x["config"]["env"].as_str())
+        .map(bare);
     if configured.is_some() && configured == recorded && !ctx.may_set_env(e) {
         return None;
     }
-    let (_, issues) = crate::fs_version::from_filesystem(ctx, e, &[], &Default::default(), v).ok()?;
+    let (_, issues) =
+        crate::fs_version::from_filesystem(ctx, e, &[], &Default::default(), v).ok()?;
     let env = issues.env?;
     let (id, version) = match env.split_once('@') {
         Some((id, ver)) => (id.to_string(), ver.to_string()),
@@ -631,15 +870,23 @@ fn calculated_env(ws: &Workspace, ctx: &crate::fs_version::WorkspaceContext, e: 
     let workspace_env = ctx.components.contains_key(&ctx.parse_id(&id).0);
     if !crate::env_policy::is_core_env(&id) && !workspace_env {
         let pkg = component_package_name(&ComponentId::parse_scoped(&id).0);
-        find_package_version(&nm, &pkg, &version).or_else(|| find_package_version(&nm, &pkg, ""))?;
+        find_package_version(&nm, &pkg, &version)
+            .or_else(|| find_package_version(&nm, &pkg, ""))?;
     }
     Some((id, version))
 }
 
 /// A new component's env from the workspace config (`teambit.envs/envs` in its variants), as (id, version).
-fn configured_env(ctx: &crate::fs_version::WorkspaceContext, e: &crate::workspace::BitMapEntry) -> Option<(String, String)> {
-    let probe = Version { hash: String::new(), value: json!({ "extensions": [] }) };
-    let (_, issues) = crate::fs_version::from_filesystem(ctx, e, &[], &Default::default(), &probe).ok()?;
+fn configured_env(
+    ctx: &crate::fs_version::WorkspaceContext,
+    e: &crate::workspace::BitMapEntry,
+) -> Option<(String, String)> {
+    let probe = Version {
+        hash: String::new(),
+        value: json!({ "extensions": [] }),
+    };
+    let (_, issues) =
+        crate::fs_version::from_filesystem(ctx, e, &[], &Default::default(), &probe).ok()?;
     let env = issues.env?;
     Some(match env.split_once('@') {
         Some((id, v)) => (id.to_string(), v.to_string()),
@@ -662,9 +909,17 @@ fn supported(kind: &CompilerKind, rel: &str) -> bool {
     }
     match kind {
         CompilerKind::Typescript { .. } | CompilerKind::BabelAspect => {
-            [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"].iter().any(|e| rel.ends_with(e))
+            [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"]
+                .iter()
+                .any(|e| rel.ends_with(e))
         }
-        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) | CompilerKind::Unreadable(_) => false,
+        CompilerKind::Mdx
+        | CompilerKind::Babel { .. }
+        | CompilerKind::Copy
+        | CompilerKind::Env
+        | CompilerKind::NoCompiler
+        | CompilerKind::Unsupported(_)
+        | CompilerKind::Unreadable(_) => false,
     }
 }
 
@@ -703,7 +958,9 @@ pub(crate) fn emit(
             }
             // the env's own compiler, as legacy compiles: SWC's output isn't the same (its CommonJS exports are
             // getters, which `jest.spyOn` of a module export can't redefine; TypeScript and Babel assign them)
-            CompilerKind::Typescript { options, esm, ts } if profile.env_dir.is_some() && supported(&profile.kind, rel) => {
+            CompilerKind::Typescript { options, esm, ts }
+                if profile.env_dir.is_some() && supported(&profile.kind, rel) =>
+            {
                 let mut options = options.clone();
                 if *esm {
                     options["module"] = json!("ESNext");
@@ -714,7 +971,9 @@ pub(crate) fn emit(
                 host_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 host_outputs(&r)
             }
-            CompilerKind::BabelAspect if profile.env_dir.is_some() && supported(&profile.kind, rel) => {
+            CompilerKind::BabelAspect
+                if profile.env_dir.is_some() && supported(&profile.kind, rel) =>
+            {
                 let dir = profile.env_dir.as_ref().unwrap();
                 let job = json!({ "type": "babel", "envDir": dir, "babelOptionsFrom": dir.join("dist").join("babel").join("babel-config.js"), "file": rel, "componentDir": src_root, "content": src() });
                 let r = host.call(job).with_context(|| format!("{}/{rel}", label))?;
@@ -727,9 +986,19 @@ pub(crate) fn emit(
             kind if supported(kind, rel) => match transpile(kind, rel, &src(), &src_root) {
                 Ok((code, map)) => {
                     let out_rel = js_path(rel);
-                    let base = Path::new(&out_rel).file_name().unwrap().to_string_lossy().to_string();
+                    let base = Path::new(&out_rel)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
                     Some(match map {
-                        Some(m) => vec![(out_rel.clone(), format!("{}\n//# sourceMappingURL={base}.map", code.trim_end())), (format!("{out_rel}.map"), m)],
+                        Some(m) => vec![
+                            (
+                                out_rel.clone(),
+                                format!("{}\n//# sourceMappingURL={base}.map", code.trim_end()),
+                            ),
+                            (format!("{out_rel}.map"), m),
+                        ],
                         None => vec![(out_rel, code)],
                     })
                 }
@@ -787,9 +1056,16 @@ fn emit_env(
     host: &crate::env_host::EnvHost,
     host_files: &std::sync::atomic::AtomicUsize,
 ) -> Result<(usize, usize)> {
-    let main = profile.env_dir.as_deref().and_then(env_main_file).ok_or_else(|| anyhow!("{id}: the env {env} has no env file to load its compiler from"))?;
+    let main = profile
+        .env_dir
+        .as_deref()
+        .and_then(env_main_file)
+        .ok_or_else(|| anyhow!("{id}: the env {env} has no env file to load its compiler from"))?;
     fs::create_dir_all(out)?;
-    let files: Vec<Value> = files.iter().map(|f| json!({ "path": f.abs, "relative": f.relative_path })).collect();
+    let files: Vec<Value> = files
+        .iter()
+        .map(|f| json!({ "path": f.abs, "relative": f.relative_path }))
+        .collect();
     let job = json!({
         "type": "env-compile",
         "envId": env,
@@ -803,7 +1079,9 @@ fn emit_env(
         "files": files,
         "out": out,
     });
-    let r = host.call(job).with_context(|| format!("{id}: the env {env}'s compiler"))?;
+    let r = host
+        .call(job)
+        .with_context(|| format!("{id}: the env {env}'s compiler"))?;
     let transpiled = r["transpiled"].as_u64().unwrap_or(0) as usize;
     host_files.fetch_add(transpiled, std::sync::atomic::Ordering::Relaxed);
     Ok((transpiled, r["copied"].as_u64().unwrap_or(0) as usize))
@@ -812,20 +1090,35 @@ fn emit_env(
 /// Bit's React env in the installed runtime (not installing it): the TypeScript an aspect env built on it compiles with
 fn react_runtime_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| crate::ui::runtime::bit_core_if_installed().and_then(|r| find_package_version(&r, "@teambit/react", ""))).clone()
+    DIR.get_or_init(|| {
+        crate::ui::runtime::bit_core_if_installed()
+            .and_then(|r| find_package_version(&r, "@teambit/react", ""))
+    })
+    .clone()
 }
 
 /// Whether a compiler() body hands TypescriptCompiler its own TypeScript (`TypescriptCompiler.from({ typescript, … })`,
 /// `typescript: ts`, Babel's `typescript: _typescript().default`): legacy compiles with that one, not the compiler
 /// package's.
 fn passes_own_typescript(body: &str) -> bool {
-    let Some(i) = body.find("TypescriptCompiler") else { return false };
+    let Some(i) = body.find("TypescriptCompiler") else {
+        return false;
+    };
     let rest = &body[i..];
     rest.match_indices("typescript").any(|(k, _)| {
         let before = rest[..k].chars().next_back();
         let after = rest[k + "typescript".len()..].trim_start().chars().next();
-        !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.' || c == '/' || c == '@' || c == '-' || c == '\'' || c == '"')
-            && matches!(after, Some(',' | '}' | ':'))
+        !before.is_some_and(|c| {
+            c.is_alphanumeric()
+                || c == '_'
+                || c == '$'
+                || c == '.'
+                || c == '/'
+                || c == '@'
+                || c == '-'
+                || c == '\''
+                || c == '"'
+        }) && matches!(after, Some(',' | '}' | ':'))
     })
 }
 
@@ -835,7 +1128,10 @@ fn passes_own_typescript(body: &str) -> bool {
 pub(crate) fn typescript_source(ts: &TsFrom, env_dir: Option<&Path>) -> Option<(PathBuf, bool)> {
     match ts {
         TsFrom::Core => {
-            let react = env_dir.filter(|d| package_name(d).as_deref() == Some("@teambit/react")).map(Path::to_path_buf).or_else(react_runtime_dir)?;
+            let react = env_dir
+                .filter(|d| package_name(d).as_deref() == Some("@teambit/react"))
+                .map(Path::to_path_buf)
+                .or_else(react_runtime_dir)?;
             Some((react, true))
         }
         TsFrom::Env(d) => Some((d.clone(), true)),
@@ -847,12 +1143,19 @@ pub(crate) fn typescript_source(ts: &TsFrom, env_dir: Option<&Path>) -> Option<(
 /// aspect compiles with
 fn aspect_runtime_dir() -> Option<PathBuf> {
     static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| crate::ui::runtime::bit_core_if_installed().and_then(|r| find_package_version(&r, "@teambit/aspect", ""))).clone()
+    DIR.get_or_init(|| {
+        crate::ui::runtime::bit_core_if_installed()
+            .and_then(|r| find_package_version(&r, "@teambit/aspect", ""))
+    })
+    .clone()
 }
 
 /// Files the MDX env's compilers may transpile (the rest is copied without asking the host).
 fn mdx_candidate(rel: &str) -> bool {
-    !rel.ends_with(".d.ts") && [".ts", ".tsx", ".js", ".jsx", ".mdx", ".md"].iter().any(|e| rel.ends_with(e))
+    !rel.ends_with(".d.ts")
+        && [".ts", ".tsx", ".js", ".jsx", ".mdx", ".md"]
+            .iter()
+            .any(|e| rel.ends_with(e))
 }
 
 /// `{"outputs": [{path, text}]}` → files; `{"copy": true}` → None (copied as is)
@@ -864,7 +1167,12 @@ fn host_outputs(r: &Value) -> Option<Vec<(String, String)>> {
         r["outputs"]
             .as_array()?
             .iter()
-            .filter_map(|o| Some((o["path"].as_str()?.to_string(), o["text"].as_str()?.to_string())))
+            .filter_map(|o| {
+                Some((
+                    o["path"].as_str()?.to_string(),
+                    o["text"].as_str()?.to_string(),
+                ))
+            })
             .collect(),
     )
 }
@@ -876,12 +1184,19 @@ fn outputs_present(dist: &Path, files: &[ComponentFile]) -> bool {
     files
         .iter()
         .map(|f| f.relative_path.as_str())
-        .filter(|rel| !rel.ends_with(".d.ts") && [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"].iter().any(|e| rel.ends_with(e)))
+        .filter(|rel| {
+            !rel.ends_with(".d.ts")
+                && [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"]
+                    .iter()
+                    .any(|e| rel.ends_with(e))
+        })
         .all(|rel| dist.join(js_path(rel)).is_file() || dist.join(rel).is_file())
 }
 
 fn js_path(rel: &str) -> String {
-    let Some((stem, ext)) = rel.rsplit_once('.') else { return rel.to_string() };
+    let Some((stem, ext)) = rel.rsplit_once('.') else {
+        return rel.to_string();
+    };
     let new_ext = match ext {
         "mts" => "mjs",
         "cts" => "cjs",
@@ -890,8 +1205,15 @@ fn js_path(rel: &str) -> String {
     format!("{stem}.{new_ext}")
 }
 
-fn transpile(kind: &CompilerKind, rel: &str, src: &str, src_root: &Path) -> Result<(String, Option<String>)> {
-    let is_ts = [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| rel.ends_with(e));
+fn transpile(
+    kind: &CompilerKind,
+    rel: &str,
+    src: &str,
+    src_root: &Path,
+) -> Result<(String, Option<String>)> {
+    let is_ts = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|e| rel.ends_with(e));
     let jsx = rel.ends_with(".tsx") || rel.ends_with(".jsx") || rel.ends_with(".js");
     let parser = if is_ts {
         json!({ "syntax": "typescript", "tsx": rel.ends_with(".tsx"), "decorators": true })
@@ -899,7 +1221,9 @@ fn transpile(kind: &CompilerKind, rel: &str, src: &str, src_root: &Path) -> Resu
         json!({ "syntax": "ecmascript", "jsx": jsx, "decorators": true })
     };
     let opts = match kind {
-        CompilerKind::Typescript { options, esm, .. } => swc_options_from_tsconfig(options, *esm, parser),
+        CompilerKind::Typescript { options, esm, .. } => {
+            swc_options_from_tsconfig(options, *esm, parser)
+        }
         CompilerKind::BabelAspect => json!({
             "env": { "targets": { "node": "16" } },
             "jsc": {
@@ -911,7 +1235,13 @@ fn transpile(kind: &CompilerKind, rel: &str, src: &str, src_root: &Path) -> Resu
             "module": { "type": "commonjs", "lazy": true, "exportInteropAnnotation": true },
             "sourceMaps": true,
         }),
-        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) | CompilerKind::Unreadable(_) => return Err(anyhow!("no native compiler")),
+        CompilerKind::Mdx
+        | CompilerKind::Babel { .. }
+        | CompilerKind::Copy
+        | CompilerKind::Env
+        | CompilerKind::NoCompiler
+        | CompilerKind::Unsupported(_)
+        | CompilerKind::Unreadable(_) => return Err(anyhow!("no native compiler")),
     };
     run_swc(opts, rel, src, src_root)
 }
@@ -939,8 +1269,12 @@ fn swc_options_from_tsconfig(o: &Value, esm: bool, parser: Value) -> Value {
         }
     };
     let react = match s("jsx").as_deref() {
-        Some("react-jsx") => json!({ "runtime": "automatic", "importSource": o["jsxImportSource"].as_str().unwrap_or("react") }),
-        Some("react-jsxdev") => json!({ "runtime": "automatic", "development": true, "importSource": o["jsxImportSource"].as_str().unwrap_or("react") }),
+        Some("react-jsx") => {
+            json!({ "runtime": "automatic", "importSource": o["jsxImportSource"].as_str().unwrap_or("react") })
+        }
+        Some("react-jsxdev") => {
+            json!({ "runtime": "automatic", "development": true, "importSource": o["jsxImportSource"].as_str().unwrap_or("react") })
+        }
         _ => json!({
             "runtime": "classic",
             "pragma": o["jsxFactory"].as_str().unwrap_or("React.createElement"),
@@ -950,9 +1284,15 @@ fn swc_options_from_tsconfig(o: &Value, esm: bool, parser: Value) -> Value {
     // ES2015-2017: tsc lowers object spread inline (Object.assign), SWC to module-level helpers, which
     // jest.mock() factories reject ("Invalid variable access: _object_spread_props"). Object spread is
     // ES2018, which every Node version Bit supports runs: SWC keeps it native from there.
-    let swc_target = if matches!(target.as_str(), "es2015" | "es2016" | "es2017") { "es2018" } else { target.as_str() };
+    let swc_target = if matches!(target.as_str(), "es2015" | "es2016" | "es2017") {
+        "es2018"
+    } else {
+        target.as_str()
+    };
     let es2022_plus = matches!(target.as_str(), "es2022" | "esnext");
-    let define_fields = o["useDefineForClassFields"].as_bool().unwrap_or(es2022_plus);
+    let define_fields = o["useDefineForClassFields"]
+        .as_bool()
+        .unwrap_or(es2022_plus);
     let mut module = json!({ "type": if cjs { "commonjs" } else { "es6" } });
     // CommonJS whose named exports Node's cjs-module-lexer can see (an ES module importing it gets them, as with
     // tsc's __exportStar / exports.x output)
@@ -978,7 +1318,12 @@ fn swc_options_from_tsconfig(o: &Value, esm: bool, parser: Value) -> Value {
     })
 }
 
-fn run_swc(mut opts: Value, rel: &str, src: &str, src_root: &Path) -> Result<(String, Option<String>)> {
+fn run_swc(
+    mut opts: Value,
+    rel: &str,
+    src: &str,
+    src_root: &Path,
+) -> Result<(String, Option<String>)> {
     opts["filename"] = json!(rel);
     opts["swcrc"] = json!(false);
     // helpers inline, like tsc without importHelpers (no @swc/helpers dependency)
@@ -992,11 +1337,16 @@ fn run_swc(mut opts: Value, rel: &str, src: &str, src_root: &Path) -> Result<(St
     let options: swc::config::Options = serde_json::from_value(opts).context("swc options")?;
     let cm: Arc<swc_common::SourceMap> = Default::default();
     let compiler = swc::Compiler::new(cm.clone());
-    let fm = cm.new_source_file(swc_common::FileName::Real(PathBuf::from(rel)).into(), src.to_string());
+    let fm = cm.new_source_file(
+        swc_common::FileName::Real(PathBuf::from(rel)).into(),
+        src.to_string(),
+    );
     swc_common::GLOBALS.set(&Default::default(), || {
-        swc::try_with_handler(cm.clone(), Default::default(), |handler| compiler.process_js_file(fm, handler, &options))
-            .map(|out| (out.code, out.map.map(|m| with_source(m, rel))))
-            .map_err(|e| anyhow!("{}", e.to_pretty_string()))
+        swc::try_with_handler(cm.clone(), Default::default(), |handler| {
+            compiler.process_js_file(fm, handler, &options)
+        })
+        .map(|out| (out.code, out.map.map(|m| with_source(m, rel))))
+        .map_err(|e| anyhow!("{}", e.to_pretty_string()))
     })
 }
 
@@ -1031,19 +1381,37 @@ pub fn envs_not_installed(unsupported: &[(ComponentId, String)]) -> Vec<(Compone
     // each component's root cause, when it's an env that isn't installed
     let mut root: Vec<Option<String>> = unsupported
         .iter()
-        .map(|(_, why)| why.strip_suffix(&suffix).map(|e| e.rsplit_once('@').map_or(e, |(n, _)| if n.is_empty() { e } else { n }).to_string()))
+        .map(|(_, why)| {
+            why.strip_suffix(&suffix).map(|e| {
+                e.rsplit_once('@')
+                    .map_or(e, |(n, _)| if n.is_empty() { e } else { n })
+                    .to_string()
+            })
+        })
         .collect();
     // a workspace env not built because its env isn't installed: its components' "no env file in <its package>"
     loop {
-        let known: Vec<(String, String)> = unsupported.iter().zip(&root).filter_map(|((id, _), r)| r.as_ref().map(|r| (crate::deps::detect::component_package_name(id), r.clone()))).collect();
+        let known: Vec<(String, String)> = unsupported
+            .iter()
+            .zip(&root)
+            .filter_map(|((id, _), r)| {
+                r.as_ref()
+                    .map(|r| (crate::deps::detect::component_package_name(id), r.clone()))
+            })
+            .collect();
         let mut changed = false;
         for (i, (_, why)) in unsupported.iter().enumerate() {
             if root[i].is_some() {
                 continue;
             }
-            let Some(dir) = why.strip_prefix("no env file in ") else { continue };
+            let Some(dir) = why.strip_prefix("no env file in ") else {
+                continue;
+            };
             let dir = dir.replace('\\', "/");
-            if let Some((_, r)) = known.iter().find(|(pkg, _)| dir.ends_with(&format!("/{pkg}"))) {
+            if let Some((_, r)) = known
+                .iter()
+                .find(|(pkg, _)| dir.ends_with(&format!("/{pkg}")))
+            {
                 root[i] = Some(r.clone());
                 changed = true;
             }
@@ -1052,25 +1420,68 @@ pub fn envs_not_installed(unsupported: &[(ComponentId, String)]) -> Vec<(Compone
             break;
         }
     }
-    unsupported.iter().zip(root).filter_map(|((id, _), r)| r.map(|r| (id.clone(), r))).collect()
+    unsupported
+        .iter()
+        .zip(root)
+        .filter_map(|((id, _), r)| r.map(|r| (id.clone(), r)))
+        .collect()
 }
 
-fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &HashMap<String, String>) -> Result<Profile> {
+fn env_profile(
+    ws: &Workspace,
+    nm: &Path,
+    env: &str,
+    version: &str,
+    ws_envs: &HashMap<String, String>,
+) -> Result<Profile> {
     match env {
         // EnvEnv (envs' env) is the aspect env with other packaging: the same compiler
         "teambit.harmony/aspect" | "teambit.harmony/envs/core-aspect-env" | "teambit.envs/env" => {
             // Bit's aspect env (its BabelCompiler and Babel options), the workspace's or the installed runtime's
-            let aspect = find_package_version(nm, "@teambit/aspect", "").or_else(|| crate::ui::runtime::bit_core_if_installed().and_then(|r| find_package_version(&r, "@teambit/aspect", "")));
-            let env_dir = aspect.filter(|d| d.join("dist").join("babel").join("babel-config.js").is_file());
-            return Ok(Profile { label: "babel (core aspect)".into(), kind: CompilerKind::BabelAspect, env_dir })
+            let aspect = find_package_version(nm, "@teambit/aspect", "").or_else(|| {
+                crate::ui::runtime::bit_core_if_installed()
+                    .and_then(|r| find_package_version(&r, "@teambit/aspect", ""))
+            });
+            let env_dir = aspect.filter(|d| {
+                d.join("dist")
+                    .join("babel")
+                    .join("babel-config.js")
+                    .is_file()
+            });
+            return Ok(Profile {
+                label: "babel (core aspect)".into(),
+                kind: CompilerKind::BabelAspect,
+                env_dir,
+            });
         }
-        "teambit.harmony/empty-env" => return Ok(Profile { label: "no compiler (empty env)".into(), kind: CompilerKind::NoCompiler, env_dir: None }),
+        "teambit.harmony/empty-env" => {
+            return Ok(Profile {
+                label: "no compiler (empty env)".into(),
+                kind: CompilerKind::NoCompiler,
+                env_dir: None,
+            })
+        }
         "teambit.react/react" | "teambit.harmony/node" | "teambit.react/react-native" => {
             let node = env == "teambit.harmony/node";
             // the env's own TypeScript: Bit's runtime's, the workspace's or the installed one in ~/.bitx
             let react = nm.join("@teambit/react");
-            let env_dir = react.join("package.json").exists().then(|| react.canonical().unwrap_or(react)).or_else(|| crate::ui::runtime::bit_core_if_installed().and_then(|r| find_package_version(&r, "@teambit/react", "")));
-            return Ok(Profile { label: core_label(node).into(), kind: CompilerKind::Typescript { options: core_options(node), esm: false, ts: TsFrom::Core }, env_dir });
+            let env_dir = react
+                .join("package.json")
+                .exists()
+                .then(|| react.canonical().unwrap_or(react))
+                .or_else(|| {
+                    crate::ui::runtime::bit_core_if_installed()
+                        .and_then(|r| find_package_version(&r, "@teambit/react", ""))
+                });
+            return Ok(Profile {
+                label: core_label(node).into(),
+                kind: CompilerKind::Typescript {
+                    options: core_options(node),
+                    esm: false,
+                    ts: TsFrom::Core,
+                },
+                env_dir,
+            });
         }
         _ => {}
     }
@@ -1078,8 +1489,13 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     let (id, _) = ComponentId::parse_scoped(env);
     let pkg = component_package_name(&id);
     let dir = match ws_envs.get(env) {
-        Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
-        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!(not_installed(env, version)))?,
+        Some(root) => nm
+            .join(&pkg)
+            .canonical()
+            .unwrap_or_else(|_| ws.root.join(root)),
+        None => find_package_version(nm, &pkg, version)
+            .or_else(|| find_package_version(nm, &pkg, ""))
+            .ok_or_else(|| anyhow!(not_installed(env, version)))?,
     };
     // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
     // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
@@ -1096,7 +1512,15 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
         let why = format!("{e:#}");
         // (a compiler it names whose config bitx can't find - "TypescriptCompiler without a tsconfig")
         let unreadable = has_env_file && why.contains(" without a ");
-        Profile { label: "?".into(), kind: if unreadable { CompilerKind::Unreadable(why) } else { CompilerKind::Unsupported(why) }, env_dir: None }
+        Profile {
+            label: "?".into(),
+            kind: if unreadable {
+                CompilerKind::Unreadable(why)
+            } else {
+                CompilerKind::Unsupported(why)
+            },
+            env_dir: None,
+        }
     });
     p.env_dir = Some(dir);
     Ok(p)
@@ -1110,23 +1534,40 @@ fn legacy_load_failure(dir: &Path) -> Option<String> {
     if env_main_file(dir).is_some() {
         return None;
     }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("dist")).ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".main.runtime.js")).collect();
+    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("dist"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".main.runtime.js"))
+        .collect();
     files.sort();
     for f in files {
-        let Ok(src) = fs::read_to_string(&f) else { continue };
+        let Ok(src) = fs::read_to_string(&f) else {
+            continue;
+        };
         // `const babelCompiler = babel.createCompiler({…})` … `babelCompiler.createTask()`
         let mut rest = src.as_str();
         while let Some(i) = rest.find(".createTask()") {
             let before = &rest[..i];
-            let start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0);
+            let start = before
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .map(|p| p + 1)
+                .unwrap_or(0);
             let var = &before[start..];
             rest = &rest[i + ".createTask()".len()..];
             if var.is_empty() {
                 continue;
             }
-            let assigned = [format!("{var} = "), format!("{var}="), format!("{var} =")].iter().any(|a| {
-                src.match_indices(a.as_str()).any(|(k, _)| src[k..].lines().next().is_some_and(|l| l.contains("createCompiler(")))
-            });
+            let assigned = [format!("{var} = "), format!("{var}="), format!("{var} =")]
+                .iter()
+                .any(|a| {
+                    src.match_indices(a.as_str()).any(|(k, _)| {
+                        src[k..]
+                            .lines()
+                            .next()
+                            .is_some_and(|l| l.contains("createCompiler("))
+                    })
+                });
             if assigned {
                 return Some(format!("{var}.createTask is not a function"));
             }
@@ -1137,22 +1578,50 @@ fn legacy_load_failure(dir: &Path) -> Option<String> {
 
 /// What the build's declaration step needs of each component its env compiles with TypeScript: (id, rootDir, package
 /// name, the env's compiler options). Components with another compiler (Babel, MDX, none) aren't listed.
-pub(crate) fn typescript_targets(ws: &Workspace, only: &[String]) -> Result<Vec<(ComponentId, String, String, Value, Option<(PathBuf, bool)>)>> {
+pub(crate) fn typescript_targets(
+    ws: &Workspace,
+    only: &[String],
+) -> Result<Vec<(ComponentId, String, String, Value, Option<(PathBuf, bool)>)>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
     // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
+    let entries: Vec<_> = bitmap
+        .entries
+        .iter()
+        .filter(|e| {
+            e.root_dir() != "."
+                && e.is_available_on_current_lane()
+                && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()
+        })
+        .collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
         .into_iter()
-        .filter_map(|t| match t.env.as_ref().and_then(|k| profiles.get(k)).map(|p| &p.kind) {
-            Some(CompilerKind::Typescript { options, ts, .. }) => {
-                let env_dir = t.env.as_ref().and_then(|k| profiles.get(k)).and_then(|p| p.env_dir.clone());
-                Some((t.id, t.root_dir, t.package_name, options.clone(), typescript_source(ts, env_dir.as_deref())))
+        .filter_map(|t| {
+            match t
+                .env
+                .as_ref()
+                .and_then(|k| profiles.get(k))
+                .map(|p| &p.kind)
+            {
+                Some(CompilerKind::Typescript { options, ts, .. }) => {
+                    let env_dir = t
+                        .env
+                        .as_ref()
+                        .and_then(|k| profiles.get(k))
+                        .and_then(|p| p.env_dir.clone());
+                    Some((
+                        t.id,
+                        t.root_dir,
+                        t.package_name,
+                        options.clone(),
+                        typescript_source(ts, env_dir.as_deref()),
+                    ))
+                }
+                _ => None,
             }
-            _ => None,
         })
         .collect())
 }
@@ -1164,7 +1633,15 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
     // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
+    let entries: Vec<_> = bitmap
+        .entries
+        .iter()
+        .filter(|e| {
+            e.root_dir() != "."
+                && e.is_available_on_current_lane()
+                && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()
+        })
+        .collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
@@ -1172,7 +1649,9 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
         .map(|t| {
             let profile = t.env.as_ref().and_then(|k| profiles.get(k));
             let ts = match profile.map(|p| &p.kind) {
-                Some(CompilerKind::Typescript { ts, .. }) => typescript_source(ts, profile.and_then(|p| p.env_dir.as_deref())),
+                Some(CompilerKind::Typescript { ts, .. }) => {
+                    typescript_source(ts, profile.and_then(|p| p.env_dir.as_deref()))
+                }
                 _ => None,
             };
             let (typescript, label) = match profile.map(|p| &p.kind) {
@@ -1181,7 +1660,15 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
                 Some(_) => (None, profile.map(|p| p.label.clone())),
                 None => (None, Some("no compiler found for its env".to_string())),
             };
-            EnvCompiler { id: t.id, root_dir: t.root_dir, package: t.package_name, typescript, ts, other: label, env_dir: profile.and_then(|p| p.env_dir.clone()) }
+            EnvCompiler {
+                id: t.id,
+                root_dir: t.root_dir,
+                package: t.package_name,
+                typescript,
+                ts,
+                other: label,
+                env_dir: profile.and_then(|p| p.env_dir.clone()),
+            }
         })
         .collect())
 }
@@ -1214,7 +1701,9 @@ pub(crate) fn find_package_version(nm: &Path, pkg: &str, version: &str) -> Optio
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_string();
-            n == prefix || n.starts_with(&format!("{prefix}_")) || n.starts_with(&format!("{prefix}("))
+            n == prefix
+                || n.starts_with(&format!("{prefix}_"))
+                || n.starts_with(&format!("{prefix}("))
         })
         .map(|e| e.path().join("node_modules").join(pkg))
         .filter(|p| p.join("package.json").exists())
@@ -1233,7 +1722,8 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
         return Err(anyhow!("env inheritance too deep at {}", dir.display()));
     }
     let Some(main) = env_main_file(dir) else {
-        return legacy_style_profile(dir).unwrap_or_else(|| Err(anyhow!("no env file in {}", dir.display())));
+        return legacy_style_profile(dir)
+            .unwrap_or_else(|| Err(anyhow!("no env file in {}", dir.display())));
     };
     let src = fs::read_to_string(&main)?;
     let own_tsconfig = dir.join("config/tsconfig.json");
@@ -1242,34 +1732,67 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
         // `compiler() { return this.getCJSbabelCompilerHandler(…) }`: the env's own methods it calls, inlined
         let body = with_this_calls(&src, &body, 3);
         if body.contains("NoopCompiler") {
-            return Ok(Profile { label: "copy (no-op compiler)".into(), kind: CompilerKind::Copy, env_dir: None });
+            return Ok(Profile {
+                label: "copy (no-op compiler)".into(),
+                kind: CompilerKind::Copy,
+                env_dir: None,
+            });
         }
         if body.contains("MDX") || body.contains("Mdx") {
-            return Ok(Profile { label: "mdx (env's own compilers, env host)".into(), kind: CompilerKind::Mdx, env_dir: None });
+            return Ok(Profile {
+                label: "mdx (env's own compilers, env host)".into(),
+                kind: CompilerKind::Mdx,
+                env_dir: None,
+            });
         }
         if body.contains("TypescriptCompiler") {
             let esm = body.contains("esm: true");
-            let tsconfig = explicit_tsconfig(&body, &main, dir).or_else(|| own_tsconfig.exists().then(|| own_tsconfig.clone()));
+            let tsconfig = explicit_tsconfig(&body, &main, dir)
+                .or_else(|| own_tsconfig.exists().then(|| own_tsconfig.clone()));
             let tsconfig = match tsconfig {
                 Some(t) => t,
                 None => return Err(anyhow!("{name}: TypescriptCompiler without a tsconfig")),
             };
             let options = tsconfig_options(&tsconfig)?;
             let from = main.parent().unwrap_or(dir).to_path_buf();
-            let ts = if passes_own_typescript(&body) { TsFrom::Env(from) } else { TsFrom::Compiler(from) };
-            return Ok(Profile { label: format!("typescript ({})", short_path(&tsconfig, &name)), kind: CompilerKind::Typescript { options, esm, ts }, env_dir: None });
+            let ts = if passes_own_typescript(&body) {
+                TsFrom::Env(from)
+            } else {
+                TsFrom::Compiler(from)
+            };
+            return Ok(Profile {
+                label: format!("typescript ({})", short_path(&tsconfig, &name)),
+                kind: CompilerKind::Typescript { options, esm, ts },
+                env_dir: None,
+            });
         }
         if body.contains("BabelCompiler") {
             // the config the compiler is given, ahead of any other Babel config in the env file (e.g. its tester's)
-            return Ok(match babel_config_in(&body, &main).or_else(|| babel_config(&src, &main, dir)) {
-                Some(config) => Profile { label: format!("babel ({}, env host)", short_path(&config, &name)), kind: CompilerKind::Babel { config }, env_dir: None },
-                None => Profile { label: "babel".into(), kind: CompilerKind::Unreadable("BabelCompiler without a babel config bitx can find".into()), env_dir: None },
-            });
+            return Ok(
+                match babel_config_in(&body, &main).or_else(|| babel_config(&src, &main, dir)) {
+                    Some(config) => Profile {
+                        label: format!("babel ({}, env host)", short_path(&config, &name)),
+                        kind: CompilerKind::Babel { config },
+                        env_dir: None,
+                    },
+                    None => Profile {
+                        label: "babel".into(),
+                        kind: CompilerKind::Unreadable(
+                            "BabelCompiler without a babel config bitx can find".into(),
+                        ),
+                        env_dir: None,
+                    },
+                },
+            );
         }
         // another compiler (VueCompiler.from(…), a framework's own): the env's compiler instance, run as it is - unless
         // it's a harmony-style env's core compiler with transformers, read below
         if !LEGACY_STYLE_MARKERS.iter().any(|m| body.contains(m)) {
-            return Ok(Profile { label: format!("{} (env's own, env host)", compiler_name(&body)), kind: CompilerKind::Env, env_dir: None });
+            return Ok(Profile {
+                label: format!("{} (env's own, env host)", compiler_name(&body)),
+                kind: CompilerKind::Env,
+                env_dir: None,
+            });
         }
     }
     if let Some(p) = legacy_style_profile(dir) {
@@ -1278,34 +1801,70 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
     // inherited compiler(): the parent env, with this env's own tsconfig when it ships one (tsconfigPath override)
     // no compiler() and no env to inherit one from: the env provides no compiler (legacy skips its components)
     let Some(parent) = parent_env_package(&src) else {
-        return Ok(Profile { label: "no compiler".into(), kind: CompilerKind::NoCompiler, env_dir: None });
+        return Ok(Profile {
+            label: "no compiler".into(),
+            kind: CompilerKind::NoCompiler,
+            env_dir: None,
+        });
     };
-    let parent_dir = resolve_package(dir, &parent).ok_or_else(|| anyhow!("{name}: parent env {parent} not resolvable"))?;
+    let parent_dir = resolve_package(dir, &parent)
+        .ok_or_else(|| anyhow!("{name}: parent env {parent} not resolvable"))?;
     let mut p = if parent == "@teambit/react" || parent == "@teambit/node" {
         let node = parent == "@teambit/node";
-        Profile { label: core_label(node).into(), kind: CompilerKind::Typescript { options: core_options(node), esm: false, ts: TsFrom::Core }, env_dir: None }
+        Profile {
+            label: core_label(node).into(),
+            kind: CompilerKind::Typescript {
+                options: core_options(node),
+                esm: false,
+                ts: TsFrom::Core,
+            },
+            env_dir: None,
+        }
     } else {
         env_dir_profile(&parent_dir, depth + 1)?
     };
     if let CompilerKind::Typescript { esm, ts, .. } = &p.kind {
         if own_tsconfig.exists() {
             let esm = *esm || src.contains("esm: true");
-            p = Profile { label: format!("typescript ({})", short_path(&own_tsconfig, &name)), kind: CompilerKind::Typescript { options: tsconfig_options(&own_tsconfig)?, esm, ts: ts.clone() }, env_dir: None };
+            p = Profile {
+                label: format!("typescript ({})", short_path(&own_tsconfig, &name)),
+                kind: CompilerKind::Typescript {
+                    options: tsconfig_options(&own_tsconfig)?,
+                    esm,
+                    ts: ts.clone(),
+                },
+                env_dir: None,
+            };
         }
     }
     Ok(p)
 }
 
 /// What a harmony-style env's compiler setup calls (its core env's compiler, with tsconfig transformers).
-const LEGACY_STYLE_MARKERS: [&str; 6] = ["getCompiler(", "overrideTsConfig(", "mergeTsConfig(", "transformTsConfig", "useTypescript(", "overrideCompiler("];
+const LEGACY_STYLE_MARKERS: [&str; 6] = [
+    "getCompiler(",
+    "overrideTsConfig(",
+    "mergeTsConfig(",
+    "transformTsConfig",
+    "useTypescript(",
+    "overrideCompiler(",
+];
 
 /// The compiler a compiler() body names (`VueCompiler.from(…)` → VueCompiler), for the profile's label.
 fn compiler_name(body: &str) -> String {
     let word = |i: usize| -> String {
-        let start = body[..i].rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0);
+        let start = body[..i]
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .map(|p| p + 1)
+            .unwrap_or(0);
         body[start..i].to_string()
     };
-    body.match_indices("Compiler").map(|(i, _)| word(i + "Compiler".len())).find(|w| w.len() > "Compiler".len() && w.chars().next().is_some_and(|c| c.is_ascii_uppercase())).unwrap_or_else(|| "compiler".into())
+    body.match_indices("Compiler")
+        .map(|(i, _)| word(i + "Compiler".len()))
+        .find(|w| {
+            w.len() > "Compiler".len() && w.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        })
+        .unwrap_or_else(|| "compiler".into())
 }
 
 /// Harmony-style envs (before env classes): the core react/node compiler with tsconfig transformers —
@@ -1316,19 +1875,32 @@ fn legacy_style_profile(dir: &Path) -> Option<Result<Profile>> {
     let mut files: Vec<PathBuf> = Vec::new();
     for d in [dist.clone(), dist.join("typescript")] {
         if let Ok(rd) = fs::read_dir(&d) {
-            files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "js")));
+            files.extend(
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "js")),
+            );
         }
     }
     files.sort();
-    let sources: Vec<(PathBuf, String)> = files.into_iter().filter_map(|p| fs::read_to_string(&p).ok().map(|s| (p, s))).collect();
-    if !sources.iter().any(|(_, s)| LEGACY_STYLE_MARKERS.iter().any(|m| s.contains(m))) {
+    let sources: Vec<(PathBuf, String)> = files
+        .into_iter()
+        .filter_map(|p| fs::read_to_string(&p).ok().map(|s| (p, s)))
+        .collect();
+    if !sources
+        .iter()
+        .any(|(_, s)| LEGACY_STYLE_MARKERS.iter().any(|m| s.contains(m)))
+    {
         return None;
     }
     Some((|| -> Result<Profile> {
         // the env's compiler replaced by Babel's (`react.overrideCompiler(babel.createCompiler({ babelTransformOptions:
         // config }))`, config = require('./babel.config.json')): Bit's BabelCompiler with that config, as legacy compiles
         for (path, src) in &sources {
-            if !(src.contains("overrideCompiler(") && src.contains("createCompiler(") && src.contains("babelTransformOptions")) {
+            if !(src.contains("overrideCompiler(")
+                && src.contains("createCompiler(")
+                && src.contains("babelTransformOptions"))
+            {
                 continue;
             }
             let found = ["require('./", "require(\"./"].iter().find_map(|pat| {
@@ -1340,7 +1912,10 @@ fn legacy_style_profile(dir: &Path) -> Option<Result<Profile>> {
                     rest = &lit[end..];
                     if rel.contains("babel") {
                         let base = path.parent()?.join(rel);
-                        let hit = ["", ".json", ".js", ".cjs"].iter().map(|e| PathBuf::from(format!("{}{e}", base.display()))).find(|p| p.is_file());
+                        let hit = ["", ".json", ".js", ".cjs"]
+                            .iter()
+                            .map(|e| PathBuf::from(format!("{}{e}", base.display())))
+                            .find(|p| p.is_file());
                         if hit.is_some() {
                             return hit;
                         }
@@ -1349,21 +1924,35 @@ fn legacy_style_profile(dir: &Path) -> Option<Result<Profile>> {
                 None
             });
             if let Some(config) = found {
-                return Ok(Profile { label: format!("babel ({}, env host)", config.file_name().unwrap_or_default().to_string_lossy()), kind: CompilerKind::Babel { config }, env_dir: None });
+                return Ok(Profile {
+                    label: format!(
+                        "babel ({}, env host)",
+                        config.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    kind: CompilerKind::Babel { config },
+                    env_dir: None,
+                });
             }
         }
 
         // envs composed on the node env compile to CommonJS (react's getTsCjsCompiler)
-        let node = sources.iter().any(|(_, s)| s.contains("require(\"@teambit/node\")") || s.contains("node.compose("));
+        let node = sources
+            .iter()
+            .any(|(_, s)| s.contains("require(\"@teambit/node\")") || s.contains("node.compose("));
         let mut opts = core_options(node);
         let obj = opts.as_object_mut().unwrap();
         for (path, src) in &sources {
             // tsconfig files the env merges in
             let mut rest = src.as_str();
-            while let Some(i) = rest.find("require('./typescript/tsconfig").or_else(|| rest.find("require(\"./typescript/tsconfig")) {
+            while let Some(i) = rest
+                .find("require('./typescript/tsconfig")
+                .or_else(|| rest.find("require(\"./typescript/tsconfig"))
+            {
                 // from the quote: the path is what's between it and the closing one (`./typescript/tsconfig`)
                 let lit = &rest[i + "require(".len()..];
-                let Some(end) = lit[1..].find(['\'', '"']).map(|e| e + 1) else { break };
+                let Some(end) = lit[1..].find(['\'', '"']).map(|e| e + 1) else {
+                    break;
+                };
                 let rel = &lit[1..end];
                 rest = &lit[end..];
                 let mut p = path.parent().unwrap().join(rel);
@@ -1385,9 +1974,16 @@ fn legacy_style_profile(dir: &Path) -> Option<Result<Profile>> {
             let mut rest = src.as_str();
             while let Some(i) = rest.find("compilerOptions.") {
                 let tail = &rest[i + 16..];
-                let key: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                let key: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
                 let after = tail[key.len()..].trim_start();
-                if let Some(v) = after.strip_prefix('=').filter(|a| !a.starts_with('=')).and_then(leading_literal) {
+                if let Some(v) = after
+                    .strip_prefix('=')
+                    .filter(|a| !a.starts_with('='))
+                    .and_then(leading_literal)
+                {
                     obj.insert(key.clone(), json!(v));
                 } else if let Some(v) = after.strip_prefix('=').map(str::trim_start) {
                     if v.starts_with("true") || v.starts_with("false") {
@@ -1398,7 +1994,15 @@ fn legacy_style_profile(dir: &Path) -> Option<Result<Profile>> {
             }
         }
         let esm = sources.iter().any(|(_, s)| s.contains("esm: true"));
-        Ok(Profile { label: format!("{} + env transformers", core_label(node)), kind: CompilerKind::Typescript { options: opts, esm, ts: TsFrom::Core }, env_dir: None })
+        Ok(Profile {
+            label: format!("{} + env transformers", core_label(node)),
+            kind: CompilerKind::Typescript {
+                options: opts,
+                esm,
+                ts: TsFrom::Core,
+            },
+            env_dir: None,
+        })
     })())
 }
 
@@ -1424,7 +2028,11 @@ fn core_options(_node: bool) -> Value {
 }
 
 fn core_label(node: bool) -> &'static str {
-    if node { "typescript (core node tsconfig, cjs)" } else { "typescript (core react tsconfig, cjs)" }
+    if node {
+        "typescript (core node tsconfig, cjs)"
+    } else {
+        "typescript (core react tsconfig, cjs)"
+    }
 }
 
 fn leading_literal(s: &str) -> Option<String> {
@@ -1453,7 +2061,12 @@ fn package_name(dir: &Path) -> Option<String> {
 /// when the compiler gets no `types` (legacy then writes its compiler package's `global-types`).
 pub(crate) fn env_compiler_types(dir: &Path) -> Option<Vec<PathBuf>> {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
-        let mut entries: Vec<PathBuf> = fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        let mut entries: Vec<PathBuf> = fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         entries.sort();
         for p in entries {
             if p.is_dir() {
@@ -1479,7 +2092,11 @@ pub(crate) fn env_compiler_types(dir: &Path) -> Option<Vec<PathBuf>> {
             let method = &after[..after.find('(')?];
             method_body(&src, &format!("{method}()"))
         };
-        let body = if body.contains("resolveTypes") { body.clone() } else { through()? };
+        let body = if body.contains("resolveTypes") {
+            body.clone()
+        } else {
+            through()?
+        };
         let at = body.find("resolveTypes")?;
         let call = &body[at..];
         let list = &call[call.find('[')? + 1..call.find(']')?];
@@ -1490,18 +2107,29 @@ pub(crate) fn env_compiler_types(dir: &Path) -> Option<Vec<PathBuf>> {
         let field = |name: &str| -> Option<String> {
             let quoted = |rest: &str| -> Option<String> {
                 let rest = rest.trim_start();
-                let q = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+                let q = rest
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '\'' | '"' | '`'))?;
                 Some(rest[1..][..rest[1..].find(q)?].to_string())
             };
-            [format!("this.{name} = "), format!("{name} = ")].iter().find_map(|pat| src.find(pat.as_str()).and_then(|i| quoted(&src[i + pat.len()..]))).or_else(|| {
-                let pat = format!("\"{name}\",");
-                src.find(&pat).and_then(|i| quoted(&src[i + pat.len()..]))
-            })
+            [format!("this.{name} = "), format!("{name} = ")]
+                .iter()
+                .find_map(|pat| {
+                    src.find(pat.as_str())
+                        .and_then(|i| quoted(&src[i + pat.len()..]))
+                })
+                .or_else(|| {
+                    let pat = format!("\"{name}\",");
+                    src.find(&pat).and_then(|i| quoted(&src[i + pat.len()..]))
+                })
         };
         for item in list.split(',').map(str::trim).filter(|r| !r.is_empty()) {
             let rel = match item.strip_prefix("this.") {
                 Some(name) => field(name)?,
-                None => item.trim_matches(|c| c == '\'' || c == '"' || c == '`').to_string(),
+                None => item
+                    .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                    .to_string(),
             };
             walk(&base.join(rel), &mut files);
         }
@@ -1522,7 +2150,8 @@ pub(crate) fn env_main_file(dir: &Path) -> Option<PathBuf> {
         files.sort();
         files.into_iter().find(|p| {
             let n = p.file_name().unwrap().to_string_lossy().to_string();
-            (n.ends_with(".bit-env.js") || n.ends_with(".bit-env.mjs") || n.ends_with(".env.js")) && !n.ends_with(".map")
+            (n.ends_with(".bit-env.js") || n.ends_with(".bit-env.mjs") || n.ends_with(".env.js"))
+                && !n.ends_with(".map")
         })
     };
     // compiled, else a plain-JS env whose own env compiles nothing (it runs from its source, as legacy loads it)
@@ -1535,7 +2164,16 @@ fn babel_config(src: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
     babel_config_in(src, main).or_else(|| {
         ["dist/config", "config"]
             .iter()
-            .flat_map(|d| ["babel.config.cjs", "babel.config.js", "babel.config.mjs", "babel.config.json", ".babelrc"].map(|f| dir.join(d).join(f)))
+            .flat_map(|d| {
+                [
+                    "babel.config.cjs",
+                    "babel.config.js",
+                    "babel.config.mjs",
+                    "babel.config.json",
+                    ".babelrc",
+                ]
+                .map(|f| dir.join(d).join(f))
+            })
             .find(|p| p.is_file())
     })
 }
@@ -1553,7 +2191,10 @@ fn babel_config_in(text: &str, main: &Path) -> Option<PathBuf> {
                 let spec = &rest[1..1 + end];
                 if spec.contains("babel") && spec.starts_with('.') {
                     let p = base.join(spec.trim_start_matches("./"));
-                    let found = ["", ".js", ".cjs", ".mjs", ".json"].iter().map(|ext| PathBuf::from(format!("{}{ext}", p.display()))).find(|c| c.is_file());
+                    let found = ["", ".js", ".cjs", ".mjs", ".json"]
+                        .iter()
+                        .map(|ext| PathBuf::from(format!("{}{ext}", p.display())))
+                        .find(|c| c.is_file());
                     if found.is_some() {
                         return found;
                     }
@@ -1574,7 +2215,9 @@ fn with_this_calls(src: &str, body: &str, depth: usize) -> String {
     let mut rest = body;
     while let Some(i) = rest.find("this.") {
         rest = &rest[i + "this.".len()..];
-        let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+        let len = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(rest.len());
         let name = &rest[..len];
         if len == 0 || !rest[len..].starts_with('(') || seen.contains(&name) {
             continue;
@@ -1637,7 +2280,8 @@ pub(crate) fn method_body(src: &str, sig: &str) -> Option<String> {
             prefix = p.rfind("/*").map(|i| p[..i].trim()).unwrap_or("");
         }
         let after = src[at + sig.len()..].trim_start();
-        if (prefix.is_empty() || prefix == "async" || prefix == "public") && after.starts_with('{') {
+        if (prefix.is_empty() || prefix == "async" || prefix == "public") && after.starts_with('{')
+        {
             let open = at + sig.len() + src[at + sig.len()..].find('{')?;
             let mut depth = 0;
             for (j, c) in src[open..].char_indices() {
@@ -1648,7 +2292,12 @@ pub(crate) fn method_body(src: &str, sig: &str) -> Option<String> {
                         if depth == 0 {
                             let body = &src[open + 1..open + j];
                             // strip comment lines
-                            return Some(body.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n"));
+                            return Some(
+                                body.lines()
+                                    .filter(|l| !l.trim_start().starts_with("//"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
                         }
                     }
                     _ => {}
@@ -1667,7 +2316,9 @@ pub(crate) fn method_body(src: &str, sig: &str) -> Option<String> {
 fn explicit_tsconfig(body: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
     let found = |rel: &str| {
         let rel = rel.trim_start_matches("./");
-        [main.parent()?.join(rel), dir.join(rel)].into_iter().find(|p| p.exists())
+        [main.parent()?.join(rel), dir.join(rel)]
+            .into_iter()
+            .find(|p| p.exists())
     };
     let i = body.find("tsconfig:")?;
     let rest = &body[i + "tsconfig:".len()..];
@@ -1677,7 +2328,11 @@ fn explicit_tsconfig(body: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
     }
     // a property: its assignment in the env file (the full source: compiler() is a part of it)
     let prop = expr.strip_prefix("this.")?;
-    if prop.is_empty() || !prop.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+    if prop.is_empty()
+        || !prop
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    {
         return None;
     }
     let src = fs::read_to_string(main).ok()?;
@@ -1725,7 +2380,10 @@ fn explicit_tsconfig(body: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
 fn path_literal(expr: &str) -> Option<String> {
     let lit = |s: &str| -> Option<String> {
         let s = s.trim_start();
-        let quote = s.chars().next().filter(|c| *c == '\'' || *c == '"' || *c == '`')?;
+        let quote = s
+            .chars()
+            .next()
+            .filter(|c| *c == '\'' || *c == '"' || *c == '`')?;
         let end = s[1..].find(quote)?;
         Some(s[1..1 + end].to_string())
     };
@@ -1734,7 +2392,11 @@ fn path_literal(expr: &str) -> Option<String> {
     }
     if let Some(q) = expr.find("join(") {
         let args = &expr[q + "join(".len()..];
-        let parts: Vec<String> = args.split(',').skip(1).map_while(|a| lit(a.trim_end_matches(')'))).collect();
+        let parts: Vec<String> = args
+            .split(',')
+            .skip(1)
+            .map_while(|a| lit(a.trim_end_matches(')')))
+            .collect();
         return (!parts.is_empty()).then(|| parts.join("/"));
     }
     lit(expr).filter(|p| p.ends_with(".json"))
@@ -1748,11 +2410,17 @@ pub(crate) fn parent_env_package(src: &str) -> Option<String> {
     let mut from = 0;
     while let Some(k) = src[from..].find("class ") {
         let after = &src[from + k + "class ".len()..];
-        let name_len = after.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(after.len());
+        let name_len = after
+            .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(after.len());
         let rest = after[name_len..].trim_start();
         if name_len > 0 {
             if let Some(e) = rest.strip_prefix("extends ") {
-                expr = e.trim_start().chars().take_while(|c| !c.is_whitespace() && *c != '{').collect();
+                expr = e
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '{')
+                    .collect();
                 break;
             }
         }
@@ -1761,11 +2429,18 @@ pub(crate) fn parent_env_package(src: &str) -> Option<String> {
     if expr.is_empty() {
         return None;
     }
-    if let Some(fname) = expr.split("()").next().filter(|f| f.starts_with('_') && expr.contains("()")) {
+    if let Some(fname) = expr
+        .split("()")
+        .next()
+        .filter(|f| f.starts_with('_') && expr.contains("()"))
+    {
         let marker = format!("function {fname}() {{");
         let j = src.find(&marker)?;
         let tail = &src[j..(j + 300).min(src.len())];
-        let r = tail.find("require(\"").map(|k| k + 9).or_else(|| tail.find("require('").map(|k| k + 9))?;
+        let r = tail
+            .find("require(\"")
+            .map(|k| k + 9)
+            .or_else(|| tail.find("require('").map(|k| k + 9))?;
         let end = tail[r..].find(['"', '\''])?;
         return Some(tail[r..r + end].to_string());
     }
@@ -1777,7 +2452,11 @@ pub(crate) fn parent_env_package(src: &str) -> Option<String> {
             l = l[i + 2..].trim_start();
         }
         let names = l.split("from").next().unwrap_or("");
-        if l.starts_with("import ") && names.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == class) {
+        if l.starts_with("import ")
+            && names
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .any(|w| w == class)
+        {
             let q = l.rfind(['\'', '"'])?;
             let start = l[..q].rfind(['\'', '"'])? + 1;
             return Some(l[start..q].to_string());
@@ -1807,7 +2486,9 @@ fn tsconfig_options(path: &Path) -> Result<Value> {
         if chain.len() > 10 {
             break;
         }
-        let v = crate::workspace::jsonc::parse(&fs::read_to_string(&p).with_context(|| p.display().to_string())?)?;
+        let v = crate::workspace::jsonc::parse(
+            &fs::read_to_string(&p).with_context(|| p.display().to_string())?,
+        )?;
         if let Some(ext) = v["extends"].as_str() {
             let base = p.parent().unwrap();
             cur = if ext.starts_with('.') {
@@ -1818,7 +2499,13 @@ fn tsconfig_options(path: &Path) -> Result<Value> {
                 Some(t)
             } else {
                 let (pkg, sub) = split_package(ext);
-                resolve_package(base, &pkg).map(|d| d.join(if sub.is_empty() { "tsconfig.json".to_string() } else { sub }))
+                resolve_package(base, &pkg).map(|d| {
+                    d.join(if sub.is_empty() {
+                        "tsconfig.json".to_string()
+                    } else {
+                        sub
+                    })
+                })
             };
         }
         chain.push(v);
@@ -1835,11 +2522,19 @@ fn tsconfig_options(path: &Path) -> Result<Value> {
 }
 
 fn split_package(spec: &str) -> (String, String) {
-    let parts: Vec<&str> = spec.splitn(if spec.starts_with('@') { 3 } else { 2 }, '/').collect();
+    let parts: Vec<&str> = spec
+        .splitn(if spec.starts_with('@') { 3 } else { 2 }, '/')
+        .collect();
     if spec.starts_with('@') && parts.len() >= 2 {
-        (format!("{}/{}", parts[0], parts[1]), parts.get(2).unwrap_or(&"").to_string())
+        (
+            format!("{}/{}", parts[0], parts[1]),
+            parts.get(2).unwrap_or(&"").to_string(),
+        )
     } else {
-        (parts[0].to_string(), parts.get(1).unwrap_or(&"").to_string())
+        (
+            parts[0].to_string(),
+            parts.get(1).unwrap_or(&"").to_string(),
+        )
     }
 }
 
@@ -1864,14 +2559,25 @@ mod tests {
         ] {
             assert!(!super::passes_own_typescript(body), "{body}");
         }
-        let dir = std::env::temp_dir().join(format!("bitx-env-ts-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("bitx-env-ts-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("dist/config")).unwrap();
-        std::fs::write(dir.join("dist/config/tsconfig.json"), r#"{ "compilerOptions": { "target": "es2017" } }"#).unwrap();
-        std::fs::write(dir.join("package.json"), r#"{ "name": "@acme/envs.my-env", "version": "1.0.0" }"#).unwrap();
+        std::fs::write(
+            dir.join("dist/config/tsconfig.json"),
+            r#"{ "compilerOptions": { "target": "es2017" } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{ "name": "@acme/envs.my-env", "version": "1.0.0" }"#,
+        )
+        .unwrap();
         for (passes, want_own) in [(", typescript", true), ("", false)] {
             std::fs::write(dir.join("dist/my.bit-env.js"), format!("export class MyEnv {{\n  compiler() {{\n    return TypescriptCompiler.from({{ tsconfig: require.resolve('./config/tsconfig.json'){passes} }});\n  }}\n}}\n")).unwrap();
             let p = super::env_dir_profile(&dir, 0).unwrap();
-            let super::CompilerKind::Typescript { ts, .. } = &p.kind else { panic!("{:?}", p.kind) };
+            let super::CompilerKind::Typescript { ts, .. } = &p.kind else {
+                panic!("{:?}", p.kind)
+            };
             let (from, own) = super::typescript_source(ts, Some(&dir)).unwrap();
             assert_eq!((from, own), (dir.join("dist"), want_own));
         }
@@ -1888,13 +2594,32 @@ mod tests {
             "constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.base.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({ tsconfig: this.tsconfigPath });\n  }",
         ];
         for body in cases {
-            let dir = std::env::temp_dir().join(format!("bitx-env-tsconfig-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir().join(format!(
+                "bitx-env-tsconfig-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
             std::fs::create_dir_all(dir.join("dist/config")).unwrap();
-            std::fs::write(dir.join("dist/config/tsconfig.base.json"), r#"{ "compilerOptions": { "target": "es2017", "jsx": "react-jsx" } }"#).unwrap();
-            std::fs::write(dir.join("package.json"), r#"{ "name": "@acme/envs.my-env", "version": "1.0.0" }"#).unwrap();
-            std::fs::write(dir.join("dist/my.bit-env.js"), format!("export class MyEnv {{\n  {body}\n}}\n")).unwrap();
+            std::fs::write(
+                dir.join("dist/config/tsconfig.base.json"),
+                r#"{ "compilerOptions": { "target": "es2017", "jsx": "react-jsx" } }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{ "name": "@acme/envs.my-env", "version": "1.0.0" }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("dist/my.bit-env.js"),
+                format!("export class MyEnv {{\n  {body}\n}}\n"),
+            )
+            .unwrap();
             let p = super::env_dir_profile(&dir, 0).unwrap_or_else(|e| panic!("{e:#}\n{body}"));
-            assert!(matches!(p.kind, super::CompilerKind::Typescript { .. }), "{}: {body}", p.label);
+            assert!(
+                matches!(p.kind, super::CompilerKind::Typescript { .. }),
+                "{}: {body}",
+                p.label
+            );
             assert!(p.label.contains("tsconfig.base.json"), "{}", p.label);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1905,14 +2630,28 @@ mod tests {
     /// that doesn't, or a modern env, loads.
     #[test]
     fn envs_bit_cannot_load() {
-        let provider = |extra: &str| format!("static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}");
-        let dir = std::env::temp_dir().join(format!("bitx-old-env-{}", uuid::Uuid::new_v4().simple()));
+        let provider = |extra: &str| {
+            format!("static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}")
+        };
+        let dir =
+            std::env::temp_dir().join(format!("bitx-old-env-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("dist")).unwrap();
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
-        assert_eq!(super::legacy_load_failure(&dir).as_deref(), Some("babelCompiler.createTask is not a function"));
+        std::fs::write(
+            dir.join("dist/my-env.main.runtime.js"),
+            provider(", react.overrideCompilerTasks([babelCompiler.createTask()])"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::legacy_load_failure(&dir).as_deref(),
+            Some("babelCompiler.createTask is not a function")
+        );
         std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider("")).unwrap();
         assert_eq!(super::legacy_load_failure(&dir), None);
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
+        std::fs::write(
+            dir.join("dist/my-env.main.runtime.js"),
+            provider(", react.overrideCompilerTasks([babelCompiler.createTask()])"),
+        )
+        .unwrap();
         std::fs::write(dir.join("dist/my.bit-env.js"), "export class MyEnv {}\n").unwrap();
         assert_eq!(super::legacy_load_failure(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1926,12 +2665,21 @@ mod tests {
             "constructor() {\n    _defineProperty(this, \"tsTypesPath\", './types');\n  }\n  compiler() {\n    return _typescript().TypescriptCompiler.from({\n      types: (0, _typescript().resolveTypes)(__dirname, [this.tsTypesPath])\n    });\n  }",
         ];
         for body in cases {
-            let dir = std::env::temp_dir().join(format!("bitx-env-types-{}", uuid::Uuid::new_v4().simple()));
+            let dir = std::env::temp_dir()
+                .join(format!("bitx-env-types-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(dir.join("dist/types/nested")).unwrap();
-            std::fs::write(dir.join("dist/my.bit-env.js"), format!("export class MyEnv {{\n  {body}\n}}\n")).unwrap();
+            std::fs::write(
+                dir.join("dist/my.bit-env.js"),
+                format!("export class MyEnv {{\n  {body}\n}}\n"),
+            )
+            .unwrap();
             std::fs::write(dir.join("dist/types/style.d.ts"), "").unwrap();
             std::fs::write(dir.join("dist/types/nested/asset.d.ts"), "").unwrap();
-            let names: Vec<String> = super::env_compiler_types(&dir).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+            let names: Vec<String> = super::env_compiler_types(&dir)
+                .unwrap()
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+                .collect();
             assert_eq!(names, ["asset.d.ts", "style.d.ts"], "{body}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -1941,24 +2689,37 @@ mod tests {
     /// `this.getCJSbabelCompilerHandler(…)`), with its tester's Babel config earlier in the file than the compiler's.
     #[test]
     fn babel_compiler_through_env_methods() {
-        let dir = std::env::temp_dir().join(format!("bitx-babel-env-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("bitx-babel-env-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("dist/config")).unwrap();
         std::fs::write(dir.join("dist/config/mocha.babel.config.js"), "").unwrap();
         std::fs::write(dir.join("dist/config/cjs.babel.config.js"), "").unwrap();
         let env = "class NodeBabelMocha {\n  compiler() {\n    return this.getCJSbabelCompilerHandler('dist', '.js', false);\n  }\n  tester() {\n    return _defender2().MochaTester.from({\n      babelConfig: require.resolve('./config/mocha.babel.config.js')\n    });\n  }\n  getCJSbabelCompilerOptions(distDir = 'dist/cjs', targetExtension = '.cjs') {\n    return _objectSpread({}, { distDir, babelConfig: require.resolve('./config/cjs.babel.config'), targetExtension });\n  }\n  getCJSbabelCompilerHandler(distDir = 'dist/cjs', targetExtension = '.cjs', concatDistDir = true) {\n    const opts = this.getCJSbabelCompilerOptions(distDir, targetExtension, concatDistDir);\n    return _compilation().BabelCompiler.from(opts);\n  }\n}\n";
         std::fs::write(dir.join("dist/node-babel-mocha.bit-env.js"), env).unwrap();
         let profile = super::env_dir_profile(&dir, 0).unwrap();
-        let super::CompilerKind::Babel { config } = profile.kind else { panic!("{:?}", profile.kind) };
-        assert!(config.ends_with("dist/config/cjs.babel.config.js"), "{}", config.display());
+        let super::CompilerKind::Babel { config } = profile.kind else {
+            panic!("{:?}", profile.kind)
+        };
+        assert!(
+            config.ends_with("dist/config/cjs.babel.config.js"),
+            "{}",
+            config.display()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn parent_env_after_comments() {
         let esm = "/**\n * this env extends the Bit official Harmony environment.\n */ import { HarmonyEnv } from '@bitdev/harmony.harmony-env';\nimport { StarterList } from '@teambit/generator';\nexport class SymphonyEnv extends HarmonyEnv {\n}";
-        assert_eq!(parent_env_package(esm).as_deref(), Some("@bitdev/harmony.harmony-env"));
+        assert_eq!(
+            parent_env_package(esm).as_deref(),
+            Some("@bitdev/harmony.harmony-env")
+        );
         let cjs = "class AttReact extends _reactreactenv().ReactEnv {}\nfunction _reactreactenv() {\n    const data = require(\"@teambit/react.react-env\");\n}";
-        assert_eq!(parent_env_package(cjs).as_deref(), Some("@teambit/react.react-env"));
+        assert_eq!(
+            parent_env_package(cjs).as_deref(),
+            Some("@teambit/react.react-env")
+        );
     }
 
     use super::*;
@@ -1966,10 +2727,21 @@ mod tests {
     fn helpers() {
         assert_eq!(js_path("a/b.tsx"), "a/b.js");
         assert_eq!(js_path("x.mts"), "x.mjs");
-        assert_eq!(split_package("@teambit/react.v17.react-env/config/tsconfig.json"), ("@teambit/react.v17.react-env".into(), "config/tsconfig.json".into()));
+        assert_eq!(
+            split_package("@teambit/react.v17.react-env/config/tsconfig.json"),
+            (
+                "@teambit/react.v17.react-env".into(),
+                "config/tsconfig.json".into()
+            )
+        );
         let src = "class A extends _node().NodeEnv {\n  compiler() {\n    // x\n    return _ts().TypescriptCompiler.from({ tsconfig: this.tsconfigPath });\n  }\n}\nfunction _node() {\n  const data = require(\"@teambit/node.node\");\n}";
-        assert!(method_body(src, "compiler()").unwrap().contains("TypescriptCompiler"));
-        assert_eq!(parent_env_package(src).as_deref(), Some("@teambit/node.node"));
+        assert!(method_body(src, "compiler()")
+            .unwrap()
+            .contains("TypescriptCompiler"));
+        assert_eq!(
+            parent_env_package(src).as_deref(),
+            Some("@teambit/node.node")
+        );
         assert_eq!(parent_env_package("import { ReactRspackEnv } from '@teambit/rspack.envs.react-env';\nexport class CloudReact extends ReactRspackEnv {").as_deref(), Some("@teambit/rspack.envs.react-env"));
     }
     /// A Harmony-style env composed on the node env with `overrideTsConfig(require('./typescript/tsconfig'))` (as
@@ -1980,36 +2752,78 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bitx-decorator-env-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("dist/typescript")).unwrap();
-        fs::write(dir.join("package.json"), r#"{"name":"@x/node-env","version":"0.0.2","main":"dist/index.js"}"#).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"@x/node-env","version":"0.0.2","main":"dist/index.js"}"#,
+        )
+        .unwrap();
         fs::write(
             dir.join("dist/node.extension.js"),
             "function _node() { const data = require(\"@teambit/node\"); return data; }\nconst tsconfig = require('./typescript/tsconfig');\nclass NodeExtension {\n  static async provider([node, envs]) {\n    const nodeEnv = node.compose([node.overrideTsConfig(tsconfig), node.overrideBuildTsConfig(tsconfig)]);\n  }\n}\n",
         )
         .unwrap();
-        fs::write(dir.join("dist/typescript/tsconfig.json"), r#"{"compilerOptions":{"emitDecoratorMetadata":true,"experimentalDecorators":true}}"#).unwrap();
+        fs::write(
+            dir.join("dist/typescript/tsconfig.json"),
+            r#"{"compilerOptions":{"emitDecoratorMetadata":true,"experimentalDecorators":true}}"#,
+        )
+        .unwrap();
         let profile = env_dir_profile(&dir, 0).unwrap();
-        let CompilerKind::Typescript { options, esm, .. } = profile.kind else { panic!("{:?}", profile.kind) };
+        let CompilerKind::Typescript { options, esm, .. } = profile.kind else {
+            panic!("{:?}", profile.kind)
+        };
         assert_eq!(options["emitDecoratorMetadata"], true, "{options}");
         let src = "function prop(): PropertyDecorator { return (target, key) => { (target.constructor as any).props = [...((target.constructor as any).props || []), [key, Reflect.getMetadata('design:type', target, key).name]]; }; }\nexport class Lane {\n  @prop()\n  public laneId: string;\n  @prop()\n  public deleted?: boolean;\n}\n";
         let parser = json!({ "syntax": "typescript", "tsx": false, "decorators": true });
-        let (code, _) = run_swc(swc_options_from_tsconfig(&options, esm, parser), "lanes.ts", src, &dir).unwrap();
+        let (code, _) = run_swc(
+            swc_options_from_tsconfig(&options, esm, parser),
+            "lanes.ts",
+            src,
+            &dir,
+        )
+        .unwrap();
         assert!(code.contains("design:type"), "{code}");
         // run under Node with reflect-metadata (Bit's runtime has it), when both are on this machine
         let runtime = crate::platform::home_dir().join(".bitx/runtime");
-        let reflect = fs::read_dir(&runtime).into_iter().flatten().flatten().map(|e| e.path().join("node_modules/.pnpm/node_modules/reflect-metadata")).find(|p| p.join("package.json").exists());
+        let reflect = fs::read_dir(&runtime)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                e.path()
+                    .join("node_modules/.pnpm/node_modules/reflect-metadata")
+            })
+            .find(|p| p.join("package.json").exists());
         if let (Some(reflect), Some(node)) = (reflect, crate::platform::which("node")) {
             fs::write(dir.join("lanes.js"), &code).unwrap();
             let script = format!("require({:?}); const {{ Lane }} = require({:?}); console.log(JSON.stringify(Lane.props));", reflect.to_string_lossy(), dir.join("lanes.js").to_string_lossy());
-            let out = std::process::Command::new(node).args(["-e", &script]).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"[["laneId","String"],["deleted","Boolean"]]"#, "{}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new(node)
+                .args(["-e", &script])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                r#"[["laneId","String"],["deleted","Boolean"]]"#,
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn swc_tsx_esm() {
-        let opts = swc_options_from_tsconfig(&json!({"target":"es2017","module":"esnext","jsx":"react-jsx","sourceMap":true}), false, json!({"syntax":"typescript","tsx":true}));
-        let (code, map) = run_swc(opts, "a.tsx", "import type { X } from './x';\nexport const A = (p: X) => <div>{p}</div>;", Path::new("/w/a")).unwrap();
+        let opts = swc_options_from_tsconfig(
+            &json!({"target":"es2017","module":"esnext","jsx":"react-jsx","sourceMap":true}),
+            false,
+            json!({"syntax":"typescript","tsx":true}),
+        );
+        let (code, map) = run_swc(
+            opts,
+            "a.tsx",
+            "import type { X } from './x';\nexport const A = (p: X) => <div>{p}</div>;",
+            Path::new("/w/a"),
+        )
+        .unwrap();
         assert!(code.contains("react/jsx-runtime"), "{code}");
         assert!(!code.contains("./x"));
         assert!(map.is_some());
@@ -2023,10 +2837,24 @@ mod tests {
 /// those (built as well: there's no registry to take them from, like legacy's self-hosted capsules).
 pub fn build_selection(ws: &Workspace) -> Result<Vec<ComponentId>> {
     let report = crate::status::status(ws)?;
-    let deps: HashMap<&ComponentId, &Vec<ComponentId>> = report.components.iter().map(|c| (&c.id, &c.fs_component_deps)).collect();
-    let mut set: std::collections::HashSet<ComponentId> = report.components.iter().filter(|c| c.is_new || c.is_modified()).map(|c| c.id.clone()).collect();
+    let deps: HashMap<&ComponentId, &Vec<ComponentId>> = report
+        .components
+        .iter()
+        .map(|c| (&c.id, &c.fs_component_deps))
+        .collect();
+    let mut set: std::collections::HashSet<ComponentId> = report
+        .components
+        .iter()
+        .filter(|c| c.is_new || c.is_modified())
+        .map(|c| c.id.clone())
+        .collect();
     loop {
-        let dependents: Vec<ComponentId> = report.components.iter().filter(|c| !set.contains(&c.id) && c.fs_component_deps.iter().any(|d| set.contains(d))).map(|c| c.id.clone()).collect();
+        let dependents: Vec<ComponentId> = report
+            .components
+            .iter()
+            .filter(|c| !set.contains(&c.id) && c.fs_component_deps.iter().any(|d| set.contains(d)))
+            .map(|c| c.id.clone())
+            .collect();
         if dependents.is_empty() {
             break;
         }
@@ -2059,7 +2887,11 @@ pub(crate) fn is_component_link_dir(nm: &Path, package: &str) -> bool {
         _ => return false,
     }
     let pj = dir.join("package.json");
-    fs::symlink_metadata(&pj).is_ok_and(|m| m.is_file()) && fs::read(&pj).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["_bit_local"] == true)
+    fs::symlink_metadata(&pj).is_ok_and(|m| m.is_file())
+        && fs::read(&pj)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_some_and(|v| v["_bit_local"] == true)
 }
 
 /// Make `to` hold exactly `from`'s files: changed or new files are moved in, identical ones are left as they are,
@@ -2098,17 +2930,31 @@ fn sync_dir(from: &Path, to: &Path) -> Result<()> {
 /// The links in a component's package directory (`node_modules/<pkg>/<file>` → its source file) made to match its
 /// files: links to files the component no longer has are removed, new files are linked. dist (and the env compiler's
 /// own dist dir, `dist_dir`), node_modules and package.json are the package's own and stay.
-fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspace::files::ComponentFile], dist_dir: &str) {
+fn prune_package_links(
+    pkg_dir: &Path,
+    src_root: &Path,
+    files: &[crate::workspace::files::ComponentFile],
+    dist_dir: &str,
+) {
     let dist_top = dist_dir.split('/').next().unwrap_or("dist");
-    let wanted: std::collections::HashSet<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+    let wanted: std::collections::HashSet<&str> =
+        files.iter().map(|f| f.relative_path.as_str()).collect();
     let mut stack = vec![pkg_dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let path = e.path();
-            let Ok(rel) = path.strip_prefix(pkg_dir) else { continue };
+            let Ok(rel) = path.strip_prefix(pkg_dir) else {
+                continue;
+            };
             let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if d == pkg_dir && (rel_s == "dist" || rel_s == dist_top || rel_s == "node_modules" || rel_s == "package.json" || rel_s.starts_with(".dist-")) {
+            if d == pkg_dir
+                && (rel_s == "dist"
+                    || rel_s == dist_top
+                    || rel_s == "node_modules"
+                    || rel_s == "package.json"
+                    || rel_s.starts_with(".dist-"))
+            {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
@@ -2164,21 +3010,51 @@ mod env_not_installed_tests {
         let ws_env = id("acme.design/envs/my-env");
         let pkg = crate::deps::detect::component_package_name(&ws_env);
         let unsupported = vec![
-            (ws_env.clone(), not_installed("bitdev.node/node-env", "5.0.3")),
-            (id("acme.design/button"), format!("no env file in /ws/node_modules/{pkg}")),
-            (id("acme.design/card"), format!("no env file in C:\\ws\\node_modules\\{}", pkg.replace('/', "\\"))),
-            (id("acme.design/readme"), not_installed("bitdev.general/readme-env", "2.0.2")),
-            (id("acme.design/other"), "a compiler bitx doesn't know".to_string()),
+            (
+                ws_env.clone(),
+                not_installed("bitdev.node/node-env", "5.0.3"),
+            ),
+            (
+                id("acme.design/button"),
+                format!("no env file in /ws/node_modules/{pkg}"),
+            ),
+            (
+                id("acme.design/card"),
+                format!(
+                    "no env file in C:\\ws\\node_modules\\{}",
+                    pkg.replace('/', "\\")
+                ),
+            ),
+            (
+                id("acme.design/readme"),
+                not_installed("bitdev.general/readme-env", "2.0.2"),
+            ),
+            (
+                id("acme.design/other"),
+                "a compiler bitx doesn't know".to_string(),
+            ),
         ];
         let got = envs_not_installed(&unsupported);
-        let envs: Vec<(String, String)> = got.iter().map(|(c, e)| (c.to_string(), e.clone())).collect();
+        let envs: Vec<(String, String)> = got
+            .iter()
+            .map(|(c, e)| (c.to_string(), e.clone()))
+            .collect();
         assert_eq!(
             envs,
             vec![
                 (ws_env.to_string(), "bitdev.node/node-env".to_string()),
-                (id("acme.design/button").to_string(), "bitdev.node/node-env".to_string()),
-                (id("acme.design/card").to_string(), "bitdev.node/node-env".to_string()),
-                (id("acme.design/readme").to_string(), "bitdev.general/readme-env".to_string()),
+                (
+                    id("acme.design/button").to_string(),
+                    "bitdev.node/node-env".to_string()
+                ),
+                (
+                    id("acme.design/card").to_string(),
+                    "bitdev.node/node-env".to_string()
+                ),
+                (
+                    id("acme.design/readme").to_string(),
+                    "bitdev.general/readme-env".to_string()
+                ),
             ]
         );
     }

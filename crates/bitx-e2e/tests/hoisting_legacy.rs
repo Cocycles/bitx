@@ -63,7 +63,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// The describe's `before`.
@@ -72,9 +75,17 @@ fn hoisted_ws() -> Helper {
     edit_workspace_jsonc(&h, |v| v[DR]["rootComponents"] = json!(true));
     edit_workspace_jsonc(&h, |v| v[DR]["nodeLinker"] = json!("hoisted"));
     h.populate_in(R, 1);
-    edit_workspace_jsonc(&h, |v| v["teambit.workspace/variants"] = json!({ "comp1": { "teambit.pkg/pkg": { "packageJson": { "name": "once" } } } }));
+    edit_workspace_jsonc(
+        &h,
+        |v| {
+            v["teambit.workspace/variants"] =
+                json!({ "comp1": { "teambit.pkg/pkg": { "packageJson": { "name": "once" } } } })
+        },
+    );
     // map-limit has "once" in its dependencies
-    edit_workspace_jsonc(&h, |v| v[DR]["policy"] = json!({ "dependencies": { "map-limit": "0.0.1" } }));
+    edit_workspace_jsonc(&h, |v| {
+        v[DR]["policy"] = json!({ "dependencies": { "map-limit": "0.0.1" } })
+    });
     h.bit("install");
     h
 }
@@ -92,5 +103,7 @@ fn local_component_not_overridden_by_registry_package() {
 #[test]
 fn registry_package_nested_under_dependent() {
     let h = hoisted_ws();
-    assert!(h.path("node_modules/map-limit/node_modules/once/package.json").exists());
+    assert!(h
+        .path("node_modules/map-limit/node_modules/once/package.json")
+        .exists());
 }

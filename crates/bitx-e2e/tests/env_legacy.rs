@@ -91,7 +91,10 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, repla
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.getComponentEnv(id)`: the `env` fragment of `show --json`.
@@ -112,7 +115,12 @@ fn issue_types(h: &Helper) -> Vec<String> {
         .into_iter()
         .flatten()
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
-        .filter_map(|i| i["type"].as_str().map(String::from).or_else(|| i.as_str().map(String::from)))
+        .filter_map(|i| {
+            i["type"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| i.as_str().map(String::from))
+        })
         .collect()
 }
 
@@ -133,21 +141,36 @@ fn populate(h: &Helper, n: usize, rewire: bool) {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
 }
 
 /// `createBitEnvPluginEnv`: an env defined solely by a `*.bit-env.*` plugin file (no env-of-env configured).
 fn create_bit_env_plugin_env(h: &Helper) {
-    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n");
-    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';");
+    h.write(
+        "my-env/my-env.bit-env.ts",
+        "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n",
+    );
+    h.write(
+        "my-env/index.ts",
+        "export { MyEnv } from './my-env.bit-env';",
+    );
     h.bit("add my-env");
     h.bit("compile");
 }
 
 /// `env.setEmptyEnv()`.
 fn set_empty_env(h: &Helper) {
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     h.bit("envs set empty-env teambit.envs/env");
 }
@@ -159,7 +182,10 @@ fn component_json(h: &Helper, dir: &str) -> Value {
 fn write_bitmap(h: &Helper, b: &Value) {
     let text = h.read(".bitmap");
     let header = &text[..text.find('{').unwrap()];
-    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(b).unwrap()));
+    h.write(
+        ".bitmap",
+        &format!("{header}{}", serde_json::to_string_pretty(b).unwrap()),
+    );
 }
 
 /// What legacy's `bit eject-conf comp1` leaves (bitx has no `eject-conf`, see `ejecting_conf_does_not_write_internal_fields`):
@@ -168,9 +194,17 @@ fn write_bitmap(h: &Helper, b: &Value) {
 fn eject_conf_by_hand(h: &Helper, comp: &str) {
     let mut b = h.bitmap();
     let extensions = b[comp].get("config").cloned().unwrap_or(json!({}));
-    let scope = b[comp]["scope"].as_str().filter(|s| !s.is_empty()).or(b[comp]["defaultScope"].as_str()).unwrap_or(R).to_string();
+    let scope = b[comp]["scope"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(b[comp]["defaultScope"].as_str())
+        .unwrap_or(R)
+        .to_string();
     let cj = json!({ "componentId": { "scope": scope, "name": comp }, "propagate": false, "extensions": extensions });
-    h.write(&format!("{comp}/component.json"), &serde_json::to_string_pretty(&cj).unwrap());
+    h.write(
+        &format!("{comp}/component.json"),
+        &serde_json::to_string_pretty(&cj).unwrap(),
+    );
     if let Some(o) = b[comp].as_object_mut() {
         o.remove("config");
     }
@@ -196,7 +230,13 @@ fn set_then_tag_with_variants() -> Helper {
 fn set_then_tag_with_variants_is_not_modified() {
     let h = set_then_tag_with_variants();
     let status = h.status();
-    assert_eq!(status["modifiedComponents"].as_array().map_or(0, |a| a.len()), 0, "{status}");
+    assert_eq!(
+        status["modifiedComponents"]
+            .as_array()
+            .map_or(0, |a| a.len()),
+        0,
+        "{status}"
+    );
 }
 
 /// … › should not change the env to the variants one.
@@ -253,7 +293,11 @@ fn set_with_component_json_writes_it_there() {
 #[test]
 fn set_with_component_json_adds_no_bitmap_config() {
     let h = set_with_component_json();
-    assert!(h.bitmap()["comp1"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp1"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// … › should set the new env correctly.
@@ -306,7 +350,11 @@ fn unset_without_bitmap_config_changes_nothing() {
 fn unset_without_bitmap_config_leaves_no_config() {
     let h = unset_without_bitmap_config();
     h.bit("envs unset comp1");
-    assert!(h.bitmap()["comp1"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp1"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 // ---------------------------------------------------------------- env defined only by a .bit-env plugin file
@@ -331,7 +379,11 @@ fn plugin_env_set_recognizes_it_as_an_env() {
 fn plugin_env_is_the_component_env() {
     let h = plugin_env_never_loaded();
     h.bit("envs set comp1 my-env");
-    assert!(env_of(&h, "comp1").contains("my-env"), "{}", env_of(&h, "comp1"));
+    assert!(
+        env_of(&h, "comp1").contains("my-env"),
+        "{}",
+        env_of(&h, "comp1")
+    );
 }
 
 /// … › bit snap should work.
@@ -380,14 +432,30 @@ fn replace_a_failed_loaded_env() {
     set_empty_env(&h);
     populate(&h, 1, false);
     h.bit("envs set comp1 empty-env");
-    h.write("empty-env/empty-env.bit-env.ts", "throw new Error(\"my-error\");");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "throw new Error(\"my-error\");",
+    );
     h.bit("compile");
-    assert!(issue_types(&h).contains(&"NonLoadedEnv".to_string()), "{}", h.status());
+    assert!(
+        issue_types(&h).contains(&"NonLoadedEnv".to_string()),
+        "{}",
+        h.status()
+    );
     h.bit(&format!("envs replace {R}/empty-env teambit.react/react"));
     let b = h.bitmap();
-    assert_eq!(b["comp1"]["config"][ENVS]["env"], "teambit.react/react", "{b}");
-    assert!(b["comp1"]["config"].get("teambit.react/react").is_some(), "{b}");
-    assert!(b["comp1"]["config"].get(format!("{R}/empty-env")).is_none(), "{b}");
+    assert_eq!(
+        b["comp1"]["config"][ENVS]["env"], "teambit.react/react",
+        "{b}"
+    );
+    assert!(
+        b["comp1"]["config"].get("teambit.react/react").is_some(),
+        "{b}"
+    );
+    assert!(
+        b["comp1"]["config"].get(format!("{R}/empty-env")).is_none(),
+        "{b}"
+    );
 }
 
 // ---------------------------------------------------------------- a JS env whose env is the core empty-env
@@ -405,7 +473,10 @@ fn js_env_on_empty_env() -> Helper {
         "my-env/my-env.bit-env.js",
         "class MyEnv {\n  constructor() {\n    this.name = 'my-env';\n  }\n  package() {\n    return () => ({ packageJsonProps: { main: '{main}.js', myEnvMarker: 'set-by-my-env' }, npmIgnore: [] });\n  }\n}\nmodule.exports.default = new MyEnv();\n",
     );
-    h.write("my-env/index.js", "module.exports = require('./my-env.bit-env');");
+    h.write(
+        "my-env/index.js",
+        "module.exports = require('./my-env.bit-env');",
+    );
     h.bit("add my-env");
     h.bit(&format!("envs set my-env {EMPTY_ENV}"));
     // populateComponents(2, true, '', false): rewired, not compiled
@@ -429,7 +500,8 @@ fn js_env_uses_empty_env_and_components_use_it() {
 #[test]
 fn js_env_applies_its_package_json_props() {
     let h = js_env_on_empty_env();
-    let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
+    let pj: Value =
+        serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
     assert_eq!(pj["myEnvMarker"], "set-by-my-env", "{pj}");
 }
 
@@ -437,8 +509,13 @@ fn js_env_applies_its_package_json_props() {
 #[test]
 fn js_env_components_run_without_compilation() {
     let h = js_env_on_empty_env();
-    let out = Command::new("node").arg("app.js").current_dir(&h.ws).output().unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let out = Command::new("node")
+        .arg("app.js")
+        .current_dir(&h.ws)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.contains("comp1 and comp2"), "{out}");
 }
 
@@ -464,8 +541,13 @@ fn js_env_installed_as_a_package() {
     let w = h.another_workspace("ws2", R);
     w.remove("package.json");
     w.bit(&format!("install @{R}/comp1"));
-    let out = Command::new("node").args(["-e", &format!("console.log(require('@{R}/comp1')())")]).current_dir(&w.ws).output().unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let out = Command::new("node")
+        .args(["-e", &format!("console.log(require('@{R}/comp1')())")])
+        .current_dir(&w.ws)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.contains("comp1 and comp2"), "{out}");
 }
 
@@ -493,8 +575,13 @@ fn js_env_imported_loads_the_env_from_its_package() {
 #[test]
 fn js_env_imported_runs() {
     let (_h, w) = js_env_imported();
-    let out = Command::new("node").args(["-e", &format!("console.log(require('@{R}/comp1')())")]).current_dir(&w.ws).output().unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let out = Command::new("node")
+        .args(["-e", &format!("console.log(require('@{R}/comp1')())")])
+        .current_dir(&w.ws)
+        .output()
+        .unwrap();
+    let out =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.contains("comp1 and comp2"), "{out}");
 }
 

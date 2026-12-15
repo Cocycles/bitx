@@ -41,9 +41,13 @@ enum Refork {
 impl MainSyncExecutor<'_> {
     /// A summary line, HALTED-prefixed on failure; never an error, so the lane results before it survive.
     pub fn run(&self, dry_run: bool) -> String {
-        let out = self.sync(dry_run).unwrap_or_else(|e| format!("{HALT} main -> {e:#}"));
+        let out = self
+            .sync(dry_run)
+            .unwrap_or_else(|e| format!("{HALT} main -> {e:#}"));
         if let Err(e) = self.restore() {
-            warn(&format!("Could not restore the workspace after the main sync: {e:#}"));
+            warn(&format!(
+                "Could not restore the workspace after the main sync: {e:#}"
+            ));
         }
         out
     }
@@ -51,13 +55,21 @@ impl MainSyncExecutor<'_> {
     fn sync(&self, dry_run: bool) -> Result<String> {
         let direct = self.cfg.main_sync == MainSync::DirectPush;
         let db = self.default_branch;
-        let branch = if direct { db } else { self.cfg.main_sync_branch.as_str() };
+        let branch = if direct {
+            db
+        } else {
+            self.cfg.main_sync_branch.as_str()
+        };
         if self.cfg.auto_merge_main_sync_pr && !direct {
             warn("sync.autoMergeMainSyncPr is enabled in the config, but enabling auto-merge is not implemented yet — the sync PR is opened without it. Use a repository auto-merge rule instead.");
         }
         self.git.fetch_all()?;
         let sync_branch_exists = !direct && self.git.remote_branch_exists(branch);
-        let start = if sync_branch_exists { format!("origin/{branch}") } else { format!("origin/{db}") };
+        let start = if sync_branch_exists {
+            format!("origin/{branch}")
+        } else {
+            format!("origin/{db}")
+        };
         if direct {
             println!("main -> checking the main scope against {db} (direct-push)");
         } else {
@@ -90,11 +102,22 @@ impl MainSyncExecutor<'_> {
         crate::checkout::checkout(
             &ws,
             &remote,
-            &crate::checkout::Options { to: crate::checkout::To::Head, patterns: Vec::new(), all: false, strategy: crate::checkout::Strategy::Theirs, workspace_only: false },
+            &crate::checkout::Options {
+                to: crate::checkout::To::Head,
+                patterns: Vec::new(),
+                all: false,
+                strategy: crate::checkout::Strategy::Theirs,
+                workspace_only: false,
+            },
         )?;
         let added = self.include_new_from_scope(&ws, &remote)?;
         if !added.is_empty() {
-            println!("Added {} component(s) that exist on {}'s main but not in this workspace: {}", added.len(), self.default_scope, added.join(", "));
+            println!(
+                "Added {} component(s) that exist on {}'s main but not in this workspace: {}",
+                added.len(),
+                self.default_scope,
+                added.join(", ")
+            );
         }
 
         let mut drift = self.git.dirty_files()?;
@@ -102,29 +125,57 @@ impl MainSyncExecutor<'_> {
         if drift.is_empty() {
             return Ok(CONVERGED_SUMMARY.into());
         }
-        warn(&format!("main -> drift in {} file(s): {}", drift.len(), drift.iter().take(20).cloned().collect::<Vec<_>>().join(", ")));
+        warn(&format!(
+            "main -> drift in {} file(s): {}",
+            drift.len(),
+            drift
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
         if dry_run {
             if direct {
-                warn(&format!("Dry-run: main -> would push the drift directly onto {branch}"));
-                return Ok(format!("main -> drift detected in {} file(s) — would push {branch} directly", drift.len()));
+                warn(&format!(
+                    "Dry-run: main -> would push the drift directly onto {branch}"
+                ));
+                return Ok(format!(
+                    "main -> drift detected in {} file(s) — would push {branch} directly",
+                    drift.len()
+                ));
             }
-            warn(&format!("Dry-run: main -> would push {branch} and open a sync PR"));
-            return Ok(format!("main -> drift detected in {} file(s) — would open sync PR", drift.len()));
+            warn(&format!(
+                "Dry-run: main -> would push {branch} and open a sync PR"
+            ));
+            return Ok(format!(
+                "main -> drift detected in {} file(s) — would open sync PR",
+                drift.len()
+            ));
         }
 
         self.git.add_all()?;
         self.git.commit(&commit_message(drift.len()))?;
         let base = self.git.rev(&format!("origin/{branch}"));
-        let push = self.git.run(&["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        let push = self
+            .git
+            .run(&["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
         if !push.ok {
             let message = push.stderr.trim().to_string();
             if direct || !self.confirm_push_race(branch, base.as_deref()) {
                 anyhow::bail!("git push origin HEAD:refs/heads/{branch} failed: {message}");
             }
-            if let Err(e) = self.git.ok(&["reset", "--hard", &format!("origin/{branch}")]) {
-                warn(&format!("Could not drop the unpushed sync commit on {branch}: {e:#}"));
+            if let Err(e) = self
+                .git
+                .ok(&["reset", "--hard", &format!("origin/{branch}")])
+            {
+                warn(&format!(
+                    "Could not drop the unpushed sync commit on {branch}: {e:#}"
+                ));
             }
-            warn(&format!("main -> push to {branch} lost to a concurrent run: {message}"));
+            warn(&format!(
+                "main -> push to {branch} lost to a concurrent run: {message}"
+            ));
             return Ok(raced(branch));
         }
         println!("Pushed {branch}");
@@ -140,15 +191,27 @@ impl MainSyncExecutor<'_> {
     fn catch_up(&self, branch: &str) -> Result<Option<String>> {
         let db = self.default_branch;
         let msg = format!("merge origin/{db} into {branch}\n\n{SYNC_COMMIT_MARKER}");
-        let out = self.git.run(&["merge", "--no-edit", "-m", &msg, &format!("origin/{db}")])?;
-        let conflicted = self.git.run(&["diff", "--name-only", "--diff-filter=U"])?.stdout;
+        let out = self
+            .git
+            .run(&["merge", "--no-edit", "-m", &msg, &format!("origin/{db}")])?;
+        let conflicted = self
+            .git
+            .run(&["diff", "--name-only", "--diff-filter=U"])?
+            .stdout;
         let conflicted: Vec<&str> = conflicted.lines().filter(|l| !l.is_empty()).collect();
         if out.ok && conflicted.is_empty() {
-            println!("Brought {branch} up to date with origin/{db}: {}", out.stdout.trim());
+            println!(
+                "Brought {branch} up to date with origin/{db}: {}",
+                out.stdout.trim()
+            );
             return Ok(None);
         }
         let _ = self.git.run(&["merge", "--abort"]);
-        let why = if conflicted.is_empty() { out.stderr.trim().to_string() } else { format!("merge conflicts in: {}", conflicted.join(", ")) };
+        let why = if conflicted.is_empty() {
+            out.stderr.trim().to_string()
+        } else {
+            format!("merge conflicts in: {}", conflicted.join(", "))
+        };
         Ok(Some(format!(
             "could not bring the sync branch {branch} up to date with origin/{db}: {why}. Resolve or delete {branch} (a deleted sync branch is re-forked from {db} on the next run)"
         )))
@@ -159,27 +222,48 @@ impl MainSyncExecutor<'_> {
     fn refork_if_machine_owned(&self, branch: &str) -> Result<Refork> {
         let db = self.default_branch;
         let stale = self.git.ok(&["rev-parse", &format!("origin/{branch}")])?;
-        let log = self.git.ok(&["log", &format!("origin/{db}..{stale}"), "--format=%B%x1e"])?;
-        let messages: Vec<&str> = log.split('\x1e').map(str::trim).filter(|m| !m.is_empty()).collect();
+        let log = self
+            .git
+            .ok(&["log", &format!("origin/{db}..{stale}"), "--format=%B%x1e"])?;
+        let messages: Vec<&str> = log
+            .split('\x1e')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .collect();
         if messages.is_empty() || !messages.iter().all(|m| super::is_sync_authored_message(m)) {
             return Ok(Refork::HumanOwned);
         }
         warn(&format!("main -> {branch} conflicts with {db} and carries only {SYNC_COMMIT_MARKER} commits — re-forking it from origin/{db}"));
-        self.git.checkout_pristine(branch, Some(&format!("origin/{db}")))?;
-        let push = self.git.run(&["push", &format!("--force-with-lease=refs/heads/{branch}:{stale}"), "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        self.git
+            .checkout_pristine(branch, Some(&format!("origin/{db}")))?;
+        let push = self.git.run(&[
+            "push",
+            &format!("--force-with-lease=refs/heads/{branch}:{stale}"),
+            "origin",
+            &format!("HEAD:refs/heads/{branch}"),
+        ])?;
         if !push.ok {
             if super::git::is_stale_lease_rejection(&push.stderr) {
-                warn(&format!("main -> {branch} moved while re-forking — another run owns it now"));
+                warn(&format!(
+                    "main -> {branch} moved while re-forking — another run owns it now"
+                ));
                 return Ok(Refork::Raced);
             }
-            anyhow::bail!("git push --force-with-lease origin {branch} failed: {}", push.stderr.trim());
+            anyhow::bail!(
+                "git push --force-with-lease origin {branch} failed: {}",
+                push.stderr.trim()
+            );
         }
         Ok(Refork::Reforked)
     }
 
     /// A rejected push lost to a concurrent run: the remote tip moved past the base this run built on.
     fn confirm_push_race(&self, branch: &str, base: Option<&str>) -> bool {
-        let _ = self.git.run(&["fetch", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
+        let _ = self.git.run(&[
+            "fetch",
+            "origin",
+            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+        ]);
         match (self.git.rev(&format!("origin/{branch}")), base) {
             (Some(now), Some(base)) => now != base,
             (Some(_), None) => true,
@@ -191,8 +275,11 @@ impl MainSyncExecutor<'_> {
     fn include_new_from_scope(&self, ws: &Workspace, remote: &Remote) -> Result<Vec<String>> {
         let bitmap = ws.bitmap()?;
         let listed = remote.list(self.default_scope, None)?;
-        let ids: Vec<ComponentId> =
-            listed.into_iter().filter(|(id, deprecated)| !deprecated && !bitmap.entries.iter().any(|e| e.id() == *id)).map(|(id, _)| id).collect();
+        let ids: Vec<ComponentId> = listed
+            .into_iter()
+            .filter(|(id, deprecated)| !deprecated && !bitmap.entries.iter().any(|e| e.id() == *id))
+            .map(|(id, _)| id)
+            .collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -202,21 +289,37 @@ impl MainSyncExecutor<'_> {
         let wanted: Vec<String> = ids
             .iter()
             .filter(|id| {
-                crate::models::ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| m.head().is_some() || m.latest_tag().is_some())
+                crate::models::ModelComponent::load(&repo, id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| m.head().is_some() || m.latest_tag().is_some())
             })
             .map(|id| id.to_string())
             .collect();
         if wanted.is_empty() {
             return Ok(wanted);
         }
-        let imported = crate::import::import(ws, remote, &wanted, &crate::import::ImportOptions::default())?;
-        Ok(imported.into_iter().filter(|i| !i.deleted).map(|i| i.id.to_string()).collect())
+        let imported = crate::import::import(
+            ws,
+            remote,
+            &wanted,
+            &crate::import::ImportOptions::default(),
+        )?;
+        Ok(imported
+            .into_iter()
+            .filter(|i| !i.deleted)
+            .map(|i| i.id.to_string())
+            .collect())
     }
 
     /// git back on the default branch.
     fn restore(&self) -> Result<()> {
         let db = self.default_branch;
-        let start = if self.git.local_branch_exists(db) { None } else { Some(format!("origin/{db}")) };
+        let start = if self.git.local_branch_exists(db) {
+            None
+        } else {
+            Some(format!("origin/{db}"))
+        };
         self.git.checkout_pristine(db, start.as_deref())
     }
 }
@@ -230,7 +333,11 @@ fn heal_missing_main_files(ws: &Workspace, remote: &Remote) -> Result<()> {
     let stale: Vec<ComponentId> = bitmap
         .entries
         .iter()
-        .filter(|e| !e.root_dir().is_empty() && !e.main_file().is_empty() && !on_disk(e.root_dir(), e.main_file()))
+        .filter(|e| {
+            !e.root_dir().is_empty()
+                && !e.main_file().is_empty()
+                && !on_disk(e.root_dir(), e.main_file())
+        })
         .map(|e| e.id())
         .collect();
     if stale.is_empty() {
@@ -243,20 +350,39 @@ fn heal_missing_main_files(ws: &Workspace, remote: &Remote) -> Result<()> {
     let mut skipped: Vec<String> = Vec::new();
     for id in &stale {
         let read = (|| -> Result<std::result::Result<String, String>> {
-            let Some(model) = crate::models::ModelComponent::load(&repo, id)? else { return Ok(Err("not on the scope".into())) };
-            let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).map(String::from) else {
+            let Some(model) = crate::models::ModelComponent::load(&repo, id)? else {
+                return Ok(Err("not on the scope".into()));
+            };
+            let Some(head) = model
+                .head()
+                .or_else(|| model.latest_tag().map(|(_, h)| h))
+                .map(String::from)
+            else {
                 return Ok(Err("no head on the scope".into()));
             };
             if !repo.has(&head) {
-                crate::import::fetch_objects_into(&repo, remote, &id.scope, None, std::slice::from_ref(&head))?;
+                crate::import::fetch_objects_into(
+                    &repo,
+                    remote,
+                    &id.scope,
+                    None,
+                    std::slice::from_ref(&head),
+                )?;
             }
-            let Some(ver) = crate::models::Version::load(&repo, &head)? else { return Ok(Err("no head on the scope".into())) };
-            Ok(ver.main_file().map(String::from).ok_or_else(|| "the head records no main file".to_string()))
+            let Some(ver) = crate::models::Version::load(&repo, &head)? else {
+                return Ok(Err("no head on the scope".into()));
+            };
+            Ok(ver
+                .main_file()
+                .map(String::from)
+                .ok_or_else(|| "the head records no main file".to_string()))
         })();
         let name = id.to_string();
         match read {
             Ok(Ok(main)) => {
-                let Some(e) = bitmap.entries.iter_mut().find(|e| e.id() == *id) else { continue };
+                let Some(e) = bitmap.entries.iter_mut().find(|e| e.id() == *id) else {
+                    continue;
+                };
                 if on_disk(e.root_dir(), &main) {
                     e.value["mainFile"] = main.clone().into();
                     retargeted.push(format!("{name} -> {main}"));
@@ -273,7 +399,9 @@ fn heal_missing_main_files(ws: &Workspace, remote: &Remote) -> Result<()> {
         ws.write_bitmap(&bitmap)?;
     }
     if !skipped.is_empty() {
-        let fetch = fetch_err.map(|e| format!(". Fetching their heads failed first: {e:#}")).unwrap_or_default();
+        let fetch = fetch_err
+            .map(|e| format!(". Fetching their heads failed first: {e:#}"))
+            .unwrap_or_default();
         warn(&format!(
             "Left {} .bitmap entr(ies) with a missing main file untouched — the scope could not confirm what to repair them to: {}{fetch}",
             skipped.len(),

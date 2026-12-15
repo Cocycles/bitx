@@ -64,7 +64,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// 'bit build (TypescriptCompile) should not fail from type-checking @teambit/application'

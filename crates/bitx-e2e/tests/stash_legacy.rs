@@ -72,7 +72,10 @@ fn stash_load_manual_writes_labeled_conflict_markers() {
     h.bit("stash save");
     h.write("comp1/foo.js", "console.log(\"hello\");");
     let index = h.read("comp1/index.js");
-    h.write("comp1/index.js", &format!("{index}\n\n\nconsole.log(\"hello\");"));
+    h.write(
+        "comp1/index.js",
+        &format!("{index}\n\n\nconsole.log(\"hello\");"),
+    );
     h.bit("stash load --manual");
     let index = h.read("comp1/index.js");
     assert!(index.contains("<<<<<<< 0.0.1 modified"), "{index}");
@@ -136,9 +139,15 @@ fn stash_load_force_ours_and_force_theirs() {
     let h = conflicting();
     h.bit("stash load --force-ours");
     let index = h.read("comp1/index.js");
-    assert!(index.contains("comp1local") && !index.contains("from-stash") && !index.contains("<<<<<<<"), "{index}");
+    assert!(
+        index.contains("comp1local") && !index.contains("from-stash") && !index.contains("<<<<<<<"),
+        "{index}"
+    );
     let h = conflicting();
     h.bit("stash load --force-theirs");
     let index = h.read("comp1/index.js");
-    assert!(index.contains("from-stash") && !index.contains("comp1local") && !index.contains("<<<<<<<"), "{index}");
+    assert!(
+        index.contains("from-stash") && !index.contains("comp1local") && !index.contains("<<<<<<<"),
+        "{index}"
+    );
 }

@@ -19,7 +19,12 @@ fn git(h: &Helper, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 const V3: &str = "export interface ZodTypeDef { description?: string }
@@ -85,8 +90,14 @@ export function $constructor(name: string): any { return null; }
 fn workspace() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
-    h.write("packages/schema/package.json", &json!({ "name": "@acme/schema", "version": "3.25.0", "main": "index.ts" }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
+    h.write(
+        "packages/schema/package.json",
+        &json!({ "name": "@acme/schema", "version": "3.25.0", "main": "index.ts" }).to_string(),
+    );
     h.write("packages/schema/index.ts", V3);
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
@@ -123,38 +134,83 @@ export function checks(s: ZodString) {
 fn uses(h: &Helper) -> Vec<(u64, String, String, String)> {
     let v = h.json("impact --base HEAD --offline --repo ../app");
     let c = &v["consumers"][0];
-    c["uses"].as_array().unwrap().iter().map(|u| (u["line"].as_u64().unwrap(), u["export"].as_str().unwrap().to_string(), u["verdict"].as_str().unwrap().to_string(), u["note"].as_str().unwrap().to_string())).collect()
+    c["uses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["line"].as_u64().unwrap(),
+                u["export"].as_str().unwrap().to_string(),
+                u["verdict"].as_str().unwrap().to_string(),
+                u["note"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
 }
 
 #[test]
 fn only_what_tsc_rejects_breaks() {
     let h = workspace();
     let u = uses(&h);
-    let breaks: Vec<(u64, String, String)> = u.iter().filter(|x| x.2 == "breaks").map(|x| (x.0, x.1.clone(), x.3.clone())).collect();
+    let breaks: Vec<(u64, String, String)> = u
+        .iter()
+        .filter(|x| x.2 == "breaks")
+        .map(|x| (x.0, x.1.clone(), x.3.clone()))
+        .collect();
     // `z.any({…})` passes the removed parameter; `.strict('…')` too; `ZodObject<…, 'strict', unknown>` passes 3 type
     // arguments to a type that takes 2 - and nothing else breaks
     assert_eq!(
         breaks,
         [
-            (6, "any".to_string(), "passes 1 argument: parameter `params` removed".to_string()),
-            (8, "ZodObject.strict".to_string(), "passes 1 argument: parameter `message` removed".to_string()),
-            (10, "ZodObject".to_string(), "passes 3 type arguments: type parameter `Catchall` removed".to_string()),
+            (
+                6,
+                "any".to_string(),
+                "passes 1 argument: parameter `params` removed".to_string()
+            ),
+            (
+                8,
+                "ZodObject.strict".to_string(),
+                "passes 1 argument: parameter `message` removed".to_string()
+            ),
+            (
+                10,
+                "ZodObject".to_string(),
+                "passes 3 type arguments: type parameter `Catchall` removed".to_string()
+            ),
         ],
         "{u:#?}"
     );
     // `min`/`max` moved into the base interface `_ZodString`: inherited, not removed
-    assert!(!u.iter().any(|x| x.1.ends_with(".min") && x.2 == "breaks"), "{u:#?}");
+    assert!(
+        !u.iter().any(|x| x.1.ends_with(".min") && x.2 == "breaks"),
+        "{u:#?}"
+    );
     // `core` in `_ZodNumber<core.$ZodNumberInternals<number>>` isn't a type parameter
     assert!(!u.iter().any(|x| x.3.contains("`core`")), "{u:#?}");
     // `s.constructor` isn't a use of `ZodType`'s constructor - which, now the const's, is to review, not removed
-    assert!(!u.iter().any(|x| x.1 == "ZodType.constructor" && x.2 == "breaks"), "{u:#?}");
+    assert!(
+        !u.iter()
+            .any(|x| x.1 == "ZodType.constructor" && x.2 == "breaks"),
+        "{u:#?}"
+    );
 }
 
 #[test]
 fn a_member_whose_type_changed_is_reviewed_where_it_is_read() {
     let h = workspace();
     let u = uses(&h);
-    let review = u.iter().find(|x| x.0 == 13 && x.2 == "review").unwrap_or_else(|| panic!("`s._def` reviewed: {u:#?}"));
-    assert!(review.3.contains("reads `_def`") && review.3.contains("internal API"), "{review:?}");
-    assert_eq!(u.iter().filter(|x| x.0 == 13).count(), 1, "once a line, whichever schema type's: {u:#?}");
+    let review = u
+        .iter()
+        .find(|x| x.0 == 13 && x.2 == "review")
+        .unwrap_or_else(|| panic!("`s._def` reviewed: {u:#?}"));
+    assert!(
+        review.3.contains("reads `_def`") && review.3.contains("internal API"),
+        "{review:?}"
+    );
+    assert_eq!(
+        u.iter().filter(|x| x.0 == 13).count(),
+        1,
+        "once a line, whichever schema type's: {u:#?}"
+    );
 }

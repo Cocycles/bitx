@@ -10,7 +10,10 @@ use common::*;
 fn a_type_error_in_a_spec_file_is_reported() {
     let h = Helper::new();
     h.write("comp1/comp1.ts", "export const one: number = 1;\n");
-    h.write("comp1/comp1.spec.ts", "import { one } from './comp1';\nconst wrong: string = one;\nexport default wrong;\n");
+    h.write(
+        "comp1/comp1.spec.ts",
+        "import { one } from './comp1';\nconst wrong: string = one;\nexport default wrong;\n",
+    );
     h.write("comp1/index.ts", "export { one } from './comp1';\n");
     h.bit("add comp1");
     // the workspace's own TypeScript, what check-types runs

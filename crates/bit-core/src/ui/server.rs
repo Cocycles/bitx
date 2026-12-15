@@ -19,7 +19,10 @@ pub struct Request {
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -32,10 +35,19 @@ pub struct Response {
 
 impl Response {
     pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Response {
-        Response { status, content_type: content_type.to_string(), headers: Vec::new(), body: body.into() }
+        Response {
+            status,
+            content_type: content_type.to_string(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
     }
     pub fn json(v: &serde_json::Value) -> Response {
-        Response::new(200, "application/json; charset=utf-8", serde_json::to_vec(v).unwrap_or_default())
+        Response::new(
+            200,
+            "application/json; charset=utf-8",
+            serde_json::to_vec(v).unwrap_or_default(),
+        )
     }
     pub fn not_found() -> Response {
         Response::new(404, "text/plain; charset=utf-8", "not found")
@@ -101,15 +113,24 @@ fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
             return pipe(stream, port);
         }
         // the client's GraphQL subprotocol is echoed back (a browser drops a socket that doesn't)
-        let pick_protocol = |req: &tungstenite::handshake::server::Request, mut res: tungstenite::handshake::server::Response| {
-            if let Some(first) = req.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(|p| p.trim().to_string()) {
-                if let Ok(v) = first.parse() {
-                    res.headers_mut().insert("Sec-WebSocket-Protocol", v);
+        let pick_protocol =
+            |req: &tungstenite::handshake::server::Request,
+             mut res: tungstenite::handshake::server::Response| {
+                if let Some(first) = req
+                    .headers()
+                    .get("Sec-WebSocket-Protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(|p| p.trim().to_string())
+                {
+                    if let Ok(v) = first.parse() {
+                        res.headers_mut().insert("Sec-WebSocket-Protocol", v);
+                    }
                 }
-            }
-            Ok(res)
-        };
-        let socket = tungstenite::accept_hdr(stream, pick_protocol).map_err(|e| anyhow!("websocket handshake: {e}"))?;
+                Ok(res)
+            };
+        let socket = tungstenite::accept_hdr(stream, pick_protocol)
+            .map_err(|e| anyhow!("websocket handshake: {e}"))?;
         app.websocket(&path, socket);
         return Ok(());
     }
@@ -117,8 +138,12 @@ fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     loop {
-        let Some(req) = read_request(&mut reader)? else { return Ok(()) };
-        let close = req.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        let Some(req) = read_request(&mut reader)? else {
+            return Ok(());
+        };
+        let close = req
+            .header("connection")
+            .is_some_and(|c| c.eq_ignore_ascii_case("close"));
         if let Some(port) = app.proxy(&req) {
             forward(&mut writer, &req, port)?;
             return Ok(());
@@ -143,7 +168,11 @@ fn forward(client: &mut TcpStream, req: &Request, port: u16) -> Result<()> {
             return Ok(());
         }
     };
-    let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
+    let target = if req.query.is_empty() {
+        req.path.clone()
+    } else {
+        format!("{}?{}", req.path, req.query)
+    };
     let mut head = format!("{} {} HTTP/1.1\r\n", req.method, target);
     for (k, v) in &req.headers {
         if !k.eq_ignore_ascii_case("connection") && !k.eq_ignore_ascii_case("keep-alive") {
@@ -179,8 +208,18 @@ fn upgrade_path(stream: &TcpStream) -> Option<String> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     req.parse(&buf[..n]).ok()?;
-    let upgrade = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("upgrade") && String::from_utf8_lossy(h.value).eq_ignore_ascii_case("websocket"));
-    upgrade.then(|| req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string())
+    let upgrade = req.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("upgrade")
+            && String::from_utf8_lossy(h.value).eq_ignore_ascii_case("websocket")
+    });
+    upgrade.then(|| {
+        req.path
+            .unwrap_or("/")
+            .split('?')
+            .next()
+            .unwrap_or("/")
+            .to_string()
+    })
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
@@ -201,16 +240,33 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
     }
     let mut headers = [httparse::EMPTY_HEADER; 96];
     let mut parsed = httparse::Request::new(&mut headers);
-    parsed.parse(&head).map_err(|e| anyhow!("bad request: {e}"))?;
+    parsed
+        .parse(&head)
+        .map_err(|e| anyhow!("bad request: {e}"))?;
     let method = parsed.method.unwrap_or("GET").to_string();
     let target = parsed.path.unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let headers: Vec<(String, String)> = parsed.headers.iter().map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).to_string())).collect();
-    let chunked = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
+    let headers: Vec<(String, String)> = parsed
+        .headers
+        .iter()
+        .map(|h| {
+            (
+                h.name.to_string(),
+                String::from_utf8_lossy(h.value).to_string(),
+            )
+        })
+        .collect();
+    let chunked = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    });
     let body = if chunked {
         read_chunked(reader)?
     } else {
-        let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        let len = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         if len > MAX_BODY {
             return Err(anyhow!("request body too large ({len} bytes)"));
         }
@@ -218,7 +274,13 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
         reader.read_exact(&mut body)?;
         body
     };
-    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body }))
+    Ok(Some(Request {
+        method,
+        path: percent_decode(path),
+        query: query.to_string(),
+        headers,
+        body,
+    }))
 }
 
 /// The largest request body read (an export's objects, a publish's tarball): beyond it the connection is dropped.
@@ -232,7 +294,8 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>> {
         if reader.read_line(&mut line)? == 0 {
             return Err(anyhow!("the chunked body ended early"));
         }
-        let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16).map_err(|_| anyhow!("bad chunk size {line:?}"))?;
+        let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| anyhow!("bad chunk size {line:?}"))?;
         if size == 0 {
             // trailers, up to the blank line
             loop {
@@ -268,11 +331,20 @@ fn write_response(w: &mut TcpStream, req: &Request, res: &Response, close: bool)
         502 => "Bad Gateway",
         _ => "",
     };
-    let mut head = format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", res.status, res.content_type, res.body.len());
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+        res.status,
+        res.content_type,
+        res.body.len()
+    );
     for (k, v) in &res.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    head.push_str(if close { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" });
+    head.push_str(if close {
+        "Connection: close\r\n\r\n"
+    } else {
+        "Connection: keep-alive\r\n\r\n"
+    });
     w.write_all(head.as_bytes())?;
     if req.method != "HEAD" {
         w.write_all(&res.body)?;
@@ -336,7 +408,10 @@ mod tests {
     fn decoding() {
         assert_eq!(percent_decode("/a%20b/%E2%9C%93"), "/a b/✓");
         assert_eq!(percent_decode("/50%"), "/50%");
-        assert_eq!(query_param("a=1&query=%7B%20x%20%7D&b", "query").as_deref(), Some("{ x }"));
+        assert_eq!(
+            query_param("a=1&query=%7B%20x%20%7D&b", "query").as_deref(),
+            Some("{ x }")
+        );
     }
 
     #[test]
@@ -348,16 +423,25 @@ mod tests {
     #[test]
     fn the_ui_listens_on_every_interface() {
         let l = bind(None).unwrap();
-        assert!(l.local_addr().unwrap().ip().is_unspecified(), "UI bound to {:?}", l.local_addr());
+        assert!(
+            l.local_addr().unwrap().ip().is_unspecified(),
+            "UI bound to {:?}",
+            l.local_addr()
+        );
     }
 
     #[test]
     fn a_port_held_on_one_loopback_is_busy() {
         for addr in ["::1", "127.0.0.1"] {
             // an OS-picked port, held on that address alone (skipped where the address doesn't exist)
-            let Ok(held) = TcpListener::bind((addr, 0)) else { continue };
+            let Ok(held) = TcpListener::bind((addr, 0)) else {
+                continue;
+            };
             let port = held.local_addr().unwrap().port();
-            assert!(!port_free(port), "port {port} held on {addr} counted as free");
+            assert!(
+                !port_free(port),
+                "port {port} held on {addr} counted as free"
+            );
         }
     }
 }

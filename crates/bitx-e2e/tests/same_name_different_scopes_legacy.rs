@@ -24,5 +24,9 @@ fn importing_objects_of_a_same_name_component_keeps_the_local_one_new() {
     b.bar_foo();
     b.bit("import other-scope/bar/foo --objects");
     let status = b.status();
-    assert_eq!(status["newComponents"].as_array().map_or(0, Vec::len), 1, "{status}");
+    assert_eq!(
+        status["newComponents"].as_array().map_or(0, Vec::len),
+        1,
+        "{status}"
+    );
 }

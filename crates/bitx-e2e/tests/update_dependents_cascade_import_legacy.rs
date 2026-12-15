@@ -59,8 +59,15 @@ fn b(h: &Helper, line: &str) -> String {
 
 /// The hash of the lane `dev` in the remote scope directory (index.json).
 fn remote_lane_hash(h: &Helper) -> String {
-    let idx: Value = serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap()).unwrap();
-    idx["lanes"].as_array().into_iter().flatten().find(|l| l["id"]["name"] == "dev").unwrap_or_else(|| panic!("no lane dev on the remote: {idx}"))["hash"]
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap())
+            .unwrap();
+    idx["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["id"]["name"] == "dev")
+        .unwrap_or_else(|| panic!("no lane dev on the remote: {idx}"))["hash"]
         .as_str()
         .unwrap()
         .to_string()
@@ -69,7 +76,11 @@ fn remote_lane_hash(h: &Helper) -> String {
 /// `catLane('dev', remotePath)`: the lane object as stored in the remote scope.
 fn remote_lane(h: &Helper) -> Value {
     let hash = remote_lane_hash(h);
-    serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {} --raw", h.root.join(R).display()))).unwrap()
+    serde_json::from_str(&h.bit(&format!(
+        "cat-object {hash} --scope {} --raw",
+        h.root.join(R).display()
+    )))
+    .unwrap()
 }
 
 /// `catLane('dev')`: the workspace's local lane object.
@@ -80,7 +91,11 @@ fn local_lane(h: &Helper) -> Value {
 /// zlib (RFC 1950) around stored deflate blocks: what bitx inflates when it reads an object.
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
-    let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(65535).collect() };
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(65535).collect()
+    };
     for (i, c) in chunks.iter().enumerate() {
         out.push(u8::from(i + 1 == chunks.len()));
         let len = c.len() as u16;
@@ -104,26 +119,54 @@ fn write_remote_lane(h: &Helper, lane: &Value) {
     let len = body.encode_utf16().count();
     let mut plain = format!("Lane {hash} {len}\0").into_bytes();
     plain.extend_from_slice(body.as_bytes());
-    fs::write(h.root.join(R).join("objects").join(&hash[..2]).join(&hash[2..]), zlib_stored(&plain)).unwrap();
+    fs::write(
+        h.root
+            .join(R)
+            .join("objects")
+            .join(&hash[..2])
+            .join(&hash[2..]),
+        zlib_stored(&plain),
+    )
+    .unwrap();
 }
 
 /// The `updateDependents` strings (`scope/name@hash`) of a lane object.
 fn uds(lane: &Value) -> Vec<String> {
-    lane["updateDependents"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+    lane["updateDependents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
 }
 
 /// The `updateDependents` entry of `name` (`scope/name@hash`).
 fn ud(lane: &Value, name: &str) -> Option<String> {
-    uds(lane).into_iter().find(|s| s.split('@').next().is_some_and(|id| id.ends_with(&format!("/{name}"))))
+    uds(lane).into_iter().find(|s| {
+        s.split('@')
+            .next()
+            .is_some_and(|id| id.ends_with(&format!("/{name}")))
+    })
 }
 
 fn ud_hash(lane: &Value, name: &str) -> String {
-    ud(lane, name).unwrap_or_else(|| panic!("{name} not in updateDependents: {lane}")).split('@').nth(1).unwrap().to_string()
+    ud(lane, name)
+        .unwrap_or_else(|| panic!("{name} not in updateDependents: {lane}"))
+        .split('@')
+        .nth(1)
+        .unwrap()
+        .to_string()
 }
 
 /// The head of `name` in `lane.components`.
 fn comp_head(lane: &Value, name: &str) -> Option<String> {
-    lane["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).and_then(|c| c["head"].as_str()).map(String::from)
+    lane["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .and_then(|c| c["head"].as_str())
+        .map(String::from)
 }
 
 /// The tail of the seed emulation: move `names` from the remote lane's `components` to its `updateDependents`
@@ -144,7 +187,10 @@ fn hide(h: &Helper, names: &[&str]) {
         }
     }
     for n in names {
-        assert!(ud(&json!({ "updateDependents": ud_list }), n).is_some(), "{n} was not on the remote lane's components: {lane}");
+        assert!(
+            ud(&json!({ "updateDependents": ud_list }), n).is_some(),
+            "{n} was not on the remote lane's components: {lane}"
+        );
     }
     lane["components"] = Value::Array(keep);
     lane["updateDependents"] = json!(ud_list);
@@ -154,12 +200,19 @@ fn hide(h: &Helper, names: &[&str]) {
 /// `getHead(id)` (the workspace's local scope).
 fn head(h: &Helper, name: &str) -> String {
     let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {R}/{name}"))).unwrap();
-    v["head"].as_str().unwrap_or_else(|| panic!("no head for {name}: {v}")).to_string()
+    v["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {name}: {v}"))
+        .to_string()
 }
 
 /// `catComponent('<id>@<hash>', remotePath)`: a Version object in the remote scope.
 fn remote_version(h: &Helper, hash: &str) -> Value {
-    serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {}", h.root.join(R).display()))).unwrap()
+    serde_json::from_str(&h.bit(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(R).display()
+    )))
+    .unwrap()
 }
 
 /// The emulated `snapFromScope(..., [comp], { lane: remote/dev, updateDependents: true, push: true })` for each of
@@ -172,7 +225,18 @@ fn snap_updates(h: &Helper, p: &Helper, names: &[&str]) {
         }
         // the producer's own lane still lists what it seeded before as components: the export brings them back to
         // the remote's components, so they're hidden again together with `n`
-        let mut hidden: Vec<String> = uds(&remote_lane(h)).iter().map(|s| s.split('@').next().unwrap().rsplit('/').next().unwrap().to_string()).collect();
+        let mut hidden: Vec<String> = uds(&remote_lane(h))
+            .iter()
+            .map(|s| {
+                s.split('@')
+                    .next()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
         hidden.push(n.to_string());
         b(p, &format!("snap {n} --unmodified -m snap-updates"));
         b(p, "export");
@@ -212,7 +276,6 @@ fn lane_workspace(h: &Helper, name: &str, imports: &[&str]) -> Helper {
     w
 }
 
-
 /// `removeUpdateDependents(remotePath, remote/dev)`: the origin lane object without `updateDependents`.
 fn remove_update_dependents(h: &Helper) {
     let mut lane = remote_lane(h);
@@ -246,7 +309,10 @@ fn scenario13() -> (Helper, Helper, String, String) {
     let (h, _p, _, comp2_initial) = base_state();
     let m = h.another_workspace("main-ws", R);
     b(&m, &format!("import {R}/* -x"));
-    m.write(&format!("{R}/comp2/index.js"), "module.exports = () => 'comp2-main-v2';");
+    m.write(
+        &format!("{R}/comp2/index.js"),
+        "module.exports = () => 'comp2-main-v2';",
+    );
     b(&m, "tag -m advance-main");
     b(&m, "export");
     let comp2_main = head(&m, "comp2");
@@ -269,12 +335,20 @@ fn scenario13_lane_merge_main_refreshes_update_dependents() {
     let comp2 = ud_hash(&lane, "comp2");
     assert_ne!(comp2, comp2_initial, "{lane}");
     let cascaded = remote_version(&h, &comp2);
-    let parents: Vec<String> = cascaded["parents"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+    let parents: Vec<String> = cascaded["parents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
     assert!(parents.contains(&comp2_main), "{parents:?}");
     assert_eq!(parents.len(), 2, "{parents:?}");
     let main_v = remote_version(&h, &comp2_main);
     assert_eq!(cascaded["files"][0]["file"], main_v["files"][0]["file"]);
-    assert!(comp_head(&lane, "comp2").is_none(), "comp2 must not leak into lane.components: {lane}");
+    assert!(
+        comp_head(&lane, "comp2").is_none(),
+        "comp2 must not leak into lane.components: {lane}"
+    );
 }
 
 // ---------------------------------------------------------------- scenario 16
@@ -320,10 +394,25 @@ fn lane_updates_undo_removes_the_cascade_remotely_and_locally() {
     let w = lane_workspace(&h, "ws2", &[]);
     assert_eq!(uds(&local_lane(&w)).len(), 1);
     let out = w.json("lane updates --undo");
-    assert_eq!(out["removed"], json!([format!("{R}/comp2@{comp2}")]), "{out}");
-    assert_eq!((out["remoteChanged"].as_bool(), out["localChanged"].as_bool(), out["remoteSkipped"].as_bool()), (Some(true), Some(true), Some(false)), "{out}");
+    assert_eq!(
+        out["removed"],
+        json!([format!("{R}/comp2@{comp2}")]),
+        "{out}"
+    );
+    assert_eq!(
+        (
+            out["remoteChanged"].as_bool(),
+            out["localChanged"].as_bool(),
+            out["remoteSkipped"].as_bool()
+        ),
+        (Some(true), Some(true), Some(false)),
+        "{out}"
+    );
     let remote = remote_lane(&h);
-    assert!(uds(&remote).is_empty() && remote.get("updateDependents").is_none(), "{remote}");
+    assert!(
+        uds(&remote).is_empty() && remote.get("updateDependents").is_none(),
+        "{remote}"
+    );
     assert!(uds(&local_lane(&w)).is_empty());
     let again = w.json("lane updates --undo");
     assert_eq!(again["removed"], json!([]), "{again}");
@@ -339,12 +428,19 @@ fn scenario18() -> (Helper, String) {
     let w = lane_workspace(&h, "ws2", &["comp3"]);
     remove_update_dependents(&h);
     assert!(uds(&remote_lane(&h)).is_empty());
-    w.write(&format!("{R}/comp3/index.js"), "module.exports = () => 'comp3-v2';");
+    w.write(
+        &format!("{R}/comp3/index.js"),
+        "module.exports = () => 'comp3-v2';",
+    );
     b(&w, "snap");
     let comp3 = comp_head(&local_lane(&w), "comp3").unwrap();
     let local = local_lane(&w);
     assert_eq!(uds(&local).len(), 1, "{local}");
-    assert_ne!(ud_hash(&local, "comp2"), comp2_initial, "the local snap should have cascaded comp2: {local}");
+    assert_ne!(
+        ud_hash(&local, "comp2"),
+        comp2_initial,
+        "the local snap should have cascaded comp2: {local}"
+    );
     b(&w, "export");
     (h, comp3)
 }
@@ -403,7 +499,12 @@ fn scenario19_status_runs_cleanly() {
     let (_h, w, ..) = scenario19();
     let s = w.status();
     assert!(s.is_object(), "{s}");
-    assert!(s["invalidComponents"].as_array().map_or(true, |a| a.is_empty()), "{s}");
+    assert!(
+        s["invalidComponents"]
+            .as_array()
+            .map_or(true, |a| a.is_empty()),
+        "{s}"
+    );
 }
 
 /// … scenario 19 › bit list reports comp2 with a resolvable version
@@ -411,7 +512,13 @@ fn scenario19_status_runs_cleanly() {
 fn scenario19_list_reports_comp2() {
     let (_h, w, ..) = scenario19();
     let list = w.json("list");
-    assert!(list.as_array().into_iter().flatten().any(|c| c["id"].as_str().is_some_and(|id| id.contains("/comp2"))), "{list}");
+    assert!(
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["id"].as_str().is_some_and(|id| id.contains("/comp2"))),
+        "{list}"
+    );
 }
 
 /// … scenario 19 › the lane`s visible components list still has comp3 only (no leak from the import)
@@ -428,7 +535,11 @@ fn scenario19_lane_components_still_comp3_only() {
 fn scenario19_noop_export_leaves_the_remote_lane_untouched() {
     let (h, w, comp3, comp2_initial, _) = scenario19();
     let r = w.run("export");
-    assert!(r.ok || r.out.to_lowercase().contains("nothing to export"), "{}", r.out);
+    assert!(
+        r.ok || r.out.to_lowercase().contains("nothing to export"),
+        "{}",
+        r.out
+    );
     settle(&w);
     let lane = remote_lane(&h);
     assert_eq!(uds(&lane).len(), 1, "{lane}");
@@ -440,7 +551,10 @@ fn scenario19_noop_export_leaves_the_remote_lane_untouched() {
 /// scenario 19, then the imported comp2 edited, snapped and exported. Returns (case, comp2 initial, comp2 on main).
 fn scenario19_promoted() -> (Helper, String, String) {
     let (h, w, _, comp2_initial, comp2_main) = scenario19();
-    w.write(&format!("{R}/comp2/index.js"), "module.exports = () => 'comp2-v2';");
+    w.write(
+        &format!("{R}/comp2/index.js"),
+        "module.exports = () => 'comp2-v2';",
+    );
     b(&w, "snap");
     b(&w, "export");
     (h, comp2_initial, comp2_main)
@@ -453,11 +567,16 @@ fn scenario19_promoted() -> (Helper, String, String) {
 fn scenario19_snap_promotes_comp2_cleanly() {
     let (h, comp2_initial, comp2_main) = scenario19_promoted();
     let lane = remote_lane(&h);
-    let comp2 = comp_head(&lane, "comp2").unwrap_or_else(|| panic!("comp2 should be in lane.components: {lane}"));
+    let comp2 = comp_head(&lane, "comp2")
+        .unwrap_or_else(|| panic!("comp2 should be in lane.components: {lane}"));
     assert!(ud(&lane, "comp2").is_none(), "{lane}");
     let v = remote_version(&h, &comp2);
     assert_eq!(v["parents"], json!([comp2_main]));
-    assert!(!v["parents"].as_array().unwrap().iter().any(|p| p == comp2_initial.as_str()));
+    assert!(!v["parents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == comp2_initial.as_str()));
 }
 
 /// … scenario 19 › after editing and snapping the imported comp2 › a fresh workspace then imports the exported lane ›
@@ -485,7 +604,12 @@ fn scenario20() -> (Helper, Helper, Helper, String) {
     wire(&h, ANOTHER, R);
     wire(&h, R, ANOTHER);
     h.write("comp1/index.js", &format!("const comp2 = require('@{ANOTHER}/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();"));
-    h.write("comp2/index.js", &format!("const comp3 = require('@{R}/comp3');\nmodule.exports = () => 'comp2 and ' + comp3();"));
+    h.write(
+        "comp2/index.js",
+        &format!(
+            "const comp3 = require('@{R}/comp3');\nmodule.exports = () => 'comp2 and ' + comp3();"
+        ),
+    );
     h.write("comp3/index.js", "module.exports = () => 'comp3';");
     b(&h, "add comp1");
     b(&h, &format!("add comp2 --scope {ANOTHER}"));
@@ -523,7 +647,10 @@ fn scenario20_cross_scope_update_dependent_stays_hidden() {
 fn scenario20_cascade_snap_is_fetched_into_the_local_scope() {
     let (_h, _p, w, entry) = scenario20();
     let hash = entry.split('@').nth(1).unwrap();
-    assert!(w.run(&format!("cat-object {hash}")).ok, "{hash} not in the local scope");
+    assert!(
+        w.run(&format!("cat-object {hash}")).ok,
+        "{hash} not in the local scope"
+    );
 }
 
 /// scenario 20, then the cascade re-run (a new comp2 snap pushed to the lane's scope). Returns (case, fresh
@@ -543,7 +670,15 @@ fn scenario20_rerun_replaces_the_cascade_snap() {
     assert!(after.contains(&format!("{ANOTHER}/comp2")), "{after}");
     assert_ne!(after, before);
     let v = remote_version(&h, after.split('@').nth(1).unwrap());
-    assert!(v["parents"].as_array().unwrap().iter().any(|p| p == before.split('@').nth(1).unwrap()), "{}", v["parents"]);
+    assert!(
+        v["parents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == before.split('@').nth(1).unwrap()),
+        "{}",
+        v["parents"]
+    );
 }
 
 /// … scenario 20 › re-running the cascade from a fresh bare scope › then running `bit import` without ids in the
@@ -553,7 +688,10 @@ fn scenario20_import_without_ids_fetches_the_new_cascade_snap() {
     let (_h, w, _, after) = scenario20_rerun();
     b(&w, "import");
     let hash = after.split('@').nth(1).unwrap();
-    assert!(w.run(&format!("cat-object {hash}")).ok, "{hash} not in the local scope");
+    assert!(
+        w.run(&format!("cat-object {hash}")).ok,
+        "{hash} not in the local scope"
+    );
 }
 
 /// … scenario 20 › re-running the cascade from a fresh bare scope › then merging the lane into main from a fresh
@@ -567,4 +705,3 @@ fn scenario20_merging_the_lane_into_main_merges_the_hidden_entry() {
     let v: Value = serde_json::from_str(&m.bit(&format!("cat-component {ANOTHER}/comp2"))).unwrap();
     assert_eq!(v["head"].as_str(), after.split('@').nth(1));
 }
-

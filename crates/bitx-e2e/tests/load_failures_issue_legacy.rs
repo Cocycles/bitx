@@ -105,7 +105,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn add_ext_to_workspace(h: &Helper, ext: &str, config: Value) {
@@ -129,16 +132,30 @@ fn config() -> Value {
 }
 
 fn has_new_components(h: &Helper) -> bool {
-    h.status()["newComponents"].as_array().is_some_and(|a| !a.is_empty())
+    h.status()["newComponents"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
 }
 
 fn setup() -> (Helper, Value) {
     let h = Helper::new();
     copy_fixture(&h, "non-requireable-aspect");
     h.bit("add non-requireable-aspect");
-    add_ext_to_variant(&h, "non-requireable-aspect", "teambit.harmony/aspect", json!({}), false);
+    add_ext_to_variant(
+        &h,
+        "non-requireable-aspect",
+        "teambit.harmony/aspect",
+        json!({}),
+        false,
+    );
     h.populate(1);
-    add_ext_to_variant(&h, "comp1", "my-scope/non-requireable-aspect", json!({}), false);
+    add_ext_to_variant(
+        &h,
+        "comp1",
+        "my-scope/non-requireable-aspect",
+        json!({}),
+        false,
+    );
     h.bit("install");
     h.bit("compile");
     let status = h.status();
@@ -146,9 +163,18 @@ fn setup() -> (Helper, Value) {
 }
 
 fn issues_of(status: &Value, needle: &str) -> Option<Vec<String>> {
-    status["componentsWithIssues"].as_array()?.iter().find(|c| c["id"].as_str().is_some_and(|i| i.contains(needle))).map(|c| {
-        c["issues"].as_array().into_iter().flatten().filter_map(|i| i["type"].as_str().map(String::from)).collect()
-    })
+    status["componentsWithIssues"]
+        .as_array()?
+        .iter()
+        .find(|c| c["id"].as_str().is_some_and(|i| i.contains(needle)))
+        .map(|c| {
+            c["issues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["type"].as_str().map(String::from))
+                .collect()
+        })
 }
 
 #[test]
@@ -161,7 +187,8 @@ fn status_completes_without_throwing() {
 #[ignore = "bitx missing: workspace aspects aren't loaded, so a failing one gets no LoadFailures issue"]
 fn the_failing_aspect_has_a_load_failures_issue() {
     let (_h, status) = setup();
-    let issues = issues_of(&status, "non-requireable-aspect").expect("the failing aspect should be listed with issues");
+    let issues = issues_of(&status, "non-requireable-aspect")
+        .expect("the failing aspect should be listed with issues");
     assert!(issues.contains(&"LoadFailures".to_string()), "{status}");
 }
 
@@ -176,8 +203,15 @@ fn components_using_the_failing_aspect_do_not_carry_the_issue() {
 #[ignore = "bitx missing: workspace aspects aren't loaded, so no workspace issue aggregates a failing one"]
 fn a_single_workspace_issue_aggregates_the_affected_components() {
     let (_h, status) = setup();
-    let issues = status["workspaceIssues"].as_array().cloned().unwrap_or_default();
-    let agg = issues.iter().filter_map(|i| i.as_str()).find(|i| i.contains("non-requireable-aspect")).expect("a workspace issue naming the failing aspect");
+    let issues = status["workspaceIssues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let agg = issues
+        .iter()
+        .filter_map(|i| i.as_str())
+        .find(|i| i.contains("non-requireable-aspect"))
+        .expect("a workspace issue naming the failing aspect");
     assert!(agg.contains("error by purpose"), "{agg}");
     assert!(agg.contains("affects 1 component"), "{agg}");
 }
@@ -186,5 +220,10 @@ fn a_single_workspace_issue_aggregates_the_affected_components() {
 fn the_load_failures_issue_does_not_block_tagging() {
     let (h, _status) = setup();
     h.bit("tag");
-    assert_eq!(h.json("cat-component my-scope/comp1")["versions"].as_object().map(|v| v.contains_key("0.0.1")), Some(true));
+    assert_eq!(
+        h.json("cat-component my-scope/comp1")["versions"]
+            .as_object()
+            .map(|v| v.contains_key("0.0.1")),
+        Some(true)
+    );
 }

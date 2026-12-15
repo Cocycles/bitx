@@ -79,7 +79,11 @@ fn directives(src: &str) -> Vec<Directive> {
                 block = None;
                 continue;
             }
-            out.push(Directive { verb: verb.clone(), args: fs, comment });
+            out.push(Directive {
+                verb: verb.clone(),
+                args: fs,
+                comment,
+            });
             continue;
         }
         let verb = fs[0].1.clone();
@@ -92,7 +96,11 @@ fn directives(src: &str) -> Vec<Directive> {
             block = Some(verb);
             continue;
         }
-        out.push(Directive { verb, args: fs[1..].to_vec(), comment });
+        out.push(Directive {
+            verb,
+            args: fs[1..].to_vec(),
+            comment,
+        });
     }
     out
 }
@@ -118,7 +126,12 @@ pub struct Replace {
 impl Replace {
     /// The replacement is a directory on disk.
     pub fn local(&self) -> bool {
-        self.to_version.is_none() && (self.to.starts_with("./") || self.to.starts_with("../") || self.to == "." || self.to == ".." || Path::new(&self.to).is_absolute())
+        self.to_version.is_none()
+            && (self.to.starts_with("./")
+                || self.to.starts_with("../")
+                || self.to == "."
+                || self.to == ".."
+                || Path::new(&self.to).is_absolute())
     }
 }
 
@@ -137,7 +150,11 @@ fn replace_of(args: &[(usize, String)]) -> Option<Replace> {
     let arrow = args.iter().position(|(_, a)| a == "=>")?;
     let from = args.first()?.1.clone();
     let to = args.get(arrow + 1)?.1.clone();
-    Some(Replace { from, to, to_version: args.get(arrow + 2).map(|(_, v)| v.clone()) })
+    Some(Replace {
+        from,
+        to,
+        to_version: args.get(arrow + 2).map(|(_, v)| v.clone()),
+    })
 }
 
 /// `// bit.name = finance/money` (or `bit.name: …`, `bit.name …`) comment lines.
@@ -146,22 +163,38 @@ fn bit_comments(src: &str) -> Vec<(String, String)> {
         .filter_map(|l| l.trim().strip_prefix("//"))
         .filter_map(|c| c.trim().strip_prefix("bit."))
         .filter_map(|rest| {
-            let key: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-            let value = rest[key.len()..].trim_start().trim_start_matches(['=', ':']).trim().trim_matches(['"', '\'']).to_string();
+            let key: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            let value = rest[key.len()..]
+                .trim_start()
+                .trim_start_matches(['=', ':'])
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_string();
             (!key.is_empty()).then_some((key, value))
         })
         .collect()
 }
 
 pub fn parse_go_mod(src: &str) -> GoMod {
-    let mut m = GoMod { bit: bit_comments(src), ..Default::default() };
+    let mut m = GoMod {
+        bit: bit_comments(src),
+        ..Default::default()
+    };
     for d in directives(src) {
         match d.verb.as_str() {
             "module" => m.module = d.args.first().map(|(_, a)| a.clone()),
             "go" => m.go = d.args.first().map(|(_, a)| a.clone()),
             "require" => {
                 if let (Some((_, path)), Some((at, version))) = (d.args.first(), d.args.get(1)) {
-                    m.requires.push(Require { path: path.clone(), version: version.clone(), span: (*at, at + version.len()), indirect: d.comment.split(';').any(|c| c.trim() == "indirect") });
+                    m.requires.push(Require {
+                        path: path.clone(),
+                        version: version.clone(),
+                        span: (*at, at + version.len()),
+                        indirect: d.comment.split(';').any(|c| c.trim() == "indirect"),
+                    });
                 }
             }
             "replace" => m.replaces.extend(replace_of(&d.args)),
@@ -172,7 +205,9 @@ pub fn parse_go_mod(src: &str) -> GoMod {
 }
 
 pub fn read_go_mod(dir: &Path) -> Option<GoMod> {
-    Some(parse_go_mod(&std::fs::read_to_string(dir.join(GO_MOD)).ok()?))
+    Some(parse_go_mod(
+        &std::fs::read_to_string(dir.join(GO_MOD)).ok()?,
+    ))
 }
 
 /// A go.work: its `go` version, the module directories it `use`s (as written), its replaces.
@@ -197,7 +232,9 @@ pub fn parse_go_work(src: &str) -> GoWork {
 }
 
 pub fn read_go_work(root: &Path) -> Option<GoWork> {
-    Some(parse_go_work(&std::fs::read_to_string(root.join(GO_WORK)).ok()?))
+    Some(parse_go_work(
+        &std::fs::read_to_string(root.join(GO_WORK)).ok()?,
+    ))
 }
 
 // ---- modules ---------------------------------------------------------------------------------------------------
@@ -210,14 +247,23 @@ pub fn is_module(dir: &Path) -> bool {
 /// A directory the go command never looks in for a module's packages: `vendor`, `testdata`, and those starting with
 /// `.` or `_`.
 pub fn ignored_dir(name: &str) -> bool {
-    name == "vendor" || name == "testdata" || name.starts_with('.') || name.starts_with('_') || name == "node_modules"
+    name == "vendor"
+        || name == "testdata"
+        || name.starts_with('.')
+        || name.starts_with('_')
+        || name == "node_modules"
 }
 
 /// The modules the workspace declares (workspace-relative directories): its go.work's `use`s; without one, the
 /// root's own module and every module nested in the repository (each with its own go.mod).
 pub fn declared_modules(root: &Path) -> Vec<String> {
     if let Some(w) = read_go_work(root) {
-        let mut out: Vec<String> = w.uses.iter().map(|u| crate::core_envs::normalize(u)).filter(|d| !d.starts_with("..") && is_module(&root.join(d))).collect();
+        let mut out: Vec<String> = w
+            .uses
+            .iter()
+            .map(|u| crate::core_envs::normalize(u))
+            .filter(|d| !d.starts_with("..") && is_module(&root.join(d)))
+            .collect();
         out.sort();
         out.dedup();
         return out;
@@ -234,11 +280,23 @@ pub fn declared_modules(root: &Path) -> Vec<String> {
 pub fn nested_modules(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = ignore::WalkBuilder::new(root)
         .hidden(true)
-        .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && ignored_dir(&e.file_name().to_string_lossy())))
+        .filter_entry(|e| {
+            !(e.depth() > 0
+                && e.file_type().is_some_and(|t| t.is_dir())
+                && ignored_dir(&e.file_name().to_string_lossy()))
+        })
         .build()
         .flatten()
-        .filter(|e| e.depth() > 1 && e.file_name() == GO_MOD && e.file_type().is_some_and(|t| t.is_file()))
-        .filter_map(|e| e.path().parent()?.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/")))
+        .filter(|e| {
+            e.depth() > 1 && e.file_name() == GO_MOD && e.file_type().is_some_and(|t| t.is_file())
+        })
+        .filter_map(|e| {
+            e.path()
+                .parent()?
+                .strip_prefix(root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        })
         .collect();
     out.sort();
     out
@@ -247,7 +305,14 @@ pub fn nested_modules(root: &Path) -> Vec<String> {
 /// A module path without its major-version suffix: `example.com/money/v2` → `example.com/money`.
 pub fn without_major(path: &str) -> &str {
     match path.rsplit_once('/') {
-        Some((base, last)) if last.len() > 1 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit()) && last[1..].parse::<u64>().is_ok_and(|n| n >= 2) => base,
+        Some((base, last))
+            if last.len() > 1
+                && last.starts_with('v')
+                && last[1..].chars().all(|c| c.is_ascii_digit())
+                && last[1..].parse::<u64>().is_ok_and(|n| n >= 2) =>
+        {
+            base
+        }
         _ => path,
     }
 }
@@ -255,7 +320,9 @@ pub fn without_major(path: &str) -> &str {
 /// The major version a module path declares: 2 for `…/v2`, else None (v0 or v1).
 pub fn path_major(path: &str) -> Option<u64> {
     let stripped = without_major(path);
-    (stripped != path).then(|| path[stripped.len() + 2..].parse().ok()).flatten()
+    (stripped != path)
+        .then(|| path[stripped.len() + 2..].parse().ok())
+        .flatten()
 }
 
 /// The module's name for its id: its module path after the root module's (`github.com/acme/shop/libs/money` →
@@ -273,7 +340,12 @@ pub fn module_name(root: &Path, module: &str) -> String {
 
 /// Bit's settings for a module (`bit.name`, `bit.scope`, `bit.kind`, `bit.test`): its go.mod's comments.
 pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
-    read_go_mod(dir)?.bit.into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
+    read_go_mod(dir)?
+        .bit
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
 }
 
 /// The module's Go files (relative to it, with their content) outside the directories the go command ignores and the
@@ -281,13 +353,26 @@ pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
 pub fn go_files(dir: &Path, with_tests: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = ignore::WalkBuilder::new(dir)
         .hidden(true)
-        .filter_entry(|e| !(e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) && (ignored_dir(&e.file_name().to_string_lossy()) || e.path().join(GO_MOD).is_file())))
+        .filter_entry(|e| {
+            !(e.depth() > 0
+                && e.file_type().is_some_and(|t| t.is_dir())
+                && (ignored_dir(&e.file_name().to_string_lossy())
+                    || e.path().join(GO_MOD).is_file()))
+        })
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "go"))
+        .filter(|e| {
+            e.file_type().is_some_and(|t| t.is_file())
+                && e.path().extension().is_some_and(|x| x == "go")
+        })
         .filter(|e| with_tests || !e.file_name().to_string_lossy().ends_with("_test.go"))
         .filter_map(|e| {
-            let rel = e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+            let rel = e
+                .path()
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
             Some((rel, std::fs::read_to_string(e.path()).ok()?))
         })
         .collect();
@@ -300,9 +385,21 @@ pub fn go_files(dir: &Path, with_tests: bool) -> Vec<(String, String)> {
 pub fn main_file(dir: &Path) -> String {
     let files = go_files(dir, false);
     let module = read_go_mod(dir).and_then(|m| m.module).unwrap_or_default();
-    let leaf = without_major(&module).rsplit('/').next().unwrap_or("").to_string();
-    let root_files: Vec<&String> = files.iter().map(|(r, _)| r).filter(|r| !r.contains('/')).collect();
-    for preferred in [format!("{leaf}.go"), "doc.go".to_string(), "main.go".to_string()] {
+    let leaf = without_major(&module)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let root_files: Vec<&String> = files
+        .iter()
+        .map(|(r, _)| r)
+        .filter(|r| !r.contains('/'))
+        .collect();
+    for preferred in [
+        format!("{leaf}.go"),
+        "doc.go".to_string(),
+        "main.go".to_string(),
+    ] {
         if let Some(f) = root_files.iter().find(|f| ***f == preferred) {
             return (*f).clone();
         }
@@ -310,7 +407,12 @@ pub fn main_file(dir: &Path) -> String {
     if let Some(f) = root_files.first() {
         return (*f).clone();
     }
-    files.iter().map(|(r, _)| r).min_by_key(|r| (r.matches('/').count(), (*r).clone())).cloned().unwrap_or_else(|| GO_MOD.into())
+    files
+        .iter()
+        .map(|(r, _)| r)
+        .min_by_key(|r| (r.matches('/').count(), (*r).clone()))
+        .cloned()
+        .unwrap_or_else(|| GO_MOD.into())
 }
 
 /// Go source without its comments (strings, raw strings and runes kept).
@@ -377,7 +479,14 @@ pub fn strip_comments(src: &str) -> String {
 
 /// The package a Go file declares (`package money`).
 pub fn package_clause(src: &str) -> Option<String> {
-    strip_comments(src).lines().map(str::trim).find_map(|l| l.strip_prefix("package ").map(|p| p.trim().trim_end_matches(';').to_string())).filter(|p| !p.is_empty())
+    strip_comments(src)
+        .lines()
+        .map(str::trim)
+        .find_map(|l| {
+            l.strip_prefix("package ")
+                .map(|p| p.trim().trim_end_matches(';').to_string())
+        })
+        .filter(|p| !p.is_empty())
 }
 
 /// The import paths a Go file imports: `import "fmt"`, `import m "example.com/money"`, `import ( … )` blocks.
@@ -394,10 +503,15 @@ pub fn imported_paths(src: &str) -> Vec<String> {
             out.extend(line.split(';').filter_map(last_quoted));
             continue;
         }
-        if ["func ", "func(", "type ", "var ", "const "].iter().any(|k| line.starts_with(k)) {
+        if ["func ", "func(", "type ", "var ", "const "]
+            .iter()
+            .any(|k| line.starts_with(k))
+        {
             break;
         }
-        let Some(rest) = line.strip_prefix("import") else { continue };
+        let Some(rest) = line.strip_prefix("import") else {
+            continue;
+        };
         let rest = rest.trim_start();
         if let Some(after) = rest.strip_prefix('(') {
             in_block = true;
@@ -408,7 +522,10 @@ pub fn imported_paths(src: &str) -> Vec<String> {
             } else {
                 out.extend(after.split(';').filter_map(last_quoted));
             }
-        } else if rest.len() < line.len() - "import".len() || rest.starts_with('"') || rest.starts_with('`') {
+        } else if rest.len() < line.len() - "import".len()
+            || rest.starts_with('"')
+            || rest.starts_with('`')
+        {
             out.extend(last_quoted(rest));
         }
     }
@@ -432,7 +549,9 @@ pub fn packages(dir: &Path) -> Vec<String> {
 
 /// [`packages`] of the module's non-test files, already read.
 pub fn packages_in(dir: &Path, files: &[(String, String)]) -> Vec<String> {
-    let Some(module) = read_go_mod(dir).and_then(|m| m.module) else { return Vec::new() };
+    let Some(module) = read_go_mod(dir).and_then(|m| m.module) else {
+        return Vec::new();
+    };
     let mut out: Vec<String> = files
         .iter()
         .filter(|(_, src)| package_clause(src).is_some_and(|p| p != "main"))
@@ -453,13 +572,30 @@ pub fn has_main(dir: &Path) -> Option<String> {
 
 /// The directory of the first main package among a module's non-test files (`.` at its root).
 fn main_dir(files: &[(String, String)]) -> Option<String> {
-    files.iter().find(|(_, src)| package_clause(src).as_deref() == Some("main")).map(|(rel, _)| rel.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_else(|| ".".into()))
+    files
+        .iter()
+        .find(|(_, src)| package_clause(src).as_deref() == Some("main"))
+        .map(|(rel, _)| {
+            rel.rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_else(|| ".".into())
+        })
 }
 
 /// The server frameworks that make a module with a main package a service.
 pub const GO_SERVERS: &[&str] = &[
-    "github.com/gin-gonic/gin", "github.com/labstack/echo", "github.com/gofiber/fiber", "github.com/go-chi/chi", "github.com/gorilla/mux", "google.golang.org/grpc", "connectrpc.com/connect",
-    "github.com/grpc-ecosystem/grpc-gateway", "github.com/julienschmidt/httprouter", "github.com/valyala/fasthttp", "github.com/beego/beego", "github.com/go-kratos/kratos",
+    "github.com/gin-gonic/gin",
+    "github.com/labstack/echo",
+    "github.com/gofiber/fiber",
+    "github.com/go-chi/chi",
+    "github.com/gorilla/mux",
+    "google.golang.org/grpc",
+    "connectrpc.com/connect",
+    "github.com/grpc-ecosystem/grpc-gateway",
+    "github.com/julienschmidt/httprouter",
+    "github.com/valyala/fasthttp",
+    "github.com/beego/beego",
+    "github.com/go-kratos/kratos",
 ];
 
 /// What makes the module a service or an app, if anything: (`service` | `app`, why). A server needs a main package
@@ -472,14 +608,34 @@ pub fn kind_signal(dir: &Path) -> Option<(&'static str, String)> {
 pub fn kind_signal_in(dir: &Path, files: &[(String, String)]) -> Option<(&'static str, String)> {
     let main = main_dir(files)?;
     let m = read_go_mod(dir).unwrap_or_default();
-    if let Some(r) = m.requires.iter().filter(|r| !r.indirect).find(|r| GO_SERVERS.iter().any(|s| without_major(&r.path) == *s || r.path.starts_with(&format!("{s}/")))) {
-        return Some((crate::units::SERVICE, format!("a main package, depends on {}", r.path)));
+    if let Some(r) = m.requires.iter().filter(|r| !r.indirect).find(|r| {
+        GO_SERVERS
+            .iter()
+            .any(|s| without_major(&r.path) == *s || r.path.starts_with(&format!("{s}/")))
+    }) {
+        return Some((
+            crate::units::SERVICE,
+            format!("a main package, depends on {}", r.path),
+        ));
     }
-    let serves = files.iter().any(|(_, src)| package_clause(src).as_deref() == Some("main") && (src.contains("ListenAndServe") || src.contains(".Serve(")));
+    let serves = files.iter().any(|(_, src)| {
+        package_clause(src).as_deref() == Some("main")
+            && (src.contains("ListenAndServe") || src.contains(".Serve("))
+    });
     if serves {
-        return Some((crate::units::SERVICE, "a main package serving HTTP (ListenAndServe)".into()));
+        return Some((
+            crate::units::SERVICE,
+            "a main package serving HTTP (ListenAndServe)".into(),
+        ));
     }
-    Some((crate::units::APP, if main == "." { "a main package".to_string() } else { format!("a main package ({main})") }))
+    Some((
+        crate::units::APP,
+        if main == "." {
+            "a main package".to_string()
+        } else {
+            format!("a main package ({main})")
+        },
+    ))
 }
 
 // ---- versions --------------------------------------------------------------------------------------------------
@@ -489,16 +645,45 @@ fn repo_tags(dir: &Path) -> Option<(PathBuf, std::sync::Arc<Vec<String>>)> {
     type Cache = HashMap<PathBuf, (PathBuf, std::sync::Arc<Vec<String>>)>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
     let key = crate::platform::Canonical::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+    if let Some(v) = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&key)
+    {
         return Some(v.clone());
     }
-    let top = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+    let top = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     let top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
     let top = crate::platform::Canonical::canonical(top.as_path()).unwrap_or(top);
-    let tags = Command::new("git").arg("-C").arg(&top).args(["tag", "--list"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-    let tags: Vec<String> = String::from_utf8_lossy(&tags.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let tags = Command::new("git")
+        .arg("-C")
+        .arg(&top)
+        .args(["tag", "--list"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let tags: Vec<String> = String::from_utf8_lossy(&tags.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
     let v = (top, std::sync::Arc::new(tags));
-    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, v.clone());
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(key, v.clone());
     Some(v)
 }
 
@@ -507,8 +692,16 @@ fn repo_tags(dir: &Path) -> Option<(PathBuf, std::sync::Arc<Vec<String>>)> {
 pub fn tag_prefix(dir: &Path) -> Option<String> {
     let (top, _) = repo_tags(dir)?;
     let abs = crate::platform::Canonical::canonical(dir).ok()?;
-    let rel = abs.strip_prefix(&top).ok()?.to_string_lossy().replace('\\', "/");
-    Some(if rel.is_empty() { String::new() } else { format!("{rel}/") })
+    let rel = abs
+        .strip_prefix(&top)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Some(if rel.is_empty() {
+        String::new()
+    } else {
+        format!("{rel}/")
+    })
 }
 
 /// The newest release among `tags` for a module whose tags start with `prefix` (`libs/money/v1.2.0`): the highest
@@ -524,7 +717,11 @@ pub fn latest_tag(tags: &[String], prefix: &str, major: Option<u64>) -> Option<S
             None => v.major < 2,
         })
         .collect();
-    let best = versions.iter().filter(|v| v.pre.is_empty()).max().or_else(|| versions.iter().max())?;
+    let best = versions
+        .iter()
+        .filter(|v| v.pre.is_empty())
+        .max()
+        .or_else(|| versions.iter().max())?;
     Some(best.to_string())
 }
 
@@ -540,8 +737,17 @@ pub fn go_version() -> Option<String> {
     static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     V.get_or_init(|| {
         let go = crate::platform::which("go")?;
-        let out = Command::new(go).args(["env", "GOVERSION"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-        let v = String::from_utf8_lossy(&out.stdout).trim().trim_start_matches("go").to_string();
+        let out = Command::new(go)
+            .args(["env", "GOVERSION"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let v = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_start_matches("go")
+            .to_string();
         (!v.is_empty()).then_some(v)
     })
     .clone()
@@ -549,13 +755,23 @@ pub fn go_version() -> Option<String> {
 
 /// `1.22.4` > `1.22` > `1.9`: Go versions compared by their numbers.
 fn go_version_key(v: &str) -> Vec<u64> {
-    v.trim_start_matches("go").split(['.', '-', 'r']).map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect()
+    v.trim_start_matches("go")
+        .split(['.', '-', 'r'])
+        .map(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect()
 }
 
 // ---- the go command --------------------------------------------------------------------------------------------
 
 fn go(dir: &Path) -> Result<Command> {
-    let program = crate::platform::which("go").context("go isn't installed (install Go from https://go.dev/dl)")?;
+    let program = crate::platform::which("go")
+        .context("go isn't installed (install Go from https://go.dev/dl)")?;
     let mut cmd = Command::new(program);
     cmd.current_dir(dir).stdin(Stdio::null());
     Ok(cmd)
@@ -566,7 +782,12 @@ fn install_fingerprint(root: &Path, dirs: &[String]) -> String {
     let mut dirs = dirs.to_vec();
     dirs.sort();
     let mut buf = String::from("v1\n");
-    let files = [root.join(GO_WORK), root.join("go.work.sum")].into_iter().chain(dirs.iter().flat_map(|d| [root.join(d).join(GO_MOD), root.join(d).join("go.sum")]));
+    let files = [root.join(GO_WORK), root.join("go.work.sum")]
+        .into_iter()
+        .chain(
+            dirs.iter()
+                .flat_map(|d| [root.join(d).join(GO_MOD), root.join(d).join("go.sum")]),
+        );
     for f in files {
         if let Ok(s) = std::fs::read_to_string(&f) {
             buf.push_str(&f.to_string_lossy());
@@ -588,7 +809,12 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     }
     let mut ok = true;
     for d in dirs {
-        ok &= go(&root.join(d))?.args(["list", "-deps", "-test", "./..."]).stdout(Stdio::null()).status().context("running go list")?.success();
+        ok &= go(&root.join(d))?
+            .args(["list", "-deps", "-test", "./..."])
+            .stdout(Stdio::null())
+            .status()
+            .context("running go list")?
+            .success();
     }
     if !ok {
         return Ok(Installed::Failed);
@@ -603,14 +829,19 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
 /// Run, its output on the terminal (stderr: bitx's stdout stays its own): whether it succeeded.
 fn run_shown(cmd: &mut Command, what: &str) -> Result<bool> {
     let out = cmd.output().with_context(|| format!("running {what}"))?;
-    eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    eprint!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(out.status.success())
 }
 
 /// Compile each module's packages (`go build ./...` in it): the modules that failed. A command's binary goes to a
 /// directory of its own, thrown away (`go build` of a single main package writes it into the module otherwise).
 pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
-    let scratch = std::env::temp_dir().join(format!("bitx-go-build-{}", uuid::Uuid::new_v4().simple()));
+    let scratch =
+        std::env::temp_dir().join(format!("bitx-go-build-{}", uuid::Uuid::new_v4().simple()));
     let mut failed = Vec::new();
     for d in dirs {
         let mut cmd = go(&root.join(d))?;
@@ -639,7 +870,9 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
     for d in dirs {
         let mut cmd = go(&root.join(d))?;
         cmd.args(["test", "./..."]);
-        ok &= crate::test_runner::exec(&mut cmd).context("running go test")?.success();
+        ok &= crate::test_runner::exec(&mut cmd)
+            .context("running go test")?
+            .success();
     }
     Ok(ok)
 }
@@ -647,7 +880,10 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
 /// The workspace modules the module in `dir` (workspace-relative) requires, transitively, itself included: what an
 /// isolated build of it needs beside it.
 fn closure(root: &Path, dir: &str) -> Vec<String> {
-    let by_path: HashMap<String, String> = declared_modules(root).into_iter().filter_map(|d| Some((read_go_mod(&root.join(&d))?.module?, d))).collect();
+    let by_path: HashMap<String, String> = declared_modules(root)
+        .into_iter()
+        .filter_map(|d| Some((read_go_mod(&root.join(&d))?.module?, d)))
+        .collect();
     let mut out: Vec<String> = Vec::new();
     let mut todo = vec![crate::core_envs::normalize(dir)];
     while let Some(d) = todo.pop() {
@@ -672,11 +908,19 @@ fn closure(root: &Path, dir: &str) -> Vec<String> {
 /// in `out`), its commands' binaries (its main packages') written into `out/<name>`.
 pub fn build(root: &Path, dir: &str, out: &Path, name: &str) -> Result<bool> {
     let modules = closure(root, dir);
-    let go_line = modules.iter().filter_map(|d| read_go_mod(&root.join(d))?.go).chain(read_go_work(root).and_then(|w| w.go)).max_by_key(|v| go_version_key(v));
+    let go_line = modules
+        .iter()
+        .filter_map(|d| read_go_mod(&root.join(d))?.go)
+        .chain(read_go_work(root).and_then(|w| w.go))
+        .max_by_key(|v| go_version_key(v));
     let mut work = format!("go {}\n\nuse (\n", go_line.unwrap_or_else(|| "1.21".into()));
     for d in &modules {
-        let abs = crate::platform::Canonical::canonical(root.join(d).as_path()).unwrap_or_else(|_| root.join(d));
-        work.push_str(&format!("\t\"{}\"\n", abs.to_string_lossy().replace('\\', "/")));
+        let abs = crate::platform::Canonical::canonical(root.join(d).as_path())
+            .unwrap_or_else(|_| root.join(d));
+        work.push_str(&format!(
+            "\t\"{}\"\n",
+            abs.to_string_lossy().replace('\\', "/")
+        ));
     }
     work.push_str(")\n");
     let ws_dir = out.join(".go-workspace").join(name.replace('/', "-"));
@@ -706,34 +950,75 @@ mod tests {
         let m = parse_go_mod(src);
         assert_eq!(m.module.as_deref(), Some("github.com/acme/shop/billing"));
         assert_eq!(m.go.as_deref(), Some("1.22"));
-        let paths: Vec<(&str, &str, bool)> = m.requires.iter().map(|r| (r.path.as_str(), r.version.as_str(), r.indirect)).collect();
-        assert_eq!(paths, vec![("github.com/acme/shop/money", "v0.3.1", false), ("github.com/gin-gonic/gin", "v1.10.0", false), ("golang.org/x/text", "v0.14.0", true)]);
+        let paths: Vec<(&str, &str, bool)> = m
+            .requires
+            .iter()
+            .map(|r| (r.path.as_str(), r.version.as_str(), r.indirect))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("github.com/acme/shop/money", "v0.3.1", false),
+                ("github.com/gin-gonic/gin", "v1.10.0", false),
+                ("golang.org/x/text", "v0.14.0", true)
+            ]
+        );
         let money = &m.requires[0];
         assert_eq!(&src[money.span.0..money.span.1], "v0.3.1");
         assert_eq!(m.replaces.len(), 2);
         assert!(m.replaces[0].local() && m.replaces[0].to == "../money");
         assert!(!m.replaces[1].local() && m.replaces[1].to_version.as_deref() == Some("v1.1.0"));
-        assert_eq!(m.bit, vec![("kind".to_string(), "service".to_string()), ("name".to_string(), "finance/money".to_string())]);
+        assert_eq!(
+            m.bit,
+            vec![
+                ("kind".to_string(), "service".to_string()),
+                ("name".to_string(), "finance/money".to_string())
+            ]
+        );
     }
 
     #[test]
     fn a_go_work_lists_its_modules() {
         let w = parse_go_work("go 1.23.0\n\nuse (\n\t.\n\t./libs/money // money\n\t./services/billing\n)\nuse ./tools\n");
         assert_eq!(w.go.as_deref(), Some("1.23.0"));
-        assert_eq!(w.uses, vec![".", "./libs/money", "./services/billing", "./tools"]);
+        assert_eq!(
+            w.uses,
+            vec![".", "./libs/money", "./services/billing", "./tools"]
+        );
     }
 
     #[test]
     fn module_paths_major_versions_and_names() {
         assert_eq!(without_major("example.com/money/v2"), "example.com/money");
-        assert_eq!(without_major("example.com/money/v1"), "example.com/money/v1");
+        assert_eq!(
+            without_major("example.com/money/v1"),
+            "example.com/money/v1"
+        );
         assert_eq!(without_major("gopkg.in/yaml.v3"), "gopkg.in/yaml.v3");
         assert_eq!(path_major("example.com/money/v3"), Some(3));
         assert_eq!(path_major("example.com/money"), None);
-        let tags: Vec<String> = ["v0.9.0", "v1.0.0", "v1.2.0-rc.1", "libs/money/v0.1.0", "libs/money/v0.2.0", "libs/money/v2.0.0", "libs/moneyx/v9.0.0", "libs/money/v0.3.0-beta"].iter().map(|s| s.to_string()).collect();
+        let tags: Vec<String> = [
+            "v0.9.0",
+            "v1.0.0",
+            "v1.2.0-rc.1",
+            "libs/money/v0.1.0",
+            "libs/money/v0.2.0",
+            "libs/money/v2.0.0",
+            "libs/moneyx/v9.0.0",
+            "libs/money/v0.3.0-beta",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(latest_tag(&tags, "", None).as_deref(), Some("1.0.0"));
-        assert_eq!(latest_tag(&tags, "libs/money/", None).as_deref(), Some("0.2.0"));
-        assert_eq!(latest_tag(&tags, "libs/money/", Some(2)).as_deref(), Some("2.0.0"));
+        assert_eq!(
+            latest_tag(&tags, "libs/money/", None).as_deref(),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            latest_tag(&tags, "libs/money/", Some(2)).as_deref(),
+            Some("2.0.0")
+        );
         assert_eq!(latest_tag(&tags, "libs/tax/", None), None);
     }
 
@@ -741,8 +1026,21 @@ mod tests {
     fn imports_and_package_clauses_are_read() {
         let src = "// Copyright\n/* package fake */\n//go:build linux\n\npackage billing\n\nimport \"fmt\"\nimport m \"github.com/acme/shop/money\"\n\nimport (\n\t\"strings\" // why\n\t_ \"embed\"\n\tfx \"github.com/acme/shop/money/fx\"\n\t/* \"commented/out\" */\n)\n\nimport `raw/path`\n\nfunc F() { _ = \"import \\\"not/this\\\"\" }\n";
         assert_eq!(package_clause(src).as_deref(), Some("billing"));
-        assert_eq!(imported_paths(src), vec!["fmt", "github.com/acme/shop/money", "strings", "embed", "github.com/acme/shop/money/fx", "raw/path"]);
-        assert_eq!(imported_paths("package x\nimport (\"a\"; \"b\")\n"), vec!["a", "b"]);
+        assert_eq!(
+            imported_paths(src),
+            vec![
+                "fmt",
+                "github.com/acme/shop/money",
+                "strings",
+                "embed",
+                "github.com/acme/shop/money/fx",
+                "raw/path"
+            ]
+        );
+        assert_eq!(
+            imported_paths("package x\nimport (\"a\"; \"b\")\n"),
+            vec!["a", "b"]
+        );
     }
 
     #[test]
@@ -754,7 +1052,10 @@ mod tests {
             std::fs::write(p, src).unwrap();
         };
         w("go.mod", "module github.com/acme/shop\n\ngo 1.22\n");
-        w("libs/money/go.mod", "module github.com/acme/shop/libs/money/v2\n\ngo 1.22\n");
+        w(
+            "libs/money/go.mod",
+            "module github.com/acme/shop/libs/money/v2\n\ngo 1.22\n",
+        );
         w("libs/money/money.go", "package money\n");
         w("libs/money/fx/fx.go", "package fx\n");
         w("libs/money/fx/fx_test.go", "package fx\n");
@@ -763,12 +1064,24 @@ mod tests {
         w("vendor/x/go.mod", "module x\n");
         w("_old/go.mod", "module old\n");
         assert_eq!(declared_modules(&d), vec![".", "libs/money"]);
-        assert_eq!(module_name(&d, "github.com/acme/shop/libs/money/v2"), "libs/money");
+        assert_eq!(
+            module_name(&d, "github.com/acme/shop/libs/money/v2"),
+            "libs/money"
+        );
         assert_eq!(module_name(&d, "example.com/tax"), "tax");
         let money = d.join("libs/money");
         assert_eq!(main_file(&money), "money.go");
-        assert_eq!(packages(&money), vec!["github.com/acme/shop/libs/money/v2", "github.com/acme/shop/libs/money/v2/fx"]);
-        assert_eq!(has_main(&money).as_deref(), Some("libs/money/cmd/tool").map(|_| "cmd/tool"));
+        assert_eq!(
+            packages(&money),
+            vec![
+                "github.com/acme/shop/libs/money/v2",
+                "github.com/acme/shop/libs/money/v2/fx"
+            ]
+        );
+        assert_eq!(
+            has_main(&money).as_deref(),
+            Some("libs/money/cmd/tool").map(|_| "cmd/tool")
+        );
         // the root module's files aren't the nested module's
         assert!(go_files(&d, true).is_empty());
         w("go.work", "go 1.22\n\nuse ./libs/money\n");

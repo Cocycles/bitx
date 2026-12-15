@@ -15,7 +15,10 @@ const BIT: &str = "2.2.164";
 /// Every package the command installs besides Bit's runtime (bit-core's ui/runtime.rs: `DEFAULT_PREVIEW` and its host
 /// dependencies, `GENERATORS`, `UI`, `PREVIEW`, `TYPESCRIPT`), at the versions it asks for
 const OTHERS: &[(&str, &str)] = &[
-    ("@teambit/rspack.dev-services.preview.react-preview", "1.0.10"),
+    (
+        "@teambit/rspack.dev-services.preview.react-preview",
+        "1.0.10",
+    ),
     ("react", "19.2.7"),
     ("react-dom", "19.2.7"),
     ("@mdx-js/react", "3.0.0"),
@@ -47,7 +50,12 @@ fn standin_case() -> (Helper, NpmRegistry) {
     }
     let reg = h.npm_registry(&[]);
     reg.route_all(&h);
-    reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    reg.publish(
+        &h,
+        &Package::new("@teambit/bit", BIT).manifest(
+            json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } }),
+        ),
+    );
     reg.publish(&h, &Package::new("@teambit/react", "1.0.0"));
     reg.publish(&h, &Package::new("@teambit/component", "1.0.0"));
     for (name, version) in OTHERS {
@@ -65,9 +73,18 @@ fn outside(h: &Helper) -> PathBuf {
 
 /// `bitx store install-runtime --json` run in `dir`: its report, which must parse (the command succeeded)
 fn install_runtime(h: &Helper, dir: &Path, env: &[(&str, &str)]) -> Value {
-    let out = h.command("store install-runtime --json").current_dir(dir).envs(env.iter().copied()).output().unwrap();
+    let out = h
+        .command("store install-runtime --json")
+        .current_dir(dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
 }
 
@@ -90,7 +107,10 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     assert_eq!(r["version"], BIT, "{r:#}");
     assert_eq!(r["installed"], true, "{r:#}");
     assert_eq!(r["updated"], false, "{r:#}");
-    assert_eq!(fs::canonicalize(r["path"].as_str().unwrap()).unwrap(), fs::canonicalize(h.root.join("home/.bitx/runtime")).unwrap());
+    assert_eq!(
+        fs::canonicalize(r["path"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(h.root.join("home/.bitx/runtime")).unwrap()
+    );
     let parts = r["components"].as_array().unwrap();
     assert_eq!(parts.len(), 6, "{r:#}");
     // (the runtime projects are installed now; the store packages may be in the store already: it's shared by the
@@ -102,31 +122,74 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
         assert_eq!(p["installed"], true, "{p:#}");
     }
     let rt = runtime_project(&h);
-    assert!(rt.join(".bitx-complete").exists() && rt.join("node_modules/@teambit/bit/package.json").exists());
-    assert!(h.root.join("home/.bitx/runtime/default-preview-1.0.10-2/node_modules/react/package.json").exists());
-    let generators: Vec<String> = fs::read_dir(h.root.join("home/.bitx/runtime")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("generators-") && !n.ends_with(".lock")).collect();
+    assert!(
+        rt.join(".bitx-complete").exists()
+            && rt.join("node_modules/@teambit/bit/package.json").exists()
+    );
+    assert!(h
+        .root
+        .join("home/.bitx/runtime/default-preview-1.0.10-2/node_modules/react/package.json")
+        .exists());
+    let generators: Vec<String> = fs::read_dir(h.root.join("home/.bitx/runtime"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("generators-") && !n.ends_with(".lock"))
+        .collect();
     assert_eq!(generators.len(), 1, "{generators:?}");
-    assert!(fs::read_dir(&dir).unwrap().next().is_none(), "the command wrote where it ran");
+    assert!(
+        fs::read_dir(&dir).unwrap().next().is_none(),
+        "the command wrote where it ran"
+    );
 
     // current: nothing to do, nothing fetched - the registry isn't asked
     fs::write(h.root.join("home/.npmrc"), "registry=http://127.0.0.1:9/\n").unwrap();
     let started = std::time::Instant::now();
     let again = install_runtime(&h, &dir, ENV);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(again["installed"], false, "{again:#}");
     assert_eq!(again["updated"], false, "{again:#}");
-    assert!(again["components"].as_array().unwrap().iter().all(|p| p["installed"] == false), "{again:#}");
-    let text = h.command("store install-runtime").current_dir(&dir).envs(ENV.iter().copied()).output().unwrap();
+    assert!(
+        again["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["installed"] == false),
+        "{again:#}"
+    );
+    let text = h
+        .command("store install-runtime")
+        .current_dir(&dir)
+        .envs(ENV.iter().copied())
+        .output()
+        .unwrap();
     let out = strip_ansi(&String::from_utf8_lossy(&text.stdout));
-    assert!(text.status.success() && out.contains(&format!("Bit {BIT}'s runtime is current, nothing to install")), "{out}");
+    assert!(
+        text.status.success()
+            && out.contains(&format!(
+                "Bit {BIT}'s runtime is current, nothing to install"
+            )),
+        "{out}"
+    );
 
     // (and a workspace's install then finds it there: nothing of the runtime's to get)
     h.write("comp1/index.ts", "export const comp1 = 1;\n");
     h.bit("add comp1");
     h.bit("env set comp1 teambit.harmony/empty-env");
-    let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off")]);
+    let r = h.run_with(
+        "install",
+        &[("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off")],
+    );
     assert!(r.ok, "{}", r.out);
-    assert!(!r.out.contains("getting Bit's runtime") && !r.out.contains("installing Bit's runtime"), "{}", r.out);
+    assert!(
+        !r.out.contains("getting Bit's runtime") && !r.out.contains("installing Bit's runtime"),
+        "{}",
+        r.out
+    );
 }
 
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
@@ -138,7 +201,12 @@ fn updates_an_outdated_runtime_in_place() {
     install_runtime(&h, &dir, ENV);
     assert!(!runtime_project(&h).join(".bitx-release-lock").exists());
 
-    let integrity = |name: &str, v: &str| reg.packument(name).unwrap()["versions"][v]["dist"]["integrity"].as_str().unwrap().to_string();
+    let integrity = |name: &str, v: &str| {
+        reg.packument(name).unwrap()["versions"][v]["dist"]["integrity"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
     let lock = format!(
         "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      '@teambit/bit':\n        specifier: {BIT}\n        version: {BIT}\n\npackages:\n\n  '@teambit/bit@{BIT}':\n    resolution: {{integrity: {}}}\n\n  '@teambit/component@1.0.0':\n    resolution: {{integrity: {}}}\n\n  '@teambit/react@1.0.0':\n    resolution: {{integrity: {}}}\n\nsnapshots:\n\n  '@teambit/bit@{BIT}':\n    dependencies:\n      '@teambit/component': 1.0.0\n      '@teambit/react': 1.0.0\n\n  '@teambit/component@1.0.0': {{}}\n\n  '@teambit/react@1.0.0': {{}}\n",
         integrity("@teambit/bit", BIT),
@@ -155,7 +223,11 @@ fn updates_an_outdated_runtime_in_place() {
     assert_eq!(r["updated"], true, "{r:#}");
     assert_eq!(r["installed"], false, "{r:#}");
     let rt = runtime_project(&h);
-    assert!(rt.join(".bitx-release-lock").exists() && rt.join(".bitx-complete").exists() && !rt.join(".bitx-installing").exists());
+    assert!(
+        rt.join(".bitx-release-lock").exists()
+            && rt.join(".bitx-complete").exists()
+            && !rt.join(".bitx-installing").exists()
+    );
 
     let again = install_runtime(&h, &dir, &env);
     assert_eq!(again["updated"], false, "{again:#}");
@@ -168,19 +240,41 @@ fn updates_an_outdated_runtime_in_place() {
 fn another_bit_version_is_refused() {
     let h = Helper::new();
     let dir = outside(&h);
-    let before: Vec<_> = fs::read_dir(h.root.join("home/.bitx/runtime")).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
-    let out = h.command("store install-runtime --version 2.2.100").current_dir(&dir).output().unwrap();
+    let before: Vec<_> = fs::read_dir(h.root.join("home/.bitx/runtime"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    let out = h
+        .command("store install-runtime --version 2.2.100")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
     let err = strip_ansi(&String::from_utf8_lossy(&out.stderr));
     assert!(!out.status.success(), "{err}");
-    assert!(err.contains(&format!("runs on Bit {BIT}'s runtime only, not 2.2.100")), "{err}");
-    let after: Vec<_> = fs::read_dir(h.root.join("home/.bitx/runtime")).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    assert!(
+        err.contains(&format!("runs on Bit {BIT}'s runtime only, not 2.2.100")),
+        "{err}"
+    );
+    let after: Vec<_> = fs::read_dir(h.root.join("home/.bitx/runtime"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
     assert_eq!(before, after);
 }
 
 /// `p` last modified `days` ago (opened for writing: Windows sets a time only through a handle that may write)
 fn age_by(p: &Path, days: u64) {
     let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
-    fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
 }
 
 /// Every `.complete` marker of the package store `v1` (one per package)
@@ -211,10 +305,17 @@ fn pruning_keeps_what_install_runtime_put_in_the_store() {
     let mut env = ENV.to_vec();
     env.push(("BITX_STORE", &store_env));
     let r = install_runtime(&h, &dir, &env);
-    let pinned: Vec<PathBuf> = r["components"].as_array().unwrap()[3..].iter().map(|p| PathBuf::from(p["path"].as_str().unwrap())).collect();
+    let pinned: Vec<PathBuf> = r["components"].as_array().unwrap()[3..]
+        .iter()
+        .map(|p| PathBuf::from(p["path"].as_str().unwrap()))
+        .collect();
     assert_eq!(pinned.len(), 3, "{r:#}");
     for p in &pinned {
-        assert!(p.starts_with(&store), "{} isn't in the case's store", p.display());
+        assert!(
+            p.starts_with(&store),
+            "{} isn't in the case's store",
+            p.display()
+        );
     }
     // a package nothing uses, and everything last used 40 days ago
     let unused = store.join("v1/sha512/ab").join("c".repeat(126));
@@ -225,14 +326,27 @@ fn pruning_keeps_what_install_runtime_put_in_the_store() {
         age_by(&m, 40);
     }
 
-    let out = h.command("store prune --json").current_dir(&dir).envs(env.iter().copied()).output().unwrap();
+    let out = h
+        .command("store prune --json")
+        .current_dir(&dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["storeEntries"], 1, "{report:#}");
     assert!(!unused.exists(), "the unused package stayed");
     for p in &pinned {
-        assert!(p.join(".complete").exists(), "{} was pruned: {report:#}", p.display());
+        assert!(
+            p.join(".complete").exists(),
+            "{} was pruned: {report:#}",
+            p.display()
+        );
     }
     // (and the runtime still has nothing to install, nothing fetched)
     fs::write(h.root.join("home/.npmrc"), "registry=http://127.0.0.1:9/\n").unwrap();

@@ -16,12 +16,21 @@ fn bump(before: &str, after: &str) -> (String, String) {
     h.write("ui/schema/index.ts", after);
     let out = h.bit("tag -m changed --skip-build");
     let b = h.bitmap();
-    (b["schema"]["version"].as_str().unwrap_or_default().to_string(), out)
+    (
+        b["schema"]["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        out,
+    )
 }
 
 #[test]
 fn a_static_removed_beside_an_instance_member_of_its_name_is_a_major() {
-    let (v, out) = bump("export class C {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n", "export class C {\n  foo(): void {}\n}\n");
+    let (v, out) = bump(
+        "export class C {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n",
+        "export class C {\n  foo(): void {}\n}\n",
+    );
     assert_eq!(v, "3.0.0", "{out}");
 }
 
@@ -60,7 +69,10 @@ fn a_constructor_the_new_const_may_have_still_bumps_major() {
 
 #[test]
 fn an_error_getter_left_to_the_error_base_is_a_major() {
-    let (v, out) = bump("export class AppError extends Error {\n  get message() { return 'x'; }\n}\n", "export class AppError extends Error {}\n");
+    let (v, out) = bump(
+        "export class AppError extends Error {\n  get message() { return 'x'; }\n}\n",
+        "export class AppError extends Error {}\n",
+    );
     assert_eq!(v, "3.0.0", "its inferred type may not be `string`: {out}");
 }
 
@@ -85,7 +97,13 @@ fn bump_with_typescript(before: &str, after: &str) -> Option<(String, String)> {
     h.write("ui/schema/index.ts", after);
     let out = h.bit("tag -m changed --skip-build");
     let b = h.bitmap();
-    Some((b["schema"]["version"].as_str().unwrap_or_default().to_string(), out))
+    Some((
+        b["schema"]["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        out,
+    ))
 }
 
 #[cfg(unix)]
@@ -113,7 +131,10 @@ fn a_const_break_beside_its_compatible_interface_is_a_major() {
 /// A static `message` removed from a class extending `Error`: `Error` has no static of that name - a major
 #[test]
 fn a_static_error_member_removed_is_a_major() {
-    let (v, out) = bump("export class AppError extends Error {\n  static message: string = 'x';\n}\n", "export class AppError extends Error {}\n");
+    let (v, out) = bump(
+        "export class AppError extends Error {\n  static message: string = 'x';\n}\n",
+        "export class AppError extends Error {}\n",
+    );
     assert_eq!(v, "3.0.0", "{out}");
 }
 
@@ -133,9 +154,15 @@ fn an_inferred_const_merged_with_an_interface_is_compared_by_typescript() {
 /// A method's overload removed while another stays: calls of the one removed break - a major
 #[test]
 fn a_method_overload_removed_is_a_major() {
-    let (v, out) = bump("export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n", "export declare class C {\n  foo(a: string): void;\n}\n");
+    let (v, out) = bump(
+        "export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n",
+        "export declare class C {\n  foo(a: string): void;\n}\n",
+    );
     assert_eq!(v, "3.0.0", "{out}");
-    let (v, out) = bump("export declare class C {\n  constructor(a: string);\n  constructor(a: number);\n}\n", "export declare class C {\n  constructor(a: string);\n}\n");
+    let (v, out) = bump(
+        "export declare class C {\n  constructor(a: string);\n  constructor(a: number);\n}\n",
+        "export declare class C {\n  constructor(a: string);\n}\n",
+    );
     assert_eq!(v, "3.0.0", "a constructor's: {out}");
 }
 
@@ -169,7 +196,10 @@ fn a_member_taking_a_narrowed_type_beside_a_changed_underscore_field_is_a_major(
 /// a major
 #[test]
 fn a_const_taking_a_narrowed_type_beside_its_interface_is_a_major() {
-    for shape in ["export const X: (c: _Config) => X = null as any;\nexport interface X { run(): void }\n", "interface X { run(): void }\nconst X: (c: _Config) => X = null as any;\nexport { X };\n"] {
+    for shape in [
+        "export const X: (c: _Config) => X = null as any;\nexport interface X { run(): void }\n",
+        "interface X { run(): void }\nconst X: (c: _Config) => X = null as any;\nexport { X };\n",
+    ] {
         let Some((v, out)) = bump_with_typescript(
             &format!("export interface _Config {{ a: string | number }}\nexport const version: string = '1';\n{shape}"),
             &format!("export interface _Config {{ a: string }}\nexport const version: string | number = '1';\n{shape}"),
@@ -197,8 +227,14 @@ fn a_dependents_const_beside_its_interface_narrowed_through_a_dependency_is_a_ma
         let h = Helper::new();
         std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
         symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
-        h.write("ui/dep/index.ts", "export interface Config { a: string | number }\n");
-        h.write("ui/schema/index.ts", &format!("import type {{ Config }} from '@my-scope/dep';\n{shape}"));
+        h.write(
+            "ui/dep/index.ts",
+            "export interface Config { a: string | number }\n",
+        );
+        h.write(
+            "ui/schema/index.ts",
+            &format!("import type {{ Config }} from '@my-scope/dep';\n{shape}"),
+        );
         h.bit("add ui/dep");
         h.bit("add ui/schema");
         h.bit("link");
@@ -207,7 +243,11 @@ fn a_dependents_const_beside_its_interface_narrowed_through_a_dependency_is_a_ma
         let out = h.bit("tag -m changed --skip-build");
         let b = h.bitmap();
         assert_eq!(b["dep"]["version"].as_str(), Some("3.0.0"), "{out}");
-        assert_eq!(b["schema"]["version"].as_str(), Some("3.0.0"), "{shape}\n{out}");
+        assert_eq!(
+            b["schema"]["version"].as_str(),
+            Some("3.0.0"),
+            "{shape}\n{out}"
+        );
     }
 }
 
@@ -224,7 +264,10 @@ fn a_public_const_removed_beside_an_internal_interface_is_a_major() {
 /// `cause` removed from a class extending `Error`: lib es2022's, which the target may not have - a major
 #[test]
 fn an_error_cause_removed_is_a_major() {
-    let (v, out) = bump("export class AppError extends Error {\n  cause?: unknown;\n}\n", "export class AppError extends Error {}\n");
+    let (v, out) = bump(
+        "export class AppError extends Error {\n  cause?: unknown;\n}\n",
+        "export class AppError extends Error {}\n",
+    );
     assert_eq!(v, "3.0.0", "{out}");
 }
 
@@ -242,7 +285,10 @@ fn a_function_removed_beside_its_interface_is_a_major() {
 /// An interface removed while the const of its name stays (neither has members): the type is gone - a major
 #[test]
 fn an_interface_removed_beside_its_kept_const_is_a_major() {
-    let (v, out) = bump("export interface X {}\nexport const X = 1;\n", "export const X = 1;\n");
+    let (v, out) = bump(
+        "export interface X {}\nexport const X = 1;\n",
+        "export const X = 1;\n",
+    );
     assert_eq!(v, "3.0.0", "{out}");
 }
 

@@ -38,7 +38,12 @@ pub fn configured_package_name(id: &ComponentId, pkg_config: &serde_json::Value)
 /// if any: it wins over the name the component's last version recorded, so a renamed package links
 /// under its new name before it's snapped again.
 pub fn workspace_package_name(id: &ComponentId) -> Option<String> {
-    CONFIGURED.read().unwrap().as_ref().and_then(|m| m.get(id)).cloned()
+    CONFIGURED
+        .read()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(id))
+        .cloned()
 }
 
 pub fn component_package_name(id: &ComponentId) -> String {
@@ -84,7 +89,10 @@ impl WorkspaceComponents {
     }
 
     fn component_at(&self, ws_rel: &str) -> Option<&ComponentId> {
-        self.by_dir.iter().find(|(d, _)| ws_rel.starts_with(d.as_str())).map(|(_, id)| id)
+        self.by_dir
+            .iter()
+            .find(|(d, _)| ws_rel.starts_with(d.as_str()))
+            .map(|(_, id)| id)
     }
 }
 
@@ -126,16 +134,23 @@ pub fn detect(
             }
             if is_relative(&spec) {
                 let target = normalize(&format!("{file_dir}/{spec}"));
-                if let Some(other) = ws.component_at(&format!("{target}/")).or_else(|| ws.component_at(&target)) {
+                if let Some(other) = ws
+                    .component_at(&format!("{target}/"))
+                    .or_else(|| ws.component_at(&target))
+                {
                     if other != own_id {
-                        d.relative_to_component.insert((f.relative_path.clone(), other.clone()));
+                        d.relative_to_component
+                            .insert((f.relative_path.clone(), other.clone()));
                         d.components.insert(other.clone());
                     }
                 }
                 continue;
             }
             // css/sass url-ish and virtual specifiers aren't packages
-            if spec.contains(':') || spec.starts_with('/') || spec.starts_with('~') && spec.len() == 1 {
+            if spec.contains(':')
+                || spec.starts_with('/')
+                || spec.starts_with('~') && spec.len() == 1
+            {
                 continue;
             }
             let spec = spec.strip_prefix('~').unwrap_or(&spec);
@@ -178,10 +193,19 @@ mod tests {
     use super::*;
     #[test]
     fn package_names() {
-        assert_eq!(component_package_name(&ComponentId::new("teambit.react", "ui/button")), "@teambit/react.ui.button");
-        assert_eq!(default_package_name(&ComponentId::new("remote", "hello")), "@remote/hello");
+        assert_eq!(
+            component_package_name(&ComponentId::new("teambit.react", "ui/button")),
+            "@teambit/react.ui.button"
+        );
+        assert_eq!(
+            default_package_name(&ComponentId::new("remote", "hello")),
+            "@remote/hello"
+        );
         let cfg = serde_json::json!({ "packageJson": { "name": "@{owner}/{scope}-{name}" } });
-        assert_eq!(configured_package_name(&ComponentId::new("acme.web", "ui/card"), &cfg).as_deref(), Some("@acme/web-ui.card"));
+        assert_eq!(
+            configured_package_name(&ComponentId::new("acme.web", "ui/card"), &cfg).as_deref(),
+            Some("@acme/web-ui.card")
+        );
         assert_eq!(normalize("a/b/../c/./d"), "a/c/d");
     }
 }

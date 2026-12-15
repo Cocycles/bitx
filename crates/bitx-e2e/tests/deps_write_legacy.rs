@@ -22,7 +22,10 @@ fn exported() -> Helper {
     no_bit_cloud(&h);
     populate_compiled(&h, R, 1);
     set_dependency_resolver(&h, "rootComponents", json!(true));
-    h.write("comp1/index.js", "const React = require(\"react\"); require(\"is-odd\"); // eslint-disable-line");
+    h.write(
+        "comp1/index.js",
+        "const React = require(\"react\"); require(\"is-odd\"); // eslint-disable-line",
+    );
     set_dependency_resolver(&h, "policy", json!({"dependencies": {"is-odd": "1.0.0"}}));
     h.bit("install --add-missing-deps");
     h.bit("tag");
@@ -44,7 +47,11 @@ fn deps_written() -> (Helper, Helper) {
 #[test]
 fn deps_write_adds_to_workspace_jsonc() {
     let (_h, b) = deps_written();
-    assert_eq!(workspace_jsonc(&b)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]["is-odd"], "1.0.0");
+    assert_eq!(
+        workspace_jsonc(&b)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
+            ["is-odd"],
+        "1.0.0"
+    );
 }
 
 /// … › using deps write command › should add dependencies to package.json.
@@ -61,7 +68,9 @@ fn import_write_deps_adds_to_package_json() {
     let h = exported();
     let b = h.another_workspace("ws2", R);
     no_bit_cloud(&b);
-    b.bit(&format!("import {R}/comp1@latest --write-deps=package.json -x"));
+    b.bit(&format!(
+        "import {R}/comp1@latest --write-deps=package.json -x"
+    ));
     let pj: Value = serde_json::from_str(&b.read("package.json")).unwrap();
     assert_eq!(pj["dependencies"]["is-odd"], "1.0.0", "{pj}");
 }

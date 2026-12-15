@@ -58,15 +58,38 @@ fn run_in(h: &Helper, dir: &PathBuf, args: &[&str]) -> (bool, String) {
 }
 
 fn run_in_env(h: &Helper, dir: &PathBuf, args: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(envs.iter().copied()).output().unwrap();
-    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+    )
 }
 
 fn remote_ids(h: &Helper, dir: &PathBuf) -> Vec<String> {
     let (ok, out) = run_in(h, dir, &["list", R, "--json"]);
     assert!(ok, "list {R} --json: {out}");
     let v: Value = serde_json::from_str(&out[out.find('[').unwrap()..]).unwrap();
-    v.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[test]
@@ -79,7 +102,11 @@ fn list_of_the_global_remote_outside_a_workspace() {
 #[ignore = "bitx missing: show --legacy (show --remote needs a workspace)"]
 fn show_legacy_remote_outside_a_workspace() {
     let (h, dir) = exported_to_a_global_remote();
-    let (ok, out) = run_in(&h, &dir, &["show", &format!("{R}/bar/foo"), "--legacy", "--remote"]);
+    let (ok, out) = run_in(
+        &h,
+        &dir,
+        &["show", &format!("{R}/bar/foo"), "--legacy", "--remote"],
+    );
     assert!(ok, "{out}");
     assert!(out.contains("bar/foo"), "{out}");
 }
@@ -94,14 +121,24 @@ fn show_remote_outside_a_workspace_fails() {
 #[test]
 fn remove_remote_outside_a_workspace_succeeds() {
     let (h, dir) = exported_to_a_global_remote();
-    let (ok, out) = run_in_env(&h, &dir, &["delete", &format!("{R}/bar/foo"), "--silent", "--hard"], &[("BIT_FEATURES", "hard-delete")]);
+    let (ok, out) = run_in_env(
+        &h,
+        &dir,
+        &["delete", &format!("{R}/bar/foo"), "--silent", "--hard"],
+        &[("BIT_FEATURES", "hard-delete")],
+    );
     assert!(ok, "{out}");
 }
 
 #[test]
 fn remove_remote_outside_a_workspace_removes_it() {
     let (h, dir) = exported_to_a_global_remote();
-    let (ok, out) = run_in_env(&h, &dir, &["delete", &format!("{R}/bar/foo"), "--silent", "--hard"], &[("BIT_FEATURES", "hard-delete")]);
+    let (ok, out) = run_in_env(
+        &h,
+        &dir,
+        &["delete", &format!("{R}/bar/foo"), "--silent", "--hard"],
+        &[("BIT_FEATURES", "hard-delete")],
+    );
     assert!(ok, "{out}");
     assert!(remote_ids(&h, &dir).is_empty());
 }

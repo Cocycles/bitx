@@ -23,9 +23,17 @@ const TOKEN: &str = "bitx-e2e-bit-token";
 fn a_package_no_registry_has_fails_the_install() {
     let h = Helper::new();
     let npm = h.extra_npm_registry("npm", &[]);
-    let out = h.run_with("install @teambit/bitx-e2e-this-package-does-not-exist", &[("BITX_NPM_REGISTRY_URL", &npm.url), ("BITX_BIT_CLOUD", "off")]);
+    let out = h.run_with(
+        "install @teambit/bitx-e2e-this-package-does-not-exist",
+        &[
+            ("BITX_NPM_REGISTRY_URL", &npm.url),
+            ("BITX_BIT_CLOUD", "off"),
+        ],
+    );
     assert!(!out.ok && out.out.contains("404"), "{}", out.out);
-    assert!(!h.path("node_modules/@teambit/bitx-e2e-this-package-does-not-exist").exists());
+    assert!(!h
+        .path("node_modules/@teambit/bitx-e2e-this-package-does-not-exist")
+        .exists());
 }
 
 /// The default case: Bit's registry is the default (legacy's `installFromBitDevRegistry`), serving a Bit component's
@@ -40,12 +48,31 @@ fn the_default_installs_bit_and_npm_packages_through_bit_registry() {
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
     assert_eq!(installed_version(&h, "plain-pkg"), "1.0.0");
-    for part in ["/@acme%2fdesign.button", "/@acme%2fdesign.theme", "/plain-pkg", "/plain-pkg/-/plain-pkg-1.0.0.tgz", "design.button-1.0.0.tgz"] {
+    for part in [
+        "/@acme%2fdesign.button",
+        "/@acme%2fdesign.theme",
+        "/plain-pkg",
+        "/plain-pkg/-/plain-pkg-1.0.0.tgz",
+        "design.button-1.0.0.tgz",
+    ] {
         assert!(c.bit_front.asked(part), "{part}: {:?}", c.bit_front.heads());
     }
-    assert!(c.bit_front.heads().iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{:?}", c.bit_front.heads());
+    assert!(
+        c.bit_front
+            .heads()
+            .iter()
+            .all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))),
+        "{:?}",
+        c.bit_front.heads()
+    );
     let npm = c.npm_front.heads();
-    assert!(!npm.is_empty() && npm.iter().all(|r| r.contains(PROXIED) && !r.contains(TOKEN)), "bitx asked npm itself: {npm:?}");
+    assert!(
+        !npm.is_empty()
+            && npm
+                .iter()
+                .all(|r| r.contains(PROXIED) && !r.contains(TOKEN)),
+        "bitx asked npm itself: {npm:?}"
+    );
 }
 
 /// Without a bit.cloud login, Bit's registry is still the default and serves npm's packages anonymously: no
@@ -58,8 +85,19 @@ fn the_default_works_anonymously() {
     let r = c.install(&h, "install plain-pkg@1.0.0");
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "plain-pkg"), "1.0.0");
-    assert!(c.bit_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"), "{:?}", c.bit_front.heads());
-    assert!(c.bit_front.heads().iter().all(|r| !r.contains("authorization:")), "{:?}", c.bit_front.heads());
+    assert!(
+        c.bit_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"),
+        "{:?}",
+        c.bit_front.heads()
+    );
+    assert!(
+        c.bit_front
+            .heads()
+            .iter()
+            .all(|r| !r.contains("authorization:")),
+        "{:?}",
+        c.bit_front.heads()
+    );
 }
 
 /// bit.cloud's registry answers 404 for a private package asked for without a token: an install that got one with no
@@ -88,25 +126,59 @@ fn the_legacy_clis_login_is_the_token_while_bitx_has_none() {
     let h = Helper::new();
     let c = Cloud::new(&h);
     // bitx's and the legacy CLI's global directories under the case's home (no BIT_GLOBALS_DIR: that's one for both)
-    let base = if cfg!(windows) { h.root.join("home/AppData/Local") } else { h.root.join("home/Library/Caches") };
+    let base = if cfg!(windows) {
+        h.root.join("home/AppData/Local")
+    } else {
+        h.root.join("home/Library/Caches")
+    };
     std::fs::create_dir_all(base.join("Bitx/config")).unwrap();
-    std::fs::write(base.join("Bitx/config/config.json"), json!({ "user.name": "someone" }).to_string()).unwrap();
+    std::fs::write(
+        base.join("Bitx/config/config.json"),
+        json!({ "user.name": "someone" }).to_string(),
+    )
+    .unwrap();
     std::fs::create_dir_all(base.join("Bit/config")).unwrap();
     let legacy = json!({ "user.token": TOKEN }).to_string();
     std::fs::write(base.join("Bit/config/config.json"), &legacy).unwrap();
     let mut cmd = h.command("install @acme/design.button@1.0.0");
-    cmd.envs([("BITX_NPM_REGISTRY_URL", c.npm_front.url.as_str()), ("BITX_BIT_REGISTRY_URL", c.bit_front.url.as_str()), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_NO_KEYCHAIN", "1")])
-        .env_remove("BIT_GLOBALS_DIR")
-        .env_remove("BIT_CONFIG_USER_TOKEN");
+    cmd.envs([
+        ("BITX_NPM_REGISTRY_URL", c.npm_front.url.as_str()),
+        ("BITX_BIT_REGISTRY_URL", c.bit_front.url.as_str()),
+        ("BITX_BIT_CLOUD", "off"),
+        ("BITX_MIN_RELEASE_AGE", "0"),
+        ("BITX_NO_KEYCHAIN", "1"),
+    ])
+    .env_remove("BIT_GLOBALS_DIR")
+    .env_remove("BIT_CONFIG_USER_TOKEN");
     let out = cmd.output().unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.status.success(), "{text}");
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
     let bit = c.bit_front.heads();
-    assert!(!bit.is_empty() && bit.iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{bit:?}");
-    assert_eq!(std::fs::read_to_string(base.join("Bit/config/config.json")).unwrap(), legacy, "the legacy CLI's config was written");
-    let own: Value = serde_json::from_str(&std::fs::read_to_string(base.join("Bitx/config/config.json")).unwrap()).unwrap();
-    assert!(own.get("user.token").is_none(), "the legacy token was copied into bitx's config: {own}");
+    assert!(
+        !bit.is_empty()
+            && bit
+                .iter()
+                .all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))),
+        "{bit:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(base.join("Bit/config/config.json")).unwrap(),
+        legacy,
+        "the legacy CLI's config was written"
+    );
+    let own: Value = serde_json::from_str(
+        &std::fs::read_to_string(base.join("Bitx/config/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        own.get("user.token").is_none(),
+        "the legacy token was copied into bitx's config: {own}"
+    );
 }
 
 /// npm's registry set explicitly (`registry=https://registry.npmjs.org/` in an .npmrc) is replaced too, as legacy does.
@@ -138,7 +210,11 @@ fn a_custom_default_registry_is_left_alone() {
     assert_eq!(installed_version(&h, "@acme/design.button"), "3.0.0");
     assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
     assert!(c.npm_front.heads().is_empty(), "{:?}", c.npm_front.heads());
-    assert!(art_front.heads().iter().all(|r| !r.contains(TOKEN)), "{:?}", art_front.heads());
+    assert!(
+        art_front.heads().iter().all(|r| !r.contains(TOKEN)),
+        "{:?}",
+        art_front.heads()
+    );
 }
 
 /// `installFromBitDevRegistry: false`: npm's registry directly - npm's package from it, a package only Bit's
@@ -151,13 +227,31 @@ fn install_from_bit_dev_registry_false_installs_from_npm() {
     let dr = "\"teambit.dependencies/dependency-resolver\": {";
     let jsonc = h.read("workspace.jsonc");
     assert!(jsonc.contains(dr), "{jsonc}");
-    h.write("workspace.jsonc", &jsonc.replacen(dr, &format!("{dr}\n    \"installFromBitDevRegistry\": false,"), 1));
+    h.write(
+        "workspace.jsonc",
+        &jsonc.replacen(
+            dr,
+            &format!("{dr}\n    \"installFromBitDevRegistry\": false,"),
+            1,
+        ),
+    );
     let r = c.install(&h, "install @acme/design.button@1.0.0");
     assert!(!r.ok && r.out.contains("404"), "{}", r.out);
     let r = c.install(&h, "install plain-pkg@1.0.0");
     assert!(r.ok, "{}", r.out);
-    assert!(c.npm_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"), "{:?}", c.npm_front.heads());
-    assert!(c.npm_front.heads().iter().all(|r| !r.contains(PROXIED) && !r.contains(TOKEN)), "{:?}", c.npm_front.heads());
+    assert!(
+        c.npm_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"),
+        "{:?}",
+        c.npm_front.heads()
+    );
+    assert!(
+        c.npm_front
+            .heads()
+            .iter()
+            .all(|r| !r.contains(PROXIED) && !r.contains(TOKEN)),
+        "{:?}",
+        c.npm_front.heads()
+    );
     assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
 }
 
@@ -175,7 +269,11 @@ fn an_npmrc_routed_scope_wins_over_bit_registry() {
     assert_eq!(installed_version(&h, "@acme/design.button"), "2.0.0");
     assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
     assert!(c.npm_front.heads().is_empty(), "{:?}", c.npm_front.heads());
-    assert!(acme_front.heads().iter().all(|r| !r.contains(TOKEN)), "the bit.cloud token went to the scope's registry: {:?}", acme_front.heads());
+    assert!(
+        acme_front.heads().iter().all(|r| !r.contains(TOKEN)),
+        "the bit.cloud token went to the scope's registry: {:?}",
+        acme_front.heads()
+    );
 }
 
 /// The token goes to Bit's registry only: not to npm, nor to a scope's own registry.
@@ -188,15 +286,27 @@ fn the_bit_token_goes_to_bit_registry_only() {
     other.publish(&h, &Package::new("@other/util", "1.0.0"));
     let other_front = Front::start(Some(&other.url));
     h.write(".npmrc", &format!("@other:registry={}/\n", other_front.url));
-    let r = c.install(&h, "install @acme/design.button@1.0.0 @other/util@1.0.0 plain-pkg@1.0.0");
+    let r = c.install(
+        &h,
+        "install @acme/design.button@1.0.0 @other/util@1.0.0 plain-pkg@1.0.0",
+    );
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@other/util"), "1.0.0");
     assert_eq!(installed_version(&h, "plain-pkg"), "1.0.0");
     let bit = c.bit_front.heads();
-    assert!(!bit.is_empty() && bit.iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{bit:?}");
+    assert!(
+        !bit.is_empty()
+            && bit
+                .iter()
+                .all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))),
+        "{bit:?}"
+    );
     for (registry, heads) in [("npm", c.npm_front.heads()), ("other", other_front.heads())] {
         assert!(!heads.is_empty(), "{registry} wasn't asked");
-        assert!(heads.iter().all(|r| !r.contains(TOKEN)), "the bit.cloud token went to {registry}: {heads:?}");
+        assert!(
+            heads.iter().all(|r| !r.contains(TOKEN)),
+            "the bit.cloud token went to {registry}: {heads:?}"
+        );
     }
 }
 
@@ -207,18 +317,36 @@ fn the_bit_token_goes_to_bit_registry_only() {
 fn a_version_only_bit_cloud_has_installs_without_an_npmrc() {
     let h = Helper::new();
     let c = Cloud::new(&h);
-    c.npm.publish(&h, &Package::new("@acme/design.gap-tokens", "1.0.0"));
-    c.bit.publish(&h, &Package::new("@acme/design.button", "1.1.1").manifest(json!({ "dependencies": { "@acme/design.gap-tokens": "^1.0.0" } })));
+    c.npm
+        .publish(&h, &Package::new("@acme/design.gap-tokens", "1.0.0"));
+    c.bit.publish(
+        &h,
+        &Package::new("@acme/design.button", "1.1.1")
+            .manifest(json!({ "dependencies": { "@acme/design.gap-tokens": "^1.0.0" } })),
+    );
     let r = c.install(&h, "install @acme/design.button@1.1.1");
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.1.1");
-    assert!(c.bit_front.asked("/@acme/design.button/-/design.button-1.1.1.tgz"), "{:?}", c.bit_front.heads());
+    assert!(
+        c.bit_front
+            .asked("/@acme/design.button/-/design.button-1.1.1.tgz"),
+        "{:?}",
+        c.bit_front.heads()
+    );
     // (the dependency npm has, through Bit's registry)
-    assert!(c.bit_front.asked("design.gap-tokens-1.0.0.tgz"), "{:?}", c.bit_front.heads());
+    assert!(
+        c.bit_front.asked("design.gap-tokens-1.0.0.tgz"),
+        "{:?}",
+        c.bit_front.heads()
+    );
 
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let store = h.root.join("fresh-store");
-    let r = c.install_with(&h, "install", &[("BITX_STORE", &store.display().to_string())]);
+    let r = c.install_with(
+        &h,
+        "install",
+        &[("BITX_STORE", &store.display().to_string())],
+    );
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.1.1");
 }
@@ -230,22 +358,48 @@ fn a_version_only_bit_cloud_has_installs_without_an_npmrc() {
 fn npms_tarball_recorded_in_bit_lock_comes_from_npm() {
     let h = Helper::new();
     let c = Cloud::new(&h);
-    c.npm.publish(&h, &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'npm';\n"));
-    c.bit.publish(&h, &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'bit';\n"));
+    c.npm.publish(
+        &h,
+        &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'npm';\n"),
+    );
+    c.bit.publish(
+        &h,
+        &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'bit';\n"),
+    );
     let dr = "\"teambit.dependencies/dependency-resolver\": {";
     let jsonc = h.read("workspace.jsonc");
-    h.write("workspace.jsonc", &jsonc.replacen(dr, &format!("{dr}\n    \"installFromBitDevRegistry\": false,"), 1));
+    h.write(
+        "workspace.jsonc",
+        &jsonc.replacen(
+            dr,
+            &format!("{dr}\n    \"installFromBitDevRegistry\": false,"),
+            1,
+        ),
+    );
     let r = c.install(&h, "install @acme/repacked@1.0.0");
     assert!(r.ok, "{}", r.out);
     // the default again, on a fresh machine
     let off = "\n    \"installFromBitDevRegistry\": false,";
-    h.write("workspace.jsonc", &h.read("workspace.jsonc").replacen(off, "", 1));
+    h.write(
+        "workspace.jsonc",
+        &h.read("workspace.jsonc").replacen(off, "", 1),
+    );
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let store = h.root.join("fresh-store");
-    let r = c.install_with(&h, "install", &[("BITX_STORE", &store.display().to_string())]);
+    let r = c.install_with(
+        &h,
+        "install",
+        &[("BITX_STORE", &store.display().to_string())],
+    );
     assert!(r.ok, "{}", r.out);
-    assert!(h.read("node_modules/@acme/repacked/index.js").contains("'npm'"));
-    assert!(c.bit_front.asked("repacked-1.0.0.tgz"), "{:?}", c.bit_front.heads());
+    assert!(h
+        .read("node_modules/@acme/repacked/index.js")
+        .contains("'npm'"));
+    assert!(
+        c.bit_front.asked("repacked-1.0.0.tgz"),
+        "{:?}",
+        c.bit_front.heads()
+    );
 }
 
 /// Bit's default registry unreachable (a network that blocks it): one message naming it as Bit's default, proxying
@@ -267,10 +421,18 @@ fn an_unreachable_bit_registry_is_reported_as_the_default() {
     });
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let store = h.root.join("fresh-store").display().to_string();
-    let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &dead_url)]);
+    let r = c.install_with(
+        &h,
+        "install",
+        &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &dead_url)],
+    );
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains(&format!("bitx uses: registry {dead_url}/ (from bit.cloud's registry: Bit's default, proxying npm)")), "{}", r.out);
-    assert!(r.out.contains("\"installFromBitDevRegistry\": false"), "{}", r.out);
+    assert!(
+        r.out.contains("\"installFromBitDevRegistry\": false"),
+        "{}",
+        r.out
+    );
 }
 
 /// `bitx doctor` names Bit's registry as the default and that it gets the bit.cloud token (never the token itself).
@@ -282,10 +444,20 @@ fn doctor_names_bit_registry_as_the_default() {
     assert!(r.ok, "{}", r.out);
     let v: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
     let data = &v["examineResult"]["bareResult"]["data"];
-    assert_eq!(data["source"], "bit.cloud's registry: Bit's default, proxying npm", "{data}");
-    assert_eq!(data["registry"].as_str().unwrap(), format!("{}/", c.bit_front.url), "{data}");
+    assert_eq!(
+        data["source"], "bit.cloud's registry: Bit's default, proxying npm",
+        "{data}"
+    );
+    assert_eq!(
+        data["registry"].as_str().unwrap(),
+        format!("{}/", c.bit_front.url),
+        "{data}"
+    );
     assert_eq!(data["bitDefault"], true, "{data}");
-    assert!(data.to_string().contains("sends Bearer credentials") && !r.out.contains(TOKEN), "{data}");
+    assert!(
+        data.to_string().contains("sends Bearer credentials") && !r.out.contains(TOKEN),
+        "{data}"
+    );
 }
 
 /// A registry that fails the first requests it gets (a 503 from an overloaded proxy, as a cold machine's first
@@ -295,14 +467,36 @@ fn a_registry_that_fails_at_first_is_retried() {
     let h = Helper::new();
     let npm = h.extra_npm_registry("npm", &[]);
     npm.publish(&h, &Package::new("flaky-dep", "1.0.0"));
-    npm.publish(&h, &Package::new("flaky-pkg", "1.0.0").manifest(json!({ "dependencies": { "flaky-dep": "^1.0.0" } })));
+    npm.publish(
+        &h,
+        &Package::new("flaky-pkg", "1.0.0")
+            .manifest(json!({ "dependencies": { "flaky-dep": "^1.0.0" } })),
+    );
     let front = Front::flaky(&npm.url, 3);
-    let r = h.run_with("install flaky-pkg@1.0.0", &[("BITX_NPM_REGISTRY_URL", &front.url), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0")]);
-    assert!(r.ok && h.path("node_modules/flaky-pkg/package.json").exists(), "{}", r.out);
+    let r = h.run_with(
+        "install flaky-pkg@1.0.0",
+        &[
+            ("BITX_NPM_REGISTRY_URL", &front.url),
+            ("BITX_BIT_CLOUD", "off"),
+            ("BITX_MIN_RELEASE_AGE", "0"),
+        ],
+    );
+    assert!(
+        r.ok && h.path("node_modules/flaky-pkg/package.json").exists(),
+        "{}",
+        r.out
+    );
     assert_eq!(installed_version(&h, "flaky-pkg"), "1.0.0");
     // (its dependency next to it, where Node resolves it from)
     let pkg = std::fs::canonicalize(h.path("node_modules/flaky-pkg")).unwrap();
-    assert!(pkg.parent().unwrap().join("flaky-dep/package.json").exists(), "{}", pkg.display());
+    assert!(
+        pkg.parent()
+            .unwrap()
+            .join("flaky-dep/package.json")
+            .exists(),
+        "{}",
+        pkg.display()
+    );
     assert!(front.heads().len() > 3, "{:?}", front.heads());
 }
 
@@ -312,15 +506,36 @@ fn a_registry_that_fails_at_first_is_retried() {
 fn a_dependency_that_did_not_resolve_is_resolved_by_the_next_install() {
     let h = Helper::new();
     let c = Cloud::new(&h);
-    c.npm.publish(&h, &Package::new("@other/env-like", "1.0.0").manifest(json!({ "dependencies": { "@acme/compiler": "2.0.68" } })));
+    c.npm.publish(
+        &h,
+        &Package::new("@other/env-like", "1.0.0")
+            .manifest(json!({ "dependencies": { "@acme/compiler": "2.0.68" } })),
+    );
     let r = c.install(&h, "install @other/env-like@1.0.0");
-    assert!(r.out.contains("@acme/compiler"), "the missing dependency is reported:\n{}", r.out);
+    assert!(
+        r.out.contains("@acme/compiler"),
+        "the missing dependency is reported:\n{}",
+        r.out
+    );
     c.bit.publish(&h, &Package::new("@acme/compiler", "2.0.68"));
     let r = c.install(&h, "install");
     assert!(r.ok, "{}", r.out);
-    assert!(h.read("bit.lock").contains("\"@acme/compiler@2.0.68\""), "{}", r.out);
+    assert!(
+        h.read("bit.lock").contains("\"@acme/compiler@2.0.68\""),
+        "{}",
+        r.out
+    );
     let env = std::fs::canonicalize(h.path("node_modules/@other/env-like")).unwrap();
-    assert!(env.parent().unwrap().parent().unwrap().join("@acme/compiler/package.json").exists(), "{}", env.display());
+    assert!(
+        env.parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("@acme/compiler/package.json")
+            .exists(),
+        "{}",
+        env.display()
+    );
 }
 
 /// A bit.lock whose entry lacks a dependency the package declares (written by an earlier install that lost it):
@@ -330,7 +545,11 @@ fn install_force_heals_a_lock_entry_missing_a_dependency() {
     let h = Helper::new();
     let c = Cloud::new(&h);
     c.bit.publish(&h, &Package::new("@acme/compiler", "2.0.68"));
-    c.npm.publish(&h, &Package::new("@other/env-like", "1.0.0").manifest(json!({ "dependencies": { "@acme/compiler": "2.0.68" } })));
+    c.npm.publish(
+        &h,
+        &Package::new("@other/env-like", "1.0.0")
+            .manifest(json!({ "dependencies": { "@acme/compiler": "2.0.68" } })),
+    );
     let r = c.install(&h, "install @other/env-like@1.0.0");
     assert!(r.ok, "{}", r.out);
     // the entry as a lossy install wrote it: no @acme/compiler
@@ -340,13 +559,29 @@ fn install_force_heals_a_lock_entry_missing_a_dependency() {
     let resolved = lock["packages"]["resolved"].as_object_mut().unwrap();
     resolved.remove("@acme/compiler@2.0.68");
     resolved["@other/env-like@1.0.0"]["deps"] = json!([]);
-    h.write("bit.lock", &format!("{header}\n{}", serde_json::to_string_pretty(&lock).unwrap()));
+    h.write(
+        "bit.lock",
+        &format!("{header}\n{}", serde_json::to_string_pretty(&lock).unwrap()),
+    );
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let r = c.install(&h, "install --force");
     assert!(r.ok, "{}", r.out);
-    assert!(h.read("bit.lock").contains("\"@acme/compiler@2.0.68\""), "{}", r.out);
+    assert!(
+        h.read("bit.lock").contains("\"@acme/compiler@2.0.68\""),
+        "{}",
+        r.out
+    );
     let env = std::fs::canonicalize(h.path("node_modules/@other/env-like")).unwrap();
-    assert!(env.parent().unwrap().parent().unwrap().join("@acme/compiler/package.json").exists(), "{}", env.display());
+    assert!(
+        env.parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("@acme/compiler/package.json")
+            .exists(),
+        "{}",
+        env.display()
+    );
 }
 
 // ---------------------------------------------------------------- npm and bit.cloud's registry, local
@@ -380,7 +615,11 @@ impl Cloud {
         if store.is_symlink() {
             // (a directory link on Windows: `unlink` removes it as one)
             unlink(&store);
-            assert!(std::fs::symlink_metadata(&store).is_err(), "{} stays", store.display());
+            assert!(
+                std::fs::symlink_metadata(&store).is_err(),
+                "{} stays",
+                store.display()
+            );
         }
         let npm = h.extra_npm_registry("npm", &[]);
         let bit = match token {
@@ -388,7 +627,11 @@ impl Cloud {
             None => h.extra_npm_registry("bit-registry", &[]),
         };
         bit.publish(h, &Package::new("@acme/design.theme", "1.0.0"));
-        bit.publish(h, &Package::new("@acme/design.button", "1.0.0").manifest(json!({ "dependencies": { "@acme/design.theme": "^1.0.0" } })));
+        bit.publish(
+            h,
+            &Package::new("@acme/design.button", "1.0.0")
+                .manifest(json!({ "dependencies": { "@acme/design.theme": "^1.0.0" } })),
+        );
         let globals = h.root.join("home/bit-globals");
         std::fs::create_dir_all(globals.join("config")).unwrap();
         let config = match token {
@@ -398,7 +641,13 @@ impl Cloud {
         std::fs::write(globals.join("config/config.json"), config.to_string()).unwrap();
         let npm_front = Front::start(Some(&npm.url));
         let bit_front = Front::proxy(&bit.url, &npm_front.url);
-        Cloud { npm, npm_front, bit, bit_front, globals: globals.display().to_string() }
+        Cloud {
+            npm,
+            npm_front,
+            bit,
+            bit_front,
+            globals: globals.display().to_string(),
+        }
     }
 
     /// `bit <line>` against these registries (bit.cloud itself stays off: only a loopback stand-in answers)
@@ -421,7 +670,8 @@ impl Cloud {
 }
 
 fn installed_version(h: &Helper, name: &str) -> String {
-    let p: Value = serde_json::from_str(&h.read(&format!("node_modules/{name}/package.json"))).unwrap();
+    let p: Value =
+        serde_json::from_str(&h.read(&format!("node_modules/{name}/package.json"))).unwrap();
     p["version"].as_str().unwrap_or_default().to_string()
 }
 
@@ -466,19 +716,28 @@ impl Front {
         let port = listener.local_addr().unwrap().port();
         let split = |u: &str| {
             let rest = u.strip_prefix("http://").unwrap();
-            rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()))
+            rest.split_once('/')
+                .map(|(h, p)| (h.to_string(), format!("/{p}")))
+                .unwrap_or((rest.to_string(), String::new()))
         };
         let path = upstream.map(|u| split(u).1).unwrap_or_default();
-        let ups = Upstreams { first: upstream.map(|u| split(u).0), on_404: on_404.map(|u| split(u).0) };
+        let ups = Upstreams {
+            first: upstream.map(|u| split(u).0),
+            on_404: on_404.map(|u| split(u).0),
+        };
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let recorded = seen.clone();
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let (seen, ups, failures_left) = (recorded.clone(), ups.clone(), failures_left.clone());
+                let (seen, ups, failures_left) =
+                    (recorded.clone(), ups.clone(), failures_left.clone());
                 std::thread::spawn(move || serve_client(client, &ups, &seen, &failures_left));
             }
         });
-        Front { url: format!("http://127.0.0.1:{port}{path}"), seen }
+        Front {
+            url: format!("http://127.0.0.1:{port}{path}"),
+            seen,
+        }
     }
 
     fn heads(&self) -> Vec<String> {
@@ -488,16 +747,23 @@ impl Front {
     /// Some request's line has `part` (a path, lowercase).
     fn asked(&self, part: &str) -> bool {
         let part = part.to_lowercase();
-        self.heads().iter().any(|h| h.lines().next().is_some_and(|l| l.contains(&part)))
+        self.heads()
+            .iter()
+            .any(|h| h.lines().next().is_some_and(|l| l.contains(&part)))
     }
 }
 
 /// One request sent to `upstream` (`host:port`) on a connection of its own, its whole answer.
 fn forward(upstream: &str, lines: &[&str], body: &[u8]) -> Option<Vec<u8>> {
     let mut up = TcpStream::connect(upstream).ok()?;
-    let mut lines: Vec<&str> = lines.iter().copied().filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+    let mut lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.to_lowercase().starts_with("connection:"))
+        .collect();
     lines.push("Connection: close");
-    up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).ok()?;
+    up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+        .ok()?;
     up.write_all(body).ok()?;
     let mut answer = Vec::new();
     let _ = up.read_to_end(&mut answer);
@@ -505,17 +771,25 @@ fn forward(upstream: &str, lines: &[&str], body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// One client connection: its requests, one after another, each forwarded on a connection of its own.
-fn serve_client(mut client: TcpStream, ups: &Upstreams, seen: &Mutex<Vec<String>>, failures_left: &std::sync::atomic::AtomicUsize) {
+fn serve_client(
+    mut client: TcpStream,
+    ups: &Upstreams,
+    seen: &Mutex<Vec<String>>,
+    failures_left: &std::sync::atomic::AtomicUsize,
+) {
     use std::sync::atomic::Ordering;
     loop {
-        let Some((head, body)) = read_request(&mut client) else { return };
+        let Some((head, body)) = read_request(&mut client) else {
+            return;
+        };
         seen.lock().unwrap().push(head.to_lowercase());
         let mut left = failures_left.load(Ordering::SeqCst);
         let fail = loop {
             if left == 0 {
                 break false;
             }
-            match failures_left.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            match failures_left.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => break true,
                 Err(now) => left = now,
             }
@@ -530,10 +804,20 @@ fn serve_client(mut client: TcpStream, ups: &Upstreams, seen: &Mutex<Vec<String>
             return;
         };
         let lines: Vec<&str> = head.split("\r\n").collect();
-        let Some(mut answer) = forward(upstream, &lines, &body) else { return };
+        let Some(mut answer) = forward(upstream, &lines, &body) else {
+            return;
+        };
         // (not the registry's: npm's, as bit.cloud's registry proxies it - without the user's token)
-        if let Some(npm) = ups.on_404.as_deref().filter(|_| answer.starts_with(b"HTTP/1.1 404")) {
-            let mut proxied: Vec<&str> = lines.iter().copied().filter(|l| !l.to_lowercase().starts_with("authorization:")).collect();
+        if let Some(npm) = ups
+            .on_404
+            .as_deref()
+            .filter(|_| answer.starts_with(b"HTTP/1.1 404"))
+        {
+            let mut proxied: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| !l.to_lowercase().starts_with("authorization:"))
+                .collect();
             proxied.push(PROXIED);
             match forward(npm, &proxied, &body) {
                 Some(a) => answer = a,
@@ -561,7 +845,14 @@ fn read_request(client: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         }
     }
     let head = String::from_utf8_lossy(&buf[..buf.len() - 4]).to_string();
-    let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+    let len = head
+        .lines()
+        .find_map(|l| {
+            l.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+        })
+        .unwrap_or(0);
     let mut body = vec![0u8; len];
     client.read_exact(&mut body).ok()?;
     Some((head, body))

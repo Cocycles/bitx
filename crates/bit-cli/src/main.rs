@@ -1,51 +1,51 @@
 use anyhow::Result;
 use bit_core::program::BIT;
 
+mod account_cmds;
 mod agents_view;
 mod api_refresh;
+mod app_view;
+mod apply_cmd;
 mod background;
 mod ci_cmds;
 mod clone_cmds;
-mod commands;
-mod help_view;
-mod install_method;
-mod upgrade_cmd;
-mod remote_cmds;
-mod list_view;
-mod app_view;
-mod pretty;
-mod units_view;
-mod progress_view;
-mod workspace_cmds;
-mod show_view;
-mod diff_view;
-mod lane_view;
-mod component_cmds;
-mod account_cmds;
-mod generator_cmds;
-mod system_cmds;
-mod update_view;
-mod link_view;
-mod link_as;
-mod stash_view;
-mod pkg_view;
-mod switch_view;
-mod export_view;
-mod ripple_view;
-mod info_view;
-mod validate_view;
-mod graph_view;
-mod graph_render;
-mod impact_markdown;
-mod ide;
 mod cloud_cmds;
-mod apply_cmd;
-mod doctor_view;
-mod script_view;
+mod commands;
+mod component_cmds;
 mod debug_load_view;
-mod sign_view;
+mod diff_view;
+mod doctor_view;
+mod export_view;
+mod generator_cmds;
+mod graph_render;
+mod graph_view;
+mod help_view;
+mod ide;
+mod impact_markdown;
 #[cfg(feature = "dev-tools")]
 mod importer_cmds;
+mod info_view;
+mod install_method;
+mod lane_view;
+mod link_as;
+mod link_view;
+mod list_view;
+mod pkg_view;
+mod pretty;
+mod progress_view;
+mod remote_cmds;
+mod ripple_view;
+mod script_view;
+mod show_view;
+mod sign_view;
+mod stash_view;
+mod switch_view;
+mod system_cmds;
+mod units_view;
+mod update_view;
+mod upgrade_cmd;
+mod validate_view;
+mod workspace_cmds;
 
 /// Ctrl-C: the default (end the process), except while an export's request runs (uploading, or bit.cloud
 /// storing it) - a running export isn't cut off: the first press says so, a second one leaves (bit.cloud still
@@ -83,7 +83,11 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// default action ends bitx - they used to be left building and serving on their own
 #[cfg(unix)]
 extern "C" fn on_terminate(sig: libc::c_int) {
-    bit_core::diag::on_signal(if sig == libc::SIGHUP { "SIGHUP" } else { "SIGTERM" });
+    bit_core::diag::on_signal(if sig == libc::SIGHUP {
+        "SIGHUP"
+    } else {
+        "SIGTERM"
+    });
     bit_core::children::terminate_all();
     bit_core::children::remove_temp_files();
     unsafe {
@@ -98,13 +102,23 @@ extern "C" fn on_terminate(sig: libc::c_int) {
 mod win_ctrl {
     use std::sync::atomic::{AtomicBool, Ordering};
     extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
     }
     unsafe extern "system" fn handler(ctrl: u32) -> i32 {
         static WARNED: AtomicBool = AtomicBool::new(false);
         // CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1
-        bit_core::diag::on_signal(if ctrl == 0 || ctrl == 1 { "Ctrl-C" } else { "console closed" });
-        if (ctrl == 0 || ctrl == 1) && bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
+        bit_core::diag::on_signal(if ctrl == 0 || ctrl == 1 {
+            "Ctrl-C"
+        } else {
+            "console closed"
+        });
+        if (ctrl == 0 || ctrl == 1)
+            && bit_core::export::IN_FLIGHT.load(Ordering::SeqCst)
+            && !WARNED.swap(true, Ordering::SeqCst)
+        {
             eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
         }
@@ -134,9 +148,18 @@ fn main() {
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, on_terminate as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_terminate as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            on_interrupt as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_terminate as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            on_terminate as *const () as libc::sighandler_t,
+        );
     }
     // the env tools bitx runs (Babel, PostCSS, …) don't nag about their browsers data - Browserslist's "caniuse-lite
     // is outdated. Please run: npx update-browserslist-db": that data is inside the env's dependencies, not the user's
@@ -180,7 +203,15 @@ fn command_name() -> Option<String> {
     while i < args.len() {
         let a = &args[i];
         // (the global flags that take a value)
-        if a == "--token" || a == "--log" && args.get(i + 1).is_some_and(|v| matches!(v.as_str(), "debug" | "trace" | "info" | "warn" | "error" | "silly")) {
+        if a == "--token"
+            || a == "--log"
+                && args.get(i + 1).is_some_and(|v| {
+                    matches!(
+                        v.as_str(),
+                        "debug" | "trace" | "info" | "warn" | "error" | "silly"
+                    )
+                })
+        {
             i += 2;
             continue;
         }
@@ -201,17 +232,32 @@ fn log_panics() {
         bit_core::diag::panicked(info);
         print(info);
         let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
-        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --report`)", log.display());
+        eprintln!(
+            "bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --report`)",
+            log.display()
+        );
     }));
 }
 
 /// In a CI that masks values on request (GitHub Actions, Azure Pipelines): the bit.cloud token bitx reads from its
 /// config, `BIT_CLOUD_TOKEN` or `BIT_CONFIG_USER_TOKEN` (both, when both are set), masked before anything could echo it.
 fn mask_secrets() {
-    if matches!(bit_core::ci_format::format(), Some(bit_core::ci_format::Format::GitHub | bit_core::ci_format::Format::Azure)) {
-        let mut tokens: Vec<String> = bit_core::remote::GlobalConfig::load().token().into_iter().collect();
-        for k in [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV] {
-            if let Some(t) = std::env::var(k).ok().filter(|t| !t.trim().is_empty() && !tokens.contains(t)) {
+    if matches!(
+        bit_core::ci_format::format(),
+        Some(bit_core::ci_format::Format::GitHub | bit_core::ci_format::Format::Azure)
+    ) {
+        let mut tokens: Vec<String> = bit_core::remote::GlobalConfig::load()
+            .token()
+            .into_iter()
+            .collect();
+        for k in [
+            bit_core::remote::TOKEN_ENV,
+            bit_core::remote::LEGACY_TOKEN_ENV,
+        ] {
+            if let Some(t) = std::env::var(k)
+                .ok()
+                .filter(|t| !t.trim().is_empty() && !tokens.contains(t))
+            {
                 tokens.push(t);
             }
         }
@@ -229,8 +275,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     // (clap's own exits - help, version, a usage error - logged with their code)
-    let matches = commands::command().try_get_matches_from(default_subcommands(args)).unwrap_or_else(|e| clap_exit(e));
-    <commands::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| clap_exit(e)).run()
+    let matches = commands::command()
+        .try_get_matches_from(default_subcommands(args))
+        .unwrap_or_else(|e| clap_exit(e));
+    <commands::Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        .unwrap_or_else(|e| clap_exit(e))
+        .run()
 }
 
 /// clap's `Error::exit`, the command's end logged first.
@@ -247,7 +297,9 @@ fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
     }
     if args.get(1).is_some_and(|a| a == "lane") {
         let next = args.get(2).and_then(|a| a.to_str());
-        if next.is_none() || next.is_some_and(|a| a.starts_with('-') && !matches!(a, "-h" | "--help")) {
+        if next.is_none()
+            || next.is_some_and(|a| a.starts_with('-') && !matches!(a, "-h" | "--help"))
+        {
             args.insert(2, "list".into());
         }
     }

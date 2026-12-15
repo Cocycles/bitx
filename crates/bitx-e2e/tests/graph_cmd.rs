@@ -22,11 +22,19 @@ fn git(h: &Helper, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn package(h: &Helper, dir: &str, pj: Value, index: &str) {
-    h.write(&format!("{dir}/package.json"), &serde_json::to_string_pretty(&pj).unwrap());
+    h.write(
+        &format!("{dir}/package.json"),
+        &serde_json::to_string_pretty(&pj).unwrap(),
+    );
     h.write(&format!("{dir}/index.ts"), index);
 }
 
@@ -37,11 +45,29 @@ fn workspace() -> Helper {
     h.remove(".bitmap");
     h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["apps/*", "services/*", "packages/*"] }).to_string());
     package(&h, "apps/web", json!({ "name": "web", "version": "1.0.0", "main": "index.ts", "dependencies": { "next": "14.0.0", "ui": "workspace:*", "utils": "workspace:*" } }), "import { button } from 'ui';\nimport { format } from 'utils';\nexport const page = () => button(format(1));\n");
-    package(&h, "services/api", json!({ "name": "api", "version": "1.0.0", "main": "index.ts", "dependencies": { "express": "4.0.0", "utils": "workspace:*" } }), "import { format } from 'utils';\nexport const handler = () => format(2);\n");
+    package(
+        &h,
+        "services/api",
+        json!({ "name": "api", "version": "1.0.0", "main": "index.ts", "dependencies": { "express": "4.0.0", "utils": "workspace:*" } }),
+        "import { format } from 'utils';\nexport const handler = () => format(2);\n",
+    );
     package(&h, "packages/ui", json!({ "name": "ui", "version": "2.1.0", "main": "index.ts", "dependencies": { "utils": "workspace:*" }, "devDependencies": { "testkit": "workspace:*" } }), "import { format } from 'utils';\nexport const button = (s: string) => `[${format(s.length)}]`;\n");
-    h.write("packages/ui/index.spec.ts", "import { render } from 'testkit';\nrender();\n");
-    package(&h, "packages/utils", json!({ "name": "utils", "version": "3.0.0", "main": "index.ts" }), "export const format = (n: number) => String(n);\n");
-    package(&h, "packages/testkit", json!({ "name": "testkit", "version": "1.0.0", "main": "index.ts" }), "export const render = () => true;\n");
+    h.write(
+        "packages/ui/index.spec.ts",
+        "import { render } from 'testkit';\nrender();\n",
+    );
+    package(
+        &h,
+        "packages/utils",
+        json!({ "name": "utils", "version": "3.0.0", "main": "index.ts" }),
+        "export const format = (n: number) => String(n);\n",
+    );
+    package(
+        &h,
+        "packages/testkit",
+        json!({ "name": "testkit", "version": "1.0.0", "main": "index.ts" }),
+        "export const render = () => true;\n",
+    );
     git(&h, &["init", "-q", "-b", "main"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
@@ -50,11 +76,33 @@ fn workspace() -> Helper {
 
 /// The id a unit's label stands for in the JSON (`<scope>/<name>`, whatever scope the workspace gives it).
 fn names(v: &Value) -> Vec<String> {
-    v["nodes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().rsplit('/').next().unwrap().split('@').next().unwrap().to_string()).collect()
+    v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            n.as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
 }
 
 fn row<'a>(out: &'a str, name: &str) -> &'a str {
-    out.lines().find(|l| l.trim_start().trim_start_matches('●').trim_start().starts_with(&format!("{name} "))).unwrap_or_else(|| panic!("no row for {name} in\n{out}"))
+    out.lines()
+        .find(|l| {
+            l.trim_start()
+                .trim_start_matches('●')
+                .trim_start()
+                .starts_with(&format!("{name} "))
+        })
+        .unwrap_or_else(|| panic!("no row for {name} in\n{out}"))
 }
 
 /// no id: the layered view - a header with the counts, apps and services first, then libraries (a unit above what it
@@ -66,13 +114,32 @@ fn the_terminal_view_is_layered() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0].trim(), "ws · 5 units · 5 dependencies", "{out}");
     let pos = |s: &str| lines.iter().position(|l| *l == row(&out, s)).unwrap();
-    let heading = |s: &str| lines.iter().position(|l| l.trim() == s).unwrap_or_else(|| panic!("no {s} in\n{out}"));
-    assert!(heading("apps & services") < pos("api") && pos("web") < heading("libraries"), "{out}");
-    assert!(pos("ui") < pos("utils") && pos("ui") < pos("testkit"), "{out}");
-    assert!(row(&out, "web").contains("app") && row(&out, "web").contains("→ ui, utils"), "{out}");
+    let heading = |s: &str| {
+        lines
+            .iter()
+            .position(|l| l.trim() == s)
+            .unwrap_or_else(|| panic!("no {s} in\n{out}"))
+    };
+    assert!(
+        heading("apps & services") < pos("api") && pos("web") < heading("libraries"),
+        "{out}"
+    );
+    assert!(
+        pos("ui") < pos("utils") && pos("ui") < pos("testkit"),
+        "{out}"
+    );
+    assert!(
+        row(&out, "web").contains("app") && row(&out, "web").contains("→ ui, utils"),
+        "{out}"
+    );
     assert!(row(&out, "api").contains("service"), "{out}");
     let ui = row(&out, "ui");
-    assert!(ui.contains("library") && ui.contains("→ utils (dev: testkit)") && ui.contains("used by web"), "{out}");
+    assert!(
+        ui.contains("library")
+            && ui.contains("→ utils (dev: testkit)")
+            && ui.contains("used by web"),
+        "{out}"
+    );
     assert!(row(&out, "utils").contains("used by api, ui, web"), "{out}");
     // not a terminal: no colors
     assert!(!h.run("graph").out.contains('\x1b'));
@@ -84,14 +151,25 @@ fn one_unit_shows_its_uses_and_used_by_trees() {
     let h = workspace();
     let out = h.bit("graph ui");
     let first = out.lines().next().unwrap();
-    assert!(first.contains("ui · library · 2.1.0") && first.contains("uses 2") && first.contains("used by 1"), "{out}");
+    assert!(
+        first.contains("ui · library · 2.1.0")
+            && first.contains("uses 2")
+            && first.contains("used by 1"),
+        "{out}"
+    );
     assert!(out.contains("uses") && out.contains("used by"), "{out}");
-    assert!(out.contains("├─ testkit (dev)") && out.contains("└─ utils"), "{out}");
+    assert!(
+        out.contains("├─ testkit (dev)") && out.contains("└─ utils"),
+        "{out}"
+    );
     assert!(out.contains("└─ web"), "{out}");
     // web → ui → utils and web → utils: utils is shown once, then marked
     let web = h.bit("graph web");
     assert!(web.contains("└─ utils"), "{web}");
-    assert!(!web.contains("(deduped)"), "utils has nothing under it to repeat:\n{web}");
+    assert!(
+        !web.contains("(deduped)"),
+        "utils has nothing under it to repeat:\n{web}"
+    );
 }
 
 /// A package workspace whose packages are npm-scoped (`@shop/<name>`) under an owned default scope (`acme.shop`):
@@ -100,24 +178,58 @@ fn one_unit_shows_its_uses_and_used_by_trees() {
 fn npm_scoped_packages_under_an_owned_scope() {
     let h = Helper::new_with_scope("acme.shop");
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "shop", "private": true, "workspaces": ["apps/*", "packages/*"] }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "shop", "private": true, "workspaces": ["apps/*", "packages/*"] })
+            .to_string(),
+    );
     package(&h, "apps/web", json!({ "name": "@shop/web", "version": "1.0.0", "main": "index.ts", "dependencies": { "next": "14.0.0", "@shop/menu": "workspace:*", "@shop/money": "workspace:*" } }), "import { menu } from '@shop/menu';\nimport { price } from '@shop/money';\nexport const page = () => menu() + price(1);\n");
-    package(&h, "packages/menu", json!({ "name": "@shop/menu", "version": "1.0.0", "main": "index.ts", "dependencies": { "@shop/money": "workspace:^" } }), "import { price } from '@shop/money';\nexport const menu = () => price(2);\n");
-    package(&h, "packages/money", json!({ "name": "@shop/money", "version": "1.4.1", "main": "index.ts" }), "export const price = (n: number) => String(n);\n");
+    package(
+        &h,
+        "packages/menu",
+        json!({ "name": "@shop/menu", "version": "1.0.0", "main": "index.ts", "dependencies": { "@shop/money": "workspace:^" } }),
+        "import { price } from '@shop/money';\nexport const menu = () => price(2);\n",
+    );
+    package(
+        &h,
+        "packages/money",
+        json!({ "name": "@shop/money", "version": "1.4.1", "main": "index.ts" }),
+        "export const price = (n: number) => String(n);\n",
+    );
     git(&h, &["init", "-q", "-b", "main"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
     let v = h.json("graph");
-    let nodes: Vec<&str> = v["nodes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
-    assert!(nodes.len() == 3 && nodes.iter().all(|n| n.starts_with("acme.shop/")), "{v}");
+    let nodes: Vec<&str> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert!(
+        nodes.len() == 3 && nodes.iter().all(|n| n.starts_with("acme.shop/")),
+        "{v}"
+    );
     assert_eq!(v["edges"].as_array().unwrap().len(), 3, "{v}");
     let out = h.bit("graph");
-    assert_eq!(out.lines().next().unwrap().trim(), "ws · 3 units · 3 dependencies", "{out}");
+    assert_eq!(
+        out.lines().next().unwrap().trim(),
+        "ws · 3 units · 3 dependencies",
+        "{out}"
+    );
     assert!(row(&out, "web").contains("→ menu, money"), "{out}");
-    assert!(row(&out, "menu").contains("→ money") && row(&out, "menu").contains("used by web"), "{out}");
+    assert!(
+        row(&out, "menu").contains("→ money") && row(&out, "menu").contains("used by web"),
+        "{out}"
+    );
     assert!(row(&out, "money").contains("used by menu, web"), "{out}");
     let focus = h.bit("graph money");
-    assert!(focus.contains("money · library · 1.4.1") && focus.contains("├─ menu") && focus.contains("└─ web"), "{focus}");
+    assert!(
+        focus.contains("money · library · 1.4.1")
+            && focus.contains("├─ menu")
+            && focus.contains("└─ web"),
+        "{focus}"
+    );
 }
 
 /// `--mermaid`: a flowchart GitHub renders - apps and services as stadiums, dev edges dotted.
@@ -126,12 +238,18 @@ fn mermaid() {
     let h = workspace();
     let out = h.bit("graph --mermaid");
     assert!(out.starts_with("flowchart TD\n"), "{out}");
-    assert!(out.contains("([\"web\"])") && out.contains("([\"api\"])") && out.contains("[\"utils\"]"), "{out}");
+    assert!(
+        out.contains("([\"web\"])") && out.contains("([\"api\"])") && out.contains("[\"utils\"]"),
+        "{out}"
+    );
     assert_eq!(out.matches(" --> ").count(), 4, "{out}");
     assert_eq!(out.matches(" -.->|dev| ").count(), 1, "{out}");
     // an id: it and what it uses, marked
     let ui = h.bit("graph ui --mermaid");
-    assert!(!ui.contains("\"web\"") && ui.contains("\"testkit\"") && ui.contains("class n"), "{ui}");
+    assert!(
+        !ui.contains("\"web\"") && ui.contains("\"testkit\"") && ui.contains("class n"),
+        "{ui}"
+    );
 }
 
 /// `--dot`: Graphviz text, nodes by their full ids.
@@ -139,9 +257,18 @@ fn mermaid() {
 fn dot() {
     let h = workspace();
     let out = h.bit("graph --dot");
-    assert!(out.starts_with("digraph \"ws\" {\n") && out.trim_end().ends_with('}'), "{out}");
-    assert!(out.contains("/web\" [label=\"web\", style=rounded];"), "{out}");
-    assert!(out.contains("/ui\" -> \"") && out.contains("[style=dashed, label=\"dev\"];"), "{out}");
+    assert!(
+        out.starts_with("digraph \"ws\" {\n") && out.trim_end().ends_with('}'),
+        "{out}"
+    );
+    assert!(
+        out.contains("/web\" [label=\"web\", style=rounded];"),
+        "{out}"
+    );
+    assert!(
+        out.contains("/ui\" -> \"") && out.contains("[style=dashed, label=\"dev\"];"),
+        "{out}"
+    );
     assert_eq!(out.matches(" -> ").count(), 5, "{out}");
 }
 
@@ -151,8 +278,16 @@ fn dot() {
 fn json_keeps_its_shape() {
     let h = workspace();
     let v = h.json("graph");
-    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["nodes", "edges"]);
-    let nodes: Vec<&str> = v["nodes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["nodes", "edges"]
+    );
+    let nodes: Vec<&str> = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
     let mut sorted = nodes.clone();
     sorted.sort();
     assert_eq!(nodes, sorted);
@@ -166,8 +301,18 @@ fn json_keeps_its_shape() {
     let e = &edges[0];
     let mut fields: Vec<&String> = e.as_object().unwrap().keys().collect();
     fields.sort();
-    assert_eq!(fields, ["attr", "bidirectional", "id", "sourceId", "targetId"]);
-    assert_eq!(e["id"], format!("{}->{}", e["sourceId"].as_str().unwrap(), e["targetId"].as_str().unwrap()));
+    assert_eq!(
+        fields,
+        ["attr", "bidirectional", "id", "sourceId", "targetId"]
+    );
+    assert_eq!(
+        e["id"],
+        format!(
+            "{}->{}",
+            e["sourceId"].as_str().unwrap(),
+            e["targetId"].as_str().unwrap()
+        )
+    );
     assert!(edges.iter().any(|e| e["attr"] == "dev"), "{v}");
 }
 
@@ -198,8 +343,14 @@ fn one_direction() {
     users.sort();
     assert_eq!(users, ["api", "ui", "utils", "web"]);
     let out = h.bit("graph utils --dependents");
-    assert!(out.contains("used by") && !out.lines().any(|l| l.trim() == "uses"), "{out}");
-    assert!(out.contains("├─ ui") && out.contains("│  └─ web") && out.contains("api"), "{out}");
+    assert!(
+        out.contains("used by") && !out.lines().any(|l| l.trim() == "uses"),
+        "{out}"
+    );
+    assert!(
+        out.contains("├─ ui") && out.contains("│  └─ web") && out.contains("api"),
+        "{out}"
+    );
     let out = h.bit("graph ui --dependencies");
     assert!(!out.contains("used by") && out.contains("testkit"), "{out}");
 }
@@ -212,7 +363,12 @@ fn a_pattern() {
     found.sort();
     assert_eq!(found, ["testkit", "ui", "utils"]);
     let out = h.bit("graph u*");
-    assert!(row(&out, "ui").contains('●') && row(&out, "utils").contains('●') && !row(&out, "testkit").contains('●'), "{out}");
+    assert!(
+        row(&out, "ui").contains('●')
+            && row(&out, "utils").contains('●')
+            && !row(&out, "testkit").contains('●'),
+        "{out}"
+    );
     assert!(!h.run("graph nothing-here").ok);
 }
 
@@ -220,7 +376,10 @@ fn a_pattern() {
 #[test]
 fn changed() {
     let h = workspace();
-    assert!(h.bit("graph --changed").contains("no unit changed"), "nothing changed yet");
+    assert!(
+        h.bit("graph --changed").contains("no unit changed"),
+        "nothing changed yet"
+    );
     git(&h, &["checkout", "-q", "-b", "feature"]);
     h.write("packages/ui/index.ts", "import { format } from 'utils';\nexport const button = (s: string) => `<${format(s.length)}>`;\n");
     git(&h, &["commit", "-qam", "ui: angle brackets"]);
@@ -228,7 +387,10 @@ fn changed() {
     v.sort();
     assert_eq!(v, ["testkit", "ui", "utils", "web"]);
     let out = h.bit("graph --changed");
-    assert!(row(&out, "ui").contains('●') && !row(&out, "web").contains('●'), "{out}");
+    assert!(
+        row(&out, "ui").contains('●') && !row(&out, "web").contains('●'),
+        "{out}"
+    );
     assert!(!out.contains("api"), "{out}");
 }
 
@@ -239,7 +401,11 @@ fn contents(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
-            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = p
+                .strip_prefix(dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             if p.is_dir() {
                 stack.push(p);
             } else if rel != ".git/index" {
@@ -265,15 +431,34 @@ fn graph_writes_nothing() {
         None => std::fs::remove_file(&lock).unwrap(),
     }
     let before = contents(&h.ws);
-    for line in ["graph", "graph --json", "graph --mermaid", "graph --dot", "graph ui", "graph u* --depth 1", "graph --changed", "graph --cycles", "graph --include-dependencies"] {
+    for line in [
+        "graph",
+        "graph --json",
+        "graph --mermaid",
+        "graph --dot",
+        "graph ui",
+        "graph u* --depth 1",
+        "graph --changed",
+        "graph --cycles",
+        "graph --include-dependencies",
+    ] {
         h.bit(line);
         let after = contents(&h.ws);
-        let changed: Vec<&String> = after.iter().filter(|f| !before.contains(f)).map(|(p, _)| p).chain(before.iter().filter(|f| !after.contains(f)).map(|(p, _)| p)).collect();
+        let changed: Vec<&String> = after
+            .iter()
+            .filter(|f| !before.contains(f))
+            .map(|(p, _)| p)
+            .chain(before.iter().filter(|f| !after.contains(f)).map(|(p, _)| p))
+            .collect();
         assert!(changed.is_empty(), "bitx {line} wrote {changed:?}");
     }
     // the case is one status writes in
     h.bit("status");
-    assert_ne!(std::fs::read(&lock).ok(), untagged, "status was expected to sync bit.lock");
+    assert_ne!(
+        std::fs::read(&lock).ok(),
+        untagged,
+        "status was expected to sync bit.lock"
+    );
 }
 
 /// A stand-in for bit.cloud's API: every request answered with `listScopes` = `scopes` (as clone.rs's).
@@ -313,7 +498,10 @@ fn files(dir: &std::path::Path) -> Vec<(String, u64)> {
             if p.is_dir() {
                 stack.push(p);
             } else {
-                out.push((p.strip_prefix(dir).unwrap().display().to_string(), e.metadata().map(|m| m.len()).unwrap_or(0)));
+                out.push((
+                    p.strip_prefix(dir).unwrap().display().to_string(),
+                    e.metadata().map(|m| m.len()).unwrap_or(0),
+                ));
             }
         }
     }
@@ -346,19 +534,52 @@ fn two_scopes() -> (Helper, Helper) {
 #[test]
 fn a_remote_scope() {
     let (h, a) = two_scopes();
-    let before = (files(&a.ws), files(&h.root.join("my-org.alpha")), files(&h.root.join("my-org.beta")));
+    let before = (
+        files(&a.ws),
+        files(&h.root.join("my-org.alpha")),
+        files(&h.root.join("my-org.beta")),
+    );
     let out = a.bit("graph my-org.alpha");
-    assert_eq!(out.lines().next().unwrap().trim(), "my-org.alpha · 2 components · 1 dependency", "{out}");
-    assert!(row(&out, "a1").contains("→ a2") && row(&out, "a2").contains("used by a1"), "{out}");
-    assert!(out.contains("uses 1 other scope: my-org.beta (1 component)"), "{out}");
+    assert_eq!(
+        out.lines().next().unwrap().trim(),
+        "my-org.alpha · 2 components · 1 dependency",
+        "{out}"
+    );
+    assert!(
+        row(&out, "a1").contains("→ a2") && row(&out, "a2").contains("used by a1"),
+        "{out}"
+    );
+    assert!(
+        out.contains("uses 1 other scope: my-org.beta (1 component)"),
+        "{out}"
+    );
     let v = a.json("graph my-org.alpha");
-    assert_eq!(v["nodes"], json!(["my-org.alpha/a1", "my-org.alpha/a2"]), "{v}");
-    assert_eq!(v["edges"][0]["id"], "my-org.alpha/a1->my-org.alpha/a2", "{v}");
-    assert_eq!(v["outsideScopes"], json!([{ "scope": "my-org.beta", "dependents": ["my-org.alpha/a1"] }]), "{v}");
+    assert_eq!(
+        v["nodes"],
+        json!(["my-org.alpha/a1", "my-org.alpha/a2"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["edges"][0]["id"], "my-org.alpha/a1->my-org.alpha/a2",
+        "{v}"
+    );
+    assert_eq!(
+        v["outsideScopes"],
+        json!([{ "scope": "my-org.beta", "dependents": ["my-org.alpha/a1"] }]),
+        "{v}"
+    );
     let all = a.json("graph my-org.alpha --include-dependencies");
     assert_eq!(all["nodes"].as_array().unwrap().len(), 3, "{all}");
     assert!(a.bit("graph my-org.alpha --mermaid").contains("n0 --> n1"));
-    assert_eq!(before, (files(&a.ws), files(&h.root.join("my-org.alpha")), files(&h.root.join("my-org.beta"))), "graph wrote something");
+    assert_eq!(
+        before,
+        (
+            files(&a.ws),
+            files(&h.root.join("my-org.alpha")),
+            files(&h.root.join("my-org.beta"))
+        ),
+        "graph wrote something"
+    );
     // the workspace's own options don't apply
     assert!(!a.run("graph my-org.alpha --changed").ok);
 }
@@ -369,14 +590,36 @@ fn an_org() {
     let (h, a) = two_scopes();
     let api = org_api(&["my-org.alpha", "my-org.beta"]);
     a.bit(&format!("config set symphony_url {api}"));
-    let before = (files(&a.ws), files(&h.root.join("my-org.alpha")), files(&h.root.join("my-org.beta")));
+    let before = (
+        files(&a.ws),
+        files(&h.root.join("my-org.alpha")),
+        files(&h.root.join("my-org.beta")),
+    );
     let out = a.bit("graph my-org");
-    assert_eq!(out.lines().next().unwrap().trim(), "my-org · 2 scopes · 1 dependency", "{out}");
-    assert!(row(&out, "alpha").contains("2 components") && row(&out, "alpha").contains("→ beta"), "{out}");
-    assert!(row(&out, "beta").contains("1 component") && row(&out, "beta").contains("used by alpha"), "{out}");
+    assert_eq!(
+        out.lines().next().unwrap().trim(),
+        "my-org · 2 scopes · 1 dependency",
+        "{out}"
+    );
+    assert!(
+        row(&out, "alpha").contains("2 components") && row(&out, "alpha").contains("→ beta"),
+        "{out}"
+    );
+    assert!(
+        row(&out, "beta").contains("1 component") && row(&out, "beta").contains("used by alpha"),
+        "{out}"
+    );
     let v = a.json("graph my-org");
     assert_eq!(v["nodes"], json!(["my-org.alpha", "my-org.beta"]), "{v}");
     assert_eq!(v["edges"][0]["id"], "my-org.alpha->my-org.beta", "{v}");
     assert_eq!(v["failed"], json!([]), "{v}");
-    assert_eq!(before, (files(&a.ws), files(&h.root.join("my-org.alpha")), files(&h.root.join("my-org.beta"))), "graph wrote something");
+    assert_eq!(
+        before,
+        (
+            files(&a.ws),
+            files(&h.root.join("my-org.alpha")),
+            files(&h.root.join("my-org.beta"))
+        ),
+        "graph wrote something"
+    );
 }

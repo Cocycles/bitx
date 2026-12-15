@@ -41,7 +41,12 @@ fn fixture() -> Fixture {
     h.bit("export");
     let head_on_lane_b = head_of_lane(&h, "lane-b", "comp1");
     sw(&h, &format!("lane merge {R}/lane-a --resolve-unrelated -x"));
-    Fixture { _a: a, h, head_on_lane_a, head_on_lane_b }
+    Fixture {
+        _a: a,
+        h,
+        head_on_lane_a,
+        head_on_lane_b,
+    }
 }
 
 /// should get the file content according to their

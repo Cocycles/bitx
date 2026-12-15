@@ -75,16 +75,32 @@ struct Pass<'a> {
 pub fn resolve(g: &Graph, starts: &Starts) -> Resolved {
     let missing = missing_peers(g);
     let wanted: HashSet<String> = missing.values().flatten().cloned().collect();
-    let mut p = Pass { g, missing, wanted, nodes: Vec::new(), interned: HashMap::new(), reached: HashSet::new() };
+    let mut p = Pass {
+        g,
+        missing,
+        wanted,
+        nodes: Vec::new(),
+        interned: HashMap::new(),
+        reached: HashSet::new(),
+    };
     let is_env = |id: &str| starts.envs.contains(split_node_id(id).0);
 
     // the root's packages see each other (the root importer's dependencies)
     let mut root_scope: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_out: BTreeMap<String, usize> = BTreeMap::new();
-    let roots: Vec<(String, String)> = starts.root.iter().filter(|(_, id)| !is_env(id)).map(|(n, id)| (n.clone(), id.clone())).collect();
+    let roots: Vec<(String, String)> = starts
+        .root
+        .iter()
+        .filter(|(_, id)| !is_env(id))
+        .map(|(n, id)| (n.clone(), id.clone()))
+        .collect();
     p.visit_siblings(&roots, &mut root_scope, &mut root_out);
     // envs: their own importers, with the policy's packages
-    let policy_scope: BTreeMap<String, usize> = root_scope.iter().filter(|(n, _)| starts.policy.contains(*n)).map(|(n, v)| (n.clone(), *v)).collect();
+    let policy_scope: BTreeMap<String, usize> = root_scope
+        .iter()
+        .filter(|(n, _)| starts.policy.contains(*n))
+        .map(|(n, v)| (n.clone(), *v))
+        .collect();
     let mut start_of: BTreeMap<String, usize> = BTreeMap::new();
     for (name, id) in starts.root.iter().filter(|(_, id)| is_env(id)) {
         let v = p.visit(id, &policy_scope);
@@ -97,10 +113,16 @@ pub fn resolve(g: &Graph, starts: &Starts) -> Resolved {
     // context, so every node of the graph is laid out)
     let extra: HashSet<&String> = starts.extra.iter().collect();
     for id in starts.extra.iter().chain(g.edges.keys()) {
-        if start_of.contains_key(id) || (!extra.contains(id) && !is_env(id) && p.reached.contains(id.as_str())) {
+        if start_of.contains_key(id)
+            || (!extra.contains(id) && !is_env(id) && p.reached.contains(id.as_str()))
+        {
             continue;
         }
-        let v = if is_env(id) { p.visit(id, &policy_scope) } else { p.visit(id, &root_scope) };
+        let v = if is_env(id) {
+            p.visit(id, &policy_scope)
+        } else {
+            p.visit(id, &root_scope)
+        };
         start_of.insert(id.clone(), v);
     }
     p.emit(&start_of)
@@ -122,11 +144,15 @@ impl Pass<'_> {
     /// A node's required context peer `q` resolved to something other than what its id records: it needs its own id.
     fn rewired(&self, v: usize) -> bool {
         let n = &self.nodes[v];
-        let Some(required) = self.required(&n.orig) else { return false };
+        let Some(required) = self.required(&n.orig) else {
+            return false;
+        };
         let missing = self.missing.get(&n.orig).cloned().unwrap_or_default();
         let groups = split_node_id(&n.orig).1;
         missing.iter().zip(&n.resolved).any(|(q, r)| {
-            let Some(p) = r.filter(|_| required.contains(q)) else { return false };
+            let Some(p) = r.filter(|_| required.contains(q)) else {
+                return false;
+            };
             let provider = split_node_id(&self.nodes[p].orig).0;
             !groups.contains(&provider)
         })
@@ -141,16 +167,30 @@ impl Pass<'_> {
             return v;
         }
         let v = self.nodes.len();
-        self.nodes.push(VNode { orig: orig.to_string(), resolved: resolved.clone(), deps: Vec::new() });
+        self.nodes.push(VNode {
+            orig: orig.to_string(),
+            resolved: resolved.clone(),
+            deps: Vec::new(),
+        });
         self.interned.insert(key, v);
         self.reached.insert(orig.to_string());
         // (a workspace component's or another platform's package: its dependencies as they are)
         let fixed = (self.g.fixed)(orig);
         // the peers it gets from above: its optional ones, and its required context peers something above provides
-        let mut from_above = if fixed { BTreeSet::new() } else { self.optional(orig).cloned().unwrap_or_default() };
+        let mut from_above = if fixed {
+            BTreeSet::new()
+        } else {
+            self.optional(orig).cloned().unwrap_or_default()
+        };
         if !fixed {
             let required = self.required(orig).cloned().unwrap_or_default();
-            from_above.extend(missing.iter().zip(&resolved).filter(|(q, r)| r.is_some() && required.contains(*q)).map(|(q, _)| q.clone()));
+            from_above.extend(
+                missing
+                    .iter()
+                    .zip(&resolved)
+                    .filter(|(q, r)| r.is_some() && required.contains(*q))
+                    .map(|(q, _)| q.clone()),
+            );
         }
         // its dependencies (not its peers from above) see each other and it
         let mut child_scope = scope.clone();
@@ -181,7 +221,12 @@ impl Pass<'_> {
 
     /// Siblings (one parent's dependencies, or the root's): those whose subtrees need nothing from above first, then
     /// the others twice - once to learn what each sibling is in this context, once with all of them known.
-    fn visit_siblings(&mut self, children: &[(String, String)], scope: &mut BTreeMap<String, usize>, out: &mut BTreeMap<String, usize>) {
+    fn visit_siblings(
+        &mut self,
+        children: &[(String, String)],
+        scope: &mut BTreeMap<String, usize>,
+        out: &mut BTreeMap<String, usize>,
+    ) {
         let empty = BTreeMap::new();
         let mut pending: Vec<&(String, String)> = Vec::new();
         for c in children {
@@ -228,7 +273,11 @@ impl Pass<'_> {
         let mut id_of: HashMap<usize, String> = HashMap::new();
         for &v in &reach {
             let n = &self.nodes[v];
-            let id = if contexts[n.orig.as_str()] == 1 && !self.rewired(v) { n.orig.clone() } else { self.variant_id(v) };
+            let id = if contexts[n.orig.as_str()] == 1 && !self.rewired(v) {
+                n.orig.clone()
+            } else {
+                self.variant_id(v)
+            };
             id_of.insert(v, id);
         }
         let mut out = Resolved::default();
@@ -238,7 +287,12 @@ impl Pass<'_> {
             if out.edges.contains_key(id) {
                 continue;
             }
-            let deps: BTreeSet<String> = self.nodes[v].deps.iter().map(|d| id_of[d].clone()).filter(|d| d != id).collect();
+            let deps: BTreeSet<String> = self.nodes[v]
+                .deps
+                .iter()
+                .map(|d| id_of[d].clone())
+                .filter(|d| d != id)
+                .collect();
             out.edges.insert(id.clone(), deps);
         }
         for (orig, v) in start_of {
@@ -256,8 +310,21 @@ impl Pass<'_> {
         let (base, groups) = split_node_id(&n.orig);
         // (a required peer nothing above provides keeps its version)
         let required = self.required(&n.orig);
-        let kept = |q: &String| required.is_some_and(|r| r.contains(q)) && missing.iter().zip(&n.resolved).any(|(m, r)| m == q && r.is_none());
-        let mut set: BTreeSet<String> = groups.iter().filter(|g| { let q = Self::name(g); !missing.contains(&q) || kept(&q) }).map(|g| g.to_string()).collect();
+        let kept = |q: &String| {
+            required.is_some_and(|r| r.contains(q))
+                && missing
+                    .iter()
+                    .zip(&n.resolved)
+                    .any(|(m, r)| m == q && r.is_none())
+        };
+        let mut set: BTreeSet<String> = groups
+            .iter()
+            .filter(|g| {
+                let q = Self::name(g);
+                !missing.contains(&q) || kept(&q)
+            })
+            .map(|g| g.to_string())
+            .collect();
         for (q, r) in missing.iter().zip(&n.resolved) {
             if let Some(p) = r {
                 let provider = split_node_id(&self.nodes[*p].orig).0;
@@ -265,7 +332,10 @@ impl Pass<'_> {
                 set.insert(format!("{q}@{version}"));
             }
         }
-        format!("{base}{}", set.iter().map(|g| format!("({g})")).collect::<String>())
+        format!(
+            "{base}{}",
+            set.iter().map(|g| format!("({g})")).collect::<String>()
+        )
     }
 }
 
@@ -304,7 +374,10 @@ fn missing_peers(g: &Graph) -> HashMap<String, Vec<String>> {
         }
     }
     while let Some(n) = queue.pop_front() {
-        let need: Vec<String> = missing.get(&n).map(|m| m.iter().cloned().collect()).unwrap_or_default();
+        let need: Vec<String> = missing
+            .get(&n)
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default();
         for p in parents.get(n.as_str()).into_iter().flatten() {
             let mut grew = false;
             for q in &need {
@@ -318,7 +391,10 @@ fn missing_peers(g: &Graph) -> HashMap<String, Vec<String>> {
             }
         }
     }
-    missing.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
+    missing
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -326,23 +402,58 @@ mod tests {
     use super::*;
 
     fn graph(pairs: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect()
     }
 
-    fn run(edges: &BTreeMap<String, BTreeSet<String>>, optional: &[(&str, &[&str])], root: &[(&str, &str)], envs: &[&str]) -> Resolved {
+    fn run(
+        edges: &BTreeMap<String, BTreeSet<String>>,
+        optional: &[(&str, &[&str])],
+        root: &[(&str, &str)],
+        envs: &[&str],
+    ) -> Resolved {
         run_required(edges, optional, &[], root, envs)
     }
 
-    fn run_required(edges: &BTreeMap<String, BTreeSet<String>>, optional: &[(&str, &[&str])], required: &[(&str, &[&str])], root: &[(&str, &str)], envs: &[&str]) -> Resolved {
-        let names = |l: &[(&str, &[&str])]| -> HashMap<String, BTreeSet<String>> { l.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect() };
+    fn run_required(
+        edges: &BTreeMap<String, BTreeSet<String>>,
+        optional: &[(&str, &[&str])],
+        required: &[(&str, &[&str])],
+        root: &[(&str, &str)],
+        envs: &[&str],
+    ) -> Resolved {
+        let names = |l: &[(&str, &[&str])]| -> HashMap<String, BTreeSet<String>> {
+            l.iter()
+                .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
+                .collect()
+        };
         let optional = names(optional);
         let required = names(required);
         let link = |_: &str, d: &str| parse_node_id(d).map(|(n, _)| n).unwrap_or_default();
         let fixed = |_: &str| false;
-        let g = Graph { edges, optional: &optional, required: &required, link_name: &link, fixed: &fixed };
-        let root: BTreeMap<String, String> = root.iter().map(|(n, id)| (n.to_string(), id.to_string())).collect();
+        let g = Graph {
+            edges,
+            optional: &optional,
+            required: &required,
+            link_name: &link,
+            fixed: &fixed,
+        };
+        let root: BTreeMap<String, String> = root
+            .iter()
+            .map(|(n, id)| (n.to_string(), id.to_string()))
+            .collect();
         let envs: HashSet<String> = envs.iter().map(|s| s.to_string()).collect();
-        resolve(&g, &Starts { root: &root, policy: &BTreeSet::new(), envs: &envs, extra: vec![] })
+        resolve(
+            &g,
+            &Starts {
+                root: &root,
+                policy: &BTreeSet::new(),
+                envs: &envs,
+                extra: vec![],
+            },
+        )
     }
 
     #[test]
@@ -352,17 +463,46 @@ mod tests {
             ("env-a@1.0.0", &["parser@6.0.0", "typescript@5.5.3"]),
             ("env-b@1.0.0", &["parser@6.0.0", "typescript@6.0.3"]),
             ("env-c@1.0.0", &["parser@6.0.0"]),
-            ("parser@6.0.0", &["estree@6.0.0", "typescript@5.5.3", "typescript@6.0.3"]),
+            (
+                "parser@6.0.0",
+                &["estree@6.0.0", "typescript@5.5.3", "typescript@6.0.3"],
+            ),
             ("estree@6.0.0", &["typescript@5.5.3", "typescript@6.0.3"]),
         ]);
-        let optional = [("parser@6.0.0", &["typescript"][..]), ("estree@6.0.0", &["typescript"][..])];
-        let r = run(&edges, &optional, &[("env-a", "env-a@1.0.0"), ("env-b", "env-b@1.0.0"), ("env-c", "env-c@1.0.0")], &[]);
-        let deps = |id: &str| r.edges.get(id).cloned().unwrap_or_else(|| panic!("{id} in {:#?}", r.edges));
+        let optional = [
+            ("parser@6.0.0", &["typescript"][..]),
+            ("estree@6.0.0", &["typescript"][..]),
+        ];
+        let r = run(
+            &edges,
+            &optional,
+            &[
+                ("env-a", "env-a@1.0.0"),
+                ("env-b", "env-b@1.0.0"),
+                ("env-c", "env-c@1.0.0"),
+            ],
+            &[],
+        );
+        let deps = |id: &str| {
+            r.edges
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} in {:#?}", r.edges))
+        };
         assert!(deps("env-a@1.0.0").contains("parser@6.0.0(typescript@5.5.3)"));
         assert!(deps("env-b@1.0.0").contains("parser@6.0.0(typescript@6.0.3)"));
         assert!(deps("env-c@1.0.0").contains("parser@6.0.0"));
-        assert_eq!(deps("parser@6.0.0(typescript@5.5.3)"), ["estree@6.0.0(typescript@5.5.3)", "typescript@5.5.3"].iter().map(|s| s.to_string()).collect());
-        assert_eq!(deps("estree@6.0.0(typescript@6.0.3)"), ["typescript@6.0.3".to_string()].into());
+        assert_eq!(
+            deps("parser@6.0.0(typescript@5.5.3)"),
+            ["estree@6.0.0(typescript@5.5.3)", "typescript@5.5.3"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+        assert_eq!(
+            deps("estree@6.0.0(typescript@6.0.3)"),
+            ["typescript@6.0.3".to_string()].into()
+        );
         // nothing above env-c provides typescript: not linked at all
         assert_eq!(deps("parser@6.0.0"), ["estree@6.0.0".to_string()].into());
         assert!(deps("estree@6.0.0").is_empty());
@@ -370,10 +510,23 @@ mod tests {
 
     #[test]
     fn one_context_keeps_the_id_and_envs_dont_see_the_root() {
-        let edges = graph(&[("env@1.0.0", &["parser@6.0.0"]), ("parser@6.0.0", &["typescript@5.9.2"]), ("app@1.0.0", &[])]);
+        let edges = graph(&[
+            ("env@1.0.0", &["parser@6.0.0"]),
+            ("parser@6.0.0", &["typescript@5.9.2"]),
+            ("app@1.0.0", &[]),
+        ]);
         let optional = [("parser@6.0.0", &["typescript"][..])];
         // typescript is at the root; the env is its own importer
-        let r = run(&edges, &optional, &[("env", "env@1.0.0"), ("typescript", "typescript@5.9.2"), ("app", "app@1.0.0")], &["env@1.0.0"]);
+        let r = run(
+            &edges,
+            &optional,
+            &[
+                ("env", "env@1.0.0"),
+                ("typescript", "typescript@5.9.2"),
+                ("app", "app@1.0.0"),
+            ],
+            &["env@1.0.0"],
+        );
         assert_eq!(r.edges["env@1.0.0"], ["parser@6.0.0".to_string()].into());
         assert!(r.edges["parser@6.0.0"].is_empty(), "{:#?}", r.edges);
         assert!(r.renamed.is_empty());
@@ -383,8 +536,19 @@ mod tests {
     fn the_root_provides_to_its_packages() {
         let edges = graph(&[("parser@6.0.0", &[]), ("typescript@5.9.2", &[])]);
         let optional = [("parser@6.0.0", &["typescript"][..])];
-        let r = run(&edges, &optional, &[("parser", "parser@6.0.0"), ("typescript", "typescript@5.9.2")], &[]);
-        assert_eq!(r.edges["parser@6.0.0"], ["typescript@5.9.2".to_string()].into());
+        let r = run(
+            &edges,
+            &optional,
+            &[
+                ("parser", "parser@6.0.0"),
+                ("typescript", "typescript@5.9.2"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            r.edges["parser@6.0.0"],
+            ["typescript@5.9.2".to_string()].into()
+        );
     }
 
     #[test]
@@ -392,23 +556,48 @@ mod tests {
         // swipe's react range rejects the root's 19: a stored graph left it with 18
         let edges = graph(&[
             ("swipe@6.0.0(react@18.0.0)", &["react@18.0.0"]),
-            ("theme@1.0.0(react@18.0.0)", &["brand@1.0.0(react@18.0.0)", "react@18.0.0"]),
+            (
+                "theme@1.0.0(react@18.0.0)",
+                &["brand@1.0.0(react@18.0.0)", "react@18.0.0"],
+            ),
             ("brand@1.0.0(react@18.0.0)", &["react@18.0.0"]),
-            ("old-lib@1.0.0", &["react@17.0.0", "swipe@6.0.0(react@18.0.0)"]),
+            (
+                "old-lib@1.0.0",
+                &["react@17.0.0", "swipe@6.0.0(react@18.0.0)"],
+            ),
             ("env@1.0.0", &["swipe@6.0.0(react@18.0.0)"]),
             ("react@19.0.0", &[]),
         ]);
-        let required = [("swipe@6.0.0", &["react"][..]), ("theme@1.0.0", &["react"][..]), ("brand@1.0.0", &["react"][..])];
-        let root = [("swipe", "swipe@6.0.0(react@18.0.0)"), ("theme", "theme@1.0.0(react@18.0.0)"), ("old-lib", "old-lib@1.0.0"), ("env", "env@1.0.0"), ("react", "react@19.0.0")];
+        let required = [
+            ("swipe@6.0.0", &["react"][..]),
+            ("theme@1.0.0", &["react"][..]),
+            ("brand@1.0.0", &["react"][..]),
+        ];
+        let root = [
+            ("swipe", "swipe@6.0.0(react@18.0.0)"),
+            ("theme", "theme@1.0.0(react@18.0.0)"),
+            ("old-lib", "old-lib@1.0.0"),
+            ("env", "env@1.0.0"),
+            ("react", "react@19.0.0"),
+        ];
         let r = run_required(&edges, &[], &required, &root, &["env@1.0.0"]);
         let set = |l: &[&str]| -> BTreeSet<String> { l.iter().map(|s| s.to_string()).collect() };
         // the root's: its react, renamed for it; their dependencies too
-        assert_eq!(r.renamed["swipe@6.0.0(react@18.0.0)"], "swipe@6.0.0(react@19.0.0)");
+        assert_eq!(
+            r.renamed["swipe@6.0.0(react@18.0.0)"],
+            "swipe@6.0.0(react@19.0.0)"
+        );
         assert_eq!(r.edges["swipe@6.0.0(react@19.0.0)"], set(&["react@19.0.0"]));
-        assert_eq!(r.edges[&r.renamed["theme@1.0.0(react@18.0.0)"]], set(&["brand@1.0.0(react@19.0.0)", "react@19.0.0"]));
+        assert_eq!(
+            r.edges[&r.renamed["theme@1.0.0(react@18.0.0)"]],
+            set(&["brand@1.0.0(react@19.0.0)", "react@19.0.0"])
+        );
         assert_eq!(r.edges["brand@1.0.0(react@19.0.0)"], set(&["react@19.0.0"]));
         // a package depending on another react provides it
-        assert_eq!(r.edges["old-lib@1.0.0"], set(&["react@17.0.0", "swipe@6.0.0(react@17.0.0)"]));
+        assert_eq!(
+            r.edges["old-lib@1.0.0"],
+            set(&["react@17.0.0", "swipe@6.0.0(react@17.0.0)"])
+        );
         // nothing above the env's provides one (the env is its own importer): it keeps what it had
         assert_eq!(r.edges["env@1.0.0"], set(&["swipe@6.0.0(react@18.0.0)"]));
         assert_eq!(r.edges["swipe@6.0.0(react@18.0.0)"], set(&["react@18.0.0"]));

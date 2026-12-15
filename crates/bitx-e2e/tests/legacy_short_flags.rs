@@ -18,14 +18,26 @@ fn help_has(h: &Helper, cmd: &str, pairs: &[&str]) {
 /// A run clap accepted (whatever the command made of it afterwards).
 fn parses(h: &Helper, line: &str) {
     let r = h.run(line);
-    assert!(!r.out.contains("unexpected argument") && !r.out.contains("unrecognized"), "bit {line}: {}", r.out);
+    assert!(
+        !r.out.contains("unexpected argument") && !r.out.contains("unrecognized"),
+        "bit {line}: {}",
+        r.out
+    );
 }
 
 #[test]
 fn visible_short_flags_match_legacy() {
     let h = Helper::new();
-    help_has(&h, "status", &["-j, --json", "-w, --warnings", "-l, --updates"]);
-    help_has(&h, "list", &["-s, --scope", "-j, --json", "-n, --namespace", "-i, --ids"]);
+    help_has(
+        &h,
+        "status",
+        &["-j, --json", "-w, --warnings", "-l, --updates"],
+    );
+    help_has(
+        &h,
+        "list",
+        &["-s, --scope", "-j, --json", "-n, --namespace", "-i, --ids"],
+    );
     help_has(&h, "show", &["-l, --legacy"]);
     help_has(&h, "import", &["-o, --objects", "-O, --override"]);
     help_has(&h, "login", &["-p, --port"]);
@@ -34,9 +46,31 @@ fn visible_short_flags_match_legacy() {
     help_has(&h, "lane merge-move", &["-s, --scope"]);
     help_has(&h, "deps set", &["-o, --optional"]);
     help_has(&h, "app list", &["-j, --json"]);
-    help_has(&h, "stash load", &["-r, --auto-merge-resolve", "--manual", "--force-ours", "--force-theirs"]);
-    help_has(&h, "log", &["-o, --one-line", "-f, --full-hash", "-m, --full-message"]);
-    help_has(&h, "reset", &["-a, --all", "-f, --force", "-s, --silent", "--never-exported"]);
+    help_has(
+        &h,
+        "stash load",
+        &[
+            "-r, --auto-merge-resolve",
+            "--manual",
+            "--force-ours",
+            "--force-theirs",
+        ],
+    );
+    help_has(
+        &h,
+        "log",
+        &["-o, --one-line", "-f, --full-hash", "-m, --full-message"],
+    );
+    help_has(
+        &h,
+        "reset",
+        &[
+            "-a, --all",
+            "-f, --force",
+            "-s, --silent",
+            "--never-exported",
+        ],
+    );
 }
 
 #[test]
@@ -61,11 +95,18 @@ fn list_ids() {
     h.bit("add bar2 -i bar/foo2");
     h.bit("tag bar/foo");
     let out = h.bit("list --ids");
-    let ids: Vec<String> = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
-    assert_eq!(ids, vec![format!("{R}/bar/foo@0.0.1"), format!("{R}/bar/foo2")]);
+    let ids: Vec<String> =
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(
+        ids,
+        vec![format!("{R}/bar/foo@0.0.1"), format!("{R}/bar/foo2")]
+    );
     assert_eq!(out.trim().lines().count(), 1, "{out}");
     let j = h.json("list -i");
-    assert_eq!(j, serde_json::json!([format!("{R}/bar/foo@0.0.1"), format!("{R}/bar/foo2")]));
+    assert_eq!(
+        j,
+        serde_json::json!([format!("{R}/bar/foo@0.0.1"), format!("{R}/bar/foo2")])
+    );
 }
 
 /// `log --one-line`: a line per version (newest first), the hash cut to 9 characters unless --full-hash; the tag
@@ -80,8 +121,14 @@ fn log_one_line() {
     let out = strip_ansi(&h.bit("log bar/foo --one-line"));
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(lines.len(), 2, "{out}");
-    assert!(lines[0].contains(" 0.0.2 ") && lines[0].ends_with("second"), "{out}");
-    assert!(lines[1].contains(" 0.0.1 ") && lines[1].ends_with("first"), "{out}");
+    assert!(
+        lines[0].contains(" 0.0.2 ") && lines[0].ends_with("second"),
+        "{out}"
+    );
+    assert!(
+        lines[1].contains(" 0.0.1 ") && lines[1].ends_with("first"),
+        "{out}"
+    );
     let hash = lines[0].split_whitespace().next().unwrap();
     assert_eq!(hash.len(), 9, "{out}");
     let full = strip_ansi(&h.bit("log bar/foo -o -f -m"));
@@ -100,12 +147,25 @@ fn log_remote_shows_the_remote_scope_history() {
     h.write("bar/foo.js", "module.exports = () => 'v2';");
     h.bit("tag bar/foo -m second");
     let out = strip_ansi(&h.bit(&format!("log {R}/bar/foo --remote")));
-    assert!(out.contains("tag 0.0.1 (") && out.contains("      first") && out.contains("date: "), "{out}");
-    assert!(!out.contains("0.0.2") && !out.contains("second"), "not exported yet:\n{out}");
+    assert!(
+        out.contains("tag 0.0.1 (") && out.contains("      first") && out.contains("date: "),
+        "{out}"
+    );
+    assert!(
+        !out.contains("0.0.2") && !out.contains("second"),
+        "not exported yet:\n{out}"
+    );
     // the id as the workspace knows it, and -r
     let out = strip_ansi(&h.bit("log bar/foo -r -o"));
-    assert_eq!(out.lines().filter(|l| !l.trim().is_empty()).count(), 1, "{out}");
-    assert!(out.contains(" 0.0.1 ") && out.trim_end().ends_with("first"), "{out}");
+    assert_eq!(
+        out.lines().filter(|l| !l.trim().is_empty()).count(),
+        1,
+        "{out}"
+    );
+    assert!(
+        out.contains(" 0.0.1 ") && out.trim_end().ends_with("first"),
+        "{out}"
+    );
     let j = h.json("log bar/foo --remote");
     assert_eq!(j.as_array().map(|a| a.len()), Some(1), "{j}");
     assert_eq!(j[0]["tag"], "0.0.1", "{j}");
@@ -120,7 +180,10 @@ fn log_remote_shows_the_remote_scope_history() {
     assert_eq!(full.split_whitespace().next().unwrap().len(), 40, "{full}");
     // a component the remote doesn't have: said, and a failure
     let out = h.fails(&format!("log {R}/bar/nope --remote"));
-    assert!(out.contains(&format!("no history on {R} for {R}/bar/nope")), "{out}");
+    assert!(
+        out.contains(&format!("no history on {R} for {R}/bar/nope")),
+        "{out}"
+    );
 }
 
 /// `bit lane` without a sub-command lists the lanes, with `lane list`'s flags (legacy)

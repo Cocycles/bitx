@@ -20,8 +20,8 @@
 //!   `lane_create_accepts_alias`).
 //! - `bit fetch --lanes` before reading a lane's tip: `lane fetch` (see `lane_tip_file` in common/ci_sync.rs).
 
-use crate::common;
 use crate::ci_sync;
+use crate::common;
 
 use ci_sync::*;
 use common::*;
@@ -38,15 +38,25 @@ fn assert_fails(r: &Res, what: &str) {
 }
 
 fn has(r: &Res, needle: &str) {
-    assert!(r.output.contains(needle), "expected {needle:?} in the output:\n{}", r.output);
+    assert!(
+        r.output.contains(needle),
+        "expected {needle:?} in the output:\n{}",
+        r.output
+    );
 }
 
 fn lacks(r: &Res, needle: &str) {
-    assert!(!r.output.contains(needle), "unexpected {needle:?} in the output:\n{}", r.output);
+    assert!(
+        !r.output.contains(needle),
+        "unexpected {needle:?} in the output:\n{}",
+        r.output
+    );
 }
 
 fn is_sha1(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    s.len() == 40
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
 /// `addRemoteScope(<dir of a>, <dir of b>)`: the scope directory `b` knows the scope `a` (its scope.json `remotes`).
@@ -69,12 +79,22 @@ fn second_scope(c: &SyncCase, name: &str) {
 fn remote_lane_heads(c: &SyncCase, lane_name: &str) -> BTreeMap<String, String> {
     let parsed = list_remote_lanes_parsed(&c.h);
     let lanes = parsed["lanes"].as_array().cloned().unwrap_or_default();
-    let lane = lanes.iter().find(|l| l["id"]["name"].as_str().or(l["name"].as_str()) == Some(lane_name));
+    let lane = lanes
+        .iter()
+        .find(|l| l["id"]["name"].as_str().or(l["name"].as_str()) == Some(lane_name));
     let mut heads = BTreeMap::new();
-    for comp in lane.and_then(|l| l["components"].as_array()).into_iter().flatten() {
+    for comp in lane
+        .and_then(|l| l["components"].as_array())
+        .into_iter()
+        .flatten()
+    {
         let id = match &comp["id"] {
             Value::String(s) => s.clone(),
-            other => format!("{}/{}", other["scope"].as_str().unwrap_or(""), other["name"].as_str().unwrap_or("")),
+            other => format!(
+                "{}/{}",
+                other["scope"].as_str().unwrap_or(""),
+                other["name"].as_str().unwrap_or("")
+            ),
         };
         heads.insert(id, comp["head"].as_str().unwrap_or("").to_string());
     }
@@ -129,7 +149,11 @@ fn cross_fixture() -> Cross {
 fn cross_1(x: &Cross) {
     let c = &x.c;
     // setup sanity: the lane really does span two scopes
-    let ids = remote_lane_heads(c, CROSS).keys().cloned().collect::<Vec<_>>().join(" ");
+    let ids = remote_lane_heads(c, CROSS)
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(ids.contains(&format!("{OTHER}/comp2")), "{ids}");
     assert!(ids.contains(&format!("{R}/comp1")), "{ids}");
 
@@ -138,19 +162,33 @@ fn cross_1(x: &Cross) {
     has(&r, &format!("{CROSS} -> import-lane"));
     assert!(c.remote_branch_exists(CROSS));
     // comp1's lane content landed on the branch…
-    assert!(c.file_on_branch(CROSS, "comp1/index.js").contains("cross-scope-snap"));
+    assert!(c
+        .file_on_branch(CROSS, "comp1/index.js")
+        .contains("cross-scope-snap"));
     // …and comp2 never entered this repository: no file on the tree, no `.bitmap` entry.
-    assert_eq!(c.branch_paths_matching(CROSS, "comp2"), Vec::<String>::new());
+    assert_eq!(
+        c.branch_paths_matching(CROSS, "comp2"),
+        Vec::<String>::new()
+    );
     assert!(!c.file_on_branch(CROSS, ".bitmap").contains(OTHER));
     let trailer = c.lane_head_trailer(CROSS).unwrap_or_default();
-    assert!(is_sha1(&trailer), "Bit-Lane-Head trailer: {trailer:?}\n{}", c.branch_tip_message(CROSS));
+    assert!(
+        is_sha1(&trailer),
+        "Bit-Lane-Head trailer: {trailer:?}\n{}",
+        c.branch_tip_message(CROSS)
+    );
 }
 
 /// it: a lane change that touches only the foreign component leaves the mirror untouched, converged and green
 fn cross_2(x: &Cross) {
     let c = &x.c;
     let sha_before = c.branch_tip_sha(CROSS);
-    c.lane_side_edit(&x.dev, "comp2/index.js", &comp2_src("foreign-only-move"), "foreign-only snap");
+    c.lane_side_edit(
+        &x.dev,
+        "comp2/index.js",
+        &comp2_src("foreign-only-move"),
+        "foreign-only snap",
+    );
     let r = c.sync_run(CROSS);
     assert_ok(&r, "bit ci sync");
     has(&r, &format!("{CROSS} -> noop (converged)"));
@@ -167,8 +205,13 @@ fn cross_3(x: &Cross) {
     // matters is the outcome: the own edit landed and the foreign component still never entered the repository.
     lacks(&r, "skipped");
     lacks(&r, "HALTED");
-    assert!(c.file_on_branch(CROSS, "comp1/index.js").contains("own-move"));
-    assert_eq!(c.branch_paths_matching(CROSS, "comp2"), Vec::<String>::new());
+    assert!(c
+        .file_on_branch(CROSS, "comp1/index.js")
+        .contains("own-move"));
+    assert_eq!(
+        c.branch_paths_matching(CROSS, "comp2"),
+        Vec::<String>::new()
+    );
     assert!(!c.file_on_branch(CROSS, ".bitmap").contains(OTHER));
 }
 
@@ -176,17 +219,33 @@ fn cross_3(x: &Cross) {
 fn cross_4(x: &Cross) {
     let c = &x.c;
     let before = remote_lane_heads(c, CROSS);
-    c.branch_side_commit(CROSS, &c.default_branch, "comp1/index.js", &comp1_src("branch-edit"), "feat: branch edit");
+    c.branch_side_commit(
+        CROSS,
+        &c.default_branch,
+        "comp1/index.js",
+        &comp1_src("branch-edit"),
+        "feat: branch edit",
+    );
     let r = c.sync_run(CROSS);
     assert_ok(&r, "bit ci sync");
     has(&r, &format!("{CROSS} -> export-branch"));
     let after = remote_lane_heads(c, CROSS);
     let own = format!("{R}/comp1");
     let foreign = format!("{OTHER}/comp2");
-    assert_ne!(after.get(&own), before.get(&own), "before {before:?}, after {after:?}");
-    assert_eq!(after.get(&foreign), before.get(&foreign), "before {before:?}, after {after:?}");
+    assert_ne!(
+        after.get(&own),
+        before.get(&own),
+        "before {before:?}, after {after:?}"
+    );
+    assert_eq!(
+        after.get(&foreign),
+        before.get(&foreign),
+        "before {before:?}, after {after:?}"
+    );
     // the lane's comp1 content really is the branch's edit (not just a head that moved)
-    assert!(c.lane_tip_file(&x.dev, "comp1/index.js").contains("branch-edit"));
+    assert!(c
+        .lane_tip_file(&x.dev, "comp1/index.js")
+        .contains("branch-edit"));
 }
 
 /// it: a lane with NO own-scope components, targeted explicitly: refused, nothing written
@@ -198,7 +257,10 @@ fn cross_5(x: &Cross) {
     foreign_dev.write("comp3/index.js", "module.exports = () => 'comp3';\n");
     // legacy: `bit add comp3` + `bit scope set <other> comp3`
     c.sh_in(&foreign_dev.ws, &format!("bit add comp3 --scope {OTHER}"));
-    c.sh_in(&foreign_dev.ws, "bit snap --message \"foreign-only lane snap\"");
+    c.sh_in(
+        &foreign_dev.ws,
+        "bit snap --message \"foreign-only lane snap\"",
+    );
     c.sh_in(&foreign_dev.ws, "bit export");
 
     let refs_before = c.remote_refs();
@@ -221,7 +283,10 @@ fn cross_6(x: &Cross) {
     let r = c.sync_run("--all");
     assert_ok(&r, "bit ci sync --all");
     has(&r, &format!("{CROSS} -> noop (converged)"));
-    has(&r, &format!("{FOREIGN_ONLY} -> skipped (nothing to mirror:"));
+    has(
+        &r,
+        &format!("{FOREIGN_ONLY} -> skipped (nothing to mirror:"),
+    );
     lacks(&r, "HALTED");
     assert!(!c.remote_branch_exists(FOREIGN_ONLY));
     has(&r, "main ->");
@@ -246,7 +311,9 @@ fn cross_7(x: &Cross) {
     c.set_sync_config(json!({ "lanes": ["*"] }));
 }
 
-const CROSS_CELLS: [fn(&Cross); 7] = [cross_1, cross_2, cross_3, cross_4, cross_5, cross_6, cross_7];
+const CROSS_CELLS: [fn(&Cross); 7] = [
+    cross_1, cross_2, cross_3, cross_4, cross_5, cross_6, cross_7,
+];
 
 /// The block's fixture, then its cells 1..=n.
 fn cross_through(n: usize) {
@@ -257,7 +324,8 @@ fn cross_through(n: usize) {
 }
 
 #[test]
-fn cross_scope_targeted_explicitly_mirrors_the_own_scope_slice_and_leaves_the_foreign_component_out() {
+fn cross_scope_targeted_explicitly_mirrors_the_own_scope_slice_and_leaves_the_foreign_component_out(
+) {
     cross_through(1);
 }
 
@@ -333,12 +401,24 @@ fn hosted_1(x: &Hosted) {
     assert!(bitmap.contains("_bit_lane"), "{bitmap}");
     assert!(bitmap.contains(HOST), "{bitmap}");
     let message = c.branch_tip_message(HOSTED);
-    assert!(message.contains(&format!("sync lane {HOST}/{HOSTED}")), "{message}");
+    assert!(
+        message.contains(&format!("sync lane {HOST}/{HOSTED}")),
+        "{message}"
+    );
     assert!(message.contains("[bit-sync]"), "{message}");
-    assert_eq!(c.lane_head_trailer(HOSTED).map(|t| t.len()), Some(40), "{message}");
+    assert_eq!(
+        c.lane_head_trailer(HOSTED).map(|t| t.len()),
+        Some(40),
+        "{message}"
+    );
     let on_branch = c.file_on_branch(HOSTED, "comp1/index.js");
-    assert!(on_branch.contains("hosted-elsewhere-snap"), "comp1/index.js on origin/{HOSTED}:\n{on_branch}");
-    assert!(c.file_on_branch(&c.default_branch, "comp1/index.js").contains("comp1: initial"));
+    assert!(
+        on_branch.contains("hosted-elsewhere-snap"),
+        "comp1/index.js on origin/{HOSTED}:\n{on_branch}"
+    );
+    assert!(c
+        .file_on_branch(&c.default_branch, "comp1/index.js")
+        .contains("comp1: initial"));
     // the real lane id has to round-trip through the commit subject for this to re-read as converged
     let tip = c.branch_tip_sha(HOSTED);
     let rerun = c.sync_run(&format!("{HOST}/{HOSTED}"));
@@ -350,18 +430,28 @@ fn hosted_1(x: &Hosted) {
 /// it: a dev commit pushed to the branch (--branch): should export it to the lane on the host scope
 fn hosted_2(x: &Hosted) {
     let c = &x.c;
-    c.branch_side_commit(HOSTED, &c.default_branch, "comp2/index.js", &comp2_src("pushed-to-branch"), "feat: dev edits comp2");
+    c.branch_side_commit(
+        HOSTED,
+        &c.default_branch,
+        "comp2/index.js",
+        &comp2_src("pushed-to-branch"),
+        "feat: dev edits comp2",
+    );
     let r = c.sync_run(&format!("--branch {HOSTED}"));
     assert_ok(&r, "bit ci sync");
     has(&r, &format!("{HOSTED} -> export-branch"));
-    assert!(c.lane_tip_file(&x.dev, "comp2/index.js").contains("pushed-to-branch"));
+    assert!(c
+        .lane_tip_file(&x.dev, "comp2/index.js")
+        .contains("pushed-to-branch"));
 }
 
 /// it: a branch cut from the lane branch under another name (--branch): should not reconcile the lane
 fn hosted_3(x: &Hosted) {
     let c = &x.c;
     let feature = "cut-from-lane";
-    c.sh(&format!("git push origin origin/{HOSTED}:refs/heads/{feature}"));
+    c.sh(&format!(
+        "git push origin origin/{HOSTED}:refs/heads/{feature}"
+    ));
     let r = c.sync_run(&format!("--branch {feature}"));
     assert_ok(&r, "bit ci sync");
     has(&r, &format!("{feature} -> noop"));
@@ -386,14 +476,22 @@ fn hosted_5(x: &Hosted) {
     let sha_before = c.branch_tip_sha(HOSTED);
     // Same lane NAME, this repository's own scope; `--alias` because the workspace already tracks the
     // foreign-hosted lane under that name locally.
-    c.create_lane_with_snap(HOSTED, &[("comp2/index.js", &comp2_src("rival-lane-snap"))], "rival lane snap", "--alias rival");
+    c.create_lane_with_snap(
+        HOSTED,
+        &[("comp2/index.js", &comp2_src("rival-lane-snap"))],
+        "rival lane snap",
+        "--alias rival",
+    );
 
     // The dry run goes FIRST: run after the real halt, the label would already be there and the no-write claim
     // would prove nothing.
     let refs_before_dry_run = c.remote_refs();
     let dry = c.sync_run(&format!("{HOSTED} --dry-run"));
     assert_fails(&dry, "bit ci sync --dry-run");
-    has(&dry, &format!("HALTED {HOSTED} -> branch {HOSTED} mirrors lane {HOST}/{HOSTED}"));
+    has(
+        &dry,
+        &format!("HALTED {HOSTED} -> branch {HOSTED} mirrors lane {HOST}/{HOSTED}"),
+    );
     // Proof the PR-writing branch was skipped rather than merely having had no PR to write to.
     has(&dry, "Dry-run: the PR is not labelled or commented on");
     assert_eq!(c.remote_refs(), refs_before_dry_run);
@@ -401,20 +499,31 @@ fn hosted_5(x: &Hosted) {
     // Bare name => this workspace's defaultScope, i.e. the rival lane.
     let r = c.sync_run(HOSTED);
     assert_fails(&r, "bit ci sync");
-    has(&r, &format!("HALTED {HOSTED} -> branch {HOSTED} mirrors lane {HOST}/{HOSTED}"));
+    has(
+        &r,
+        &format!("HALTED {HOSTED} -> branch {HOSTED} mirrors lane {HOST}/{HOSTED}"),
+    );
     has(&r, &format!("refusing to plan for {R}/{HOSTED}"));
     assert_eq!(c.branch_tip_sha(HOSTED), sha_before);
-    assert!(c.file_on_branch(HOSTED, "comp1/index.js").contains("hosted-elsewhere-snap"));
+    assert!(c
+        .file_on_branch(HOSTED, "comp1/index.js")
+        .contains("hosted-elsewhere-snap"));
     // The rival lane's content never reached the branch.
-    assert!(!c.file_on_branch(HOSTED, "comp2/index.js").contains("rival-lane-snap"));
+    assert!(!c
+        .file_on_branch(HOSTED, "comp2/index.js")
+        .contains("rival-lane-snap"));
 }
 
 /// it: the host removes the lane: --all should close its PR, found through the branch alone
 fn hosted_6(x: &Hosted) {
     let c = &x.c;
     // the same-named lane of this scope, from the previous cell, would halt the run
-    c.sh(&format!("bit lane remove {R}/{HOSTED} --remote --force --silent"));
-    c.sh(&format!("bit lane remove {HOST}/{HOSTED} --remote --force --silent"));
+    c.sh(&format!(
+        "bit lane remove {R}/{HOSTED} --remote --force --silent"
+    ));
+    c.sh(&format!(
+        "bit lane remove {HOST}/{HOSTED} --remote --force --silent"
+    ));
     let r = c.sync_run("--all");
     assert_ok(&r, "bit ci sync --all");
     has(&r, &format!("{HOSTED} -> close-pr"));
@@ -440,7 +549,8 @@ fn hosted_elsewhere_a_dev_commit_pushed_to_the_branch_is_exported_to_the_lane_on
 }
 
 #[test]
-fn hosted_elsewhere_a_branch_cut_from_the_lane_branch_under_another_name_does_not_reconcile_the_lane() {
+fn hosted_elsewhere_a_branch_cut_from_the_lane_branch_under_another_name_does_not_reconcile_the_lane(
+) {
     hosted_through(3);
 }
 
@@ -472,7 +582,12 @@ fn lane_create_accepts_alias() {
     h.bit("export");
     h.bit("lane create dev --alias rival");
     let lanes = h.json("lane list");
-    let dev = lanes["lanes"].as_array().into_iter().flatten().find(|l| l["id"]["name"] == "dev").cloned();
+    let dev = lanes["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["id"]["name"] == "dev")
+        .cloned();
     let dev = dev.unwrap_or_else(|| panic!("no lane dev: {lanes}"));
     assert_eq!(dev["alias"], "rival", "{lanes}");
 }

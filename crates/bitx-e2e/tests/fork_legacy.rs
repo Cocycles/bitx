@@ -37,11 +37,19 @@ fn exported_then_fresh(n: usize) -> (Helper, Helper) {
 }
 
 fn ids(h: &Helper) -> Vec<String> {
-    h.json("list").as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect()
+    h.json("list")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect()
 }
 
 fn new_components(h: &Helper) -> usize {
-    h.status()["newComponents"].as_array().map(Vec::len).unwrap_or(0)
+    h.status()["newComponents"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
 }
 
 fn fork_config(h: &Helper, id: &str) -> Value {
@@ -50,7 +58,12 @@ fn fork_config(h: &Helper, id: &str) -> Value {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == FORK)).cloned())
+        .and_then(|f| {
+            f["json"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["id"] == FORK))
+                .cloned()
+        })
         .unwrap_or_else(|| panic!("no {FORK} config for {id}: {show}"))
 }
 
@@ -95,7 +108,9 @@ fn a_wildcard_fork_references_the_original() {
 
 fn forked_comma_separated() -> (Helper, Helper) {
     let (h, b) = exported_then_fresh(3);
-    b.bit(&format!("fork \"{R}/comp1,{R}/comp3\" --scope {ENV_SCOPE} -x"));
+    b.bit(&format!(
+        "fork \"{R}/comp1,{R}/comp3\" --scope {ENV_SCOPE} -x"
+    ));
     (h, b)
 }
 
@@ -111,7 +126,12 @@ fn comma_separated_ids_fork_the_specified_components() {
 #[test]
 fn comma_separated_ids_fork_to_the_target_scope() {
     let (_h, b) = forked_comma_separated();
-    assert_eq!(ids(&b).iter().filter(|id| id.contains(ENV_SCOPE)).count(), 2, "{:?}", ids(&b));
+    assert_eq!(
+        ids(&b).iter().filter(|id| id.contains(ENV_SCOPE)).count(),
+        2,
+        "{:?}",
+        ids(&b)
+    );
 }
 
 /// … › fork with comma-separated pattern for specific component IDs › bit show should show the forked components with

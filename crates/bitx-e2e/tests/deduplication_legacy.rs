@@ -28,7 +28,12 @@ const RAND: &str = "dd01";
 
 /// `npmCiRegistry.configureCustomNameInPackageJsonHarmony('@ci/<rand>.{name}')`.
 fn custom_package_name(h: &Helper) {
-    add_ext_to_variant(h, "*", "teambit.pkg/pkg", json!({ "packageJson": { "name": format!("@ci/{RAND}.{{name}}") } }));
+    add_ext_to_variant(
+        h,
+        "*",
+        "teambit.pkg/pkg",
+        json!({ "packageJson": { "name": format!("@ci/{RAND}.{{name}}") } }),
+    );
 }
 
 /// A fresh workspace connected to the remote, with the custom package names (`reInitWorkspace` + `defaultScope` +
@@ -51,13 +56,26 @@ fn complex_scenario() -> (Helper, Helper) {
     h.write("comp-dep/comp-dep.js", "");
     h.bit("add comp-dep");
     for n in 1..=3 {
-        h.write(&format!("comp{n}/index.js"), &format!("const compDep = require(\"{dep}\");\nconst get = require(\"lodash.get\");"));
+        h.write(
+            &format!("comp{n}/index.js"),
+            &format!("const compDep = require(\"{dep}\");\nconst get = require(\"lodash.get\");"),
+        );
     }
     h.bit("install lodash.get@4.4.0");
-    add_ext_to_variant(&h, "comp1", "teambit.dependencies/dependency-resolver", json!({ "policy": { "dependencies": { "lodash.get": "3.7.0" } } }));
+    add_ext_to_variant(
+        &h,
+        "comp1",
+        "teambit.dependencies/dependency-resolver",
+        json!({ "policy": { "dependencies": { "lodash.get": "3.7.0" } } }),
+    );
     h.bit("tag comp-dep -m initial --ver 0.0.1");
     h.bit("export");
-    add_ext_to_variant(&h, "comp2", "teambit.dependencies/dependency-resolver", json!({ "policy": { "dependencies": { dep.clone(): "0.0.1" } } }));
+    add_ext_to_variant(
+        &h,
+        "comp2",
+        "teambit.dependencies/dependency-resolver",
+        json!({ "policy": { "dependencies": { dep.clone(): "0.0.1" } } }),
+    );
     h.bit("install");
     h.bit("tag --patch");
     h.bit("export");
@@ -82,7 +100,10 @@ fn complex_scenario() -> (Helper, Helper) {
 
     // a new component that has comp-dep@0.0.2 in its dependencies
     let w = fresh(&h, "ws5");
-    w.write("comp5/comp5.js", &format!("const comp = require(\"{dep}\");"));
+    w.write(
+        "comp5/comp5.js",
+        &format!("const comp = require(\"{dep}\");"),
+    );
     w.bit("add comp5");
     w.bit(&format!("install {dep}@0.0.2"));
     w.bit("tag comp5 -m initial --ver 0.0.1");
@@ -107,10 +128,23 @@ fn version(h: &Helper, rel: &str) -> String {
 /// `packageDependencies` (its runtime packages, name → version), as legacy prints them.
 fn show(h: &Helper, id: &str) -> Value {
     let out = h.json(&format!("show {id}"));
-    let deps: Vec<Value> = out.as_array().into_iter().flatten().filter(|s| s["title"] == "dependencies").flat_map(|s| s["json"].as_array().cloned().unwrap_or_default()).collect();
-    let components: Vec<Value> = deps.iter().filter(|d| d["__type"] == "component").map(|d| json!({ "id": d["id"] })).collect();
-    let packages: serde_json::Map<String, Value> =
-        deps.iter().filter(|d| d["__type"] == "package" && d["lifecycle"] == "runtime").filter_map(|d| Some((d["id"].as_str()?.to_string(), d["version"].clone()))).collect();
+    let deps: Vec<Value> = out
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["title"] == "dependencies")
+        .flat_map(|s| s["json"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let components: Vec<Value> = deps
+        .iter()
+        .filter(|d| d["__type"] == "component")
+        .map(|d| json!({ "id": d["id"] }))
+        .collect();
+    let packages: serde_json::Map<String, Value> = deps
+        .iter()
+        .filter(|d| d["__type"] == "package" && d["lifecycle"] == "runtime")
+        .filter_map(|d| Some((d["id"].as_str()?.to_string(), d["version"].clone())))
+        .collect();
     json!({ "dependencies": components, "packageDependencies": packages })
 }
 
@@ -125,7 +159,13 @@ fn root_manifest_package_version_in_root_node_modules() {
 #[test]
 fn root_manifest_component_version_in_root_node_modules() {
     let (_h, h) = complex_scenario();
-    assert_eq!(version(&h, &format!("node_modules/@ci/{RAND}.comp-dep/package.json")), "0.0.3");
+    assert_eq!(
+        version(
+            &h,
+            &format!("node_modules/@ci/{RAND}.comp-dep/package.json")
+        ),
+        "0.0.3"
+    );
 }
 
 /// should install the component version specified in the dependent's policy to the dependent's node_modules directory
@@ -133,7 +173,13 @@ fn root_manifest_component_version_in_root_node_modules() {
 #[ignore = "bitx bug: a component's own version of a dependency (comp2's policy comp-dep@0.0.1, served by the file scope) is linked only under node_modules/<comp2 pkg>/node_modules, not in comp2's directory"]
 fn dependent_policy_component_version_in_its_node_modules() {
     let (_h, h) = complex_scenario();
-    assert_eq!(version(&h, &format!("{R}/comp2/node_modules/@ci/{RAND}.comp-dep/package.json")), "0.0.1");
+    assert_eq!(
+        version(
+            &h,
+            &format!("{R}/comp2/node_modules/@ci/{RAND}.comp-dep/package.json")
+        ),
+        "0.0.1"
+    );
 }
 
 /// should not install a component to the dependent's node_modules directory if the resolved version matches the
@@ -142,10 +188,18 @@ fn dependent_policy_component_version_in_its_node_modules() {
 fn no_nested_component_when_the_root_version_matches() {
     let (_h, h) = complex_scenario();
     for c in ["comp1", "comp3", "comp5"] {
-        assert!(!h.path(&format!("{R}/{c}/node_modules/@ci/{RAND}.comp-dep")).exists(), "{c}");
+        assert!(
+            !h.path(&format!("{R}/{c}/node_modules/@ci/{RAND}.comp-dep"))
+                .exists(),
+            "{c}"
+        );
     }
     let comp5 = show(&h, "comp5");
-    assert_eq!(comp5["dependencies"][0]["id"], format!("{R}/comp-dep@0.0.3"), "{comp5}");
+    assert_eq!(
+        comp5["dependencies"][0]["id"],
+        format!("{R}/comp-dep@0.0.3"),
+        "{comp5}"
+    );
 }
 
 /// should not install a package to the dependent's node_modules directory if the resolved version matches the
@@ -154,7 +208,10 @@ fn no_nested_component_when_the_root_version_matches() {
 fn no_nested_package_when_the_root_version_matches() {
     let (_h, h) = complex_scenario();
     for c in ["comp2", "comp3", "comp4"] {
-        assert!(!h.path(&format!("{R}/{c}/node_modules/lodash.get")).exists(), "{c}");
+        assert!(
+            !h.path(&format!("{R}/{c}/node_modules/lodash.get")).exists(),
+            "{c}"
+        );
     }
 }
 
@@ -163,12 +220,18 @@ fn no_nested_package_when_the_root_version_matches() {
 #[test]
 fn component_policy_wins_over_the_root_manifest() {
     let (_h, h) = complex_scenario();
-    assert_eq!(show(&h, "comp1")["packageDependencies"]["lodash.get"], "3.7.0");
+    assert_eq!(
+        show(&h, "comp1")["packageDependencies"]["lodash.get"],
+        "3.7.0"
+    );
 }
 
 /// should install the package from the root manifest when the component doesn't have a policy for it
 #[test]
 fn root_manifest_applies_without_a_component_policy() {
     let (_h, h) = complex_scenario();
-    assert_eq!(show(&h, "comp4")["packageDependencies"]["lodash.get"], "4.4.2");
+    assert_eq!(
+        show(&h, "comp4")["packageDependencies"]["lodash.get"],
+        "4.4.2"
+    );
 }

@@ -102,16 +102,30 @@ export default new Ts2Env();
 fn app_on_ts_source_lib(app_env: &str) -> Helper {
     let h = Helper::new_with_scope(R);
     h.write("source-env/source-env.bit-env.ts", SOURCE_ENV);
-    h.write("source-env/index.ts", "export { SourceEnv } from './source-env.bit-env';\n");
+    h.write(
+        "source-env/index.ts",
+        "export { SourceEnv } from './source-env.bit-env';\n",
+    );
     h.write("ts2-env/ts2-env.bit-env.ts", TS2_ENV);
-    h.write("ts2-env/index.ts", "export { Ts2Env } from './ts2-env.bit-env';\n");
+    h.write(
+        "ts2-env/index.ts",
+        "export { Ts2Env } from './ts2-env.bit-env';\n",
+    );
     h.bit("add source-env");
     h.bit("add ts2-env");
     h.bit("env set source-env teambit.envs/env");
     h.bit("env set ts2-env teambit.envs/env");
     h.write("lib/index.ts", "export { label } from './label.ts';\n");
-    h.write("lib/label.ts", "export function label(name: string): string {\n  return name;\n}\n");
-    h.write("app/index.ts", &format!("import {{ label }} from '@{R}/lib';\n\nexport const title: string = label('x');\n"));
+    h.write(
+        "lib/label.ts",
+        "export function label(name: string): string {\n  return name;\n}\n",
+    );
+    h.write(
+        "app/index.ts",
+        &format!(
+            "import {{ label }} from '@{R}/lib';\n\nexport const title: string = label('x');\n"
+        ),
+    );
     h.bit("add lib");
     h.bit("add app");
     h.bit("install");
@@ -126,9 +140,20 @@ fn app_on_ts_source_lib(app_env: &str) -> Helper {
 /// dependency's capsule, which has no tsconfig.
 fn assert_dependent_fails_with_ts5097(r: &Run) {
     assert!(!r.ok, "{}", r.out);
-    let failure = &r.out[r.out.find("Failed task").unwrap_or_else(|| panic!("{}", r.out))..];
-    assert!(failure.contains(&format!("component: {R}/app")) && failure.contains("TS5097"), "{}", r.out);
-    assert!(!failure.contains(&format!("component: {R}/lib")) && !failure.contains("matched none"), "{}", r.out);
+    let failure = &r.out[r
+        .out
+        .find("Failed task")
+        .unwrap_or_else(|| panic!("{}", r.out))..];
+    assert!(
+        failure.contains(&format!("component: {R}/app")) && failure.contains("TS5097"),
+        "{}",
+        r.out
+    );
+    assert!(
+        !failure.contains(&format!("component: {R}/lib")) && !failure.contains("matched none"),
+        "{}",
+        r.out
+    );
     assert!(!r.out.contains("TS5083"), "{}", r.out);
 }
 
@@ -146,6 +171,10 @@ fn a_typescript_compiler_5_dependent_reading_ts_extension_imports_passes_printin
     let h = app_on_ts_source_lib("teambit.harmony/node");
     for line in ["build --dir build", "build --dir build-app app"] {
         let r = h.run(line);
-        assert!(r.ok && r.out.contains("TS5097") && !r.out.contains("TS5083"), "{line}: {}", r.out);
+        assert!(
+            r.ok && r.out.contains("TS5097") && !r.out.contains("TS5083"),
+            "{line}: {}",
+            r.out
+        );
     }
 }

@@ -9,8 +9,8 @@
 //! driver's substitute; bitx's `fetch` isn't native, pinned in ci_sync_lane_cycle_legacy.rs). The pre-push hook runs
 //! the case's `bit` wrapper (`<root>/bin/bit`, the bitx under test) where legacy runs `helper.command.bitBin`.
 
-use crate::common;
 use crate::ci_sync;
+use crate::common;
 
 use ci_sync::*;
 use common::*;
@@ -21,11 +21,19 @@ fn ok(r: &Res) {
 }
 
 fn has(r: &Res, needle: &str) {
-    assert!(r.output.contains(needle), "expected {needle:?} in bit ci sync output:\n{}", r.output);
+    assert!(
+        r.output.contains(needle),
+        "expected {needle:?} in bit ci sync output:\n{}",
+        r.output
+    );
 }
 
 fn lacks(r: &Res, needle: &str) {
-    assert!(!r.output.contains(needle), "unexpected {needle:?} in bit ci sync output:\n{}", r.output);
+    assert!(
+        !r.output.contains(needle),
+        "unexpected {needle:?} in bit ci sync output:\n{}",
+        r.output
+    );
 }
 
 /// Check the branch out locally from `origin` (legacy's `git checkout -f -B <lane> origin/<lane>` after a fetch).
@@ -42,7 +50,12 @@ fn checkout_branch(s: &SyncCase, lane: &str) {
 fn race_reports_a_plain_race_instead_of_halting_and_a_follow_up_run_converges_cleanly() {
     const LANE: &str = "import-race-lane";
     let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-    let dev = s.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("import-race-v1"))], "v1", "");
+    let dev = s.create_lane_with_snap(
+        LANE,
+        &[("comp1/index.js", &comp1_src("import-race-v1"))],
+        "v1",
+        "",
+    );
     // First run: plain import-lane, no race — creates the branch and its lane pointer.
     s.seed_sync(LANE);
     // Move the lane again so the next run touches the branch once more (merge-diverged: the branch tip is the import
@@ -56,7 +69,14 @@ fn race_reports_a_plain_race_instead_of_halting_and_a_follow_up_run_converges_cl
     let bit = s.h.root.join("bin").join("bit");
     let winner_tip;
     {
-        let _disarm = arm_pre_push_hook(&s.h, &format!("cd '{}' && '{}' ci sync {LANE}", shell_path(&winner.ws), shell_path(&bit)));
+        let _disarm = arm_pre_push_hook(
+            &s.h,
+            &format!(
+                "cd '{}' && '{}' ci sync {LANE}",
+                shell_path(&winner.ws),
+                shell_path(&bit)
+            ),
+        );
         let r = s.sync_run(LANE);
         ok(&r);
         // The rejected push is the merge path's LEDGER commit.
@@ -65,16 +85,26 @@ fn race_reports_a_plain_race_instead_of_halting_and_a_follow_up_run_converges_cl
         lacks(&r, "bit-sync-conflict");
         // Anti-clobber: the surviving remote tip is the WINNER's own pushed sha, read from the winner's own clone
         // (`origin/<LANE>`: `git push` updates the local remote-tracking ref immediately).
-        let winner_own_pushed = s.sh_in(&winner.ws, &format!("git rev-parse origin/{LANE}")).trim().to_string();
+        let winner_own_pushed = s
+            .sh_in(&winner.ws, &format!("git rev-parse origin/{LANE}"))
+            .trim()
+            .to_string();
         winner_tip = s.branch_tip_sha(LANE);
-        assert_eq!(winner_tip, winner_own_pushed, "the surviving remote tip must be the winner's own pushed commit");
+        assert_eq!(
+            winner_tip, winner_own_pushed,
+            "the surviving remote tip must be the winner's own pushed commit"
+        );
     }
 
     // Idempotence: with no hook armed, the next run sees the winner's already-converged state and does nothing.
     let rerun = s.sync_run(LANE);
     ok(&rerun);
     has(&rerun, &format!("{LANE} -> noop (converged)"));
-    assert_eq!(s.branch_tip_sha(LANE), winner_tip, "the follow-up run must not have pushed anything new");
+    assert_eq!(
+        s.branch_tip_sha(LANE),
+        winner_tip,
+        "the follow-up run must not have pushed anything new"
+    );
 
     // The loser's clone stays usable: the raced run dropped its unpushed sync commit, so a later branch-touching run
     // in this same clone (the lane moves again -> merge-diverged) checks the branch out cleanly instead of tripping
@@ -102,7 +132,12 @@ impl Bundled {
     fn setup() -> Self {
         const LANE: &str = Bundled::LANE;
         let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-        let dev = s.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("bundled-v1"))], "bundled v1", "");
+        let dev = s.create_lane_with_snap(
+            LANE,
+            &[("comp1/index.js", &comp1_src("bundled-v1"))],
+            "bundled v1",
+            "",
+        );
         // First sync materializes the branch and converges the pair.
         let seed = s.sync_run(LANE);
         ok(&seed);
@@ -128,7 +163,10 @@ impl Bundled {
         ok(&r);
         has(&r, &format!("{} -> export-branch", Self::LANE));
         lacks(&r, "noop (converged)");
-        assert!(self.s.lane_tip_file(&self.dev, "comp1/index.js").contains("bundled-by-hand"));
+        assert!(self
+            .s
+            .lane_tip_file(&self.dev, "comp1/index.js")
+            .contains("bundled-by-hand"));
     }
 
     fn second_run_converged(&self) {
@@ -166,7 +204,12 @@ impl CleanProbe {
     fn setup() -> Self {
         const LANE: &str = CleanProbe::LANE;
         let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-        s.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("clean-probe-v1"))], "clean probe v1", "");
+        s.create_lane_with_snap(
+            LANE,
+            &[("comp1/index.js", &comp1_src("clean-probe-v1"))],
+            "clean probe v1",
+            "",
+        );
         let seed = s.sync_run(LANE);
         ok(&seed);
 
@@ -223,7 +266,12 @@ impl Squash {
     fn setup() -> Self {
         const LANE: &str = Squash::LANE;
         let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-        let dev = s.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("squash-v1"))], "squash v1", "");
+        let dev = s.create_lane_with_snap(
+            LANE,
+            &[("comp1/index.js", &comp1_src("squash-v1"))],
+            "squash v1",
+            "",
+        );
         let seed = s.sync_run(LANE);
         ok(&seed);
         has(&seed, &format!("{LANE} -> import-lane"));
@@ -232,7 +280,10 @@ impl Squash {
         // squash-merge shapes it: the concatenated messages include a full ledger message, trailer and marker.
         checkout_branch(&s, LANE);
         s.h.write("comp1/index.js", &comp1_src("squash-era-work"));
-        s.sh(&format!("git reset --soft $(git merge-base origin/{} HEAD)", s.default_branch));
+        s.sh(&format!(
+            "git reset --soft $(git merge-base origin/{} HEAD)",
+            s.default_branch
+        ));
         let message_path = s.h.ws.join("..").join(format!("{LANE}-squash-msg.txt"));
         let message = [
             "feat: the squash-era work (#42)".to_string(),
@@ -259,7 +310,10 @@ impl Squash {
         ok(&r);
         has(&r, &format!("{} -> export-branch", Self::LANE));
         let on_lane = self.s.lane_tip_file(&self.dev, "comp1/index.js");
-        assert!(on_lane.contains("squash-era-work"), "comp1/index.js on the lane tip:\n{on_lane}");
+        assert!(
+            on_lane.contains("squash-era-work"),
+            "comp1/index.js on the lane tip:\n{on_lane}"
+        );
     }
 
     fn second_run_converges(&self) {
@@ -301,11 +355,26 @@ impl DocsOnly {
     fn setup() -> Self {
         const LANE: &str = DocsOnly::LANE;
         let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
-        let dev = s.create_lane_with_snap(LANE, &[("comp1/index.js", &comp1_src("lane-snap-1"))], "lane snap 1", "");
+        let dev = s.create_lane_with_snap(
+            LANE,
+            &[("comp1/index.js", &comp1_src("lane-snap-1"))],
+            "lane snap 1",
+            "",
+        );
         s.seed_sync(LANE);
-        s.branch_side_commit(LANE, &s.default_branch, "NOTES.md", "# notes\n", "docs: add notes");
+        s.branch_side_commit(
+            LANE,
+            &s.default_branch,
+            "NOTES.md",
+            "# notes\n",
+            "docs: add notes",
+        );
         let docs_tip_sha = s.branch_tip_sha(LANE);
-        DocsOnly { s, dev, docs_tip_sha }
+        DocsOnly {
+            s,
+            dev,
+            docs_tip_sha,
+        }
     }
 
     fn probes_twice_without_writing(&self) {
@@ -327,12 +396,20 @@ impl DocsOnly {
     fn real_dev_commit_exports_again(&self) {
         const LANE: &str = DocsOnly::LANE;
         let s = &self.s;
-        s.branch_side_commit(LANE, &s.default_branch, "comp1/index.js", &comp1_src("dev-commit-after-settle"), "dev commit after settling");
+        s.branch_side_commit(
+            LANE,
+            &s.default_branch,
+            "comp1/index.js",
+            &comp1_src("dev-commit-after-settle"),
+            "dev commit after settling",
+        );
         let r = s.sync_run(LANE);
         ok(&r);
         has(&r, "Exporting branch");
         has(&r, &format!("{LANE} -> export-branch"));
-        assert!(s.lane_tip_file(&self.dev, "comp1/index.js").contains("dev-commit-after-settle"));
+        assert!(s
+            .lane_tip_file(&self.dev, "comp1/index.js")
+            .contains("dev-commit-after-settle"));
     }
 }
 
@@ -363,7 +440,12 @@ impl Policy {
 
     fn setup() -> Self {
         let s = SyncCase::setup(Some(json!({ "lanes": ["*"], "onConflict": "git-wins" })));
-        let dev = s.create_lane_with_snap(Self::LANE, &[("comp1/index.js", &comp1_src("lane-snap-1"))], "lane snap 1", "");
+        let dev = s.create_lane_with_snap(
+            Self::LANE,
+            &[("comp1/index.js", &comp1_src("lane-snap-1"))],
+            "lane snap 1",
+            "",
+        );
         // First sync gives the pair a shared state to diverge FROM.
         s.seed_sync(Self::LANE);
         Policy { s, dev }
@@ -374,22 +456,47 @@ impl Policy {
         const LANE: &str = Policy::LANE;
         let s = &self.s;
         // Same-line conflict on comp1, plus a non-conflicting comp2 move the policy must not throw away.
-        s.lane_side_edit(&self.dev, "comp1/index.js", &comp1_src("lane-take"), "lane conflicting snap");
-        s.lane_side_edit(&self.dev, "comp2/index.js", &comp2_src("lane-side-2"), "lane edits comp2");
-        s.branch_side_commit(LANE, &s.default_branch, "comp1/index.js", &comp1_src("branch-take"), "feat: dev edits the same comp1 line on the branch");
+        s.lane_side_edit(
+            &self.dev,
+            "comp1/index.js",
+            &comp1_src("lane-take"),
+            "lane conflicting snap",
+        );
+        s.lane_side_edit(
+            &self.dev,
+            "comp2/index.js",
+            &comp2_src("lane-side-2"),
+            "lane edits comp2",
+        );
+        s.branch_side_commit(
+            LANE,
+            &s.default_branch,
+            "comp1/index.js",
+            &comp1_src("branch-take"),
+            "feat: dev edits the same comp1 line on the branch",
+        );
         let lane_before = s.remote_lane_fingerprint(LANE);
         let r = s.sync_run(LANE);
         ok(&r);
         has(&r, &format!("{LANE} -> merge-diverged (conflicts auto-resolved: git-wins on 1 file(s); merged lane into branch, then exported;"));
         let on_branch = s.file_on_branch(LANE, "comp1/index.js");
-        assert!(on_branch.contains("branch-take"), "comp1/index.js on origin/{LANE}:\n{on_branch}");
+        assert!(
+            on_branch.contains("branch-take"),
+            "comp1/index.js on origin/{LANE}:\n{on_branch}"
+        );
         assert!(!on_branch.contains("lane-take"), "{on_branch}");
         assert!(!on_branch.contains("<<<<<<<"), "{on_branch}");
-        assert!(s.file_on_branch(LANE, "comp2/index.js").contains("lane-side-2"));
+        assert!(s
+            .file_on_branch(LANE, "comp2/index.js")
+            .contains("lane-side-2"));
         // the resolution is a normal sync commit: the lane advances to the merged snap
         assert_ne!(s.remote_lane_fingerprint(LANE), lane_before);
-        assert!(s.lane_tip_file(&self.dev, "comp1/index.js").contains("branch-take"));
-        assert!(s.lane_tip_file(&self.dev, "comp2/index.js").contains("lane-side-2"));
+        assert!(s
+            .lane_tip_file(&self.dev, "comp1/index.js")
+            .contains("branch-take"));
+        assert!(s
+            .lane_tip_file(&self.dev, "comp2/index.js")
+            .contains("lane-side-2"));
         assert!(s.branch_tip_message(LANE).contains("[bit-sync]"));
         let tip = s.branch_tip_sha(LANE);
         let rerun = s.sync_run(LANE);
@@ -408,27 +515,45 @@ impl Policy {
         s.sh("git add workspace.jsonc");
         s.sh("git commit -m \"config: onConflict lane-wins\"");
         s.sh(&format!("git push origin {}", s.default_branch));
-        s.lane_side_edit(&self.dev, "comp1/index.js", &comp1_src("lane-take-2"), "lane conflicting snap 2");
-        s.branch_side_commit(LANE, &s.default_branch, "comp1/index.js", &comp1_src("branch-take-2"), "feat: dev edits the same comp1 line again");
+        s.lane_side_edit(
+            &self.dev,
+            "comp1/index.js",
+            &comp1_src("lane-take-2"),
+            "lane conflicting snap 2",
+        );
+        s.branch_side_commit(
+            LANE,
+            &s.default_branch,
+            "comp1/index.js",
+            &comp1_src("branch-take-2"),
+            "feat: dev edits the same comp1 line again",
+        );
         let r = s.sync_run(LANE);
         ok(&r);
         has(&r, "conflicts auto-resolved: lane-wins on 1 file(s)");
         let on_branch = s.file_on_branch(LANE, "comp1/index.js");
-        assert!(on_branch.contains("lane-take-2"), "comp1/index.js on origin/{LANE}:\n{on_branch}");
+        assert!(
+            on_branch.contains("lane-take-2"),
+            "comp1/index.js on origin/{LANE}:\n{on_branch}"
+        );
         assert!(!on_branch.contains("branch-take-2"), "{on_branch}");
         assert!(!on_branch.contains("<<<<<<<"), "{on_branch}");
-        assert!(s.lane_tip_file(&self.dev, "comp1/index.js").contains("lane-take-2"));
+        assert!(s
+            .lane_tip_file(&self.dev, "comp1/index.js")
+            .contains("lane-take-2"));
     }
 }
 
 #[test]
-fn on_conflict_git_wins_keeps_the_branch_contested_line_takes_the_lane_rest_advances_the_lane_converges() {
+fn on_conflict_git_wins_keeps_the_branch_contested_line_takes_the_lane_rest_advances_the_lane_converges(
+) {
     let p = Policy::setup();
     p.git_wins();
 }
 
 #[test]
-fn on_conflict_lane_wins_takes_the_lane_version_of_the_contested_line_onto_the_branch_with_no_markers() {
+fn on_conflict_lane_wins_takes_the_lane_version_of_the_contested_line_onto_the_branch_with_no_markers(
+) {
     let p = Policy::setup();
     p.git_wins();
     p.lane_wins();
@@ -443,20 +568,34 @@ fn first_lane_export_imports_the_lane_instead_of_halting_on_the_component_was_no
     const LANE: &str = "first-lane-export";
     let s = SyncCase::setup(Some(json!({ "lanes": ["*"] })));
     // commit the versionless `.bitmap` entry, as the onboarding step does
-    s.h.write("comp3/index.js", "module.exports = () => \"comp3: initial\";");
+    s.h.write(
+        "comp3/index.js",
+        "module.exports = () => \"comp3: initial\";",
+    );
     s.sh("bit add comp3");
     s.sh("git add .");
     s.sh("git commit -m \"track comp3 as a new component\"");
     s.sh(&format!("git push origin {}", s.default_branch));
     // the clone carries the same versionless entry
-    s.create_lane_with_snap(LANE, &[("comp3/index.js", "module.exports = () => \"comp3: lane-snap-1\";")], "comp3 first snap", "");
+    s.create_lane_with_snap(
+        LANE,
+        &[(
+            "comp3/index.js",
+            "module.exports = () => \"comp3: lane-snap-1\";",
+        )],
+        "comp3 first snap",
+        "",
+    );
 
     let r = s.sync_run(LANE);
     ok(&r);
     has(&r, &format!("{LANE} -> import-lane"));
     assert!(s.remote_branch_exists(LANE));
     let on_branch = s.file_on_branch(LANE, "comp3/index.js");
-    assert!(on_branch.contains("comp3: lane-snap-1"), "comp3/index.js on origin/{LANE}:\n{on_branch}");
+    assert!(
+        on_branch.contains("comp3: lane-snap-1"),
+        "comp3/index.js on origin/{LANE}:\n{on_branch}"
+    );
     // the branch `.bitmap` must record the lane version, not the versionless entry
     assert!(s.file_on_branch(LANE, ".bitmap").contains(LANE));
     // the workspace is restored: back on the default branch, on main

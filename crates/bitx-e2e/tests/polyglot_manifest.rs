@@ -20,7 +20,12 @@ fn git(h: &Helper, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// An npm package (`packages/ui`), a crate (`crates/core`), and two Python projects: the library `acme-money`
@@ -29,22 +34,52 @@ fn mixed_workspace() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
     enable_languages(&h);
-    h.write("package.json", r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#);
-    h.write("packages/ui/package.json", r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#);
+    h.write(
+        "package.json",
+        r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    h.write(
+        "packages/ui/package.json",
+        r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#,
+    );
     h.write("packages/ui/src/index.ts", "export const ui = 1;\n");
     h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.dependencies]\ncore = { path = \"crates/core\" }\n");
-    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
-    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n",
+    );
+    h.write(
+        "crates/core/src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
     // depends on core through the workspace's dependency table
     h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore.workspace = true\n");
-    h.write("crates/cli/src/main.rs", "fn main() { println!(\"{}\", core::add(1, 2)); }\n");
+    h.write(
+        "crates/cli/src/main.rs",
+        "fn main() { println!(\"{}\", core::add(1, 2)); }\n",
+    );
     // the uv workspace's root is virtual (no [project]): the repo's root is the npm one
-    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"py/*\"]\nexclude = [\"py/scratch\"]\n");
-    h.write("py/money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\" # the release\n");
-    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"py/*\"]\nexclude = [\"py/scratch\"]\n",
+    );
+    h.write(
+        "py/money/pyproject.toml",
+        "[project]\nname = \"acme-money\"\nversion = \"1.2.0\" # the release\n",
+    );
+    h.write(
+        "py/money/src/acme_money/__init__.py",
+        "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n",
+    );
     h.write("py/billing/pyproject.toml", "[project]\nname = \"billing\"\nversion = \"0.1.0\"\ndependencies = [\n  \"acme-money==1.2.0\",\n  \"fastapi>=0.100\",\n]\n");
-    h.write("py/billing/billing/__init__.py", "from acme_money import fmt\n\n\ndef invoice() -> str:\n    return fmt(3)\n");
-    h.write("py/scratch/pyproject.toml", "[project]\nname = \"scratch\"\nversion = \"0.0.1\"\n");
+    h.write(
+        "py/billing/billing/__init__.py",
+        "from acme_money import fmt\n\n\ndef invoice() -> str:\n    return fmt(3)\n",
+    );
+    h.write(
+        "py/scratch/pyproject.toml",
+        "[project]\nname = \"scratch\"\nversion = \"0.0.1\"\n",
+    );
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
@@ -55,25 +90,48 @@ fn mixed_workspace() -> Helper {
 /// without the setting, takes none).
 fn enable_languages(h: &Helper) {
     let ws = h.read("workspace.jsonc");
-    let edited = ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1);
+    let edited = ws.replacen(
+        "\"teambit.workspace/workspace\": {",
+        "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],",
+        1,
+    );
     assert_ne!(ws, edited, "no teambit.workspace/workspace in {ws}");
     h.write("workspace.jsonc", &edited);
 }
 
 fn unit<'a>(units: &'a Value, id: &str) -> &'a Value {
-    units.as_array().unwrap().iter().find(|u| u["id"] == id).unwrap_or_else(|| panic!("no unit {id} in {units}"))
+    units
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == id)
+        .unwrap_or_else(|| panic!("no unit {id} in {units}"))
 }
 
 fn files(h: &Helper, id: &str) -> Vec<String> {
     let show = h.json(&format!("show {id}"));
-    let files = show.as_array().unwrap().iter().find(|s| s["title"] == "files").map(|s| s["json"].clone()).unwrap_or_default();
-    let mut files: Vec<String> = files.as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+    let files = show
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["title"] == "files")
+        .map(|s| s["json"].clone())
+        .unwrap_or_default();
+    let mut files: Vec<String> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap().to_string())
+        .collect();
     files.sort();
     files
 }
 
 fn has_python() -> bool {
-    common::python().arg("--version").output().is_ok_and(|o| o.status.success())
+    common::python()
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 #[test]
@@ -83,9 +141,21 @@ fn every_language_is_a_unit_of_the_workspace() {
     let units = &v["units"];
     assert_eq!(units.as_array().unwrap().len(), 5, "{v}");
     let money = unit(units, "my-scope/acme-money");
-    assert_eq!((money["kind"].as_str(), money["manifestType"].as_str(), money["version"].as_str()), (Some("library"), Some("project"), Some("1.2.0")), "{money}");
+    assert_eq!(
+        (
+            money["kind"].as_str(),
+            money["manifestType"].as_str(),
+            money["version"].as_str()
+        ),
+        (Some("library"), Some("project"), Some("1.2.0")),
+        "{money}"
+    );
     let billing = unit(units, "my-scope/billing");
-    assert_eq!((billing["kind"].as_str(), billing["kindReason"].as_str()), (Some("service"), Some("depends on fastapi")), "{billing}");
+    assert_eq!(
+        (billing["kind"].as_str(), billing["kindReason"].as_str()),
+        (Some("service"), Some("depends on fastapi")),
+        "{billing}"
+    );
     assert_eq!(unit(units, "my-scope/core")["manifestType"], "crate");
     // the excluded member isn't one
     assert!(!units.to_string().contains("scratch"), "{units}");
@@ -97,7 +167,10 @@ fn every_language_is_a_unit_of_the_workspace() {
     h.write("py/money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[tool.bit]\nname = \"finance/money\"\nkind = \"service\"\n");
     let v = h.status();
     let money = unit(&v["units"], "my-scope/finance/money");
-    assert_eq!(money["kindReason"], "declared in pyproject.toml (tool.bit.kind)", "{money}");
+    assert_eq!(
+        money["kindReason"], "declared in pyproject.toml (tool.bit.kind)",
+        "{money}"
+    );
 }
 
 #[test]
@@ -107,13 +180,25 @@ fn a_tag_writes_pyproject_versions_and_the_pins_on_them_follow() {
     h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n\n\ndef parse(s: str) -> int:\n    return int(s)\n");
     // a function added: a feature, read from the API (Python's own parser)
     let out = h.bit("tag -m parse");
-    assert!(out.contains("1.2.1 → 1.3.0") && out.contains("`parse` function added"), "{out}");
+    assert!(
+        out.contains("1.2.1 → 1.3.0") && out.contains("`parse` function added"),
+        "{out}"
+    );
     let money = h.read("py/money/pyproject.toml");
-    assert!(money.contains("version = \"1.3.0\" # the release"), "{money}");
+    assert!(
+        money.contains("version = \"1.3.0\" # the release"),
+        "{money}"
+    );
     let billing = h.read("py/billing/pyproject.toml");
-    assert!(billing.contains("\"acme-money==1.3.0\",") && billing.contains("\"fastapi>=0.100\","), "{billing}");
+    assert!(
+        billing.contains("\"acme-money==1.3.0\",") && billing.contains("\"fastapi>=0.100\","),
+        "{billing}"
+    );
     // a function removed: breaking
-    h.write("py/money/src/acme_money/__init__.py", "def parse(s: str) -> int:\n    return int(s)\n");
+    h.write(
+        "py/money/src/acme_money/__init__.py",
+        "def parse(s: str) -> int:\n    return int(s)\n",
+    );
     let out = h.bit("tag -m drop-fmt");
     assert!(out.contains("1.3.0 → 2.0.0"), "{out}");
 }
@@ -123,11 +208,20 @@ fn a_python_projects_generated_files_are_not_its_files() {
     let h = mixed_workspace();
     // what an editable install and running it leave behind, with no .gitignore to say so
     h.write("py/billing/billing.egg-info/PKG-INFO", "Name: billing\n");
-    h.write("py/billing/billing/__pycache__/__init__.cpython-313.pyc", "bytecode");
+    h.write(
+        "py/billing/billing/__pycache__/__init__.cpython-313.pyc",
+        "bytecode",
+    );
     h.write("py/billing/.pytest_cache/v/cache/nodeids", "[]");
     h.write("py/billing/dist/billing-0.1.0-py3-none-any.whl", "wheel");
     h.bit("tag -m first");
-    assert_eq!(files(&h, "my-scope/billing"), vec!["billing/__init__.py".to_string(), "pyproject.toml".to_string()]);
+    assert_eq!(
+        files(&h, "my-scope/billing"),
+        vec![
+            "billing/__init__.py".to_string(),
+            "pyproject.toml".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -137,16 +231,29 @@ fn compile_fails_only_the_python_project_with_a_syntax_error() {
         return;
     }
     let h = mixed_workspace();
-    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str\n    return 1\n");
+    h.write(
+        "py/money/src/acme_money/__init__.py",
+        "def fmt(amount: int) -> str\n    return 1\n",
+    );
     // (the Python projects only: the crate needs Rust, the npm package its env)
     let out = h.run("compile my-scope/acme-money my-scope/billing");
     let text = out.out;
-    assert!(!out.ok && text.contains("my-scope/acme-money") && !text.contains("my-scope/billing"), "{text}");
+    assert!(
+        !out.ok && text.contains("my-scope/acme-money") && !text.contains("my-scope/billing"),
+        "{text}"
+    );
     // bytecode never goes into the sources
     assert!(!h.path("py/billing/billing/__pycache__").exists());
-    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write(
+        "py/money/src/acme_money/__init__.py",
+        "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n",
+    );
     let out = h.run("compile my-scope/acme-money my-scope/billing");
-    assert!(out.ok && out.out.contains("python -m compileall") && !out.out.contains("failed"), "{}", out.out);
+    assert!(
+        out.ok && out.out.contains("python -m compileall") && !out.out.contains("failed"),
+        "{}",
+        out.out
+    );
 }
 
 /// An npm package and a Maven build: the parent `shop` (not a component), the library `money` 0.3.1 and the
@@ -155,8 +262,14 @@ fn maven_workspace() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
     enable_languages(&h);
-    h.write("package.json", r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#);
-    h.write("packages/ui/package.json", r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#);
+    h.write(
+        "package.json",
+        r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    h.write(
+        "packages/ui/package.json",
+        r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#,
+    );
     h.write("packages/ui/src/index.ts", "export const ui = 1;\n");
     h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>libs/money</module>\n    <module>services/billing</module>\n  </modules>\n</project>\n");
     let parent = "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><relativePath>../../pom.xml</relativePath></parent>";
@@ -177,10 +290,30 @@ fn maven_modules_are_units_and_their_parent_is_the_workspace() {
     let units = &v["units"];
     assert_eq!(units.as_array().unwrap().len(), 3, "{v}");
     let money = unit(units, "my-scope/money");
-    assert_eq!((money["kind"].as_str(), money["manifestType"].as_str(), money["version"].as_str()), (Some("library"), Some("module"), Some("0.3.1")), "{money}");
+    assert_eq!(
+        (
+            money["kind"].as_str(),
+            money["manifestType"].as_str(),
+            money["version"].as_str()
+        ),
+        (Some("library"), Some("module"), Some("0.3.1")),
+        "{money}"
+    );
     // its version is its parent's
     let billing = unit(units, "my-scope/billing");
-    assert_eq!((billing["kind"].as_str(), billing["kindReason"].as_str(), billing["version"].as_str()), (Some("service"), Some("depends on spring-boot-starter-web"), Some("1.0.0")), "{billing}");
+    assert_eq!(
+        (
+            billing["kind"].as_str(),
+            billing["kindReason"].as_str(),
+            billing["version"].as_str()
+        ),
+        (
+            Some("service"),
+            Some("depends on spring-boot-starter-web"),
+            Some("1.0.0")
+        ),
+        "{billing}"
+    );
     assert!(!units.to_string().contains("shop"), "{units}");
     // billing's <dependency> on money's artifactId
     assert_eq!(money["dependents"], 1, "{money}");
@@ -191,29 +324,52 @@ fn a_tag_writes_pom_versions_and_the_pins_on_them_follow() {
     let h = maven_workspace();
     h.bit("tag -m first");
     let money = h.read("libs/money/pom.xml");
-    assert!(money.contains("<version>0.3.2</version> <!-- the release -->"), "{money}");
+    assert!(
+        money.contains("<version>0.3.2</version> <!-- the release -->"),
+        "{money}"
+    );
     let billing = h.read("services/billing/pom.xml");
-    assert!(billing.contains("<artifactId>money</artifactId><version>0.3.2</version>"), "{billing}");
+    assert!(
+        billing.contains("<artifactId>money</artifactId><version>0.3.2</version>"),
+        "{billing}"
+    );
     // billing's version is the parent's: left to it
-    assert!(!billing.contains("<version>1.0.1</version>") && h.read("pom.xml").contains("<version>1.0.0</version>"), "{billing}");
+    assert!(
+        !billing.contains("<version>1.0.1</version>")
+            && h.read("pom.xml").contains("<version>1.0.0</version>"),
+        "{billing}"
+    );
     git(&h, &["commit", "-qam", "tagged"]);
     // a public method removed: breaking, read from the sources (below 1.0, a minor)
     h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n    public static String format(int amount) { return \"$\" + amount; }\n}\n");
     let out = h.bit("tag -m rename");
-    assert!(out.contains("my-scope/money  0.3.2 → 0.4.0") && out.contains("removed"), "{out}");
+    assert!(
+        out.contains("my-scope/money  0.3.2 → 0.4.0") && out.contains("removed"),
+        "{out}"
+    );
 }
 
 #[test]
 fn a_java_modules_build_output_is_not_its_files() {
     let h = maven_workspace();
-    h.write("libs/money/target/classes/com/acme/money/Money.class", "bytecode");
+    h.write(
+        "libs/money/target/classes/com/acme/money/Money.class",
+        "bytecode",
+    );
     h.write("libs/money/target/money-0.3.1.jar", "jar");
     // (a package named build under the sources is the module's own)
-    h.write("libs/money/src/main/java/com/acme/money/build/Builder.java", "package com.acme.money.build;\n\npublic class Builder {}\n");
+    h.write(
+        "libs/money/src/main/java/com/acme/money/build/Builder.java",
+        "package com.acme.money.build;\n\npublic class Builder {}\n",
+    );
     h.bit("tag -m first");
     assert_eq!(
         files(&h, "my-scope/money"),
-        vec!["pom.xml".to_string(), "src/main/java/com/acme/money/Money.java".to_string(), "src/main/java/com/acme/money/build/Builder.java".to_string()]
+        vec![
+            "pom.xml".to_string(),
+            "src/main/java/com/acme/money/Money.java".to_string(),
+            "src/main/java/com/acme/money/build/Builder.java".to_string()
+        ]
     );
 }
 
@@ -222,12 +378,24 @@ fn gradle_includes_are_units() {
     let h = Helper::new();
     h.remove(".bitmap");
     enable_languages(&h);
-    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\":libs:money\", \"app\")\n");
+    h.write(
+        "settings.gradle.kts",
+        "rootProject.name = \"shop\"\ninclude(\":libs:money\", \"app\")\n",
+    );
     h.write("build.gradle.kts", "allprojects { group = \"com.acme\" }\n");
-    h.write("libs/money/build.gradle.kts", "plugins { `java-library` }\nversion = \"0.3.1\"\n");
-    h.write("libs/money/src/main/kotlin/Money.kt", "fun fmt(amount: Int) = \"$$amount\"\n");
+    h.write(
+        "libs/money/build.gradle.kts",
+        "plugins { `java-library` }\nversion = \"0.3.1\"\n",
+    );
+    h.write(
+        "libs/money/src/main/kotlin/Money.kt",
+        "fun fmt(amount: Int) = \"$$amount\"\n",
+    );
     h.write("app/build.gradle.kts", "plugins {\n    id(\"application\")\n}\nversion = \"2.0.0\"\ndependencies { implementation(project(\":libs:money\")) }\n");
-    h.write("app/src/main/kotlin/Main.kt", "fun main() { println(fmt(3)) }\n");
+    h.write(
+        "app/src/main/kotlin/Main.kt",
+        "fun main() { println(fmt(3)) }\n",
+    );
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
@@ -236,21 +404,46 @@ fn gradle_includes_are_units() {
     assert_eq!(units.as_array().unwrap().len(), 2, "{v}");
     assert_eq!(unit(units, "my-scope/libs/money")["version"], "0.3.1");
     // app's implementation(project(":libs:money"))
-    assert_eq!(unit(units, "my-scope/libs/money")["dependents"], 1, "{units}");
+    assert_eq!(
+        unit(units, "my-scope/libs/money")["dependents"],
+        1,
+        "{units}"
+    );
     let app = unit(units, "my-scope/app");
-    assert_eq!((app["kind"].as_str(), app["kindReason"].as_str()), (Some("app"), Some("applies the application plugin")), "{app}");
+    assert_eq!(
+        (app["kind"].as_str(), app["kindReason"].as_str()),
+        (Some("app"), Some("applies the application plugin")),
+        "{app}"
+    );
     h.bit("tag -m first");
-    assert!(h.read("libs/money/build.gradle.kts").contains("version = \"0.3.2\""));
+    assert!(h
+        .read("libs/money/build.gradle.kts")
+        .contains("version = \"0.3.2\""));
     git(&h, &["commit", "-qam", "tagged"]);
     // a change to money: app, depending on it, is tagged with it
-    h.write("libs/money/src/main/kotlin/Money.kt", "fun fmt(amount: Int) = \"USD $amount\"\n");
+    h.write(
+        "libs/money/src/main/kotlin/Money.kt",
+        "fun fmt(amount: Int) = \"USD $amount\"\n",
+    );
     let out = h.bit("tag -m usd");
-    assert!(out.contains("my-scope/libs/money  0.3.2 → 0.3.3") && out.contains("my-scope/app  2.0.1 → 2.0.2"), "{out}");
+    assert!(
+        out.contains("my-scope/libs/money  0.3.2 → 0.3.3")
+            && out.contains("my-scope/app  2.0.1 → 2.0.2"),
+        "{out}"
+    );
     git(&h, &["commit", "-qam", "usd"]);
     // a public Kotlin function removed: breaking, read from the sources (below 1.0, a minor)
-    h.write("libs/money/src/main/kotlin/Money.kt", "fun format(amount: Int) = \"USD $amount\"\n");
+    h.write(
+        "libs/money/src/main/kotlin/Money.kt",
+        "fun format(amount: Int) = \"USD $amount\"\n",
+    );
     let out = h.bit("tag -m rename");
-    assert!(out.contains("my-scope/libs/money  0.3.3 → 0.4.0") && out.contains("`fmt` export removed") && !out.contains("TypeScript"), "{out}");
+    assert!(
+        out.contains("my-scope/libs/money  0.3.3 → 0.4.0")
+            && out.contains("`fmt` export removed")
+            && !out.contains("TypeScript"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -258,16 +451,36 @@ fn an_existing_workspace_takes_no_python_or_java_components_until_it_enables_the
     // a manifest-mode workspace made before these languages: its workspace.jsonc has no languages setting
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("package.json", r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#);
-    h.write("packages/ui/package.json", r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#);
+    h.write(
+        "package.json",
+        r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    h.write(
+        "packages/ui/package.json",
+        r#"{ "name": "ui", "version": "1.0.0", "main": "src/index.ts" }"#,
+    );
     h.write("packages/ui/src/index.ts", "export const ui = 1;\n");
-    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"py/*\"]\n");
-    h.write("py/money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
-    h.write("py/money/acme_money/__init__.py", "def fmt(a):\n    return a\n");
+    h.write(
+        "pyproject.toml",
+        "[tool.uv.workspace]\nmembers = [\"py/*\"]\n",
+    );
+    h.write(
+        "py/money/pyproject.toml",
+        "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n",
+    );
+    h.write(
+        "py/money/acme_money/__init__.py",
+        "def fmt(a):\n    return a\n",
+    );
     h.write("settings.gradle.kts", "include(\"app\")\n");
     h.write("app/build.gradle.kts", "version = \"2.0.0\"\n");
     let v = h.status();
-    let ids: Vec<&str> = v["units"].as_array().unwrap().iter().filter_map(|u| u["id"].as_str()).collect();
+    let ids: Vec<&str> = v["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["id"].as_str())
+        .collect();
     assert_eq!(ids, vec!["my-scope/ui"], "{v}");
     // enabled: they're components
     enable_languages(&h);
@@ -280,14 +493,37 @@ fn init_enables_python_and_java_in_a_new_workspace() {
     let dir = std::env::temp_dir().join(format!("bitx-e2e-init-langs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("py/money/acme_money")).unwrap();
-    std::fs::write(dir.join("pyproject.toml"), "[tool.uv.workspace]\nmembers = [\"py/*\"]\n").unwrap();
-    std::fs::write(dir.join("py/money/pyproject.toml"), "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n").unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[tool.uv.workspace]\nmembers = [\"py/*\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("py/money/pyproject.toml"),
+        "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("py/money/acme_money/__init__.py"), "").unwrap();
-    let out = Command::new(common::bin()).args(["init", "--default-scope", "acme.shop"]).current_dir(&dir).env("HOME", dir.join("home")).output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && text.contains("acme.shop/acme-money"), "{text}");
+    let out = Command::new(common::bin())
+        .args(["init", "--default-scope", "acme.shop"])
+        .current_dir(&dir)
+        .env("HOME", dir.join("home"))
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("acme.shop/acme-money"),
+        "{text}"
+    );
     let ws = std::fs::read_to_string(dir.join("workspace.jsonc")).unwrap();
-    assert!(ws.contains("\"languages\": [") && ws.contains("\"python\"") && ws.contains("\"java\"") && ws.contains("\"go\""), "{ws}");
+    assert!(
+        ws.contains("\"languages\": [")
+            && ws.contains("\"python\"")
+            && ws.contains("\"java\"")
+            && ws.contains("\"go\""),
+        "{ws}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -295,22 +531,54 @@ fn init_enables_python_and_java_in_a_new_workspace() {
 fn an_import_of_a_workspace_component_the_manifest_doesnt_declare_is_an_issue() {
     let h = mixed_workspace();
     // reports imports acme_money and billing, requiring neither
-    h.write("py/reports/pyproject.toml", "[project]\nname = \"reports\"\nversion = \"0.1.0\"\n");
-    h.write("py/reports/reports/__init__.py", "import billing\nfrom acme_money import fmt\n");
+    h.write(
+        "py/reports/pyproject.toml",
+        "[project]\nname = \"reports\"\nversion = \"0.1.0\"\n",
+    );
+    h.write(
+        "py/reports/reports/__init__.py",
+        "import billing\nfrom acme_money import fmt\n",
+    );
     // (an example in a docstring isn't an import)
-    h.write("py/reports/reports/doc.py", "\"\"\"Usage:\n\nfrom acme_money import fmt\n\"\"\"\n");
+    h.write(
+        "py/reports/reports/doc.py",
+        "\"\"\"Usage:\n\nfrom acme_money import fmt\n\"\"\"\n",
+    );
     let v = h.status();
-    let reports = v["componentsWithIssues"].as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with("/reports"))).unwrap_or_else(|| panic!("no issue for reports: {v}"));
+    let reports = v["componentsWithIssues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str().is_some_and(|i| i.ends_with("/reports")))
+        .unwrap_or_else(|| panic!("no issue for reports: {v}"));
     let text = reports.to_string();
-    assert!(text.contains("UndeclaredDependencies") && text.contains("reports/__init__.py -> acme_money (my-scope/acme-money)") && text.contains("-> billing") && !text.contains("doc.py"), "{text}");
+    assert!(
+        text.contains("UndeclaredDependencies")
+            && text.contains("reports/__init__.py -> acme_money (my-scope/acme-money)")
+            && text.contains("-> billing")
+            && !text.contains("doc.py"),
+        "{text}"
+    );
     // billing declares it: no issue
-    assert!(!v["componentsWithIssues"].as_array().unwrap().iter().any(|c| c["id"] == "my-scope/billing"), "{v}");
+    assert!(
+        !v["componentsWithIssues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "my-scope/billing"),
+        "{v}"
+    );
     // it blocks a tag, like a missing npm package
     let out = h.fails("tag -m reports");
     assert!(out.contains("UndeclaredDependencies"), "{out}");
     // declared: fine - and so is acme_money through billing, which requires it (installed wherever reports is)
-    h.write("py/reports/pyproject.toml", "[project]\nname = \"reports\"\nversion = \"0.1.0\"\ndependencies = [\"billing\"]\n");
-    assert!(!h.status()["componentsWithIssues"].to_string().contains("/reports"));
+    h.write(
+        "py/reports/pyproject.toml",
+        "[project]\nname = \"reports\"\nversion = \"0.1.0\"\ndependencies = [\"billing\"]\n",
+    );
+    assert!(!h.status()["componentsWithIssues"]
+        .to_string()
+        .contains("/reports"));
 }
 
 #[test]
@@ -319,15 +587,28 @@ fn a_java_import_of_an_undeclared_workspace_module_is_an_issue() {
     h.remove(".bitmap");
     enable_languages(&h);
     h.write("settings.gradle.kts", "include(\":libs:money\", \"app\")\n");
-    h.write("libs/money/build.gradle.kts", "plugins { `java-library` }\nversion = \"0.3.1\"\n");
+    h.write(
+        "libs/money/build.gradle.kts",
+        "plugins { `java-library` }\nversion = \"0.3.1\"\n",
+    );
     h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money { public static String fmt(int a) { return \"$\" + a; } }\n");
-    h.write("app/build.gradle.kts", "plugins { id(\"application\") }\nversion = \"2.0.0\"\n");
+    h.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"application\") }\nversion = \"2.0.0\"\n",
+    );
     h.write("app/src/main/java/com/acme/app/Main.java", "package com.acme.app;\n\nimport com.acme.money.Money;\n\npublic class Main { public static void main(String[] a) { System.out.println(Money.fmt(3)); } }\n");
     let v = h.status();
     let text = v["componentsWithIssues"].to_string();
-    assert!(text.contains("src/main/java/com/acme/app/Main.java -> com.acme.money.Money (my-scope/libs/money)"), "{v}");
+    assert!(
+        text.contains(
+            "src/main/java/com/acme/app/Main.java -> com.acme.money.Money (my-scope/libs/money)"
+        ),
+        "{v}"
+    );
     h.write("app/build.gradle.kts", "plugins { id(\"application\") }\nversion = \"2.0.0\"\ndependencies { implementation(project(\":libs:money\")) }\n");
-    assert!(!h.status()["componentsWithIssues"].to_string().contains("UndeclaredDependencies"));
+    assert!(!h.status()["componentsWithIssues"]
+        .to_string()
+        .contains("UndeclaredDependencies"));
 }
 
 /// rustup's and cargo's homes as the developer has them (the helper gives bitx a scratch HOME)
@@ -335,7 +616,13 @@ fn rust_env() -> Option<Vec<(&'static str, String)>> {
     let home = std::env::var("HOME").ok()?;
     let rustup = std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{home}/.rustup"));
     let cargo = std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo"));
-    Command::new("cargo").arg("--version").env("RUSTUP_HOME", &rustup).env("CARGO_HOME", &cargo).output().ok().filter(|o| o.status.success())?;
+    Command::new("cargo")
+        .arg("--version")
+        .env("RUSTUP_HOME", &rustup)
+        .env("CARGO_HOME", &cargo)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
     Some(vec![("RUSTUP_HOME", rustup), ("CARGO_HOME", cargo)])
 }
 
@@ -348,14 +635,27 @@ fn bitx_test_runs_a_crates_tests_with_cargo() {
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
-    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    h.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n",
+    );
     h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n");
     // a crate without tests isn't run
-    h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
+    h.write(
+        "crates/cli/Cargo.toml",
+        "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+    );
     h.write("crates/cli/src/main.rs", "fn main() {}\n");
     let out = h.run_with("test -u", &env);
-    assert!(out.ok && out.out.contains("cargo test") && out.out.contains("1 Rust crate"), "{}", out.out);
+    assert!(
+        out.ok && out.out.contains("cargo test") && out.out.contains("1 Rust crate"),
+        "{}",
+        out.out
+    );
     h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a - b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n");
     let out = h.run_with("test -u", &env);
     assert!(!out.ok && out.out.contains("cargo test"), "{}", out.out);
@@ -366,18 +666,47 @@ fn an_npm_package_with_native_rust_code_stays_an_npm_package() {
     // napi-rs's layout: an npm package whose native code is a crate in the same folder, in both workspaces
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("package.json", r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#);
-    h.write("Cargo.toml", "[workspace]\nmembers = [\"packages/*\", \"crates/*\"]\nresolver = \"2\"\n");
-    h.write("packages/native/package.json", r#"{ "name": "native", "version": "1.0.0", "main": "index.js" }"#);
-    h.write("packages/native/index.js", "module.exports = require('./native.node');\n");
+    h.write(
+        "package.json",
+        r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#,
+    );
+    h.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"packages/*\", \"crates/*\"]\nresolver = \"2\"\n",
+    );
+    h.write(
+        "packages/native/package.json",
+        r#"{ "name": "native", "version": "1.0.0", "main": "index.js" }"#,
+    );
+    h.write(
+        "packages/native/index.js",
+        "module.exports = require('./native.node');\n",
+    );
     h.write("packages/native/Cargo.toml", "[package]\nname = \"native\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n");
-    h.write("packages/native/src/lib.rs", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n");
+    h.write(
+        "packages/native/src/lib.rs",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
+    );
     // a plain crate next to it stays a crate
-    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
-    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n",
+    );
+    h.write(
+        "crates/core/src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
     let v = h.status();
-    assert_eq!(unit(&v["units"], "my-scope/native")["manifestType"], "package", "{v}");
-    assert_eq!(unit(&v["units"], "my-scope/core")["manifestType"], "crate", "{v}");
+    assert_eq!(
+        unit(&v["units"], "my-scope/native")["manifestType"],
+        "package",
+        "{v}"
+    );
+    assert_eq!(
+        unit(&v["units"], "my-scope/core")["manifestType"],
+        "crate",
+        "{v}"
+    );
     // its tests are its env's, not cargo's
     let out = h.run("test -u my-scope/native");
     assert!(!out.out.contains("cargo test"), "{}", out.out);
@@ -386,14 +715,21 @@ fn an_npm_package_with_native_rust_code_stays_an_npm_package() {
 /// The JSON a `bitx <line>` prints (after any leading text).
 fn json_out(h: &Helper, line: &str) -> Value {
     let out = h.bit(line);
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
 }
 
 /// A component's head Version, and the dependency graph it references (Null without one).
 fn head_graph(h: &Helper, id: &str) -> (Value, Value) {
-    let head = json_out(h, &format!("cat-component {id}"))["head"].as_str().unwrap().to_string();
+    let head = json_out(h, &format!("cat-component {id}"))["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let v = json_out(h, &format!("cat-object {head}"));
-    let graph = v["dependenciesGraphRef"].as_str().map(|r| json_out(h, &format!("cat-object {r}"))).unwrap_or(Value::Null);
+    let graph = v["dependenciesGraphRef"]
+        .as_str()
+        .map(|r| json_out(h, &format!("cat-object {r}")))
+        .unwrap_or(Value::Null);
     (v, graph)
 }
 
@@ -401,9 +737,18 @@ fn head_graph(h: &Helper, id: &str) -> (Value, Value) {
 fn a_tag_records_each_crates_dependency_graph_from_cargo_lock() {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
-    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
-    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    h.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n",
+    );
+    h.write(
+        "crates/core/src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
     h.write("crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\nitoa = \"1\"\n\n[dev-dependencies]\nryu = \"1\"\n");
     h.write("crates/cli/src/main.rs", "fn main() {}\n");
     h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n \"itoa\",\n \"ryu\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.19\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4\"\n\n[[package]]\nname = \"ryu\"\nversion = \"1.0.23\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f\"\n");
@@ -415,22 +760,42 @@ fn a_tag_records_each_crates_dependency_graph_from_cargo_lock() {
     assert_eq!(g["schemaVersion"], "bitx/1", "{g}");
     // its own node without its version; core at the version this tag gave it
     assert_eq!(g["root"], "pkg:cargo/cli", "{g}");
-    assert_eq!(g["packages"]["pkg:cargo/cli"]["component"], "my-scope/cli", "{g}");
+    assert_eq!(
+        g["packages"]["pkg:cargo/cli"]["component"], "my-scope/cli",
+        "{g}"
+    );
     assert_eq!(
         g["packages"]["pkg:cargo/cli"]["dependencies"],
         serde_json::json!([{ "id": "pkg:cargo/core@0.3.2" }, { "id": "pkg:cargo/itoa@1.0.19" }, { "id": "pkg:cargo/ryu@1.0.23", "kind": "dev" }]),
         "{g}"
     );
-    assert_eq!(g["packages"]["pkg:cargo/core@0.3.2"]["component"], "my-scope/core@0.3.2", "{g}");
-    assert_eq!(g["packages"]["pkg:cargo/itoa@1.0.19"]["hashes"], serde_json::json!(["sha256:3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"]), "{g}");
+    assert_eq!(
+        g["packages"]["pkg:cargo/core@0.3.2"]["component"], "my-scope/core@0.3.2",
+        "{g}"
+    );
+    assert_eq!(
+        g["packages"]["pkg:cargo/itoa@1.0.19"]["hashes"],
+        serde_json::json!([
+            "sha256:3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+        ]),
+        "{g}"
+    );
     // the Cargo.toml it builds with outside the workspace: its own version left to the Version, its path dependency
     // pinned to the version this tag gave it
     let manifest = g["manifests"]["Cargo.toml"].as_str().unwrap_or_default();
-    assert!(manifest.contains("name = \"cli\"") && !manifest.contains("1.0.0") && manifest.contains("\"=0.3.2\""), "{manifest}");
+    assert!(
+        manifest.contains("name = \"cli\"")
+            && !manifest.contains("1.0.0")
+            && manifest.contains("\"=0.3.2\""),
+        "{manifest}"
+    );
     // a change that leaves its dependencies alone: the next version shares the graph object
     let (v1, _) = head_graph(&h, "my-scope/cli");
     git(&h, &["commit", "-qam", "tagged"]);
-    h.write("crates/cli/src/main.rs", "fn main() { println!(\"hi\"); }\n");
+    h.write(
+        "crates/cli/src/main.rs",
+        "fn main() { println!(\"hi\"); }\n",
+    );
     h.bit("tag -m hi");
     let (v2, _) = head_graph(&h, "my-scope/cli");
     assert_ne!(v1["log"], v2["log"], "a new version");
@@ -445,20 +810,34 @@ fn a_tag_records_each_python_projects_graph_from_uv_lock_and_js_keeps_its_own() 
     git(&h, &["commit", "-qm", "lock"]);
     h.bit("tag -m first");
     let (_, g) = head_graph(&h, "my-scope/billing");
-    assert_eq!((g["schemaVersion"].as_str(), g["root"].as_str()), (Some("bitx/1"), Some("pkg:pypi/billing")), "{g}");
+    assert_eq!(
+        (g["schemaVersion"].as_str(), g["root"].as_str()),
+        (Some("bitx/1"), Some("pkg:pypi/billing")),
+        "{g}"
+    );
     assert_eq!(
         g["packages"]["pkg:pypi/billing"]["dependencies"],
         serde_json::json!([{ "id": "pkg:pypi/acme-money@1.2.1" }, { "id": "pkg:pypi/fastapi@0.115.6" }, { "id": "pkg:pypi/uvloop@0.21.0", "markers": "sys_platform != 'win32'" }]),
         "{g}"
     );
-    assert_eq!(g["packages"]["pkg:pypi/fastapi@0.115.6"]["hashes"], serde_json::json!(["sha256:aaaa", "sha256:bbbb"]), "{g}");
+    assert_eq!(
+        g["packages"]["pkg:pypi/fastapi@0.115.6"]["hashes"],
+        serde_json::json!(["sha256:aaaa", "sha256:bbbb"]),
+        "{g}"
+    );
     // the npm package: no bitx graph (its own, npm's, when install resolved it)
     let (_, ui) = head_graph(&h, "my-scope/ui");
     assert_ne!(ui["schemaVersion"], "bitx/1", "{ui}");
 }
 
 fn issues_of(v: &Value, id: &str) -> String {
-    v["componentsWithIssues"].as_array().unwrap().iter().find(|c| c["id"] == id).map(|c| c["issues"].to_string()).unwrap_or_default()
+    v["componentsWithIssues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .map(|c| c["issues"].to_string())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -473,19 +852,39 @@ fn gradle_projects_follow_the_settings_and_test_only_cycles_are_allowed() {
         "include 'core',\n    'app',\n    'old'\nproject(':old').name = 'legacy'\nif (System.getenv('ANDROID_HOME') != null) {\n  include 'android'\n}\n",
     );
     h.write("build.gradle", "project(':core') {\n  apply plugin: 'java-library'\n  dependencies {\n    testImplementation project(':app')\n  }\n}\n");
-    h.write("core/src/main/java/com/acme/core/Core.java", "package com.acme.core;\n\npublic class Core {}\n");
+    h.write(
+        "core/src/main/java/com/acme/core/Core.java",
+        "package com.acme.core;\n\npublic class Core {}\n",
+    );
     h.write("app/build.gradle.kts", "plugins { `java-library` }\ndependencies {\n  implementation(project(\":core\"))\n  implementation(projects.legacy)\n}\ntasks.jar { from(project(\":old\").layout.buildDirectory) }\n");
-    h.write("app/src/main/java/com/acme/app/App.java", "package com.acme.app;\n\nimport com.acme.core.Core;\n\npublic class App {}\n");
+    h.write(
+        "app/src/main/java/com/acme/app/App.java",
+        "package com.acme.app;\n\nimport com.acme.core.Core;\n\npublic class App {}\n",
+    );
     h.write("old/build.gradle.kts", "plugins { `java-library` }\n");
     h.write("android/build.gradle.kts", "plugins { `java-library` }\n");
     let v = h.status();
-    let mut ids: Vec<&str> = v["units"].as_array().unwrap().iter().filter_map(|u| u["id"].as_str()).collect();
+    let mut ids: Vec<&str> = v["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["id"].as_str())
+        .collect();
     ids.sort();
-    assert_eq!(ids, vec!["my-scope/app", "my-scope/core", "my-scope/legacy"], "{v}");
+    assert_eq!(
+        ids,
+        vec!["my-scope/app", "my-scope/core", "my-scope/legacy"],
+        "{v}"
+    );
     assert_eq!(unit(&v["units"], "my-scope/core")["dependents"], 1, "{v}");
     assert_eq!(unit(&v["units"], "my-scope/legacy")["dependents"], 1, "{v}");
     // core's tests use app, app uses core: Gradle builds that
-    assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
+    assert!(
+        !v["componentsWithIssues"]
+            .to_string()
+            .contains("CircularDependencies"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -493,14 +892,29 @@ fn a_java_class_resolves_to_its_own_module_when_a_package_is_split() {
     let h = maven_workspace();
     // both modules have classes in com.acme.shared: money's import of its own class (and of a generated one no
     // module has) is fine, of billing's isn't
-    h.write("libs/money/src/main/java/com/acme/shared/Rate.java", "package com.acme.shared;\n\npublic class Rate {}\n");
-    h.write("services/billing/src/main/java/com/acme/shared/Invoice.java", "package com.acme.shared;\n\npublic class Invoice {}\n");
+    h.write(
+        "libs/money/src/main/java/com/acme/shared/Rate.java",
+        "package com.acme.shared;\n\npublic class Rate {}\n",
+    );
+    h.write(
+        "services/billing/src/main/java/com/acme/shared/Invoice.java",
+        "package com.acme.shared;\n\npublic class Invoice {}\n",
+    );
     h.write("libs/money/src/main/java/com/acme/money/Fx.java", "package com.acme.money;\n\nimport com.acme.shared.Rate;\nimport com.acme.shared.Generated;\n\npublic class Fx {}\n");
     let v = h.status();
-    assert!(!issues_of(&v, "my-scope/money").contains("UndeclaredDependencies"), "{v}");
-    h.write("libs/money/src/main/java/com/acme/money/Fx.java", "package com.acme.money;\n\nimport com.acme.shared.Invoice;\n\npublic class Fx {}\n");
+    assert!(
+        !issues_of(&v, "my-scope/money").contains("UndeclaredDependencies"),
+        "{v}"
+    );
+    h.write(
+        "libs/money/src/main/java/com/acme/money/Fx.java",
+        "package com.acme.money;\n\nimport com.acme.shared.Invoice;\n\npublic class Fx {}\n",
+    );
     let v = h.status();
-    assert!(issues_of(&v, "my-scope/money").contains("com.acme.shared.Invoice (my-scope/billing)"), "{v}");
+    assert!(
+        issues_of(&v, "my-scope/money").contains("com.acme.shared.Invoice (my-scope/billing)"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -509,10 +923,22 @@ fn a_maven_plugins_dependencies_are_not_the_modules() {
     let pom = h.read("libs/money/pom.xml");
     // a plugin depending on billing (and a configuration naming it) doesn't make money depend on it
     let plugin = "<build><plugins><plugin><artifactId>japicmp-maven-plugin</artifactId><configuration><oldVersion><dependency><groupId>com.acme</groupId><artifactId>billing</artifactId></dependency></oldVersion></configuration><dependencies><dependency><groupId>com.acme</groupId><artifactId>billing</artifactId><version>0.1.0</version></dependency></dependencies></plugin></plugins></build>";
-    h.write("libs/money/pom.xml", &pom.replacen("</project>", &format!("{plugin}\n</project>"), 1));
+    h.write(
+        "libs/money/pom.xml",
+        &pom.replacen("</project>", &format!("{plugin}\n</project>"), 1),
+    );
     let v = h.status();
-    assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
-    assert_eq!(unit(&v["units"], "my-scope/billing")["dependents"], 0, "{v}");
+    assert!(
+        !v["componentsWithIssues"]
+            .to_string()
+            .contains("CircularDependencies"),
+        "{v}"
+    );
+    assert_eq!(
+        unit(&v["units"], "my-scope/billing")["dependents"],
+        0,
+        "{v}"
+    );
 }
 
 #[test]
@@ -522,7 +948,10 @@ fn crates_patched_to_their_paths_and_dev_cycles() {
     // tokio-style: macros is a dependency by version, patched to its path; core's dev-dependency on app is a cycle
     // Cargo allows
     h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"macros\", \"app\"]\n\n[patch.crates-io]\nmacros = { path = \"macros\" }\n");
-    h.write("macros/Cargo.toml", "[package]\nname = \"macros\"\nversion = \"0.1.0\"\n");
+    h.write(
+        "macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+    );
     h.write("macros/src/lib.rs", "pub fn m() {}\n");
     h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[dependencies]\nmacros = \"0.1\"\n\n[dev-dependencies]\napp = { path = \"../app\" }\n");
     h.write("core/src/lib.rs", "pub fn c() {}\n");
@@ -530,7 +959,12 @@ fn crates_patched_to_their_paths_and_dev_cycles() {
     h.write("app/src/lib.rs", "pub fn a() {}\n");
     let v = h.status();
     assert_eq!(unit(&v["units"], "my-scope/macros")["dependents"], 1, "{v}");
-    assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
+    assert!(
+        !v["componentsWithIssues"]
+            .to_string()
+            .contains("CircularDependencies"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -544,16 +978,26 @@ fn a_root_project_and_a_member_named_alike_keep_their_own_ids() {
         h.remove("package.json");
     }
     h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
-    h.write("crates/ruff/Cargo.toml", "[package]\nname = \"ruff\"\nversion = \"0.1.0\"\n");
+    h.write(
+        "crates/ruff/Cargo.toml",
+        "[package]\nname = \"ruff\"\nversion = \"0.1.0\"\n",
+    );
     h.write("crates/ruff/src/main.rs", "fn main() {}\n");
     h.write("pyproject.toml", "[project]\nname = \"ruff\"\nversion = \"0.1.0\"\n\n[tool.maturin]\npython-source = \"python\"\n");
     h.write("python/ruff/__init__.py", "");
-    h.write("playground/package.json", r#"{ "name": "playground", "private": true }"#);
+    h.write(
+        "playground/package.json",
+        r#"{ "name": "playground", "private": true }"#,
+    );
     h.write("playground/src/index.ts", "import { x } from 'vite';\n");
     let v = h.status();
     let root = unit(&v["units"], "my-scope/ruff");
     assert_eq!(root["manifestType"], "project", "{v}");
-    assert_eq!(unit(&v["units"], "my-scope/crates/ruff")["manifestType"], "crate", "{v}");
+    assert_eq!(
+        unit(&v["units"], "my-scope/crates/ruff")["manifestType"],
+        "crate",
+        "{v}"
+    );
     // its entry is where maturin keeps it, and a bundled npm project isn't its code
     assert!(issues_of(&v, "my-scope/ruff").is_empty(), "{v}");
 }
@@ -564,17 +1008,50 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     h.bit("tag -m first");
     // its own env, built into bitx - not node's, nor node's dev packages
     let (v, _) = head_graph(&h, "my-scope/acme-money");
-    let envs = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs" || e["extensionId"]["name"] == "envs").map(|e| e.to_string()).unwrap_or_default();
+    let envs = v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "teambit.envs/envs" || e["extensionId"]["name"] == "envs")
+        .map(|e| e.to_string())
+        .unwrap_or_default();
     assert!(envs.contains("cocycles.envs/python"), "{v}");
-    assert!(!v.to_string().contains("@types/jest") && !v.to_string().contains("teambit.harmony/node"), "{v}");
+    assert!(
+        !v.to_string().contains("@types/jest") && !v.to_string().contains("teambit.harmony/node"),
+        "{v}"
+    );
     // its workspace dependencies, from its manifest, at the versions this tag gives them
     let (b, _) = head_graph(&h, "my-scope/billing");
-    let deps: Vec<String> = b["dependencies"].as_array().unwrap().iter().map(|d| format!("{}/{}@{}", d["id"]["scope"].as_str().unwrap_or(""), d["id"]["name"].as_str().unwrap_or(""), d["id"]["version"].as_str().unwrap_or(""))).collect();
+    let deps: Vec<String> = b["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            format!(
+                "{}/{}@{}",
+                d["id"]["scope"].as_str().unwrap_or(""),
+                d["id"]["name"].as_str().unwrap_or(""),
+                d["id"]["version"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
     assert_eq!(deps, vec!["my-scope/acme-money@1.2.1".to_string()], "{b}");
     // its own package - the name users install it by - not an npm name made from its id
-    let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"].clone()).unwrap_or(Value::Null);
+    let dr = |v: &Value| {
+        v["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "teambit.dependencies/dependency-resolver")
+            .map(|e| e["data"].clone())
+            .unwrap_or(Value::Null)
+    };
     assert_eq!(dr(&b)["packageName"], "billing", "{b}");
-    assert_eq!(dr(&b)["package"], serde_json::json!({ "ecosystem": "pypi", "name": "billing" }), "{b}");
+    assert_eq!(
+        dr(&b)["package"],
+        serde_json::json!({ "ecosystem": "pypi", "name": "billing" }),
+        "{b}"
+    );
     // a crate keeps what crates recorded before, its package recorded too
     let (c, _) = head_graph(&h, "my-scope/core");
     assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
@@ -582,7 +1059,11 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     assert_eq!(dr(&c)["package"]["ecosystem"], "cargo", "{c}");
     // not exported: that scope isn't on bit.cloud yet
     let out = h.fails("export");
-    assert!(out.contains("can't be exported yet") && out.contains("my-scope/acme-money (cocycles.envs/python)"), "{out}");
+    assert!(
+        out.contains("can't be exported yet")
+            && out.contains("my-scope/acme-money (cocycles.envs/python)"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -591,7 +1072,10 @@ fn a_vendored_crate_is_a_component_whose_version_a_tag_leaves_alone() {
     h.remove(".bitmap");
     // bitx's own layout: a crate of someone else's, vendored and used through the root's [patch]
     h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[patch.crates-io]\nlayout = { path = \"vendor/layout\" }\n");
-    h.write("vendor/layout/Cargo.toml", "[package]\nname = \"layout\"\nversion = \"0.1.3\"\nedition = \"2021\"\n");
+    h.write(
+        "vendor/layout/Cargo.toml",
+        "[package]\nname = \"layout\"\nversion = \"0.1.3\"\nedition = \"2021\"\n",
+    );
     h.write("vendor/layout/src/lib.rs", "pub fn draw() {}\n");
     h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nlayout = \"0.1\"\n");
     h.write("crates/core/src/lib.rs", "pub fn go() { layout::draw() }\n");
@@ -602,27 +1086,58 @@ fn a_vendored_crate_is_a_component_whose_version_a_tag_leaves_alone() {
     assert_eq!(unit(&v["units"], "my-scope/layout")["dependents"], 1, "{v}");
     h.bit("tag -m first");
     // its Cargo.toml keeps upstream's version; the crate using it was bumped as usual
-    assert!(h.read("vendor/layout/Cargo.toml").contains("version = \"0.1.3\""), "{}", h.read("vendor/layout/Cargo.toml"));
-    assert!(h.read("crates/core/Cargo.toml").contains("version = \"1.0.1\""), "{}", h.read("crates/core/Cargo.toml"));
+    assert!(
+        h.read("vendor/layout/Cargo.toml")
+            .contains("version = \"0.1.3\""),
+        "{}",
+        h.read("vendor/layout/Cargo.toml")
+    );
+    assert!(
+        h.read("crates/core/Cargo.toml")
+            .contains("version = \"1.0.1\""),
+        "{}",
+        h.read("crates/core/Cargo.toml")
+    );
 }
 
 #[test]
 fn a_crate_records_the_registries_its_manifest_publishes_to() {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
-    h.write(".cargo/config.toml", "[registries.acme]\nindex = \"sparse+https://crates.acme.example/index/\"\n");
+    h.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    h.write(
+        ".cargo/config.toml",
+        "[registries.acme]\nindex = \"sparse+https://crates.acme.example/index/\"\n",
+    );
     h.write("crates/money/Cargo.toml", "[package]\nname = \"acme-money\"\nversion = \"1.0.0\"\nedition = \"2021\"\npublish = [\"acme\"]\n");
     h.write("crates/money/src/lib.rs", "pub fn fmt() {}\n");
-    h.write("crates/tool/Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n");
+    h.write(
+        "crates/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n",
+    );
     h.write("crates/tool/src/main.rs", "fn main() {}\n");
     git(&h, &["init", "-q"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-qm", "init"]);
     h.bit("tag -m first");
-    let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"]["package"].clone()).unwrap_or(Value::Null);
+    let dr = |v: &Value| {
+        v["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "teambit.dependencies/dependency-resolver")
+            .map(|e| e["data"]["package"].clone())
+            .unwrap_or(Value::Null)
+    };
     let (m, _) = head_graph(&h, "my-scope/acme-money");
-    assert_eq!(dr(&m), serde_json::json!({ "ecosystem": "cargo", "name": "acme-money", "registries": [{ "name": "acme", "url": "sparse+https://crates.acme.example/index/" }] }), "{m}");
+    assert_eq!(
+        dr(&m),
+        serde_json::json!({ "ecosystem": "cargo", "name": "acme-money", "registries": [{ "name": "acme", "url": "sparse+https://crates.acme.example/index/" }] }),
+        "{m}"
+    );
     let (t, _) = head_graph(&h, "my-scope/tool");
     assert_eq!(dr(&t)["publish"], false, "{t}");
 }

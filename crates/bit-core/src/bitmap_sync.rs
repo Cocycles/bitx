@@ -26,14 +26,20 @@ const SENTINEL: &str = "last-pull-sync";
 /// it didn't run). A fetch failure is logged and isn't an error (the command goes on; legacy warns in its log).
 pub fn reconcile_if_needed(start: &Path, remote: &Remote) -> Result<Option<usize>> {
     // cheap checks first: this runs before every command, and almost always stops here
-    let Some(root) = workspace_root(start) else { return Ok(None) };
+    let Some(root) = workspace_root(start) else {
+        return Ok(None);
+    };
     if !auto_sync_enabled(&root) || !root.join(".git").exists() || !root.join(BITMAP).is_file() {
         return Ok(None);
     }
     let ws = Workspace::find(&root)?;
     let sentinel = sentinel_path(&ws);
-    let synced = std::fs::read_to_string(&sentinel).ok().map(|s| s.trim().to_string());
-    let Some(head) = git_head(&ws.root) else { return Ok(None) };
+    let synced = std::fs::read_to_string(&sentinel)
+        .ok()
+        .map(|s| s.trim().to_string());
+    let Some(head) = git_head(&ws.root) else {
+        return Ok(None);
+    };
     if synced.as_deref() == Some(head.as_str()) {
         return Ok(None);
     }
@@ -60,7 +66,9 @@ pub fn reconcile_if_needed(start: &Path, remote: &Remote) -> Result<Option<usize
 
     let mut moved = 0;
     for (i, id) in &lookup {
-        let Some(model) = ModelComponent::load(&repo, id)? else { continue };
+        let Some(model) = ModelComponent::load(&repo, id)? else {
+            continue;
+        };
         let Some(head) = model.head() else { continue };
         let version = model.display_version(&head);
         let entry = &mut bitmap.entries[*i];
@@ -69,7 +77,10 @@ pub fn reconcile_if_needed(start: &Path, remote: &Remote) -> Result<Option<usize
         }
         if let Some(o) = entry.value.as_object_mut() {
             o.insert("version".into(), json!(version));
-            if o.get("scope").and_then(Value::as_str).is_none_or(str::is_empty) {
+            if o.get("scope")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
                 o.insert("scope".into(), json!(id.scope));
                 o.shift_remove("defaultScope");
             }
@@ -86,12 +97,18 @@ pub fn reconcile_if_needed(start: &Path, remote: &Remote) -> Result<Option<usize
 /// The nearest directory up from `start` holding `workspace.jsonc` or `.bitmap` (`Workspace::find`'s rule, without
 /// its side effects).
 fn workspace_root(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find(|d| d.join(WORKSPACE_JSONC).is_file() || d.join(BITMAP).is_file()).map(Path::to_path_buf)
+    start
+        .ancestors()
+        .find(|d| d.join(WORKSPACE_JSONC).is_file() || d.join(BITMAP).is_file())
+        .map(Path::to_path_buf)
 }
 
 fn auto_sync_enabled(root: &Path) -> bool {
-    let Ok(src) = std::fs::read_to_string(root.join(WORKSPACE_JSONC)) else { return false };
-    crate::workspace::jsonc::parse(&src).is_ok_and(|c| c["teambit.workspace/workspace"]["bitmapAutoSync"] == true)
+    let Ok(src) = std::fs::read_to_string(root.join(WORKSPACE_JSONC)) else {
+        return false;
+    };
+    crate::workspace::jsonc::parse(&src)
+        .is_ok_and(|c| c["teambit.workspace/workspace"]["bitmapAutoSync"] == true)
 }
 
 /// The sentinel lives in the local scope (`.bit/last-pull-sync`, or `.git/bit/…`), out of git's way.
@@ -120,7 +137,11 @@ fn git_head(root: &Path) -> Option<String> {
             }
         }
     }
-    let out = std::process::Command::new("git").args(["rev-parse", "--verify", "--quiet", "HEAD"]).current_dir(root).output().ok()?;
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && crate::hash::is_hash(&sha)).then_some(sha)
 }
@@ -130,9 +151,13 @@ fn git_head(root: &Path) -> Option<String> {
 fn fetch_latest(repo: &Repository, remote: &Remote, ids: &[ComponentId]) -> Result<()> {
     let mut by_scope: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for id in ids {
-        by_scope.entry(id.scope.as_str()).or_default().push(id.to_string());
+        by_scope
+            .entry(id.scope.as_str())
+            .or_default()
+            .push(id.to_string());
     }
-    let by_hash: HashMap<String, &ComponentId> = ids.iter().map(|id| (id.object_hash(), id)).collect();
+    let by_hash: HashMap<String, &ComponentId> =
+        ids.iter().map(|id| (id.object_hash(), id)).collect();
     let mut heads: Vec<(ComponentId, String)> = Vec::new();
     for (scope, names) in by_scope {
         let opts = json!({
@@ -144,9 +169,19 @@ fn fetch_latest(repo: &Repository, remote: &Remote, ids: &[ComponentId]) -> Resu
             "ignoreMissingHead": true,
         });
         let fetched = remote.fetch(scope, &names, opts)?;
-        for f in fetched.iter().filter(|f| f.object.kind == ObjectType::Component) {
-            let Some(id) = by_hash.get(&f.hash) else { continue };
-            if let Some(h) = f.object.json_value().ok().and_then(|v| v["head"].as_str().map(String::from)) {
+        for f in fetched
+            .iter()
+            .filter(|f| f.object.kind == ObjectType::Component)
+        {
+            let Some(id) = by_hash.get(&f.hash) else {
+                continue;
+            };
+            if let Some(h) = f
+                .object
+                .json_value()
+                .ok()
+                .and_then(|v| v["head"].as_str().map(String::from))
+            {
                 heads.push(((*id).clone(), h));
             }
         }
@@ -160,7 +195,10 @@ fn fetch_latest(repo: &Repository, remote: &Remote, ids: &[ComponentId]) -> Resu
     }
     let missing = crate::import::fetch_dependencies(repo, remote, &heads)?;
     if !missing.is_empty() {
-        anyhow::bail!("dependencies not found on their scopes: {}", missing.join(", "));
+        anyhow::bail!(
+            "dependencies not found on their scopes: {}",
+            missing.join(", ")
+        );
     }
     Ok(())
 }

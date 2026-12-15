@@ -85,8 +85,28 @@ pub struct ApplyArgs {
 
 /// Flags only Bit's apply has (git's apply has none of them).
 const BIT_FLAGS: &[&str] = &[
-    "-f", "--file", "-j", "--json", "-x", "--skip-dependency-installation", "--snap", "--tag", "--push", "-m", "--message", "--lane", "--build", "--loose",
-    "--skip-tests", "--disable-snap-pipeline", "--ignore-build-errors", "--rebuild-deps-graph", "-i", "--ignore-issues", "--stream", "--restart-vscode-servers",
+    "-f",
+    "--file",
+    "-j",
+    "--json",
+    "-x",
+    "--skip-dependency-installation",
+    "--snap",
+    "--tag",
+    "--push",
+    "-m",
+    "--message",
+    "--lane",
+    "--build",
+    "--loose",
+    "--skip-tests",
+    "--disable-snap-pipeline",
+    "--ignore-build-errors",
+    "--rebuild-deps-graph",
+    "-i",
+    "--ignore-issues",
+    "--stream",
+    "--restart-vscode-servers",
 ];
 
 /// Whether `apply`'s arguments are Bit's: one of its flags (`--file=x` too), or the JSON data itself - or only
@@ -125,14 +145,21 @@ struct Entry {
 /// `bitx apply …` (the arguments after `apply`).
 pub fn run(args: Vec<OsString>) -> Result<()> {
     // (its usage line says how it runs: `bitx apply`)
-    let cmd = <ApplyArgs as clap::CommandFactory>::command().bin_name(format!("{} apply", bit_core::program::BIT));
-    let a = cmd.try_get_matches_from(std::iter::once(OsString::from("apply")).chain(args)).and_then(|m| <ApplyArgs as clap::FromArgMatches>::from_arg_matches(&m)).map_err(|e| {
-        if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
-            let _ = e.print();
-            bit_core::diag::exit(0);
-        }
-        anyhow!("{}", e.to_string().trim_start_matches("error: ").trim_end())
-    })?;
+    let cmd = <ApplyArgs as clap::CommandFactory>::command()
+        .bin_name(format!("{} apply", bit_core::program::BIT));
+    let a = cmd
+        .try_get_matches_from(std::iter::once(OsString::from("apply")).chain(args))
+        .and_then(|m| <ApplyArgs as clap::FromArgMatches>::from_arg_matches(&m))
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = e.print();
+                bit_core::diag::exit(0);
+            }
+            anyhow!("{}", e.to_string().trim_start_matches("error: ").trim_end())
+        })?;
     if !a.json {
         let r = apply(&a)?;
         report(&r);
@@ -156,7 +183,14 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
         Err(e) => {
             // legacy ApplyCmd.json's failure: { code: 1, error, stack }, exit code 1
             let out = json!({ "code": 1, "error": format!("{e:#}"), "stack": format!("{e:?}") });
-            println!("{}", if a.stream { serde_json::to_string(&out)? } else { serde_json::to_string_pretty(&out)? });
+            println!(
+                "{}",
+                if a.stream {
+                    serde_json::to_string(&out)?
+                } else {
+                    serde_json::to_string_pretty(&out)?
+                }
+            );
             bit_core::diag::exit(1);
         }
     }
@@ -166,8 +200,18 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
 fn report(r: &Value) {
     let st = Style::detect();
     let mut sections = Vec::new();
-    for (title, key) in [("snapped components", "snappedIds"), ("exported components", "exportedIds"), ("new components", "newIds"), ("updated components", "updatedIds")] {
-        let ids: Vec<&str> = r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    for (title, key) in [
+        ("snapped components", "snappedIds"),
+        ("exported components", "exportedIds"),
+        ("new components", "newIds"),
+        ("updated components", "updatedIds"),
+    ] {
+        let ids: Vec<&str> = r[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         if !ids.is_empty() {
             sections.push(format!("{}\n{}", st.bold(title), ids.join("\n")));
         }
@@ -182,7 +226,12 @@ fn report(r: &Value) {
 /// A component-relative path that stays inside the component.
 fn safe_relative(p: &str) -> Result<String> {
     let path = Path::new(p);
-    if p.is_empty() || path.is_absolute() || path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+    if p.is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
         bail!("file path \"{p}\" must be relative to its component, inside it");
     }
     Ok(p.replace('\\', "/").trim_start_matches("./").to_string())
@@ -190,14 +239,20 @@ fn safe_relative(p: &str) -> Result<String> {
 
 /// legacy ApplyCmd.parseData: an array, each item with a componentId, each file with a path; contents are base64.
 fn parse_entries(ws: &Workspace, data: &str) -> Result<Vec<Entry>> {
-    let parsed: Value = serde_json::from_str(data).map_err(|e| anyhow!("failed parsing the data entered as JSON. err {e}"))?;
-    let items = parsed.as_array().ok_or_else(|| anyhow!("expect data to be an array"))?;
+    let parsed: Value = serde_json::from_str(data)
+        .map_err(|e| anyhow!("failed parsing the data entered as JSON. err {e}"))?;
+    let items = parsed
+        .as_array()
+        .ok_or_else(|| anyhow!("expect data to be an array"))?;
     let bitmap = ws.bitmap()?;
     let default_scope = ws.default_scope()?.unwrap_or_default();
     items
         .iter()
         .map(|item| {
-            let raw = item["componentId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("expect data item to have \"componentId\" prop"))?;
+            let raw = item["componentId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("expect data item to have \"componentId\" prop"))?;
             // legacy resolveComponentId: a workspace component by its name or id, else the id as given
             let existing = bitmap.find(raw);
             let id = match existing {
@@ -221,15 +276,26 @@ fn parse_entries(ws: &Workspace, data: &str) -> Result<Vec<Entry>> {
                 Some(list) => Some(
                     list.iter()
                         .map(|f| {
-                            let path = f["path"].as_str().filter(|p| !p.is_empty()).ok_or_else(|| anyhow!("expect file to have \"path\" prop"))?;
+                            let path = f["path"]
+                                .as_str()
+                                .filter(|p| !p.is_empty())
+                                .ok_or_else(|| anyhow!("expect file to have \"path\" prop"))?;
                             let content = match f["content"].as_str().filter(|c| !c.is_empty()) {
                                 Some(c) => {
-                                    let bytes = base64::engine::general_purpose::STANDARD.decode(c.trim()).with_context(|| format!("the content of {path} isn't base64"))?;
+                                    let bytes = base64::engine::general_purpose::STANDARD
+                                        .decode(c.trim())
+                                        .with_context(|| {
+                                            format!("the content of {path} isn't base64")
+                                        })?;
                                     String::from_utf8_lossy(&bytes).into_owned()
                                 }
                                 None => String::new(),
                             };
-                            Ok(FileIn { path: safe_relative(path)?, content, delete: f["delete"].as_bool().unwrap_or(false) })
+                            Ok(FileIn {
+                                path: safe_relative(path)?,
+                                content,
+                                delete: f["delete"].as_bool().unwrap_or(false),
+                            })
                         })
                         .collect::<Result<Vec<_>>>()?,
                 ),
@@ -256,7 +322,9 @@ fn apply(a: &ApplyArgs) -> Result<Value> {
     }
     let data = match (&a.data, &a.file) {
         (Some(d), _) => d.clone(),
-        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        (None, Some(f)) => {
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?
+        }
         (None, None) => bail!("expect the arg data or a file flag with the path to a file"),
     };
     let ws = Workspace::find(&std::env::current_dir()?)?;
@@ -275,7 +343,11 @@ fn apply(a: &ApplyArgs) -> Result<Value> {
         new_ids.extend(entries.iter().map(|e| e.id.to_string()));
     } else {
         // the components the workspace lacks (not new ones): imported first, without installing
-        let to_import: Vec<String> = entries.iter().filter(|e| !e.is_new && !e.existed).map(|e| e.id.to_string()).collect();
+        let to_import: Vec<String> = entries
+            .iter()
+            .filter(|e| !e.is_new && !e.existed)
+            .map(|e| e.id.to_string())
+            .collect();
         if !to_import.is_empty() {
             let mut args: Vec<&str> = vec!["import"];
             args.extend(to_import.iter().map(String::as_str));
@@ -318,26 +390,75 @@ fn apply(a: &ApplyArgs) -> Result<Value> {
     if a.rebuild_deps_graph {
         crate::remote_cmds::rebuild_deps(&ids)?;
     }
-    let message = a.message.clone().or_else(|| entries.iter().find_map(|e| e.message.clone())).unwrap_or_default();
+    let message = a
+        .message
+        .clone()
+        .or_else(|| entries.iter().find_map(|e| e.message.clone()))
+        .unwrap_or_default();
     let ignore = a.ignore_issues.as_deref();
     let report = if a.tag {
-        let versioned: Vec<String> = entries.iter().map(|e| match &e.version {
-            Some(v) if !matches!(v.as_str(), "patch" | "minor" | "major") => format!("{}@{v}", e.id),
-            _ => e.id.to_string(),
-        }).collect();
+        let versioned: Vec<String> = entries
+            .iter()
+            .map(|e| match &e.version {
+                Some(v) if !matches!(v.as_str(), "patch" | "minor" | "major") => {
+                    format!("{}@{v}", e.id)
+                }
+                _ => e.id.to_string(),
+            })
+            .collect();
         // (an entry's release type, when it gives one instead of a version)
-        let releases: std::collections::HashMap<String, String> = entries.iter().filter_map(|e| e.version.as_ref().filter(|v| matches!(v.as_str(), "patch" | "minor" | "major")).map(|v| (e.id.to_string(), v.clone()))).collect();
-        let opts = bit_core::snap::TagOpts { unmodified: true, skip_auto_tag: true, ignore_issues: ignore.map(String::from), releases: (!releases.is_empty()).then_some(releases), ..Default::default() };
+        let releases: std::collections::HashMap<String, String> = entries
+            .iter()
+            .filter_map(|e| {
+                e.version
+                    .as_ref()
+                    .filter(|v| matches!(v.as_str(), "patch" | "minor" | "major"))
+                    .map(|v| (e.id.to_string(), v.clone()))
+            })
+            .collect();
+        let opts = bit_core::snap::TagOpts {
+            unmodified: true,
+            skip_auto_tag: true,
+            ignore_issues: ignore.map(String::from),
+            releases: (!releases.is_empty()).then_some(releases),
+            ..Default::default()
+        };
         bit_core::snap::tag(&ws, &message, &versioned, &opts)?
     } else {
         bit_core::snap::snap_skipping_auto(&ws, &message, &ids, ignore, true)?
     };
-    let local_build = crate::remote_cmds::LocalBuild { build: a.build, skip_tests: a.skip_tests, loose: a.loose, ignore_build_errors: a.ignore_build_errors, ..Default::default() };
+    let local_build = crate::remote_cmds::LocalBuild {
+        build: a.build,
+        skip_tests: a.skip_tests,
+        loose: a.loose,
+        ignore_build_errors: a.ignore_build_errors,
+        ..Default::default()
+    };
     if a.build {
-        let deploy = if a.tag { bit_core::build_pipeline::Deploy::Tag } else { bit_core::build_pipeline::Deploy::Snap };
-        crate::remote_cmds::build_new_versions(&ws, &Style::detect(), &report.snapped, &local_build, deploy)?;
+        let deploy = if a.tag {
+            bit_core::build_pipeline::Deploy::Tag
+        } else {
+            bit_core::build_pipeline::Deploy::Snap
+        };
+        crate::remote_cmds::build_new_versions(
+            &ws,
+            &Style::detect(),
+            &report.snapped,
+            &local_build,
+            deploy,
+        )?;
     }
-    let snapped: Vec<String> = report.snapped.iter().map(|s| format!("{}@{}", s.id, s.tag.clone().unwrap_or_else(|| s.hash.clone()))).collect();
+    let snapped: Vec<String> = report
+        .snapped
+        .iter()
+        .map(|s| {
+            format!(
+                "{}@{}",
+                s.id,
+                s.tag.clone().unwrap_or_else(|| s.hash.clone())
+            )
+        })
+        .collect();
     let mut out = json!({ "snappedIds": snapped, "newIds": new_ids, "updatedIds": updated_ids });
     if a.push {
         // a lane goes as a whole; on main, these components' new versions
@@ -355,7 +476,8 @@ fn apply(a: &ApplyArgs) -> Result<Value> {
 
 /// legacy createLaneIfNeeded: the current lane when it's this one; on main, a new lane - unless the remote has it.
 fn create_lane_if_needed(ws: &Workspace, lane: &str) -> Result<()> {
-    let id = bit_core::heads::LaneId::parse(lane).ok_or_else(|| anyhow!("\"{lane}\" isn't a lane id (scope/name)"))?;
+    let id = bit_core::heads::LaneId::parse(lane)
+        .ok_or_else(|| anyhow!("\"{lane}\" isn't a lane id (scope/name)"))?;
     if let Some(current) = ws.bitmap()?.lane_id() {
         if current == id.to_string() {
             return Ok(());
@@ -363,7 +485,10 @@ fn create_lane_if_needed(ws: &Workspace, lane: &str) -> Result<()> {
         bail!("unable to apply to a different lane \"{lane}\" while the current lane is \"{current}\"");
     }
     let remote = bit_core::remote::Remote::new();
-    if remote.list_lanes(&id.scope, &[id.to_string()]).is_ok_and(|l| l.iter().any(|(l, _)| l.name == id.name)) {
+    if remote
+        .list_lanes(&id.scope, &[id.to_string()])
+        .is_ok_and(|l| l.iter().any(|(l, _)| l.name == id.name))
+    {
         bail!("unable to apply to a lane \"{lane}\" that exists on the remote. please create a new lane");
     }
     crate::remote_cmds::lane_create(&id.name, Some(&id.scope), None)
@@ -393,21 +518,30 @@ fn update_files(root: &Path, files: &[FileIn], id: &ComponentId) -> Result<()> {
 }
 
 fn walk_has_file(dir: &Path) -> bool {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if p.is_dir() {
-            e.file_name() != "node_modules" && walk_has_file(&p)
-        } else {
-            true
-        }
-    })
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                e.file_name() != "node_modules" && walk_has_file(&p)
+            } else {
+                true
+            }
+        })
 }
 
 /// legacy updateConfigInBitmap: the entry's aspects into its .bitmap config - a new env replaces the current one
 /// (its config and `teambit.envs/envs`), the rest merged over what's there.
-fn update_config(entry: &mut bit_core::workspace::BitMapEntry, aspects: Option<&Map<String, Value>>) {
+fn update_config(
+    entry: &mut bit_core::workspace::BitMapEntry,
+    aspects: Option<&Map<String, Value>>,
+) {
     let Some(aspects) = aspects else { return };
-    let Some(obj) = entry.value.as_object_mut() else { return };
+    let Some(obj) = entry.value.as_object_mut() else {
+        return;
+    };
     let mut config = match obj.get("config").and_then(Value::as_object) {
         None => {
             obj.insert("config".into(), Value::Object(aspects.clone()));
@@ -415,10 +549,20 @@ fn update_config(entry: &mut bit_core::workspace::BitMapEntry, aspects: Option<&
         }
         Some(c) => c.clone(),
     };
-    let current_env = config.get("teambit.envs/envs").filter(|v| *v != "-").and_then(|v| v["env"].as_str()).map(String::from);
-    let new_env = aspects.get("teambit.envs/envs").and_then(|v| v["env"].as_str());
+    let current_env = config
+        .get("teambit.envs/envs")
+        .filter(|v| *v != "-")
+        .and_then(|v| v["env"].as_str())
+        .map(String::from);
+    let new_env = aspects
+        .get("teambit.envs/envs")
+        .and_then(|v| v["env"].as_str());
     if let (Some(cur), Some(_)) = (current_env, new_env) {
-        if let Some(k) = config.keys().find(|k| **k == cur || k.starts_with(&format!("{cur}@"))).cloned() {
+        if let Some(k) = config
+            .keys()
+            .find(|k| **k == cur || k.starts_with(&format!("{cur}@")))
+            .cloned()
+        {
             config.remove(&k);
         }
         config.remove("teambit.envs/envs");
@@ -436,15 +580,35 @@ fn create_components(ws: &Workspace, entries: &[&Entry]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
-    let template = ws.config()?.and_then(|c| c["teambit.workspace/workspace"]["defaultDirectory"].as_str().map(String::from)).unwrap_or_else(|| "{scope}/{name}".into());
+    let template = ws
+        .config()?
+        .and_then(|c| {
+            c["teambit.workspace/workspace"]["defaultDirectory"]
+                .as_str()
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "{scope}/{name}".into());
     let bitmap = ws.bitmap()?;
-    let existing: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
-    let mut planned: Vec<(ComponentId, String)> = entries.iter().map(|e| (e.id.clone(), bit_core::import::component_dir(&template, &e.id))).collect();
+    let existing: Vec<String> = bitmap
+        .entries
+        .iter()
+        .map(|e| e.root_dir().to_string())
+        .collect();
+    let mut planned: Vec<(ComponentId, String)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.id.clone(),
+                bit_core::import::component_dir(&template, &e.id),
+            )
+        })
+        .collect();
     bit_core::import::resolve_dirs(&mut planned, &existing);
     // (incrementPathIfConflicted: a directory that exists already gets the next free `<dir>_N`)
     let mut taken: Vec<String> = existing.clone();
     for (_, dir) in planned.iter_mut() {
-        let busy = |d: &str, taken: &[String]| taken.iter().any(|t| t == d) || ws.root.join(d).exists();
+        let busy =
+            |d: &str, taken: &[String]| taken.iter().any(|t| t == d) || ws.root.join(d).exists();
         if busy(dir, &taken) {
             let mut n = 1;
             while busy(&format!("{dir}_{n}"), &taken) {
@@ -473,11 +637,19 @@ fn create_components(ws: &Workspace, entries: &[&Entry]) -> Result<()> {
             for f in e.files.iter().flatten().filter(|f| !f.delete) {
                 let p = ws.root.join(dir).join(&f.path);
                 std::fs::create_dir_all(p.parent().unwrap_or(&ws.root))?;
-                std::fs::write(&p, &f.content).with_context(|| format!("writing {}", p.display()))?;
+                std::fs::write(&p, &f.content)
+                    .with_context(|| format!("writing {}", p.display()))?;
             }
         }
         for ((e, (_, dir)), main) in entries.iter().zip(&planned).zip(&mains) {
-            let opts = bit_core::add::AddOptions { paths: vec![dir.clone()], cwd: ws.root.clone(), id: Some(e.id.name.clone()), main: Some(main.clone()), scope: Some(e.id.scope.clone()), ..Default::default() };
+            let opts = bit_core::add::AddOptions {
+                paths: vec![dir.clone()],
+                cwd: ws.root.clone(),
+                id: Some(e.id.name.clone()),
+                main: Some(main.clone()),
+                scope: Some(e.id.scope.clone()),
+                ..Default::default()
+            };
             bit_core::add::add(ws, &opts).with_context(|| format!("tracking {}", e.id))?;
         }
         // the entries' config, as legacy's trackMany sets it
@@ -503,22 +675,41 @@ fn create_components(ws: &Workspace, entries: &[&Entry]) -> Result<()> {
 fn fork_all(ws: &Workspace, entries: &[Entry]) -> Result<()> {
     for e in entries {
         let from = e.fork_from.as_deref().unwrap_or_default();
-        crate::ide::run_cli(&["fork", from, &e.id.name, "--scope", &e.id.scope, "--refactor", "--skip-dependency-installation"])?;
+        crate::ide::run_cli(&[
+            "fork",
+            from,
+            &e.id.name,
+            "--scope",
+            &e.id.scope,
+            "--refactor",
+            "--skip-dependency-installation",
+        ])?;
     }
     let remote = bit_core::remote::Remote::new();
     let bitmap = ws.bitmap()?;
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     for e in entries {
-        let Some(b) = bitmap.entries.iter().find(|b| b.id() == e.id) else { continue };
-        let env = b.config().and_then(|c| c.get("teambit.envs/envs")).and_then(|v| v["env"].as_str()).map(bare);
+        let Some(b) = bitmap.entries.iter().find(|b| b.id() == e.id) else {
+            continue;
+        };
+        let env = b
+            .config()
+            .and_then(|c| c.get("teambit.envs/envs"))
+            .and_then(|v| v["env"].as_str())
+            .map(bare);
         let Some(env) = env else { continue };
-        if let Some(target) = entries.iter().find(|o| o.fork_from.as_deref().map(bare).as_deref() == Some(env.as_str())) {
+        if let Some(target) = entries
+            .iter()
+            .find(|o| o.fork_from.as_deref().map(bare).as_deref() == Some(env.as_str()))
+        {
             bit_core::env_cmd::set(ws, &remote, &e.id.to_string(), &target.id.to_string())?;
         }
     }
     let mut bitmap = ws.bitmap()?;
     for e in entries {
-        let Some(idx) = bitmap.entries.iter().position(|b| b.id() == e.id) else { bail!("unable to find {} in the bitmap", e.id) };
+        let Some(idx) = bitmap.entries.iter().position(|b| b.id() == e.id) else {
+            bail!("unable to find {} in the bitmap", e.id)
+        };
         if let Some(files) = e.files.as_ref().filter(|f| !f.is_empty()) {
             update_files(&ws.root.join(bitmap.entries[idx].root_dir()), files, &e.id)?;
         }
@@ -537,7 +728,13 @@ mod tests {
 
     #[test]
     fn bits_arguments_are_told_from_gits() {
-        assert!(is_bit_apply(&args(&["--file", "/tmp/.x", "--json", "-x", "--restart-vscode-servers"])));
+        assert!(is_bit_apply(&args(&[
+            "--file",
+            "/tmp/.x",
+            "--json",
+            "-x",
+            "--restart-vscode-servers"
+        ])));
         assert!(is_bit_apply(&args(&["--file=/tmp/x"])));
         assert!(is_bit_apply(&args(&["[{\"componentId\":\"a/b\"}]"])));
         assert!(is_bit_apply(&args(&["-f", "data.json", "--snap"])));
@@ -546,7 +743,12 @@ mod tests {
         assert!(is_bit_apply(&args(&["-h"])));
         // git's
         assert!(!is_bit_apply(&args(&["fix.patch"])));
-        assert!(!is_bit_apply(&args(&["--check", "--index", "-p1", "fix.patch"])));
+        assert!(!is_bit_apply(&args(&[
+            "--check",
+            "--index",
+            "-p1",
+            "fix.patch"
+        ])));
         assert!(!is_bit_apply(&args(&["-3", "--reject", "a.diff"])));
         assert!(!is_bit_apply(&args(&[])));
         assert!(!is_bit_apply(&args(&["--help", "fix.patch"])));
@@ -567,11 +769,20 @@ mod tests {
             key: "ui/button".into(),
             value: json!({ "config": { "teambit.envs/envs": { "env": "acme.envs/old" }, "acme.envs/old@1.0.0": {}, "acme.x/keep": { "a": 1 } } }),
         };
-        let aspects: Map<String, Value> = serde_json::from_value(json!({ "teambit.envs/envs": { "env": "acme.envs/new" }, "acme.envs/new": {} })).unwrap();
+        let aspects: Map<String, Value> = serde_json::from_value(
+            json!({ "teambit.envs/envs": { "env": "acme.envs/new" }, "acme.envs/new": {} }),
+        )
+        .unwrap();
         update_config(&mut e, Some(&aspects));
-        assert_eq!(e.value["config"], json!({ "teambit.envs/envs": { "env": "acme.envs/new" }, "acme.envs/new": {}, "acme.x/keep": { "a": 1 } }));
+        assert_eq!(
+            e.value["config"],
+            json!({ "teambit.envs/envs": { "env": "acme.envs/new" }, "acme.envs/new": {}, "acme.x/keep": { "a": 1 } })
+        );
         // no config yet: the aspects are it
-        let mut fresh = bit_core::workspace::BitMapEntry { key: "a".into(), value: json!({}) };
+        let mut fresh = bit_core::workspace::BitMapEntry {
+            key: "a".into(),
+            value: json!({}),
+        };
         update_config(&mut fresh, Some(&aspects));
         assert_eq!(fresh.value["config"], Value::Object(aspects));
     }

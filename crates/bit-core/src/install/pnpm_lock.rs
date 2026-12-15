@@ -16,7 +16,9 @@ pub const PNPM_LOCK: &str = "pnpm-lock.yaml";
 /// pnpm mode: workspace.jsonc's `teambit.dependencies/dependency-resolver` `"installer": "pnpm"`. The workspace's
 /// lockfile is then `pnpm-lock.yaml` (not bit.lock's packages) and pnpm's engine fetches and links the plan.
 pub fn enabled(cfg: Option<&Value>) -> bool {
-    cfg.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["installer"].as_str() == Some("pnpm"))
+    cfg.is_some_and(|c| {
+        c["teambit.dependencies/dependency-resolver"]["installer"].as_str() == Some("pnpm")
+    })
 }
 
 /// The importer holding what the root's doesn't reach (other versions components get in their own
@@ -40,7 +42,11 @@ pub struct Plan<'a> {
 }
 
 /// The link name a node's dependency gets (an npm alias, or its own name).
-pub(crate) fn link_name(aliases: &HashMap<(String, String), String>, node: &str, dep: &str) -> Option<String> {
+pub(crate) fn link_name(
+    aliases: &HashMap<(String, String), String>,
+    node: &str,
+    dep: &str,
+) -> Option<String> {
     let pkg_id = node.split('(').next().unwrap_or(node);
     let dep_base = dep.split('(').next().unwrap_or(dep);
     let (name, _) = parse_node_id(dep)?;
@@ -73,7 +79,13 @@ fn snapshot_deps(snap: &Value) -> (Vec<String>, Map<String, Value>) {
             if r.starts_with("link:") {
                 continue;
             }
-            let id = if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(r) { format!("{link}@{r}") } else { r.to_string() };
+            let id = if r.starts_with(|c: char| c.is_ascii_digit())
+                || super::remote::is_remote_version(r)
+            {
+                format!("{link}@{r}")
+            } else {
+                r.to_string()
+            };
             if parse_node_id(&id).is_some_and(|(n, _)| n != *link) {
                 aliases.insert(id.clone(), Value::String(link.clone()));
             }
@@ -84,7 +96,12 @@ fn snapshot_deps(snap: &Value) -> (Vec<String>, Map<String, Value>) {
 }
 
 fn same_deps(entry: &Value, deps: &[String], aliases: &Map<String, Value>) -> bool {
-    let mine: BTreeSet<&str> = entry["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str()).collect();
+    let mine: BTreeSet<&str> = entry["deps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.as_str())
+        .collect();
     let theirs: BTreeSet<&str> = deps.iter().map(String::as_str).collect();
     let my_aliases = entry["aliases"].as_object().cloned().unwrap_or_default();
     mine == theirs && my_aliases == *aliases
@@ -107,7 +124,10 @@ fn remote_resolution(id: &str, integrity: Option<&str>) -> Value {
     if !super::remote::is_remote_version(&version) {
         return json!({ "integrity": integrity });
     }
-    if let Some(rest) = version.strip_prefix("git+").or_else(|| version.starts_with("git://").then_some(version.as_str())) {
+    if let Some(rest) = version
+        .strip_prefix("git+")
+        .or_else(|| version.starts_with("git://").then_some(version.as_str()))
+    {
         if let Some((repo, commit)) = rest.rsplit_once('#') {
             return json!({ "commit": commit, "repo": repo, "type": "git" });
         }
@@ -119,7 +139,10 @@ fn remote_resolution(id: &str, integrity: Option<&str>) -> Value {
 }
 
 fn graph(plan: &Plan) -> Graph {
-    let resolved = plan.packages["resolved"].as_object().cloned().unwrap_or_default();
+    let resolved = plan.packages["resolved"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut packages: BTreeMap<String, Value> = BTreeMap::new();
     let mut snapshots: BTreeMap<String, Value> = BTreeMap::new();
     let mut graph_only: Vec<String> = Vec::new();
@@ -128,12 +151,22 @@ fn graph(plan: &Plan) -> Graph {
     // resolved entries with no integrity (a version the registry doesn't serve): kept for bitx, not for pnpm
     let mut unresolved: Map<String, Value> = Map::new();
     // nodes pnpm can install: those with an integrity (the others are reported as failures, as bitx does)
-    let nodes: BTreeSet<String> = plan.nodes.iter().filter(|n| parse_node_id(n).is_some_and(|(name, ver)| plan.integrity.contains_key(&(name, ver)))).cloned().collect();
+    let nodes: BTreeSet<String> = plan
+        .nodes
+        .iter()
+        .filter(|n| {
+            parse_node_id(n).is_some_and(|(name, ver)| plan.integrity.contains_key(&(name, ver)))
+        })
+        .cloned()
+        .collect();
     let meta = |id: &str, integrity: Option<&str>, entry: Option<&Value>, has_bin: bool| -> Value {
         // (in pnpm's key order)
         let mut m = json!({ "resolution": remote_resolution(id, integrity) });
         // (a registry tarball not at the standard path: where it is, as pnpm records it)
-        if let Some(t) = entry.and_then(|e| e["tarball"].as_str()).filter(|_| m["resolution"]["tarball"].is_null()) {
+        if let Some(t) = entry
+            .and_then(|e| e["tarball"].as_str())
+            .filter(|_| m["resolution"]["tarball"].is_null())
+        {
             m["resolution"]["tarball"] = t.into();
         }
         // (a key that isn't `name@version` says its version: a tarball's, a repository's)
@@ -152,7 +185,13 @@ fn graph(plan: &Plan) -> Graph {
             if let Some(p) = e["peers"].as_object().filter(|p| !p.is_empty()) {
                 m["peerDependencies"] = Value::Object(p.clone());
             }
-            let optional: Map<String, Value> = e["optionalPeers"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(|n| (n.to_string(), json!({ "optional": true }))).collect();
+            let optional: Map<String, Value> = e["optionalPeers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str())
+                .map(|n| (n.to_string(), json!({ "optional": true })))
+                .collect();
             if !optional.is_empty() {
                 m["peerDependenciesMeta"] = Value::Object(optional);
             }
@@ -165,7 +204,15 @@ fn graph(plan: &Plan) -> Graph {
             unresolved.insert(id.clone(), e.clone());
             continue;
         }
-        packages.insert(id.clone(), meta(id, e["integrity"].as_str(), Some(e), e["hasBin"].as_bool() == Some(true)));
+        packages.insert(
+            id.clone(),
+            meta(
+                id,
+                e["integrity"].as_str(),
+                Some(e),
+                e["hasBin"].as_bool() == Some(true),
+            ),
+        );
         if e.get("peers").is_none() {
             unknown_peers.push(id.clone());
         }
@@ -173,23 +220,43 @@ fn graph(plan: &Plan) -> Graph {
     // the installed graph: every node's dependencies as linked
     let mut node_snapshots: BTreeMap<String, Value> = BTreeMap::new();
     for n in &nodes {
-        let Some((name, ver)) = parse_node_id(n) else { continue };
+        let Some((name, ver)) = parse_node_id(n) else {
+            continue;
+        };
         let base = format!("{name}@{ver}");
         if !packages.contains_key(&base) {
-            let integ = plan.integrity.get(&(name.clone(), ver.clone())).map(String::as_str);
-            packages.insert(base.clone(), meta(&base, integ, None, plan.bins.get(&base).copied().unwrap_or(false)));
+            let integ = plan
+                .integrity
+                .get(&(name.clone(), ver.clone()))
+                .map(String::as_str);
+            packages.insert(
+                base.clone(),
+                meta(
+                    &base,
+                    integ,
+                    None,
+                    plan.bins.get(&base).copied().unwrap_or(false),
+                ),
+            );
             graph_only.push(base.clone());
         }
         let mut deps = Map::new();
         let mut optional = Map::new();
         for dep in plan.edges.get(n).into_iter().flatten() {
-            let Some((dep_name, dep_ver)) = parse_node_id(dep) else { continue };
-            let Some(link) = link_name(plan.aliases, n, dep) else { continue };
+            let Some((dep_name, dep_ver)) = parse_node_id(dep) else {
+                continue;
+            };
+            let Some(link) = link_name(plan.aliases, n, dep) else {
+                continue;
+            };
             if nodes.contains(dep) {
                 deps.insert(link.clone(), Value::String(dep_ref(&link, dep)));
             } else if plan.ws_packages.contains(&dep_name) {
                 // a workspace component: bitx links it
-            } else if resolved.get(&format!("{dep_name}@{dep_ver}")).is_some_and(|e| ["os", "cpu", "libc"].iter().any(|k| !e[*k].is_null())) {
+            } else if resolved
+                .get(&format!("{dep_name}@{dep_ver}"))
+                .is_some_and(|e| ["os", "cpu", "libc"].iter().any(|k| !e[*k].is_null()))
+            {
                 // another platform's binary: pnpm skips it here, installs it where it fits
                 optional.insert(link.clone(), Value::String(dep_ref(&link, dep)));
             }
@@ -203,20 +270,34 @@ fn graph(plan: &Plan) -> Graph {
         }
         node_snapshots.insert(n.clone(), snap);
     }
-    for (id, e) in resolved.iter().filter(|(id, _)| !unresolved.contains_key(*id)) {
+    for (id, e) in resolved
+        .iter()
+        .filter(|(id, _)| !unresolved.contains_key(*id))
+    {
         let platform = ["os", "cpu", "libc"].iter().any(|k| !e[*k].is_null());
         match node_snapshots.get(id) {
             // the node's snapshot stands for its resolved entry too, unless the two differ
             Some(snap) => {
                 let (deps, aliases) = snapshot_deps(snap);
                 if !same_deps(e, &deps, &aliases) {
-                    deps_overrides.insert(id.clone(), json!({ "deps": e["deps"], "aliases": e["aliases"] }));
+                    deps_overrides.insert(
+                        id.clone(),
+                        json!({ "deps": e["deps"], "aliases": e["aliases"] }),
+                    );
                 }
             }
             None => {
                 let mut deps = Map::new();
-                for dep in e["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str()) {
-                    let link = e["aliases"][dep].as_str().map(String::from).or_else(|| parse_node_id(dep).map(|(n, _)| n));
+                for dep in e["deps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d.as_str())
+                {
+                    let link = e["aliases"][dep]
+                        .as_str()
+                        .map(String::from)
+                        .or_else(|| parse_node_id(dep).map(|(n, _)| n));
                     if let Some(link) = link {
                         deps.insert(link.clone(), Value::String(dep_ref(&link, dep)));
                     }
@@ -230,7 +311,10 @@ fn graph(plan: &Plan) -> Graph {
                 }
                 let (d, a) = snapshot_deps(&snap);
                 if !same_deps(e, &d, &a) {
-                    deps_overrides.insert(id.clone(), json!({ "deps": e["deps"], "aliases": e["aliases"] }));
+                    deps_overrides.insert(
+                        id.clone(),
+                        json!({ "deps": e["deps"], "aliases": e["aliases"] }),
+                    );
                 }
                 snapshots.insert(id.clone(), snap);
             }
@@ -239,7 +323,10 @@ fn graph(plan: &Plan) -> Graph {
     snapshots.extend(node_snapshots);
     let mut bitx = json!({ "lockfileVersion": 1 });
     for key in ["roots", "overrides", "integrity"] {
-        if plan.packages[key].as_object().is_some_and(|o| !o.is_empty()) {
+        if plan.packages[key]
+            .as_object()
+            .is_some_and(|o| !o.is_empty())
+        {
             bitx[key] = plan.packages[key].clone();
         }
     }
@@ -255,13 +342,23 @@ fn graph(plan: &Plan) -> Graph {
     if !unresolved.is_empty() {
         bitx["unresolved"] = Value::Object(unresolved);
     }
-    Graph { nodes, packages, snapshots, bitx }
+    Graph {
+        nodes,
+        packages,
+        snapshots,
+        bitx,
+    }
 }
 
 /// The plan as pnpm-lock.yaml (v9, as JSON; bitx-only data under `bitx`), and the importers' manifests (relative
 /// dir → manifest) pnpm needs to install it frozen.
 pub fn lockfile(plan: &Plan) -> (Value, Vec<(String, Value)>) {
-    let Graph { nodes, packages, snapshots, bitx } = graph(plan);
+    let Graph {
+        nodes,
+        packages,
+        snapshots,
+        bitx,
+    } = graph(plan);
     // importers: the root's links, and an extra importer reaching every other node
     let mut root_deps = Map::new();
     let mut root_manifest = Map::new();
@@ -271,9 +368,18 @@ pub fn lockfile(plan: &Plan) -> (Value, Vec<(String, Value)>) {
         if !nodes.contains(&n.to_string()) {
             continue;
         }
-        let Some((pkg, ver)) = parse_node_id(n) else { continue };
-        let specifier = if pkg == *name { ver.clone() } else { format!("npm:{pkg}@{ver}") };
-        root_deps.insert(name.to_string(), json!({ "specifier": specifier, "version": dep_ref(name, n) }));
+        let Some((pkg, ver)) = parse_node_id(n) else {
+            continue;
+        };
+        let specifier = if pkg == *name {
+            ver.clone()
+        } else {
+            format!("npm:{pkg}@{ver}")
+        };
+        root_deps.insert(
+            name.to_string(),
+            json!({ "specifier": specifier, "version": dep_ref(name, n) }),
+        );
         root_manifest.insert(name.to_string(), Value::String(specifier));
         stack.push(n.to_string());
     }
@@ -289,19 +395,30 @@ pub fn lockfile(plan: &Plan) -> (Value, Vec<(String, Value)>) {
     let mut extra_manifest = Map::new();
     let mut unreached: Vec<&String> = nodes.iter().filter(|n| !reached.contains(*n)).collect();
     // only the tops: a node another unreached node depends on comes with it
-    let below: HashSet<String> = unreached.iter().flat_map(|n| snapshots.get(*n).map(reaches).unwrap_or_default()).collect();
+    let below: HashSet<String> = unreached
+        .iter()
+        .flat_map(|n| snapshots.get(*n).map(reaches).unwrap_or_default())
+        .collect();
     unreached.retain(|n| !below.contains(*n));
     for (i, n) in unreached.iter().enumerate() {
-        let Some((pkg, ver)) = parse_node_id(n) else { continue };
+        let Some((pkg, ver)) = parse_node_id(n) else {
+            continue;
+        };
         let alias = format!("bitx-{i}");
-        extra_deps.insert(alias.clone(), json!({ "specifier": format!("npm:{pkg}@{ver}"), "version": n }));
+        extra_deps.insert(
+            alias.clone(),
+            json!({ "specifier": format!("npm:{pkg}@{ver}"), "version": n }),
+        );
         extra_manifest.insert(alias, Value::String(format!("npm:{pkg}@{ver}")));
     }
     let mut importers = json!({ ".": {} });
     if !root_deps.is_empty() {
         importers["."]["dependencies"] = Value::Object(root_deps);
     }
-    let mut manifests = vec![(".".to_string(), json!({ "name": "bitx-workspace", "version": "0.0.0", "private": true, "dependencies": root_manifest }))];
+    let mut manifests = vec![(
+        ".".to_string(),
+        json!({ "name": "bitx-workspace", "version": "0.0.0", "private": true, "dependencies": root_manifest }),
+    )];
     if !extra_deps.is_empty() {
         importers[EXTRA_IMPORTER] = json!({ "dependencies": extra_deps });
         manifests.push((EXTRA_IMPORTER.to_string(), json!({ "name": "bitx-pnpm-extra", "version": "0.0.0", "private": true, "dependencies": extra_manifest })));
@@ -321,7 +438,9 @@ pub fn lockfile(plan: &Plan) -> (Value, Vec<(String, Value)>) {
 /// workspace's resolution as pnpm-lock.yaml (bit.lock stays the source: it holds component versions too), and adopts
 /// the edits pnpm or Renovate make to it on the next install.
 pub fn configured(cfg: Option<&Value>) -> bool {
-    cfg.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["lockfile"].as_str() == Some("pnpm"))
+    cfg.is_some_and(|c| {
+        c["teambit.dependencies/dependency-resolver"]["lockfile"].as_str() == Some("pnpm")
+    })
 }
 
 /// A workspace project (the root, a component) as a pnpm importer: its directory relative to the workspace and its
@@ -352,7 +471,12 @@ pub enum DepTarget {
 /// `link:`s - the lockfile `pnpm install --frozen-lockfile` installs for the same projects. No `bitx` block: bit.lock
 /// holds bitx's state.
 pub fn workspace_lockfile(plan: &Plan, projects: &[Importer]) -> Value {
-    let Graph { nodes, packages, mut snapshots, .. } = graph(plan);
+    let Graph {
+        nodes,
+        packages,
+        mut snapshots,
+        ..
+    } = graph(plan);
     let renamed = peer_suffixes(&packages, &mut snapshots);
     let mut importers = Map::new();
     let mut sorted: Vec<&Importer> = projects.iter().collect();
@@ -361,16 +485,24 @@ pub fn workspace_lockfile(plan: &Plan, projects: &[Importer]) -> Value {
         let mut sections: BTreeMap<&str, BTreeMap<&str, Value>> = BTreeMap::new();
         for d in &p.deps {
             let version = match &d.target {
-                DepTarget::Node(n) if nodes.contains(n) => dep_ref(&d.name, renamed.get(n).unwrap_or(n)),
+                DepTarget::Node(n) if nodes.contains(n) => {
+                    dep_ref(&d.name, renamed.get(n).unwrap_or(n))
+                }
                 DepTarget::Node(_) => continue,
                 DepTarget::Component(dir) => format!("link:{}", relative_dir(&p.dir, dir)),
             };
-            sections.entry(d.section).or_default().insert(&d.name, json!({ "specifier": d.specifier, "version": version }));
+            sections.entry(d.section).or_default().insert(
+                &d.name,
+                json!({ "specifier": d.specifier, "version": version }),
+            );
         }
         let mut importer = Map::new();
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             if let Some(deps) = sections.remove(section) {
-                importer.insert(section.to_string(), Value::Object(deps.into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
+                importer.insert(
+                    section.to_string(),
+                    Value::Object(deps.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+                );
             }
         }
         importers.insert(p.dir.clone(), Value::Object(importer));
@@ -408,12 +540,29 @@ pub struct LegacyForm<'a> {
 pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
     use super::legacy_manifests::Manifest;
     // (keys are bitx's node ids as they are: each the `.pnpm` directory bitx installed it in, by pnpm's naming)
-    let Graph { nodes, mut packages, mut snapshots, .. } = graph(plan);
+    let Graph {
+        nodes,
+        mut packages,
+        mut snapshots,
+        ..
+    } = graph(plan);
     // a dependency's reference under `link`: `1.2.3(peer@1)`, or `pkg@1.2.3` for an alias
-    let reference = |link: &str, node: &str| -> Option<String> { nodes.contains(node).then(|| dep_ref(link, node)) };
-    let raw_of = |p: &super::legacy_manifests::Project| -> Manifest { p.raw.clone().unwrap_or_else(|| p.manifest.clone()) };
-    let comp_projects: HashMap<&str, &super::legacy_manifests::Project> = form.projects.iter().filter_map(|p| Some((p.name.as_deref()?, p))).collect();
-    let roots: Vec<&super::legacy_manifests::Project> = form.projects.iter().filter(|p| p.dir.contains(".bit_roots/")).collect();
+    let reference = |link: &str, node: &str| -> Option<String> {
+        nodes.contains(node).then(|| dep_ref(link, node))
+    };
+    let raw_of = |p: &super::legacy_manifests::Project| -> Manifest {
+        p.raw.clone().unwrap_or_else(|| p.manifest.clone())
+    };
+    let comp_projects: HashMap<&str, &super::legacy_manifests::Project> = form
+        .projects
+        .iter()
+        .filter_map(|p| Some((p.name.as_deref()?, p)))
+        .collect();
+    let roots: Vec<&super::legacy_manifests::Project> = form
+        .projects
+        .iter()
+        .filter(|p| p.dir.contains(".bit_roots/"))
+        .collect();
 
     // the injected copies: per env root, each component's variant - its dependencies (peers from the root when it has
     // them, other workspace components as their own variants in that root) and the peer suffix legacy keys it by (its
@@ -426,18 +575,36 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
     let mut variants: BTreeMap<(String, String), Variant> = BTreeMap::new();
     for root in &roots {
         let root_deps = &root.manifest.dependencies;
-        let mut pending: Vec<&str> = root_deps.iter().filter(|(_, v)| v.as_str().is_some_and(|s| s.starts_with("workspace:"))).map(|(k, _)| k.as_str()).collect();
+        let mut pending: Vec<&str> = root_deps
+            .iter()
+            .filter(|(_, v)| v.as_str().is_some_and(|s| s.starts_with("workspace:")))
+            .map(|(k, _)| k.as_str())
+            .collect();
         pending.sort();
         // a component's peers resolved in this root, before the suffixes of what it injects are known
         for pkg in &pending {
-            let Some(p) = comp_projects.get(pkg) else { continue };
+            let Some(p) = comp_projects.get(pkg) else {
+                continue;
+            };
             let raw = raw_of(p);
             let mut deps = Map::new();
             let mut optional = Map::new();
             let mut suffix = BTreeMap::new();
-            let mut names: Vec<(&String, &Value, bool)> = raw.dependencies.iter().map(|(k, v)| (k, v, false)).collect();
+            let mut names: Vec<(&String, &Value, bool)> = raw
+                .dependencies
+                .iter()
+                .map(|(k, v)| (k, v, false))
+                .collect();
             names.extend(raw.optional_dependencies.iter().map(|(k, v)| (k, v, true)));
-            names.extend(raw.peer_dependencies.iter().filter(|(k, _)| !raw.dependencies.contains_key(*k) && !raw.optional_dependencies.contains_key(*k)).map(|(k, v)| (k, v, false)));
+            names.extend(
+                raw.peer_dependencies
+                    .iter()
+                    .filter(|(k, _)| {
+                        !raw.dependencies.contains_key(*k)
+                            && !raw.optional_dependencies.contains_key(*k)
+                    })
+                    .map(|(k, v)| (k, v, false)),
+            );
             for (name, spec, opt) in names {
                 let spec = spec.as_str().unwrap_or_default();
                 if spec.starts_with("workspace:") {
@@ -446,11 +613,15 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
                 let peer = raw.peer_dependencies.contains_key(name);
                 // a peer resolves from the root that injects the component, when the root declares it
                 let node = match root_deps.get(name).and_then(Value::as_str) {
-                    Some(root_spec) if peer && !root_spec.starts_with("workspace:") => (form.pick)(&root.dir, name, root_spec),
+                    Some(root_spec) if peer && !root_spec.starts_with("workspace:") => {
+                        (form.pick)(&root.dir, name, root_spec)
+                    }
                     _ => (form.pick)(&p.dir, name, spec),
                 };
                 let Some(node) = node else { continue };
-                let Some(r) = reference(name, &node) else { continue };
+                let Some(r) = reference(name, &node) else {
+                    continue;
+                };
                 if peer {
                     let base = node.split('(').next().unwrap_or(&node).to_string();
                     suffix.insert(name.clone(), base);
@@ -461,7 +632,14 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
                     deps.insert(name.clone(), Value::String(r));
                 }
             }
-            variants.insert((root.dir.clone(), pkg.to_string()), Variant { deps, optional, suffix });
+            variants.insert(
+                (root.dir.clone(), pkg.to_string()),
+                Variant {
+                    deps,
+                    optional,
+                    suffix,
+                },
+            );
         }
         // suffixes: a component's own peers and those of the components it injects, transitively
         let mut full: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -499,12 +677,29 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
     let injected_id = |root: &str, pkg: &str| -> Option<String> {
         let dir = form.components.get(pkg)?;
         let v = variants.get(&(root.to_string(), pkg.to_string()))?;
-        let suffix: String = v.suffix.iter().map(|(n, id)| format!("({id})", id = if id.starts_with(&format!("{n}@")) { id.clone() } else { format!("{n}@{id}") })).collect();
+        let suffix: String = v
+            .suffix
+            .iter()
+            .map(|(n, id)| {
+                format!(
+                    "({id})",
+                    id = if id.starts_with(&format!("{n}@")) {
+                        id.clone()
+                    } else {
+                        format!("{n}@{id}")
+                    }
+                )
+            })
+            .collect();
         Some(format!("file:{dir}{suffix}"))
     };
     for ((root, pkg), v) in &variants {
-        let Some(dir) = form.components.get(pkg) else { continue };
-        let Some(p) = comp_projects.get(pkg.as_str()) else { continue };
+        let Some(dir) = form.components.get(pkg) else {
+            continue;
+        };
+        let Some(p) = comp_projects.get(pkg.as_str()) else {
+            continue;
+        };
         let raw = raw_of(p);
         let mut snap = Map::new();
         let mut deps = v.deps.clone();
@@ -519,16 +714,26 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
             snap.insert("dependencies".into(), Value::Object(deps));
         }
         if !v.optional.is_empty() {
-            snap.insert("optionalDependencies".into(), Value::Object(v.optional.clone()));
+            snap.insert(
+                "optionalDependencies".into(),
+                Value::Object(v.optional.clone()),
+            );
         }
-        let Some(key) = injected_id(root, pkg) else { continue };
+        let Some(key) = injected_id(root, pkg) else {
+            continue;
+        };
         snapshots.insert(format!("{pkg}@{key}"), Value::Object(snap));
         let mut meta = json!({ "resolution": { "directory": dir, "type": "directory" } });
         if !raw.peer_dependencies.is_empty() {
             meta["peerDependencies"] = Value::Object(raw.peer_dependencies.clone());
         }
         if !raw.optional_peers.is_empty() {
-            meta["peerDependenciesMeta"] = Value::Object(raw.optional_peers.iter().map(|n| (n.clone(), json!({ "optional": true }))).collect());
+            meta["peerDependenciesMeta"] = Value::Object(
+                raw.optional_peers
+                    .iter()
+                    .map(|n| (n.clone(), json!({ "optional": true })))
+                    .collect(),
+            );
         }
         packages.insert(format!("{pkg}@file:{dir}"), meta);
     }
@@ -545,11 +750,18 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
         // (autoInstallPeers: a peer no other field has is installed as a dependency)
         let mut with_peers = m.dependencies.clone();
         for (name, spec) in &m.peer_dependencies {
-            if !m.dependencies.contains_key(name) && !m.optional_dependencies.contains_key(name) && !m.dev_dependencies.contains_key(name) {
+            if !m.dependencies.contains_key(name)
+                && !m.optional_dependencies.contains_key(name)
+                && !m.dev_dependencies.contains_key(name)
+            {
                 with_peers.insert(name.clone(), spec.clone());
             }
         }
-        for (section, entries) in [("dependencies", &with_peers), ("optionalDependencies", &m.optional_dependencies), ("devDependencies", &m.dev_dependencies)] {
+        for (section, entries) in [
+            ("dependencies", &with_peers),
+            ("optionalDependencies", &m.optional_dependencies),
+            ("devDependencies", &m.dev_dependencies),
+        ] {
             let mut out: BTreeMap<&str, Value> = BTreeMap::new();
             for (name, spec) in entries {
                 let spec = spec.as_str().unwrap_or_default();
@@ -566,7 +778,10 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
                 }
             }
             if !out.is_empty() {
-                importer.insert(section.to_string(), Value::Object(out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
+                importer.insert(
+                    section.to_string(),
+                    Value::Object(out.into_iter().map(|(k, v)| (k.to_string(), v)).collect()),
+                );
             }
         }
         importers.insert(p.dir.clone(), Value::Object(importer));
@@ -574,7 +789,10 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
 
     // what the importers reach, as a legacy install leaves its lockfile: nothing else
     let key_of = |name: &str, r: &str| -> String {
-        if r.starts_with(|c: char| c.is_ascii_digit()) || r.starts_with("file:") || super::remote::is_remote_version(r) {
+        if r.starts_with(|c: char| c.is_ascii_digit())
+            || r.starts_with("file:")
+            || super::remote::is_remote_version(r)
+        {
             format!("{name}@{r}")
         } else {
             r.to_string()
@@ -595,7 +813,9 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
         if !reached.insert(key.clone()) {
             continue;
         }
-        let Some(snap) = snapshots.get(&key) else { continue };
+        let Some(snap) = snapshots.get(&key) else {
+            continue;
+        };
         for section in ["dependencies", "optionalDependencies"] {
             for (name, r) in snap[section].as_object().into_iter().flatten() {
                 if let Some(r) = r.as_str() {
@@ -605,7 +825,10 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
         }
     }
     snapshots.retain(|k, _| reached.contains(k));
-    let bases: BTreeSet<String> = snapshots.keys().map(|k| k.split('(').next().unwrap_or(k).to_string()).collect();
+    let bases: BTreeSet<String> = snapshots
+        .keys()
+        .map(|k| k.split('(').next().unwrap_or(k).to_string())
+        .collect();
     packages.retain(|k, _| bases.contains(k));
 
     let mut lock = Map::new();
@@ -615,12 +838,23 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
         lock.insert("overrides".into(), Value::Object(form.overrides.clone()));
     }
     lock.insert("importers".into(), Value::Object(importers));
-    lock.insert("packages".into(), Value::Object(packages.into_iter().collect()));
-    let build: Vec<String> = form.requiring_build.iter().filter(|n| snapshots.contains_key(*n)).cloned().collect();
+    lock.insert(
+        "packages".into(),
+        Value::Object(packages.into_iter().collect()),
+    );
+    let build: Vec<String> = form
+        .requiring_build
+        .iter()
+        .filter(|n| snapshots.contains_key(*n))
+        .cloned()
+        .collect();
     if !build.is_empty() {
         lock.insert("bit".into(), json!({ "depsRequiringBuild": build }));
     }
-    lock.insert("snapshots".into(), Value::Object(snapshots.into_iter().collect()));
+    lock.insert(
+        "snapshots".into(),
+        Value::Object(snapshots.into_iter().collect()),
+    );
     Value::Object(lock)
 }
 
@@ -628,18 +862,35 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
 /// (`name@1.0.0(peer@2.0.0)`, nested for a peer that has its own). bitx resolves one version per peer for the
 /// workspace, so most of its nodes carry no suffix: added from each snapshot's dependencies, and every reference
 /// renamed. Returns node → pnpm id for the renamed ones.
-fn peer_suffixes(packages: &BTreeMap<String, Value>, snapshots: &mut BTreeMap<String, Value>) -> HashMap<String, String> {
-    let full = |link: &str, r: &str| if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(r) { format!("{link}@{r}") } else { r.to_string() };
+fn peer_suffixes(
+    packages: &BTreeMap<String, Value>,
+    snapshots: &mut BTreeMap<String, Value>,
+) -> HashMap<String, String> {
+    let full = |link: &str, r: &str| {
+        if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(r) {
+            format!("{link}@{r}")
+        } else {
+            r.to_string()
+        }
+    };
     let mut renamed: HashMap<String, String> = HashMap::new();
     // a peer renamed in one pass changes its dependents' suffix in the next (bounded: peer chains are short)
     for _ in 0..5 {
         let mut next: HashMap<String, String> = HashMap::new();
         for (id, snap) in snapshots.iter().filter(|(id, _)| !id.contains('(')) {
-            let peers: BTreeSet<&String> = packages.get(id).and_then(|p| p["peerDependencies"].as_object()).into_iter().flatten().map(|(n, _)| n).collect();
+            let peers: BTreeSet<&String> = packages
+                .get(id)
+                .and_then(|p| p["peerDependencies"].as_object())
+                .into_iter()
+                .flatten()
+                .map(|(n, _)| n)
+                .collect();
             let suffix: String = peers
                 .into_iter()
                 .filter_map(|peer| {
-                    let r = ["dependencies", "optionalDependencies"].iter().find_map(|s| snap[*s][peer.as_str()].as_str())?;
+                    let r = ["dependencies", "optionalDependencies"]
+                        .iter()
+                        .find_map(|s| snap[*s][peer.as_str()].as_str())?;
                     let dep = full(peer, r);
                     Some(format!("({})", renamed.get(&dep).unwrap_or(&dep)))
                 })
@@ -659,7 +910,12 @@ fn peer_suffixes(packages: &BTreeMap<String, Value>, snapshots: &mut BTreeMap<St
     let old = std::mem::take(snapshots);
     for (id, mut snap) in old {
         for section in ["dependencies", "optionalDependencies"] {
-            for (link, r) in snap.get_mut(section).and_then(Value::as_object_mut).into_iter().flatten() {
+            for (link, r) in snap
+                .get_mut(section)
+                .and_then(Value::as_object_mut)
+                .into_iter()
+                .flatten()
+            {
                 if let Some(to) = r.as_str().and_then(|r| renamed.get(&full(link, r))) {
                     *r = Value::String(dep_ref(link, to));
                 }
@@ -672,11 +928,22 @@ fn peer_suffixes(packages: &BTreeMap<String, Value>, snapshots: &mut BTreeMap<St
 
 /// `to` relative to `from` (workspace-relative directories, `.` for the root), as pnpm writes `link:` paths.
 fn relative_dir(from: &str, to: &str) -> String {
-    let parts = |d: &str| -> Vec<String> { d.split('/').filter(|s| !s.is_empty() && *s != ".").map(String::from).collect() };
+    let parts = |d: &str| -> Vec<String> {
+        d.split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(String::from)
+            .collect()
+    };
     let (from, to) = (parts(from), parts(to));
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let rel: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common).chain(to[common..].iter().cloned()).collect();
-    if rel.is_empty() { ".".to_string() } else { rel.join("/") }
+    let rel: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common)
+        .chain(to[common..].iter().cloned())
+        .collect();
+    if rel.is_empty() {
+        ".".to_string()
+    } else {
+        rel.join("/")
+    }
 }
 
 /// Where bitx keeps the sha1 of the pnpm-lock.yaml it last wrote (or found matching its resolution): the file itself
@@ -720,8 +987,11 @@ fn mark_text(root: &Path, text: &str) -> std::io::Result<()> {
 /// Whether the workspace's pnpm-lock.yaml is one bitx wrote from bit.lock (or recorded as matching it), unchanged
 /// since.
 pub fn intact(root: &Path) -> bool {
-    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else { return false };
-    std::fs::read_to_string(root.join(MARK)).is_ok_and(|m| m.trim() == crate::hash::sha1_hex(src.as_bytes()))
+    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else {
+        return false;
+    };
+    std::fs::read_to_string(root.join(MARK))
+        .is_ok_and(|m| m.trim() == crate::hash::sha1_hex(src.as_bytes()))
 }
 
 /// Whether the workspace has a pnpm-lock.yaml that isn't bitx's from bit.lock: pnpm's own, or one edited since bitx
@@ -746,7 +1016,16 @@ fn emit_map(out: &mut String, m: &Map<String, Value>, indent: usize, spaced: boo
 }
 
 /// Maps pnpm writes sorted by key (the rest keep their fields' order).
-const SORTED: [&str; 8] = ["importers", "packages", "snapshots", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"];
+const SORTED: [&str; 8] = [
+    "importers",
+    "packages",
+    "snapshots",
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+];
 
 fn emit_entries(out: &mut String, entries: Vec<(&String, &Value)>, indent: usize, spaced: bool) {
     for (i, (k, v)) in entries.into_iter().enumerate() {
@@ -759,13 +1038,17 @@ fn emit_entries(out: &mut String, entries: Vec<(&String, &Value)>, indent: usize
         match v {
             Value::Object(o) if o.is_empty() => out.push_str(" {}\n"),
             Value::Object(o) if ["resolution", "engines"].contains(&k.as_str()) => {
-                let items: Vec<String> = o.iter().map(|(k, v)| format!("{}: {}", yaml_scalar(k, true), yaml_value(v, true))).collect();
+                let items: Vec<String> = o
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", yaml_scalar(k, true), yaml_value(v, true)))
+                    .collect();
                 out.push_str(&format!(" {{{}}}\n", items.join(", ")));
             }
             Value::Object(o) => {
                 out.push('\n');
                 // the top level's big sections: a blank line after the header and between entries
-                let big = indent == 0 && ["importers", "packages", "snapshots"].contains(&k.as_str());
+                let big =
+                    indent == 0 && ["importers", "packages", "snapshots"].contains(&k.as_str());
                 if big {
                     out.push('\n');
                 }
@@ -776,10 +1059,17 @@ fn emit_entries(out: &mut String, entries: Vec<(&String, &Value)>, indent: usize
                 emit_entries(out, entries, indent + 2, big);
             }
             // lists pnpm writes as block sequences
-            Value::Array(a) if ["depsRequiringBuild", "transitivePeerDependencies"].contains(&k.as_str()) && !a.is_empty() => {
+            Value::Array(a)
+                if ["depsRequiringBuild", "transitivePeerDependencies"].contains(&k.as_str())
+                    && !a.is_empty() =>
+            {
                 out.push('\n');
                 for v in a {
-                    out.push_str(&format!("{}- {}\n", " ".repeat(indent + 2), yaml_value(v, false)));
+                    out.push_str(&format!(
+                        "{}- {}\n",
+                        " ".repeat(indent + 2),
+                        yaml_value(v, false)
+                    ));
                 }
             }
             Value::Array(a) => {
@@ -802,9 +1092,15 @@ fn yaml_value(v: &Value, flow: bool) -> String {
 /// A string as a YAML scalar: plain unless YAML would read it as something else (a number, a boolean, an indicator
 /// at the start, `: ` or ` #` inside, flow punctuation in a flow collection), then single-quoted.
 fn yaml_scalar(s: &str, flow: bool) -> String {
-    let reserved = ["true", "false", "null", "~", "yes", "no", "on", "off", "y", "n"];
+    let reserved = [
+        "true", "false", "null", "~", "yes", "no", "on", "off", "y", "n",
+    ];
     // `9.0`, `1`, `1e5` read as numbers; `1.0.0` doesn't
-    let numeric = s.chars().all(|c| c.is_ascii_digit() || "+-._eE".contains(c)) && s.chars().any(|c| c.is_ascii_digit()) && s.matches('.').count() < 2;
+    let numeric = s
+        .chars()
+        .all(|c| c.is_ascii_digit() || "+-._eE".contains(c))
+        && s.chars().any(|c| c.is_ascii_digit())
+        && s.matches('.').count() < 2;
     let quote = s.is_empty()
         || s.starts_with(|c: char| "-?:,[]{}#&*!|>'\"%@`".contains(c) || c.is_whitespace())
         || s.ends_with(|c: char| c == ':' || c.is_whitespace())
@@ -814,7 +1110,11 @@ fn yaml_scalar(s: &str, flow: bool) -> String {
         || (flow && s.contains([',', '[', ']', '{', '}']))
         || reserved.contains(&s.to_ascii_lowercase().as_str())
         || numeric;
-    if quote { format!("'{}'", s.replace('\'', "''")) } else { s.to_string() }
+    if quote {
+        format!("'{}'", s.replace('\'', "''"))
+    } else {
+        s.to_string()
+    }
 }
 
 /// Whether the workspace's pnpm-lock.yaml is one bitx wrote (pnpm mode's lockfile, with its `bitx` block).
@@ -831,8 +1131,18 @@ pub fn read_packages(root: &Path) -> Option<Value> {
     if !bitx.is_object() {
         return None;
     }
-    let skip: HashSet<&str> = bitx["graphOnly"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
-    let unknown_peers: HashSet<&str> = bitx["unknownPeers"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+    let skip: HashSet<&str> = bitx["graphOnly"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let unknown_peers: HashSet<&str> = bitx["unknownPeers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .collect();
     let mut resolved = Map::new();
     for (key, meta) in doc["packages"].as_hash().into_iter().flatten() {
         let Some(id) = scalar(key) else { continue };
@@ -842,16 +1152,35 @@ pub fn read_packages(root: &Path) -> Option<Value> {
         let meta = yaml_json(meta);
         let snap = yaml_json(&doc["snapshots"][id.as_str()]);
         let (deps, aliases) = match bitx["deps"].get(&id) {
-            Some(o) => (o["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect(), o["aliases"].as_object().cloned().unwrap_or_default()),
+            Some(o) => (
+                o["deps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d.as_str().map(String::from))
+                    .collect(),
+                o["aliases"].as_object().cloned().unwrap_or_default(),
+            ),
             None => snapshot_deps(&snap),
         };
         let mut e = json!({ "integrity": meta["resolution"]["integrity"], "deps": deps, "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
-        if let Some(t) = meta["resolution"]["tarball"].as_str().filter(|_| parse_node_id(&id).is_some_and(|(_, v)| !super::remote::is_remote_version(&v))) {
+        if let Some(t) = meta["resolution"]["tarball"].as_str().filter(|_| {
+            parse_node_id(&id).is_some_and(|(_, v)| !super::remote::is_remote_version(&v))
+        }) {
             e["tarball"] = t.into();
         }
         if !unknown_peers.contains(id.as_str()) {
-            e["peers"] = meta["peerDependencies"].as_object().map(|m| Value::Object(m.clone())).unwrap_or_else(|| json!({}));
-            let optional: Vec<&String> = meta["peerDependenciesMeta"].as_object().into_iter().flatten().filter(|(_, m)| m["optional"].as_bool() == Some(true)).map(|(n, _)| n).collect();
+            e["peers"] = meta["peerDependencies"]
+                .as_object()
+                .map(|m| Value::Object(m.clone()))
+                .unwrap_or_else(|| json!({}));
+            let optional: Vec<&String> = meta["peerDependenciesMeta"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, m)| m["optional"].as_bool() == Some(true))
+                .map(|(n, _)| n)
+                .collect();
             if !optional.is_empty() {
                 e["optionalPeers"] = json!(optional);
             }
@@ -869,13 +1198,25 @@ pub fn read_packages(root: &Path) -> Option<Value> {
     for (id, e) in bitx["unresolved"].as_object().into_iter().flatten() {
         resolved.insert(id.clone(), e.clone());
     }
-    let section = |k: &str| if bitx[k].is_object() { bitx[k].clone() } else { json!({}) };
-    Some(json!({ "roots": section("roots"), "resolved": resolved, "overrides": section("overrides"), "integrity": section("integrity") }))
+    let section = |k: &str| {
+        if bitx[k].is_object() {
+            bitx[k].clone()
+        } else {
+            json!({})
+        }
+    };
+    Some(
+        json!({ "roots": section("roots"), "resolved": resolved, "overrides": section("overrides"), "integrity": section("integrity") }),
+    )
 }
 
 fn yaml_json(y: &Yaml) -> Value {
     match y {
-        Yaml::Hash(h) => Value::Object(h.iter().filter_map(|(k, v)| Some((scalar(k)?, yaml_json(v)))).collect()),
+        Yaml::Hash(h) => Value::Object(
+            h.iter()
+                .filter_map(|(k, v)| Some((scalar(k)?, yaml_json(v))))
+                .collect(),
+        ),
         Yaml::Array(a) => Value::Array(a.iter().map(yaml_json).collect()),
         Yaml::Boolean(b) => Value::Bool(*b),
         Yaml::Integer(i) => json!(i),
@@ -889,9 +1230,18 @@ fn yaml_json(y: &Yaml) -> Value {
 /// importers and packages. A lockfile with one document is that document.
 pub(crate) fn lock_document(src: &str) -> Option<Yaml> {
     let docs = YamlLoader::load_from_str(src).ok()?;
-    let is_lock = |d: &Yaml| ["packages", "snapshots", "bitx"].iter().any(|k| !d[*k].is_badvalue()) || d["importers"].as_hash().is_some_and(|h| {
-        h.values().any(|imp| ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|k| !imp[*k].is_badvalue()))
-    });
+    let is_lock = |d: &Yaml| {
+        ["packages", "snapshots", "bitx"]
+            .iter()
+            .any(|k| !d[*k].is_badvalue())
+            || d["importers"].as_hash().is_some_and(|h| {
+                h.values().any(|imp| {
+                    ["dependencies", "devDependencies", "optionalDependencies"]
+                        .iter()
+                        .any(|k| !imp[*k].is_badvalue())
+                })
+            })
+    };
     let at = docs.iter().rposition(is_lock).unwrap_or(0);
     docs.into_iter().nth(at)
 }
@@ -906,7 +1256,15 @@ pub fn seed(root: &Path) -> Option<Value> {
 /// as in a fresh clone): the lockfile bitx wrote with bit.lock (legacy's form leaves out the packages its importers
 /// don't reach), nothing to adopt.
 pub fn no_new_versions(root: &Path, lock: &Value, adopted: &Value) -> bool {
-    let ids = |v: &Value| -> BTreeSet<String> { v["resolved"].as_object().into_iter().flatten().filter(|(_, e)| e["integrity"].is_string()).map(|(id, _)| id.clone()).collect() };
+    let ids = |v: &Value| -> BTreeSet<String> {
+        v["resolved"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, e)| e["integrity"].is_string())
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
     !root.join(MARK).exists() && ids(adopted).is_subset(&ids(lock))
 }
 
@@ -918,7 +1276,20 @@ pub fn same_versions(a: &Value, b: &Value) -> bool {
             .as_object()
             .into_iter()
             .flatten()
-            .map(|(id, e)| (id.clone(), (e["integrity"].as_str().map(String::from), e["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect())))
+            .map(|(id, e)| {
+                (
+                    id.clone(),
+                    (
+                        e["integrity"].as_str().map(String::from),
+                        e["deps"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|d| d.as_str().map(String::from))
+                            .collect(),
+                    ),
+                )
+            })
             .collect()
     };
     a["roots"] == b["roots"] && resolved(a) == resolved(b)
@@ -934,7 +1305,10 @@ pub fn importer_specifiers(importers: &Value) -> BTreeMap<String, BTreeMap<Strin
             let mut m = BTreeMap::new();
             for section in ["dependencies", "devDependencies", "optionalDependencies"] {
                 for (name, d) in imp[section].as_object().into_iter().flatten() {
-                    m.insert(format!("{section}/{name}"), d["specifier"].as_str().unwrap_or_default().to_string());
+                    m.insert(
+                        format!("{section}/{name}"),
+                        d["specifier"].as_str().unwrap_or_default().to_string(),
+                    );
                 }
             }
             (dir.clone(), m)
@@ -944,7 +1318,9 @@ pub fn importer_specifiers(importers: &Value) -> BTreeMap<String, BTreeMap<Strin
 
 /// The specifiers legacy's manifests give each importer (what [`legacy_lockfile`] records, whether or not the plan has
 /// a node for each).
-pub fn legacy_specifiers(projects: &[super::legacy_manifests::Project]) -> BTreeMap<String, BTreeMap<String, String>> {
+pub fn legacy_specifiers(
+    projects: &[super::legacy_manifests::Project],
+) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for p in projects {
         let m = &p.manifest;
@@ -952,11 +1328,18 @@ pub fn legacy_specifiers(projects: &[super::legacy_manifests::Project]) -> BTree
         let mut placed: BTreeSet<&str> = BTreeSet::new();
         let mut with_peers = m.dependencies.clone();
         for (name, spec) in &m.peer_dependencies {
-            if !m.dependencies.contains_key(name) && !m.optional_dependencies.contains_key(name) && !m.dev_dependencies.contains_key(name) {
+            if !m.dependencies.contains_key(name)
+                && !m.optional_dependencies.contains_key(name)
+                && !m.dev_dependencies.contains_key(name)
+            {
                 with_peers.insert(name.clone(), spec.clone());
             }
         }
-        for (section, entries) in [("dependencies", &with_peers), ("optionalDependencies", &m.optional_dependencies), ("devDependencies", &m.dev_dependencies)] {
+        for (section, entries) in [
+            ("dependencies", &with_peers),
+            ("optionalDependencies", &m.optional_dependencies),
+            ("devDependencies", &m.dev_dependencies),
+        ] {
             for (name, spec) in entries {
                 let spec = spec.as_str().unwrap_or_default();
                 if spec.starts_with("link:") || !placed.insert(name.as_str()) {
@@ -975,15 +1358,33 @@ pub fn legacy_specifiers(projects: &[super::legacy_manifests::Project]) -> BTree
 /// `packages` (the install's resolution) among its own. A lockfile another writer made that way (a legacy install's,
 /// with its own peer wiring, maybe a few versions bitx doesn't need) is kept byte for byte: a legacy install of it
 /// changes no version either.
-pub fn keeps(root: &Path, wanted: &[BTreeMap<String, BTreeMap<String, String>>], packages: &Value) -> bool {
-    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else { return false };
-    let Some(doc) = lock_document(&src) else { return false };
+pub fn keeps(
+    root: &Path,
+    wanted: &[BTreeMap<String, BTreeMap<String, String>>],
+    packages: &Value,
+) -> bool {
+    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else {
+        return false;
+    };
+    let Some(doc) = lock_document(&src) else {
+        return false;
+    };
     let theirs = importer_specifiers(&yaml_json(&doc["importers"]));
     if !wanted.contains(&theirs) {
         return false;
     }
-    let theirs: BTreeSet<String> = doc["packages"].as_hash().into_iter().flatten().filter_map(|(k, _)| scalar(k).and_then(|k| node_id(&k))).collect();
-    packages["resolved"].as_object().into_iter().flatten().filter(|(_, e)| e["integrity"].is_string()).all(|(id, _)| theirs.contains(id))
+    let theirs: BTreeSet<String> = doc["packages"]
+        .as_hash()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| scalar(k).and_then(|k| node_id(&k)))
+        .collect();
+    packages["resolved"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, e)| e["integrity"].is_string())
+        .all(|(id, _)| theirs.contains(id))
 }
 
 /// What pnpm installed, from the workspace's pnpm-lock.yaml (v9): each snapshot's dependencies (full ids, peer
@@ -991,19 +1392,38 @@ pub fn keeps(root: &Path, wanted: &[BTreeMap<String, BTreeMap<String, String>>],
 /// (`packages`: resolution, engines, peers…). Workspace
 /// links and injected workspace packages (`link:`, `file:`) left out.
 #[allow(clippy::type_complexity)]
-pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String>>, HashMap<String, HashMap<String, String>>, HashMap<String, Value>, Value)> {
+pub(crate) fn installed_graph(
+    root: &Path,
+) -> Option<(
+    HashMap<String, Vec<String>>,
+    HashMap<String, HashMap<String, String>>,
+    HashMap<String, Value>,
+    Value,
+)> {
     let src = std::fs::read_to_string(root.join(PNPM_LOCK)).ok()?;
     let doc = lock_document(&src)?;
     doc["snapshots"].as_hash()?;
     let full = |name: &str, r: &str| -> Option<String> {
-        if r.starts_with("link:") || r.starts_with("file:") || r.starts_with("workspace:") || r.contains("@file:") {
+        if r.starts_with("link:")
+            || r.starts_with("file:")
+            || r.starts_with("workspace:")
+            || r.contains("@file:")
+        {
             return None;
         }
-        Some(if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(&r) { format!("{name}@{r}") } else { r.to_string() })
+        Some(
+            if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(&r) {
+                format!("{name}@{r}")
+            } else {
+                r.to_string()
+            },
+        )
     };
     let mut nodes: HashMap<String, Vec<String>> = HashMap::new();
     for (key, snap) in doc["snapshots"].as_hash().into_iter().flatten() {
-        let Some(id) = scalar(key).filter(|k| !k.contains("@file:")) else { continue };
+        let Some(id) = scalar(key).filter(|k| !k.contains("@file:")) else {
+            continue;
+        };
         let mut deps = Vec::new();
         for section in ["dependencies", "optionalDependencies"] {
             for (name, r) in snap[section].as_hash().into_iter().flatten() {
@@ -1020,13 +1440,21 @@ pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String
         let entry = importers.entry(dir).or_default();
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             for (name, dep) in importer[section].as_hash().into_iter().flatten() {
-                if let Some(id) = scalar(name).zip(scalar(&dep["version"])).and_then(|(n, r)| full(&n, &r).map(|id| (n, id))) {
+                if let Some(id) = scalar(name)
+                    .zip(scalar(&dep["version"]))
+                    .and_then(|(n, r)| full(&n, &r).map(|id| (n, id)))
+                {
                     entry.insert(id.0, id.1);
                 }
             }
         }
     }
-    let packages = doc["packages"].as_hash().into_iter().flatten().filter_map(|(k, meta)| Some((scalar(k)?, yaml_json(meta)))).collect();
+    let packages = doc["packages"]
+        .as_hash()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, meta)| Some((scalar(k)?, yaml_json(meta))))
+        .collect();
     // and the lockfile as is: importers with their specifiers, every snapshot (injected workspace packages too, with
     // their transitive peers), legacy's `bit` block
     let raw = json!({
@@ -1042,13 +1470,22 @@ pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String
 
 /// `name@version` → integrity, from the workspace's pnpm-lock.yaml (empty without one).
 pub fn integrities(root: &Path) -> BTreeMap<String, String> {
-    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else { return BTreeMap::new() };
-    let Some(doc) = lock_document(&src) else { return BTreeMap::new() };
+    let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else {
+        return BTreeMap::new();
+    };
+    let Some(doc) = lock_document(&src) else {
+        return BTreeMap::new();
+    };
     doc["packages"]
         .as_hash()
         .into_iter()
         .flatten()
-        .filter_map(|(key, meta)| Some((scalar(key).and_then(|k| node_id(&k))?, scalar(&meta["resolution"]["integrity"])?)))
+        .filter_map(|(key, meta)| {
+            Some((
+                scalar(key).and_then(|k| node_id(&k))?,
+                scalar(&meta["resolution"]["integrity"])?,
+            ))
+        })
         .collect()
 }
 
@@ -1057,13 +1494,17 @@ fn convert(src: &str) -> Option<Value> {
     let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
     // metadata: integrity, bin, platform (v9: `packages`; v6: the same entries carry dependencies too)
     for (key, meta) in doc["packages"].as_hash().into_iter().flatten() {
-        let Some(id) = scalar(key).and_then(|k| node_id(&k)) else { continue };
+        let Some(id) = scalar(key).and_then(|k| node_id(&k)) else {
+            continue;
+        };
         let mut v = json!({ "deps": [], "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
         if let Some(i) = scalar(&meta["resolution"]["integrity"]) {
             v["integrity"] = i.into();
         }
         // a tarball's or a repository's (`name@<url>`): its own version; a commit's content keyed by the commit
-        if let Some((_, version)) = parse_node_id(&id).filter(|(_, v)| super::remote::is_remote_version(v)) {
+        if let Some((_, version)) =
+            parse_node_id(&id).filter(|(_, v)| super::remote::is_remote_version(v))
+        {
             if let Some(own) = scalar(&meta["version"]) {
                 v["version"] = own.into();
             }
@@ -1072,7 +1513,12 @@ fn convert(src: &str) -> Option<Value> {
             }
         }
         for k in ["os", "cpu", "libc"] {
-            let list: Vec<String> = meta[k].as_vec().into_iter().flatten().filter_map(scalar).collect();
+            let list: Vec<String> = meta[k]
+                .as_vec()
+                .into_iter()
+                .flatten()
+                .filter_map(scalar)
+                .collect();
             if !list.is_empty() {
                 v[k] = json!(list);
             }
@@ -1083,9 +1529,15 @@ fn convert(src: &str) -> Option<Value> {
     // their peers: a name they resolve differently is a peer resolved per dependent, recorded in none (one entry lists
     // one version of each dependency; install resolves peers)
     let mut varies: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let graphs = if doc["snapshots"].as_hash().is_some() { &doc["snapshots"] } else { &doc["packages"] };
+    let graphs = if doc["snapshots"].as_hash().is_some() {
+        &doc["snapshots"]
+    } else {
+        &doc["packages"]
+    };
     for (key, snap) in graphs.as_hash().into_iter().flatten() {
-        let Some(id) = scalar(key).and_then(|k| node_id(&k)) else { continue };
+        let Some(id) = scalar(key).and_then(|k| node_id(&k)) else {
+            continue;
+        };
         let mut deps: Vec<String> = Vec::new();
         let mut aliases: Map<String, Value> = Map::new();
         for section in ["dependencies", "optionalDependencies"] {
@@ -1101,8 +1553,25 @@ fn convert(src: &str) -> Option<Value> {
             }
         }
         if let Some(entry) = resolved.get_mut(&id) {
-            let link_of = |d: &str, aliases: &Map<String, Value>| aliases.get(d).and_then(|a| a.as_str()).map(String::from).or_else(|| node_id_name(d));
-            let known: Vec<(Option<String>, String)> = entry["deps"].as_array().unwrap().iter().filter_map(|x| x.as_str()).map(|x| (link_of(x, entry["aliases"].as_object().unwrap_or(&Map::new())), x.to_string())).collect();
+            let link_of = |d: &str, aliases: &Map<String, Value>| {
+                aliases
+                    .get(d)
+                    .and_then(|a| a.as_str())
+                    .map(String::from)
+                    .or_else(|| node_id_name(d))
+            };
+            let known: Vec<(Option<String>, String)> = entry["deps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|x| {
+                    (
+                        link_of(x, entry["aliases"].as_object().unwrap_or(&Map::new())),
+                        x.to_string(),
+                    )
+                })
+                .collect();
             let existing = entry["deps"].as_array_mut().unwrap();
             for d in deps {
                 let link = link_of(&d, &aliases);
@@ -1123,7 +1592,16 @@ fn convert(src: &str) -> Option<Value> {
         if let Some(entry) = resolved.get_mut(id) {
             let aliases = entry["aliases"].as_object().cloned().unwrap_or_default();
             if let Some(deps) = entry["deps"].as_array_mut() {
-                deps.retain(|d| d.as_str().is_none_or(|d| aliases.get(d).and_then(|a| a.as_str()).map(String::from).or_else(|| node_id_name(d)).is_none_or(|l| !names.contains(&l))));
+                deps.retain(|d| {
+                    d.as_str().is_none_or(|d| {
+                        aliases
+                            .get(d)
+                            .and_then(|a| a.as_str())
+                            .map(String::from)
+                            .or_else(|| node_id_name(d))
+                            .is_none_or(|l| !names.contains(&l))
+                    })
+                });
             }
         }
     }
@@ -1134,14 +1612,29 @@ fn convert(src: &str) -> Option<Value> {
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             for (name, dep) in importer[section].as_hash().into_iter().flatten() {
                 // v9/v6.1: { specifier, version }; older v6: version directly
-                let version = if dep.as_hash().is_some() { &dep["version"] } else { dep };
+                let version = if dep.as_hash().is_some() {
+                    &dep["version"]
+                } else {
+                    dep
+                };
                 // roots are keyed by the name they're linked under, so an alias root needs nothing more
                 if let (Some(n), Some((id, _))) = (scalar(name), dep_id(name, version)) {
                     // (a tarball's or a repository's: the spec that resolved to it, as an install records it)
-                    if let (Some(spec), Some(entry)) = (scalar(&dep["specifier"]), resolved.get_mut(&id)) {
-                        if parse_node_id(&id).is_some_and(|(_, v)| super::remote::is_remote_version(&v)) {
-                            let specs = entry.as_object_mut().unwrap().entry("specs").or_insert_with(|| json!([]));
-                            if let Some(list) = specs.as_array_mut().filter(|l| !l.iter().any(|x| x.as_str() == Some(spec.as_str()))) {
+                    if let (Some(spec), Some(entry)) =
+                        (scalar(&dep["specifier"]), resolved.get_mut(&id))
+                    {
+                        if parse_node_id(&id)
+                            .is_some_and(|(_, v)| super::remote::is_remote_version(&v))
+                        {
+                            let specs = entry
+                                .as_object_mut()
+                                .unwrap()
+                                .entry("specs")
+                                .or_insert_with(|| json!([]));
+                            if let Some(list) = specs
+                                .as_array_mut()
+                                .filter(|l| !l.iter().any(|x| x.as_str() == Some(spec.as_str())))
+                            {
                                 list.push(spec.into());
                             }
                         }
@@ -1153,7 +1646,11 @@ fn convert(src: &str) -> Option<Value> {
     }
     let roots: Map<String, Value> = votes
         .into_iter()
-        .filter_map(|(name, ids)| ids.into_iter().max_by_key(|(_, n)| *n).map(|(id, _)| (name, Value::String(id))))
+        .filter_map(|(name, ids)| {
+            ids.into_iter()
+                .max_by_key(|(_, n)| *n)
+                .map(|(id, _)| (name, Value::String(id)))
+        })
         .collect();
     if roots.is_empty() && resolved.is_empty() {
         return None;
@@ -1169,7 +1666,11 @@ fn node_id_name(id: &str) -> Option<String> {
 /// A lock key as a bitx node id: `react-dom@18.3.1(react@18.3.1)` / `/react-dom@18.3.1` → `react-dom@18.3.1`.
 fn node_id(key: &str) -> Option<String> {
     let base = key.trim_start_matches('/').split('(').next()?;
-    let at = if let Some(rest) = base.strip_prefix('@') { rest.find('@')? + 1 } else { base.find('@')? };
+    let at = if let Some(rest) = base.strip_prefix('@') {
+        rest.find('@')? + 1
+    } else {
+        base.find('@')?
+    };
     (at > 0 && at + 1 < base.len()).then(|| base.to_string())
 }
 
@@ -1177,11 +1678,16 @@ fn node_id(key: &str) -> Option<String> {
 /// string-width@4.2.3`); workspace links are skipped.
 fn dep_id(name: &Yaml, version: &Yaml) -> Option<(String, Option<String>)> {
     let (name, version) = (scalar(name)?, scalar(version)?);
-    if version.starts_with("link:") || version.starts_with("file:") || version.starts_with("workspace:") {
+    if version.starts_with("link:")
+        || version.starts_with("file:")
+        || version.starts_with("workspace:")
+    {
         return None;
     }
     let version = version.split('(').next()?.to_string();
-    if version.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(&version) {
+    if version.starts_with(|c: char| c.is_ascii_digit())
+        || super::remote::is_remote_version(&version)
+    {
         return Some((format!("{name}@{version}"), None));
     }
     let id = node_id(&version)?;
@@ -1245,12 +1751,24 @@ snapshots:
     #[test]
     fn pnpm_v9_lock_becomes_packages_section() {
         let v = convert(V9).unwrap();
-        assert_eq!(v["roots"], json!({ "typescript": "typescript@5.9.3", "react-dom": "react-dom@18.3.1" }));
-        assert_eq!(v["resolved"]["react-dom@18.3.1"]["deps"], json!(["react@18.3.1", "string-width@4.2.3"]));
-        assert_eq!(v["resolved"]["react-dom@18.3.1"]["aliases"], json!({ "string-width@4.2.3": "string-width-cjs" }));
+        assert_eq!(
+            v["roots"],
+            json!({ "typescript": "typescript@5.9.3", "react-dom": "react-dom@18.3.1" })
+        );
+        assert_eq!(
+            v["resolved"]["react-dom@18.3.1"]["deps"],
+            json!(["react@18.3.1", "string-width@4.2.3"])
+        );
+        assert_eq!(
+            v["resolved"]["react-dom@18.3.1"]["aliases"],
+            json!({ "string-width@4.2.3": "string-width-cjs" })
+        );
         assert_eq!(v["resolved"]["react-dom@18.3.1"]["integrity"], "sha512-dom");
         assert_eq!(v["resolved"]["typescript@5.9.3"]["hasBin"], true);
-        assert_eq!(v["resolved"]["@esbuild/darwin-arm64@0.21.5"]["os"], json!(["darwin"]));
+        assert_eq!(
+            v["resolved"]["@esbuild/darwin-arm64@0.21.5"]["os"],
+            json!(["darwin"])
+        );
     }
 
     /// pnpm 11's document locking pnpm itself, ahead of the lockfile's own
@@ -1276,11 +1794,19 @@ snapshots:
     fn a_lockfile_after_pnpms_own_document_is_the_one_read() {
         let two = format!("{PM_DOC}{V9}");
         assert_eq!(convert(&two), convert(V9));
-        assert!(convert(&two).unwrap()["resolved"].get("pnpm@12.18.0").is_none());
-        assert!(lock_document(&two).unwrap()["importers"]["packages/ui"].as_hash().is_some());
+        assert!(convert(&two).unwrap()["resolved"]
+            .get("pnpm@12.18.0")
+            .is_none());
+        assert!(lock_document(&two).unwrap()["importers"]["packages/ui"]
+            .as_hash()
+            .is_some());
         // one document, or only pnpm's: that document
-        assert!(lock_document(V9).unwrap()["importers"]["packages/ui"].as_hash().is_some());
-        assert!(lock_document(PM_DOC).unwrap()["packages"]["pnpm@12.18.0"].as_hash().is_some());
+        assert!(lock_document(V9).unwrap()["importers"]["packages/ui"]
+            .as_hash()
+            .is_some());
+        assert!(lock_document(PM_DOC).unwrap()["packages"]["pnpm@12.18.0"]
+            .as_hash()
+            .is_some());
     }
 
     #[test]
@@ -1321,7 +1847,10 @@ snapshots:
 ";
         let v = convert(src).unwrap();
         // the variants' typescript is resolved per dependent at install, not listed twice
-        assert_eq!(v["resolved"]["parser@6.19.1"]["deps"], json!(["debug@4.4.3"]));
+        assert_eq!(
+            v["resolved"]["parser@6.19.1"]["deps"],
+            json!(["debug@4.4.3"])
+        );
     }
 
     /// BITX_RT_DIR=<dir with a pnpm-lock.yaml bitx wrote> BITX_RT_BITLOCK=<a bit.lock>: the packages read back match
@@ -1336,10 +1865,21 @@ snapshots:
         for k in ["roots", "overrides", "integrity"] {
             assert_eq!(got[k], want[k], "{k}");
         }
-        let (g, w) = (got["resolved"].as_object().unwrap(), want["resolved"].as_object().unwrap());
+        let (g, w) = (
+            got["resolved"].as_object().unwrap(),
+            want["resolved"].as_object().unwrap(),
+        );
         let missing: Vec<&String> = w.keys().filter(|k| !g.contains_key(*k)).collect();
         let extra: Vec<&String> = g.keys().filter(|k| !w.contains_key(*k)).collect();
-        eprintln!("resolved {} / {} · missing {} {:?} · extra {} {:?}", g.len(), w.len(), missing.len(), &missing[..missing.len().min(5)], extra.len(), &extra[..extra.len().min(5)]);
+        eprintln!(
+            "resolved {} / {} · missing {} {:?} · extra {} {:?}",
+            g.len(),
+            w.len(),
+            missing.len(),
+            &missing[..missing.len().min(5)],
+            extra.len(),
+            &extra[..extra.len().min(5)]
+        );
         let mut differ = 0;
         for (k, we) in w {
             let Some(ge) = g.get(k) else { continue };
@@ -1385,21 +1925,33 @@ snapshots:
     #[test]
     fn peer_variants_get_pnpm_suffixes() {
         let packages: BTreeMap<String, Value> = [
-            ("user@1.0.0".to_string(), json!({ "peerDependencies": { "react": "^18" } })),
+            (
+                "user@1.0.0".to_string(),
+                json!({ "peerDependencies": { "react": "^18" } }),
+            ),
             ("react@18.3.1".to_string(), json!({})),
             ("app@1.0.0".to_string(), json!({})),
         ]
         .into();
         let mut snapshots: BTreeMap<String, Value> = [
-            ("user@1.0.0".to_string(), json!({ "dependencies": { "react": "18.3.1" } })),
+            (
+                "user@1.0.0".to_string(),
+                json!({ "dependencies": { "react": "18.3.1" } }),
+            ),
             ("react@18.3.1".to_string(), json!({})),
-            ("app@1.0.0".to_string(), json!({ "dependencies": { "user": "1.0.0" } })),
+            (
+                "app@1.0.0".to_string(),
+                json!({ "dependencies": { "user": "1.0.0" } }),
+            ),
         ]
         .into();
         let renamed = peer_suffixes(&packages, &mut snapshots);
         assert_eq!(renamed["user@1.0.0"], "user@1.0.0(react@18.3.1)");
         assert!(snapshots.contains_key("user@1.0.0(react@18.3.1)"));
-        assert_eq!(snapshots["app@1.0.0"]["dependencies"]["user"], "1.0.0(react@18.3.1)");
+        assert_eq!(
+            snapshots["app@1.0.0"]["dependencies"]["user"],
+            "1.0.0(react@18.3.1)"
+        );
     }
 
     /// A workspace with two components (button depends on theme) and one env: legacy's form, settings to snapshots.
@@ -1413,30 +1965,100 @@ snapshots:
                 "ui-lib@1.0.0": { "integrity": "sha512-ui", "deps": ["react@18.3.1"], "peers": { "react": "^18.0.0" } },
             },
         });
-        let nodes: BTreeSet<String> = ["react@18.3.1", "ui-lib@1.0.0"].iter().map(|s| s.to_string()).collect();
-        let edges: BTreeMap<String, BTreeSet<String>> = [("ui-lib@1.0.0".to_string(), ["react@18.3.1".to_string()].into())].into();
+        let nodes: BTreeSet<String> = ["react@18.3.1", "ui-lib@1.0.0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let edges: BTreeMap<String, BTreeSet<String>> = [(
+            "ui-lib@1.0.0".to_string(),
+            ["react@18.3.1".to_string()].into(),
+        )]
+        .into();
         let aliases = HashMap::new();
-        let integrity: BTreeMap<(String, String), String> = [(("react".into(), "18.3.1".into()), "sha512-react".into()), (("ui-lib".into(), "1.0.0".into()), "sha512-ui".into())].into();
+        let integrity: BTreeMap<(String, String), String> = [
+            (("react".into(), "18.3.1".into()), "sha512-react".into()),
+            (("ui-lib".into(), "1.0.0".into()), "sha512-ui".into()),
+        ]
+        .into();
         let bins = HashMap::new();
         let root_choice: BTreeMap<&str, &str> = [("react", "react@18.3.1")].into();
-        let ws: HashSet<String> = ["@acme/ui.button".to_string(), "@acme/ui.theme".to_string()].into();
-        let plan = Plan { packages: &packages, nodes: &nodes, edges: &edges, aliases: &aliases, integrity: &integrity, bins: &bins, root_choice: &root_choice, ws_packages: &ws };
-        let pkg = |name: &str, version: &str, lifecycle: &str| Pkg { name: name.into(), version: version.into(), lifecycle: lifecycle.into(), optional: false };
-        let env = Env { id: "acme.envs/react".into(), self_peers: vec![("react".into(), "18.3.1".into(), false, false)], package: None, root_dir: "node_modules/.bit_roots/acme.envs_react".into() };
+        let ws: HashSet<String> =
+            ["@acme/ui.button".to_string(), "@acme/ui.theme".to_string()].into();
+        let plan = Plan {
+            packages: &packages,
+            nodes: &nodes,
+            edges: &edges,
+            aliases: &aliases,
+            integrity: &integrity,
+            bins: &bins,
+            root_choice: &root_choice,
+            ws_packages: &ws,
+        };
+        let pkg = |name: &str, version: &str, lifecycle: &str| Pkg {
+            name: name.into(),
+            version: version.into(),
+            lifecycle: lifecycle.into(),
+            optional: false,
+        };
+        let env = Env {
+            id: "acme.envs/react".into(),
+            self_peers: vec![("react".into(), "18.3.1".into(), false, false)],
+            package: None,
+            root_dir: "node_modules/.bit_roots/acme.envs_react".into(),
+        };
         let button = Comp {
             dir: "ui/button".into(),
             package_name: "@acme/ui.button".into(),
             env: env.id.clone(),
-            packages: vec![pkg("react", "^18.0.0", "peer"), pkg("ui-lib", "^1.0.0", "runtime")],
-            components: vec![CompDep { package_name: "@acme/ui.theme".into(), version: "1.0.0".into(), lifecycle: "runtime".into(), in_workspace: true, extension: false }],
+            packages: vec![
+                pkg("react", "^18.0.0", "peer"),
+                pkg("ui-lib", "^1.0.0", "runtime"),
+            ],
+            components: vec![CompDep {
+                package_name: "@acme/ui.theme".into(),
+                version: "1.0.0".into(),
+                lifecycle: "runtime".into(),
+                in_workspace: true,
+                extension: false,
+            }],
             missing: vec![],
         };
-        let theme = Comp { dir: "ui/theme".into(), package_name: "@acme/ui.theme".into(), env: env.id.clone(), packages: vec![pkg("react", "^18.0.0", "peer")], components: vec![], missing: vec![] };
-        let (projects, overrides) = manifests(&Inputs { comps: vec![button, theme], apps: vec![], envs: vec![env], root_policy: vec![], overrides: Map::new() });
-        let components: HashMap<String, String> = [("@acme/ui.button".to_string(), "ui/button".to_string()), ("@acme/ui.theme".to_string(), "ui/theme".to_string())].into();
-        let pick = |_: &str, name: &str, _: &str| -> Option<String> { nodes.iter().find(|n| n.starts_with(&format!("{name}@"))).cloned() };
+        let theme = Comp {
+            dir: "ui/theme".into(),
+            package_name: "@acme/ui.theme".into(),
+            env: env.id.clone(),
+            packages: vec![pkg("react", "^18.0.0", "peer")],
+            components: vec![],
+            missing: vec![],
+        };
+        let (projects, overrides) = manifests(&Inputs {
+            comps: vec![button, theme],
+            apps: vec![],
+            envs: vec![env],
+            root_policy: vec![],
+            overrides: Map::new(),
+        });
+        let components: HashMap<String, String> = [
+            ("@acme/ui.button".to_string(), "ui/button".to_string()),
+            ("@acme/ui.theme".to_string(), "ui/theme".to_string()),
+        ]
+        .into();
+        let pick = |_: &str, name: &str, _: &str| -> Option<String> {
+            nodes
+                .iter()
+                .find(|n| n.starts_with(&format!("{name}@")))
+                .cloned()
+        };
         let build: BTreeSet<String> = ["ui-lib@1.0.0".to_string()].into();
-        let form = LegacyForm { projects: &projects, overrides: &overrides, components: &components, pick: &pick, requiring_build: &build, auto_install_peers: true, dedupe_peers: true };
+        let form = LegacyForm {
+            projects: &projects,
+            overrides: &overrides,
+            components: &components,
+            pick: &pick,
+            requiring_build: &build,
+            auto_install_peers: true,
+            dedupe_peers: true,
+        };
         let text = render(&legacy_lockfile(&plan, &form));
         // no header of bitx's own; legacy's settings and overrides
         assert!(text.starts_with("lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  dedupePeers: true\n  excludeLinksFromLockfile: true\n  injectWorkspacePackages: true\n\noverrides:\n  '@teambit/legacy@*': '-'\n  '@teambit/harmony@*': '-'\n\nimporters:\n\n  .:\n"), "{text}");
@@ -1449,13 +2071,22 @@ snapshots:
         assert!(text.contains("  '@acme/ui.button@file:ui/button':\n    resolution: {directory: ui/button, type: directory}\n    peerDependencies:\n      react: ^18.0.0\n"), "{text}");
         assert!(text.contains("  '@acme/ui.button@file:ui/button(react@18.3.1)':\n    dependencies:\n      '@acme/ui.theme': file:ui/theme(react@18.3.1)\n      react: 18.3.1\n      ui-lib: 1.0.0\n"), "{text}");
         // legacy's `bit` block, between packages and snapshots, as a block sequence
-        assert!(text.contains("\nbit:\n  depsRequiringBuild:\n    - ui-lib@1.0.0\n\nsnapshots:\n"), "{text}");
+        assert!(
+            text.contains("\nbit:\n  depsRequiringBuild:\n    - ui-lib@1.0.0\n\nsnapshots:\n"),
+            "{text}"
+        );
     }
 
     #[test]
     fn pnpm_v6_keys() {
-        assert_eq!(node_id("/react-dom@18.3.1(react@18.3.1)").as_deref(), Some("react-dom@18.3.1"));
-        assert_eq!(node_id("/@types/node@20.1.0").as_deref(), Some("@types/node@20.1.0"));
+        assert_eq!(
+            node_id("/react-dom@18.3.1(react@18.3.1)").as_deref(),
+            Some("react-dom@18.3.1")
+        );
+        assert_eq!(
+            node_id("/@types/node@20.1.0").as_deref(),
+            Some("@types/node@20.1.0")
+        );
         assert_eq!(node_id("react").as_deref(), None);
     }
 }

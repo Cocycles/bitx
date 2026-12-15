@@ -35,15 +35,25 @@ impl Proxy {
                 let s = s.clone();
                 std::thread::spawn(move || {
                     let mut client = client;
-                    let Some((head, _)) = read_request(&mut client) else { return };
+                    let Some((head, _)) = read_request(&mut client) else {
+                        return;
+                    };
                     s.lock().unwrap().push(head.clone());
                     let line = head.lines().next().unwrap_or("");
-                    let Some(target) = line.strip_prefix("CONNECT ").and_then(|r| r.split(' ').next()) else {
+                    let Some(target) = line
+                        .strip_prefix("CONNECT ")
+                        .and_then(|r| r.split(' ').next())
+                    else {
                         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                         return;
                     };
-                    let Ok(up) = TcpStream::connect(target) else { return };
-                    if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err() {
+                    let Ok(up) = TcpStream::connect(target) else {
+                        return;
+                    };
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .is_err()
+                    {
                         return;
                     }
                     let (mut c2, mut u2) = (client.try_clone().unwrap(), up.try_clone().unwrap());
@@ -58,13 +68,22 @@ impl Proxy {
                 });
             }
         });
-        Proxy { url: format!("http://127.0.0.1:{port}"), port, seen }
+        Proxy {
+            url: format!("http://127.0.0.1:{port}"),
+            port,
+            seen,
+        }
     }
 
     /// The tunnels asked for to `host_port`.
     fn connects_to(&self, host_port: &str) -> usize {
         let want = format!("CONNECT {host_port} HTTP/1.1");
-        self.seen.lock().unwrap().iter().filter(|h| h.lines().next() == Some(want.as_str())).count()
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|h| h.lines().next() == Some(want.as_str()))
+            .count()
     }
 
     fn heads(&self) -> Vec<String> {
@@ -74,7 +93,10 @@ impl Proxy {
 
 /// `http://127.0.0.1:1234` → `127.0.0.1:1234`
 fn host_port(url: &str) -> String {
-    url.split_once("://").map_or(url, |(_, r)| r).trim_end_matches('/').to_string()
+    url.split_once("://")
+        .map_or(url, |(_, r)| r)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// A request's head (without the blank line) and body (`Content-Length` bytes); None when the client closed.
@@ -88,7 +110,14 @@ fn read_request(client: &mut impl Read) -> Option<(String, Vec<u8>)> {
         }
     }
     let head = String::from_utf8_lossy(&buf[..buf.len() - 4]).to_string();
-    let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+    let len = head
+        .lines()
+        .find_map(|l| {
+            l.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+        })
+        .unwrap_or(0);
     let mut body = vec![0u8; len];
     client.read_exact(&mut body).ok()?;
     Some((head, body))
@@ -96,8 +125,13 @@ fn read_request(client: &mut impl Read) -> Option<(String, Vec<u8>)> {
 
 /// One request to `host` on a connection of its own; its whole answer (empty when it couldn't be sent).
 fn forward(host: &str, head: &str, body: &[u8]) -> Vec<u8> {
-    let Ok(mut up) = TcpStream::connect(host) else { return Vec::new() };
-    let mut lines: Vec<&str> = head.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+    let Ok(mut up) = TcpStream::connect(host) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<&str> = head
+        .split("\r\n")
+        .filter(|l| !l.to_lowercase().starts_with("connection:"))
+        .collect();
     lines.push("Connection: close");
     let _ = up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes());
     let _ = up.write_all(body);
@@ -118,26 +152,81 @@ impl TlsFront {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("ext"), "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n").unwrap();
+        std::fs::write(
+            dir.join("ext"),
+            "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
         let steps: [&[&str]; 3] = [
-            &["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=bitx-e2e-scope-ca"],
-            &["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr", "-subj", "/CN=127.0.0.1"],
-            &["x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-out", "srv.pem", "-days", "2", "-extfile", "ext"],
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=bitx-e2e-scope-ca",
+            ],
+            &[
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "srv.key",
+                "-out",
+                "srv.csr",
+                "-subj",
+                "/CN=127.0.0.1",
+            ],
+            &[
+                "x509",
+                "-req",
+                "-in",
+                "srv.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-out",
+                "srv.pem",
+                "-days",
+                "2",
+                "-extfile",
+                "ext",
+            ],
         ];
         for args in steps {
-            let ok = std::process::Command::new("openssl").current_dir(dir).args(args).output().is_ok_and(|o| o.status.success());
+            let ok = std::process::Command::new("openssl")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success());
             if !ok {
                 return None;
             }
         }
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("srv.pem")).ok()?.flatten().collect();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_file_iter(dir.join("srv.pem"))
+                .ok()?
+                .flatten()
+                .collect();
         let key = PrivateKeyDer::from_pem_file(dir.join("srv.key")).ok()?;
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .ok()?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .ok()?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .ok()?;
         let config = Arc::new(config);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -146,7 +235,9 @@ impl TlsFront {
             for client in listener.incoming().flatten() {
                 let (config, host) = (config.clone(), host.clone());
                 std::thread::spawn(move || {
-                    let Ok(conn) = rustls::ServerConnection::new(config) else { return };
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
                     let mut tls = rustls::StreamOwned::new(conn, client);
                     while let Some((head, body)) = read_request(&mut tls) {
                         let answer = forward(&host, &head, &body);
@@ -158,7 +249,10 @@ impl TlsFront {
                 });
             }
         });
-        Some(TlsFront { url: format!("https://127.0.0.1:{port}"), ca: dir.join("ca.pem") })
+        Some(TlsFront {
+            url: format!("https://127.0.0.1:{port}"),
+            ca: dir.join("ca.pem"),
+        })
     }
 }
 
@@ -177,19 +271,40 @@ fn export_and_import_go_through_the_proxy_bit_config_names() {
     let target = host_port(&server.url);
     let proxy = Proxy::start();
     // credentials in the URL, percent-encoded as legacy's (pnpm's) proxy URL takes them
-    h.bit(&format!("config set proxy http://corp-user:s3cr%40t@127.0.0.1:{}", proxy.port));
+    h.bit(&format!(
+        "config set proxy http://corp-user:s3cr%40t@127.0.0.1:{}",
+        proxy.port
+    ));
     let out = h.bit("export");
-    assert!(proxy.connects_to(&target) > 0, "the export didn't go through the proxy: {:?}", proxy.heads());
+    assert!(
+        proxy.connects_to(&target) > 0,
+        "the export didn't go through the proxy: {:?}",
+        proxy.heads()
+    );
     // the proxy got the credentials, decoded (`Basic base64("corp-user:s3cr@t")`)
-    assert!(proxy.heads().iter().any(|h| h.contains("Proxy-Authorization: Basic Y29ycC11c2VyOnMzY3JAdA==")), "{:?}", proxy.heads());
-    assert!(!out.contains("s3cr"), "the proxy's password printed:\n{out}");
+    assert!(
+        proxy
+            .heads()
+            .iter()
+            .any(|h| h.contains("Proxy-Authorization: Basic Y29ycC11c2VyOnMzY3JAdA==")),
+        "{:?}",
+        proxy.heads()
+    );
+    assert!(
+        !out.contains("s3cr"),
+        "the proxy's password printed:\n{out}"
+    );
 
     let before = proxy.connects_to(&target);
     let w = h.another_workspace("ws2", R);
     w.connect_url(R, &server.url);
     let out = w.bit(&format!("import {R}/comp1 -x"));
     assert_eq!(w.bitmap()["comp1"]["version"], "0.0.1");
-    assert!(proxy.connects_to(&target) > before, "the import didn't go through the proxy: {:?}", proxy.heads());
+    assert!(
+        proxy.connects_to(&target) > before,
+        "the import didn't go through the proxy: {:?}",
+        proxy.heads()
+    );
     assert!(!out.contains("s3cr"), "{out}");
     let doctor = w.run("doctor");
     assert!(!doctor.out.contains("s3cr"), "{}", doctor.out);
@@ -208,13 +323,20 @@ fn a_no_proxy_host_goes_straight_to_the_scope() {
     assert!(proxy.connects_to(&target) > 0, "{:?}", proxy.heads());
 
     // the scope server's host and port: straight to it
-    h.bit(&format!("config set proxy.no_proxy example.invalid,{target}"));
+    h.bit(&format!(
+        "config set proxy.no_proxy example.invalid,{target}"
+    ));
     let before = proxy.connects_to(&target);
     let w = h.another_workspace("ws2", R);
     w.connect_url(R, &server.url);
     w.bit(&format!("import {R}/comp1 -x"));
     assert_eq!(w.bitmap()["comp1"]["version"], "0.0.1");
-    assert_eq!(proxy.connects_to(&target), before, "a no_proxy host went through the proxy: {:?}", proxy.heads());
+    assert_eq!(
+        proxy.connects_to(&target),
+        before,
+        "a no_proxy host went through the proxy: {:?}",
+        proxy.heads()
+    );
 
     // the host alone, any port
     h.bit("config set proxy.no_proxy 127.0.0.1");
@@ -238,7 +360,11 @@ fn an_https_scope_with_a_private_ca_is_trusted_from_network_cafile() {
     let w = h.another_workspace("ws2", R);
     w.connect_url(R, &tls.url);
     let r = w.run(&format!("import {R}/comp1 -x"));
-    assert!(!r.ok, "a certificate no trusted CA signed was taken:\n{}", r.out);
+    assert!(
+        !r.ok,
+        "a certificate no trusted CA signed was taken:\n{}",
+        r.out
+    );
 
     // network.cafile: trusted, through the proxy too
     let proxy = Proxy::start();
@@ -246,7 +372,11 @@ fn an_https_scope_with_a_private_ca_is_trusted_from_network_cafile() {
     h.bit(&format!("config set network.cafile {}", tls.ca.display()));
     w.bit(&format!("import {R}/comp1 -x"));
     assert_eq!(w.bitmap()["comp1"]["version"], "0.0.1");
-    assert!(proxy.connects_to(&host_port(&tls.url)) > 0, "{:?}", proxy.heads());
+    assert!(
+        proxy.connects_to(&host_port(&tls.url)) > 0,
+        "{:?}",
+        proxy.heads()
+    );
     h.bit("config del proxy");
 
     // proxy.cafile (legacy's other key) does the same
@@ -274,34 +404,79 @@ fn a_schemeless_proxy_url_s_password_is_never_shown() {
     let h = Helper::new_with_scope(R);
     let server = exported(&h);
     let proxy = Proxy::start();
-    h.bit(&format!("config set proxy corp-user:{BIT_PASSWORD}@127.0.0.1:{}", proxy.port));
+    h.bit(&format!(
+        "config set proxy corp-user:{BIT_PASSWORD}@127.0.0.1:{}",
+        proxy.port
+    ));
     let mut outputs = vec![h.bit("export")];
-    assert!(proxy.connects_to(&host_port(&server.url)) > 0, "{:?}", proxy.heads());
-    assert!(proxy.heads().iter().any(|h| h.contains("Proxy-Authorization: Basic")), "{:?}", proxy.heads());
+    assert!(
+        proxy.connects_to(&host_port(&server.url)) > 0,
+        "{:?}",
+        proxy.heads()
+    );
+    assert!(
+        proxy
+            .heads()
+            .iter()
+            .any(|h| h.contains("Proxy-Authorization: Basic")),
+        "{:?}",
+        proxy.heads()
+    );
     let doctor = h.run("doctor");
-    assert!(doctor.out.contains("***@127.0.0.1"), "doctor doesn't list the proxy:\n{}", doctor.out);
+    assert!(
+        doctor.out.contains("***@127.0.0.1"),
+        "doctor doesn't list the proxy:\n{}",
+        doctor.out
+    );
     outputs.push(doctor.out);
     outputs.push(h.run("doctor --report report-bit.tar.gz").out);
     // the environment's, with Bit's config setting none
     h.bit("config del proxy");
     let env_proxy = format!("env-user:{ENV_PASSWORD}@127.0.0.1:{}", proxy.port);
-    outputs.push(h.run_with("doctor", &[("HTTPS_PROXY", env_proxy.as_str())]).out);
-    outputs.push(h.run_with("doctor --report report-env.tar.gz", &[("HTTPS_PROXY", env_proxy.as_str())]).out);
+    outputs.push(
+        h.run_with("doctor", &[("HTTPS_PROXY", env_proxy.as_str())])
+            .out,
+    );
+    outputs.push(
+        h.run_with(
+            "doctor --report report-env.tar.gz",
+            &[("HTTPS_PROXY", env_proxy.as_str())],
+        )
+        .out,
+    );
 
     let mut all = outputs.join("\n");
-    for (i, report) in ["report-bit.tar.gz", "report-env.tar.gz"].iter().enumerate() {
+    for (i, report) in ["report-bit.tar.gz", "report-env.tar.gz"]
+        .iter()
+        .enumerate()
+    {
         let dir = h.root.join(format!("report-{i}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let x = std::process::Command::new("tar").arg("-xzf").arg(h.path(report)).arg("-C").arg(&dir).output().unwrap();
+        let x = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(h.path(report))
+            .arg("-C")
+            .arg(&dir)
+            .output()
+            .unwrap();
         assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
-        for e in std::fs::read_dir(dir.join("bitx-report")).unwrap().flatten() {
+        for e in std::fs::read_dir(dir.join("bitx-report"))
+            .unwrap()
+            .flatten()
+        {
             all.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
         }
     }
-    assert!(all.contains("***@127.0.0.1"), "the report doesn't list the proxy:\n{all}");
+    assert!(
+        all.contains("***@127.0.0.1"),
+        "the report doesn't list the proxy:\n{all}"
+    );
     let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     for secret in [BIT_PASSWORD, ENV_PASSWORD] {
-        assert!(!all.contains(secret), "doctor or its report has {secret}:\n{all}");
+        assert!(
+            !all.contains(secret),
+            "doctor or its report has {secret}:\n{all}"
+        );
         assert!(!log.contains(secret), "bitx.log has {secret}:\n{log}");
     }
 }

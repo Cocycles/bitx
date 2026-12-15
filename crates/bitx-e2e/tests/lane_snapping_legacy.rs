@@ -28,7 +28,10 @@ fn log_parents_shows_the_parent_on_main() {
     h.bit("snap -m s2");
     let main_snap = head(&h, "bar/foo");
     let log = h.bit("log bar/foo --parents");
-    assert!(log.contains(&format!("Parent(s): {}", &main_snap[..9])), "{log}");
+    assert!(
+        log.contains(&format!("Parent(s): {}", &main_snap[..9])),
+        "{log}"
+    );
 }
 
 /// auto-snap when on a lane › should update the dependencies and the flattenedDependencies of the dependent with the
@@ -46,8 +49,13 @@ fn auto_snap_updates_the_dependent_dependencies_and_flattened_dependencies() {
     let v = cat(&h, &format!("comp2@{comp2}"));
     assert_eq!(v["dependencies"][0]["id"]["name"], "comp3", "{v}");
     assert_eq!(v["dependencies"][0]["id"]["version"], comp3.as_str(), "{v}");
-    let flat = v["flattenedDependencies"].as_array().unwrap_or_else(|| panic!("{v}"));
-    assert!(flat.contains(&json!({"name": "comp3", "scope": R, "version": comp3})), "{v}");
+    let flat = v["flattenedDependencies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(
+        flat.contains(&json!({"name": "comp3", "scope": R, "version": comp3})),
+        "{v}"
+    );
 }
 
 /// auto-snap when on a lane › … the dependent of the dependent: comp1's flattenedDependencies has comp2 and comp3 at
@@ -66,9 +74,17 @@ fn auto_snap_updates_the_flattened_dependencies_of_the_dependent_of_the_dependen
     let v = cat(&h, &format!("comp1@{comp1}"));
     assert_eq!(v["dependencies"][0]["id"]["name"], "comp2", "{v}");
     assert_eq!(v["dependencies"][0]["id"]["version"], comp2.as_str(), "{v}");
-    let flat = v["flattenedDependencies"].as_array().unwrap_or_else(|| panic!("{v}"));
-    assert!(flat.contains(&json!({"name": "comp3", "scope": R, "version": comp3})), "{v}");
-    assert!(flat.contains(&json!({"name": "comp2", "scope": R, "version": comp2})), "{v}");
+    let flat = v["flattenedDependencies"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(
+        flat.contains(&json!({"name": "comp3", "scope": R, "version": comp3})),
+        "{v}"
+    );
+    assert!(
+        flat.contains(&json!({"name": "comp2", "scope": R, "version": comp2})),
+        "{v}"
+    );
 }
 
 /// snapping and un-tagging on a lane › un-snap by specifying the component name › should not throw an error

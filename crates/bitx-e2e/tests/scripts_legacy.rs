@@ -115,7 +115,10 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `addExtensionToVariant(variant, ext, config)`.
@@ -246,7 +249,10 @@ fn the_async_script_gets_the_components() {
 fn the_async_script_succeeds() {
     let (h, _env) = with_scripts();
     let out = h.bit("script async-script");
-    assert!(out.contains("✓ Script function executed successfully"), "{out}");
+    assert!(
+        out.contains("✓ Script function executed successfully"),
+        "{out}"
+    );
 }
 
 /// custom env with scripts defined › bit env get should show scripts › should show scripts section
@@ -272,7 +278,11 @@ fn a_non_existent_script_fails() {
     let (h, _env) = with_scripts();
     let r = h.run("script non-existent-script");
     assert!(!r.ok, "{}", r.out);
-    assert!(!r.out.contains(MISSING_MARK), "the command itself is missing: {}", r.out);
+    assert!(
+        !r.out.contains(MISSING_MARK),
+        "the command itself is missing: {}",
+        r.out
+    );
 }
 
 /// environment without scripts config › bit script --list without config › should show config warning
@@ -294,7 +304,11 @@ fn version_mismatch() -> Helper {
     let env = set_custom_env(&h);
     h.populate_in(R, 2);
     add_to_variant(&h, "*", &env, json!({}));
-    add_key_val(&h, "teambit.workspace/scripts", json!({ "envs": [format!("{env}@0.0.1")] }));
+    add_key_val(
+        &h,
+        "teambit.workspace/scripts",
+        json!({ "envs": [format!("{env}@0.0.1")] }),
+    );
     h.bit("compile");
     h
 }
@@ -305,7 +319,10 @@ fn version_mismatch() -> Helper {
 fn list_skips_an_env_of_another_version() {
     let h = version_mismatch();
     let out = h.bit("script --list");
-    assert!(out.contains("no scripts defined in the configured environments"), "{out}");
+    assert!(
+        out.contains("no scripts defined in the configured environments"),
+        "{out}"
+    );
 }
 
 /// env version mismatch › bit script test-script with version mismatch › should not run scripts

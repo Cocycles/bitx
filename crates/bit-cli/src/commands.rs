@@ -1,6 +1,6 @@
-use std::ffi::OsString;
-use bit_core::program::BIT;
 use bit_core::platform::Canonical;
+use bit_core::program::BIT;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -23,13 +23,24 @@ pub fn command() -> clap::Command {
 /// Whether `word` is a command bitx runs (`tag`, `lane`, a git command it passes on, …): `bitx <word>` in a text
 /// names a command, not the product.
 pub fn is_command(word: &str) -> bool {
-    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
     NAMES
         .get_or_init(|| {
             let cli = <Cli as clap::CommandFactory>::command();
-            let mut names: std::collections::HashSet<String> =
-                cli.get_subcommands().flat_map(|c| std::iter::once(c.get_name().to_string()).chain(c.get_all_aliases().map(String::from))).collect();
-            names.extend(GIT_COMMANDS.iter().chain(&["git", "help", "clone", "remote", "fetch"]).map(|s| s.to_string()));
+            let mut names: std::collections::HashSet<String> = cli
+                .get_subcommands()
+                .flat_map(|c| {
+                    std::iter::once(c.get_name().to_string())
+                        .chain(c.get_all_aliases().map(String::from))
+                })
+                .collect();
+            names.extend(
+                GIT_COMMANDS
+                    .iter()
+                    .chain(&["git", "help", "clone", "remote", "fetch"])
+                    .map(|s| s.to_string()),
+            );
             names
         })
         .contains(word)
@@ -77,7 +88,10 @@ pub fn with_command_refs(mut cmd: clap::Command) -> clap::Command {
             a
         });
     }
-    let subs: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_string()).collect();
+    let subs: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
     for s in subs {
         cmd = cmd.mut_subcommand(s, with_command_refs);
     }
@@ -85,7 +99,12 @@ pub fn with_command_refs(mut cmd: clap::Command) -> clap::Command {
 }
 
 #[derive(Parser)]
-#[command(name = "bitx", version, about = "Software is a graph. Build it that way.", allow_external_subcommands = true)]
+#[command(
+    name = "bitx",
+    version,
+    about = "Software is a graph. Build it that way.",
+    allow_external_subcommands = true
+)]
 pub struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -376,7 +395,8 @@ enum Cmd {
         write_deps: Option<String>,
         /// merge local changes into the imported version; conflicts resolved by the strategy: theirs, ours or manual
         #[arg(short = 'm', long, value_name = "STRATEGY", num_args = 0..=1, default_missing_value = "", require_equals = true)]
-        merge: Option<String>,        /// the import's output on stderr, and on stdout legacy's JSON: { importDetails, missingIds }
+        merge: Option<String>,
+        /// the import's output on stderr, and on stdout legacy's JSON: { importDetails, missingIds }
         #[arg(short = 'j', long)]
         json: bool,
     },
@@ -1249,7 +1269,13 @@ enum Cmd {
         template: String,
         name: String,
         /// the aspect (env) that registers the starter
-        #[arg(short, long, visible_short_alias = 't', alias = "template", alias = "env")]
+        #[arg(
+            short,
+            long,
+            visible_short_alias = 't',
+            alias = "template",
+            alias = "env"
+        )]
         aspect: Option<String>,
         /// the workspace's defaultScope (in workspace.jsonc)
         #[arg(short, long)]
@@ -2210,7 +2236,10 @@ enum StoreCmd {
 #[derive(Subcommand)]
 enum ScopeCmd {
     /// set the workspace's default scope, or with a pattern the default scope of those new components
-    Set { scope_name: String, pattern: Option<String> },
+    Set {
+        scope_name: String,
+        pattern: Option<String>,
+    },
     /// rename the scope of every component on <current-scope-name> (and the workspace's default scope when it is
     /// it); exported ones become new components and the originals are deleted (or deprecated)
     Rename {
@@ -2457,7 +2486,10 @@ enum AspectCmd {
     /// Unset an aspect from components
     Unset { pattern: String, aspect_id: String },
     /// Move the components using an aspect to a version of it (id@version; default: its latest on the remote)
-    Update { aspect_id: String, pattern: Option<String> },
+    Update {
+        aspect_id: String,
+        pattern: Option<String>,
+    },
     /// Any other aspect command (list, get, list-core): not in bitx yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -2737,10 +2769,7 @@ enum LaneCmd {
         no_pager: bool,
     },
     /// A local alias for a lane (never exported), e.g. for two lanes with the same name in different scopes
-    Alias {
-        lane: String,
-        alias: String,
-    },
+    Alias { lane: String, alias: String },
     /// The lane's history (default: the current lane), oldest first
     History {
         lane: Option<String>,
@@ -2843,12 +2872,18 @@ impl Cli {
         // --log: the command's log lines on the console too, starting with legacy's first line
         if self.log.is_some() {
             bit_core::progress::log_to_console();
-            let name = std::env::args().skip(1).find(|a| !a.starts_with('-')).unwrap_or_default();
+            let name = std::env::args()
+                .skip(1)
+                .find(|a| !a.starts_with('-'))
+                .unwrap_or_default();
             bit_core::progress::log(&format!("[*] started a new command: \"{name}\""));
         }
         // background work (a refresh after a switch, the rest of a lean import) writes the local scope: the next
         // command waits for it to finish (the background work itself already holds the lock)
-        if !matches!(self.command, Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }) {
+        if !matches!(
+            self.command,
+            Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }
+        ) {
             crate::remote_cmds::wait_for_background_refresh();
         }
         if self.command.loads_workspace() {
@@ -2859,7 +2894,13 @@ impl Cli {
         }
         // --json: the import itself, its output on stderr, then legacy's JSON of what it did
         let mut this = self;
-        if let Cmd::Import { json: json @ true, ids, objects, .. } = &mut this.command {
+        if let Cmd::Import {
+            json: json @ true,
+            ids,
+            objects,
+            ..
+        } = &mut this.command
+        {
             *json = false;
             let (ids, objects) = (ids.clone(), *objects);
             return crate::cloud_cmds::import_json(&ids, objects, move || this.run());
@@ -3721,7 +3762,10 @@ impl Cli {
 
 /// `localhost`, `127.x.x.x` or `::1`: an address only this machine reaches.
 fn is_loopback_host(host: &str) -> bool {
-    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Cmd {
@@ -3766,7 +3810,13 @@ fn ci_create_scopes(on: bool) {
 }
 
 /// `bitx scope create`: bitx-only (legacy creates bit.cloud scopes in the web UI only)
-fn scope_create(scope: &str, description: Option<String>, display_name: Option<String>, public: bool, json: bool) -> Result<()> {
+fn scope_create(
+    scope: &str,
+    description: Option<String>,
+    display_name: Option<String>,
+    public: bool,
+    json: bool,
+) -> Result<()> {
     use bit_core::scope_create::{create_one, NewScope, Outcome};
     let remote = bit_core::remote::Remote::new();
     if !remote.cloud_api_allowed() {
@@ -3775,15 +3825,45 @@ fn scope_create(scope: &str, description: Option<String>, display_name: Option<S
     // the workspace's components on that scope, if run in one (bit.cloud describes the scope from them)
     let packages = bit_core::workspace::Workspace::find(&std::env::current_dir()?)
         .ok()
-        .and_then(|ws| Some(bit_core::package_naming::package_hints(&ws.root, &ws.bitmap().ok()?.entries, |id| id.scope == scope).remove(scope).unwrap_or_default()))
+        .and_then(|ws| {
+            Some(
+                bit_core::package_naming::package_hints(
+                    &ws.root,
+                    &ws.bitmap().ok()?.entries,
+                    |id| id.scope == scope,
+                )
+                .remove(scope)
+                .unwrap_or_default(),
+            )
+        })
         .unwrap_or_default();
-    let outcome = create_one(&remote, scope, &NewScope { description, display_name, public, packages })?;
+    let outcome = create_one(
+        &remote,
+        scope,
+        &NewScope {
+            description,
+            display_name,
+            public,
+            packages,
+        },
+    )?;
     let st = crate::pretty::Style::detect();
     if json {
-        println!("{}", serde_json::json!({ "scope": scope, "created": outcome == Outcome::Created, "alreadyExists": outcome == Outcome::AlreadyExists }));
+        println!(
+            "{}",
+            serde_json::json!({ "scope": scope, "created": outcome == Outcome::Created, "alreadyExists": outcome == Outcome::AlreadyExists })
+        );
     } else if outcome == Outcome::Created {
         let (owner, name) = scope.split_once('.').unwrap_or((scope, scope));
-        println!(" {} created scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name} · {}", if public { "public" } else { "private" })));
+        println!(
+            " {} created scope {}  {}",
+            st.green("✓"),
+            st.bold(scope),
+            st.dim(&format!(
+                "https://bit.cloud/{owner}/{name} · {}",
+                if public { "public" } else { "private" }
+            ))
+        );
     } else {
         println!(" {} scope {scope} already exists", st.dim("·"));
     }
@@ -3791,7 +3871,13 @@ fn scope_create(scope: &str, description: Option<String>, display_name: Option<S
 }
 
 /// `bitx scope update`: bitx-only (legacy changes a bit.cloud scope's settings in the web UI only)
-fn scope_update(scope: &str, display_name: Option<String>, description: Option<String>, public: Option<bool>, json: bool) -> Result<()> {
+fn scope_update(
+    scope: &str,
+    display_name: Option<String>,
+    description: Option<String>,
+    public: Option<bool>,
+    json: bool,
+) -> Result<()> {
     use bit_core::scope_update::{update_one, Changes};
     let remote = bit_core::remote::Remote::new();
     if !remote.cloud_api_allowed() {
@@ -3800,9 +3886,20 @@ fn scope_update(scope: &str, display_name: Option<String>, description: Option<S
     if !remote.is_logged_in() {
         bail!("not logged in: run `{BIT} login`");
     }
-    let out = update_one(&remote, scope, &Changes { display_name, description, public })?;
+    let out = update_one(
+        &remote,
+        scope,
+        &Changes {
+            display_name,
+            description,
+            public,
+        },
+    )?;
     if json {
-        println!("{}", serde_json::json!({ "scope": scope, "changed": out.changed, "before": out.before.to_json(), "after": out.after.to_json() }));
+        println!(
+            "{}",
+            serde_json::json!({ "scope": scope, "changed": out.changed, "before": out.before.to_json(), "after": out.after.to_json() })
+        );
         return Ok(());
     }
     let st = crate::pretty::Style::detect();
@@ -3811,12 +3908,36 @@ fn scope_update(scope: &str, display_name: Option<String>, description: Option<S
         return Ok(());
     }
     let (owner, name) = scope.split_once('.').unwrap_or((scope, scope));
-    println!(" {} updated scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name}")));
-    let show = |v: &Option<String>| v.as_deref().map_or("(none)".to_string(), |s| if s.is_empty() { "(none)".to_string() } else { format!("\"{s}\"") });
-    let vis = |p: Option<bool>| p.map_or("(unknown)", |p| if p { "public" } else { "private" }).to_string();
+    println!(
+        " {} updated scope {}  {}",
+        st.green("✓"),
+        st.bold(scope),
+        st.dim(&format!("https://bit.cloud/{owner}/{name}"))
+    );
+    let show = |v: &Option<String>| {
+        v.as_deref().map_or("(none)".to_string(), |s| {
+            if s.is_empty() {
+                "(none)".to_string()
+            } else {
+                format!("\"{s}\"")
+            }
+        })
+    };
+    let vis = |p: Option<bool>| {
+        p.map_or("(unknown)", |p| if p { "public" } else { "private" })
+            .to_string()
+    };
     for (label, before, after) in [
-        ("display name", show(&out.before.display_name), show(&out.after.display_name)),
-        ("description", show(&out.before.description), show(&out.after.description)),
+        (
+            "display name",
+            show(&out.before.display_name),
+            show(&out.after.display_name),
+        ),
+        (
+            "description",
+            show(&out.before.description),
+            show(&out.after.description),
+        ),
         ("visibility", vis(out.before.public), vis(out.after.public)),
     ] {
         if before != after {
@@ -3829,21 +3950,29 @@ fn scope_update(scope: &str, display_name: Option<String>, description: Option<S
 /// The current lane fetched when .bitmap names one the local scope lacks (legacy importCurrentLaneIfMissing, on
 /// the start of every command that loads aspects - not mini-status or doctor). Outside a workspace: nothing.
 fn import_current_lane_if_missing() -> Result<()> {
-    let Ok(cwd) = std::env::current_dir() else { return Ok(()) };
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
     // on main (most runs): nothing to check, and nothing parsed to find out
     if bit_core::workspace::Workspace::peek(&cwd).is_none_or(|p| p.lane.is_none()) {
         return Ok(());
     }
-    let Ok(ws) = bit_core::workspace::Workspace::find(&cwd) else { return Ok(()) };
+    let Ok(ws) = bit_core::workspace::Workspace::find(&cwd) else {
+        return Ok(());
+    };
     bit_core::lane::import_current_lane_if_missing(&ws, &bit_core::remote::Remote::new())?;
     Ok(())
 }
 
 fn bitmap_auto_sync() {
-    let Ok(cwd) = std::env::current_dir() else { return };
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
     let quiet = std::env::args().any(|a| a == "--json" || a == "-j");
     match bit_core::bitmap_sync::reconcile_if_needed(&cwd, &bit_core::remote::Remote::new()) {
-        Ok(Some(n)) if n > 0 && !quiet => eprintln!("bitmapAutoSync: synced {n} component(s) to scope HEAD"),
+        Ok(Some(n)) if n > 0 && !quiet => {
+            eprintln!("bitmapAutoSync: synced {n} component(s) to scope HEAD")
+        }
         Ok(_) => {}
         Err(e) => bit_core::progress::log(&format!("bitmapAutoSync: {e:#}")),
     }
@@ -3866,20 +3995,30 @@ fn open_scope(explicit: Option<PathBuf>) -> Result<Repository> {
 fn cat_version_history(repo: &Repository, id: &str) -> Result<()> {
     let (cid, _) = ComponentId::parse(id);
     let hash = bit_core::hash::sha1_hex(format!("{cid}:VersionHistory").as_bytes());
-    let obj = repo.load(&hash)?.with_context(|| format!("{cid} has no VersionHistory in this scope"))?;
-    println!("{}", bit_core::json::stringify_indent(&obj.json_value()?, 2)?);
+    let obj = repo
+        .load(&hash)?
+        .with_context(|| format!("{cid} has no VersionHistory in this scope"))?;
+    println!(
+        "{}",
+        bit_core::json::stringify_indent(&obj.json_value()?, 2)?
+    );
     Ok(())
 }
 
 fn cat_object(repo: &Repository, hash: &str, raw: bool) -> Result<()> {
-    let full = repo.resolve_hash(hash)?.with_context(|| format!("object {hash} not found"))?;
+    let full = repo
+        .resolve_hash(hash)?
+        .with_context(|| format!("object {hash} not found"))?;
     let obj = repo.load_required(&full)?;
     if raw || !obj.kind.is_json() {
         use std::io::Write;
         std::io::stdout().write_all(&obj.body)?;
         return Ok(());
     }
-    println!("{}", bit_core::json::stringify_indent(&obj.json_value()?, 2)?);
+    println!(
+        "{}",
+        bit_core::json::stringify_indent(&obj.json_value()?, 2)?
+    );
     Ok(())
 }
 
@@ -3889,9 +4028,14 @@ fn cat_component(repo: &Repository, id: &str) -> Result<()> {
         Some(c) => c,
         None => {
             // allow a bare name when the scope is unknown
-            let bare = id.split_once('@').filter(|(n, _)| !n.is_empty()).map_or(id, |(n, _)| n);
+            let bare = id
+                .split_once('@')
+                .filter(|(n, _)| !n.is_empty())
+                .map_or(id, |(n, _)| n);
             let index = repo.read_index()?;
-            let item = index.find_component(bare).with_context(|| format!("component {bare} not found"))?;
+            let item = index
+                .find_component(bare)
+                .with_context(|| format!("component {bare} not found"))?;
             ModelComponent::from_raw(&repo.load_required(&item.hash)?)?
         }
     };
@@ -3903,10 +4047,21 @@ fn cat_component(repo: &Repository, id: &str) -> Result<()> {
             .and_then(|ws| ws.bitmap().ok()?.lane_id())
             .and_then(|l| bit_core::heads::LaneId::parse(&l))
             .and_then(|l| bit_core::heads::Lane::load(repo, &l).ok().flatten())
-            .and_then(|l| l.head_of(&bit_core::models::ComponentId::new(comp.value["scope"].as_str().unwrap_or_default(), comp.value["name"].as_str().unwrap_or_default())).cloned());
-        let hash = if v == "latest" { lane_head.or_else(|| comp.head()) } else { comp.resolve(&v) };
+            .and_then(|l| {
+                l.head_of(&bit_core::models::ComponentId::new(
+                    comp.value["scope"].as_str().unwrap_or_default(),
+                    comp.value["name"].as_str().unwrap_or_default(),
+                ))
+                .cloned()
+            });
+        let hash = if v == "latest" {
+            lane_head.or_else(|| comp.head())
+        } else {
+            comp.resolve(&v)
+        };
         let hash = hash.with_context(|| format!("version {v} of {id} not found"))?;
-        let ver = bit_core::models::Version::load(repo, &hash)?.with_context(|| format!("Version {hash} is missing"))?;
+        let ver = bit_core::models::Version::load(repo, &hash)?
+            .with_context(|| format!("Version {hash} is missing"))?;
         println!("{}", bit_core::json::stringify_indent(&ver.value, 2)?);
         return Ok(());
     }
@@ -3927,7 +4082,10 @@ fn verify_scope(path: PathBuf) -> Result<()> {
     println!("content hash diffs:    {}", r.hash_mismatch.len());
     println!("address diffs:         {}", r.address_mismatch.len());
     println!("errors:                {}", r.errors.len());
-    println!("identical compressed:  {} / {}", r.identical_compressed, r.total);
+    println!(
+        "identical compressed:  {} / {}",
+        r.identical_compressed, r.total
+    );
     println!("time:                  {:?}", start.elapsed());
     for (label, list) in [
         ("json", &r.json_mismatch),
@@ -3950,10 +4108,18 @@ fn verify_scope(path: PathBuf) -> Result<()> {
 /// machine doesn't have (another tool's, or node_modules from another machine) - its envs would fail to load with
 /// "Cannot find package '@teambit/…'" - named, with the fix: `bitx install` replaces them with links into bitx's runtime.
 fn warn_dangling_global_bit_links() -> anyhow::Result<()> {
-    let Ok(ws) = std::env::current_dir().and_then(|d| bit_core::workspace::Workspace::find(&d).map_err(std::io::Error::other)) else { return Ok(()) };
+    let Ok(ws) = std::env::current_dir()
+        .and_then(|d| bit_core::workspace::Workspace::find(&d).map_err(std::io::Error::other))
+    else {
+        return Ok(());
+    };
     let gone = bit_core::env_host::dangling_global_bit_links(&ws.root);
     if let Some(first) = gone.first() {
-        let more = if gone.len() > 1 { format!(" and {} more", gone.len() - 1) } else { String::new() };
+        let more = if gone.len() > 1 {
+            format!(" and {} more", gone.len() - 1)
+        } else {
+            String::new()
+        };
         eprintln!("⚠ node_modules links {first}{more} to a Bit install that isn't on this machine: run `{BIT} install` to link them from bitx's runtime");
     }
     Ok(())
@@ -3973,7 +4139,11 @@ fn run_env(no_browser: bool, args: Option<&str>) {
 /// On Unix the delegate replaces this process (it keeps the PID, terminal and signals); `BITX_TRACE=1`
 /// prints the decision.
 fn passthrough(mut args: Vec<OsString>) -> Result<()> {
-    let first = args.first().and_then(|a| a.to_str()).unwrap_or_default().to_string();
+    let first = args
+        .first()
+        .and_then(|a| a.to_str())
+        .unwrap_or_default()
+        .to_string();
     if first == "git" {
         args.remove(0);
         return run_tool("git", args);
@@ -4010,7 +4180,12 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
     // legacy `bit fetch --lanes [lane…]`: the lanes' objects (remote refs updated, the workspace unchanged); any
     // other fetch is git's
     if first == "fetch" && args[1..].iter().any(|a| a == "--lanes" || a == "-l") {
-        let lanes: Vec<String> = args[1..].iter().filter_map(|a| a.to_str()).filter(|a| !a.starts_with('-')).map(String::from).collect();
+        let lanes: Vec<String> = args[1..]
+            .iter()
+            .filter_map(|a| a.to_str())
+            .filter(|a| !a.starts_with('-'))
+            .map(String::from)
+            .collect();
         let all_history = args[1..].iter().any(|a| a == "--all-history");
         // no lanes named: every remote-tracked lane, and main
         if lanes.is_empty() {
@@ -4034,7 +4209,10 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
     let mut known: Vec<String> = <Cli as clap::CommandFactory>::command()
         .get_subcommands()
         .filter(|c| !c.is_hide_set())
-        .flat_map(|c| std::iter::once(c.get_name().to_string()).chain(c.get_visible_aliases().map(String::from)))
+        .flat_map(|c| {
+            std::iter::once(c.get_name().to_string())
+                .chain(c.get_visible_aliases().map(String::from))
+        })
         .collect();
     known.extend(GIT_COMMANDS.iter().map(|s| s.to_string()));
     let hint = known
@@ -4051,9 +4229,16 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
 /// `cli.register(...)`), run in the env host: what it printed and its output, and its exit code. None outside a
 /// workspace, or when no configured aspect registers `name`.
 fn aspect_command(name: &str, args: &[OsString]) -> Result<Option<i32>> {
-    let Ok(ws) = bit_core::workspace::Workspace::find(&std::env::current_dir()?) else { return Ok(None) };
-    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    let Some(run) = bit_core::aspect_runtime::run_command(&ws, name, &args)? else { return Ok(None) };
+    let Ok(ws) = bit_core::workspace::Workspace::find(&std::env::current_dir()?) else {
+        return Ok(None);
+    };
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let Some(run) = bit_core::aspect_runtime::run_command(&ws, name, &args)? else {
+        return Ok(None);
+    };
     for line in &run.logs {
         println!("{line}");
     }
@@ -4065,10 +4250,38 @@ fn aspect_command(name: &str, args: &[OsString]) -> Result<Option<i32>> {
 
 /// git's everyday commands bitx doesn't define itself: they run git (the rest of git: `bitx git …`)
 const GIT_COMMANDS: &[&str] = &[
-    "am", "apply", "archive", "bisect", "branch", "bundle", "cherry-pick", "clean", "clone", "commit",
-    "describe", "fetch", "format-patch", "gc", "grep", "ls-files", "mv", "notes", "pull", "push", "range-diff",
-    "rebase", "reflog", "remote", "restore", "rev-parse", "rm", "shortlog", "show-branch", "sparse-checkout",
-    "submodule", "worktree",
+    "am",
+    "apply",
+    "archive",
+    "bisect",
+    "branch",
+    "bundle",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "commit",
+    "describe",
+    "fetch",
+    "format-patch",
+    "gc",
+    "grep",
+    "ls-files",
+    "mv",
+    "notes",
+    "pull",
+    "push",
+    "range-diff",
+    "rebase",
+    "reflog",
+    "remote",
+    "restore",
+    "rev-parse",
+    "rm",
+    "shortlog",
+    "show-branch",
+    "sparse-checkout",
+    "submodule",
+    "worktree",
 ];
 
 /// Levenshtein distance (for "did you mean")
@@ -4078,7 +4291,11 @@ fn edit_distance(a: &str, b: &str) -> usize {
     for (i, ca) in a.chars().enumerate() {
         let mut cur = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
-            cur.push((prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+            cur.push(
+                (prev[j] + usize::from(ca != *cb))
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
         }
         prev = cur;
     }
@@ -4489,7 +4706,9 @@ pub enum ConfigCmd {
         #[arg(short, long)]
         json: bool,
     },
-    Get { key: String },
+    Get {
+        key: String,
+    },
     Set {
         key: String,
         value: String,
@@ -4511,14 +4730,22 @@ pub enum ConfigCmd {
 
 /// Bit's commands git doesn't have (and bitx doesn't implement yet): never passed to git.
 const BIT_ONLY_COMMANDS: &[&str] = &[
-    "aspect", "cloud", "details", "eject-conf",
-    "internalize", "local-only", "npmrc",
+    "aspect",
+    "cloud",
+    "details",
+    "eject-conf",
+    "internalize",
+    "local-only",
+    "npmrc",
     "system",
 ];
 
 fn run_tool(tool: &str, args: Vec<OsString>) -> Result<()> {
     if std::env::var_os("BITX_TRACE").is_some_and(|v| v != "0") {
-        let line: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        let line: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
         eprintln!("bitx: not native, running: {tool} {}", line.join(" "));
     }
     // (a tool can be a .cmd shim on Windows, which Command doesn't look up by itself)

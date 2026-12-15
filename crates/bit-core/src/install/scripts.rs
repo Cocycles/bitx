@@ -8,8 +8,8 @@
 //! runs, the package's files become its own copies, so a script that rewrites a file can never change the store other
 //! workspaces link from. A built package is marked, so the next install doesn't build it again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::platform::Canonical;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,10 +40,22 @@ impl Policy {
     /// From the dependency-resolver config, `BIT_ALLOW_SCRIPTS` replacing its `allowScripts`.
     pub fn load(dr: &Value) -> Result<Self> {
         // legacy getAllowedScripts: the env variable's entries over the config's
-        let mut allow: BTreeMap<String, Value> = dr["allowScripts"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-        if let Some(env) = std::env::var("BIT_ALLOW_SCRIPTS").ok().filter(|v| !v.is_empty()) {
-            let v: Value = serde_json::from_str(&env).map_err(|_| anyhow::anyhow!("Failed to parse the JSON object in the BIT_ALLOW_SCRIPTS environment variable"))?;
-            let obj = v.as_object().ok_or_else(|| anyhow::anyhow!("BIT_ALLOW_SCRIPTS must be a JSON object"))?;
+        let mut allow: BTreeMap<String, Value> = dr["allowScripts"]
+            .as_object()
+            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        if let Some(env) = std::env::var("BIT_ALLOW_SCRIPTS")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            let v: Value = serde_json::from_str(&env).map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to parse the JSON object in the BIT_ALLOW_SCRIPTS environment variable"
+                )
+            })?;
+            let obj = v
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("BIT_ALLOW_SCRIPTS must be a JSON object"))?;
             for (k, val) in obj {
                 allow.insert(k.clone(), val.clone());
             }
@@ -51,7 +63,12 @@ impl Policy {
         Ok(Policy {
             allow,
             all: dr["dangerouslyAllowAllScripts"] == true,
-            never: dr["neverBuiltDependencies"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect(),
+            never: dr["neverBuiltDependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
         })
     }
 
@@ -60,7 +77,10 @@ impl Policy {
         if self.never.contains(name) {
             return Verdict::Block;
         }
-        let entry = self.allow.get(&format!("{name}@{version}")).or_else(|| self.allow.get(name));
+        let entry = self
+            .allow
+            .get(&format!("{name}@{version}"))
+            .or_else(|| self.allow.get(name));
         match entry {
             Some(Value::Bool(true)) => Verdict::Run,
             Some(Value::Bool(false)) => Verdict::Block,
@@ -89,15 +109,31 @@ pub struct ScriptsReport {
 /// The lifecycle scripts a package runs, in order: its own, or npm's implicit `node-gyp rebuild` for a package with a
 /// `binding.gyp` and no `install`/`preinstall` script.
 pub fn lifecycle_scripts(pkg_dir: &Path) -> Vec<(String, String)> {
-    let Ok(src) = fs::read(pkg_dir.join("package.json")) else { return Vec::new() };
-    let Ok(pj) = serde_json::from_slice::<Value>(&src) else { return Vec::new() };
+    let Ok(src) = fs::read(pkg_dir.join("package.json")) else {
+        return Vec::new();
+    };
+    let Ok(pj) = serde_json::from_slice::<Value>(&src) else {
+        return Vec::new();
+    };
     let mut out: Vec<(String, String)> = LIFECYCLE
         .iter()
-        .filter_map(|ev| pj["scripts"][*ev].as_str().filter(|s| !s.trim().is_empty()).map(|s| (ev.to_string(), s.to_string())))
+        .filter_map(|ev| {
+            pj["scripts"][*ev]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| (ev.to_string(), s.to_string()))
+        })
         .collect();
-    let has_install = out.iter().any(|(ev, _)| ev == "install" || ev == "preinstall");
+    let has_install = out
+        .iter()
+        .any(|(ev, _)| ev == "install" || ev == "preinstall");
     if !has_install && pkg_dir.join("binding.gyp").is_file() {
-        out.insert(out.iter().position(|(ev, _)| ev == "postinstall").unwrap_or(out.len()), ("install".into(), "node-gyp rebuild".into()));
+        out.insert(
+            out.iter()
+                .position(|(ev, _)| ev == "postinstall")
+                .unwrap_or(out.len()),
+            ("install".into(), "node-gyp rebuild".into()),
+        );
     }
     out
 }
@@ -136,7 +172,9 @@ pub fn run(
         })
         .collect();
     for (n, dir, scripts) in found {
-        let Some((name, version)) = parse_node_id(n) else { continue };
+        let Some((name, version)) = parse_node_id(n) else {
+            continue;
+        };
         let label = format!("{name}@{version}");
         match policy.verdict(&name, &version) {
             Verdict::Run if dir.join(BUILT_MARKER).exists() => {}
@@ -163,12 +201,17 @@ pub fn run(
     }
     let ws_root = nm.parent().unwrap_or(nm);
     let node_gyp = node_gyp_bin(nm);
-    for (node, dir, scripts) in order.iter().flat_map(|n| by_node.get(n.as_str()).cloned().unwrap_or_default()) {
+    for (node, dir, scripts) in order
+        .iter()
+        .flat_map(|n| by_node.get(n.as_str()).cloned().unwrap_or_default())
+    {
         let (name, version) = parse_node_id(node).unwrap_or_default();
         // a package directory that is a link out of the workspace (the global virtual store) becomes the workspace's
         // own directory first: its scripts must never write where other workspaces read
-        private_dir(dir, nm).with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
-        own_copy(dir).with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
+        private_dir(dir, nm)
+            .with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
+        own_copy(dir)
+            .with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
         for (event, script) in scripts {
             run_script(dir, nm, ws_root, &name, &version, event, script, node_gyp.as_deref(), super::lifecycle::timeout())
                 .with_context(|| format!("{name}@{version}: its {event} script failed (`{script}`) - block it with allowScripts: {{\"{name}\": false}}"))?;
@@ -189,7 +232,12 @@ fn private_dir(dir: &Path, nm: &Path) -> Result<()> {
         return Ok(());
     }
     // reached through a linked parent (a global virtual store node): removing `dir` would remove the shared copy
-    if !is_link && dir.parent().and_then(|p| p.canonical().ok()).is_some_and(|p| !p.starts_with(&nm_real)) {
+    if !is_link
+        && dir
+            .parent()
+            .and_then(|p| p.canonical().ok())
+            .is_some_and(|p| !p.starts_with(&nm_real))
+    {
         anyhow::bail!("{} is in a shared store (through a linked parent), not this workspace's: its scripts can't run there", dir.display());
     }
     if !real.starts_with(&nm_real) || is_link {
@@ -229,10 +277,20 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
 }
 
 /// `nodes` ordered so a node's dependencies (among `building`) come first.
-fn dependency_order(nodes: &[String], edges: &BTreeMap<String, BTreeSet<String>>, building: &HashSet<&str>) -> Vec<String> {
+fn dependency_order(
+    nodes: &[String],
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    building: &HashSet<&str>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut state: HashMap<String, u8> = HashMap::new(); // 1 visiting, 2 done
-    fn visit(n: &str, edges: &BTreeMap<String, BTreeSet<String>>, building: &HashSet<&str>, state: &mut HashMap<String, u8>, out: &mut Vec<String>) {
+    fn visit(
+        n: &str,
+        edges: &BTreeMap<String, BTreeSet<String>>,
+        building: &HashSet<&str>,
+        state: &mut HashMap<String, u8>,
+        out: &mut Vec<String>,
+    ) {
         if state.get(n).is_some() {
             return; // done, or a cycle (built in discovery order)
         }
@@ -314,9 +372,12 @@ fn node_gyp_bin(nm: &Path) -> Option<PathBuf> {
     }
     let node = crate::platform::canonicalize(crate::platform::which("node")?).ok()?;
     let node_dir = node.parent()?;
-    let js = [node_dir.join("../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"), node_dir.join("node_modules/npm/node_modules/node-gyp/bin/node-gyp.js")]
-        .into_iter()
-        .find(|p| p.is_file())?;
+    let js = [
+        node_dir.join("../lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"),
+        node_dir.join("node_modules/npm/node_modules/node-gyp/bin/node-gyp.js"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())?;
     let js = crate::platform::canonicalize(js).ok()?;
     let bin_dir = crate::platform::bitx_dir().join("node-gyp-bin");
     // an absolute link: ~/.bitx may sit behind a symlinked directory (/var → /private/var), where a relative one breaks
@@ -331,7 +392,11 @@ fn node_gyp_bin(nm: &Path) -> Option<PathBuf> {
 /// `node-gyp-build`, prebuild-install…). The dependencies are its siblings in the virtual store's
 /// `.pnpm/<node>/node_modules/`.
 fn link_dependency_bins(dir: &Path, name: &str) {
-    let deps_dir = if name.starts_with('@') { dir.parent().and_then(Path::parent) } else { dir.parent() };
+    let deps_dir = if name.starts_with('@') {
+        dir.parent().and_then(Path::parent)
+    } else {
+        dir.parent()
+    };
     let Some(deps_dir) = deps_dir else { return };
     let bin_dir = dir.join("node_modules").join(".bin");
     let mut deps: Vec<(String, PathBuf)> = Vec::new();
@@ -346,20 +411,42 @@ fn link_dependency_bins(dir: &Path, name: &str) {
         }
     }
     for (dep, at) in deps.into_iter().filter(|(d, _)| d != name) {
-        let Ok(pj) = fs::read(at.join("package.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)) else { continue };
+        let Ok(pj) = fs::read(at.join("package.json"))
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
+        else {
+            continue;
+        };
         let bins: Vec<(String, String)> = match &pj["bin"] {
-            Value::String(s) => vec![(dep.rsplit('/').next().unwrap_or(&dep).to_string(), s.clone())],
-            Value::Object(m) => m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect(),
+            Value::String(s) => vec![(
+                dep.rsplit('/').next().unwrap_or(&dep).to_string(),
+                s.clone(),
+            )],
+            Value::Object(m) => m
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect(),
             _ => continue,
         };
         for (cmd, rel) in bins {
-            let _ = crate::platform::link_bin(&at.join(rel.trim_start_matches("./")), &bin_dir, &cmd);
+            let _ =
+                crate::platform::link_bin(&at.join(rel.trim_start_matches("./")), &bin_dir, &cmd);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, event: &str, script: &str, node_gyp: Option<&Path>, limit: std::time::Duration) -> Result<()> {
+fn run_script(
+    dir: &Path,
+    nm: &Path,
+    ws_root: &Path,
+    name: &str,
+    version: &str,
+    event: &str,
+    script: &str,
+    node_gyp: Option<&Path>,
+    limit: std::time::Duration,
+) -> Result<()> {
     link_dependency_bins(dir, name);
     // PATH: the package's own bins, the workspace's, and node-gyp's directory when one was found
     let mut path_dirs: Vec<PathBuf> = vec![dir.join("node_modules").join(".bin"), nm.join(".bin")];
@@ -367,13 +454,19 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
         path_dirs.push(g.to_path_buf());
     }
     let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(path_dirs.into_iter().chain(std::env::split_paths(&inherited)))?;
+    let path = std::env::join_paths(
+        path_dirs
+            .into_iter()
+            .chain(std::env::split_paths(&inherited)),
+    )?;
     let mut cmd = crate::platform::shell(script);
     // Bit's own credentials stay out of third-party scripts (npm and pnpm pass the whole environment; bitx keeps its
     // tokens to itself)
     for (k, _) in std::env::vars_os() {
         let key = k.to_string_lossy().to_uppercase();
-        if key.starts_with("BIT_") && (key.contains("TOKEN") || key.contains("PASSWORD") || key.contains("SECRET")) {
+        if key.starts_with("BIT_")
+            && (key.contains("TOKEN") || key.contains("PASSWORD") || key.contains("SECRET"))
+        {
             cmd.env_remove(&k);
         }
     }
@@ -390,9 +483,22 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
     // server) is stopped with everything it started, instead of holding the install forever (`limit`:
     // BITX_LIFECYCLE_TIMEOUT)
     cmd.stdin(std::process::Stdio::null());
-    let (status, _, stderr) = crate::package_script::output_within(&mut cmd, Some(limit)).with_context(|| format!("running {event} of {name}"))?;
-    let tail: String = String::from_utf8_lossy(&stderr).lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-    let tail = if tail.is_empty() { String::new() } else { format!(":\n{tail}") };
+    let (status, _, stderr) = crate::package_script::output_within(&mut cmd, Some(limit))
+        .with_context(|| format!("running {event} of {name}"))?;
+    let tail: String = String::from_utf8_lossy(&stderr)
+        .lines()
+        .rev()
+        .take(15)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(":\n{tail}")
+    };
     match status {
         Some(st) if st.success() => Ok(()),
         Some(st) => anyhow::bail!("exit {}{tail}", st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())),
@@ -402,7 +508,9 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
 
 /// The isolated layout's directory of a node: `node_modules/.pnpm/<node>/node_modules/<name>`.
 pub fn isolated_location(pnpm: &Path, node: &str) -> Vec<PathBuf> {
-    parse_node_id(node).map(|(name, _)| vec![pnpm.join(node_dir(node)).join("node_modules").join(name)]).unwrap_or_default()
+    parse_node_id(node)
+        .map(|(name, _)| vec![pnpm.join(node_dir(node)).join("node_modules").join(name)])
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -412,7 +520,10 @@ mod tests {
 
     #[test]
     fn policy_verdicts() {
-        let p = Policy::load(&json!({ "allowScripts": { "a": true, "b": false, "c": "warn", "d@2.0.0": true } })).unwrap();
+        let p = Policy::load(
+            &json!({ "allowScripts": { "a": true, "b": false, "c": "warn", "d@2.0.0": true } }),
+        )
+        .unwrap();
         assert_eq!(p.verdict("a", "1.0.0"), Verdict::Run);
         assert_eq!(p.verdict("b", "1.0.0"), Verdict::Block);
         assert_eq!(p.verdict("c", "1.0.0"), Verdict::Warn);
@@ -431,9 +542,19 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let pkg = base.join("pkg");
         fs::create_dir_all(&pkg).unwrap();
-        fs::write(pkg.join("package.json"), r#"{"name":"pkg","scripts":{"postinstall":"echo hi"}}"#).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","scripts":{"postinstall":"echo hi"}}"#,
+        )
+        .unwrap();
         fs::write(pkg.join("binding.gyp"), "{}").unwrap();
-        assert_eq!(lifecycle_scripts(&pkg), vec![("install".to_string(), "node-gyp rebuild".to_string()), ("postinstall".to_string(), "echo hi".to_string())]);
+        assert_eq!(
+            lifecycle_scripts(&pkg),
+            vec![
+                ("install".to_string(), "node-gyp rebuild".to_string()),
+                ("postinstall".to_string(), "echo hi".to_string())
+            ]
+        );
         // a hard link into a "store" becomes the package's own copy: rewriting it leaves the store as it was
         let store = base.join("store-file");
         fs::write(&store, "original").unwrap();
@@ -453,10 +574,28 @@ mod tests {
         fs::create_dir_all(&pkg).unwrap();
         // a grandchild holding the pipes too: the kill takes the whole group, and the run doesn't wait on it
         let started = std::time::Instant::now();
-        let e = run_script(&pkg, &base.join("node_modules"), &base, "hangs", "1.0.0", "postinstall", "sleep 60 & sleep 60", None, std::time::Duration::from_secs(1)).unwrap_err();
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        let e = run_script(
+            &pkg,
+            &base.join("node_modules"),
+            &base,
+            "hangs",
+            "1.0.0",
+            "postinstall",
+            "sleep 60 & sleep 60",
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
         let msg = format!("{e:#}");
-        assert!(msg.contains("hangs@1.0.0's postinstall script didn't finish within 1s"), "{msg}");
+        assert!(
+            msg.contains("hangs@1.0.0's postinstall script didn't finish within 1s"),
+            "{msg}"
+        );
         assert!(msg.contains("BITX_LIFECYCLE_TIMEOUT"), "{msg}");
         let _ = fs::remove_dir_all(&base);
     }

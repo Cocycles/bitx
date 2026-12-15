@@ -48,8 +48,14 @@ fn cat(h: &Helper, id: &str) -> Value {
 
 /// `npm.addFakeNpmPackage(name, version)`.
 fn fake_npm_package(h: &Helper, name: &str, version: &str) {
-    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}"}}"#));
-    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &format!(r#"{{"name": "{name}", "version": "{version}"}}"#),
+    );
+    h.write(
+        &format!("node_modules/{name}/index.js"),
+        "module.exports = {};",
+    );
 }
 
 /// workspace.jsonc without its comments.
@@ -150,7 +156,12 @@ fn show_deps(h: &Helper, id: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DR)).cloned())
+        .and_then(|f| {
+            f["json"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["id"] == DR))
+                .cloned()
+        })
         .unwrap_or_else(|| panic!("no {DR} config for {id}: {show}"))["data"]["dependencies"]
         .as_array()
         .cloned()
@@ -159,16 +170,26 @@ fn show_deps(h: &Helper, id: &str) -> Vec<Value> {
 
 /// The dependency-resolver extension of a Version object.
 fn cat_dr(comp: &Value) -> Value {
-    comp["extensions"].as_array().and_then(|a| a.iter().find(|e| e["name"] == DR)).cloned().unwrap_or_else(|| panic!("no {DR} extension: {comp}"))
+    comp["extensions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["name"] == DR))
+        .cloned()
+        .unwrap_or_else(|| panic!("no {DR} extension: {comp}"))
 }
 
 fn package_of(deps: &[Value], package_name: &str) -> Value {
-    deps.iter().find(|d| d["packageName"] == package_name || d["id"] == package_name).cloned().unwrap_or(Value::Null)
+    deps.iter()
+        .find(|d| d["packageName"] == package_name || d["id"] == package_name)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// The package.json of the component's build (legacy: its capsule's).
 fn built_package_json(h: &Helper, name: &str) -> Value {
-    serde_json::from_str(&fs::read_to_string(h.path(&format!("build/{name}/package.json"))).unwrap()).unwrap()
+    serde_json::from_str(
+        &fs::read_to_string(h.path(&format!("build/{name}/package.json"))).unwrap(),
+    )
+    .unwrap()
 }
 
 // ---------------------------------------------------------------- a regular dependency and a peer dependency
@@ -191,7 +212,10 @@ fn required_peer() -> (Helper, Value) {
 fn required_peer_saved_in_the_model() {
     let (_h, comp) = required_peer();
     assert!(comp.get("peerPackageDependencies").is_some(), "{comp}");
-    assert_eq!(comp["peerPackageDependencies"]["chai"], ">= 2.1.2 < 5", "{comp}");
+    assert_eq!(
+        comp["peerPackageDependencies"]["chai"], ">= 2.1.2 < 5",
+        "{comp}"
+    );
 }
 
 /// … › should not save the peer-dependency as a package-dependency nor as a dev-package-dependency.
@@ -199,7 +223,10 @@ fn required_peer_saved_in_the_model() {
 fn required_peer_not_a_package_nor_dev_package() {
     let (_h, comp) = required_peer();
     assert!(comp["packageDependencies"].get("chai").is_none(), "{comp}");
-    assert!(comp["devPackageDependencies"].get("chai").is_none(), "{comp}");
+    assert!(
+        comp["devPackageDependencies"].get("chai").is_none(),
+        "{comp}"
+    );
 }
 
 /// … › bit show should display the peer dependencies.
@@ -241,7 +268,10 @@ fn required_peer_imported_is_not_modified() {
         "workspaceIssues",
         "pendingUpdateDependents",
     ] {
-        assert!(s[k].as_array().map_or(true, Vec::is_empty), "status.{k} should be empty: {s}");
+        assert!(
+            s[k].as_array().map_or(true, Vec::is_empty),
+            "status.{k} should be empty: {s}"
+        );
     }
 }
 
@@ -258,7 +288,10 @@ fn unrequired_peer_not_saved() {
     h.bit("tag bar/foo");
     let comp = cat(&h, "bar/foo@latest");
     assert!(comp.get("peerPackageDependencies").is_some(), "{comp}");
-    assert!(comp["peerPackageDependencies"].get("chai").is_none(), "{comp}");
+    assert!(
+        comp["peerPackageDependencies"].get("chai").is_none(),
+        "{comp}"
+    );
 }
 
 // ---------------------------------------------------------------- a component is a peer dependency
@@ -269,10 +302,19 @@ fn component_peer_via_policy() -> (Helper, Run) {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 2);
     let c1 = h.read("comp1/index.js");
-    h.write("comp1/index.js", &format!("{c1}const isOdd = require(\"is-odd\");"));
+    h.write(
+        "comp1/index.js",
+        &format!("{c1}const isOdd = require(\"is-odd\");"),
+    );
     let env = "custom-env/env1";
-    h.write(&format!("{env}/env1.bit-env.ts"), "export class Env1 {}\nexport default new Env1();\n");
-    h.write(&format!("{env}/index.ts"), "export { Env1 } from './env1.bit-env';\n");
+    h.write(
+        &format!("{env}/env1.bit-env.ts"),
+        "export class Env1 {}\nexport default new Env1();\n",
+    );
+    h.write(
+        &format!("{env}/index.ts"),
+        "export { Env1 } from './env1.bit-env';\n",
+    );
     h.write(
         &format!("{env}/env.jsonc"),
         &serde_json::to_string_pretty(&json!({"policy": {"peers": [{"name": "is-odd", "version": "1.0.0", "supportedRange": "*", "hidden": true}]}}))
@@ -281,7 +323,10 @@ fn component_peer_via_policy() -> (Helper, Run) {
     h.bit(&format!("add {env} -i {env}"));
     add_to_variant(&h, "comp1", &format!("{R}/{env}"), json!({}));
     add_to_variant(&h, "custom-env", "teambit.envs/env", json!({}));
-    add_policy(&h, json!({"peerDependencies": {format!("@{R}/comp2"): "*"}}));
+    add_policy(
+        &h,
+        json!({"peerDependencies": {format!("@{R}/comp2"): "*"}}),
+    );
     add_to_dr(&h, "rootComponents", json!(true));
     h.bit("install");
     let build = h.run("build --dir build");
@@ -311,7 +356,11 @@ fn component_peer_via_policy_in_package_json() {
     let (h, build) = component_peer_via_policy();
     assert!(build.ok, "bit build failed:\n{}", build.out);
     let pkg = built_package_json(&h, "comp1");
-    assert_eq!(pkg["peerDependencies"], json!({format!("@{R}/comp2"): "*"}), "{pkg}");
+    assert_eq!(
+        pkg["peerDependencies"],
+        json!({format!("@{R}/comp2"): "*"}),
+        "{pkg}"
+    );
 }
 
 /// … › installs a hidden peer in the workspace but excludes it from the capsule manifest.
@@ -320,7 +369,10 @@ fn component_peer_via_policy_in_package_json() {
 fn component_peer_via_policy_hidden_peer() {
     let (h, build) = component_peer_via_policy();
     assert!(build.ok, "bit build failed:\n{}", build.out);
-    assert!(h.path("node_modules/is-odd/package.json").is_file(), "is-odd is not installed in the workspace");
+    assert!(
+        h.path("node_modules/is-odd/package.json").is_file(),
+        "is-odd is not installed in the workspace"
+    );
     let pkg = built_package_json(&h, "comp1");
     assert!(pkg["peerDependencies"].get("is-odd").is_none(), "{pkg}");
 }
@@ -344,8 +396,18 @@ fn plus_peer_in_the_model() {
     let deps = show_deps(&h, &format!("{R}/comp1"));
     let peer = package_of(&deps, &format!("@{R}/comp2"));
     // legacy `peerDependencies[0]`: id starts with '<scope>/comp2', versionRange starts with '+'
-    assert!(peer["id"].as_str().is_some_and(|s| s.starts_with(&format!("{R}/comp2"))), "{peer}");
-    assert!(peer["versionRange"].as_str().is_some_and(|s| s.starts_with('+')), "{peer}");
+    assert!(
+        peer["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(&format!("{R}/comp2"))),
+        "{peer}"
+    );
+    assert!(
+        peer["versionRange"]
+            .as_str()
+            .is_some_and(|s| s.starts_with('+')),
+        "{peer}"
+    );
     let first = &deps[0];
     assert_eq!(first["packageName"], format!("@{R}/comp2"), "{deps:?}");
     assert_eq!(first["lifecycle"], "peer", "{first}");
@@ -369,7 +431,14 @@ fn plus_peer_in_the_scope_data() {
 fn plus_peer_in_package_json() {
     let (h, build) = plus_peer_snapped();
     assert!(build.ok, "bit build failed:\n{}", build.out);
-    let comp2_head = cat(&h, &format!("{R}/comp2"))["head"].as_str().unwrap().to_string();
+    let comp2_head = cat(&h, &format!("{R}/comp2"))["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let pkg = built_package_json(&h, "comp1");
-    assert_eq!(pkg["peerDependencies"], json!({format!("@{R}/comp2"): format!("0.0.0-{comp2_head}")}), "{pkg}");
+    assert_eq!(
+        pkg["peerDependencies"],
+        json!({format!("@{R}/comp2"): format!("0.0.0-{comp2_head}")}),
+        "{pkg}"
+    );
 }

@@ -32,7 +32,12 @@ fn local_lane(h: &Helper, lane: &str) -> Option<Value> {
 }
 
 fn head_on_lane(lane: &Value, name: &str) -> String {
-    lane["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on the lane: {lane}"))["head"]
+    lane["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on the lane: {lane}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -57,7 +62,10 @@ fn cloned_through_git() -> (Helper, Helper, String) {
         copy_dir(&h.path(c), &w.path(c));
     }
     fs::copy(h.path(".bitmap"), w.path(".bitmap")).unwrap();
-    assert!(local_lane(&w, "dev").is_none(), "the clone's fresh scope has no lane dev yet");
+    assert!(
+        local_lane(&w, "dev").is_none(),
+        "the clone's fresh scope has no lane dev yet"
+    );
     (h, w, lane_head)
 }
 
@@ -78,10 +86,20 @@ fn lane_show_and_list_fetch_the_missing_current_lane() {
     let (_h, w, lane_head) = cloned_through_git();
     let show = w.json("lane show");
     assert_eq!(show["id"]["name"], "dev", "{show}");
-    assert!(show["components"].to_string().contains(&lane_head), "{show}");
+    assert!(
+        show["components"].to_string().contains(&lane_head),
+        "{show}"
+    );
     let list = w.json("lane list");
     assert_eq!(list["currentLane"], "dev", "{list}");
-    assert!(list["lanes"].as_array().unwrap().iter().any(|l| l["name"] == "dev"), "{list}");
+    assert!(
+        list["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "dev"),
+        "{list}"
+    );
 }
 
 /// `status` on the fetched lane: comp1 is at its lane snap, not modified, not pending import.
@@ -89,8 +107,15 @@ fn lane_show_and_list_fetch_the_missing_current_lane() {
 fn status_fetches_the_missing_current_lane() {
     let (_h, w, _) = cloned_through_git();
     let s = w.status();
-    assert!(local_lane(&w, "dev").is_some(), "lane dev fetched by status");
-    assert_eq!(s["modifiedComponents"].as_array().map_or(0, Vec::len), 0, "{s}");
+    assert!(
+        local_lane(&w, "dev").is_some(),
+        "lane dev fetched by status"
+    );
+    assert_eq!(
+        s["modifiedComponents"].as_array().map_or(0, Vec::len),
+        0,
+        "{s}"
+    );
     assert_eq!(s["newComponents"].as_array().map_or(0, Vec::len), 0, "{s}");
 }
 
@@ -102,7 +127,11 @@ fn snap_on_the_missing_current_lane_snaps_on_the_lane() {
     let (_h, w, lane_head) = cloned_through_git();
     w.write("comp1/index.js", "module.exports = () => 'comp1 v3';");
     let out = w.fails("snap");
-    assert!(out.contains("your workspace has outdated objects") && out.contains("remote-scope/comp2@0.0.1"), "{out}");
+    assert!(
+        out.contains("your workspace has outdated objects")
+            && out.contains("remote-scope/comp2@0.0.1"),
+        "{out}"
+    );
     w.bit("import");
     w.bit("snap");
     let lane = local_lane(&w, "dev").expect("lane dev");
@@ -124,7 +153,9 @@ fn checkout_head_on_the_missing_current_lane() {
 #[test]
 fn an_exported_lane_the_remote_lacks_fails_the_command() {
     let (_h, w, _) = cloned_through_git();
-    let bm = w.read(".bitmap").replace("\"name\": \"dev\"", "\"name\": \"nope\"");
+    let bm = w
+        .read(".bitmap")
+        .replace("\"name\": \"dev\"", "\"name\": \"nope\"");
     w.write(".bitmap", &bm);
     let out = w.fails("status");
     assert!(out.contains("remote-scope/nope"), "{out}");
@@ -134,7 +165,10 @@ fn an_exported_lane_the_remote_lacks_fails_the_command() {
 #[test]
 fn a_lane_never_exported_goes_on() {
     let (_h, w, _) = cloned_through_git();
-    let bm = w.read(".bitmap").replace("\"name\": \"dev\"", "\"name\": \"local-only\"").replace("\"exported\": true", "\"exported\": false");
+    let bm = w
+        .read(".bitmap")
+        .replace("\"name\": \"dev\"", "\"name\": \"local-only\"")
+        .replace("\"exported\": true", "\"exported\": false");
     w.write(".bitmap", &bm);
     w.bit("status");
     assert!(local_lane(&w, "local-only").is_none());

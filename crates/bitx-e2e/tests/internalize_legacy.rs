@@ -25,12 +25,23 @@ fn populate(h: &Helper, n: usize) {
 
 fn fragment(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or(Value::Null)
+    show.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == title)
+        .map(|f| f["json"].clone())
+        .unwrap_or(Value::Null)
 }
 
 /// `showAspectConfig(id, aspect)` (Null when the component doesn't have it).
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
-    fragment(h, id, "configuration").as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or(Value::Null)
+    fragment(h, id, "configuration")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 fn is_internal(h: &Helper, id: &str) -> Value {
@@ -38,7 +49,12 @@ fn is_internal(h: &Helper, id: &str) -> Value {
 }
 
 fn internal_list(h: &Helper) -> Vec<String> {
-    h.json("internalize --list").as_array().into_iter().flatten().filter_map(|v| v.as_str().or(v["id"].as_str()).map(str::to_string)).collect()
+    h.json("internalize --list")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().or(v["id"].as_str()).map(str::to_string))
+        .collect()
 }
 
 /// internalize a tagged component: comp1..comp3 tagged, comp2 internalized.
@@ -54,7 +70,10 @@ fn internalized() -> Helper {
 #[test]
 fn show_has_the_internal_config() {
     let h = internalized();
-    assert_eq!(aspect_config(&h, "comp2", INTERNALIZE)["config"]["internal"], true);
+    assert_eq!(
+        aspect_config(&h, "comp2", INTERNALIZE)["config"]["internal"],
+        true
+    );
 }
 
 /// … › the "internal" show-fragment should report isInternal true.
@@ -68,9 +87,15 @@ fn the_internal_fragment_is_true() {
 #[test]
 fn internalizing_modifies_the_component() {
     let h = internalized();
-    let modified = h.status()["modifiedComponents"].as_array().cloned().unwrap_or_default();
+    let modified = h.status()["modifiedComponents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(modified.len(), 1, "{modified:?}");
-    assert!(modified[0].as_str().unwrap_or("").contains("comp2"), "{modified:?}");
+    assert!(
+        modified[0].as_str().unwrap_or("").contains("comp2"),
+        "{modified:?}"
+    );
 }
 
 /// … › bit internalize --list should include only the internal component.
@@ -101,14 +126,21 @@ fn internalized_and_tagged() -> Helper {
 #[test]
 fn after_tag_it_is_not_modified() {
     let h = internalized_and_tagged();
-    assert_eq!(h.status()["modifiedComponents"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        h.status()["modifiedComponents"].as_array().map(Vec::len),
+        Some(0)
+    );
 }
 
 /// … › tagging the component › .bitmap should not contain the config.
 #[test]
 fn after_tag_the_bitmap_has_no_config() {
     let h = internalized_and_tagged();
-    assert!(h.bitmap()["comp2"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp2"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// … › tagging the component › bit show should still show the component as internal.
@@ -159,7 +191,11 @@ fn checkout_reset_removes_the_internalize_config() {
     populate(&h, 1);
     h.bit("tag");
     h.bit("internalize comp1");
-    assert_eq!(aspect_config(&h, "comp1", INTERNALIZE)["config"]["internal"], true, "intermediate");
+    assert_eq!(
+        aspect_config(&h, "comp1", INTERNALIZE)["config"]["internal"],
+        true,
+        "intermediate"
+    );
     h.bit("checkout reset comp1");
     assert!(aspect_config(&h, "comp1", INTERNALIZE).is_null());
 }

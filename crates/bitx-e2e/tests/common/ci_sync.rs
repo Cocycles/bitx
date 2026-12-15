@@ -29,7 +29,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const R: &str = "sync-remote";
 
 /// env keys that would flip a run out of the PR-less path these suites assert on
-pub const GIT_HOST_ENV_KEYS: [&str; 4] = ["GITHUB_TOKEN", "BIT_GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_HEAD_REF"];
+pub const GIT_HOST_ENV_KEYS: [&str; 4] = [
+    "GITHUB_TOKEN",
+    "BIT_GITHUB_TOKEN",
+    "GITHUB_REPOSITORY",
+    "GITHUB_HEAD_REF",
+];
 
 /// Asserting on this warning proves a run really took the PR-less path.
 pub const NO_GIT_HOST_WARNING: &str = "no git host provider is configured";
@@ -65,7 +70,11 @@ pub fn prepare_case(h: &Helper) {
     let shim = bin_dir.join("bit");
     if !shim.exists() {
         fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(&shim, format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", shell_path(&bin()))).unwrap();
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", shell_path(&bin())),
+        )
+        .unwrap();
         make_executable(&shim);
     }
     let gitconfig = home(h).join(".gitconfig");
@@ -86,23 +95,65 @@ fn command(h: &Helper, program: &str, dir: &Path, extra: &[(&str, &str)]) -> Com
     prepare_case(h);
     let mut c = Command::new(program);
     let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(std::iter::once(h.root.join("bin")).chain(std::env::split_paths(&inherited))).unwrap();
-    c.current_dir(dir).env("HOME", home(h)).env("USERPROFILE", home(h)).env("LOCALAPPDATA", home(h).join("AppData").join("Local")).env("CI", "1").env("PATH", path).env("GIT_TERMINAL_PROMPT", "0").env("MSYS2_ARG_CONV_EXCL", "*").env("MSYS_NO_PATHCONV", "1").env_remove("BITX_DEBUG");
+    let path = std::env::join_paths(
+        std::iter::once(h.root.join("bin")).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    c.current_dir(dir)
+        .env("HOME", home(h))
+        .env("USERPROFILE", home(h))
+        .env("LOCALAPPDATA", home(h).join("AppData").join("Local"))
+        .env("CI", "1")
+        .env("PATH", path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("MSYS2_ARG_CONV_EXCL", "*")
+        .env("MSYS_NO_PATHCONV", "1")
+        .env_remove("BITX_DEBUG");
     for k in GIT_HOST_ENV_KEYS {
         c.env_remove(k);
     }
     // the host's own GitHub Actions context must not leak in (a run that needs it passes it in `extra`)
-    for k in ["GITHUB_SERVER_URL", "GITHUB_API_URL", "GITHUB_ACTIONS", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_BASE_REF", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH"] {
+    for k in [
+        "GITHUB_SERVER_URL",
+        "GITHUB_API_URL",
+        "GITHUB_ACTIONS",
+        "GITHUB_REF",
+        "GITHUB_REF_NAME",
+        "GITHUB_BASE_REF",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_EVENT_PATH",
+    ] {
         c.env_remove(k);
     }
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
         c.env_remove(k);
     }
     // (the suite's machine's npm config and proxies stay out: see common/mod.rs isolate_npm_config)
     for (k, _) in std::env::vars_os() {
         let k = k.to_string_lossy().to_string();
         let l = k.to_lowercase();
-        if l.starts_with("npm_config_") || l.starts_with("pnpm_config_") || ["https_proxy", "http_proxy", "proxy", "all_proxy", "no_proxy", "node_extra_ca_certs", "xdg_config_home", "prefix"].contains(&l.as_str()) {
+        if l.starts_with("npm_config_")
+            || l.starts_with("pnpm_config_")
+            || [
+                "https_proxy",
+                "http_proxy",
+                "proxy",
+                "all_proxy",
+                "no_proxy",
+                "node_extra_ca_certs",
+                "xdg_config_home",
+                "prefix",
+            ]
+            .contains(&l.as_str())
+        {
             c.env_remove(&k);
         }
     }
@@ -115,14 +166,29 @@ fn command(h: &Helper, program: &str, dir: &Path, extra: &[(&str, &str)]) -> Com
 
 /// A shell line in `dir`, whatever its exit code (legacy's `execa.sync(..., { shell: true, reject: false })`).
 pub fn sh_try(h: &Helper, dir: &Path, line: &str, env: &[(&str, &str)]) -> Res {
-    let out = command(h, &sh_program().to_string_lossy(), dir, env).arg("-c").arg(line).output().unwrap();
-    let output = strip_ansi(&format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
-    Res { output, exit_code: out.status.code().unwrap_or(-1) }
+    let out = command(h, &sh_program().to_string_lossy(), dir, env)
+        .arg("-c")
+        .arg(line)
+        .output()
+        .unwrap();
+    let output = strip_ansi(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ));
+    Res {
+        output,
+        exit_code: out.status.code().unwrap_or(-1),
+    }
 }
 
 /// legacy's `runCmd(line, cwd)`: a shell line that must succeed; its stdout.
 pub fn sh_in(h: &Helper, dir: &Path, line: &str) -> String {
-    let out = command(h, &sh_program().to_string_lossy(), dir, &[]).arg("-c").arg(line).output().unwrap();
+    let out = command(h, &sh_program().to_string_lossy(), dir, &[])
+        .arg("-c")
+        .arg(line)
+        .output()
+        .unwrap();
     let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
     assert!(
         out.status.success(),
@@ -146,7 +212,9 @@ pub fn settle() {
 
 /// legacy's `fs.createNewDirectory()`: a new empty directory in the case.
 pub fn new_directory(h: &Helper) -> PathBuf {
-    let d = h.root.join(format!("dir-{}", NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+    let d = h
+        .root
+        .join(format!("dir-{}", NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir_all(&d).unwrap();
     d
 }
@@ -158,14 +226,23 @@ pub fn clone_workspace(h: &Helper) -> Helper {
     let other = h.another_workspace(&name, R);
     settle();
     fs::remove_dir_all(&other.ws).unwrap();
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&other.ws).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(&h.ws)
+        .arg(&other.ws)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {} {}", h.ws.display(), other.ws.display());
     other
 }
 
 /// The scope.json of the workspace at `dir` (`.bit/` or `.git/bit/`).
 pub fn scope_json_path(dir: &Path) -> PathBuf {
-    for p in [dir.join(".bit").join("scope.json"), dir.join(".git").join("bit").join("scope.json")] {
+    for p in [
+        dir.join(".bit").join("scope.json"),
+        dir.join(".git").join("bit").join("scope.json"),
+    ] {
         if p.is_file() {
             return p;
         }
@@ -283,7 +360,11 @@ pub fn workspace_jsonc_add_key_val(dir: &Path, key: &str, val: &Value) {
             i += 1;
         }
     };
-    let entry = format!("\n  {}: {},", serde_json::to_string(key).unwrap(), serde_json::to_string(val).unwrap());
+    let entry = format!(
+        "\n  {}: {},",
+        serde_json::to_string(key).unwrap(),
+        serde_json::to_string(val).unwrap()
+    );
     let updated = format!("{}{}{}", &text[..=open], entry, &text[open + 1..]);
     fs::write(&p, updated).unwrap();
 }
@@ -292,19 +373,24 @@ pub fn workspace_jsonc_add_key_val(dir: &Path, key: &str, val: &Value) {
 pub fn list_lanes_parsed(h: &Helper, dir: &Path) -> Value {
     let out = sh_in(h, dir, "bit lane list --json");
     let start = out.find(['[', '{']).unwrap_or(0);
-    serde_json::from_str(&out[start..]).unwrap_or_else(|e| panic!("bit lane list --json: {e}\n{out}"))
+    serde_json::from_str(&out[start..])
+        .unwrap_or_else(|e| panic!("bit lane list --json: {e}\n{out}"))
 }
 
 /// `bit lane list --remote R --json`, parsed (legacy's `listRemoteLanesParsed`).
 pub fn list_remote_lanes_parsed(h: &Helper) -> Value {
     let out = sh(h, &format!("bit lane list --remote {R} --json"));
     let start = out.find(['[', '{']).unwrap_or(0);
-    serde_json::from_str(&out[start..]).unwrap_or_else(|e| panic!("bit lane list --remote --json: {e}\n{out}"))
+    serde_json::from_str(&out[start..])
+        .unwrap_or_else(|e| panic!("bit lane list --remote --json: {e}\n{out}"))
 }
 
 /// legacy's `removeRemoteLane(lane, options)`: `bit lane remove R/<lane> <options> --remote --silent`.
 pub fn remove_remote_lane(h: &Helper, lane: &str, options: &str) -> String {
-    sh(h, &format!("bit lane remove {R}/{lane} {options} --remote --silent"))
+    sh(
+        h,
+        &format!("bit lane remove {R}/{lane} {options} --remote --silent"),
+    )
 }
 
 /// One case of the ci-sync suites (legacy's `syncE2eHelpers`): its first workspace (`h`), the default branch the
@@ -321,7 +407,11 @@ impl SyncCase {
     pub fn bare_case() -> Self {
         let h = Helper::with_remote(R);
         prepare_case(&h);
-        SyncCase { h, default_branch: String::new(), bare_repo_path: PathBuf::new() }
+        SyncCase {
+            h,
+            default_branch: String::new(),
+            bare_repo_path: PathBuf::new(),
+        }
     }
 
     /// legacy's `setupSyncWorkspace(sync)`: the workspace with the remote scope, a git repository with a bare
@@ -345,7 +435,10 @@ impl SyncCase {
         sh(&self.h, "git init");
         sh(&self.h, "git config --local user.name \"Test User\"");
         sh(&self.h, "git config --local user.email test@example.com");
-        sh(&self.h, &format!("git remote add origin {}", shell_path(&bare)));
+        sh(
+            &self.h,
+            &format!("git remote add origin {}", shell_path(&bare)),
+        );
         bare
     }
 
@@ -386,13 +479,27 @@ impl SyncCase {
 
     /// A "developer on bit.cloud": a workspace clone that creates `lane` (`bit lane create <lane> <lane_args>`), snaps
     /// `files` onto it and exports. Returns the clone (the handle `lane_side_edit` / `lane_tip_file` take).
-    pub fn create_lane_with_snap(&self, lane: &str, files: &[(&str, &str)], message: &str, lane_args: &str) -> Helper {
+    pub fn create_lane_with_snap(
+        &self,
+        lane: &str,
+        files: &[(&str, &str)],
+        message: &str,
+        lane_args: &str,
+    ) -> Helper {
         let dev = self.clone_workspace();
-        sh_in(&self.h, &dev.ws, format!("bit lane create {lane} {lane_args}").trim());
+        sh_in(
+            &self.h,
+            &dev.ws,
+            format!("bit lane create {lane} {lane_args}").trim(),
+        );
         for (p, content) in files {
             dev.write(p, content);
         }
-        sh_in(&self.h, &dev.ws, &format!("bit snap --message \"{message}\""));
+        sh_in(
+            &self.h,
+            &dev.ws,
+            &format!("bit snap --message \"{message}\""),
+        );
         sh_in(&self.h, &dev.ws, "bit export");
         dev
     }
@@ -417,11 +524,18 @@ impl SyncCase {
     /// A sync run that is fixture setup rather than an assertion target: it must succeed.
     pub fn seed_sync(&self, args: &str) {
         let res = self.sync_run(args);
-        assert!(res.exit_code == 0, "setup run \"bit ci sync {args}\" failed:\n{}", res.output);
+        assert!(
+            res.exit_code == 0,
+            "setup run \"bit ci sync {args}\" failed:\n{}",
+            res.output
+        );
     }
 
     pub fn remote_branch_exists(&self, branch: &str) -> bool {
-        !self.sh(&format!("git ls-remote --heads origin {branch}")).trim().is_empty()
+        !self
+            .sh(&format!("git ls-remote --heads origin {branch}"))
+            .trim()
+            .is_empty()
     }
 
     pub fn remote_refs(&self) -> String {
@@ -429,7 +543,9 @@ impl SyncCase {
     }
 
     pub fn branch_tip_sha(&self, branch: &str) -> String {
-        self.sh(&format!("git rev-parse origin/{branch}")).trim().to_string()
+        self.sh(&format!("git rev-parse origin/{branch}"))
+            .trim()
+            .to_string()
     }
 
     pub fn branch_tip_message(&self, branch: &str) -> String {
@@ -440,7 +556,10 @@ impl SyncCase {
     pub fn lane_head_trailer(&self, branch: &str) -> Option<String> {
         self.branch_tip_message(branch)
             .lines()
-            .find_map(|l| l.strip_prefix("Bit-Lane-Head:").map(|v| v.trim().split_whitespace().next().unwrap_or("").to_string()))
+            .find_map(|l| {
+                l.strip_prefix("Bit-Lane-Head:")
+                    .map(|v| v.trim().split_whitespace().next().unwrap_or("").to_string())
+            })
             .filter(|v| !v.is_empty())
     }
 
@@ -463,7 +582,11 @@ impl SyncCase {
     /// when the remote has no such lane.
     pub fn remote_lane_fingerprint(&self, lane_name: &str) -> String {
         let parsed = list_remote_lanes_parsed(&self.h);
-        let lanes = parsed.get("lanes").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+        let lanes = parsed
+            .get("lanes")
+            .and_then(|l| l.as_array())
+            .cloned()
+            .unwrap_or_default();
         lanes
             .iter()
             .find(|l| l["id"]["name"].as_str().or(l["name"].as_str()) == Some(lane_name))
@@ -485,13 +608,24 @@ impl SyncCase {
         sh_in(&self.h, &dev.ws, "bit lane fetch");
         sh_in(&self.h, &dev.ws, "bit checkout head -x");
         dev.write(file, content);
-        sh_in(&self.h, &dev.ws, &format!("bit snap --message \"{message}\""));
+        sh_in(
+            &self.h,
+            &dev.ws,
+            &format!("bit snap --message \"{message}\""),
+        );
         sh_in(&self.h, &dev.ws, "bit export");
     }
 
     /// Commit onto the branch and push, then return the checkout to the default branch (where a fresh CI clone would
     /// start). Returns the pushed sha.
-    pub fn branch_side_commit(&self, branch: &str, default_branch: &str, file: &str, content: &str, message: &str) -> String {
+    pub fn branch_side_commit(
+        &self,
+        branch: &str,
+        default_branch: &str,
+        file: &str,
+        content: &str,
+        message: &str,
+    ) -> String {
         self.git_fetch();
         self.sh(&format!("git checkout -f -B {branch} origin/{branch}"));
         self.h.write(file, content);
@@ -515,7 +649,11 @@ impl SyncCase {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            assert!(!dir.exists(), "could not remove the local scope at {}", dir.display());
+            assert!(
+                !dir.exists(),
+                "could not remove the local scope at {}",
+                dir.display()
+            );
         }
         self.sh("bit init");
         add_remote_scope(&self.h, &self.h.ws);
@@ -523,9 +661,26 @@ impl SyncCase {
 
     /// How many objects the local scope holds (the measurable form of "cold").
     pub fn scope_object_count(&self) -> usize {
-        let root = [self.h.ws.join(".bit").join("objects"), self.h.ws.join(".git").join("bit").join("objects")].into_iter().find(|d| d.exists());
+        let root = [
+            self.h.ws.join(".bit").join("objects"),
+            self.h.ws.join(".git").join("bit").join("objects"),
+        ]
+        .into_iter()
+        .find(|d| d.exists());
         fn walk(d: &Path) -> usize {
-            fs::read_dir(d).map(|it| it.flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { 1 }).sum()).unwrap_or(0)
+            fs::read_dir(d)
+                .map(|it| {
+                    it.flatten()
+                        .map(|e| {
+                            if e.path().is_dir() {
+                                walk(&e.path())
+                            } else {
+                                1
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
         }
         root.map(|r| walk(&r)).unwrap_or(0)
     }
@@ -545,13 +700,20 @@ pub struct PrePushHook<'a> {
 
 pub fn arm_pre_push_hook<'a>(h: &'a Helper, script: &str) -> PrePushHook<'a> {
     let prior = sh_try(h, &h.ws, "git config --local --get core.hooksPath", &[]);
-    let prior_hooks_path = if prior.exit_code == 0 { Some(prior.output.trim().to_string()).filter(|s| !s.is_empty()) } else { None };
+    let prior_hooks_path = if prior.exit_code == 0 {
+        Some(prior.output.trim().to_string()).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     sh(h, "git config core.hooksPath .git/hooks");
     let hook = h.ws.join(".git").join("hooks").join("pre-push");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, format!("#!/bin/sh\n{script}\nexit 0\n")).unwrap();
     make_executable(&hook);
-    PrePushHook { h, prior_hooks_path }
+    PrePushHook {
+        h,
+        prior_hooks_path,
+    }
 }
 
 impl Drop for PrePushHook<'_> {

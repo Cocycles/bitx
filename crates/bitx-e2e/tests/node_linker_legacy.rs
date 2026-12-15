@@ -62,7 +62,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn install_with_linker(linker: &str) -> Helper {
@@ -77,7 +80,12 @@ fn install_with_linker(linker: &str) -> Helper {
 fn hoisted_creates_a_hoisted_node_modules() {
     let h = install_with_linker("hoisted");
     let dep = h.path("node_modules/is-positive");
-    assert_eq!(fs::canonicalize(&dep).unwrap(), fs::canonicalize(&h.ws).unwrap().join("node_modules/is-positive"));
+    assert_eq!(
+        fs::canonicalize(&dep).unwrap(),
+        fs::canonicalize(&h.ws)
+            .unwrap()
+            .join("node_modules/is-positive")
+    );
     assert!(!fs::symlink_metadata(&dep).unwrap().file_type().is_symlink());
 }
 
@@ -86,6 +94,13 @@ fn hoisted_creates_a_hoisted_node_modules() {
 fn isolated_symlinks_into_the_virtual_store() {
     let h = install_with_linker("isolated");
     let real = fs::canonicalize(h.path("node_modules/is-positive")).unwrap();
-    let segs: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    assert!(segs.iter().any(|s| s == ".pnpm" || s == "links"), "not in a virtual store: {}", real.display());
+    let segs: Vec<String> = real
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        segs.iter().any(|s| s == ".pnpm" || s == "links"),
+        "not in a virtual store: {}",
+        real.display()
+    );
 }

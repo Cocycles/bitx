@@ -17,20 +17,58 @@ const R: &str = "remote-scope";
 
 fn legacy_bit() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("BITX_LEGACY_BIT")?);
-    dir.join("node_modules/@teambit/bit").is_dir().then_some(dir)
+    dir.join("node_modules/@teambit/bit")
+        .is_dir()
+        .then_some(dir)
 }
 
 fn bitx(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).output().unwrap();
-    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .envs(toolchain_env())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+    )
 }
 
 fn legacy(h: &Helper, legacy: &Path, dir: &Path, args: &[&str]) -> Value {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_from_scope.js");
-    let out = Command::new("node").arg(script).args(args).current_dir(dir).env("BITX_LEGACY_BIT", legacy).env("HOME", h.root.join("home")).env("CI", "1").output().unwrap();
+    let out = Command::new("node")
+        .arg(script)
+        .args(args)
+        .current_dir(dir)
+        .env("BITX_LEGACY_BIT", legacy)
+        .env("HOME", h.root.join("home"))
+        .env("CI", "1")
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(out.status.success(), "legacy: {text}{}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("LEGACY-RESULT ")).unwrap()).unwrap()
+    assert!(
+        out.status.success(),
+        "legacy: {text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(
+        text.lines()
+            .find_map(|l| l.strip_prefix("LEGACY-RESULT "))
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 fn json_of(h: &Helper, dir: &Path, args: &[&str]) -> Value {
@@ -54,9 +92,25 @@ fn bare(h: &Helper, name: &str) -> PathBuf {
 fn version(h: &Helper, dir: &Path, id: &str, version: &str) -> (Value, Value) {
     let d = dir.display().to_string();
     let comp = json_of(h, dir, &["cat-component", id, "--scope", &d]);
-    let hash = if version == "head" { comp["head"].as_str().unwrap().to_string() } else { comp["versions"][version].as_str().map(String::from).unwrap_or_else(|| version.to_string()) };
+    let hash = if version == "head" {
+        comp["head"].as_str().unwrap().to_string()
+    } else {
+        comp["versions"][version]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| version.to_string())
+    };
     let mut v = json_of(h, dir, &["cat-object", &hash, "--scope", &d]);
-    let mut edges = json_of(h, dir, &["cat-object", v["flattenedEdgesRef"].as_str().unwrap(), "--scope", &d]);
+    let mut edges = json_of(
+        h,
+        dir,
+        &[
+            "cat-object",
+            v["flattenedEdgesRef"].as_str().unwrap(),
+            "--scope",
+            &d,
+        ],
+    );
     for e in edges.as_array_mut().unwrap() {
         for end in ["source", "target"] {
             if e[end]["version"] == hash.as_str() {
@@ -92,7 +146,10 @@ fn assert_same(ours: (Value, Value), theirs: (Value, Value)) {
 fn dependent_behind() -> Helper {
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
-    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.write(
+        "comp2/index.ts",
+        "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n",
+    );
     h.bit("add comp1");
     h.bit("add comp2");
     h.bit("tag --skip-build -m first");
@@ -105,55 +162,141 @@ fn dependent_behind() -> Helper {
 
 #[test]
 fn update_dependencies_tag_records_legacys_version() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = dependent_behind();
-    let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
+    let data =
+        r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
-    let (ok, out) = bitx(&h, &ours, &["update-dependencies", data, "--tag", "--partial"]);
+    let (ok, out) = bitx(
+        &h,
+        &ours,
+        &["update-dependencies", data, "--tag", "--partial"],
+    );
     assert!(ok, "{out}");
-    legacy(&h, &lb, &theirs, &["update-dependencies", &theirs.display().to_string(), data, "--tag"]);
-    assert_same(version(&h, &ours, "remote-scope/comp2", "0.0.2"), version(&h, &theirs, "remote-scope/comp2", "0.0.2"));
+    legacy(
+        &h,
+        &lb,
+        &theirs,
+        &[
+            "update-dependencies",
+            &theirs.display().to_string(),
+            data,
+            "--tag",
+        ],
+    );
+    assert_same(
+        version(&h, &ours, "remote-scope/comp2", "0.0.2"),
+        version(&h, &theirs, "remote-scope/comp2", "0.0.2"),
+    );
 }
 
 #[test]
 fn update_dependencies_on_a_lane_records_legacys_version() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = dependent_behind();
     h.bit("lane create dev");
     h.write("comp1/index.ts", "export const one: number = 100;\n");
     h.bit("snap comp1 --skip-build --skip-auto-snap -m on-the-lane");
     h.bit("export");
-    let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
+    let data =
+        r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
-    let (ok, out) = bitx(&h, &ours, &["update-dependencies", data, "--lane", "remote-scope/dev", "--partial"]);
+    let (ok, out) = bitx(
+        &h,
+        &ours,
+        &[
+            "update-dependencies",
+            data,
+            "--lane",
+            "remote-scope/dev",
+            "--partial",
+        ],
+    );
     assert!(ok, "{out}");
-    legacy(&h, &lb, &theirs, &["update-dependencies", &theirs.display().to_string(), data, "--lane", "remote-scope/dev"]);
+    legacy(
+        &h,
+        &lb,
+        &theirs,
+        &[
+            "update-dependencies",
+            &theirs.display().to_string(),
+            data,
+            "--lane",
+            "remote-scope/dev",
+        ],
+    );
     let head = |dir: &Path| {
-        let lane = json_of(&h, dir, &["cat-lane", "remote-scope/dev", "--scope", &dir.display().to_string()]);
-        lane["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == "comp2").unwrap()["head"].as_str().unwrap().to_string()
+        let lane = json_of(
+            &h,
+            dir,
+            &[
+                "cat-lane",
+                "remote-scope/dev",
+                "--scope",
+                &dir.display().to_string(),
+            ],
+        );
+        lane["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"]["name"] == "comp2")
+            .unwrap()["head"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
     let (hb, hl) = (head(&ours), head(&theirs));
-    assert_same(version(&h, &ours, "remote-scope/comp2", &hb), version(&h, &theirs, "remote-scope/comp2", &hl));
+    assert_same(
+        version(&h, &ours, "remote-scope/comp2", &hb),
+        version(&h, &theirs, "remote-scope/comp2", &hl),
+    );
 }
 
 #[test]
 fn tag_from_scope_records_legacys_versions() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
-    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.write(
+        "comp2/index.ts",
+        "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n",
+    );
     h.bit("add comp1");
     h.bit("add comp2");
     h.bit("snap -m first-snap");
     h.bit("export");
     let ws = h.ws.clone();
-    let head = |name: &str| json_of(&h, &ws, &["cat-component", &format!("{R}/{name}")])["head"].as_str().unwrap().to_string();
-    let data = format!(r#"[{{"componentId":"remote-scope/comp1@{}","versionToTag":"2.0.0","message":"release one"}},{{"componentId":"remote-scope/comp2@{}","dependencies":["remote-scope/comp1@^1.0.0"]}}]"#, head("comp1"), head("comp2"));
+    let head = |name: &str| {
+        json_of(&h, &ws, &["cat-component", &format!("{R}/{name}")])["head"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let data = format!(
+        r#"[{{"componentId":"remote-scope/comp1@{}","versionToTag":"2.0.0","message":"release one"}},{{"componentId":"remote-scope/comp2@{}","dependencies":["remote-scope/comp1@^1.0.0"]}}]"#,
+        head("comp1"),
+        head("comp2")
+    );
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
     let (ok, out) = bitx(&h, &ours, &["_tag", &data, "--increment", "minor"]);
     assert!(ok, "{out}");
-    legacy(&h, &lb, &theirs, &["tag", &theirs.display().to_string(), &data, "minor"]);
-    for (id, v) in [("remote-scope/comp1", "2.0.0"), ("remote-scope/comp2", "0.1.0")] {
+    legacy(
+        &h,
+        &lb,
+        &theirs,
+        &["tag", &theirs.display().to_string(), &data, "minor"],
+    );
+    for (id, v) in [
+        ("remote-scope/comp1", "2.0.0"),
+        ("remote-scope/comp2", "0.1.0"),
+    ] {
         assert_same(version(&h, &ours, id, v), version(&h, &theirs, id, v));
     }
 }
@@ -166,9 +309,22 @@ fn merge_bitx(h: &Helper, dir: &Path, args: &[&str]) -> Value {
     let mut all = vec!["_merge-lane"];
     all.extend_from_slice(args);
     all.push("--json");
-    let out = Command::new(bin()).current_dir(dir).args(&all).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("CI", "1").envs(toolchain_env()).output().unwrap();
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(&all)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env("CI", "1")
+        .envs(toolchain_env())
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("bitx _merge-lane {args:?}: {e}\n{stdout}{}", String::from_utf8_lossy(&out.stderr)))
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "bitx _merge-lane {args:?}: {e}\n{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
 }
 
 fn merge_legacy(h: &Helper, lb: &Path, dir: &Path, from: &str, to: &str, flags: &[&str]) -> Value {
@@ -179,7 +335,11 @@ fn merge_legacy(h: &Helper, lb: &Path, dir: &Path, from: &str, to: &str, flags: 
 
 /// An object of the scope `dir` with its dates (and a LaneHistory's random keys) normalized.
 fn object_normalized(h: &Helper, dir: &Path, hash: &str) -> Value {
-    let mut v = json_of(h, dir, &["cat-object", hash, "--scope", &dir.display().to_string()]);
+    let mut v = json_of(
+        h,
+        dir,
+        &["cat-object", hash, "--scope", &dir.display().to_string()],
+    );
     for m in v["modified"].as_array_mut().into_iter().flatten() {
         m["date"] = json!("<now>");
     }
@@ -187,7 +347,11 @@ fn object_normalized(h: &Helper, dir: &Path, hash: &str) -> Value {
 }
 
 fn component_normalized(h: &Helper, dir: &Path, id: &str) -> Value {
-    let mut c = json_of(h, dir, &["cat-component", id, "--scope", &dir.display().to_string()]);
+    let mut c = json_of(
+        h,
+        dir,
+        &["cat-component", id, "--scope", &dir.display().to_string()],
+    );
     // (the scope list records where it was fetched from and when)
     c.as_object_mut().unwrap().remove("remotes");
     c
@@ -195,11 +359,36 @@ fn component_normalized(h: &Helper, dir: &Path, id: &str) -> Value {
 
 /// The entries of a lane's LaneHistory (sorted by message, the random keys and the dates dropped).
 fn lane_history(h: &Helper, dir: &Path, lane: &str) -> Vec<Value> {
-    let index: Value = serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
+    let index: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
     let (scope, name) = lane.split_once('/').unwrap();
-    let hash = index["lanes"].as_array().unwrap().iter().find(|l| l["id"]["scope"] == scope && l["id"]["name"] == name).unwrap()["hash"].as_str().unwrap().to_string();
-    let hist = json_of(h, dir, &["cat-object", &sha1_smol::Sha1::from(format!("{hash}:LaneHistory")).digest().to_string(), "--scope", &dir.display().to_string()]);
-    let mut entries: Vec<Value> = hist["history"].as_object().unwrap().values().cloned().collect();
+    let hash = index["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"]["scope"] == scope && l["id"]["name"] == name)
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hist = json_of(
+        h,
+        dir,
+        &[
+            "cat-object",
+            &sha1_smol::Sha1::from(format!("{hash}:LaneHistory"))
+                .digest()
+                .to_string(),
+            "--scope",
+            &dir.display().to_string(),
+        ],
+    );
+    let mut entries: Vec<Value> = hist["history"]
+        .as_object()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
     for e in entries.iter_mut() {
         e["log"]["date"] = json!("<now>");
     }
@@ -209,7 +398,10 @@ fn lane_history(h: &Helper, dir: &Path, lane: &str) -> Vec<Value> {
 
 fn lane_to_main_fixture() -> Helper {
     let h = Helper::with_remote(R);
-    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 1;\n");
+    h.write(
+        "comp1/index.ts",
+        "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 1;\n",
+    );
     h.write("comp2/index.ts", "export const two: number = 2;\n");
     h.bit("add comp1");
     h.bit("add comp2");
@@ -224,41 +416,91 @@ fn lane_to_main_fixture() -> Helper {
 
 #[test]
 fn merge_lane_to_main_records_legacys_objects() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = lane_to_main_fixture();
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
     let o = merge_bitx(&h, &ours, &[&format!("{R}/dev")]);
     let t = merge_legacy(&h, &lb, &theirs, &format!("{R}/dev"), "main", &[]);
     assert_eq!(o, t, "the --json data");
     for id in ["remote-scope/comp1", "remote-scope/comp2"] {
-        let (co, ct) = (component_normalized(&h, &ours, id), component_normalized(&h, &theirs, id));
+        let (co, ct) = (
+            component_normalized(&h, &ours, id),
+            component_normalized(&h, &theirs, id),
+        );
         assert_eq!(co["head"], ct["head"], "{id} head");
         assert_eq!(co["state"], ct["state"], "{id} local state");
         let head = co["head"].as_str().unwrap();
-        let (vo, vt) = (object_normalized(&h, &ours, head), object_normalized(&h, &theirs, head));
-        assert_eq!(vo.as_object().unwrap().keys().collect::<Vec<_>>(), vt.as_object().unwrap().keys().collect::<Vec<_>>(), "{id}'s squashed Version: the fields, in order");
+        let (vo, vt) = (
+            object_normalized(&h, &ours, head),
+            object_normalized(&h, &theirs, head),
+        );
+        assert_eq!(
+            vo.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vt.as_object().unwrap().keys().collect::<Vec<_>>(),
+            "{id}'s squashed Version: the fields, in order"
+        );
         assert_eq!(vo, vt, "{id}'s squashed Version");
     }
 }
 
 #[test]
 fn merge_lane_to_main_with_a_title_records_legacys_message() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = lane_to_main_fixture();
     let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
-    let (ok, out) = bitx(&h, &ours, &["_merge-lane", &format!("{R}/dev"), "--title", "the CR title"]);
+    let (ok, out) = bitx(
+        &h,
+        &ours,
+        &[
+            "_merge-lane",
+            &format!("{R}/dev"),
+            "--title",
+            "the CR title",
+        ],
+    );
     assert!(ok, "{out}");
-    merge_legacy(&h, &lb, &theirs, &format!("{R}/dev"), "main", &["--title", "the CR title"]);
-    let head = component_normalized(&h, &ours, "remote-scope/comp2")["head"].as_str().unwrap().to_string();
-    assert_eq!(object_normalized(&h, &ours, &head), object_normalized(&h, &theirs, &head));
+    merge_legacy(
+        &h,
+        &lb,
+        &theirs,
+        &format!("{R}/dev"),
+        "main",
+        &["--title", "the CR title"],
+    );
+    let head = component_normalized(&h, &ours, "remote-scope/comp2")["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        object_normalized(&h, &ours, &head),
+        object_normalized(&h, &theirs, &head)
+    );
 }
 
 #[test]
 fn merge_lane_partial_and_errors_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = lane_to_main_fixture();
-    for (i, flags) in [vec!["--pattern", "remote-scope/comp2"], vec!["--pattern", "remote-scope/comp1"], vec!["--pattern", "remote-scope/comp1", "--include-deps"], vec!["--pattern", "nothing/here"], vec!["--no-squash"]].into_iter().enumerate() {
-        let (ours, theirs) = (bare(&h, &format!("bitx-scope-{i}")), bare(&h, &format!("legacy-scope-{i}")));
+    for (i, flags) in [
+        vec!["--pattern", "remote-scope/comp2"],
+        vec!["--pattern", "remote-scope/comp1"],
+        vec!["--pattern", "remote-scope/comp1", "--include-deps"],
+        vec!["--pattern", "nothing/here"],
+        vec!["--no-squash"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (ours, theirs) = (
+            bare(&h, &format!("bitx-scope-{i}")),
+            bare(&h, &format!("legacy-scope-{i}")),
+        );
         let mut args = vec![format!("{R}/dev")];
         args.extend(flags.iter().map(|f| f.to_string()));
         let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -270,7 +512,9 @@ fn merge_lane_partial_and_errors_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_records_legacys_lane_and_history() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.write("comp2/index.ts", "export const two: number = 2;\n");
@@ -289,7 +533,18 @@ fn merge_main_to_lane_records_legacys_lane_and_history() {
     let o = merge_bitx(&h, &ours, &["main", &format!("{R}/dev")]);
     let t = merge_legacy(&h, &lb, &theirs, "main", &format!("{R}/dev"), &[]);
     assert_eq!(o, t, "the --json data");
-    let lane = |dir: &Path| json_of(&h, dir, &["cat-lane", "remote-scope/dev", "--scope", &dir.display().to_string()]);
+    let lane = |dir: &Path| {
+        json_of(
+            &h,
+            dir,
+            &[
+                "cat-lane",
+                "remote-scope/dev",
+                "--scope",
+                &dir.display().to_string(),
+            ],
+        )
+    };
     assert_eq!(lane(&ours), lane(&theirs), "the lane object");
     // (each bare scope's own name is in the message: `merge from "<scope>/main"`)
     let norm = |mut v: Vec<Value>, name: &str| {
@@ -300,12 +555,21 @@ fn merge_main_to_lane_records_legacys_lane_and_history() {
         }
         v
     };
-    assert_eq!(norm(lane_history(&h, &ours, "remote-scope/dev"), "bitx-scope"), norm(lane_history(&h, &theirs, "remote-scope/dev"), "legacy-scope"), "the LaneHistory");
+    assert_eq!(
+        norm(lane_history(&h, &ours, "remote-scope/dev"), "bitx-scope"),
+        norm(
+            lane_history(&h, &theirs, "remote-scope/dev"),
+            "legacy-scope"
+        ),
+        "the LaneHistory"
+    );
 }
 
 #[test]
 fn merge_main_to_lane_conflicts_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.bit("add comp1");
@@ -327,7 +591,9 @@ fn merge_main_to_lane_conflicts_match_legacy() {
 
 #[test]
 fn merge_lane_not_up_to_date_matches_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = lane_to_main_fixture();
     h.bit("switch main -x");
     h.bit("snap comp2 --unmodified --skip-build");
@@ -344,19 +610,35 @@ fn merge_lane_not_up_to_date_matches_legacy() {
 
 /// The lane `remote-scope/dev` of the scope `dir` after a merge: (the lane, each component's head Version with its
 /// edges, normalized, by name, the history entries) with the new versions' hashes named `<new:name>`.
-fn merged_lane(h: &Helper, dir: &Path, before: &Value, out: &Value) -> (Value, Value, Vec<Value>, Value) {
+fn merged_lane(
+    h: &Helper,
+    dir: &Path,
+    before: &Value,
+    out: &Value,
+) -> (Value, Value, Vec<Value>, Value) {
     let d = dir.display().to_string();
     let lane = json_of(h, dir, &["cat-lane", "remote-scope/dev", "--scope", &d]);
-    let old: Vec<String> = before["components"].as_array().unwrap().iter().map(|c| c["head"].as_str().unwrap().to_string()).collect();
+    let old: Vec<String> = before["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["head"].as_str().unwrap().to_string())
+        .collect();
     let mut names: Vec<(String, String)> = Vec::new();
     let mut versions = serde_json::Map::new();
     for c in lane["components"].as_array().unwrap() {
-        let (name, head) = (c["id"]["name"].as_str().unwrap().to_string(), c["head"].as_str().unwrap().to_string());
+        let (name, head) = (
+            c["id"]["name"].as_str().unwrap().to_string(),
+            c["head"].as_str().unwrap().to_string(),
+        );
         if !old.contains(&head) {
             names.push((head.clone(), format!("<new:{name}>")));
         }
         let mut v = object_normalized(h, dir, &head);
-        let edges = v["flattenedEdgesRef"].as_str().map(|r| json_of(h, dir, &["cat-object", r, "--scope", &d])).unwrap_or(Value::Null);
+        let edges = v["flattenedEdgesRef"]
+            .as_str()
+            .map(|r| json_of(h, dir, &["cat-object", r, "--scope", &d]))
+            .unwrap_or(Value::Null);
         let o = v.as_object_mut().unwrap();
         for k in ["flattenedEdgesRef", "bitVersion", "batchId"] {
             if o.contains_key(k) {
@@ -378,13 +660,30 @@ fn merged_lane(h: &Helper, dir: &Path, before: &Value, out: &Value) -> (Value, V
     };
     let mut lane = lane;
     lane["log"] = json!("<normalized>");
-    let hist: Vec<Value> = lane_history(h, dir, "remote-scope/dev").into_iter().map(&rename).collect();
-    (rename(lane), rename(Value::Object(versions)), hist, rename(out.clone()))
+    let hist: Vec<Value> = lane_history(h, dir, "remote-scope/dev")
+        .into_iter()
+        .map(&rename)
+        .collect();
+    (
+        rename(lane),
+        rename(Value::Object(versions)),
+        hist,
+        rename(out.clone()),
+    )
 }
 
 fn diverged_parity(h: &Helper, lb: &Path) {
     let (ours, theirs) = (bare(h, "bitx-scope"), bare(h, "legacy-scope"));
-    let before = json_of(h, &h.root.join(R), &["cat-lane", "remote-scope/dev", "--scope", &h.root.join(R).display().to_string()]);
+    let before = json_of(
+        h,
+        &h.root.join(R),
+        &[
+            "cat-lane",
+            "remote-scope/dev",
+            "--scope",
+            &h.root.join(R).display().to_string(),
+        ],
+    );
     let o = merge_bitx(h, &ours, &["main", "remote-scope/dev"]);
     let t = merge_legacy(h, lb, &theirs, "main", "remote-scope/dev", &[]);
     assert!(!o["snappedIds"].as_array().unwrap().is_empty(), "{o}");
@@ -394,7 +693,14 @@ fn diverged_parity(h: &Helper, lb: &Path) {
     assert_eq!(lo, lt, "the lane");
     for (name, ov) in vo.as_object().unwrap() {
         let tv = &vt[name];
-        let keys = |v: &Value| v["version"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let keys = |v: &Value| {
+            v["version"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(keys(ov), keys(tv), "{name}: the fields, in order");
         assert_eq!(ov["version"], tv["version"], "{name}'s Version");
         assert_eq!(ov["edges"], tv["edges"], "{name}'s flattened edges");
@@ -407,11 +713,18 @@ fn diverged_parity(h: &Helper, lb: &Path) {
         }
         v
     };
-    assert_eq!(norm(ho, "bitx-scope"), norm(ht, "legacy-scope"), "the LaneHistory");
+    assert_eq!(
+        norm(ho, "bitx-scope"),
+        norm(ht, "legacy-scope"),
+        "the LaneHistory"
+    );
 }
 
 fn two_comps(h: &Helper) {
-    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 1;\n");
+    h.write(
+        "comp1/index.ts",
+        "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 1;\n",
+    );
     h.write("comp2/index.ts", "export const two: number = 2;\n");
     h.bit("add comp1");
     h.bit("add comp2");
@@ -420,7 +733,9 @@ fn two_comps(h: &Helper) {
 
 #[test]
 fn merge_main_to_lane_diverged_dependencies_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     two_comps(&h);
     h.bit("tag --skip-build");
@@ -436,7 +751,9 @@ fn merge_main_to_lane_diverged_dependencies_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_files_match_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
     h.bit("add comp1");
@@ -455,7 +772,9 @@ fn merge_main_to_lane_diverged_files_match_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
     h.write("comp1/index.ts", "export const one: number = 1;\n");
     h.bit("add comp1");
@@ -467,7 +786,10 @@ fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
     h.bit("switch main -x");
     h.write("comp3/index.ts", "export const three: number = 3;\n");
     h.bit("add comp3");
-    h.write("comp1/index.ts", "import { three } from '@remote-scope/comp3';\nexport const one: number = three - 2;\n");
+    h.write(
+        "comp1/index.ts",
+        "import { three } from '@remote-scope/comp3';\nexport const one: number = three - 2;\n",
+    );
     h.bit("link");
     h.bit("tag --skip-build -m new-dep-on-main");
     h.bit("export");
@@ -476,10 +798,18 @@ fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
 
 #[test]
 fn merge_main_to_lane_diverged_snaps_the_lane_dependents_as_legacy() {
-    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let Some(lb) = legacy_bit() else {
+        return eprintln!("skipped: BITX_LEGACY_BIT isn't set");
+    };
     let h = Helper::with_remote(R);
-    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two - 1;\n");
-    h.write("comp2/index.ts", "import { three } from '@remote-scope/comp3';\nexport const two: number = three - 1;\n");
+    h.write(
+        "comp1/index.ts",
+        "import { two } from '@remote-scope/comp2';\nexport const one: number = two - 1;\n",
+    );
+    h.write(
+        "comp2/index.ts",
+        "import { three } from '@remote-scope/comp3';\nexport const two: number = three - 1;\n",
+    );
     h.write("comp3/index.ts", "export const three: number = 3;\n");
     for c in ["comp1", "comp2", "comp3"] {
         h.bit(&format!("add {c}"));
@@ -491,7 +821,10 @@ fn merge_main_to_lane_diverged_snaps_the_lane_dependents_as_legacy() {
     h.bit("snap --unmodified --skip-build -m on-lane");
     h.bit("export");
     h.bit("switch main -x");
-    h.write("comp3/index.ts", "export const three: number = 3; // on-main\n");
+    h.write(
+        "comp3/index.ts",
+        "export const three: number = 3; // on-main\n",
+    );
     h.bit("tag comp3 --skip-build --skip-auto-tag -m comp3-on-main");
     h.bit("export");
     diverged_parity(&h, &lb);

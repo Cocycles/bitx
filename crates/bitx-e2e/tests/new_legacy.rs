@@ -22,20 +22,42 @@ const R: &str = "remote";
 /// `bit <args>` run in `dir` with the case's HOME.
 fn bit_in(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
     fs::create_dir_all(dir).unwrap();
-    let o = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
-    (o.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
+    let o = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    (
+        o.status.success(),
+        strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )),
+    )
 }
 
 fn json_in(h: &Helper, dir: &Path, args: &[&str]) -> Value {
     let (ok, out) = bit_in(h, dir, args);
     assert!(ok, "bit {args:?} failed in {}:\n{out}", dir.display());
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}: {out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("{e}: {out}"))
 }
 
 fn expect_status_no_issues(h: &Helper, dir: &Path) {
     let status = json_in(h, dir, &["status", "--json"]);
     for key in ["componentsWithIssues", "invalidComponents"] {
-        assert!(status[key].as_array().map_or(true, |a| a.is_empty()), "{key}: {status}");
+        assert!(
+            status[key].as_array().map_or(true, |a| a.is_empty()),
+            "{key}: {status}"
+        );
     }
 }
 
@@ -92,16 +114,36 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 #[test]
 fn entering_a_non_existing_workspace_throws_a_descriptive_error() {
     let h = Helper::with_remote(R);
     let empty = h.root.join("empty");
-    let (ok, out) = bit_in(&h, &empty, &["new", "non-exist", "my-workspace", "--aspect", "non.exist/aspect", "--load-from", "/non/exist/workspace"]);
+    let (ok, out) = bit_in(
+        &h,
+        &empty,
+        &[
+            "new",
+            "non-exist",
+            "my-workspace",
+            "--aspect",
+            "non.exist/aspect",
+            "--load-from",
+            "/non/exist/workspace",
+        ],
+    );
     assert!(!ok, "{out}");
-    assert!(out.contains("\"/non/exist/workspace\" is not a valid Bit workspace, make sure the path is correct"), "{out}");
+    assert!(
+        out.contains(
+            "\"/non/exist/workspace\" is not a valid Bit workspace, make sure the path is correct"
+        ),
+        "{out}"
+    );
 }
 
 /// The starter `remote/react` (from the `standalone-starter` template, pointed at the exported `remote/comp1`)
@@ -116,12 +158,25 @@ fn workspace_template_aspect() -> (Helper, std::path::PathBuf) {
     add_ext_to_variant(&starter, "*", "teambit.harmony/aspect", json!({}));
     starter.bit("install");
     let starter_path = format!("{R}/react/react.starter.ts");
-    let content = starter.read(&starter_path).replace("teambit.community/component-showcase", &format!("{R}/comp1"));
+    let content = starter.read(&starter_path).replace(
+        "teambit.community/component-showcase",
+        &format!("{R}/comp1"),
+    );
     starter.write(&starter_path, &content);
     starter.bit("tag");
     starter.bit("export");
     let empty = h.root.join("empty");
-    let (ok, out) = bit_in(&h, &empty, &["new", "react-workspace", "my-workspace", "--aspect", &format!("{R}/react")]);
+    let (ok, out) = bit_in(
+        &h,
+        &empty,
+        &[
+            "new",
+            "react-workspace",
+            "my-workspace",
+            "--aspect",
+            &format!("{R}/react"),
+        ],
+    );
     assert!(ok, "bit new failed:\n{out}");
     (h, empty.join("my-workspace"))
 }
@@ -139,7 +194,10 @@ fn template_aspect_generates_a_workspace_importing_components_with_no_issues() {
 #[ignore = "bitx missing: the standalone-starter template, and bit new from a starter aspect exported to a remote"]
 fn template_aspect_does_not_add_env_dependencies_to_workspace_jsonc() {
     let (_h, ws) = workspace_template_aspect();
-    let v: Value = serde_json::from_str(&strip_jsonc(&fs::read_to_string(ws.join("workspace.jsonc")).unwrap())).unwrap();
+    let v: Value = serde_json::from_str(&strip_jsonc(
+        &fs::read_to_string(ws.join("workspace.jsonc")).unwrap(),
+    ))
+    .unwrap();
     let deps = &v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"];
     for p in ["@babel/runtime", "@types/jest", "@types/node"] {
         assert!(deps.get(p).is_none(), "{p} in {deps}");
@@ -158,7 +216,17 @@ fn running_inside_a_workspace_throws() {
 fn new_react_workspace_status_is_clean() {
     let h = Helper::new();
     let e2e = h.root.join("e2e");
-    let (ok, out) = bit_in(&h, &e2e, &["new", "react", "local", "--aspect", "teambit.react/react-env"]);
+    let (ok, out) = bit_in(
+        &h,
+        &e2e,
+        &[
+            "new",
+            "react",
+            "local",
+            "--aspect",
+            "teambit.react/react-env",
+        ],
+    );
     assert!(ok, "bit new failed:\n{out}");
     expect_status_no_issues(&h, &e2e.join("local"));
 }

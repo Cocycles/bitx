@@ -9,9 +9,9 @@
 //! `--lane` clones as of that lane (its components at their heads there, the workspace on it), and with no id, the
 //! lane itself: exactly its components. The workspace is a bitmap one (`bitx init --bitmap`), the legacy CLI's too.
 
-use std::collections::{BTreeSet, HashMap};
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -51,7 +51,10 @@ pub struct OrgPlan {
 /// fetched (`CloneKind`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
-    Component { id: ComponentId, version: Option<String> },
+    Component {
+        id: ComponentId,
+        version: Option<String>,
+    },
     Scope(String),
     Org(String),
     /// `--lane` with no id: the lane itself
@@ -87,7 +90,11 @@ pub struct CloneResult {
 impl CloneResult {
     /// The scopes the cloned components are from.
     pub fn scopes(&self) -> usize {
-        self.components.iter().filter_map(|c| c.split_once('/').map(|(s, _)| s)).collect::<BTreeSet<_>>().len()
+        self.components
+            .iter()
+            .filter_map(|c| c.split_once('/').map(|(s, _)| s))
+            .collect::<BTreeSet<_>>()
+            .len()
     }
 }
 
@@ -100,12 +107,20 @@ pub struct MapEntry {
 
 /// What `id` names, from its shape alone (nothing is asked of bit.cloud): with a `/` after the scope, a component;
 /// with a dot, or a scope a remote names (`is_remote`), a scope; else an org. No id: the lane `--lane` names.
-pub fn parse_target(id: Option<&str>, lane: Option<&str>, is_remote: impl Fn(&str) -> bool) -> Result<Target> {
+pub fn parse_target(
+    id: Option<&str>,
+    lane: Option<&str>,
+    is_remote: impl Fn(&str) -> bool,
+) -> Result<Target> {
     let Some(raw) = id else {
         let l = lane.ok_or_else(|| anyhow!("nothing to clone: give a workspace, a component, a scope or an org (or --lane <org.scope/lane>)"))?;
         return LaneId::parse(l).map(Target::Lane).ok_or_else(|| anyhow!("unable to clone lane \"{l}\", the lane must be given with its scope, e.g. \"my-org.my-scope/{l}\""));
     };
-    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_alphanumeric() || "-_./@".contains(c)) {
+    if raw.is_empty()
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./@".contains(c))
+    {
         bail!("unable to clone \"{raw}\", it is not a Bit id (org.scope/name, org.scope or org)");
     }
     if raw.contains('/') {
@@ -117,7 +132,10 @@ pub fn parse_target(id: Option<&str>, lane: Option<&str>, is_remote: impl Fn(&st
             }
         }
         if cid.scope.is_empty() || cid.name.is_empty() {
-            bail!("unable to clone \"{raw}\", the id needs its scope, e.g. my-org.my-scope/{}", cid.name);
+            bail!(
+                "unable to clone \"{raw}\", the id needs its scope, e.g. my-org.my-scope/{}",
+                cid.name
+            );
         }
         return Ok(Target::Component { id: cid, version });
     }
@@ -127,7 +145,11 @@ pub fn parse_target(id: Option<&str>, lane: Option<&str>, is_remote: impl Fn(&st
     if raw.starts_with('.') || raw.ends_with('.') {
         bail!("unable to clone \"{raw}\", it is not a Bit id (org.scope/name, org.scope or org)");
     }
-    Ok(if raw.contains('.') || is_remote(raw) { Target::Scope(raw.to_string()) } else { Target::Org(raw.to_string()) })
+    Ok(if raw.contains('.') || is_remote(raw) {
+        Target::Scope(raw.to_string())
+    } else {
+        Target::Org(raw.to_string())
+    })
 }
 
 /// The directory a clone goes to when none is given: the last segment of the id - the component's name, the scope's
@@ -150,14 +172,26 @@ pub fn clone(raw_id: Option<&str>, dir: Option<&str>, opts: &CloneOptions) -> Re
             bail!("unable to clone from lane \"{l}\", the lane must be given with its scope, e.g. \"my-org.my-scope/{l}\"");
         }
     }
-    let remote_name = opts.remote.as_deref().map(crate::file_remote::resolve_url).transpose()?.map(|(n, _)| n);
+    let remote_name = opts
+        .remote
+        .as_deref()
+        .map(crate::file_remote::resolve_url)
+        .transpose()?
+        .map(|(n, _)| n);
     let probe = Remote::new();
-    let target = parse_target(raw_id, opts.lane.as_deref(), |s| probe.is_configured_remote(s) || remote_name.as_deref() == Some(s))?;
+    let target = parse_target(raw_id, opts.lane.as_deref(), |s| {
+        probe.is_configured_remote(s) || remote_name.as_deref() == Some(s)
+    })?;
     if opts.pattern.is_some() && !matches!(target, Target::Scope(_) | Target::Org(_)) {
         bail!("--pattern filters the components of a scope or an org ({BIT} clone <org.scope | org> --pattern <glob>)");
     }
     let cwd = std::env::current_dir()?;
-    let target_dir = resolve_through_existing_ancestors(&cwd.join(dir.map(String::from).unwrap_or_else(|| default_dir(&target))));
+    let target_dir = resolve_through_existing_ancestors(
+        &cwd.join(
+            dir.map(String::from)
+                .unwrap_or_else(|| default_dir(&target)),
+        ),
+    );
     if let Some(ws) = nearest_existing(&target_dir).and_then(|d| Workspace::find(&d).ok()) {
         bail!(
             "unable to clone into \"{}\", it is inside the workspace at \"{}\".\na clone creates a workspace of its own, run it outside any workspace",
@@ -178,7 +212,11 @@ pub fn clone(raw_id: Option<&str>, dir: Option<&str>, opts: &CloneOptions) -> Re
         } else if let Ok(entries) = std::fs::read_dir(&target_dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                let _ = if p.is_dir() && !p.is_symlink() { std::fs::remove_dir_all(&p) } else { crate::platform::remove_symlink(&p) };
+                let _ = if p.is_dir() && !p.is_symlink() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    crate::platform::remove_symlink(&p)
+                };
             }
         }
     }
@@ -192,7 +230,15 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
         Target::Lane(l) => Some(l.scope.clone()),
         Target::Org(_) => None,
     };
-    crate::workspace::init::init(target, &crate::workspace::init::InitOptions { default_scope, name: None, bitmap: true, ..Default::default() })?;
+    crate::workspace::init::init(
+        target,
+        &crate::workspace::init::InitOptions {
+            default_scope,
+            name: None,
+            bitmap: true,
+            ..Default::default()
+        },
+    )?;
     let ws = Workspace::find(target)?;
     if let Some(url) = &opts.remote {
         let (name, url) = crate::file_remote::resolve_url(url)?;
@@ -214,10 +260,15 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
 
     // the lane itself: exactly its components, at their heads there, the workspace switched to it (`bitx lane import`)
     if let Target::Lane(l) = what {
-        let r = crate::import::import_lane(&ws, &remote, &l.to_string(), false).with_context(|| format!("unable to clone lane {l}"))?;
+        let r = crate::import::import_lane(&ws, &remote, &l.to_string(), false)
+            .with_context(|| format!("unable to clone lane {l}"))?;
         result.kind = CloneKind::Lane;
         result.root = l.to_string();
-        result.components = r.components.iter().map(|i| format!("{}@{}", i.id, i.version)).collect();
+        result.components = r
+            .components
+            .iter()
+            .map(|i| format!("{}@{}", i.id, i.version))
+            .collect();
         result.lane = Some(l.clone());
         result.pending = r.pending;
         link_components(target, &result);
@@ -228,24 +279,44 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
     let mut lane_comps: Vec<ComponentId> = Vec::new();
     if let Some(l) = &opts.lane {
         let id = LaneId::parse(l).ok_or_else(|| anyhow!("\"{l}\" isn't a lane id (scope/name)"))?;
-        let fetched = crate::import::fetch_lane(&repo, &remote, &id, false, true).with_context(|| format!("unable to clone from lane {id}"))?;
+        let fetched = crate::import::fetch_lane(&repo, &remote, &id, false, true)
+            .with_context(|| format!("unable to clone from lane {id}"))?;
         crate::import::register_lane(&repo, &id, &fetched.hash, &fetched.components)?;
         let mut bitmap = ws.bitmap()?;
-        bitmap.lane = Some(json!({ "id": { "name": id.name, "scope": id.scope }, "exported": true }));
+        bitmap.lane =
+            Some(json!({ "id": { "name": id.name, "scope": id.scope }, "exported": true }));
         ws.write_bitmap(&bitmap)?;
         lane_comps = fetched.components.into_iter().map(|(c, _)| c).collect();
         result.lane = Some(id);
     }
 
     match what {
-        Target::Component { id, version } => clone_component(target, &ws, &remote, &repo, id, version.as_deref(), &mut result)?,
+        Target::Component { id, version } => clone_component(
+            target,
+            &ws,
+            &remote,
+            &repo,
+            id,
+            version.as_deref(),
+            &mut result,
+        )?,
         Target::Scope(scope) => {
             result.kind = CloneKind::Scope;
             result.root = scope.clone();
-            let listed = scope_ids(&remote, scope, opts.pattern.as_deref(), &mut result.deprecated).with_context(|| format!("unable to clone scope {scope}"))?;
-            let ids = with_lane_components(listed, &lane_comps, |s| s == scope, opts.pattern.as_deref());
+            let listed = scope_ids(
+                &remote,
+                scope,
+                opts.pattern.as_deref(),
+                &mut result.deprecated,
+            )
+            .with_context(|| format!("unable to clone scope {scope}"))?;
+            let ids =
+                with_lane_components(listed, &lane_comps, |s| s == scope, opts.pattern.as_deref());
             if ids.is_empty() {
-                bail!("unable to clone scope {scope}, it has no components{}", pattern_note(opts.pattern.as_deref()));
+                bail!(
+                    "unable to clone scope {scope}, it has no components{}",
+                    pattern_note(opts.pattern.as_deref())
+                );
             }
             import_each(&ws, &remote, &ids, &HashMap::new(), &mut result);
         }
@@ -258,22 +329,53 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
             }
             let mut per_scope: Vec<(String, Vec<String>)> = Vec::new();
             for scope in &scopes {
-                match scope_ids(&remote, scope, opts.pattern.as_deref(), &mut result.deprecated) {
+                match scope_ids(
+                    &remote,
+                    scope,
+                    opts.pattern.as_deref(),
+                    &mut result.deprecated,
+                ) {
                     Ok(ids) => per_scope.push((scope.clone(), ids)),
-                    Err(e) => result.failed_scopes.push((scope.clone(), format!("{e:#}").lines().next().unwrap_or_default().to_string())),
+                    Err(e) => result.failed_scopes.push((
+                        scope.clone(),
+                        format!("{e:#}")
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )),
                 }
             }
             let mut ids: Vec<String> = Vec::new();
             for (s, scope_ids) in &mut per_scope {
-                let all = with_lane_components(std::mem::take(scope_ids), &lane_comps, |x| x == s, opts.pattern.as_deref());
+                let all = with_lane_components(
+                    std::mem::take(scope_ids),
+                    &lane_comps,
+                    |x| x == s,
+                    opts.pattern.as_deref(),
+                );
                 ids.extend(all.iter().cloned());
                 *scope_ids = all;
             }
             per_scope.retain(|(_, ids)| !ids.is_empty());
             if ids.is_empty() {
-                bail!("unable to clone org \"{org}\", its {} scope{} have no components{}: {}", scopes.len(), if scopes.len() == 1 { "" } else { "s" }, pattern_note(opts.pattern.as_deref()), scopes.join(", "));
+                bail!(
+                    "unable to clone org \"{org}\", its {} scope{} have no components{}: {}",
+                    scopes.len(),
+                    if scopes.len() == 1 { "" } else { "s" },
+                    pattern_note(opts.pattern.as_deref()),
+                    scopes.join(", ")
+                );
             }
-            let plan = OrgPlan { org: org.clone(), scopes: per_scope.iter().map(|(s, ids)| (s.clone(), ids.len())).collect(), components: ids.len(), failed: result.failed_scopes.clone() };
+            let plan = OrgPlan {
+                org: org.clone(),
+                scopes: per_scope
+                    .iter()
+                    .map(|(s, ids)| (s.clone(), ids.len()))
+                    .collect(),
+                components: ids.len(),
+                failed: result.failed_scopes.clone(),
+            };
             if let Some(confirm) = &opts.confirm {
                 confirm(&plan)?;
             }
@@ -282,14 +384,26 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
         Target::Lane(_) => unreachable!("cloned above"),
     }
     if result.components.is_empty() && !result.missing.is_empty() {
-        bail!("unable to clone {}, none of its components could be imported:\n  {}", result.root, result.missing.join("\n  "));
+        bail!(
+            "unable to clone {}, none of its components could be imported:\n  {}",
+            result.root,
+            result.missing.join("\n  ")
+        );
     }
     link_components(target, &result);
     Ok(result)
 }
 
 /// A component: a workspace root brings its workspace, any other comes alone into a new one.
-fn clone_component(target: &Path, ws: &Workspace, remote: &Remote, repo: &Repository, root_id: &ComponentId, pinned: Option<&str>, result: &mut CloneResult) -> Result<()> {
+fn clone_component(
+    target: &Path,
+    ws: &Workspace,
+    remote: &Remote,
+    repo: &Repository,
+    root_id: &ComponentId,
+    pinned: Option<&str>,
+    result: &mut CloneResult,
+) -> Result<()> {
     let asked = match pinned {
         Some(v) => format!("{root_id}@{v}"),
         None => root_id.to_string(),
@@ -297,27 +411,58 @@ fn clone_component(target: &Path, ws: &Workspace, remote: &Remote, repo: &Reposi
     // its objects first: a workspace-root component is told by its version
     let fetched = import(ws, remote, std::slice::from_ref(&asked), &ImportOptions { objects_only: true, ..Default::default() })
         .map_err(|e| anyhow!("unable to clone, the remote scope \"{}\" does not have \"{asked}\" (was it exported?)\n({e:#})", root_id.scope))?;
-    let version = fetched.first().map(|i| i.version.clone()).ok_or_else(|| anyhow!("unable to clone, \"{asked}\" was not imported"))?;
-    let model = ModelComponent::load(repo, root_id)?.ok_or_else(|| anyhow!("unable to clone, \"{asked}\" was not imported"))?;
-    let hash = model.resolve(&version).ok_or_else(|| anyhow!("unable to clone, {root_id} has no version {version}"))?;
-    let ver = Version::load(repo, &hash)?.ok_or_else(|| anyhow!("unable to clone, Version {hash} of {root_id} is missing"))?;
+    let version = fetched
+        .first()
+        .map(|i| i.version.clone())
+        .ok_or_else(|| anyhow!("unable to clone, \"{asked}\" was not imported"))?;
+    let model = ModelComponent::load(repo, root_id)?
+        .ok_or_else(|| anyhow!("unable to clone, \"{asked}\" was not imported"))?;
+    let hash = model
+        .resolve(&version)
+        .ok_or_else(|| anyhow!("unable to clone, {root_id} has no version {version}"))?;
+    let ver = Version::load(repo, &hash)?
+        .ok_or_else(|| anyhow!("unable to clone, Version {hash} of {root_id} is missing"))?;
     let versioned = format!("{root_id}@{version}");
     result.root = versioned.clone();
     if !crate::import::is_workspace_root_version(&ver) {
         result.kind = CloneKind::Component;
-        let imported = import(ws, remote, std::slice::from_ref(&asked), &ImportOptions::default()).with_context(|| format!("unable to clone {asked}"))?;
-        result.components.extend(imported.into_iter().map(|i| format!("{}@{}", i.id, i.version)));
+        let imported = import(
+            ws,
+            remote,
+            std::slice::from_ref(&asked),
+            &ImportOptions::default(),
+        )
+        .with_context(|| format!("unable to clone {asked}"))?;
+        result.components.extend(
+            imported
+                .into_iter()
+                .map(|i| format!("{}@{}", i.id, i.version)),
+        );
         return Ok(());
     }
     result.kind = CloneKind::WorkspaceRoot;
-    let entries = match ver.files().into_iter().find(|f| f.relative_path == ".bitmap") {
-        Some(f) => read_versioned_bitmap_entries(&String::from_utf8_lossy(&repo.load_required(&f.hash)?.body)),
+    let entries = match ver
+        .files()
+        .into_iter()
+        .find(|f| f.relative_path == ".bitmap")
+    {
+        Some(f) => read_versioned_bitmap_entries(&String::from_utf8_lossy(
+            &repo.load_required(&f.hash)?.body,
+        )),
         None => Vec::new(),
     };
     // the root files, at the root (over the workspace.jsonc the init just wrote; the root brings the workspace's own
     // package.json, legacy's clone inits without one)
     let _ = std::fs::remove_file(target.join("package.json"));
-    import(ws, remote, std::slice::from_ref(&versioned), &ImportOptions { path: Some(WORKSPACE_ROOT_DIR.into()), ..Default::default() })?;
+    import(
+        ws,
+        remote,
+        std::slice::from_ref(&versioned),
+        &ImportOptions {
+            path: Some(WORKSPACE_ROOT_DIR.into()),
+            ..Default::default()
+        },
+    )?;
     // the members, each into the directory the map records
     let dirs = resolve_write_to_path_per_id(&entries, root_id)?;
     throw_for_overlapping_dirs(&dirs)?;
@@ -330,14 +475,40 @@ fn clone_component(target: &Path, ws: &Workspace, remote: &Remote, repo: &Reposi
 }
 
 /// Imports `ids` at once, else - something failed - one at a time, to tell the ones the remote lacks from the rest.
-fn import_each(ws: &Workspace, remote: &Remote, ids: &[String], path_per_id: &HashMap<String, String>, result: &mut CloneResult) {
-    let opts = |ids: &[String]| ImportOptions { path_per_id: path_per_id.iter().filter(|(k, _)| ids.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect(), ..Default::default() };
+fn import_each(
+    ws: &Workspace,
+    remote: &Remote,
+    ids: &[String],
+    path_per_id: &HashMap<String, String>,
+    result: &mut CloneResult,
+) {
+    let opts = |ids: &[String]| ImportOptions {
+        path_per_id: path_per_id
+            .iter()
+            .filter(|(k, _)| ids.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        ..Default::default()
+    };
     match import(ws, remote, ids, &opts(ids)) {
-        Ok(imported) => result.components.extend(imported.into_iter().map(|i| format!("{}@{}", i.id, i.version))),
+        Ok(imported) => result.components.extend(
+            imported
+                .into_iter()
+                .map(|i| format!("{}@{}", i.id, i.version)),
+        ),
         Err(_) => {
             for id in ids {
-                match import(ws, remote, std::slice::from_ref(id), &opts(std::slice::from_ref(id))) {
-                    Ok(imported) => result.components.extend(imported.into_iter().map(|i| format!("{}@{}", i.id, i.version))),
+                match import(
+                    ws,
+                    remote,
+                    std::slice::from_ref(id),
+                    &opts(std::slice::from_ref(id)),
+                ) {
+                    Ok(imported) => result.components.extend(
+                        imported
+                            .into_iter()
+                            .map(|i| format!("{}@{}", i.id, i.version)),
+                    ),
                     Err(_) => result.missing.push(id.clone()),
                 }
             }
@@ -356,7 +527,12 @@ fn link_components(target: &Path, result: &CloneResult) {
 
 /// A scope's components (its list, as `bitx list <scope>` reads it), the ones matching `pattern`; deprecated ones are
 /// left out and counted, as `bitx import <scope>/**` leaves them.
-fn scope_ids(remote: &Remote, scope: &str, pattern: Option<&str>, deprecated: &mut usize) -> Result<Vec<String>> {
+fn scope_ids(
+    remote: &Remote,
+    scope: &str,
+    pattern: Option<&str>,
+    deprecated: &mut usize,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for (id, is_deprecated) in remote.list(scope, Some("**"))? {
         if id.scope != scope || pattern.is_some_and(|p| !crate::models::matches_pattern(&id, p)) {
@@ -372,10 +548,18 @@ fn scope_ids(remote: &Remote, scope: &str, pattern: Option<&str>, deprecated: &m
 }
 
 /// `ids`, with the components of the lane (cloned as of it) in the scopes `in_scope` takes that main doesn't have yet.
-fn with_lane_components(mut ids: Vec<String>, lane: &[ComponentId], in_scope: impl Fn(&str) -> bool, pattern: Option<&str>) -> Vec<String> {
+fn with_lane_components(
+    mut ids: Vec<String>,
+    lane: &[ComponentId],
+    in_scope: impl Fn(&str) -> bool,
+    pattern: Option<&str>,
+) -> Vec<String> {
     for c in lane {
         let s = c.to_string();
-        if in_scope(&c.scope) && pattern.is_none_or(|p| crate::models::matches_pattern(c, p)) && !ids.contains(&s) {
+        if in_scope(&c.scope)
+            && pattern.is_none_or(|p| crate::models::matches_pattern(c, p))
+            && !ids.contains(&s)
+        {
             ids.push(s);
         }
     }
@@ -383,7 +567,9 @@ fn with_lane_components(mut ids: Vec<String>, lane: &[ComponentId], in_scope: im
 }
 
 fn pattern_note(pattern: Option<&str>) -> String {
-    pattern.map(|p| format!(" matching \"{p}\"")).unwrap_or_default()
+    pattern
+        .map(|p| format!(" matching \"{p}\""))
+        .unwrap_or_default()
 }
 
 /// An org's scopes, from bit.cloud (legacy listScopesByOwner, as `bitx import --owner` reads them): read only, with
@@ -393,7 +579,8 @@ fn org_scopes(org: &str) -> Result<Vec<String>> {
     if crate::remote::bit_cloud_off() && !crate::ripple::is_loopback(&api) {
         bail!("unable to clone org \"{org}\": bit.cloud is off (BITX_BIT_CLOUD=off) and an org's scopes are listed there");
     }
-    let mut scopes = crate::import::owner_scopes(org).with_context(|| format!("unable to list the scopes of org \"{org}\""))?;
+    let mut scopes = crate::import::owner_scopes(org)
+        .with_context(|| format!("unable to list the scopes of org \"{org}\""))?;
     scopes.sort();
     scopes.dedup();
     Ok(scopes)
@@ -403,18 +590,26 @@ fn org_scopes(org: &str) -> Result<Vec<String>> {
 /// not available on the lane it was versioned on are left out.
 pub fn read_versioned_bitmap_entries(raw: &str) -> Vec<MapEntry> {
     let body = raw.find('{').map_or(raw, |i| &raw[i..]);
-    let Ok(Value::Object(map)) = crate::workspace::jsonc::parse(body) else { return Vec::new() };
+    let Ok(Value::Object(map)) = crate::workspace::jsonc::parse(body) else {
+        return Vec::new();
+    };
     map.iter()
         .filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object())
         .filter(|(_, v)| v["isAvailableOnCurrentLane"] != false)
         .map(|(k, v)| {
             let name = v["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(k);
-            let scope = v["scope"].as_str().filter(|s| !s.is_empty()).or_else(|| v["defaultScope"].as_str().filter(|s| !s.is_empty()));
+            let scope = v["scope"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| v["defaultScope"].as_str().filter(|s| !s.is_empty()));
             let id = match scope {
                 Some(s) => format!("{s}/{name}"),
                 None => name.to_string(),
             };
-            MapEntry { id, root_dir: v["rootDir"].as_str().unwrap_or_default().to_string() }
+            MapEntry {
+                id,
+                root_dir: v["rootDir"].as_str().unwrap_or_default().to_string(),
+            }
         })
         .collect()
 }
@@ -423,7 +618,10 @@ const RESERVED_DIRS: &[&str] = &[".bit", ".git", ".bittmp", "node_modules"];
 
 /// Each member's directory, workspace-relative - one inside the workspace, none reserved, the root's "." only for
 /// the root itself.
-pub fn resolve_write_to_path_per_id(entries: &[MapEntry], root_id: &ComponentId) -> Result<Vec<(String, String)>> {
+pub fn resolve_write_to_path_per_id(
+    entries: &[MapEntry],
+    root_id: &ComponentId,
+) -> Result<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut root_seen = false;
     for e in entries {
@@ -436,7 +634,10 @@ pub fn resolve_write_to_path_per_id(entries: &[MapEntry], root_id: &ComponentId)
             continue;
         }
         if out.iter().any(|(id, _)| *id == e.id) {
-            bail!("unable to clone, the root component lists \"{}\" more than once", e.id);
+            bail!(
+                "unable to clone, the root component lists \"{}\" more than once",
+                e.id
+            );
         }
         let p = Path::new(&e.root_dir);
         let mut parts: Vec<String> = Vec::new();
@@ -453,7 +654,12 @@ pub fn resolve_write_to_path_per_id(entries: &[MapEntry], root_id: &ComponentId)
                 _ => usable = false,
             }
         }
-        if !usable || parts.is_empty() || parts.iter().any(|s| RESERVED_DIRS.contains(&s.to_lowercase().as_str())) {
+        if !usable
+            || parts.is_empty()
+            || parts
+                .iter()
+                .any(|s| RESERVED_DIRS.contains(&s.to_lowercase().as_str()))
+        {
             bail!("unable to clone, the root component lists \"{}\" at \"{}\", which is not a directory inside the workspace", e.id, e.root_dir);
         }
         out.push((e.id.clone(), parts.join("/")));
@@ -553,17 +759,48 @@ mod tests {
     fn targets_by_shape() {
         let remote = |s: &str| s == "local-scope";
         let t = |id: &str| parse_target(Some(id), None, remote).unwrap();
-        assert_eq!(t("my-org.s/ui/button@1.0.0"), Target::Component { id: ComponentId::new("my-org.s", "ui/button"), version: Some("1.0.0".into()) });
-        assert_eq!(t("local-scope/comp"), Target::Component { id: ComponentId::new("local-scope", "comp"), version: None });
+        assert_eq!(
+            t("my-org.s/ui/button@1.0.0"),
+            Target::Component {
+                id: ComponentId::new("my-org.s", "ui/button"),
+                version: Some("1.0.0".into())
+            }
+        );
+        assert_eq!(
+            t("local-scope/comp"),
+            Target::Component {
+                id: ComponentId::new("local-scope", "comp"),
+                version: None
+            }
+        );
         assert_eq!(t("my-org.s"), Target::Scope("my-org.s".into()));
         assert_eq!(t("local-scope"), Target::Scope("local-scope".into()));
         assert_eq!(t("my-org"), Target::Org("my-org".into()));
-        assert_eq!(parse_target(None, Some("my-org.s/dev"), remote).unwrap(), Target::Lane(LaneId { scope: "my-org.s".into(), name: "dev".into() }));
+        assert_eq!(
+            parse_target(None, Some("my-org.s/dev"), remote).unwrap(),
+            Target::Lane(LaneId {
+                scope: "my-org.s".into(),
+                name: "dev".into()
+            })
+        );
         assert!(parse_target(None, None, remote).is_err());
         assert!(parse_target(Some("my-org@1.0.0"), None, remote).is_err());
         assert!(parse_target(Some("a b"), None, remote).is_err());
         let d = |id: &str| default_dir(&t(id));
-        assert_eq!((d("my-org.s/ui/button"), d("my-org.s"), d("my-org"), d("local-scope")), ("button".into(), "s".into(), "my-org".into(), "local-scope".into()));
+        assert_eq!(
+            (
+                d("my-org.s/ui/button"),
+                d("my-org.s"),
+                d("my-org"),
+                d("local-scope")
+            ),
+            (
+                "button".into(),
+                "s".into(),
+                "my-org".into(),
+                "local-scope".into()
+            )
+        );
     }
 
     #[test]
@@ -576,18 +813,38 @@ mod tests {
     "$schema-version": "17.0.0"
 }"#;
         let e = read_versioned_bitmap_entries(raw);
-        assert_eq!(e, vec![MapEntry { id: "s/comp1".into(), root_dir: "comp1".into() }, MapEntry { id: "s/ws-root".into(), root_dir: ".".into() }]);
+        assert_eq!(
+            e,
+            vec![
+                MapEntry {
+                    id: "s/comp1".into(),
+                    root_dir: "comp1".into()
+                },
+                MapEntry {
+                    id: "s/ws-root".into(),
+                    root_dir: ".".into()
+                }
+            ]
+        );
     }
 
     #[test]
     fn dirs_are_inside_and_not_overlapping() {
         let root = ComponentId::new("s", "ws-root");
-        let e = |id: &str, d: &str| MapEntry { id: id.into(), root_dir: d.into() };
+        let e = |id: &str, d: &str| MapEntry {
+            id: id.into(),
+            root_dir: d.into(),
+        };
         assert!(resolve_write_to_path_per_id(&[e("s/a", "../out")], &root).is_err());
         assert!(resolve_write_to_path_per_id(&[e("s/a", "node_modules/a")], &root).is_err());
         assert!(resolve_write_to_path_per_id(&[e("s/a", ".")], &root).is_err());
-        let ok = resolve_write_to_path_per_id(&[e("s/ws-root", "."), e("s/a", "./a/")], &root).unwrap();
+        let ok =
+            resolve_write_to_path_per_id(&[e("s/ws-root", "."), e("s/a", "./a/")], &root).unwrap();
         assert_eq!(ok, vec![("s/a".to_string(), "a".to_string())]);
-        assert!(throw_for_overlapping_dirs(&[("a".into(), "x".into()), ("b".into(), "x/y".into())]).is_err());
+        assert!(throw_for_overlapping_dirs(&[
+            ("a".into(), "x".into()),
+            ("b".into(), "x/y".into())
+        ])
+        .is_err());
     }
 }

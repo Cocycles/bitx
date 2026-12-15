@@ -36,7 +36,13 @@ fn installed_as_package() -> (Helper, Helper) {
     let b = h.another_workspace("ws2", R);
     no_bit_cloud(&b);
     b.bit(&format!("install @{R}/comp1"));
-    assert!(fs::symlink_metadata(b.path(PKG)).unwrap().file_type().is_symlink(), "the package isn't installed as a link");
+    assert!(
+        fs::symlink_metadata(b.path(PKG))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the package isn't installed as a link"
+    );
     (h, b)
 }
 
@@ -50,7 +56,14 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let ft = e.file_type().unwrap();
             let rel = p.strip_prefix(dir).unwrap().to_path_buf();
             if ft.is_symlink() {
-                out.insert(rel, fs::read_link(&p).unwrap().to_string_lossy().as_bytes().to_vec());
+                out.insert(
+                    rel,
+                    fs::read_link(&p)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
             } else if ft.is_dir() {
                 stack.push(p);
             } else {
@@ -68,7 +81,17 @@ fn installed_state(b: &Helper) -> (BTreeMap<PathBuf, Vec<u8>>, BTreeMap<PathBuf,
 
 fn installed_dir(b: &Helper) -> PathBuf {
     let pnpm = b.path("node_modules/.pnpm");
-    fs::read_dir(&pnpm).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("@remote-scope+comp1@")).expect("comp1 in .pnpm")
+    fs::read_dir(&pnpm)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("@remote-scope+comp1@")
+        })
+        .expect("comp1 in .pnpm")
 }
 
 fn store_state(b: &Helper) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -78,14 +101,20 @@ fn store_state(b: &Helper) -> BTreeMap<PathBuf, Vec<u8>> {
 /// The component's own linked package: a real directory whose package.json is the generated one.
 fn assert_component_link(b: &Helper) {
     let meta = fs::symlink_metadata(b.path(PKG)).unwrap();
-    assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{PKG} isn't the component's own directory");
+    assert!(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        "{PKG} isn't the component's own directory"
+    );
     let pj: Value = serde_json::from_str(&b.read(&format!("{PKG}/package.json"))).unwrap();
     assert_eq!(pj["_bit_local"], true, "{pj}");
 }
 
 /// Source the published build doesn't have: compiling it writes new output.
 fn edit(b: &Helper, marker: &str) {
-    b.write("remote-scope/comp1/index.js", &format!("module.exports = () => '{marker}';"));
+    b.write(
+        "remote-scope/comp1/index.js",
+        &format!("module.exports = () => '{marker}';"),
+    );
 }
 
 /// (the import's install prunes the installed package - nothing needs it now: the store is what's left to compare;
@@ -98,10 +127,15 @@ fn import_then_compile_leaves_the_store_untouched() {
     assert_component_link(&b);
     edit(&b, "edited-in-ws2");
     b.bit("compile");
-    assert!(b.read(&format!("{PKG}/dist/index.js")).contains("edited-in-ws2"));
+    assert!(b
+        .read(&format!("{PKG}/dist/index.js"))
+        .contains("edited-in-ws2"));
     // (the install adds the component's own dependencies to the store: what was there stays as it was)
     let after = store_state(&b);
-    assert!(before.iter().all(|(p, bytes)| after.get(p) == Some(bytes)), "a store file changed");
+    assert!(
+        before.iter().all(|(p, bytes)| after.get(p) == Some(bytes)),
+        "a store file changed"
+    );
 }
 
 #[test]
@@ -112,8 +146,13 @@ fn import_without_install_then_compile_leaves_the_installed_package_untouched() 
     assert_component_link(&b);
     edit(&b, "edited-in-ws2");
     b.bit("compile");
-    assert!(b.read(&format!("{PKG}/dist/index.js")).contains("edited-in-ws2"));
-    assert!(before == installed_state(&b), "the installed package or the store changed");
+    assert!(b
+        .read(&format!("{PKG}/dist/index.js"))
+        .contains("edited-in-ws2"));
+    assert!(
+        before == installed_state(&b),
+        "the installed package or the store changed"
+    );
 }
 
 /// The race a watcher hits: it compiles a newly imported component before its link replaced the installed
@@ -129,8 +168,13 @@ fn compiling_while_the_installed_link_is_still_there_links_the_component_first()
     edit(&b, "compiled-over-the-link");
     b.bit("compile");
     assert_component_link(&b);
-    assert!(b.read(&format!("{PKG}/dist/index.js")).contains("compiled-over-the-link"));
-    assert!(before == installed_state(&b), "the installed package or the store changed");
+    assert!(b
+        .read(&format!("{PKG}/dist/index.js"))
+        .contains("compiled-over-the-link"));
+    assert!(
+        before == installed_state(&b),
+        "the installed package or the store changed"
+    );
 }
 
 struct Watcher(Child);
@@ -145,8 +189,15 @@ impl Drop for Watcher {
 /// No compile writing the package (`<pkg>/.dist-*`) for 1.5 s straight: longer than the watcher's poll interval.
 fn wait_until_quiet(b: &Helper) {
     let (start, mut quiet_since) = (Instant::now(), Instant::now());
-    while quiet_since.elapsed() < Duration::from_millis(1500) && start.elapsed() < Duration::from_secs(30) {
-        if fs::read_dir(b.path(PKG)).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".dist-")) {
+    while quiet_since.elapsed() < Duration::from_millis(1500)
+        && start.elapsed() < Duration::from_secs(30)
+    {
+        if fs::read_dir(b.path(PKG))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".dist-"))
+        {
             quiet_since = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -157,7 +208,13 @@ fn wait_until_quiet(b: &Helper) {
 /// dist file by file and removed last) is gone - the package dir isn't still being written when the test changes it.
 fn wait_for(b: &Helper, relative: &str, needle: &str) -> bool {
     let start = Instant::now();
-    let compiling = || fs::read_dir(b.path(PKG)).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".dist-"));
+    let compiling = || {
+        fs::read_dir(b.path(PKG))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".dist-"))
+    };
     while start.elapsed() < Duration::from_secs(30) {
         if fs::read_to_string(b.path(relative)).is_ok_and(|s| s.contains(needle)) && !compiling() {
             return true;
@@ -173,12 +230,29 @@ fn a_watcher_compiling_an_imported_component_leaves_the_installed_package_untouc
     let installed_link = fs::read_link(b.path(PKG)).unwrap();
     let before = installed_state(&b);
     let log = fs::File::create(b.root.join("watch.log")).unwrap();
-    let child = Command::new(bin()).current_dir(&b.ws).arg("watch").env("HOME", b.root.join("home")).env("USERPROFILE", b.root.join("home")).env("LOCALAPPDATA", b.root.join("home").join("AppData").join("Local")).env("CI", "1").stdout(Stdio::from(log.try_clone().unwrap())).stderr(Stdio::from(log)).spawn().unwrap();
+    let child = Command::new(bin())
+        .current_dir(&b.ws)
+        .arg("watch")
+        .env("HOME", b.root.join("home"))
+        .env("USERPROFILE", b.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            b.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .unwrap();
     let _w = Watcher(child);
     std::thread::sleep(Duration::from_secs(3));
     b.bit(&format!("import {R}/comp1 -x"));
     edit(&b, "watched-once");
-    assert!(wait_for(&b, &format!("{PKG}/dist/index.js"), "watched-once"), "{}", fs::read_to_string(b.root.join("watch.log")).unwrap_or_default());
+    assert!(
+        wait_for(&b, &format!("{PKG}/dist/index.js"), "watched-once"),
+        "{}",
+        fs::read_to_string(b.root.join("watch.log")).unwrap_or_default()
+    );
     assert_component_link(&b);
     // (a late duplicate of the change - the watcher's once-a-second poll backs the OS events up - may still be
     // compiling: the package is swapped once it's done)
@@ -187,14 +261,27 @@ fn a_watcher_compiling_an_imported_component_leaves_the_installed_package_untouc
     fs::remove_dir_all(b.path(PKG)).unwrap();
     symlink(&installed_link, b.path(PKG)).unwrap();
     edit(&b, "watched-twice");
-    assert!(wait_for(&b, &format!("{PKG}/dist/index.js"), "watched-twice"), "{}", fs::read_to_string(b.root.join("watch.log")).unwrap_or_default());
+    assert!(
+        wait_for(&b, &format!("{PKG}/dist/index.js"), "watched-twice"),
+        "{}",
+        fs::read_to_string(b.root.join("watch.log")).unwrap_or_default()
+    );
     assert_component_link(&b);
-    assert!(before == installed_state(&b), "the installed package or the store changed");
+    assert!(
+        before == installed_state(&b),
+        "the installed package or the store changed"
+    );
 }
 
 /// The installed package at the component's name again: a link into .pnpm, its published package.json.
 fn assert_installed_link(b: &Helper) {
-    assert!(fs::symlink_metadata(b.path(PKG)).unwrap().file_type().is_symlink(), "{PKG} isn't the installed package's link");
+    assert!(
+        fs::symlink_metadata(b.path(PKG))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "{PKG} isn't the installed package's link"
+    );
     let pj: Value = serde_json::from_str(&b.read(&format!("{PKG}/package.json"))).unwrap();
     assert_ne!(pj["_bit_local"], true, "{pj}");
     assert_eq!(pj["version"], "0.0.1", "{pj}");
@@ -211,7 +298,10 @@ fn remove_links_the_installed_package_back() {
     // (--force: the edit made it modified)
     b.bit(&format!("remove {R}/comp1 --silent --force"));
     assert_installed_link(&b);
-    assert!(before == installed_state(&b), "the installed package or the store changed");
+    assert!(
+        before == installed_state(&b),
+        "the installed package or the store changed"
+    );
 }
 
 #[test]
@@ -233,7 +323,14 @@ fn install_force_repairs_a_package_copy_written_into() {
     fs::remove_file(&file).unwrap();
     fs::write(&file, "corrupted").unwrap();
     b.bit("install");
-    assert_eq!(fs::read_to_string(&file).unwrap(), "corrupted", "a plain install repaired it: update this case");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "corrupted",
+        "a plain install repaired it: update this case"
+    );
     b.bit("install --force");
-    assert!(before == installed_state(&b), "install --force didn't restore the package from the store");
+    assert!(
+        before == installed_state(&b),
+        "install --force didn't restore the package from the store"
+    );
 }

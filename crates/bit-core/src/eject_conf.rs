@@ -30,20 +30,36 @@ pub fn eject_conf(ws: &Workspace, pattern: &str, opts: &EjectConfOptions) -> Res
     // every file is computed before anything is written: one existing file fails them all, like legacy
     let mut files: Vec<(PathBuf, ComponentJson)> = Vec::new();
     for id in &ids {
-        let entry = bitmap.entries.iter().find(|e| e.id() == *id).expect("matched entry");
+        let entry = bitmap
+            .entries
+            .iter()
+            .find(|e| e.id() == *id)
+            .expect("matched entry");
         let dir = ws.root.join(entry.root_dir());
         if ComponentJson::path(&dir).exists() && !opts.override_ {
-            bail!("config file at {} already exists. use override in case you want to override it", ComponentJson::path(&dir).display());
+            bail!(
+                "config file at {} already exists. use override in case you want to override it",
+                ComponentJson::path(&dir).display()
+            );
         }
         files.push((dir, config_file(ws, &ctx, entry, opts.propagate)?));
     }
     let mut written = Vec::new();
     for (dir, file) in &files {
         let path = file.write(dir, true)?;
-        written.push(path.strip_prefix(&ws.root).map(PathBuf::from).unwrap_or(path));
+        written.push(
+            path.strip_prefix(&ws.root)
+                .map(PathBuf::from)
+                .unwrap_or(path),
+        );
     }
     for id in &ids {
-        if let Some(obj) = bitmap.entries.iter_mut().find(|e| e.id() == *id).and_then(|e| e.value.as_object_mut()) {
+        if let Some(obj) = bitmap
+            .entries
+            .iter_mut()
+            .find(|e| e.id() == *id)
+            .and_then(|e| e.value.as_object_mut())
+        {
             obj.shift_remove("config");
         }
     }
@@ -69,10 +85,19 @@ pub fn rewrite_from_versions(ws: &Workspace, ids: &[ComponentId]) -> Result<()> 
 
 /// A component's component.json as eject-conf writes it: its merged config as `ctx` loads it (without the
 /// variants), internal fields left out.
-fn config_file(ws: &Workspace, ctx: &WorkspaceContext, entry: &BitMapEntry, propagate: bool) -> Result<ComponentJson> {
+fn config_file(
+    ws: &Workspace,
+    ctx: &WorkspaceContext,
+    entry: &BitMapEntry,
+    propagate: bool,
+) -> Result<ComponentJson> {
     let id = entry.id();
     let repo = Repository::open(&ws.scope_path).ok();
-    let model = crate::aspect_cmd::stored_version(repo.as_ref(), &id, entry.version()).unwrap_or_else(|| Version { hash: String::new(), value: json!({ "extensions": [], "files": [] }) });
+    let model = crate::aspect_cmd::stored_version(repo.as_ref(), &id, entry.version())
+        .unwrap_or_else(|| Version {
+            hash: String::new(),
+            value: json!({ "extensions": [], "files": [] }),
+        });
     let (_, issues) = from_filesystem(ctx, entry, &[], &Default::default(), &model)?;
     let mut extensions = Map::new();
     for (name, cfg, version) in &issues.extensions {
@@ -81,22 +106,43 @@ fn config_file(ws: &Workspace, ctx: &WorkspaceContext, entry: &BitMapEntry, prop
             Some(v) if !is_workspace_env(ctx, &issues.extensions, name) => format!("{name}@{v}"),
             _ => name.clone(),
         };
-        let mut cfg = if cfg.is_object() { cfg.clone() } else { json!({}) };
+        let mut cfg = if cfg.is_object() {
+            cfg.clone()
+        } else {
+            json!({})
+        };
         if let Some(o) = cfg.as_object_mut() {
             o.shift_remove("__specific");
         }
         extensions.insert(key, cfg);
     }
-    let scope = if id.scope.is_empty() { ws.default_scope()?.unwrap_or_default() } else { id.scope.clone() };
+    let scope = if id.scope.is_empty() {
+        ws.default_scope()?.unwrap_or_default()
+    } else {
+        id.scope.clone()
+    };
     let mut component_id = json!({ "scope": scope, "name": id.name });
     if !entry.version().is_empty() {
         component_id["version"] = entry.version().into();
     }
-    Ok(ComponentJson { component_id, propagate, default_scope: None, extensions })
+    Ok(ComponentJson {
+        component_id,
+        propagate,
+        default_scope: None,
+        extensions,
+    })
 }
 
 /// `name` is the component's env (teambit.envs/envs's `env`) and a workspace component.
-fn is_workspace_env(ctx: &WorkspaceContext, exts: &[(String, Value, Option<String>)], name: &str) -> bool {
-    let env = exts.iter().find(|(n, _, _)| n == ENVS_ASPECT).and_then(|(_, c, _)| c["env"].as_str()).map(|e| crate::component_json::bare_id(e).to_string());
+fn is_workspace_env(
+    ctx: &WorkspaceContext,
+    exts: &[(String, Value, Option<String>)],
+    name: &str,
+) -> bool {
+    let env = exts
+        .iter()
+        .find(|(n, _, _)| n == ENVS_ASPECT)
+        .and_then(|(_, c, _)| c["env"].as_str())
+        .map(|e| crate::component_json::bare_id(e).to_string());
     env.as_deref() == Some(name) && ctx.components.contains_key(&ctx.parse_id(name).0)
 }

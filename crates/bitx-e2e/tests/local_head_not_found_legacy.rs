@@ -21,7 +21,10 @@ use std::process::Command;
 const R: &str = "remote";
 
 fn head_of(h: &Helper, id: &str) -> String {
-    h.json(&format!("cat-component {id}"))["head"].as_str().expect("head").to_string()
+    h.json(&format!("cat-component {id}"))["head"]
+        .as_str()
+        .expect("head")
+        .to_string()
 }
 
 fn object_path(h: &Helper, hash: &str) -> std::path::PathBuf {
@@ -35,18 +38,34 @@ fn delete_object(h: &Helper, hash: &str) {
 }
 
 fn sha1(s: &str) -> String {
-    let out = Command::new(posix_tool("sh")).arg("-c").arg(format!("printf '%s' '{s}' | {}", if cfg!(windows) { "sha1sum" } else { "shasum" })).output().unwrap();
+    let out = Command::new(posix_tool("sh"))
+        .arg("-c")
+        .arg(format!(
+            "printf '%s' '{s}' | {}",
+            if cfg!(windows) { "sha1sum" } else { "shasum" }
+        ))
+        .output()
+        .unwrap();
     String::from_utf8_lossy(&out.stdout)[..40].to_string()
 }
 
 /// `bit import ... --objects` suggested (legacy's regex `/bit import .*--objects/`).
 fn suggests_import_objects(out: &str) -> bool {
-    out.lines().any(|l| l.find("bit import").or_else(|| l.find("bitx import")).is_some_and(|i| l[i..].contains("--objects")))
+    out.lines().any(|l| {
+        l.find("bit import")
+            .or_else(|| l.find("bitx import"))
+            .is_some_and(|i| l[i..].contains("--objects"))
+    })
 }
 
 fn show_id(h: &Helper, id: &str) -> String {
     let show = h.json(&format!("show {id}"));
-    show.as_array().into_iter().flatten().find(|f| f["title"] == "id").and_then(|f| f["json"].as_str().map(String::from)).unwrap_or_default()
+    show.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == "id")
+        .and_then(|f| f["json"].as_str().map(String::from))
+        .unwrap_or_default()
 }
 
 /// Tagged and exported comp1, a local snap on top, `.bitmap` checked out back to 0.0.1, then the snap's Version
@@ -100,7 +119,10 @@ fn missing_head_remote_has_it() -> (Helper, Helper, String) {
 #[test]
 fn missing_head_show_fetches_the_missing_version() {
     let (_h, consumer, _head) = missing_head_remote_has_it();
-    assert_eq!(show_id(&consumer, &format!("{R}/comp1")), format!("{R}/comp1@0.0.1"));
+    assert_eq!(
+        show_id(&consumer, &format!("{R}/comp1")),
+        format!("{R}/comp1@0.0.1")
+    );
 }
 
 #[test]
@@ -116,7 +138,10 @@ fn missing_head_remote_moved_on_loads_the_fetched_version() {
     author.write("comp1/index.js", "module.exports = () => 'comp1 v2';");
     author.bit("tag");
     author.bit("export");
-    assert_eq!(show_id(&consumer, &format!("{R}/comp1")), format!("{R}/comp1@0.0.1"));
+    assert_eq!(
+        show_id(&consumer, &format!("{R}/comp1")),
+        format!("{R}/comp1@0.0.1")
+    );
 }
 
 #[test]

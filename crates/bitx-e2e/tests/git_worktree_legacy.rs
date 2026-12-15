@@ -26,15 +26,45 @@ use std::process::Command;
 const R: &str = "remote-scope";
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").current_dir(dir).args(args).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
-    assert!(out.status.success(), "git {args:?} in {}: {}{}", dir.display(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}{}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
 /// `bit <args>` run in `dir` (`runCmd(cmd, cwd)`), with the case's HOME: (ok, output).
 fn bit_in(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
-    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .env_remove("BITX_DEBUG")
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+    )
 }
 
 fn must(h: &Helper, dir: &Path, args: &[&str]) -> String {
@@ -45,12 +75,16 @@ fn must(h: &Helper, dir: &Path, args: &[&str]) -> String {
 
 fn json_in(h: &Helper, dir: &Path, args: &[&str]) -> Value {
     let out = must(h, dir, args);
-    serde_json::from_str(&out[out.find(['[', '{']).unwrap()..]).unwrap_or_else(|e| panic!("{args:?}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap()..])
+        .unwrap_or_else(|e| panic!("{args:?}: {e}\n{out}"))
 }
 
 /// `command.getHead(id, cwd)`.
 fn head(h: &Helper, dir: &Path, id: &str) -> String {
-    json_in(h, dir, &["cat-component", id])["head"].as_str().unwrap_or_default().to_string()
+    json_in(h, dir, &["cat-component", id])["head"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `initGitWorkspaceWithExportedComponents(n, gitIgnore)`.
@@ -77,7 +111,17 @@ fn remote_url(h: &Helper) -> String {
 fn with_worktree() -> (Helper, PathBuf, String) {
     let h = git_workspace(2, &["node_modules/", ".bit/"]);
     let wt = PathBuf::from(format!("{}-worktree", h.ws.display()));
-    git(&h.ws, &["worktree", "add", "-q", "-b", "feature-branch", wt.to_str().unwrap()]);
+    git(
+        &h.ws,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature-branch",
+            wt.to_str().unwrap(),
+        ],
+    );
     let first = must(&h, &wt, &["remote", "add", &remote_url(&h)]);
     (h, wt, first)
 }
@@ -95,8 +139,16 @@ fn snapped_in_worktree() -> (Helper, PathBuf, String) {
     let (h, wt, _) = imported_worktree();
     let main_head = head(&h, &h.ws, "comp1");
     must(&h, &wt, &["link"]);
-    fs::write(wt.join("comp1").join("worktree-change.js"), "console.log(\"from worktree\");").unwrap();
-    must(&h, &wt, &["snap", "comp1", "--message", "snap from worktree"]);
+    fs::write(
+        wt.join("comp1").join("worktree-change.js"),
+        "console.log(\"from worktree\");",
+    )
+    .unwrap();
+    must(
+        &h,
+        &wt,
+        &["snap", "comp1", "--message", "snap from worktree"],
+    );
     (h, wt, main_head)
 }
 
@@ -139,7 +191,10 @@ fn list_in_the_worktree_has_the_exported_versions() {
     let list = json_in(&h, &wt, &["list", "--json"]);
     let list = list.as_array().unwrap();
     assert_eq!(list.len(), 2, "{list:?}");
-    let comp1 = list.iter().find(|c| c["id"].as_str().unwrap_or("").contains("comp1")).unwrap();
+    let comp1 = list
+        .iter()
+        .find(|c| c["id"].as_str().unwrap_or("").contains("comp1"))
+        .unwrap();
     assert_eq!(comp1["currentVersion"], "0.0.1", "{comp1}");
 }
 
@@ -189,7 +244,12 @@ fn the_main_workspace_does_not_know_the_worktree_lane() {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|l| l["name"].as_str().or(l["id"]["name"].as_str()).map(str::to_string))
+        .filter_map(|l| {
+            l["name"]
+                .as_str()
+                .or(l["id"]["name"].as_str())
+                .map(str::to_string)
+        })
         .collect();
     assert!(!names.contains(&"worktree-lane".to_string()), "{lanes}");
 }
@@ -199,7 +259,10 @@ fn the_main_workspace_does_not_know_the_worktree_lane() {
 fn removing_the_worktree_removes_its_scope() {
     let (h, wt, _) = snapped_in_worktree();
     must(&h, &wt, &["lane", "create", "worktree-lane"]);
-    git(&h.ws, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    git(
+        &h.ws,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
     git(&h.ws, &["worktree", "prune"]);
     assert!(!wt.exists());
 }
@@ -209,12 +272,24 @@ fn removing_the_worktree_removes_its_scope() {
 fn nested() -> (Helper, PathBuf) {
     let h = git_workspace(1, &["node_modules/", ".bit/", "nested-wt/"]);
     let wt = h.ws.join("nested-wt");
-    git(&h.ws, &["worktree", "add", "-q", "-b", "nested-branch", wt.to_str().unwrap()]);
+    git(
+        &h.ws,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "nested-branch",
+            wt.to_str().unwrap(),
+        ],
+    );
     (h, wt)
 }
 
 fn main_objects_non_empty(h: &Helper) -> bool {
-    fs::read_dir(h.ws.join(".bit").join("objects")).map(|mut d| d.next().is_some()).unwrap_or(false)
+    fs::read_dir(h.ws.join(".bit").join("objects"))
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false)
 }
 
 /// … › a worktree nested inside the main workspace directory › bit init --reset-scope as the first command in the

@@ -26,11 +26,16 @@ fn scope_name(scope_json: &Path) -> String {
 /// `workspaceJsonc.read()` + set `defaultScope` + `write()`.
 fn set_default_scope(h: &Helper, scope: &str) {
     let s = h.read("workspace.jsonc");
-    let start = s.find("\"defaultScope\"").expect("defaultScope in workspace.jsonc");
+    let start = s
+        .find("\"defaultScope\"")
+        .expect("defaultScope in workspace.jsonc");
     let value_start = start + s[start..].find(':').unwrap() + 1;
     let q1 = value_start + s[value_start..].find('"').unwrap();
     let q2 = q1 + 1 + s[q1 + 1..].find('"').unwrap();
-    h.write("workspace.jsonc", &format!("{}\"{scope}\"{}", &s[..q1], &s[q2 + 1..]));
+    h.write(
+        "workspace.jsonc",
+        &format!("{}\"{scope}\"{}", &s[..q1], &s[q2 + 1..]),
+    );
 }
 
 #[test]
@@ -43,13 +48,18 @@ fn loads_a_valid_workspace_and_three_different_scopes() {
     assert!(scope_name(&h.root.join(R).join("scope.json")).starts_with(R));
     let ws_dir = h.ws.file_name().unwrap().to_string_lossy().to_string();
     let local = scope_name(&h.path(".bit/scope.json"));
-    assert!(local.starts_with(&ws_dir), "local scope name {local} should start with {ws_dir}");
+    assert!(
+        local.starts_with(&ws_dir),
+        "local scope name {local} should start with {ws_dir}"
+    );
 }
 
 #[test]
 fn throws_when_default_scope_is_invalid() {
     let h = Helper::with_remote(R);
     set_default_scope(&h, "hi/");
-    assert!(h.read("workspace.jsonc").contains("\"defaultScope\": \"hi/\""));
+    assert!(h
+        .read("workspace.jsonc")
+        .contains("\"defaultScope\": \"hi/\""));
     h.fails("status");
 }

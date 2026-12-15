@@ -35,7 +35,10 @@ fn the_lane_is_on_the_remote() {
 fn removing_an_unmerged_remote_lane_without_force_is_refused() {
     let h = exported_lane();
     let out = h.fails(&format!("lane remove {R}/dev --remote --silent"));
-    assert!(out.contains("unable to remove dev lane, it is not fully merged"), "{out}");
+    assert!(
+        out.contains("unable to remove dev lane, it is not fully merged"),
+        "{out}"
+    );
     assert_eq!(remote_lanes(&h).len(), 1);
 }
 
@@ -54,5 +57,8 @@ fn removing_a_removed_remote_lane_is_lane_not_found() {
     let h = exported_lane();
     h.bit(&format!("lane remove {R}/dev --force --remote --silent"));
     let out = h.fails(&format!("lane remove {R}/dev --remote --silent --force"));
-    assert!(out.contains(&format!("lane \"{R}/dev\" was not found in scope \"{R}\"")), "{out}");
+    assert!(
+        out.contains(&format!("lane \"{R}/dev\" was not found in scope \"{R}\"")),
+        "{out}"
+    );
 }

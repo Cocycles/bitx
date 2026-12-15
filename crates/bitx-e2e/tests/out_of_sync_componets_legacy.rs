@@ -62,7 +62,12 @@ fn reinit_remote(h: &Helper) {
 
 /// `listRemoteScopeParsed`: the ids on the remote.
 fn remote_ids(h: &Helper) -> Vec<String> {
-    h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    h.json(&format!("list {R}"))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 fn bar_foo_tagged() -> Helper {
@@ -74,7 +79,15 @@ fn bar_foo_tagged() -> Helper {
 
 fn assert_clean(h: &Helper) {
     let s = h.status();
-    for key in ["newComponents", "modifiedComponents", "stagedComponents", "componentsWithIssues", "invalidComponents", "outdatedComponents", "pendingUpdatesFromMain"] {
+    for key in [
+        "newComponents",
+        "modifiedComponents",
+        "stagedComponents",
+        "componentsWithIssues",
+        "invalidComponents",
+        "outdatedComponents",
+        "pendingUpdatesFromMain",
+    ] {
         assert!(s[key].as_array().is_none_or(|a| a.is_empty()), "{key}: {s}");
     }
 }
@@ -141,7 +154,10 @@ fn no_components_staged_in_scope_export_all_leaves_the_workspace() {
     let (h, _oos) = no_components_staged_in_scope();
     h.bit("export");
     let bm = h.bitmap();
-    assert!(bm.get("bar/foo").is_none() && bm.get(format!("{R}/bar/foo")).is_none(), "{bm}");
+    assert!(
+        bm.get("bar/foo").is_none() && bm.get(format!("{R}/bar/foo")).is_none(),
+        "{bm}"
+    );
 }
 
 /// … › bit export id › should throw an error saying the component does not exist (MissingBitMapComponent)
@@ -177,7 +193,10 @@ fn exported_version_missing_locally() -> Helper {
 fn exported_version_missing_locally_status_suggests_import() {
     let h = exported_version_missing_locally();
     let out = h.bit("status");
-    assert!(out.contains("bar/foo") && out.contains("2.0.0") && out.contains("bitx import"), "{out}");
+    assert!(
+        out.contains("bar/foo") && out.contains("2.0.0") && out.contains("bitx import"),
+        "{out}"
+    );
 }
 
 /// … › bit show › should throw an error suggesting to import the components

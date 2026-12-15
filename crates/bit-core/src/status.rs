@@ -1,7 +1,7 @@
 //! Workspace status (compat mode), mirroring scopes/component/status/status.main.runtime.ts.
 
-use std::collections::{HashMap, HashSet};
 use crate::program::BIT;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -151,13 +151,30 @@ impl ComponentStatus {
         let missing_on_fs = self.issues.missing_on_fs();
         // (manifest mode: an unpublished package's missing packages are a warning - see missing_packages_soft)
         if !missing_on_fs.is_empty() && !self.issues.missing_packages_soft {
-            out.push(("MissingPackagesDependenciesOnFs", missing_on_fs.into_iter().collect()));
+            out.push((
+                "MissingPackagesDependenciesOnFs",
+                missing_on_fs.into_iter().collect(),
+            ));
         }
         if !self.issues.relative_to_components.is_empty() {
             // `file -> "import" (component)`, as legacy prints them
-            let detailed: Vec<String> =
-                self.issues.relative_imports.iter().flat_map(|(f, list)| list.iter().map(move |(spec, c)| format!("{f} -> \"{spec}\" ({c})"))).collect();
-            out.push(("RelativeComponentsAuthored", if detailed.is_empty() { self.issues.relative_to_components.iter().cloned().collect() } else { detailed }));
+            let detailed: Vec<String> = self
+                .issues
+                .relative_imports
+                .iter()
+                .flat_map(|(f, list)| {
+                    list.iter()
+                        .map(move |(spec, c)| format!("{f} -> \"{spec}\" ({c})"))
+                })
+                .collect();
+            out.push((
+                "RelativeComponentsAuthored",
+                if detailed.is_empty() {
+                    self.issues.relative_to_components.iter().cloned().collect()
+                } else {
+                    detailed
+                },
+            ));
         }
         if self.issues.self_reference {
             out.push(("SelfReference", vec![]));
@@ -169,19 +186,36 @@ impl ComponentStatus {
             out.push(("NonLoadedEnv", vec![env.clone()]));
         }
         if !self.issues.import_non_main.is_empty() {
-            out.push(("ImportNonMainFiles", self.issues.import_non_main.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
+            out.push((
+                "ImportNonMainFiles",
+                self.issues
+                    .import_non_main
+                    .iter()
+                    .map(|(f, v)| format!("{f} -> {}", v.join(", ")))
+                    .collect(),
+            ));
         }
         if let Some(pkg) = &self.duplicate_package {
             out.push(("DuplicateComponentAndPackage", vec![pkg.clone()]));
         }
         if !self.issues.missing_files.is_empty() {
-            out.push(("MissingDependenciesOnFs", self.issues.missing_files.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
+            out.push((
+                "MissingDependenciesOnFs",
+                self.issues
+                    .missing_files
+                    .iter()
+                    .map(|(f, v)| format!("{f} -> {}", v.join(", ")))
+                    .collect(),
+            ));
         }
         if let Some(main) = &self.issues.main_file_removed {
             out.push(("MainFileRemoved", vec![main.clone()]));
         }
         if !self.issues.missing_manual.is_empty() {
-            out.push(("MissingManuallyConfiguredPackages", self.issues.missing_manual.iter().cloned().collect()));
+            out.push((
+                "MissingManuallyConfiguredPackages",
+                self.issues.missing_manual.iter().cloned().collect(),
+            ));
         }
         if !self.circular_with.is_empty() {
             out.push(("CircularDependencies", self.circular_with.clone()));
@@ -196,7 +230,14 @@ impl ComponentStatus {
             out.push(("RemovedEnv", vec![env.clone()]));
         }
         if !self.issues.untracked.is_empty() {
-            out.push(("UntrackedDependencies", self.issues.untracked.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
+            out.push((
+                "UntrackedDependencies",
+                self.issues
+                    .untracked
+                    .iter()
+                    .map(|(f, v)| format!("{f} -> {}", v.join(", ")))
+                    .collect(),
+            ));
         }
         // the issues the workspace or the component's config ignores (teambit.component/issues `ignoreIssues`)
         out.retain(|(t, _)| !self.ignored_issues.iter().any(|i| i == t));
@@ -239,13 +280,24 @@ impl StatusReport {
     /// The API changes of each component with changes of its own (new ones have no API to compare): what
     /// `bitx status` shows on each changed row. Syntax only, from the cache for the version side: cheap.
     pub fn with_api(mut self, ws: &Workspace) -> Self {
-        let ids: Vec<ComponentId> = self.components.iter().filter(|c| c.has_own_changes() && !c.is_new).map(|c| c.id.clone()).collect();
+        let ids: Vec<ComponentId> = self
+            .components
+            .iter()
+            .filter(|c| c.has_own_changes() && !c.is_new)
+            .map(|c| c.id.clone())
+            .collect();
         if ids.is_empty() {
             self.api = Some(Default::default());
             return self;
         }
         match crate::api::workspace_changes(ws, &ids) {
-            Ok(v) => self.api = Some(v.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect()),
+            Ok(v) => {
+                self.api = Some(
+                    v.into_iter()
+                        .filter_map(|(id, c)| c.map(|c| (id, c)))
+                        .collect(),
+                )
+            }
             // said, not swallowed: no verdict on a row isn't "no API change"
             Err(e) => {
                 self.api = None;
@@ -266,14 +318,26 @@ impl StatusReport {
     /// cache `with_judged_api` and `refine_reviews_for_cache` write), and syntax's for the rest - never running
     /// TypeScript. Returns the components whose verdicts are syntax's pending TypeScript (`refine_reviews_cached`):
     /// what `bitx status` judges behind itself, for the next run.
-    pub fn with_cached_api(self, ws: &Workspace) -> (Self, std::collections::BTreeSet<ComponentId>) {
+    pub fn with_cached_api(
+        self,
+        ws: &Workspace,
+    ) -> (Self, std::collections::BTreeSet<ComponentId>) {
         let mut me = self.with_api(ws);
         let mut pending = std::collections::BTreeSet::new();
         if let Some(api) = me.api.take() {
-            let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
+            let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> =
+                api.into_iter().map(|(id, c)| (id, Some(c))).collect();
             let pass = crate::api::refine_reviews_cached(ws, &mut list);
-            pending = list.iter().filter(|(id, _)| pass.pending.contains(&id.to_string())).map(|(id, _)| id.clone()).collect();
-            me.api = Some(list.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
+            pending = list
+                .iter()
+                .filter(|(id, _)| pass.pending.contains(&id.to_string()))
+                .map(|(id, _)| id.clone())
+                .collect();
+            me.api = Some(
+                list.into_iter()
+                    .filter_map(|(id, c)| c.map(|c| (id, c)))
+                    .collect(),
+            );
         }
         (me, pending)
     }
@@ -282,17 +346,28 @@ impl StatusReport {
     /// ones, and syntax's where it settles them) and before TypeScript judges the rest - with the components it's
     /// about to judge, whose verdicts are syntax's until then. Not called when there's nothing to judge. The report
     /// it returns is `with_judged_api`'s.
-    pub fn with_judged_api_live(self, ws: &Workspace, before_judging: &mut dyn FnMut(&StatusReport, &std::collections::BTreeSet<ComponentId>)) -> Self {
+    pub fn with_judged_api_live(
+        self,
+        ws: &Workspace,
+        before_judging: &mut dyn FnMut(&StatusReport, &std::collections::BTreeSet<ComponentId>),
+    ) -> Self {
         let mut me = self.with_api(ws);
         if let Some(api) = me.api.take() {
-            let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
-            let mut standing = |api: &std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, judging: &std::collections::BTreeSet<ComponentId>| {
-                me.api = Some(api.clone());
-                before_judging(&me, judging);
-                me.api = None;
-            };
+            let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> =
+                api.into_iter().map(|(id, c)| (id, Some(c))).collect();
+            let mut standing =
+                |api: &std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>,
+                 judging: &std::collections::BTreeSet<ComponentId>| {
+                    me.api = Some(api.clone());
+                    before_judging(&me, judging);
+                    me.api = None;
+                };
             crate::api::refine_reviews_live(ws, &mut list, &mut standing);
-            me.api = Some(list.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
+            me.api = Some(
+                list.into_iter()
+                    .filter_map(|(id, c)| c.map(|c| (id, c)))
+                    .collect(),
+            );
         }
         me
     }
@@ -318,7 +393,11 @@ pub fn status_derived_deps(ws: &Workspace) -> Result<StatusReport> {
 /// already has versions of (re-added after export, an edited .bitmap) is at the scope's latest - else the next tag
 /// would write a second history from 0.0.1 - and an exported component's entry carries its scope. Writes .bitmap
 /// when it changed; returns whether it did. Not on a lane.
-pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::BitMap, r: &Repository) -> Result<bool> {
+pub fn sync_bitmap_with_scope(
+    ws: &Workspace,
+    bitmap: &mut crate::workspace::BitMap,
+    r: &Repository,
+) -> Result<bool> {
     // manifest mode: a release pull request's soft tags already released, and its deletions (bit.lock isn't committed
     // back after the release): the released versions are the current ones - else every later change would read the
     // released ones as changes and snap them again
@@ -338,7 +417,12 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
         let mut synced = released;
         // (manifest mode: a new package with a soft tag is the settle's - adopted only when the version is its own)
         let manifest = ws.is_manifest_mode();
-        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()).filter(|e| !(manifest && e.is_new() && e.next_version().is_some())) {
+        for e in bitmap
+            .entries
+            .iter_mut()
+            .filter(|e| e.is_new() || e.scope().is_empty())
+            .filter(|e| !(manifest && e.is_new() && e.next_version().is_some()))
+        {
             let id = e.id();
             let model = match ModelComponent::load(r, &id) {
                 Ok(Some(m)) => m,
@@ -349,12 +433,17 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                     continue;
                 }
             };
-            let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
-            let exported = model.value["remotes"].as_array().is_some_and(|a| !a.is_empty());
+            let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else {
+                continue;
+            };
+            let exported = model.value["remotes"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
             let new = e.is_new();
             // manifest mode: a package added back after its deletion was released - its scope's head records the
             // deletion: recovered by the next tag (legacy `bit recover`), not left deleted with unchanged files
-            let recovering = new && ws.is_manifest_mode() && crate::import::head_is_deleted(r, &head);
+            let recovering =
+                new && ws.is_manifest_mode() && crate::import::head_is_deleted(r, &head);
             if let Some(o) = e.value.as_object_mut() {
                 if new {
                     o.insert("version".into(), model.display_version(&head).into());
@@ -363,11 +452,18 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                 if recovering {
                     let config = o.entry("config").or_insert_with(|| serde_json::json!({}));
                     if let Some(c) = config.as_object_mut() {
-                        c.insert("teambit.component/remove".into(), serde_json::json!({ "removed": false }));
+                        c.insert(
+                            "teambit.component/remove".into(),
+                            serde_json::json!({ "removed": false }),
+                        );
                     }
                 }
                 // exported: the entry carries its scope (export writes it; an older .bitmap may not)
-                if exported && o.get("scope").and_then(|s| s.as_str()).is_none_or(str::is_empty) {
+                if exported
+                    && o.get("scope")
+                        .and_then(|s| s.as_str())
+                        .is_none_or(str::is_empty)
+                {
                     o.insert("scope".into(), id.scope.clone().into());
                     synced = true;
                 }
@@ -375,7 +471,13 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
         }
         // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy) - the
         // models read in parallel, the entries checked in order
-        let models: Vec<Option<_>> = bitmap.entries.par_iter().map(|e| (!e.is_new() && !e.version().is_empty()).then(|| ModelComponent::load(r, &e.id()))).collect();
+        let models: Vec<Option<_>> = bitmap
+            .entries
+            .par_iter()
+            .map(|e| {
+                (!e.is_new() && !e.version().is_empty()).then(|| ModelComponent::load(r, &e.id()))
+            })
+            .collect();
         for (e, model) in bitmap.entries.iter_mut().zip(models) {
             let Some(model) = model else { continue };
             let model = match model {
@@ -413,7 +515,9 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                     }
                 }
             }
-            let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
+            let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else {
+                continue;
+            };
             if let Some(o) = e.value.as_object_mut() {
                 o.insert("version".into(), model.display_version(&head).into());
                 synced = true;
@@ -428,7 +532,19 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
 
 /// Whether a directory holds any file, ignored or not (none: the component's files were deleted).
 fn dir_has_any_file(dir: &std::path::Path) -> bool {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_type().is_ok_and(|t| if t.is_dir() { dir_has_any_file(&e.path()) } else { true }))
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_type().is_ok_and(|t| {
+                if t.is_dir() {
+                    dir_has_any_file(&e.path())
+                } else {
+                    true
+                }
+            })
+        })
 }
 
 /// A .bitmap version the local scope lacks that the component's remote has: the objects are outdated (legacy
@@ -446,13 +562,26 @@ fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
     let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
     let fetched = match crate::remote::Remote::new().fetch(&id.scope, &[id.object_hash()], opts) {
         Ok(f) => f,
-        Err(e) if !crate::remote::is_unreachable(&e) && format!("{e:#}").to_lowercase().contains("not found") => return Ok(false),
+        Err(e)
+            if !crate::remote::is_unreachable(&e)
+                && format!("{e:#}").to_lowercase().contains("not found") =>
+        {
+            return Ok(false)
+        }
         Err(e) => return Err(e),
     };
-    Ok(fetched.iter().filter(|f| f.object.kind == crate::object::ObjectType::Component).filter_map(|f| f.object.json_value().ok()).any(|c| c["versions"][version].is_string()))
+    Ok(fetched
+        .iter()
+        .filter(|f| f.object.kind == crate::object::ObjectType::Component)
+        .filter_map(|f| f.object.json_value().ok())
+        .any(|c| c["versions"][version].is_string()))
 }
 
-fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> Result<StatusReport> {
+fn status_with(
+    ws: &Workspace,
+    lock_first: bool,
+    derive_manifest_deps: bool,
+) -> Result<StatusReport> {
     // external package manager mode leaves the root component to the other package manager (legacy refuses both)
     if let Some(cfg) = ws.config()? {
         let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -466,12 +595,21 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let lap = |what: &str| {
         let ms = t0.elapsed().as_millis();
         let line = format!("status: {what} at {ms} ms");
-        if ms >= 1000 || crate::progress::logs_to_console() { crate::progress::log(&line) } else { crate::progress::debug(&line) }
+        if ms >= 1000 || crate::progress::logs_to_console() {
+            crate::progress::log(&line)
+        } else {
+            crate::progress::debug(&line)
+        }
     };
     let mut bitmap = ws.bitmap()?;
     // no scope yet is no scope; one that can't be opened (an interrupted commit that can't be recovered) is an error,
     // not every component pending import
-    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
+    let repo =
+        if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() {
+            Some(Repository::open(&ws.scope_path)?)
+        } else {
+            None
+        };
     if let Some(r) = &repo {
         // (read-only: the synced .bitmap isn't written, so it's the one in memory)
         if sync_bitmap_with_scope(ws, &mut bitmap, r)? && !crate::read_only::on() {
@@ -492,14 +630,27 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         StatCache::disabled()
     };
     let refs = repo.as_ref().map(RemoteRefs::new);
-    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let root_dirs: Vec<String> = bitmap
+        .entries
+        .iter()
+        .map(|e| e.root_dir().to_string())
+        .collect();
     let mut ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     ctx.lock_first = lock_first;
     if ws.scope_path.is_dir() {
-        ctx.scan_cache = crate::deps::ScanCache::load(ws.scope_path.join("cache").join("nbit").join("scan-cache.json"));
+        ctx.scan_cache = crate::deps::ScanCache::load(
+            ws.scope_path
+                .join("cache")
+                .join("nbit")
+                .join("scan-cache.json"),
+        );
     }
     ctx.derive_manifest_deps = derive_manifest_deps;
-    let unmerged: HashSet<ComponentId> = repo.as_ref().map(read_unmerged).transpose()?.unwrap_or_default();
+    let unmerged: HashSet<ComponentId> = repo
+        .as_ref()
+        .map(read_unmerged)
+        .transpose()?
+        .unwrap_or_default();
     lap("setup");
 
     // on a lane, an entry not available on it (main's component, kept in the bitmap by lane switch) isn't a
@@ -508,21 +659,44 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         .entries
         .par_iter()
         .filter(|e| lane_id.is_none() || e.is_available_on_current_lane())
-        .map(|entry| component_status(ws, &ctx, repo.as_ref(), refs.as_ref(), lane.as_ref(), &unmerged, &ignore, &cache, entry, &root_dirs))
+        .map(|entry| {
+            component_status(
+                ws,
+                &ctx,
+                repo.as_ref(),
+                refs.as_ref(),
+                lane.as_ref(),
+                &unmerged,
+                &ignore,
+                &cache,
+                entry,
+                &root_dirs,
+            )
+        })
         .collect::<Result<_>>()?;
     components.sort_by(|a, b| a.id.cmp(&b.id));
     lap(&format!("{} components", components.len()));
     // crates, Python projects and Java modules: the workspace components their manifests depend on (npm packages'
     // come from their imports, above)
-    let dirs: Vec<(ComponentId, String)> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    let dirs: Vec<(ComponentId, String)> = bitmap
+        .entries
+        .iter()
+        .map(|e| (e.id(), e.root_dir().to_string()))
+        .collect();
     // (and what they import of each other without declaring it)
-    let crate::toolchain::ManifestGraph { deps: manifest_deps, dev_only, mut undeclared, .. } = crate::toolchain::manifest_graph(&ws.root, &dirs);
+    let crate::toolchain::ManifestGraph {
+        deps: manifest_deps,
+        dev_only,
+        mut undeclared,
+        ..
+    } = crate::toolchain::manifest_graph(&ws.root, &dirs);
     for c in components.iter_mut() {
         for d in manifest_deps.get(&c.id).into_iter().flatten() {
             if !c.fs_component_deps.contains(d) {
                 c.fs_component_deps.push(d.clone());
             }
-            c.manifest_deps.push((d.clone(), dev_only.contains(&(c.id.clone(), d.clone()))));
+            c.manifest_deps
+                .push((d.clone(), dev_only.contains(&(c.id.clone(), d.clone()))));
         }
         if let Some(u) = undeclared.remove(&c.id) {
             c.undeclared_imports = u;
@@ -536,11 +710,25 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let policy: std::collections::BTreeSet<String> = {
         let cfg = ws.config()?.unwrap_or(serde_json::Value::Null);
         let p = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
-        ["dependencies", "peerDependencies"].iter().flat_map(|k| p[*k].as_object().into_iter().flat_map(|o| o.keys().cloned())).collect()
+        ["dependencies", "peerDependencies"]
+            .iter()
+            .flat_map(|k| {
+                p[*k]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|o| o.keys().cloned())
+            })
+            .collect()
     };
     if !policy.is_empty() {
-        let root = bitmap.entries.iter().find(|e| e.is_workspace_root()).map(|e| e.id());
-        for c in components.iter_mut().filter(|c| !c.locally_removed && !c.unavailable_on_main && root.as_ref() != Some(&c.id)) {
+        let root = bitmap
+            .entries
+            .iter()
+            .find(|e| e.is_workspace_root())
+            .map(|e| e.id());
+        for c in components.iter_mut().filter(|c| {
+            !c.locally_removed && !c.unavailable_on_main && root.as_ref() != Some(&c.id)
+        }) {
             let pkg = crate::deps::detect::component_package_name(&c.id);
             if policy.contains(&pkg) {
                 c.duplicate_package = Some(pkg);
@@ -556,9 +744,15 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
 
     // auto-tag pending: components (not modified themselves) with a modified transitive dependency
     // (workspace.ts listAutoTagPendingComponentIds); new and local-only are excluded from the output
-    let graph: HashMap<ComponentId, Vec<ComponentId>> =
-        components.iter().map(|c| (c.id.clone(), c.fs_component_deps.clone())).collect();
-    let seeds: HashSet<ComponentId> = components.iter().filter(|c| c.is_modified()).map(|c| c.id.clone()).collect();
+    let graph: HashMap<ComponentId, Vec<ComponentId>> = components
+        .iter()
+        .map(|c| (c.id.clone(), c.fs_component_deps.clone()))
+        .collect();
+    let seeds: HashSet<ComponentId> = components
+        .iter()
+        .filter(|c| c.is_modified())
+        .map(|c| c.id.clone())
+        .collect();
     if !seeds.is_empty() {
         for c in components.iter_mut() {
             if seeds.contains(&c.id) || c.is_new || c.local_only {
@@ -585,20 +779,46 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let circular = if dev_only.is_empty() {
         find_cycles(&graph)
     } else {
-        let runtime: HashMap<ComponentId, Vec<ComponentId>> =
-            graph.iter().map(|(c, ds)| (c.clone(), ds.iter().filter(|d| !dev_only.contains(&(c.clone(), (*d).clone()))).cloned().collect())).collect();
+        let runtime: HashMap<ComponentId, Vec<ComponentId>> = graph
+            .iter()
+            .map(|(c, ds)| {
+                (
+                    c.clone(),
+                    ds.iter()
+                        .filter(|d| !dev_only.contains(&(c.clone(), (*d).clone())))
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .collect();
         find_cycles(&runtime)
     };
     // a dependency deleted in this workspace (bitx delete): its dependents have the RemovedDependencies issue
-    let deleted: HashSet<ComponentId> = components.iter().filter(|c| c.locally_removed).map(|c| c.id.clone()).collect();
+    let deleted: HashSet<ComponentId> = components
+        .iter()
+        .filter(|c| c.locally_removed)
+        .map(|c| c.id.clone())
+        .collect();
     if !deleted.is_empty() {
         // (a deleted dependency installed as its package - from its scope, not the workspace's link - is that package)
         let installed_as_package = |d: &ComponentId| {
-            let pj = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(d)).join("package.json");
-            std::fs::read(&pj).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["_bit_local"] != true)
+            let pj = ws
+                .root
+                .join("node_modules")
+                .join(crate::deps::detect::component_package_name(d))
+                .join("package.json");
+            std::fs::read(&pj)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v["_bit_local"] != true)
         };
         for c in components.iter_mut().filter(|c| !c.locally_removed) {
-            c.removed_deps = c.fs_component_deps.iter().filter(|d| deleted.contains(*d) && !installed_as_package(d)).map(|d| d.to_string()).collect();
+            c.removed_deps = c
+                .fs_component_deps
+                .iter()
+                .filter(|d| deleted.contains(*d) && !installed_as_package(d))
+                .map(|d| d.to_string())
+                .collect();
             // its package left node_modules with it: missing on the filesystem too (legacy reports both)
             for d in c.fs_component_deps.iter().filter(|d| deleted.contains(*d)) {
                 let pkg = crate::deps::detect::component_package_name(d);
@@ -613,7 +833,10 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     // every component dependency at the version depended on, extensions included). A workspace component counts by
     // its own .bitmap entry (deleted here: above; recovered: not removed), else by its model.
     if let Some(r) = &repo {
-        let in_ws: HashMap<ComponentId, bool> = components.iter().map(|c| (c.id.clone(), c.locally_removed || c.remotely_removed)).collect();
+        let in_ws: HashMap<ComponentId, bool> = components
+            .iter()
+            .map(|c| (c.id.clone(), c.locally_removed || c.remotely_removed))
+            .collect();
         let mut memo: HashMap<(ComponentId, String), bool> = HashMap::new();
         let mut removed_at = |d: &ComponentId, version: &str| -> bool {
             if version.is_empty() {
@@ -622,26 +845,51 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
             if let Some(removed) = in_ws.get(d) {
                 return *removed && !deleted.contains(d);
             }
-            *memo.entry((d.clone(), version.to_string())).or_insert_with(|| ModelComponent::load(r, d).ok().flatten().is_some_and(|m| removed_in_scope(r, &m, version)))
+            *memo
+                .entry((d.clone(), version.to_string()))
+                .or_insert_with(|| {
+                    ModelComponent::load(r, d)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| removed_in_scope(r, &m, version))
+                })
         };
         for c in components.iter_mut().filter(|c| !c.locally_removed) {
             let mut removed: Vec<String> = Vec::new();
             for d in &c.issues.ordered.components {
                 let id = format!("{}@{}", d.id, d.version);
-                if removed_at(&d.id, &d.version) && !c.removed_deps.iter().any(|r| r.split('@').next() == Some(&d.id.to_string())) && !removed.contains(&id) {
+                if removed_at(&d.id, &d.version)
+                    && !c
+                        .removed_deps
+                        .iter()
+                        .any(|r| r.split('@').next() == Some(&d.id.to_string()))
+                    && !removed.contains(&id)
+                {
                     removed.push(id);
                 }
             }
             for (name, _, version) in &c.issues.extensions {
-                let Some(version) = version.as_deref().filter(|_| name.contains('/') && !crate::fs_version::is_core_aspect_id(name)) else { continue };
+                let Some(version) = version
+                    .as_deref()
+                    .filter(|_| name.contains('/') && !crate::fs_version::is_core_aspect_id(name))
+                else {
+                    continue;
+                };
                 let cid = ctx.parse_id(name).0;
                 if !removed_at(&cid, version) {
                     continue;
                 }
-                let is_env = c.issues.env.as_deref().is_some_and(|e| e.split('@').next() == Some(name.as_str()));
+                let is_env = c
+                    .issues
+                    .env
+                    .as_deref()
+                    .is_some_and(|e| e.split('@').next() == Some(name.as_str()));
                 if is_env {
                     c.removed_env = Some(format!("{cid}@{version}"));
-                } else if !removed.iter().any(|x| x.split('@').next() == Some(&cid.to_string())) {
+                } else if !removed
+                    .iter()
+                    .any(|x| x.split('@').next() == Some(&cid.to_string()))
+                {
                     removed.push(format!("{cid}@{version}"));
                 }
             }
@@ -650,13 +898,27 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     }
     // (a cycle of Python projects: Python's packaging allows it - airflow's apache-airflow, core and providers -
     // shown, not an issue)
-    let dir_of: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
-    let python = |id: &ComponentId| dir_of.get(id).is_some_and(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)) == Some(crate::toolchain::Toolchain::Python));
-    let (allowed_cycles, circular): (Vec<Vec<ComponentId>>, Vec<Vec<ComponentId>>) = circular.into_iter().partition(|cy| cy.iter().all(python));
+    let dir_of: HashMap<ComponentId, String> = bitmap
+        .entries
+        .iter()
+        .map(|e| (e.id(), e.root_dir().to_string()))
+        .collect();
+    let python = |id: &ComponentId| {
+        dir_of.get(id).is_some_and(|d| {
+            crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d))
+                == Some(crate::toolchain::Toolchain::Python)
+        })
+    };
+    let (allowed_cycles, circular): (Vec<Vec<ComponentId>>, Vec<Vec<ComponentId>>) =
+        circular.into_iter().partition(|cy| cy.iter().all(python));
     // a component in a cycle has the CircularDependencies issue (legacy: a tag blocker, --ignore-issues lifts it)
     for cycle in &circular {
         for c in components.iter_mut().filter(|c| cycle.contains(&c.id)) {
-            c.circular_with = cycle.iter().filter(|m| **m != c.id).map(|m| m.to_string()).collect();
+            c.circular_with = cycle
+                .iter()
+                .filter(|m| **m != c.id)
+                .map(|m| m.to_string())
+                .collect();
         }
     }
 
@@ -669,19 +931,33 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
             .map(|e| (e.id(), e.version().to_string()))
             .collect();
         let index = repo.read_index()?;
-        lap(&format!("index read ({} components)", index.components.len()));
+        lap(&format!(
+            "index read ({} components)",
+            index.components.len()
+        ));
         let found: Vec<Option<Staged>> = index
             .components
             .par_iter()
             .filter(|c| !c.is_symlink)
             .map(|item| -> Result<Option<Staged>> {
-                let Some(obj) = repo.load(&item.hash)? else { return Ok(None) };
+                let Some(obj) = repo.load(&item.hash)? else {
+                    return Ok(None);
+                };
                 let model = ModelComponent::from_raw(&obj)?;
-                export_pending(repo, refs, lane.as_ref(), &model, ws_versions.get(&model.id()).map(|s| s.as_str()))
+                export_pending(
+                    repo,
+                    refs,
+                    lane.as_ref(),
+                    &model,
+                    ws_versions.get(&model.id()).map(|s| s.as_str()),
+                )
             })
             .collect::<Result<_>>()?;
         for s in found.into_iter().flatten() {
-            if lane.as_ref().is_some_and(|l| l.update_dependents.contains_key(&s.id)) {
+            if lane
+                .as_ref()
+                .is_some_and(|l| l.update_dependents.contains_key(&s.id))
+            {
                 pending_update_dependents.push(s.id);
             } else {
                 staged.push(s);
@@ -703,25 +979,54 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     // themselves: a workspace component by its .bitmap config or its version, another by its model
     {
         let configured = |id: &ComponentId| {
-            bitmap.entries.iter().find(|e| e.id() == *id).and_then(|e| e.config()).and_then(|c| c.get("teambit.component/deprecation").cloned()).map(|d| d["deprecate"] == true || d["range"].is_string())
+            bitmap
+                .entries
+                .iter()
+                .find(|e| e.id() == *id)
+                .and_then(|e| e.config())
+                .and_then(|c| c.get("teambit.component/deprecation").cloned())
+                .map(|d| d["deprecate"] == true || d["range"].is_string())
         };
-        let deprecated: HashSet<ComponentId> = components.iter().filter(|c| configured(&c.id).unwrap_or(c.deprecated)).map(|c| c.id.clone()).collect();
+        let deprecated: HashSet<ComponentId> = components
+            .iter()
+            .filter(|c| configured(&c.id).unwrap_or(c.deprecated))
+            .map(|c| c.id.clone())
+            .collect();
         let in_ws: HashSet<ComponentId> = components.iter().map(|c| c.id.clone()).collect();
         // a component outside the workspace, at the version depended on (legacy's ModelComponent.isDeprecated): its head's
         // deprecation config (`deprecate`, or a `range` that version's tag falls in), else the model's old flag
         let mut outside: HashSet<(ComponentId, String)> = HashSet::new();
         if let Some(r) = &repo {
-            let wanted: HashSet<(ComponentId, String)> =
-                components.iter().flat_map(|c| c.issues.ordered.components.iter().map(|d| (d.id.clone(), d.version.clone()))).filter(|(d, _)| !in_ws.contains(d)).collect();
+            let wanted: HashSet<(ComponentId, String)> = components
+                .iter()
+                .flat_map(|c| {
+                    c.issues
+                        .ordered
+                        .components
+                        .iter()
+                        .map(|d| (d.id.clone(), d.version.clone()))
+                })
+                .filter(|(d, _)| !in_ws.contains(d))
+                .collect();
             for (d, version) in wanted {
-                if ModelComponent::load(r, &d).ok().flatten().is_some_and(|m| deprecated_at(r, &m, &version)) {
+                if ModelComponent::load(r, &d)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| deprecated_at(r, &m, &version))
+                {
                     outside.insert((d, version));
                 }
             }
         }
         if !deprecated.is_empty() || !outside.is_empty() {
-            for c in components.iter_mut().filter(|c| !deprecated.contains(&c.id)) {
-                if c.issues.ordered.components.iter().any(|d| deprecated.contains(&d.id) || outside.contains(&(d.id.clone(), d.version.clone()))) {
+            for c in components
+                .iter_mut()
+                .filter(|c| !deprecated.contains(&c.id))
+            {
+                if c.issues.ordered.components.iter().any(|d| {
+                    deprecated.contains(&d.id)
+                        || outside.contains(&(d.id.clone(), d.version.clone()))
+                }) {
                     c.warnings.push("DeprecatedDependencies");
                 }
             }
@@ -729,10 +1034,28 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     }
     // legacy's removeIgnoredIssuesFromComponents: issues workspace.jsonc or the component's config ignores
     {
-        let list = |v: &serde_json::Value| v["ignoreIssues"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
-        let global = ws.config().ok().flatten().map(|c| list(&c["teambit.component/issues"])).unwrap_or_default();
+        let list = |v: &serde_json::Value| {
+            v["ignoreIssues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect::<Vec<_>>()
+        };
+        let global = ws
+            .config()
+            .ok()
+            .flatten()
+            .map(|c| list(&c["teambit.component/issues"]))
+            .unwrap_or_default();
         for c in components.iter_mut() {
-            let own = c.issues.extensions.iter().find(|(id, _, _)| id == "teambit.component/issues").map(|(_, cfg, _)| list(cfg)).unwrap_or_default();
+            let own = c
+                .issues
+                .extensions
+                .iter()
+                .find(|(id, _, _)| id == "teambit.component/issues")
+                .map(|(_, cfg, _)| list(cfg))
+                .unwrap_or_default();
             c.ignored_issues = global.iter().chain(own.iter()).cloned().collect();
             if !c.ignored_issues.is_empty() {
                 let ignored = c.ignored_issues.clone();
@@ -744,16 +1067,38 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let mut during_merge: Vec<ComponentId> = unmerged.into_iter().collect();
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
-    Ok(StatusReport { components, during_merge, lane_merge, circular, allowed_cycles, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None, api_error: None })
+    Ok(StatusReport {
+        components,
+        during_merge,
+        lane_merge,
+        circular,
+        allowed_cycles,
+        staged,
+        pending_update_dependents,
+        lane: lane_id,
+        updates_from_main: None,
+        api: None,
+        api_error: None,
+    })
 }
 
 /// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:
 /// its head Version's teambit.component/remove config - `removed`, or a `range` the version's tag satisfies, or `snaps`
 /// listing it. Not removed when the head isn't in the local scope (legacy: unknown).
 fn removed_in_scope(repo: &Repository, model: &ModelComponent, version: &str) -> bool {
-    let Some(head) = model.head() else { return false };
-    let Some(v) = Version::load(repo, &head).ok().flatten() else { return false };
-    let Some(cfg) = v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"].clone()) else {
+    let Some(head) = model.head() else {
+        return false;
+    };
+    let Some(v) = Version::load(repo, &head).ok().flatten() else {
+        return false;
+    };
+    let Some(cfg) = v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove"))
+        .map(|e| e["config"].clone())
+    else {
         return false;
     };
     if cfg["removed"] == true {
@@ -761,10 +1106,14 @@ fn removed_in_scope(repo: &Repository, model: &ModelComponent, version: &str) ->
     }
     if let Some(range) = cfg["range"].as_str() {
         if model.tags().iter().any(|(t, _)| t == version) {
-            return crate::semver::Semver::parse(version).is_some_and(|tag| crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag)));
+            return crate::semver::Semver::parse(version).is_some_and(|tag| {
+                crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag))
+            });
         }
     }
-    cfg["snaps"].as_array().is_some_and(|s| s.iter().any(|x| x.as_str() == Some(version)))
+    cfg["snaps"]
+        .as_array()
+        .is_some_and(|s| s.iter().any(|x| x.as_str() == Some(version)))
 }
 
 /// Whether `version` of a component is deprecated, as legacy's ModelComponent.isDeprecated decides it: the model's old
@@ -774,16 +1123,30 @@ fn deprecated_at(repo: &Repository, model: &ModelComponent, version: &str) -> bo
     if model.deprecated() {
         return true;
     }
-    let Some(head) = model.head() else { return false };
-    let Some(v) = Version::load(repo, &head).ok().flatten() else { return false };
-    let Some(cfg) = v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation")).map(|e| e["config"].clone()) else {
+    let Some(head) = model.head() else {
+        return false;
+    };
+    let Some(v) = Version::load(repo, &head).ok().flatten() else {
+        return false;
+    };
+    let Some(cfg) = v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation"))
+        .map(|e| e["config"].clone())
+    else {
         return false;
     };
     if cfg["deprecate"] == true {
         return true;
     }
-    let (Some(range), Some(tag)) = (cfg["range"].as_str(), crate::semver::Semver::parse(version)) else { return false };
-    model.tags().iter().any(|(t, _)| t == version) && crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag))
+    let (Some(range), Some(tag)) = (cfg["range"].as_str(), crate::semver::Semver::parse(version))
+    else {
+        return false;
+    };
+    model.tags().iter().any(|(t, _)| t == version)
+        && crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag))
 }
 
 /// NonLoadedEnv approximation: the component's current env isn't a workspace component, isn't core,
@@ -791,7 +1154,10 @@ fn deprecated_at(repo: &Repository, model: &ModelComponent, version: &str) -> bo
 fn env_not_loaded(ctx: &WorkspaceContext, env: &str, comp_dir: &std::path::Path) -> Option<String> {
     let bare = env.split('@').next().unwrap_or(env);
     let cid = ctx.parse_id(bare).0;
-    if ctx.components.contains_key(&cid) || crate::env_policy::is_core_env(bare) || crate::fs_version::is_core_aspect_id(bare) {
+    if ctx.components.contains_key(&cid)
+        || crate::env_policy::is_core_env(bare)
+        || crate::fs_version::is_core_aspect_id(bare)
+    {
         return None;
     }
     let pkg = crate::deps::detect::component_package_name(&cid);
@@ -807,7 +1173,9 @@ fn package_name_of(version: &Version, id: &ComponentId) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .find(|e| {
+            crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)
+        })
         .and_then(|e| e["data"]["packageName"].as_str().map(String::from))
         .unwrap_or_else(|| crate::deps::detect::component_package_name(id))
 }
@@ -818,7 +1186,12 @@ fn read_unmerged(repo: &Repository) -> Result<HashSet<ComponentId>> {
     Ok(v.and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
         .iter()
-        .map(|e| ComponentId::new(e["id"]["scope"].as_str().unwrap_or_default(), e["id"]["name"].as_str().unwrap_or_default()))
+        .map(|e| {
+            ComponentId::new(
+                e["id"]["scope"].as_str().unwrap_or_default(),
+                e["id"]["name"].as_str().unwrap_or_default(),
+            )
+        })
         .collect())
 }
 
@@ -840,7 +1213,9 @@ fn find_cycles(graph: &HashMap<ComponentId, Vec<ComponentId>>) -> Vec<Vec<Compon
         t.stack.push(v);
         t.on.insert(v);
         for w in t.g.get(v).into_iter().flatten() {
-            let Some((w, _)) = t.g.get_key_value(w) else { continue };
+            let Some((w, _)) = t.g.get_key_value(w) else {
+                continue;
+            };
             if !t.index.contains_key(w) {
                 visit(t, w);
                 let lw = t.low[w];
@@ -867,7 +1242,15 @@ fn find_cycles(graph: &HashMap<ComponentId, Vec<ComponentId>>) -> Vec<Vec<Compon
             }
         }
     }
-    let mut t = T { g: graph, index: HashMap::new(), low: HashMap::new(), on: HashSet::new(), stack: vec![], next: 0, out: vec![] };
+    let mut t = T {
+        g: graph,
+        index: HashMap::new(),
+        low: HashMap::new(),
+        on: HashSet::new(),
+        stack: vec![],
+        next: 0,
+        out: vec![],
+    };
     let mut keys: Vec<&ComponentId> = graph.keys().collect();
     keys.sort();
     for k in keys {
@@ -893,7 +1276,10 @@ fn export_pending(
             return staged_from_divergence(repo, refs, lane, model, None);
         }
         let local = local_state_versions(model);
-        return Ok((!local.is_empty()).then(|| Staged { id, versions: local }));
+        return Ok((!local.is_empty()).then(|| Staged {
+            id,
+            versions: local,
+        }));
     };
     staged_from_divergence(repo, refs, lane, model, Some(ws_version))
 }
@@ -913,7 +1299,11 @@ fn staged_from_divergence(
         Some(v) => model.resolve(v),
         None => heads.local().map(String::from),
     };
-    let d = if lane.is_none() { crate::heads::diverge_unexported(repo, &graph, model, source.as_deref(), heads.target())? } else { diverge(&graph, source.as_deref(), heads.target())? };
+    let d = if lane.is_none() {
+        crate::heads::diverge_unexported(repo, &graph, model, source.as_deref(), heads.target())?
+    } else {
+        diverge(&graph, source.as_deref(), heads.target())?
+    };
     if !d.is_source_ahead() {
         return Ok(None);
     }
@@ -927,7 +1317,9 @@ fn staged_from_divergence(
                 kept.push(h);
                 continue;
             }
-            let Some(v) = Version::load(repo, &h)? else { continue };
+            let Some(v) = Version::load(repo, &h)? else {
+                continue;
+            };
             let lane_origin = !v.value["origin"]["lane"].is_null();
             let mutated = !v.value["squashed"].is_null() || !v.value["unrelated"].is_null();
             if lane_origin || mutated {
@@ -937,7 +1329,11 @@ fn staged_from_divergence(
         hashes = kept;
     }
     // the component is staged regardless of the filter; versions show what export would push
-    let versions: Vec<String> = hashes.iter().rev().map(|h| model.display_version(h)).collect();
+    let versions: Vec<String> = hashes
+        .iter()
+        .rev()
+        .map(|h| model.display_version(h))
+        .collect();
     Ok(Some(Staged { id, versions }))
 }
 
@@ -945,23 +1341,50 @@ fn staged_from_divergence(
 fn local_state_versions(model: &ModelComponent) -> Vec<String> {
     model.value["state"]["versions"]
         .as_object()
-        .map(|m| m.iter().filter(|(_, s)| s["local"].as_bool().unwrap_or(false)).map(|(v, _)| v.clone()).collect())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, s)| s["local"].as_bool().unwrap_or(false))
+                .map(|(v, _)| v.clone())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// A component's workspace dependencies as its files import them, without its Version (none when they can't be
 /// detected).
-fn fs_deps_without_version(ctx: &WorkspaceContext, ignore: &WorkspaceIgnore, entry: &BitMapEntry, root_dirs: &[String]) -> Vec<ComponentId> {
+fn fs_deps_without_version(
+    ctx: &WorkspaceContext,
+    ignore: &WorkspaceIgnore,
+    entry: &BitMapEntry,
+    root_dirs: &[String],
+) -> Vec<ComponentId> {
     let prefix = format!("{}/", entry.root_dir());
-    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
-    let Ok(files) = component_files(ignore, entry.root_dir(), &nested) else { return Vec::new() };
+    let nested: Vec<String> = root_dirs
+        .iter()
+        .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
+        .cloned()
+        .collect();
+    let Ok(files) = component_files(ignore, entry.root_dir(), &nested) else {
+        return Vec::new();
+    };
     if files.is_empty() {
         return Vec::new();
     }
-    let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
-    let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+    let hashes: std::collections::BTreeMap<String, String> = files
+        .iter()
+        .map(|f| (f.relative_path.clone(), String::new()))
+        .collect();
+    let empty = Version {
+        hash: String::new(),
+        value: serde_json::json!({ "extensions": [], "files": [] }),
+    };
     match from_filesystem(ctx, entry, &files, &hashes, &empty) {
-        Ok((fs_c, _)) => fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect(),
+        Ok((fs_c, _)) => fs_c
+            .dependencies
+            .iter()
+            .chain(fs_c.dev_dependencies.iter())
+            .map(|d| ctx.parse_id(d).0)
+            .collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -994,7 +1417,8 @@ fn component_status(
     // unavailable on main: an entry that only exists on lanes, whose model has a main head
     if on_main && !entry.is_available_on_current_lane() {
         if let Some(repo) = repo {
-            st.unavailable_on_main = ModelComponent::load(repo, &st.id)?.is_some_and(|m| m.head().is_some());
+            st.unavailable_on_main =
+                ModelComponent::load(repo, &st.id)?.is_some_and(|m| m.head().is_some());
         }
         return Ok(st);
     }
@@ -1003,8 +1427,23 @@ fn component_status(
     // well - the snap records it and removes the files
     if dir.is_dir() && st.locally_removed && !st.is_new {
         let recorded = repo
-            .and_then(|r| ModelComponent::load(r, &st.id).ok().flatten().and_then(|m| m.resolve(entry.version())).and_then(|h| crate::models::Version::load(r, &h).ok().flatten()))
-            .is_some_and(|v| v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true));
+            .and_then(|r| {
+                ModelComponent::load(r, &st.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.resolve(entry.version()))
+                    .and_then(|h| crate::models::Version::load(r, &h).ok().flatten())
+            })
+            .is_some_and(|v| {
+                v.value["extensions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| {
+                        crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")
+                            && e["config"]["removed"] == true
+                    })
+            });
         if !recorded {
             st.pending_delete = true;
             return Ok(st);
@@ -1014,18 +1453,39 @@ fn component_status(
         if st.locally_removed && !st.is_new {
             // recorded already when the version it's on carries the removal
             let recorded = repo
-                .and_then(|r| ModelComponent::load(r, &st.id).ok().flatten().and_then(|m| m.resolve(entry.version())).and_then(|h| crate::models::Version::load(r, &h).ok().flatten()))
+                .and_then(|r| {
+                    ModelComponent::load(r, &st.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.resolve(entry.version()))
+                        .and_then(|h| crate::models::Version::load(r, &h).ok().flatten())
+                })
                 .is_some_and(|v| {
-                    v.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true)
+                    v.value["extensions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| {
+                            crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")
+                                && e["config"]["removed"] == true
+                        })
                 });
             st.pending_delete = !recorded;
             // deleted here and diverged from the remote: merge-pending all the same (legacy lists it in both)
             if let (Some(r), Some(refs), false) = (repo, refs, st.during_merge) {
                 if let Some(model) = ModelComponent::load(r, &st.id)? {
                     let heads = Heads::populate(&model, lane, refs)?;
-                    let target = if heads.on_lane { heads.lane_head_remote.as_deref() } else { heads.remote_head.as_deref() };
+                    let target = if heads.on_lane {
+                        heads.lane_head_remote.as_deref()
+                    } else {
+                        heads.remote_head.as_deref()
+                    };
                     let graph = VersionGraph::load(r, &st.id)?;
-                    let d = if heads.on_lane { diverge(&graph, heads.local(), target)? } else { crate::heads::diverge_unexported(r, &graph, &model, heads.local(), target)? };
+                    let d = if heads.on_lane {
+                        diverge(&graph, heads.local(), target)?
+                    } else {
+                        crate::heads::diverge_unexported(r, &graph, &model, heads.local(), target)?
+                    };
                     if d.is_diverged() {
                         st.merge_pending = Some((d.source_only.len(), d.target_only.len()));
                     }
@@ -1040,7 +1500,11 @@ fn component_status(
         // never snapped: dependencies are still detected (missing packages are issues, as in legacy, and
         // install resolves them), against an empty Version
         let prefix = format!("{}/", entry.root_dir());
-        let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+        let nested: Vec<String> = root_dirs
+            .iter()
+            .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
+            .cloned()
+            .collect();
         let files = component_files(ignore, entry.root_dir(), &nested)?;
         // its directory has no files left: not a component to snap (legacy: invalid)
         if files.is_empty() {
@@ -1049,29 +1513,52 @@ fn component_status(
             st.ignored_dir = !st.no_files;
             return Ok(st);
         }
-        let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
-        let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+        let hashes: std::collections::BTreeMap<String, String> = files
+            .iter()
+            .map(|f| (f.relative_path.clone(), String::new()))
+            .collect();
+        let empty = Version {
+            hash: String::new(),
+            value: serde_json::json!({ "extensions": [], "files": [] }),
+        };
         // (an error detecting them is the status's, as for a snapped component: no dependencies would drop it from
         // its dependencies' dependents, and no issues would let it be snapped)
-        let (fs_c, issues) = from_filesystem(ctx, entry, &files, &hashes, &empty).map_err(|e| anyhow::anyhow!("{}: detecting its dependencies: {e:#}", st.id))?;
+        let (fs_c, issues) = from_filesystem(ctx, entry, &files, &hashes, &empty)
+            .map_err(|e| anyhow::anyhow!("{}: detecting its dependencies: {e:#}", st.id))?;
         st.issues = issues;
         if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
             st.warnings.push("MissingPackagesDependenciesOnFs");
         }
-        st.fs_component_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect();
+        st.fs_component_deps = fs_c
+            .dependencies
+            .iter()
+            .chain(fs_c.dev_dependencies.iter())
+            .map(|d| ctx.parse_id(d).0)
+            .collect();
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
-        if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
+        if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none()
+            && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR
+        {
             // manifest mode: the repo's package manager links the workspace packages, and not into the root
             // node_modules - pnpm links each one only into the node_modules of the packages depending on it (an
             // app nothing depends on is linked nowhere, nor needs to be). A dependent that can't resolve one has
             // the missing-packages issue; a root link Bit's layout would make isn't one.
             let linked_by_package_manager = ws.is_manifest_mode();
-            let pkg_dir = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&st.id));
+            let pkg_dir = ws
+                .root
+                .join("node_modules")
+                .join(crate::deps::detect::component_package_name(&st.id));
             if !pkg_dir.exists() && !linked_by_package_manager {
                 st.warnings.push("MissingLinksFromNodeModulesToSrc");
             }
-            if missing_dists(ws, &st.issues.env, &pkg_dir, &files, linked_by_package_manager) {
+            if missing_dists(
+                ws,
+                &st.issues.env,
+                &pkg_dir,
+                &files,
+                linked_by_package_manager,
+            ) {
                 st.warnings.push("MissingDists");
             }
         }
@@ -1090,11 +1577,21 @@ fn component_status(
         // packages and its env's from bit.lock
         if ctx.lock_first {
             let prefix = format!("{}/", entry.root_dir());
-            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+            let nested: Vec<String> = root_dirs
+                .iter()
+                .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
+                .cloned()
+                .collect();
             let files = component_files(ignore, entry.root_dir(), &nested)?;
             if !files.is_empty() {
-                let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
-                let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+                let hashes: std::collections::BTreeMap<String, String> = files
+                    .iter()
+                    .map(|f| (f.relative_path.clone(), String::new()))
+                    .collect();
+                let empty = Version {
+                    hash: String::new(),
+                    value: serde_json::json!({ "extensions": [], "files": [] }),
+                };
                 if let Ok((_, issues)) = from_filesystem(ctx, entry, &files, &hashes, &empty) {
                     st.issues = issues;
                 }
@@ -1120,15 +1617,25 @@ fn component_status(
     st.stored_env = version.env();
     // deprecation is recorded on the version (teambit.component/deprecation); older components on the model
     st.deprecated = model.deprecated()
-        || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
+        || version.value["extensions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation")
+                    && e["config"]["deprecate"] == true
+            });
 
-    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    let (on_disk, hashes, file_changes) =
+        compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
     st.file_changes = file_changes;
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
     }
-    if !entry.main_file().is_empty() && !on_disk.iter().any(|f| f.relative_path == entry.main_file()) {
+    if !entry.main_file().is_empty()
+        && !on_disk.iter().any(|f| f.relative_path == entry.main_file())
+    {
         st.main_file_missing = true;
     }
 
@@ -1136,7 +1643,11 @@ fn component_status(
     // exist only on a lane have no main head, and need it as much)
     {
         let (fs_c, issues) = from_filesystem(ctx, entry, &on_disk, &hashes, &version)?;
-        st.modified_reasons = Comparable::from_version(&version).diff(&fs_c).into_iter().filter(|r| r != "files").collect();
+        st.modified_reasons = Comparable::from_version(&version)
+            .diff(&fs_c)
+            .into_iter()
+            .filter(|r| r != "files")
+            .collect();
         st.issues = issues;
         if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
             st.warnings.push("MissingPackagesDependenciesOnFs");
@@ -1149,12 +1660,21 @@ fn component_status(
             .map(|d| ctx.parse_id(d).0)
             .collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
-        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
-        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
+        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists()
+            && crate::package_script::script(&dir, "build").is_some();
+        st.env_not_loaded = st
+            .issues
+            .env
+            .clone()
+            .filter(|_| !own_build)
+            .and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)
-    let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
+    let pkg_dir = ws
+        .root
+        .join("node_modules")
+        .join(package_name_of(&version, &st.id));
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
     } else {
@@ -1162,7 +1682,13 @@ fn component_status(
         if !pkg_dir.exists() && !ws.is_manifest_mode() {
             st.warnings.push("MissingLinksFromNodeModulesToSrc");
         }
-        if missing_dists(ws, &st.issues.env, &pkg_dir, &on_disk, ws.is_manifest_mode()) {
+        if missing_dists(
+            ws,
+            &st.issues.env,
+            &pkg_dir,
+            &on_disk,
+            ws.is_manifest_mode(),
+        ) {
             st.warnings.push("MissingDists");
         }
     }
@@ -1172,17 +1698,30 @@ fn component_status(
     // a workspace component it depends on at a version its config sets (deps set, variants, env): not the
     // workspace's version - legacy's PinnedDependencies (not a blocker)
     // (legacy filters by workspace.hasId: an external component pinned by the config isn't one)
-    let workspace_deps: Vec<ComponentId> = st.fs_component_deps.iter().filter(|d| ctx.components.contains_key(d)).cloned().collect();
+    let workspace_deps: Vec<ComponentId> = st
+        .fs_component_deps
+        .iter()
+        .filter(|d| ctx.components.contains_key(d))
+        .cloned()
+        .collect();
     if has_pinned_dependency(entry, &version, &workspace_deps) {
         st.warnings.push("PinnedDependencies");
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
     let stored_removed = !st.during_merge
-        && version.value["extensions"].as_array().into_iter().flatten().any(|e| {
-            crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"].as_bool() == Some(true)
-        });
+        && version.value["extensions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")
+                    && e["config"]["removed"].as_bool() == Some(true)
+            });
     // (recovered here: `removed: false`, or the aspect unset with "-")
-    let recovered_here = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|v| v.as_str() == Some("-") || v["removed"] == false);
+    let recovered_here = entry
+        .config()
+        .and_then(|c| c.get("teambit.component/remove"))
+        .is_some_and(|v| v.as_str() == Some("-") || v["removed"] == false);
     st.remotely_removed = stored_removed && !recovered_here;
     st.recovered = stored_removed && recovered_here;
     // snapped on main (tag pending): main head is a snap
@@ -1202,8 +1741,16 @@ fn component_status(
 
     // merge pending (getDivergeDataForMergePending): local vs remote heads, no detached-head handling
     if !st.during_merge {
-        let target = if heads.on_lane { heads.lane_head_remote.as_deref() } else { heads.remote_head.as_deref() };
-        let d = if heads.on_lane { diverge(&graph, heads.local(), target)? } else { crate::heads::diverge_unexported(repo, &graph, &model, heads.local(), target)? };
+        let target = if heads.on_lane {
+            heads.lane_head_remote.as_deref()
+        } else {
+            heads.remote_head.as_deref()
+        };
+        let d = if heads.on_lane {
+            diverge(&graph, heads.local(), target)?
+        } else {
+            crate::heads::diverge_unexported(repo, &graph, &model, heads.local(), target)?
+        };
         if d.is_diverged() {
             st.merge_pending = Some((d.source_only.len(), d.target_only.len()));
         }
@@ -1212,22 +1759,40 @@ fn component_status(
     // outdated (components-list.ts listOutdatedComponents)
     let on_lane_but_missing = lane.is_some_and(|l| !l.components.contains_key(&st.id));
     if st.merge_pending.is_none() && !st.during_merge && !on_lane_but_missing {
-        let latest_locally = heads.head_regardless_of_lane().map(|h| model.display_version(h));
-        let remote = heads.lane_head_remote.as_deref().or(heads.remote_head.as_deref());
+        let latest_locally = heads
+            .head_regardless_of_lane()
+            .map(|h| model.display_version(h));
+        let remote = heads
+            .lane_head_remote
+            .as_deref()
+            .or(heads.remote_head.as_deref());
         let head_include_remote = match (remote, heads.head_regardless_of_lane()) {
             (None, _) => latest_locally.clone(),
             (Some(r), None) => Some(r.to_string()),
-            (Some(_), Some(_)) if heads.on_lane && heads.lane_head_remote.is_none() => latest_locally.clone(),
+            (Some(_), Some(_)) if heads.on_lane && heads.lane_head_remote.is_none() => {
+                latest_locally.clone()
+            }
             (Some(r), Some(_)) => {
-                let source = if heads.on_lane { heads.local().map(String::from) } else { Some(version_hash.clone()) };
+                let source = if heads.on_lane {
+                    heads.local().map(String::from)
+                } else {
+                    Some(version_hash.clone())
+                };
                 let d = diverge(&graph, source.as_deref(), heads.target())?;
-                if d.is_target_ahead() { Some(model.display_version(r)) } else { latest_locally.clone() }
+                if d.is_target_ahead() {
+                    Some(model.display_version(r))
+                } else {
+                    latest_locally.clone()
+                }
             }
         };
         let latest_greater = match &latest_locally {
             None => false,
             Some(latest) => {
-                match (crate::semver::Semver::parse(latest), crate::semver::Semver::parse(entry.version())) {
+                match (
+                    crate::semver::Semver::parse(latest),
+                    crate::semver::Semver::parse(entry.version()),
+                ) {
                     (Some(a), Some(b)) => a > b,
                     _ if latest == entry.version() => false,
                     _ => model.resolve(latest) != Some(version_hash.clone()),
@@ -1245,49 +1810,92 @@ fn component_status(
 /// Whether a component's package has its compiled output: `dist`, or the directory of its package.json `main` when
 /// none of the component's own files are there - an env compiler with a dist dir of its own (a VS Code extension's
 /// esbuild compiler writes `out`, its `main` is `out/extension.js`).
-fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::files::ComponentFile]) -> bool {
+fn has_compiled_output(
+    pkg_dir: &std::path::Path,
+    files: &[crate::workspace::files::ComponentFile],
+) -> bool {
     if pkg_dir.join("dist").exists() {
         return true;
     }
     let Some(main) = std::fs::read_to_string(pkg_dir.join("package.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["main"].as_str().map(|m| m.trim_start_matches("./").to_string()))
+        .and_then(|v| {
+            v["main"]
+                .as_str()
+                .map(|m| m.trim_start_matches("./").to_string())
+        })
     else {
         return false;
     };
-    let Some((dir, _)) = main.split_once('/') else { return false };
-    let is_source_dir = files.iter().any(|f| f.relative_path.split_once('/').is_some_and(|(top, _)| top == dir));
+    let Some((dir, _)) = main.split_once('/') else {
+        return false;
+    };
+    let is_source_dir = files.iter().any(|f| {
+        f.relative_path
+            .split_once('/')
+            .is_some_and(|(top, _)| top == dir)
+    });
     !is_source_dir && pkg_dir.join(&main).is_file()
 }
 
 /// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
 /// content, as versioned), and what was added, modified or removed since the version.
-type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
-fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
+type ComparedFiles = (
+    Vec<crate::workspace::files::ComponentFile>,
+    std::collections::BTreeMap<String, String>,
+    Vec<FileChange>,
+);
+fn compare_files(
+    repo: &Repository,
+    ignore: &WorkspaceIgnore,
+    cache: &StatCache,
+    entry: &BitMapEntry,
+    root_dirs: &[String],
+    version: &Version,
+) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
-    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+    let nested: Vec<String> = root_dirs
+        .iter()
+        .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
+        .cloned()
+        .collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
     let mut hashes = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
     for f in &on_disk {
         // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
-        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
-            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?))).hash
+        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR
+            && f.relative_path == ".bitmap"
+        {
+            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(
+                ".",
+                ".bitmap",
+                crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?),
+            ))
+            .hash
         } else {
             cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)?
         };
         hashes.insert(f.relative_path.clone(), h);
     }
-    let mut stored: HashMap<String, String> =
-        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+    let mut stored: HashMap<String, String> = version
+        .files()
+        .into_iter()
+        .map(|f| (f.relative_path, f.hash))
+        .collect();
     // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
-    if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
+    if let Some(h) = stored
+        .values()
+        .find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0))
+    {
         anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
     // (a nested map makes a broken nested workspace), so its absence isn't a change
-    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
+    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR
+        && !hashes.contains_key(".bitmap")
+    {
         stored.remove(".bitmap");
     }
     for (path, hash) in &hashes {
@@ -1310,10 +1918,23 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
 pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId>)> {
     let bitmap = ws.bitmap()?;
     // (as `status`: no scope yet is no scope, one that can't be opened is an error - not every component unmodified)
-    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
+    let repo =
+        if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() {
+            Some(Repository::open(&ws.scope_path)?)
+        } else {
+            None
+        };
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
-    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let cache = if ws.scope_path.is_dir() {
+        StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
+    } else {
+        StatCache::disabled()
+    };
+    let root_dirs: Vec<String> = bitmap
+        .entries
+        .iter()
+        .map(|e| e.root_dir().to_string())
+        .collect();
     // (legacy's workspace.listIds: the entries available on the current lane)
     let found: Vec<(ComponentId, bool, bool)> = bitmap
         .entries
@@ -1326,11 +1947,21 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             }
             // (legacy: no version in the scope - nothing to compare with - isn't modified; an object that can't be read
             // is an error, not "unmodified")
-            let Some(r) = repo.as_ref() else { return Ok((id, false, false)) };
-            let unreadable = |err: anyhow::Error| anyhow::anyhow!("{id}: its objects in the local scope couldn't be read: {err:#}");
-            let Some(model) = ModelComponent::load(r, &id).map_err(unreadable)? else { return Ok((id, false, false)) };
-            let Some(hash) = model.resolve(e.version()) else { return Ok((id, false, false)) };
-            let Some(version) = Version::load(r, &hash).map_err(unreadable)? else { return Ok((id, false, false)) };
+            let Some(r) = repo.as_ref() else {
+                return Ok((id, false, false));
+            };
+            let unreadable = |err: anyhow::Error| {
+                anyhow::anyhow!("{id}: its objects in the local scope couldn't be read: {err:#}")
+            };
+            let Some(model) = ModelComponent::load(r, &id).map_err(unreadable)? else {
+                return Ok((id, false, false));
+            };
+            let Some(hash) = model.resolve(e.version()) else {
+                return Ok((id, false, false));
+            };
+            let Some(version) = Version::load(r, &hash).map_err(unreadable)? else {
+                return Ok((id, false, false));
+            };
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }
@@ -1339,9 +1970,19 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
         })
         .collect::<Result<_>>()?;
     let _ = cache.save();
-    let mut modified: Vec<ComponentId> = found.iter().filter(|(_, _, m)| *m).map(|(id, _, _)| id.clone()).collect();
-    let mut new: Vec<ComponentId> = found.iter().filter(|(_, n, _)| *n).map(|(id, _, _)| id.clone()).collect();
-    let by_name = |a: &ComponentId, b: &ComponentId| crate::collate::locale_compare(&a.to_string(), &b.to_string());
+    let mut modified: Vec<ComponentId> = found
+        .iter()
+        .filter(|(_, _, m)| *m)
+        .map(|(id, _, _)| id.clone())
+        .collect();
+    let mut new: Vec<ComponentId> = found
+        .iter()
+        .filter(|(_, n, _)| *n)
+        .map(|(id, _, _)| id.clone())
+        .collect();
+    let by_name = |a: &ComponentId, b: &ComponentId| {
+        crate::collate::locale_compare(&a.to_string(), &b.to_string())
+    };
     modified.sort_by(by_name);
     new.sort_by(by_name);
     Ok((modified, new))
@@ -1351,16 +1992,26 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
 /// package in node_modules has no dist - also when the package isn't linked at all (legacy checks
 /// `node_modules/<pkg>/<distDir>` either way). Manifest mode (no legacy counterpart): the repo's package manager links
 /// the packages and their own scripts may build them, so only a dist bitx compiled before and that went missing counts.
-fn missing_dists(ws: &Workspace, env: &Option<String>, pkg_dir: &std::path::Path, files: &[crate::workspace::files::ComponentFile], manifest: bool) -> bool {
+fn missing_dists(
+    ws: &Workspace,
+    env: &Option<String>,
+    pkg_dir: &std::path::Path,
+    files: &[crate::workspace::files::ComponentFile],
+    manifest: bool,
+) -> bool {
     if pkg_dir.exists() && has_compiled_output(pkg_dir, files) {
         return false;
     }
     if manifest {
-        let pkg = pkg_dir.strip_prefix(ws.root.join("node_modules")).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let pkg = pkg_dir
+            .strip_prefix(ws.root.join("node_modules"))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         return pkg_dir.exists() && compiled_before(ws, &pkg);
     }
     // (no env configured: legacy's default, teambit.harmony/node, compiles)
-    env.as_deref().is_none_or(|e| crate::compile::env_has_compiler(ws, e))
+    env.as_deref()
+        .is_none_or(|e| crate::compile::env_has_compiler(ws, e))
 }
 
 /// Whether bitx's compile record has the package: compiled before, so a missing dist went missing.
@@ -1374,21 +2025,41 @@ fn compiled_before(ws: &Workspace, pkg: &str) -> bool {
 
 /// Whether one of `deps` (workspace components) has its version set in the component's dependency-resolver config
 /// (.bitmap, else what its version recorded).
-fn has_pinned_dependency(entry: &crate::workspace::BitMapEntry, version: &Version, deps: &[ComponentId]) -> bool {
+fn has_pinned_dependency(
+    entry: &crate::workspace::BitMapEntry,
+    version: &Version,
+    deps: &[ComponentId],
+) -> bool {
     if deps.is_empty() {
         return false;
     }
-    let from_bitmap = entry.config().and_then(|c| c.get(crate::fs_version::DEP_RESOLVER_ASPECT)).cloned();
+    let from_bitmap = entry
+        .config()
+        .and_then(|c| c.get(crate::fs_version::DEP_RESOLVER_ASPECT))
+        .cloned();
     let from_version = || {
-        version.value["extensions"].as_array().and_then(|a| a.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["config"].clone()))
+        version.value["extensions"].as_array().and_then(|a| {
+            a.iter()
+                .find(|e| {
+                    crate::models::ext_id(e).as_deref()
+                        == Some(crate::fs_version::DEP_RESOLVER_ASPECT)
+                })
+                .map(|e| e["config"].clone())
+        })
     };
-    let Some(cfg) = from_bitmap.or_else(from_version) else { return false };
+    let Some(cfg) = from_bitmap.or_else(from_version) else {
+        return false;
+    };
     deps.iter().any(|d| {
         let pkg = crate::deps::detect::component_package_name(d);
-        ["dependencies", "devDependencies", "peerDependencies"].iter().any(|f| {
-            let v = &cfg["policy"][*f][&pkg];
-            v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
-        })
+        ["dependencies", "devDependencies", "peerDependencies"]
+            .iter()
+            .any(|f| {
+                let v = &cfg["policy"][*f][&pkg];
+                v.as_str()
+                    .or(v["version"].as_str())
+                    .is_some_and(|v| v != "-" && v != "+")
+            })
     })
 }
 

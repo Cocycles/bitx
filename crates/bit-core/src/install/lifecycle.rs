@@ -27,7 +27,13 @@ const STATE: &str = ".bitx-lifecycle";
 /// How long one lifecycle script may run (`BITX_LIFECYCLE_TIMEOUT`, seconds; 10 minutes): one that doesn't finish (it
 /// waits on something, or starts a server) is stopped with everything it started, and reported
 pub(crate) fn timeout() -> Duration {
-    Duration::from_secs(std::env::var("BITX_LIFECYCLE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(600))
+    Duration::from_secs(
+        std::env::var("BITX_LIFECYCLE_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &u64| *n > 0)
+            .unwrap_or(600),
+    )
 }
 
 /// One package's lifecycle event that ran
@@ -44,14 +50,25 @@ pub struct LifecycleRun {
 
 /// The scripts among `pre<event>`, `<event>`, `post<event>` a package.json has
 fn scripts_of(pj: &Value, event: &str) -> Vec<String> {
-    [format!("pre{event}"), event.to_string(), format!("post{event}")]
-        .into_iter()
-        .filter(|s| pj["scripts"][s].as_str().is_some_and(|l| !l.trim().is_empty()))
-        .collect()
+    [
+        format!("pre{event}"),
+        event.to_string(),
+        format!("post{event}"),
+    ]
+    .into_iter()
+    .filter(|s| {
+        pj["scripts"][s]
+            .as_str()
+            .is_some_and(|l| !l.trim().is_empty())
+    })
+    .collect()
 }
 
 fn read_pj(dir: &Path) -> Value {
-    std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+    std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// The workspace's packages with lifecycle scripts (folder → package.json), the root last
@@ -61,14 +78,27 @@ fn packages(ws: &Workspace) -> Vec<PathBuf> {
         .unwrap_or_default()
         .into_iter()
         .filter(|d| matches!(d.source, "npm" | "pnpm"))
-        .map(|d| if d.path.is_empty() || d.path == "." { ws.root.clone() } else { ws.root.join(&d.path) })
+        .map(|d| {
+            if d.path.is_empty() || d.path == "." {
+                ws.root.clone()
+            } else {
+                ws.root.join(&d.path)
+            }
+        })
         .collect();
     if ws.root.join("package.json").is_file() && !dirs.contains(&ws.root) {
         dirs.push(ws.root.clone());
     }
-    dirs.retain(|d| EVENTS.iter().any(|e| !scripts_of(&read_pj(d), e).is_empty()));
+    dirs.retain(|d| {
+        EVENTS
+            .iter()
+            .any(|e| !scripts_of(&read_pj(d), e).is_empty())
+    });
     dirs.dedup();
-    let root = dirs.iter().position(|d| *d == ws.root).map(|i| dirs.remove(i));
+    let root = dirs
+        .iter()
+        .position(|d| *d == ws.root)
+        .map(|i| dirs.remove(i));
     let mut ordered = package_script::dependency_order(&dirs);
     ordered.extend(root);
     ordered
@@ -82,7 +112,10 @@ fn fingerprint(ws: &Workspace, dirs: &[PathBuf]) -> String {
         h.push_str(&rel(ws, d));
         for e in EVENTS {
             for s in scripts_of(&pj, e) {
-                h.push_str(&format!("\n{s}={}", pj["scripts"][&s].as_str().unwrap_or("")));
+                h.push_str(&format!(
+                    "\n{s}={}",
+                    pj["scripts"][&s].as_str().unwrap_or("")
+                ));
             }
         }
         h.push('\n');
@@ -91,7 +124,10 @@ fn fingerprint(ws: &Workspace, dirs: &[PathBuf]) -> String {
 }
 
 fn rel(ws: &Workspace, d: &Path) -> String {
-    let r = d.strip_prefix(&ws.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let r = d
+        .strip_prefix(&ws.root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
     if r.is_empty() {
         ".".to_string()
     } else {
@@ -102,7 +138,10 @@ fn rel(ws: &Workspace, d: &Path) -> String {
 /// Runs the workspace's own lifecycle scripts after an install (`changed`: it changed node_modules). Empty when
 /// nothing ran.
 pub fn run(ws: &Workspace, changed: bool) -> Vec<LifecycleRun> {
-    if IGNORE_SCRIPTS.load(Ordering::Relaxed) || !ws.is_manifest_mode() || super::is_bitx_tool_install(&ws.root) {
+    if IGNORE_SCRIPTS.load(Ordering::Relaxed)
+        || !ws.is_manifest_mode()
+        || super::is_bitx_tool_install(&ws.root)
+    {
         return Vec::new();
     }
     let dirs = packages(ws);
@@ -118,7 +157,13 @@ pub fn run(ws: &Workspace, changed: bool) -> Vec<LifecycleRun> {
     let work = |dir: &Path| -> LifecycleRun {
         let pj = read_pj(dir);
         let started = std::time::Instant::now();
-        let mut out = LifecycleRun { dir: rel(ws, dir), scripts: Vec::new(), ok: true, output: String::new(), took: Duration::ZERO };
+        let mut out = LifecycleRun {
+            dir: rel(ws, dir),
+            scripts: Vec::new(),
+            ok: true,
+            output: String::new(),
+            took: Duration::ZERO,
+        };
         for e in EVENTS {
             let scripts = scripts_of(&pj, e);
             if scripts.is_empty() {

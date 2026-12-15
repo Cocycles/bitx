@@ -44,12 +44,23 @@ fn arr(v: &Value) -> Vec<Value> {
 
 /// The names of the components in a scope directory's index whose model object exists.
 fn scope_components(scope_dir: &Path) -> Vec<String> {
-    let idx: Value = fs::read_to_string(scope_dir.join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let idx: Value = fs::read_to_string(scope_dir.join("index.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
     idx["components"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["hash"].as_str().is_some_and(|h| scope_dir.join("objects").join(&h[..2]).join(&h[2..]).is_file()))
+        .filter(|c| {
+            c["hash"].as_str().is_some_and(|h| {
+                scope_dir
+                    .join("objects")
+                    .join(&h[..2])
+                    .join(&h[2..])
+                    .is_file()
+            })
+        })
         .filter_map(|c| c["id"]["name"].as_str().map(str::to_string))
         .collect()
 }
@@ -92,7 +103,10 @@ fn assert_status_clean(h: &Helper) {
         "workspaceIssues",
         "pendingUpdateDependents",
     ] {
-        assert!(s[k].as_array().map_or(true, Vec::is_empty), "status.{k} should be empty: {s}");
+        assert!(
+            s[k].as_array().map_or(true, Vec::is_empty),
+            "status.{k} should be empty: {s}"
+        );
     }
 }
 
@@ -101,8 +115,14 @@ fn assert_status_clean(h: &Helper) {
 /// a => b, b => a: `comp/a` requires `comp/b` and `comp/b` requires `comp/a`, tagged with the issue ignored.
 fn a_b_cycle() -> (Helper, Run) {
     let h = Helper::with_remote(R);
-    h.write("comp/a/a.js", &format!("const b = require('@{R}/comp.b');\nconsole.log('got ' + b() + ' and got A')"));
-    h.write("comp/b/b.js", &format!("const a = require('@{R}/comp.a');\nconsole.log('got ' + a() + ' and got B')"));
+    h.write(
+        "comp/a/a.js",
+        &format!("const b = require('@{R}/comp.b');\nconsole.log('got ' + b() + ' and got A')"),
+    );
+    h.write(
+        "comp/b/b.js",
+        &format!("const a = require('@{R}/comp.a');\nconsole.log('got ' + a() + ' and got B')"),
+    );
     h.bit("add comp/a -i comp/a");
     h.bit("add comp/b -i comp/b");
     h.bit("link");
@@ -119,7 +139,12 @@ fn a_b_tags_both() {
     let (h, out) = a_b_cycle();
     assert!(out.ok, "{}", out.out);
     let s = h.status();
-    let staged: Vec<&Value> = s["stagedComponents"].as_array().unwrap().iter().map(|c| &c["id"]).collect();
+    let staged: Vec<&Value> = s["stagedComponents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["id"])
+        .collect();
     assert_eq!(staged.len(), 2, "{s}");
     cat(&h, "comp/a@0.0.1");
     cat(&h, "comp/b@0.0.1");
@@ -199,7 +224,10 @@ fn a_b_import_status_clean() {
 fn long_chain() -> (Helper, Run) {
     let h = Helper::with_remote(R);
     // isString => isType, tagged first
-    h.write("is-type/is-type.js", "module.exports = function isType() { return 'got is-type'; };");
+    h.write(
+        "is-type/is-type.js",
+        "module.exports = function isType() { return 'got is-type'; };",
+    );
     h.write(
         "is-string/is-string.js",
         &format!("const isType = require('@{R}/utils.is-type'); module.exports = function isString() {{ return isType() +  ' and got is-string'; }};"),
@@ -210,13 +238,39 @@ fn long_chain() -> (Helper, Run) {
     h.bit("tag");
 
     let p = |n: &str| format!("@{R}/comp.{n}");
-    h.write("comp/A1/index.js", &format!("const A2 = require('{}'); const B1 = require ('{}');", p("a2"), p("b1")));
-    h.write("comp/A2/index.js", &format!("const A3 = require('{}')", p("a3")));
+    h.write(
+        "comp/A1/index.js",
+        &format!(
+            "const A2 = require('{}'); const B1 = require ('{}');",
+            p("a2"),
+            p("b1")
+        ),
+    );
+    h.write(
+        "comp/A2/index.js",
+        &format!("const A3 = require('{}')", p("a3")),
+    );
     h.write("comp/A3/index.js", "console.log('Im a leaf')");
-    h.write("comp/B1/index.js", &format!("const B2 = require('{}');", p("b2")));
-    h.write("comp/B2/index.js", &format!("const B3 = require('{}'); const A1 = require ('{}');", p("b3"), p("a1")));
-    h.write("comp/B3/index.js", &format!("const B4 = require('{}')", p("b4")));
-    h.write("comp/B4/index.js", &format!("const isString = require('@{R}/utils.is-string')"));
+    h.write(
+        "comp/B1/index.js",
+        &format!("const B2 = require('{}');", p("b2")),
+    );
+    h.write(
+        "comp/B2/index.js",
+        &format!(
+            "const B3 = require('{}'); const A1 = require ('{}');",
+            p("b3"),
+            p("a1")
+        ),
+    );
+    h.write(
+        "comp/B3/index.js",
+        &format!("const B4 = require('{}')", p("b4")),
+    );
+    h.write(
+        "comp/B4/index.js",
+        &format!("const isString = require('@{R}/utils.is-string')"),
+    );
     h.bit("add comp/* -n comp");
     h.bit("link");
     let out = h.run("tag --ignore-issues CircularDependencies");
@@ -233,12 +287,18 @@ fn assert_flattened(comp: &Value, names: &[&str]) {
     let flat = arr(&comp["flattenedDependencies"]);
     assert_eq!(flat.len(), names.len(), "{comp}");
     for n in names {
-        assert!(flat.contains(&id(n)), "{n} not in flattenedDependencies: {comp}");
+        assert!(
+            flat.contains(&id(n)),
+            "{n} not in flattenedDependencies: {comp}"
+        );
     }
 }
 
 fn assert_direct(comp: &Value, names: &[&str]) {
-    let deps: Vec<Value> = arr(&comp["dependencies"]).iter().map(|d| d["id"].clone()).collect();
+    let deps: Vec<Value> = arr(&comp["dependencies"])
+        .iter()
+        .map(|d| d["id"].clone())
+        .collect();
     assert_eq!(deps.len(), names.len(), "{comp}");
     for n in names {
         assert!(deps.contains(&id(n)), "{n} not in dependencies: {comp}");
@@ -264,7 +324,12 @@ fn long_chain_insights_circular_order() {
     let results = h.json("insights circular");
     assert_eq!(
         results[0]["data"][0],
-        json!([format!("{R}/comp/a1@0.0.1"), format!("{R}/comp/b1@0.0.1"), format!("{R}/comp/b2@0.0.1"), format!("{R}/comp/a1@0.0.1")])
+        json!([
+            format!("{R}/comp/a1@0.0.1"),
+            format!("{R}/comp/b1@0.0.1"),
+            format!("{R}/comp/b2@0.0.1"),
+            format!("{R}/comp/a1@0.0.1")
+        ])
     );
 }
 
@@ -296,7 +361,19 @@ fn long_chain_a1() {
     let h = long_chain_ok();
     let a1 = cat(&h, "comp/a1@latest");
     assert_direct(&a1, &["comp/a2", "comp/b1"]);
-    assert_flattened(&a1, &["comp/a2", "comp/a3", "comp/b1", "comp/b2", "comp/b3", "comp/b4", "utils/is-type", "utils/is-string"]);
+    assert_flattened(
+        &a1,
+        &[
+            "comp/a2",
+            "comp/a3",
+            "comp/b1",
+            "comp/b2",
+            "comp/b3",
+            "comp/b4",
+            "utils/is-type",
+            "utils/is-string",
+        ],
+    );
 }
 
 /// … › B2 should have A1 and B3 as direct dependencies, and all the rest as flattenedDependencies.
@@ -305,7 +382,19 @@ fn long_chain_b2() {
     let h = long_chain_ok();
     let b2 = cat(&h, "comp/b2@latest");
     assert_direct(&b2, &["comp/b3", "comp/a1"]);
-    assert_flattened(&b2, &["comp/a1", "comp/a2", "comp/a3", "comp/b1", "comp/b3", "comp/b4", "utils/is-type", "utils/is-string"]);
+    assert_flattened(
+        &b2,
+        &[
+            "comp/a1",
+            "comp/a2",
+            "comp/a3",
+            "comp/b1",
+            "comp/b3",
+            "comp/b4",
+            "utils/is-type",
+            "utils/is-string",
+        ],
+    );
 }
 
 /// … › B1 should have B2 as direct dependencies, and all the rest as flattenedDependencies.
@@ -314,7 +403,19 @@ fn long_chain_b1() {
     let h = long_chain_ok();
     let b1 = cat(&h, "comp/b1@latest");
     assert_direct(&b1, &["comp/b2"]);
-    assert_flattened(&b1, &["comp/a1", "comp/a2", "comp/a3", "comp/b2", "comp/b3", "comp/b4", "utils/is-type", "utils/is-string"]);
+    assert_flattened(
+        &b1,
+        &[
+            "comp/a1",
+            "comp/a2",
+            "comp/a3",
+            "comp/b2",
+            "comp/b3",
+            "comp/b4",
+            "utils/is-type",
+            "utils/is-string",
+        ],
+    );
 }
 
 /// … › B3 should have B4 as direct dependencies, and B4, is-type, is-string as flattenedDependencies.
@@ -377,7 +478,10 @@ fn long_chain_import_status_shows_circular() {
     let (_h, b, out) = long_chain_imported();
     assert!(out.ok, "{}", out.out);
     let issues = all_issues(&b);
-    assert!(issues.contains(&"CircularDependencies".to_string()), "{issues:?}");
+    assert!(
+        issues.contains(&"CircularDependencies".to_string()),
+        "{issues:?}"
+    );
 }
 
 // ---------------------------------------------------------------- same component require itself
@@ -408,7 +512,10 @@ fn self_reference_tag_with_ignore_issues() {
     let c = cat(&h, "bar/foo@latest");
     assert_eq!(arr(&c["dependencies"]).len(), 0, "{c}");
     let model = cat(&h, &format!("{R}/bar/foo"));
-    assert!(model["versions"].get("0.0.2").is_some(), "not tagged: {model}");
+    assert!(
+        model["versions"].get("0.0.2").is_some(),
+        "not tagged: {model}"
+    );
 }
 
 // ---------------------------------------------------------------- non-workspace component depends on prev version
@@ -429,7 +536,12 @@ fn depends_on_previous_version() -> (Helper, Helper) {
         &format!("node_modules/{name}/package.json"),
         &serde_json::to_string_pretty(&json!({"name": name, "version": "0.0.1", "componentId": {"scope": R, "name": "comp1", "version": "0.0.1"}})).unwrap(),
     );
-    b.write(&format!("{R}/comp2/index.js"), &format!("const comp1 = require('@{R}/comp1');\nmodule.exports = () => 'comp2 and ' + comp1();"));
+    b.write(
+        &format!("{R}/comp2/index.js"),
+        &format!(
+            "const comp1 = require('@{R}/comp1');\nmodule.exports = () => 'comp2 and ' + comp1();"
+        ),
+    );
     (h, b)
 }
 
@@ -439,7 +551,10 @@ fn depends_on_previous_version() -> (Helper, Helper) {
 fn previous_version_no_circular_issue() {
     let (_h, b) = depends_on_previous_version();
     let issues = all_issues(&b);
-    assert!(!issues.contains(&"CircularDependencies".to_string()), "{issues:?}");
+    assert!(
+        !issues.contains(&"CircularDependencies".to_string()),
+        "{issues:?}"
+    );
 }
 
 /// … › should be able to snap.

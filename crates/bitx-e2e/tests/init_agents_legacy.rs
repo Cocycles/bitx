@@ -32,7 +32,17 @@ fn bare() -> Helper {
 }
 
 fn git_init(h: &Helper) {
-    let ok = Command::new("git").args(["init", "-q"]).current_dir(&h.ws).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).status().unwrap();
+    let ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&h.ws)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .status()
+        .unwrap();
     assert!(ok.success(), "git init failed");
 }
 
@@ -63,12 +73,20 @@ fn agent_default_writes_agents_md_and_mcp_json() {
 fn agent_types_write_their_files() {
     for (agent, file, prefix) in [
         ("claude", "CLAUDE.md", ""),
-        ("cursor", ".cursor/rules/bit.mdc", "---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n"),
+        (
+            "cursor",
+            ".cursor/rules/bit.mdc",
+            "---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n",
+        ),
         ("copilot", ".github/copilot-instructions.md", ""),
     ] {
         let h = bare();
         h.bit(&format!("init --bitmap --agent {agent}"));
-        assert_eq!(h.read(file), format!("{prefix}{AGENTS_TEMPLATE}"), "{agent}");
+        assert_eq!(
+            h.read(file),
+            format!("{prefix}{AGENTS_TEMPLATE}"),
+            "{agent}"
+        );
         assert!(!h.path("AGENTS.md").exists(), "{agent}");
         assert!(h.path(".mcp.json").is_file(), "{agent}");
     }
@@ -79,7 +97,10 @@ fn agent_types_write_their_files() {
 fn agent_unknown_type_fails() {
     let h = bare();
     let out = h.fails("init --bitmap --agent vim");
-    assert!(out.contains("unknown --agent value \"vim\". supported values: claude, cursor, copilot"), "{out}");
+    assert!(
+        out.contains("unknown --agent value \"vim\". supported values: claude, cursor, copilot"),
+        "{out}"
+    );
     assert!(!h.path("workspace.jsonc").exists());
 }
 
@@ -93,7 +114,10 @@ fn agent_existing_instructions_kept() {
     let out = h.bit("init --bitmap --agent claude");
     assert_eq!(h.read("AGENTS.md"), "mine");
     assert!(!h.path("CLAUDE.md").exists());
-    assert_eq!(h.read(".mcp.json"), r#"{"mcpServers":{"other":{"command":"x"}}}"#);
+    assert_eq!(
+        h.read(".mcp.json"),
+        r#"{"mcpServers":{"other":{"command":"x"}}}"#
+    );
     assert!(!out.contains("Created .mcp.json"), "{out}");
 }
 
@@ -106,14 +130,34 @@ fn init_leaves_a_tracked_mcp_json_and_agent_rules() {
     let mcp = "{\n  \"mcpServers\": {\n    \"team\": { \"command\": \"x\" }\n  }\n}\n";
     h.write(".mcp.json", mcp);
     h.write(".claude/rules/bit.md", "our rules\n");
-    let git = |args: &[&str]| assert!(Command::new("git").current_dir(&h.ws).args(args).output().unwrap().status.success());
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(&h.ws)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success())
+    };
     git(&["add", ".mcp.json", ".claude/rules/bit.md"]);
     let out = h.bit("init --bitmap --mcp claude-code");
     assert_eq!(h.read(".mcp.json"), mcp);
     assert_eq!(h.read(".claude/rules/bit.md"), "our rules\n");
-    assert!(out.contains(".mcp.json exists: left as it is (bitx mcp setup claude-code adds Bit Cloud MCP to it)"), "{out}");
-    let status = Command::new("git").current_dir(&h.ws).args(["status", "--porcelain", ".mcp.json", ".claude"]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&status.stdout), "A  .claude/rules/bit.md\nA  .mcp.json\n");
+    assert!(
+        out.contains(
+            ".mcp.json exists: left as it is (bitx mcp setup claude-code adds Bit Cloud MCP to it)"
+        ),
+        "{out}"
+    );
+    let status = Command::new("git")
+        .current_dir(&h.ws)
+        .args(["status", "--porcelain", ".mcp.json", ".claude"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout),
+        "A  .claude/rules/bit.md\nA  .mcp.json\n"
+    );
 }
 
 /// In a Git repository the agent file comes from the interactive flow, not `--agent` (legacy writeAgentInstructions'
@@ -146,20 +190,66 @@ fn agent_on_reinit_writes_nothing() {
 #[test]
 fn mcp_flag_each_editor() {
     for (editor, config, servers, entry, rules, prefix, hint) in [
-        ("claude-code", ".mcp.json", "mcpServers", json!({ "type": "http", "url": URL }), ".claude/rules/bit.md", "", "Run /mcp in Claude Code"),
-        ("cursor", ".cursor/mcp.json", "mcpServers", json!({ "url": URL }), ".cursor/rules/bit.rules.mdc", "---\ndescription: Bit MCP Agent Instructions\nalwaysApply: true\n---\n\n", "Cursor Settings → MCP"),
-        ("windsurf", ".windsurf/mcp.json", "mcpServers", json!({ "serverUrl": URL }), "AGENTS.md", "", "Windsurf Settings → MCP"),
-        ("copilot", ".vscode/mcp.json", "servers", json!({ "type": "http", "url": URL }), ".github/instructions/bit.instructions.md", "---\napplyTo: '**'\n---\n\n", "MCP: List Servers"),
+        (
+            "claude-code",
+            ".mcp.json",
+            "mcpServers",
+            json!({ "type": "http", "url": URL }),
+            ".claude/rules/bit.md",
+            "",
+            "Run /mcp in Claude Code",
+        ),
+        (
+            "cursor",
+            ".cursor/mcp.json",
+            "mcpServers",
+            json!({ "url": URL }),
+            ".cursor/rules/bit.rules.mdc",
+            "---\ndescription: Bit MCP Agent Instructions\nalwaysApply: true\n---\n\n",
+            "Cursor Settings → MCP",
+        ),
+        (
+            "windsurf",
+            ".windsurf/mcp.json",
+            "mcpServers",
+            json!({ "serverUrl": URL }),
+            "AGENTS.md",
+            "",
+            "Windsurf Settings → MCP",
+        ),
+        (
+            "copilot",
+            ".vscode/mcp.json",
+            "servers",
+            json!({ "type": "http", "url": URL }),
+            ".github/instructions/bit.instructions.md",
+            "---\napplyTo: '**'\n---\n\n",
+            "MCP: List Servers",
+        ),
     ] {
         let h = bare();
         git_init(&h);
         let out = h.bit(&format!("init --bitmap --mcp {editor}"));
-        assert_eq!(read_json(&h, config)[servers]["bit-cloud"], entry, "{editor}");
-        assert_eq!(h.read(rules), format!("{prefix}{AGENTS_TEMPLATE_GIT}"), "{editor}");
-        assert!(out.contains("Bit Cloud MCP connected to"), "{editor}: {out}");
+        assert_eq!(
+            read_json(&h, config)[servers]["bit-cloud"],
+            entry,
+            "{editor}"
+        );
+        assert_eq!(
+            h.read(rules),
+            format!("{prefix}{AGENTS_TEMPLATE_GIT}"),
+            "{editor}"
+        );
+        assert!(
+            out.contains("Bit Cloud MCP connected to"),
+            "{editor}: {out}"
+        );
         assert!(out.contains(hint), "{editor}: {out}");
         // the baseline .mcp.json too (legacy writes it unless MCP was declined)
-        assert!(read_json(&h, ".mcp.json")["mcpServers"]["bit-cloud"].is_object(), "{editor}");
+        assert!(
+            read_json(&h, ".mcp.json")["mcpServers"]["bit-cloud"].is_object(),
+            "{editor}"
+        );
     }
 }
 
@@ -169,7 +259,11 @@ fn mcp_flag_codex_appends_toml_once() {
     let h = bare();
     git_init(&h);
     fs::create_dir_all(codex_config(&h).parent().unwrap()).unwrap();
-    fs::write(codex_config(&h), "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"").unwrap();
+    fs::write(
+        codex_config(&h),
+        "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"",
+    )
+    .unwrap();
     let out = h.bit("init --bitmap --mcp codex");
     let expected = format!("model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n\n[mcp_servers.bit-cloud]\nurl = \"{URL}\"\n");
     assert_eq!(fs::read_to_string(codex_config(&h)).unwrap(), expected);
@@ -193,8 +287,14 @@ fn mcp_flag_leaves_existing_config_and_setup_merges() {
     h.bit("mcp setup copilot");
     let cfg = read_json(&h, ".vscode/mcp.json");
     assert_eq!(cfg["inputs"], json!([]));
-    assert_eq!(cfg["servers"]["github"], json!({ "type": "http", "url": "https://api.githubcopilot.com/mcp/" }));
-    assert_eq!(cfg["servers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
+    assert_eq!(
+        cfg["servers"]["github"],
+        json!({ "type": "http", "url": "https://api.githubcopilot.com/mcp/" })
+    );
+    assert_eq!(
+        cfg["servers"]["bit-cloud"],
+        json!({ "type": "http", "url": URL })
+    );
     let keys: Vec<&String> = cfg["servers"].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["bit-cloud", "github"], "the order kept");
 }
@@ -225,7 +325,10 @@ fn mcp_flag_with_agent_outside_git() {
     h.bit("init --bitmap --mcp claude-code --agent cursor");
     assert_eq!(h.read(".claude/rules/bit.md"), AGENTS_TEMPLATE);
     assert!(h.path(".cursor/rules/bit.mdc").is_file());
-    assert_eq!(read_json(&h, ".mcp.json")["mcpServers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
+    assert_eq!(
+        read_json(&h, ".mcp.json")["mcpServers"]["bit-cloud"],
+        json!({ "type": "http", "url": URL })
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -236,12 +339,36 @@ fn mcp_flag_with_agent_outside_git() {
 fn mcp_server_setup_in_workspace() {
     let h = Helper::new();
     h.write("sub/x.txt", "");
-    let r = Command::new(bin()).current_dir(h.path("sub")).args(["mcp-server", "setup", "Cursor"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+    let r = Command::new(bin())
+        .current_dir(h.path("sub"))
+        .args(["mcp-server", "setup", "Cursor"])
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
     let out = strip_ansi(&String::from_utf8_lossy(&r.stdout));
-    assert!(r.status.success(), "{out}{}", String::from_utf8_lossy(&r.stderr));
-    assert_eq!(read_json(&h, ".cursor/mcp.json"), json!({ "mcpServers": { "bit-cloud": { "url": URL } } }));
-    assert!(h.read(".cursor/rules/bit.rules.mdc").ends_with(AGENTS_TEMPLATE));
-    assert!(out.contains("Bit Cloud MCP connected to Cursor") && out.contains("Configuration written to: .cursor/mcp.json"), "{out}");
+    assert!(
+        r.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert_eq!(
+        read_json(&h, ".cursor/mcp.json"),
+        json!({ "mcpServers": { "bit-cloud": { "url": URL } } })
+    );
+    assert!(h
+        .read(".cursor/rules/bit.rules.mdc")
+        .ends_with(AGENTS_TEMPLATE));
+    assert!(
+        out.contains("Bit Cloud MCP connected to Cursor")
+            && out.contains("Configuration written to: .cursor/mcp.json"),
+        "{out}"
+    );
     assert!(!h.path("sub/.cursor").exists());
 }
 
@@ -250,8 +377,13 @@ fn mcp_server_setup_in_workspace() {
 fn mcp_server_setup_defaults_to_vscode() {
     let h = Helper::new();
     h.bit("mcp setup");
-    assert_eq!(read_json(&h, ".vscode/mcp.json")["servers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
-    assert!(h.read(".github/instructions/bit.instructions.md").starts_with("---\napplyTo: '**'\n---\n\n"));
+    assert_eq!(
+        read_json(&h, ".vscode/mcp.json")["servers"]["bit-cloud"],
+        json!({ "type": "http", "url": URL })
+    );
+    assert!(h
+        .read(".github/instructions/bit.instructions.md")
+        .starts_with("---\napplyTo: '**'\n---\n\n"));
 }
 
 /// `setup windsurf` keeps an existing AGENTS.md (and says so).
@@ -262,7 +394,10 @@ fn mcp_server_setup_keeps_existing_agents_md() {
     let out = h.bit("mcp-server setup windsurf");
     assert_eq!(h.read("AGENTS.md"), "mine");
     assert!(out.contains("agent instructions already"), "{out}");
-    assert_eq!(read_json(&h, ".windsurf/mcp.json")["mcpServers"]["bit-cloud"], json!({ "serverUrl": URL }));
+    assert_eq!(
+        read_json(&h, ".windsurf/mcp.json")["mcpServers"]["bit-cloud"],
+        json!({ "serverUrl": URL })
+    );
 }
 
 /// `mcp-server rules <editor>`: the instructions alone (no config); `--print` writes nothing.
@@ -273,14 +408,19 @@ fn mcp_server_rules() {
     std::fs::remove_file(h.path(".mcp.json")).unwrap();
     let out = h.bit("mcp rules claude-code");
     assert_eq!(h.read(".claude/rules/bit.md"), AGENTS_TEMPLATE);
-    assert!(out.contains("File written to: .claude/rules/bit.md"), "{out}");
+    assert!(
+        out.contains("File written to: .claude/rules/bit.md"),
+        "{out}"
+    );
     assert!(!h.path(".mcp.json").exists());
     h.bit("mcp-server rules");
     assert!(h.path(".github/instructions/bit.instructions.md").is_file());
     let printed = h.bit("mcp-server rules cursor --print");
     assert_eq!(printed, AGENTS_TEMPLATE);
     assert!(!h.path(".cursor").exists());
-    assert!(h.fails("mcp-server rules emacs").contains("not supported for Cloud MCP"));
+    assert!(h
+        .fails("mcp-server rules emacs")
+        .contains("not supported for Cloud MCP"));
 }
 
 /// No local MCP server: `mcp-server` explains and points to the hosted one; `start` fails with that.
@@ -288,9 +428,17 @@ fn mcp_server_rules() {
 fn mcp_server_has_no_local_server() {
     let h = Helper::new();
     let out = h.bit("mcp-server");
-    assert!(out.contains("doesn't run a local MCP server") && out.contains(URL) && out.contains("bitx mcp setup <editor>"), "{out}");
+    assert!(
+        out.contains("doesn't run a local MCP server")
+            && out.contains(URL)
+            && out.contains("bitx mcp setup <editor>"),
+        "{out}"
+    );
     let out = h.fails("mcp-server start --consumer-project");
-    assert!(out.contains("doesn't run a local MCP server") && out.contains(URL), "{out}");
+    assert!(
+        out.contains("doesn't run a local MCP server") && out.contains(URL),
+        "{out}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -301,18 +449,42 @@ fn init_on_tty(h: &Helper, args: &str, answers: &str) -> Option<String> {
     let bin = bin();
     let mut cmd = Command::new("script");
     if cfg!(target_os = "macos") {
-        cmd.args(["-q", "/dev/null"]).arg(&bin).arg("init").args(args.split_whitespace());
+        cmd.args(["-q", "/dev/null"])
+            .arg(&bin)
+            .arg("init")
+            .args(args.split_whitespace());
     } else {
-        cmd.args(["-qec", &format!("{} init {args}", bin.display()), "/dev/null"]);
+        cmd.args([
+            "-qec",
+            &format!("{} init {args}", bin.display()),
+            "/dev/null",
+        ]);
     }
-    let child = cmd.current_dir(&h.ws).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = cmd
+        .current_dir(&h.ws)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
     let Ok(mut child) = child else { return None };
     // stdin stays open until bitx is done: script(1) would type its end as ^D, which may reach the terminal first
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(answers.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     drop(stdin);
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Some(strip_ansi(&String::from_utf8_lossy(&out.stdout)))
 }
 
@@ -322,16 +494,34 @@ fn init_on_tty(h: &Helper, args: &str, answers: &str) -> Option<String> {
 fn interactive_connects_chosen_agent() {
     let h = bare();
     git_init(&h);
-    let Some(out) = init_on_tty(&h, "--bitmap", "2\nn\ny\n1\n") else { return };
-    assert!(out.contains("Interactive setup for existing Git repository"), "{out}");
-    assert!(out.contains("Bit Cloud MCP connected to: Claude Code") && out.contains("Run /mcp in Claude Code"), "{out}");
+    let Some(out) = init_on_tty(&h, "--bitmap", "2\nn\ny\n1\n") else {
+        return;
+    };
+    assert!(
+        out.contains("Interactive setup for existing Git repository"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Bit Cloud MCP connected to: Claude Code")
+            && out.contains("Run /mcp in Claude Code"),
+        "{out}"
+    );
     assert_eq!(h.read(".claude/rules/bit.md"), AGENTS_TEMPLATE_GIT);
-    assert_eq!(read_json(&h, ".mcp.json"), serde_json::from_str::<Value>(DEFAULT_MCP_JSON).unwrap());
+    assert_eq!(
+        read_json(&h, ".mcp.json"),
+        serde_json::from_str::<Value>(DEFAULT_MCP_JSON).unwrap()
+    );
     let ws = h.read("workspace.jsonc");
-    assert!(ws.contains("\"defaultDirectory\": \"bit-components/{scope}/{name}\""), "{ws}");
+    assert!(
+        ws.contains("\"defaultDirectory\": \"bit-components/{scope}/{name}\""),
+        "{ws}"
+    );
     assert!(ws.contains("\"envs\": [\"bitdev.node/node-env\"]"), "{ws}");
     assert!(h.read(".gitignore").starts_with("# Bit\n.bit\n"));
-    assert!(!h.path("AGENTS.md").exists(), "a Git repository's AGENTS.md comes from the MCP step only");
+    assert!(
+        !h.path("AGENTS.md").exists(),
+        "a Git repository's AGENTS.md comes from the MCP step only"
+    );
     h.bit("status");
 }
 
@@ -340,11 +530,18 @@ fn interactive_connects_chosen_agent() {
 fn interactive_declined_mcp_writes_no_mcp_json() {
     let h = bare();
     git_init(&h);
-    let Some(out) = init_on_tty(&h, "--bitmap", "\ny\nn\n") else { return };
-    assert!(out.contains("External package manager mode enabled"), "{out}");
+    let Some(out) = init_on_tty(&h, "--bitmap", "\ny\nn\n") else {
+        return;
+    };
+    assert!(
+        out.contains("External package manager mode enabled"),
+        "{out}"
+    );
     assert!(!h.path(".mcp.json").exists());
     assert!(!h.path(".claude").exists());
-    assert!(h.read("workspace.jsonc").contains("\"externalPackageManager\": true"));
+    assert!(h
+        .read("workspace.jsonc")
+        .contains("\"externalPackageManager\": true"));
     assert!(h.path(".gitignore").is_file());
 }
 
@@ -354,7 +551,9 @@ fn interactive_skipped_by_flags() {
     for args in ["--bitmap --skip-interactive", "--bitmap --mcp cursor"] {
         let h = bare();
         git_init(&h);
-        let Some(out) = init_on_tty(&h, args, "") else { return };
+        let Some(out) = init_on_tty(&h, args, "") else {
+            return;
+        };
         assert!(!out.contains("Interactive setup"), "{args}: {out}");
         assert!(h.path("workspace.jsonc").is_file(), "{args}");
         assert!(!h.path(".gitignore").exists(), "{args}");
@@ -375,8 +574,23 @@ fn init_under_bitx_dir_writes_no_agent_files() {
     let h = Helper::new();
     let own = h.root.join("home/.bitx/runtime/probe");
     std::fs::create_dir_all(&own).unwrap();
-    let out = Command::new(bin()).current_dir(&own).args(["init", "--skip-interactive"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin())
+        .current_dir(&own)
+        .args(["init", "--skip-interactive"])
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(!own.join("AGENTS.md").exists() && !own.join(".mcp.json").exists());
 }
 
@@ -390,12 +604,18 @@ fn manifest_mode_init_writes_no_agent_files_and_lists_status_ids() {
     git_init(&h);
     h.write("package.json", r#"{"name":"slice-kitchen","private":true}"#);
     h.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
-    h.write("packages/oven/package.json", r#"{"name":"@slice/oven","version":"2.3.0","main":"src/index.ts"}"#);
+    h.write(
+        "packages/oven/package.json",
+        r#"{"name":"@slice/oven","version":"2.3.0","main":"src/index.ts"}"#,
+    );
     h.write("packages/oven/src/index.ts", "export const heat = 1;\n");
     let out = h.bit("init --skip-interactive");
     assert!(out.contains("1 component from manifests"), "{out}");
     assert!(out.contains("+ slice.general/oven"), "{out}");
     assert!(!h.path(".mcp.json").exists(), "{out}");
-    assert!(!h.path("AGENTS.md").exists() && !h.path("CLAUDE.md").exists(), "{out}");
+    assert!(
+        !h.path("AGENTS.md").exists() && !h.path("CLAUDE.md").exists(),
+        "{out}"
+    );
     assert!(!out.contains("Created"), "{out}");
 }

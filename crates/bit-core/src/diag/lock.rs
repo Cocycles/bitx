@@ -16,7 +16,9 @@ pub const REPEAT: Duration = Duration::from_secs(30);
 
 /// The pid written in a lock file, when there is one.
 pub fn holder(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok().and_then(|s| s.split_whitespace().next().and_then(|p| p.parse().ok()))
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|p| p.parse().ok()))
 }
 
 /// Whether process `pid` is running.
@@ -24,7 +26,10 @@ pub fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // (EPERM: it's there, another user's)
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+        unsafe {
+            libc::kill(pid as libc::pid_t, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(not(unix))]
     {
@@ -53,14 +58,29 @@ pub struct Waiter {
 impl Waiter {
     /// A wait for `what` (`the workspace's install lock`) at `path`.
     pub fn new(what: impl Into<String>, path: &Path) -> Self {
-        Waiter { what: what.into(), path: path.to_path_buf(), started: Instant::now(), last: None }
+        Waiter {
+            what: what.into(),
+            path: path.to_path_buf(),
+            started: Instant::now(),
+            last: None,
+        }
     }
 
     /// Still waiting, `holder` holding it: the first call and one every 30 s write a line.
     pub fn waiting(&mut self, holder: Option<u32>) {
         let line = match self.last {
-            None => format!("lock: waiting for {} ({}), held by {}", self.what, self.path.display(), holder_text(holder)),
-            Some(t) if t.elapsed() >= REPEAT => format!("lock: still waiting for {} after {}, held by {}", self.what, human(self.started.elapsed()), holder_text(holder)),
+            None => format!(
+                "lock: waiting for {} ({}), held by {}",
+                self.what,
+                self.path.display(),
+                holder_text(holder)
+            ),
+            Some(t) if t.elapsed() >= REPEAT => format!(
+                "lock: still waiting for {} after {}, held by {}",
+                self.what,
+                human(self.started.elapsed()),
+                holder_text(holder)
+            ),
             Some(_) => return,
         };
         self.last = Some(Instant::now());
@@ -80,27 +100,54 @@ impl Waiter {
     /// Got it: a line when it had to wait.
     pub fn acquired(self) {
         if self.last.is_some() {
-            progress::log_file(&format!("lock: got {} after {}", self.what, human(self.started.elapsed())));
+            progress::log_file(&format!(
+                "lock: got {} after {}",
+                self.what,
+                human(self.started.elapsed())
+            ));
         }
     }
 
     /// Gave up waiting (`why`).
     pub fn gave_up(self, why: &str) {
-        progress::log_file(&format!("lock: gave up waiting for {} after {}: {why}", self.what, human(self.started.elapsed())));
+        progress::log_file(&format!(
+            "lock: gave up waiting for {} after {}: {why}",
+            self.what,
+            human(self.started.elapsed())
+        ));
     }
 }
 
 /// An exclusive lock on `file` (opened at `path`, writable), waited for while another process holds it - logged as
 /// [`Waiter`] does - then this process' pid written into it, for the next waiter to name. `on_wait` runs once when
 /// it has to wait (a console line). `timeout`: give up after it (`Ok(false)`).
-pub fn flock(file: &File, path: &Path, what: &str, timeout: Option<Duration>, on_wait: impl FnOnce()) -> std::io::Result<bool> {
+pub fn flock(
+    file: &File,
+    path: &Path,
+    what: &str,
+    timeout: Option<Duration>,
+    on_wait: impl FnOnce(),
+) -> std::io::Result<bool> {
     flock_with(file, path, what, timeout, true, on_wait)
 }
 
 /// [`flock`]; `record_holder: false` for a caller that only waits for the lock to be free (and lets it go at once):
 /// the file is emptied instead of naming it.
-pub fn flock_with(file: &File, path: &Path, what: &str, timeout: Option<Duration>, record_holder: bool, on_wait: impl FnOnce()) -> std::io::Result<bool> {
-    let write_pid = |f: &File| if record_holder { write_pid(f) } else { let _ = f.set_len(0); };
+pub fn flock_with(
+    file: &File,
+    path: &Path,
+    what: &str,
+    timeout: Option<Duration>,
+    record_holder: bool,
+    on_wait: impl FnOnce(),
+) -> std::io::Result<bool> {
+    let write_pid = |f: &File| {
+        if record_holder {
+            write_pid(f)
+        } else {
+            let _ = f.set_len(0);
+        }
+    };
     match file.try_lock() {
         Ok(()) => {
             write_pid(file);
@@ -155,7 +202,13 @@ mod tests {
     fn a_free_lock_is_taken_with_this_pid() {
         let d = tmp("free");
         let p = d.join("x.lock");
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
         assert!(flock(&f, &p, "x", None, || panic!("no wait")).unwrap());
         // (Windows locks the file's bytes: its pid is read once it's let go)
         if cfg!(windows) {
@@ -170,13 +223,30 @@ mod tests {
     fn a_held_lock_is_waited_for_until_released() {
         let d = tmp("held");
         let p = d.join("x.lock");
-        let open = || std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p).unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap()
+        };
         let first = open();
         assert!(flock(&first, &p, "x", None, || {}).unwrap());
         let second = open();
         let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let w2 = waited.clone();
-        let t = std::thread::spawn(move || flock(&second, &d.join("x.lock"), "x", Some(Duration::from_secs(10)), || w2.store(true, std::sync::atomic::Ordering::SeqCst)).unwrap());
+        let t = std::thread::spawn(move || {
+            flock(
+                &second,
+                &d.join("x.lock"),
+                "x",
+                Some(Duration::from_secs(10)),
+                || w2.store(true, std::sync::atomic::Ordering::SeqCst),
+            )
+            .unwrap()
+        });
         std::thread::sleep(Duration::from_millis(200));
         drop(first);
         assert!(t.join().unwrap(), "the lock was taken once released");
@@ -187,7 +257,15 @@ mod tests {
     fn a_wait_times_out() {
         let d = tmp("timeout");
         let p = d.join("x.lock");
-        let open = || std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p).unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .unwrap()
+        };
         let first = open();
         assert!(flock(&first, &p, "x", None, || {}).unwrap());
         assert!(!flock(&open(), &p, "x", Some(Duration::from_millis(100)), || {}).unwrap());
@@ -203,7 +281,10 @@ mod tests {
         assert!(first.is_some());
         w.waiting(Some(std::process::id()));
         assert_eq!(w.last, first, "a second line within 30 s");
-        assert_eq!(holder_text(Some(std::process::id())), format!("pid {} (this process)", std::process::id()));
+        assert_eq!(
+            holder_text(Some(std::process::id())),
+            format!("pid {} (this process)", std::process::id())
+        );
         assert_eq!(holder_text(None), "another process");
     }
 }

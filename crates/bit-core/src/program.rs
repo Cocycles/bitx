@@ -27,10 +27,16 @@ static NAME: OnceLock<&'static str> = OnceLock::new();
 /// and hints it embeds, read the same whichever name ran it.
 pub fn name() -> &'static str {
     NAME.get_or_init(|| {
-        if std::env::args_os().skip(1).any(|a| a == "--json" || a == "-j") {
+        if std::env::args_os()
+            .skip(1)
+            .any(|a| a == "--json" || a == "-j")
+        {
             return PRODUCT;
         }
-        resolve(std::env::var_os(INVOKED_AS_ENV).as_deref(), std::env::args_os().next().as_deref())
+        resolve(
+            std::env::var_os(INVOKED_AS_ENV).as_deref(),
+            std::env::args_os().next().as_deref(),
+        )
     })
 }
 
@@ -76,7 +82,11 @@ pub fn resolve(env: Option<&OsStr>, argv0: Option<&OsStr>) -> &'static str {
             // a Windows path's last part on every platform (argv[0] is `C:\…\bit.exe` there)
             let file = Path::new(s).file_name()?.to_str()?;
             let file = file.rsplit('\\').next().unwrap_or(file);
-            let stem = match file.len().checked_sub(4).filter(|&i| file.is_char_boundary(i)) {
+            let stem = match file
+                .len()
+                .checked_sub(4)
+                .filter(|&i| file.is_char_boundary(i))
+            {
                 Some(i) if file[i..].eq_ignore_ascii_case(".exe") => &file[..i],
                 _ => file,
             };
@@ -102,14 +112,18 @@ impl fmt::Display for Bit {
 macro_rules! cmds {
     ($s:literal) => {{
         static S: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
-        S.get_or_init(|| ::std::format!($s, BIT = $crate::program::name())).as_str()
+        S.get_or_init(|| ::std::format!($s, BIT = $crate::program::name()))
+            .as_str()
     }};
 }
 
 /// Command references in text written for `bitx` (`bitx tag`, `bitx --help`, `bitx <command>`) spelled with the
 /// name it runs as; `commands` are the words that are commands (`tag`, `lane`, …). Product mentions (`bitx doesn't
 /// …`, `bitx's`), paths and package names (`~/.bitx`, `@cocycles/bitx`) are left as they are.
-pub fn command_refs<'a>(text: &'a str, commands: &dyn Fn(&str) -> bool) -> std::borrow::Cow<'a, str> {
+pub fn command_refs<'a>(
+    text: &'a str,
+    commands: &dyn Fn(&str) -> bool,
+) -> std::borrow::Cow<'a, str> {
     if !is_bit() || !text.contains("bitx ") {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -121,11 +135,24 @@ pub fn rewrite_refs(text: &str, name: &str, commands: &dyn Fn(&str) -> bool) -> 
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("bitx ") {
-        let before = rest[..i].chars().next_back().or_else(|| out.chars().next_back());
-        let boundary = before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '\\')));
+        let before = rest[..i]
+            .chars()
+            .next_back()
+            .or_else(|| out.chars().next_back());
+        let boundary = before.is_none_or(|c| {
+            !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '\\'))
+        });
         let after = &rest[i + 5..];
-        let word: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        let is_ref = after.starts_with('-') || after.starts_with('<') || (!word.is_empty() && commands(&word) && !after[word.len()..].starts_with("'s") && (word != "ci" || ci_step(&after[2..])));
+        let word: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let is_ref = after.starts_with('-')
+            || after.starts_with('<')
+            || (!word.is_empty()
+                && commands(&word)
+                && !after[word.len()..].starts_with("'s")
+                && (word != "ci" || ci_step(&after[2..])));
         out.push_str(&rest[..i]);
         out.push_str(if boundary && is_ref { name } else { PRODUCT });
         out.push(' ');
@@ -139,8 +166,15 @@ pub fn rewrite_refs(text: &str, name: &str, commands: &dyn Fn(&str) -> bool) -> 
 /// (`the bitx ci block`, `migrate to bitx ci`).
 fn ci_step(rest: &str) -> bool {
     let rest = rest.strip_prefix(' ').unwrap_or("");
-    let step: String = rest.chars().take_while(|c| c.is_ascii_lowercase() || *c == '|' || *c == '-').collect();
-    step.starts_with('-') || rest.starts_with('<') || ["init", "run", "pr", "merge", "verify"].iter().any(|s| step == *s || step.starts_with(&format!("{s}|")))
+    let step: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase() || *c == '|' || *c == '-')
+        .collect();
+    step.starts_with('-')
+        || rest.starts_with('<')
+        || ["init", "run", "pr", "merge", "verify"]
+            .iter()
+            .any(|s| step == *s || step.starts_with(&format!("{s}|")))
 }
 
 #[cfg(test)]
@@ -156,7 +190,10 @@ mod tests {
         assert_eq!(r(None, Some("/usr/local/bin/bit")), "bit");
         assert_eq!(r(None, Some("bitx")), "bitx");
         assert_eq!(r(None, Some("bit")), "bit");
-        assert_eq!(r(None, Some(r"C:\Users\me\AppData\Roaming\npm\bit.exe")), "bit");
+        assert_eq!(
+            r(None, Some(r"C:\Users\me\AppData\Roaming\npm\bit.exe")),
+            "bit"
+        );
         assert_eq!(r(None, Some(r"C:\tools\bitx.EXE")), "bitx");
         assert_eq!(r(None, Some("./target/release/bit.exe")), "bit");
     }
@@ -172,7 +209,13 @@ mod tests {
 
     #[test]
     fn the_environment_names_it_where_argv0_cannot() {
-        assert_eq!(r(Some("bit"), Some(r"C:\npm\node_modules\@cocycles\bitx-win32-x64\bin\bitx.exe")), "bit");
+        assert_eq!(
+            r(
+                Some("bit"),
+                Some(r"C:\npm\node_modules\@cocycles\bitx-win32-x64\bin\bitx.exe")
+            ),
+            "bit"
+        );
         assert_eq!(r(Some("bitx"), Some("/usr/local/bin/bit")), "bitx");
         // only the two names: anything else is ignored
         assert_eq!(r(Some("rm -rf"), Some("/usr/local/bin/bit")), "bit");

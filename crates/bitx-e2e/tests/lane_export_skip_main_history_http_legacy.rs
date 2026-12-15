@@ -31,7 +31,17 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    assert!(Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success(), "cp -a {}", src.display());
+    assert!(
+        Command::new(posix_tool("cp"))
+            .arg("-a")
+            .arg(src)
+            .arg(dst)
+            .status()
+            .unwrap()
+            .success(),
+        "cp -a {}",
+        src.display()
+    );
 }
 
 /// `addRemoteScope(<dir of a>, <dir of b>)`: the scope `b` knows the scope `a`.
@@ -44,16 +54,30 @@ fn wire(h: &Helper, a: &str, b: &str) {
 
 fn head(h: &Helper, name: &str) -> String {
     let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {R}/{name}"))).unwrap();
-    v["head"].as_str().unwrap_or_else(|| panic!("no head for {name}: {v}")).to_string()
+    v["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {name}: {v}"))
+        .to_string()
 }
 
 fn lane_head(h: &Helper, lane: &str, name: &str) -> String {
     let l: Value = serde_json::from_str(&h.bit(&format!("cat-lane {lane}"))).unwrap();
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).and_then(|c| c["head"].as_str()).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}")).to_string()
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .and_then(|c| c["head"].as_str())
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))
+        .to_string()
 }
 
 fn has_object(h: &Helper, hash: &str, scope: &str) -> bool {
-    h.run(&format!("cat-object {hash} --scope {}", h.root.join(scope).display())).ok
+    h.run(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(scope).display()
+    ))
+    .ok
 }
 
 struct Served {
@@ -99,22 +123,38 @@ fn served() -> Served {
     let server = start_scope_server(&h, &h.root.join(L), &[]);
     h.connect_url(L, &server.url);
     sw(&h, "export");
-    Served { h, server, main1, main2, lane_snap, merge_snap }
+    Served {
+        h,
+        server,
+        main1,
+        main2,
+        lane_snap,
+        merge_snap,
+    }
 }
 
 /// … › the HTTP-served lane scope should hold the merge and lane snaps
 #[test]
 fn http_lane_scope_holds_the_merge_and_lane_snaps() {
     let s = served();
-    assert!(has_object(&s.h, &s.merge_snap, L), "the merge snap is on the lane scope");
-    assert!(has_object(&s.h, &s.lane_snap, L), "the lane snap is on the lane scope");
+    assert!(
+        has_object(&s.h, &s.merge_snap, L),
+        "the merge snap is on the lane scope"
+    );
+    assert!(
+        has_object(&s.h, &s.lane_snap, L),
+        "the lane snap is on the lane scope"
+    );
 }
 
 /// … › the HTTP-served lane scope should NOT contain pre-lane main Version objects
 #[test]
 fn http_lane_scope_has_no_pre_lane_main_versions() {
     let s = served();
-    assert!(!has_object(&s.h, &s.main1, L), "main's first snap isn't on the lane scope");
+    assert!(
+        !has_object(&s.h, &s.main1, L),
+        "main's first snap isn't on the lane scope"
+    );
 }
 
 /// A fresh workspace with the home scope on fs and the lane scope over HTTP, the lane imported.
@@ -140,8 +180,21 @@ fn http_fresh_consumer_log_reaches_main_history() {
     let s = served();
     let w = fresh_consumer(&s);
     let log = w.json("log comp1");
-    let hashes: Vec<&str> = log.as_array().into_iter().flatten().filter_map(|e| e["hash"].as_str()).collect();
-    for (what, h) in [("merge snap", &s.merge_snap), ("lane snap", &s.lane_snap), ("main snap 1", &s.main1), ("main snap 2", &s.main2)] {
-        assert!(hashes.contains(&h.as_str()), "{what} {h} missing from {hashes:?}");
+    let hashes: Vec<&str> = log
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["hash"].as_str())
+        .collect();
+    for (what, h) in [
+        ("merge snap", &s.merge_snap),
+        ("lane snap", &s.lane_snap),
+        ("main snap 1", &s.main1),
+        ("main snap 2", &s.main2),
+    ] {
+        assert!(
+            hashes.contains(&h.as_str()),
+            "{what} {h} missing from {hashes:?}"
+        );
     }
 }

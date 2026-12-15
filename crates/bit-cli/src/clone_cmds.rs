@@ -3,8 +3,8 @@
 //! path is refused (a git repository is cloned with git, then `bitx init`). `remote` is git's command too: Bit's runs
 //! when the arguments are Bit's (a remote url alone, `-g`, `del`), git's otherwise - `bitx git <cmd>` always runs git.
 
-use std::ffi::OsString;
 use bit_core::platform::Canonical;
+use std::ffi::OsString;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
@@ -32,7 +32,9 @@ fn clone_positionals(args: &[OsString]) -> Vec<String> {
 }
 
 fn has_lane(args: &[OsString]) -> bool {
-    args.iter().filter_map(|a| a.to_str()).any(|a| a == "-l" || a == "--lane" || a.starts_with("--lane="))
+    args.iter()
+        .filter_map(|a| a.to_str())
+        .any(|a| a == "-l" || a == "--lane" || a.starts_with("--lane="))
 }
 
 /// Whether an argument is a git repository's url or a local path rather than a Bit id: a url (`https://`,
@@ -51,7 +53,10 @@ pub fn looks_like_git_or_path(a: &str) -> bool {
 pub fn is_bit_clone(args: &[OsString]) -> bool {
     let pos = clone_positionals(args);
     // a url anywhere (after git's own options, like `--depth 1 <url>`)
-    if pos.iter().any(|p| p.contains("://") || p.starts_with("git@")) {
+    if pos
+        .iter()
+        .any(|p| p.contains("://") || p.starts_with("git@"))
+    {
         return false;
     }
     match pos.first() {
@@ -66,7 +71,9 @@ pub fn is_bit_clone(args: &[OsString]) -> bool {
 /// outside a git repository.
 pub fn is_bit_remote(args: &[OsString]) -> bool {
     let a: Vec<&str> = args.iter().filter_map(|a| a.to_str()).collect();
-    if a.iter().any(|x| *x == "-g" || *x == "--global" || *x == "-h" || *x == "--help") {
+    if a.iter()
+        .any(|x| *x == "-g" || *x == "--global" || *x == "-h" || *x == "--help")
+    {
         return true;
     }
     match a.first().copied() {
@@ -79,11 +86,15 @@ pub fn is_bit_remote(args: &[OsString]) -> bool {
 }
 
 fn in_bit_workspace() -> bool {
-    std::env::current_dir().ok().is_some_and(|d| Workspace::find(&d).is_ok())
+    std::env::current_dir()
+        .ok()
+        .is_some_and(|d| Workspace::find(&d).is_ok())
 }
 
 fn in_git_repo() -> bool {
-    let Ok(cwd) = std::env::current_dir() else { return false };
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
     cwd.ancestors().any(|d| d.join(".git").exists())
 }
 
@@ -172,10 +183,17 @@ fn confirm_org(plan: &bit_core::clone::OrgPlan, yes: bool) -> Result<()> {
         if n_scopes == 1 { "" } else { "s" }
     );
     for (s, c) in &plan.scopes {
-        println!("   {s}  {}", st.dim(&format!("{c} component{}", if *c == 1 { "" } else { "s" })));
+        println!(
+            "   {s}  {}",
+            st.dim(&format!("{c} component{}", if *c == 1 { "" } else { "s" }))
+        );
     }
     for (s, why) in &plan.failed {
-        println!("   {} {s}  {}", st.yellow("⚠"), st.dim(&format!("not listed: {why}")));
+        println!(
+            "   {} {s}  {}",
+            st.yellow("⚠"),
+            st.dim(&format!("not listed: {why}"))
+        );
     }
     if plan.components <= bit_core::clone::ORG_CONFIRM_ABOVE || yes {
         return Ok(());
@@ -188,7 +206,11 @@ fn confirm_org(plan: &bit_core::clone::OrgPlan, yes: bool) -> Result<()> {
             bit_core::clone::ORG_CONFIRM_ABOVE
         );
     }
-    print!(" {} clone all {} components? [y/N] ", st.yellow("?"), plan.components);
+    print!(
+        " {} clone all {} components? [y/N] ",
+        st.yellow("?"),
+        plan.components
+    );
     std::io::Write::flush(&mut std::io::stdout())?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -200,13 +222,15 @@ fn confirm_org(plan: &bit_core::clone::OrgPlan, yes: bool) -> Result<()> {
 
 pub fn clone(args: Vec<OsString>) -> Result<()> {
     let name = bit_core::program::name().to_string();
-    let mut a = CloneArgs::try_parse_from(std::iter::once(OsString::from("clone")).chain(args)).map_err(|e| anyhow!("{e}"))?;
+    let mut a = CloneArgs::try_parse_from(std::iter::once(OsString::from("clone")).chain(args))
+        .map_err(|e| anyhow!("{e}"))?;
     // `--lane <lane> <x>`: x is the directory unless it is an id - a component's (a `/`) or a scope's (a dot, or a
     // remote's name); a lone name is the directory (an org as of a lane gives its directory too)
     if a.lane.is_some() && a.dir.is_none() {
         if let Some(x) = a.id.clone() {
             let remote = bit_core::remote::Remote::new();
-            let is_id = !looks_like_git_or_path(&x) && (x.contains('/') || x.contains('.') || remote.is_configured_remote(&x));
+            let is_id = !looks_like_git_or_path(&x)
+                && (x.contains('/') || x.contains('.') || remote.is_configured_remote(&x));
             if !is_id {
                 a.dir = a.id.take();
             }
@@ -227,7 +251,11 @@ pub fn clone(args: Vec<OsString>) -> Result<()> {
     };
     let r = bit_core::clone::clone(a.id.as_deref(), a.dir.as_deref(), &opts)?;
     let st = crate::pretty::Style::detect();
-    let rel = r.dir.strip_prefix(cwd.canonical().unwrap_or(cwd.clone())).map(|p| p.display().to_string()).unwrap_or_else(|_| r.dir.display().to_string());
+    let rel = r
+        .dir
+        .strip_prefix(cwd.canonical().unwrap_or(cwd.clone()))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| r.dir.display().to_string());
     let rel = if rel.is_empty() { ".".to_string() } else { rel };
     let (n, m) = (r.components.len(), r.scopes());
     let what = match r.kind {
@@ -240,16 +268,35 @@ pub fn clone(args: Vec<OsString>) -> Result<()> {
     println!(
         " {} {}",
         st.green("✓"),
-        st.bold(&format!("cloned {what} into \"{rel}\": {n} component{} from {m} scope{}", if n == 1 { "" } else { "s" }, if m == 1 { "" } else { "s" }))
+        st.bold(&format!(
+            "cloned {what} into \"{rel}\": {n} component{} from {m} scope{}",
+            if n == 1 { "" } else { "s" },
+            if m == 1 { "" } else { "s" }
+        ))
     );
     if let Some(l) = &r.lane {
-        println!("   {} the workspace is on lane {}", st.magenta("⎇"), st.bold(&l.to_string()));
+        println!(
+            "   {} the workspace is on lane {}",
+            st.magenta("⎇"),
+            st.bold(&l.to_string())
+        );
     }
     if r.deprecated > 0 {
-        println!("   {}", st.dim(&format!("{} deprecated component{} left out", r.deprecated, if r.deprecated == 1 { "" } else { "s" })));
+        println!(
+            "   {}",
+            st.dim(&format!(
+                "{} deprecated component{} left out",
+                r.deprecated,
+                if r.deprecated == 1 { "" } else { "s" }
+            ))
+        );
     }
     for (s, why) in &r.failed_scopes {
-        println!(" {} scope {s} could not be listed, the clone is without it: {}", st.yellow("⚠"), st.dim(why));
+        println!(
+            " {} scope {s} could not be listed, the clone is without it: {}",
+            st.yellow("⚠"),
+            st.dim(why)
+        );
     }
     if !r.missing.is_empty() {
         println!(" {} components not on their remote (never exported, or exported elsewhere - the clone is without them)", st.red("✗"));
@@ -260,10 +307,22 @@ pub fn clone(args: Vec<OsString>) -> Result<()> {
     if !r.pending.is_empty() {
         // the lane's remaining objects (histories, dependency graphs): a detached background process, as `lane import`
         if let (Ok(ws), Some(l)) = (Workspace::find(&r.dir), &r.lane) {
-            let list = ws.scope_path.join("tmp").join(format!("pending-fetch-{}.json", std::process::id()));
+            let list = ws
+                .scope_path
+                .join("tmp")
+                .join(format!("pending-fetch-{}.json", std::process::id()));
             std::fs::create_dir_all(list.parent().unwrap())?;
-            std::fs::write(&list, serde_json::to_string(&serde_json::json!({ "scope": l.scope, "lane": l.to_string(), "hashes": r.pending }))?)?;
-            crate::background::spawn(&ws.root, &ws.scope_path, &["__complete-fetch".as_ref(), list.as_os_str()])?;
+            std::fs::write(
+                &list,
+                serde_json::to_string(
+                    &serde_json::json!({ "scope": l.scope, "lane": l.to_string(), "hashes": r.pending }),
+                )?,
+            )?;
+            crate::background::spawn(
+                &ws.root,
+                &ws.scope_path,
+                &["__complete-fetch".as_ref(), list.as_os_str()],
+            )?;
         }
     }
     if !a.skip_dependency_installation && n > 0 {
@@ -302,7 +361,8 @@ enum RemoteCmd {
 }
 
 pub fn remote(args: Vec<OsString>) -> Result<()> {
-    let a = match RemoteArgs::try_parse_from(std::iter::once(OsString::from("remote")).chain(args)) {
+    let a = match RemoteArgs::try_parse_from(std::iter::once(OsString::from("remote")).chain(args))
+    {
         Ok(a) => a,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.exit(),
         Err(e) => bail!("{e}"),
@@ -314,11 +374,20 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
         }
         p
     } else {
-        Workspace::find(&std::env::current_dir()?)?.scope_path.join("scope.json")
+        Workspace::find(&std::env::current_dir()?)?
+            .scope_path
+            .join("scope.json")
     };
     let read = |p: &Path| -> Value {
-        let v: Value = std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-        if a.global { v } else { v["remotes"].clone() }
+        let v: Value = std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        if a.global {
+            v
+        } else {
+            v["remotes"].clone()
+        }
     };
     let write = |p: &Path, f: &dyn Fn(&mut serde_json::Map<String, Value>)| -> Result<()> {
         if a.global {
@@ -339,11 +408,21 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
             write(&path, &|m| {
                 m.insert(name.clone(), Value::String(url.clone()));
             })?;
-            println!(" ✓ added remote {name} ({url}){}", if a.global { " globally" } else { "" });
+            println!(
+                " ✓ added remote {name} ({url}){}",
+                if a.global { " globally" } else { "" }
+            );
         }
         RemoteCmd::Del { name } => {
             if !read(&path).get(&name).is_some() {
-                bail!("remote \"{name}\" not found{}", if a.global { " in the global remotes" } else { "" });
+                bail!(
+                    "remote \"{name}\" not found{}",
+                    if a.global {
+                        " in the global remotes"
+                    } else {
+                        ""
+                    }
+                );
             }
             write(&path, &|m| {
                 m.remove(&name);
@@ -352,7 +431,14 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
         }
         RemoteCmd::List => {
             // the workspace's remotes over the global ones, as legacy's getScopeRemotes merges them
-            let mut m = if a.global { serde_json::Map::new() } else { bit_core::file_remote::global_remotes().as_object().cloned().unwrap_or_default() };
+            let mut m = if a.global {
+                serde_json::Map::new()
+            } else {
+                bit_core::file_remote::global_remotes()
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            };
             m.extend(read(&path).as_object().cloned().unwrap_or_default());
             if m.is_empty() {
                 println!("no remotes{}", if a.global { " (global)" } else { "" });
@@ -367,10 +453,15 @@ pub fn remote(args: Vec<OsString>) -> Result<()> {
 
 /// `bitx cat-lane <lane>` (debug): the Lane object, as stored.
 pub fn cat_lane(repo: &Repository, lane: &str) -> Result<()> {
-    let id = bit_core::lanes::resolve(repo, lane)?.ok_or_else(|| anyhow!("main isn't a lane object"))?;
-    let l = bit_core::heads::Lane::load(repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope"))?;
+    let id =
+        bit_core::lanes::resolve(repo, lane)?.ok_or_else(|| anyhow!("main isn't a lane object"))?;
+    let l = bit_core::heads::Lane::load(repo, &id)?
+        .ok_or_else(|| anyhow!("lane {id} isn't in the local scope"))?;
     let obj = repo.load_required(&l.hash)?;
-    println!("{}", bit_core::json::stringify_indent(&obj.json_value()?, 2)?);
+    println!(
+        "{}",
+        bit_core::json::stringify_indent(&obj.json_value()?, 2)?
+    );
     Ok(())
 }
 
@@ -395,14 +486,22 @@ mod tests {
         assert!(is_bit_clone(&os(&["--lane", "my-org.scope/dev", "./here"])));
         assert!(is_bit_clone(&os(&["--remote", "file:///tmp/s", "s/comp"])));
         assert!(!is_bit_clone(&os(&[])));
-        assert!(!is_bit_clone(&os(&["--depth", "1", "https://github.com/org/repo"])));
+        assert!(!is_bit_clone(&os(&[
+            "--depth",
+            "1",
+            "https://github.com/org/repo"
+        ])));
     }
     #[test]
     fn remote_routing() {
         assert!(is_bit_remote(&os(&["add", "file:///x", "-g"])));
         assert!(is_bit_remote(&os(&["add", "file:///x"])));
         assert!(is_bit_remote(&os(&["del", "x"])));
-        assert!(!is_bit_remote(&os(&["add", "origin", "git@github.com:o/r.git"])));
+        assert!(!is_bit_remote(&os(&[
+            "add",
+            "origin",
+            "git@github.com:o/r.git"
+        ])));
         assert!(!is_bit_remote(&os(&["-v"])));
     }
 }

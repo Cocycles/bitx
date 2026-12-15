@@ -36,7 +36,10 @@ fn workspace() -> Helper {
     let h = Helper::new();
     h.remove("package.json");
     h.write("framework-env/framework-env.bit-env.js", ENV);
-    h.write("framework-env/index.js", "module.exports = require('./framework-env.bit-env');\n");
+    h.write(
+        "framework-env/index.js",
+        "module.exports = require('./framework-env.bit-env');\n",
+    );
     h.bit("add framework-env");
     h.bit("envs set framework-env teambit.harmony/empty-env");
     h.write("comp1/index.js", "module.exports = 1;\n");
@@ -54,7 +57,12 @@ fn an_env_s_own_tester_runs_through_the_env() {
     let h = workspace();
     let r = h.run("test");
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("framework tester: my-scope/comp1 comp1.spec.js on my-scope/framework-env"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("framework tester: my-scope/comp1 comp1.spec.js on my-scope/framework-env"),
+        "{}",
+        r.out
+    );
     // a failure it reports fails the run
     h.write("comp1/comp1.spec.js", "// FAIL\n");
     let r = h.run("test");
@@ -100,10 +108,20 @@ fn an_env_s_own_tester_s_failed_test_is_named_at_its_line() {
     let h = workspace();
     h.write("framework-env/framework-env.bit-env.js", FAILING_ENV);
     let summary = h.root.join("step-summary.md");
-    let r = h.run_with("test", &[("GITHUB_ACTIONS", "true"), ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())]);
+    let r = h.run_with(
+        "test",
+        &[
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap()),
+        ],
+    );
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains("::error file=comp1/comp1.spec.js,line=3,col=15,title=Test failed · adds two · my-scope/comp1::AssertionError: expected 3 to be 4"), "{}", r.out);
     assert!(r.out.contains("1 component · 1 failed test"), "{}", r.out);
     let md = std::fs::read_to_string(&summary).unwrap();
-    assert!(md.contains("❌ failed: 1 failed test") && md.contains("`comp1/comp1.spec.js:3` Test failed · adds two"), "{md}");
+    assert!(
+        md.contains("❌ failed: 1 failed test")
+            && md.contains("`comp1/comp1.spec.js:3` Test failed · adds two"),
+        "{md}"
+    );
 }

@@ -19,7 +19,11 @@ fn friendly(aspect_id: &str) -> String {
     if last.eq_ignore_ascii_case("mdx") {
         return "MDX".into();
     }
-    last.split('-').filter(|p| !p.is_empty()).map(|p| p[..1].to_uppercase() + &p[1..]).collect::<Vec<_>>().join(" ")
+    last.split('-')
+        .filter(|p| !p.is_empty())
+        .map(|p| p[..1].to_uppercase() + &p[1..])
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The configured generator envs not installed yet, installed first (legacy loads them for templates and create,
@@ -29,8 +33,19 @@ fn ensure_generator_envs(ws: &Workspace) {
     if missing.is_empty() {
         return;
     }
-    let prog = crate::progress_view::Progress::start(&format!("installing the generator env{} {}", if missing.len() == 1 { "" } else { "s" }, missing.join(", ")));
-    let r = bit_core::install::install(ws, &bit_core::remote::Remote::new(), false, false, false, false);
+    let prog = crate::progress_view::Progress::start(&format!(
+        "installing the generator env{} {}",
+        if missing.len() == 1 { "" } else { "s" },
+        missing.join(", ")
+    ));
+    let r = bit_core::install::install(
+        ws,
+        &bit_core::remote::Remote::new(),
+        false,
+        false,
+        false,
+        false,
+    );
     prog.finish();
     if let Err(e) = r {
         eprintln!(" · installing the generator envs failed: {e:#}");
@@ -62,8 +77,17 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    let usage = if ws.is_some() { bit_core::cmds!("{BIT} create <template> <component-name>") } else { bit_core::cmds!("{BIT} new <template> <workspace-name>") };
-    println!(" {} {}  {}", st.bold("templates"), st.dim("·"), st.dim(usage));
+    let usage = if ws.is_some() {
+        bit_core::cmds!("{BIT} create <template> <component-name>")
+    } else {
+        bit_core::cmds!("{BIT} new <template> <workspace-name>")
+    };
+    println!(
+        " {} {}  {}",
+        st.bold("templates"),
+        st.dim("·"),
+        st.dim(usage)
+    );
     // groups in the order they come, as legacy's groupBy
     let mut groups: Vec<(String, Vec<&TemplateInfo>)> = Vec::new();
     for t in &list {
@@ -72,7 +96,11 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
             None => groups.push((t.aspect_id.clone(), vec![t])),
         }
     }
-    let width = list.iter().map(|t| t.name.chars().count()).max().unwrap_or(10);
+    let width = list
+        .iter()
+        .map(|t| t.name.chars().count())
+        .max()
+        .unwrap_or(10);
     for (aspect_id, items) in &groups {
         // the envs its templates set, the most used first
         let mut envs: Vec<(String, usize)> = Vec::new();
@@ -83,14 +111,31 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
             }
         }
         envs.sort_by(|a, b| b.1.cmp(&a.1));
-        let title = items[0].title.clone().unwrap_or_else(|| friendly(aspect_id));
-        let env_note = if envs.is_empty() { String::new() } else { format!("  env: {}", envs.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>().join(", ")) };
+        let title = items[0]
+            .title
+            .clone()
+            .unwrap_or_else(|| friendly(aspect_id));
+        let env_note = if envs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  env: {}",
+                envs.iter()
+                    .map(|(e, _)| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         println!("\n {}{}", st.cyan(&st.bold(&title)), st.dim(&env_note));
         for t in items {
             println!("   {:<width$}  {}", t.name, st.dim(&t.description));
         }
     }
-    println!("\n {} {}", st.dim("more templates:"), st.dim("https://bit.dev/reference/generator/use-component-generator"));
+    println!(
+        "\n {} {}",
+        st.dim("more templates:"),
+        st.dim("https://bit.dev/reference/generator/use-component-generator")
+    );
     Ok(())
 }
 
@@ -103,14 +148,35 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
     prog.finish();
     let r = r?;
     let n = r.created.len();
-    println!(" {} {}", st.green("✓"), st.bold(&format!("created {n} component{} from {template}", if n == 1 { "" } else { "s" })));
+    println!(
+        " {} {}",
+        st.green("✓"),
+        st.bold(&format!(
+            "created {n} component{} from {template}",
+            if n == 1 { "" } else { "s" }
+        ))
+    );
     let label = |l: &str| st.dim(&format!("{l:<9}"));
     for c in &r.created {
         println!("\n   {} {}", st.green("+"), st.bold(&c.id));
-        println!("     {} {}  {}", label("location"), c.dir, st.dim(&format!("{} files", c.files)));
+        println!(
+            "     {} {}  {}",
+            label("location"),
+            c.dir,
+            st.dim(&format!("{} files", c.files))
+        );
         match &c.env {
-            Some(e) => println!("     {} {}  {}", label("env"), e, st.dim(&format!("set by {}", c.env_set_by))),
-            None => println!("     {} {}", label("env"), st.dim("the workspace's default")),
+            Some(e) => println!(
+                "     {} {}  {}",
+                label("env"),
+                e,
+                st.dim(&format!("set by {}", c.env_set_by))
+            ),
+            None => println!(
+                "     {} {}",
+                label("env"),
+                st.dim("the workspace's default")
+            ),
         }
         println!("     {} {}", label("package"), c.package);
     }
@@ -119,9 +185,17 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
     }
     println!();
     // a core env's component (Python, Rust, Java): nothing to link or install for it - its own tool builds it
-    let core = r.created.iter().all(|c| c.env.as_deref().is_some_and(|e| e.starts_with(&format!("{}/", bit_core::env_policy::BITX_ENVS_SCOPE))));
+    let core = r.created.iter().all(|c| {
+        c.env
+            .as_deref()
+            .is_some_and(|e| e.starts_with(&format!("{}/", bit_core::env_policy::BITX_ENVS_SCOPE)))
+    });
     if core {
-        println!(" {} {}", st.dim("next ›"), st.bold("bitx test   then   bitx snap"));
+        println!(
+            " {} {}",
+            st.dim("next ›"),
+            st.bold("bitx test   then   bitx snap")
+        );
         return Ok(());
     }
     // the new components linked, their env installed (legacy onComponentCreate), and what the template asks for
@@ -130,7 +204,11 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
     } else {
         crate::remote_cmds::install(false, false, false, false, false, false)?;
     }
-    println!("\n {} {}", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} snap   or   {BIT} start to see it")));
+    println!(
+        "\n {} {}",
+        st.dim("next ›"),
+        st.bold(bit_core::cmds!("{BIT} snap   or   {BIT} start to see it"))
+    );
     Ok(())
 }
 
@@ -141,7 +219,12 @@ pub fn new(template: &str, name: &str, opts: bit_core::generator::NewOptions) ->
     let r = bit_core::generator::new_workspace(&cwd, template, name, &opts);
     prog.finish();
     let r = r?;
-    println!(" {} {}  {}", st.green("✓"), st.bold(&format!("created the workspace {name} from {template}")), st.dim(&r.path.display().to_string()));
+    println!(
+        " {} {}  {}",
+        st.green("✓"),
+        st.bold(&format!("created the workspace {name} from {template}")),
+        st.dim(&r.path.display().to_string())
+    );
     for id in r.forked.iter().chain(r.created.iter()) {
         println!("   {} {id}", st.green("+"));
     }

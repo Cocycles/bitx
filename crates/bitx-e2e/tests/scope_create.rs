@@ -51,7 +51,11 @@ impl Cloud {
                 }
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
-                let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let path = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
                 let mut out = stream;
                 if path != "/graphql" {
                     rec.lock().unwrap().push((path, Value::Null));
@@ -60,7 +64,14 @@ impl Cloud {
                 }
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let q = body["query"].as_str().unwrap_or_default().trim_start();
-                let op = q.strip_prefix("query ").or_else(|| q.strip_prefix("mutation ")).unwrap_or(q).split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or_default().to_string();
+                let op = q
+                    .strip_prefix("query ")
+                    .or_else(|| q.strip_prefix("mutation "))
+                    .unwrap_or(q)
+                    .split(|c: char| c == '(' || c.is_whitespace())
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
                 let vars = body["variables"].clone();
                 rec.lock().unwrap().push((op.clone(), vars.clone()));
                 let resp = match op.as_str() {
@@ -91,12 +102,24 @@ impl Cloud {
     }
 
     fn ops(&self, name: &str) -> Vec<Value> {
-        self.requests.lock().unwrap().iter().filter(|(o, _)| o == name).map(|(_, v)| v.clone()).collect()
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == name)
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     /// requests other than GraphQL: what an export sends (its objects) or fetches from a scope
     fn sent(&self) -> Vec<String> {
-        self.requests.lock().unwrap().iter().filter(|(o, v)| o.starts_with('/') && v.is_null()).map(|(o, _)| o.clone()).collect()
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, v)| o.starts_with('/') && v.is_null())
+            .map(|(o, _)| o.clone())
+            .collect()
     }
 }
 
@@ -110,7 +133,11 @@ fn snapped() -> Helper {
 }
 
 fn export(h: &Helper, cloud: &Cloud, args: &str, env: &[(&str, &str)]) -> Run {
-    let mut all = vec![("BITX_BIT_CLOUD", "off"), ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()), ("BIT_CONFIG_USER_TOKEN", "fake-token")];
+    let mut all = vec![
+        ("BITX_BIT_CLOUD", "off"),
+        ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()),
+        ("BIT_CONFIG_USER_TOKEN", "fake-token"),
+    ];
     all.extend_from_slice(env);
     h.run_with(&format!("export {args}"), &all)
 }
@@ -123,7 +150,11 @@ fn a_non_admin_gets_who_can_create_it_and_nothing_is_sent() {
         let r = export(&h, &cloud, args, &[]);
         assert!(!r.ok, "{}", r.out);
         assert!(r.out.contains("Scope acme.billing doesn't exist on bit.cloud, and only admins of acme can create it"), "{}", r.out);
-        assert!(r.out.contains("bit.scope") && r.out.contains("defaultScope"), "{}", r.out);
+        assert!(
+            r.out.contains("bit.scope") && r.out.contains("defaultScope"),
+            "{}",
+            r.out
+        );
     }
     assert!(cloud.ops("createScope").is_empty());
     assert!(cloud.sent().is_empty(), "sent: {:?}", cloud.sent());
@@ -137,7 +168,13 @@ fn an_admin_without_a_terminal_needs_create_scopes() {
     let cloud = Cloud::start(true);
     let r = export(&h, &cloud, "", &[]);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("Scope acme.billing doesn't exist on bit.cloud") && r.out.contains("--create-scopes"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("Scope acme.billing doesn't exist on bit.cloud")
+            && r.out.contains("--create-scopes"),
+        "{}",
+        r.out
+    );
     assert!(cloud.ops("createScope").is_empty());
     assert!(cloud.sent().is_empty(), "sent: {:?}", cloud.sent());
 }
@@ -148,12 +185,19 @@ fn an_admin_with_create_scopes_gets_the_scope_created_before_the_export() {
     let cloud = Cloud::start(true);
     // (the stand-in has no exporter: the export itself goes on and fails there, after the scope was created)
     let r = export(&h, &cloud, "--create-scopes", &[]);
-    assert!(r.out.contains("created scope acme.billing on bit.cloud"), "{}", r.out);
+    assert!(
+        r.out.contains("created scope acme.billing on bit.cloud"),
+        "{}",
+        r.out
+    );
     // an older bit.cloud: provisionScope first, then createScope
     assert_eq!(cloud.ops("provisionScope").len(), 1);
     let created = cloud.ops("createScope");
     assert_eq!(created.len(), 1, "{created:?}");
-    assert_eq!(created[0]["input"], json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true }));
+    assert_eq!(
+        created[0]["input"],
+        json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true })
+    );
 }
 
 #[test]
@@ -161,11 +205,18 @@ fn ci_says_yes_through_the_environment() {
     let h = snapped();
     let cloud = Cloud::start(true);
     let r = export(&h, &cloud, "", &[("BITX_CREATE_SCOPES", "1")]);
-    assert!(r.out.contains("created scope acme.billing on bit.cloud"), "{}", r.out);
+    assert!(
+        r.out.contains("created scope acme.billing on bit.cloud"),
+        "{}",
+        r.out
+    );
     assert_eq!(cloud.ops("createScope").len(), 1);
     // the CI commands take the flag (and hand it to their export that way)
     for cmd in ["ci pr", "ci merge", "ci run"] {
-        assert!(h.bit(&format!("{cmd} --help")).contains("--create-scopes"), "{cmd}");
+        assert!(
+            h.bit(&format!("{cmd} --help")).contains("--create-scopes"),
+            "{cmd}"
+        );
     }
 }
 
@@ -174,32 +225,61 @@ fn ci_denied_stops_before_sending_anything() {
     let h = snapped();
     let cloud = Cloud::start(false);
     let r = export(&h, &cloud, "", &[("BITX_CREATE_SCOPES", "1")]);
-    assert!(!r.ok && r.out.contains("only admins of acme can create it"), "{}", r.out);
+    assert!(
+        !r.ok && r.out.contains("only admins of acme can create it"),
+        "{}",
+        r.out
+    );
     assert!(cloud.ops("createScope").is_empty());
     assert!(cloud.sent().is_empty(), "sent: {:?}", cloud.sent());
 }
 
 fn scope_create(h: &Helper, cloud: &Cloud, args: &str) -> Run {
-    h.run_with(&format!("scope create {args}"), &[("BITX_BIT_CLOUD", "off"), ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()), ("BIT_CONFIG_USER_TOKEN", "fake-token")])
+    h.run_with(
+        &format!("scope create {args}"),
+        &[
+            ("BITX_BIT_CLOUD", "off"),
+            ("BIT_CONFIG_SYMPHONY_URL", cloud.url.as_str()),
+            ("BIT_CONFIG_USER_TOKEN", "fake-token"),
+        ],
+    )
 }
 
 #[test]
 fn scope_create_creates_it_for_an_admin_then_finds_it_there() {
     let h = Helper::new();
     let cloud = Cloud::start(true);
-    let r = scope_create(&h, &cloud, "acme.billing --description Invoices --display-name Billing");
-    assert!(r.ok && r.out.contains("created scope acme.billing"), "{}", r.out);
+    let r = scope_create(
+        &h,
+        &cloud,
+        "acme.billing --description Invoices --display-name Billing",
+    );
+    assert!(
+        r.ok && r.out.contains("created scope acme.billing"),
+        "{}",
+        r.out
+    );
     assert!(r.out.contains("private"), "{}", r.out);
     let created = cloud.ops("createScope");
     assert_eq!(created.len(), 1, "{created:?}");
-    assert_eq!(created[0]["input"], json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true, "description": "Invoices", "displayName": "Billing" }));
+    assert_eq!(
+        created[0]["input"],
+        json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true, "description": "Invoices", "displayName": "Billing" })
+    );
     // again: there already - exit 0, nothing created (CI can run it every time)
     let r = scope_create(&h, &cloud, "acme.billing");
-    assert!(r.ok && r.out.contains("scope acme.billing already exists"), "{}", r.out);
+    assert!(
+        r.ok && r.out.contains("scope acme.billing already exists"),
+        "{}",
+        r.out
+    );
     let r = scope_create(&h, &cloud, "acme.billing --json");
     assert!(r.ok, "{}", r.out);
     let v: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
-    assert_eq!(v, json!({ "scope": "acme.billing", "created": false, "alreadyExists": true }));
+    assert_eq!(
+        v,
+        json!({ "scope": "acme.billing", "created": false, "alreadyExists": true })
+    );
     assert_eq!(cloud.ops("createScope").len(), 1);
     // --public
     assert!(scope_create(&h, &cloud, "acme.docs --public").ok);
@@ -212,7 +292,13 @@ fn scope_create_refuses_a_non_admin_with_who_can() {
     let cloud = Cloud::start(false);
     let r = scope_create(&h, &cloud, "acme.billing");
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("Scope acme.billing doesn't exist on bit.cloud, and only admins of acme can create it"), "{}", r.out);
+    assert!(
+        r.out.contains(
+            "Scope acme.billing doesn't exist on bit.cloud, and only admins of acme can create it"
+        ),
+        "{}",
+        r.out
+    );
     assert!(cloud.ops("createScope").is_empty());
 }
 
@@ -221,10 +307,17 @@ fn a_newer_bit_cloud_provisions_the_scope_from_the_exported_packages() {
     let h = snapped();
     let cloud = Cloud::start_with(true, true);
     let r = export(&h, &cloud, "--create-scopes", &[]);
-    assert!(r.out.contains("created scope acme.billing on bit.cloud"), "{}", r.out);
+    assert!(
+        r.out.contains("created scope acme.billing on bit.cloud"),
+        "{}",
+        r.out
+    );
     let provisioned = cloud.ops("provisionScope");
     assert_eq!(provisioned.len(), 1, "{provisioned:?}");
-    assert_eq!(provisioned[0]["input"], json!({ "owner": "acme", "name": "billing", "private": true, "packages": [{ "packageName": "@acme/billing.comp1" }] }));
+    assert_eq!(
+        provisioned[0]["input"],
+        json!({ "owner": "acme", "name": "billing", "private": true, "packages": [{ "packageName": "@acme/billing.comp1" }] })
+    );
     assert!(cloud.ops("createScope").is_empty());
 }
 
@@ -235,16 +328,34 @@ fn scope_create_provisions_with_the_workspaces_packages_on_that_scope() {
     h.write("guide/package.json", &json!({ "name": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }).to_string());
     h.bit("add guide");
     let cloud = Cloud::start_with(true, true);
-    let r = scope_create(&h, &cloud, "acme.docs --description Handbooks --display-name Docs");
-    assert!(r.ok && r.out.contains("created scope acme.docs"), "{}", r.out);
+    let r = scope_create(
+        &h,
+        &cloud,
+        "acme.docs --description Handbooks --display-name Docs",
+    );
+    assert!(
+        r.ok && r.out.contains("created scope acme.docs"),
+        "{}",
+        r.out
+    );
     let p = cloud.ops("provisionScope");
-    assert_eq!(p[0]["input"], json!({ "owner": "acme", "name": "docs", "private": true, "description": "Handbooks", "displayName": "Docs", "packages": [{ "packageName": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }] }));
+    assert_eq!(
+        p[0]["input"],
+        json!({ "owner": "acme", "name": "docs", "private": true, "description": "Handbooks", "displayName": "Docs", "packages": [{ "packageName": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }] })
+    );
     // another scope: none of the workspace's packages; --public
     assert!(scope_create(&h, &cloud, "acme.other --public").ok);
-    assert_eq!(cloud.ops("provisionScope")[1]["input"], json!({ "owner": "acme", "name": "other", "private": false }));
+    assert_eq!(
+        cloud.ops("provisionScope")[1]["input"],
+        json!({ "owner": "acme", "name": "other", "private": false })
+    );
     assert!(cloud.ops("createScope").is_empty());
     // a non-admin is refused by provisionScope too
     let denied = Cloud::start_with(false, true);
     let r = scope_create(&h, &denied, "acme.docs");
-    assert!(!r.ok && r.out.contains("only admins of acme can create it"), "{}", r.out);
+    assert!(
+        !r.ok && r.out.contains("only admins of acme can create it"),
+        "{}",
+        r.out
+    );
 }

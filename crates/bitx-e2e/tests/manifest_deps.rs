@@ -17,7 +17,10 @@ use serde_json::{json, Value};
 fn workspace() -> Helper {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
     h.write(
         "packages/button/package.json",
         &json!({
@@ -29,7 +32,10 @@ fn workspace() -> Helper {
         })
         .to_string(),
     );
-    h.write("packages/button/index.tsx", "import React from 'react';\nexport const Button = () => <button>ok</button>;\n");
+    h.write(
+        "packages/button/index.tsx",
+        "import React from 'react';\nexport const Button = () => <button>ok</button>;\n",
+    );
     h.write("packages/button/button.spec.tsx", "import { expect } from 'chai';\nimport { Button } from './index';\nit('renders', () => expect(Button).to.exist);\n");
     h
 }
@@ -46,7 +52,10 @@ fn deps_fix_moves_peers_and_test_only_imports_and_lists_unused() {
     // react: the env expects it as a peer - a regular dependency stays (moving it changes what consumers install),
     // listed
     assert_eq!(pj["dependencies"]["react"], "^19.3.1", "{out}\n{pj}");
-    assert!(out.contains("expects as peers") && out.contains("react"), "{out}");
+    assert!(
+        out.contains("expects as peers") && out.contains("react"),
+        "{out}"
+    );
     // chai: only the spec imports it - a dev dependency, at the version it had
     assert_eq!(pj["devDependencies"]["chai"], "^4.3.0", "{pj}");
     // lodash: nothing imports it - listed, kept; tooling in devDependencies untouched
@@ -74,7 +83,12 @@ fn a_peer_nothing_declares_is_added_as_a_peer() {
     h.write("packages/button/package.json", &pj.to_string());
     h.bit("deps fix");
     let after = package_json(&h);
-    assert!(after["peerDependencies"]["react"].as_str().is_some_and(|r| r.contains("^19")), "{after}");
+    assert!(
+        after["peerDependencies"]["react"]
+            .as_str()
+            .is_some_and(|r| r.contains("^19")),
+        "{after}"
+    );
     assert!(after["dependencies"].get("react").is_none(), "{after}");
 }
 
@@ -103,7 +117,10 @@ fn a_component_whose_env_isnt_installed_is_fixed_by_its_imports() {
     h.write("packages/button/package.json", &pj.to_string());
     let before = h.read("packages/button/package.json");
     let out = h.bit("deps fix");
-    assert!(out.contains("env not installed") && out.contains("bitx install"), "{out}");
+    assert!(
+        out.contains("env not installed") && out.contains("bitx install"),
+        "{out}"
+    );
     assert!(out.contains("lodash"), "{out}");
     assert_eq!(h.read("packages/button/package.json"), before);
 }
@@ -113,7 +130,10 @@ fn dry_run_writes_nothing() {
     let h = workspace();
     let before = h.read("packages/button/package.json");
     let out = h.bit("deps fix --dry-run");
-    assert!(out.contains("chai") && out.contains("(dev)") && out.contains("lodash"), "{out}");
+    assert!(
+        out.contains("chai") && out.contains("(dev)") && out.contains("lodash"),
+        "{out}"
+    );
     assert_eq!(h.read("packages/button/package.json"), before);
     h.bit("deps fix --dry-run --prune");
     assert_eq!(h.read("packages/button/package.json"), before);
@@ -133,17 +153,29 @@ fn a_bit_field_exception_is_kept() {
 #[test]
 fn a_bitmap_workspace_without_component_package_json_refuses() {
     let h = Helper::new();
-    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": true", "\"componentPackageJson\": false");
+    let cfg = h.read("workspace.jsonc").replace(
+        "\"componentPackageJson\": true",
+        "\"componentPackageJson\": false",
+    );
     h.write("workspace.jsonc", &cfg);
     let out = h.fails("deps fix");
-    assert!(out.contains("manifest mode") && out.contains("componentPackageJson"), "{out}");
+    assert!(
+        out.contains("manifest mode") && out.contains("componentPackageJson"),
+        "{out}"
+    );
 }
 
 #[test]
 fn install_refuses_a_committed_node_modules() {
     let h = workspace();
     h.write("node_modules/left-pad/index.js", "module.exports = 1;\n");
-    let git = |args: &[&str]| std::process::Command::new("git").current_dir(&h.ws).args(args).output().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(&h.ws)
+            .args(args)
+            .output()
+            .unwrap()
+    };
     git(&["init", "-q"]);
     git(&["add", "-f", "node_modules/left-pad/index.js"]);
     let out = h.fails("install");
@@ -157,14 +189,30 @@ fn install_refuses_a_committed_node_modules() {
 fn a_package_without_dependency_fields_is_managed_by_bit() {
     let h = Helper::new();
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
-    h.write("packages/core/package.json", &json!({ "name": "@my-scope/core", "main": "index.js" }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
+    h.write(
+        "packages/core/package.json",
+        &json!({ "name": "@my-scope/core", "main": "index.js" }).to_string(),
+    );
     h.write("packages/core/index.js", "module.exports = 1;\n");
-    h.write("packages/ui/package.json", &json!({ "name": "@my-scope/ui", "main": "index.js" }).to_string());
-    h.write("packages/ui/index.js", "module.exports = require('@my-scope/core');\n");
+    h.write(
+        "packages/ui/package.json",
+        &json!({ "name": "@my-scope/ui", "main": "index.js" }).to_string(),
+    );
+    h.write(
+        "packages/ui/index.js",
+        "module.exports = require('@my-scope/core');\n",
+    );
     let before = h.read("packages/ui/package.json");
     h.bit("install");
-    assert_eq!(h.read("packages/ui/package.json"), before, "install wrote into a Bit-managed package.json");
+    assert_eq!(
+        h.read("packages/ui/package.json"),
+        before,
+        "install wrote into a Bit-managed package.json"
+    );
     let out = h.bit("deps fix");
     assert!(out.contains("Bit manages them"), "{out}");
     assert_eq!(h.read("packages/ui/package.json"), before);
@@ -181,18 +229,37 @@ fn a_single_package_repo_gains_a_second_component_under_packages() {
     let h = Helper::new();
     h.remove(".bitmap");
     h.remove("workspace.jsonc");
-    h.write("package.json", &json!({ "name": "my-app", "private": true, "scripts": { "build": "node -e 0" } }).to_string());
-    h.write("app/page.tsx", "export default function Page() { return null; }\n");
+    h.write(
+        "package.json",
+        &json!({ "name": "my-app", "private": true, "scripts": { "build": "node -e 0" } })
+            .to_string(),
+    );
+    h.write(
+        "app/page.tsx",
+        "export default function Page() { return null; }\n",
+    );
     h.bit("init --manifest");
     let status = h.bit("status");
-    assert!(status.contains("my-app") && status.contains("1 unit"), "{status}");
+    assert!(
+        status.contains("my-app") && status.contains("1 unit"),
+        "{status}"
+    );
     let out = h.bit("create component-generator my-aspect");
-    assert!(out.contains("packages/my-aspect") && out.contains("workspace now"), "{out}");
+    assert!(
+        out.contains("packages/my-aspect") && out.contains("workspace now"),
+        "{out}"
+    );
     let pj: Value = serde_json::from_str(&h.read("package.json")).unwrap();
     assert_eq!(pj["workspaces"], json!(["packages/*"]), "{pj}");
     let status = h.bit("status");
-    assert!(status.contains("my-app") && status.contains("my-aspect") && status.contains("2 units"), "{status}");
-    assert!(!status.contains("MainFileRemoved") && !status.contains("index.ts"), "{status}");
+    assert!(
+        status.contains("my-app") && status.contains("my-aspect") && status.contains("2 units"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("MainFileRemoved") && !status.contains("index.ts"),
+        "{status}"
+    );
 }
 
 /// A .bitmap workspace without `componentPackageJson` (one bitx init didn't make, or that turned it off) ignores a
@@ -201,20 +268,39 @@ fn a_single_package_repo_gains_a_second_component_under_packages() {
 #[test]
 fn a_bitmap_workspace_reads_component_package_json_only_when_asked() {
     let h = Helper::new();
-    assert!(h.read("workspace.jsonc").contains("\"componentPackageJson\": true"), "a new workspace reads them");
+    assert!(
+        h.read("workspace.jsonc")
+            .contains("\"componentPackageJson\": true"),
+        "a new workspace reads them"
+    );
     // an existing workspace: no setting
-    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": true", "\"componentPackageJson\": false");
+    let cfg = h.read("workspace.jsonc").replace(
+        "\"componentPackageJson\": true",
+        "\"componentPackageJson\": false",
+    );
     h.write("workspace.jsonc", &cfg);
-    h.write("comps/button/index.ts", "import _ from 'lodash';\nexport const b = _.identity(1);\n");
+    h.write(
+        "comps/button/index.ts",
+        "import _ from 'lodash';\nexport const b = _.identity(1);\n",
+    );
     h.write("comps/button/package.json", &json!({ "name": "button", "dependencies": { "lodash": "^4.17.0" }, "bit": { "dependencies": { "core-js": "^3.40.0" } } }).to_string());
     h.bit("add comps/button");
     let off = h.bit("show button");
-    assert!(!off.contains("^4.17.0") && !off.contains("core-js"), "{off}");
+    assert!(
+        !off.contains("^4.17.0") && !off.contains("core-js"),
+        "{off}"
+    );
     assert!(h.fails("deps fix").contains("componentPackageJson"));
-    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": false", "\"componentPackageJson\": true");
+    let cfg = h.read("workspace.jsonc").replace(
+        "\"componentPackageJson\": false",
+        "\"componentPackageJson\": true",
+    );
     h.write("workspace.jsonc", &cfg);
     let on = h.bit("show button");
-    assert!(on.contains("lodash") && on.contains("^4.17.0") && on.contains("core-js"), "{on}");
+    assert!(
+        on.contains("lodash") && on.contains("^4.17.0") && on.contains("core-js"),
+        "{on}"
+    );
     let fix = h.bit("deps fix --dry-run");
     assert!(fix.contains("core-js"), "{fix}");
     // its package.json `name` isn't recorded as the package name (only the workspace's pkg config names a .bitmap
@@ -222,10 +308,21 @@ fn a_bitmap_workspace_reads_component_package_json_only_when_asked() {
     h.write("comps/button/node_modules/.keep", "");
     let tagged = h.bit("tag --ignore-issues \"*\" --message t");
     assert!(tagged.contains("tagged"), "{tagged}");
-    let hash = h.bit("cat-component button --json").lines().find(|l| l.contains("0.0.1")).unwrap_or_default().split('"').nth(3).unwrap_or_default().to_string();
+    let hash = h
+        .bit("cat-component button --json")
+        .lines()
+        .find(|l| l.contains("0.0.1"))
+        .unwrap_or_default()
+        .split('"')
+        .nth(3)
+        .unwrap_or_default()
+        .to_string();
     if !hash.is_empty() {
         let version = h.bit(&format!("cat-object {hash}"));
-        assert!(!version.contains("\"packageJson\":{\"name\":\"button\""), "{version}");
+        assert!(
+            !version.contains("\"packageJson\":{\"name\":\"button\""),
+            "{version}"
+        );
     }
 }
 
@@ -238,7 +335,15 @@ fn init_over_an_existing_bitmap_leaves_component_package_json_off() {
     h.remove("workspace.jsonc");
     assert!(h.ws.join(".bitmap").exists());
     h.bit("init --bitmap");
-    assert!(!h.read("workspace.jsonc").contains("componentPackageJson"), "{}", h.read("workspace.jsonc"));
+    assert!(
+        !h.read("workspace.jsonc").contains("componentPackageJson"),
+        "{}",
+        h.read("workspace.jsonc")
+    );
     h.bit("init --bitmap --reset-hard");
-    assert!(!h.read("workspace.jsonc").contains("componentPackageJson"), "{}", h.read("workspace.jsonc"));
+    assert!(
+        !h.read("workspace.jsonc").contains("componentPackageJson"),
+        "{}",
+        h.read("workspace.jsonc")
+    );
 }

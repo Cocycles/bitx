@@ -89,7 +89,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_ws(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `addKeyValToDependencyResolver(key, val)`.
@@ -135,7 +138,11 @@ fn roots_on(h: &Helper) {
 fn ws() -> Helper {
     let h = Helper::with_remote(R);
     add_key(&h, "teambit.preview/preview", json!({ "disabled": true }));
-    add_key(&h, "teambit.component/issues", json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }));
+    add_key(
+        &h,
+        "teambit.component/issues",
+        json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }),
+    );
     h
 }
 
@@ -148,14 +155,20 @@ fn root_comp_dir(h: &Helper, id: &str) -> PathBuf {
 
 /// `helper.env.rootCompDirDep(id, name)`.
 fn root_comp_dir_dep(h: &Helper, id: &str, name: &str) -> PathBuf {
-    root_comp_dir(h, id).join("node_modules").join(format!("@{R}")).join(name)
+    root_comp_dir(h, id)
+        .join("node_modules")
+        .join(format!("@{R}"))
+        .join(name)
 }
 
 /// A request's package name (`@s/p` or `p`) and the rest of its path.
 fn split_request(req: &str) -> (String, String) {
     let parts: Vec<&str> = req.split('/').collect();
     let n = if req.starts_with('@') { 2 } else { 1 };
-    (parts[..n.min(parts.len())].join("/"), parts[n.min(parts.len())..].join("/"))
+    (
+        parts[..n.min(parts.len())].join("/"),
+        parts[n.min(parts.len())..].join("/"),
+    )
 }
 
 /// The package dir node finds for `pkg` from `dir`: the first `node_modules/<pkg>` walking up.
@@ -175,11 +188,21 @@ fn find_package(dir: &Path, pkg: &str) -> Option<PathBuf> {
 fn resolve_from(base: &Path, chain: &[&str]) -> PathBuf {
     let mut cur = base.to_path_buf();
     for (i, req) in chain.iter().enumerate() {
-        let real = fs::canonicalize(&cur).unwrap_or_else(|e| panic!("resolveFrom: {} ({e}), chain {chain:?}", cur.display()));
+        let real = fs::canonicalize(&cur)
+            .unwrap_or_else(|e| panic!("resolveFrom: {} ({e}), chain {chain:?}", cur.display()));
         let (pkg, rest) = split_request(req);
-        let found = find_package(&real, &pkg).unwrap_or_else(|| panic!("resolveFrom: no {pkg} from {}, chain {chain:?}", real.display()));
+        let found = find_package(&real, &pkg).unwrap_or_else(|| {
+            panic!(
+                "resolveFrom: no {pkg} from {}, chain {chain:?}",
+                real.display()
+            )
+        });
         if i + 1 == chain.len() {
-            return if rest.is_empty() { found } else { found.join(rest) };
+            return if rest.is_empty() {
+                found
+            } else {
+                found.join(rest)
+            };
         }
         cur = found;
     }
@@ -188,13 +211,19 @@ fn resolve_from(base: &Path, chain: &[&str]) -> PathBuf {
 
 fn version_at(base: &Path, chain: &[&str]) -> String {
     let p = resolve_from(base, chain);
-    let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap();
+    let v: Value = serde_json::from_str(
+        &fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
+    .unwrap();
     v["version"].as_str().unwrap_or_default().to_string()
 }
 
 fn name_at(base: &Path, chain: &[&str]) -> String {
     let p = resolve_from(base, chain);
-    let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap();
+    let v: Value = serde_json::from_str(
+        &fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
+    .unwrap();
     v["name"].as_str().unwrap_or_default().to_string()
 }
 
@@ -215,7 +244,11 @@ fn app_roots(hoisted: bool) -> Helper {
 
 /// `app_roots` before its install; `roots`: bitx's opt-in (`legacyRoots`) next to legacy's `rootComponents`.
 fn app_roots_setup(hoisted: bool, roots: bool) -> Helper {
-    let (pkg, peer, v_old, v_new) = if hoisted { ("is-odd", "1 || 2", "1", "2") } else { ("react", "16 || 17", "16", "17") };
+    let (pkg, peer, v_old, v_new) = if hoisted {
+        ("is-odd", "1 || 2", "1", "2")
+    } else {
+        ("react", "16 || 17", "16", "17")
+    };
     let var = if hoisted { "isOdd" } else { "React" };
     let h = ws();
     h.populate_in(R, 4);
@@ -229,19 +262,48 @@ fn app_roots_setup(hoisted: bool, roots: bool) -> Helper {
     }
     add_key(&h, &format!("{R}/comp3"), json!({}));
     add_key(&h, &format!("{R}/comp4"), json!({}));
-    h.write("comp1/index.js", &format!("const {var} = require(\"{pkg}\")"));
-    h.write("comp2/index.js", &format!("const {var} = require(\"{pkg}\");const comp1 = require(\"@{R}/comp1\");"));
+    h.write(
+        "comp1/index.js",
+        &format!("const {var} = require(\"{pkg}\")"),
+    );
+    h.write(
+        "comp2/index.js",
+        &format!("const {var} = require(\"{pkg}\");const comp1 = require(\"@{R}/comp1\");"),
+    );
     for c in ["comp3", "comp4"] {
-        h.write(&format!("{c}/index.js"), &format!("const {var} = require(\"{pkg}\");const comp2 = require(\"@{R}/comp2\");"));
+        h.write(
+            &format!("{c}/index.js"),
+            &format!("const {var} = require(\"{pkg}\");const comp2 = require(\"@{R}/comp2\");"),
+        );
         h.write(
             &format!("{c}/{c}.node-app.js"),
             &format!("const {var} = require(\"{pkg}\");\nmodule.exports.default = {{\n  name: '{c}',\n  entry: require.resolve('./index.js'),\n}}"),
         );
     }
-    add_to_variant(&h, "comp1", DR, json!({ "policy": { "peerDependencies": { pkg: peer } } }));
-    add_to_variant(&h, "comp2", DR, json!({ "policy": { "peerDependencies": { pkg: peer } } }));
-    add_to_variant(&h, "comp3", DR, json!({ "policy": { "dependencies": { pkg: v_old } } }));
-    add_to_variant(&h, "comp4", DR, json!({ "policy": { "dependencies": { pkg: v_new } } }));
+    add_to_variant(
+        &h,
+        "comp1",
+        DR,
+        json!({ "policy": { "peerDependencies": { pkg: peer } } }),
+    );
+    add_to_variant(
+        &h,
+        "comp2",
+        DR,
+        json!({ "policy": { "peerDependencies": { pkg: peer } } }),
+    );
+    add_to_variant(
+        &h,
+        "comp3",
+        DR,
+        json!({ "policy": { "dependencies": { pkg: v_old } } }),
+    );
+    add_to_variant(
+        &h,
+        "comp4",
+        DR,
+        json!({ "policy": { "dependencies": { pkg: v_new } } }),
+    );
     add_to_variant(&h, "comp3", "teambit.harmony/aspect", json!({}));
     add_to_variant(&h, "comp4", "teambit.harmony/aspect", json!({}));
     add_dr_key(&h, "policy", json!({ "dependencies": { pkg: v_new } }));
@@ -263,20 +325,43 @@ fn check_install_root_components(h: &Helper, with_app_roots: bool) {
 /// comp4's root resolves `pkg` at `major` through comp2 and comp2 → comp1 (`app` = comp4 or comp3).
 fn check_root_version(h: &Helper, app: &str, pkg: &str, major: &str) {
     let base = root_comp_dir(h, &format!("{R}/{app}"));
-    let (a, c2, c1) = (format!("@{R}/{app}"), format!("@{R}/comp2"), format!("@{R}/comp1"));
+    let (a, c2, c1) = (
+        format!("@{R}/{app}"),
+        format!("@{R}/comp2"),
+        format!("@{R}/comp1"),
+    );
     let pj = format!("{pkg}/package.json");
     let v = version_at(&base, &[&a, &c2, &pj]);
-    assert!(v.starts_with(&format!("{major}.")), "{pkg} through {app} → comp2: {v}, expected ^{major}.");
+    assert!(
+        v.starts_with(&format!("{major}.")),
+        "{pkg} through {app} → comp2: {v}, expected ^{major}."
+    );
     let v = version_at(&base, &[&a, &c2, &c1, &pj]);
-    assert!(v.starts_with(&format!("{major}.")), "{pkg} through {app} → comp2 → comp1: {v}, expected ^{major}.");
+    assert!(
+        v.starts_with(&format!("{major}.")),
+        "{pkg} through {app} → comp2 → comp1: {v}, expected ^{major}."
+    );
 }
 
 fn check_package_json_in_every_variation(h: &Helper) {
     for app in ["comp3", "comp4"] {
         let base = root_comp_dir(h, &format!("{R}/{app}"));
         let a = format!("@{R}/{app}");
-        assert_eq!(name_at(&base, &[&a, &format!("@{R}/comp2/package.json")]), format!("@{R}/comp2"));
-        assert_eq!(name_at(&base, &[&a, &format!("@{R}/comp2"), &format!("@{R}/comp1/package.json")]), format!("@{R}/comp1"));
+        assert_eq!(
+            name_at(&base, &[&a, &format!("@{R}/comp2/package.json")]),
+            format!("@{R}/comp2")
+        );
+        assert_eq!(
+            name_at(
+                &base,
+                &[
+                    &a,
+                    &format!("@{R}/comp2"),
+                    &format!("@{R}/comp1/package.json")
+                ]
+            ),
+            format!("@{R}/comp1")
+        );
     }
 }
 
@@ -304,10 +389,27 @@ fn check_dist_in_nested_injected(h: &Helper) {
         let base = root_comp_dir(h, &format!("{R}/{app}"));
         let a = format!("@{R}/{app}");
         assert_path(&resolve_from(&base, &[&format!("{a}/dist/index.js")]));
-        assert_path(&resolve_from(&base, &[&a, &format!("@{R}/comp2/dist/index.js")]));
-        assert_path(&resolve_from(&base, &[&a, &format!("@{R}/comp2"), &format!("@{R}/comp1/dist/index.js")]));
+        assert_path(&resolve_from(
+            &base,
+            &[&a, &format!("@{R}/comp2/dist/index.js")],
+        ));
+        assert_path(&resolve_from(
+            &base,
+            &[
+                &a,
+                &format!("@{R}/comp2"),
+                &format!("@{R}/comp1/dist/index.js"),
+            ],
+        ));
         if app == "comp3" {
-            assert_path(&resolve_from(&base, &[&a, &format!("@{R}/comp2"), &format!("@{R}/comp1/dist/foo.js")]));
+            assert_path(&resolve_from(
+                &base,
+                &[
+                    &a,
+                    &format!("@{R}/comp2"),
+                    &format!("@{R}/comp1/dist/foo.js"),
+                ],
+            ));
         }
     }
 }
@@ -613,7 +715,14 @@ fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             let ft = e.file_type().unwrap();
             let rel = p.strip_prefix(dir).unwrap().to_path_buf();
             if ft.is_symlink() {
-                out.insert(rel, fs::read_link(&p).unwrap().to_string_lossy().as_bytes().to_vec());
+                out.insert(
+                    rel,
+                    fs::read_link(&p)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
             } else if ft.is_dir() {
                 stack.push(p);
             } else {
@@ -630,8 +739,16 @@ fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 fn default_install_with_root_components_writes_no_roots() {
     let h = app_roots_setup(false, false);
     h.bit("install");
-    for id in ["teambit.harmony/node", &format!("{R}/comp3"), &format!("{R}/comp4")] {
-        assert!(!root_comp_dir(&h, id).exists(), "{} should not exist", root_comp_dir(&h, id).display());
+    for id in [
+        "teambit.harmony/node",
+        &format!("{R}/comp3"),
+        &format!("{R}/comp4"),
+    ] {
+        assert!(
+            !root_comp_dir(&h, id).exists(),
+            "{} should not exist",
+            root_comp_dir(&h, id).display()
+        );
     }
 }
 
@@ -640,9 +757,19 @@ fn default_install_with_root_components_writes_no_roots() {
 fn default_install_hints_at_roots_for_conflicting_peers() {
     let h = app_roots_setup(false, false);
     let out = h.bit("install");
-    let line = out.lines().find(|l| l.contains("through shared components")).unwrap_or_else(|| panic!("no roots hint:\n{out}"));
-    assert!(line.contains(&format!("{R}/comp3 needs react@16.")) && line.contains(&format!("{R}/comp4 needs react@17.")), "{line}");
-    assert!(line.contains("--legacy-roots") && line.contains("legacyRoots"), "{line}");
+    let line = out
+        .lines()
+        .find(|l| l.contains("through shared components"))
+        .unwrap_or_else(|| panic!("no roots hint:\n{out}"));
+    assert!(
+        line.contains(&format!("{R}/comp3 needs react@16."))
+            && line.contains(&format!("{R}/comp4 needs react@17.")),
+        "{line}"
+    );
+    assert!(
+        line.contains("--legacy-roots") && line.contains("legacyRoots"),
+        "{line}"
+    );
     assert_eq!(out.matches("through shared components").count(), 1, "{out}");
 }
 
@@ -652,11 +779,23 @@ fn roots_install_is_idempotent() {
     let h = app_roots(false);
     let roots = h.path("node_modules/.bit_roots");
     let before = snapshot(&roots);
-    assert!(before.keys().any(|p| p.starts_with(format!("{R}_comp3"))), "no app root: {:?}", before.keys().collect::<Vec<_>>());
+    assert!(
+        before.keys().any(|p| p.starts_with(format!("{R}_comp3"))),
+        "no app root: {:?}",
+        before.keys().collect::<Vec<_>>()
+    );
     h.bit("install");
-    assert_eq!(snapshot(&roots), before, "a second install changed the roots");
+    assert_eq!(
+        snapshot(&roots),
+        before,
+        "a second install changed the roots"
+    );
     h.bit("install --force");
-    assert_eq!(snapshot(&roots), before, "a forced install changed the roots");
+    assert_eq!(
+        snapshot(&roots),
+        before,
+        "a forced install changed the roots"
+    );
 }
 
 /// The --legacy-roots flag turns roots on without the setting.
@@ -685,8 +824,15 @@ fn roots_never_modify_the_store() {
         h.bit("compile");
         // (packages added are fine: no file that was there may change)
         let after = snapshot(&store);
-        let changed: Vec<&PathBuf> = before.iter().filter(|(p, b)| after.get(*p) != Some(*b)).map(|(p, _)| p).collect();
-        assert!(changed.is_empty(), "store files changed (hoisted: {hoisted}): {changed:?}");
+        let changed: Vec<&PathBuf> = before
+            .iter()
+            .filter(|(p, b)| after.get(*p) != Some(*b))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "store files changed (hoisted: {hoisted}): {changed:?}"
+        );
     }
 }
 
@@ -695,8 +841,14 @@ fn roots_never_modify_the_store() {
 /// workspace, which owns the case's directory, and the second).
 fn two_env_versions_imported(config: &[(&str, &str, Value)]) -> (Helper, Helper) {
     let h = Helper::with_remote(R);
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';\n");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';\n",
+    );
     h.write("comp1/index.ts", "export const a = 1;\n");
     h.write("comp2/index.ts", "export const b = 2;\n");
     h.bit("add empty-env comp1 comp2");
@@ -721,17 +873,38 @@ fn two_env_versions_imported(config: &[(&str, &str, Value)]) -> (Helper, Helper)
 /// version's root as links - the env's package and the components using it - with no flag, and keeps them.
 #[test]
 fn env_roots_from_a_plain_install_when_envs_resolve_from_roots() {
-    let (_h, w) = two_env_versions_imported(&[("teambit.workspace/workspace", "resolveEnvsFromRoots", json!(true)), (DR, "rootComponents", json!(false))]);
+    let (_h, w) = two_env_versions_imported(&[
+        (
+            "teambit.workspace/workspace",
+            "resolveEnvsFromRoots",
+            json!(true),
+        ),
+        (DR, "rootComponents", json!(false)),
+    ]);
     let roots = w.path("node_modules/.bit_roots");
     for (ver, comp) in [("0.0.1", "comp1"), ("0.0.2", "comp2")] {
-        let rnm = roots.join(format!("{R}_empty-env@{ver}")).join("node_modules");
+        let rnm = roots
+            .join(format!("{R}_empty-env@{ver}"))
+            .join("node_modules");
         let env = rnm.join(format!("@{R}/empty-env"));
-        assert!(fs::symlink_metadata(&env).is_ok_and(|m| m.file_type().is_symlink()), "{} isn't a link", env.display());
-        let pj: Value = serde_json::from_str(&fs::read_to_string(env.join("package.json")).unwrap()).unwrap();
+        assert!(
+            fs::symlink_metadata(&env).is_ok_and(|m| m.file_type().is_symlink()),
+            "{} isn't a link",
+            env.display()
+        );
+        let pj: Value =
+            serde_json::from_str(&fs::read_to_string(env.join("package.json")).unwrap()).unwrap();
         assert_eq!(pj["version"], ver, "{}", env.display());
         let user = rnm.join(format!("@{R}/{comp}"));
-        assert!(fs::symlink_metadata(&user).is_ok_and(|m| m.file_type().is_symlink()), "{} isn't a link", user.display());
-        assert_eq!(fs::canonicalize(&user).unwrap(), fs::canonicalize(w.path(&format!("node_modules/@{R}/{comp}"))).unwrap());
+        assert!(
+            fs::symlink_metadata(&user).is_ok_and(|m| m.file_type().is_symlink()),
+            "{} isn't a link",
+            user.display()
+        );
+        assert_eq!(
+            fs::canonicalize(&user).unwrap(),
+            fs::canonicalize(w.path(&format!("node_modules/@{R}/{comp}"))).unwrap()
+        );
     }
     // a missing root comes back on an install with nothing else to do; the others stay as they are
     let kept = snapshot(&roots.join(format!("{R}_empty-env@0.0.2")));
@@ -739,14 +912,29 @@ fn env_roots_from_a_plain_install_when_envs_resolve_from_roots() {
     // (and a root this install doesn't plan, e.g. one another lane needs, isn't deleted)
     fs::create_dir_all(roots.join("org.scope_other-env@1.0.0/node_modules")).unwrap();
     w.bit("install");
-    assert!(roots.join(format!("{R}_empty-env@0.0.1/node_modules/@{R}/empty-env/package.json")).is_file());
+    assert!(roots
+        .join(format!(
+            "{R}_empty-env@0.0.1/node_modules/@{R}/empty-env/package.json"
+        ))
+        .is_file());
     assert_eq!(snapshot(&roots.join(format!("{R}_empty-env@0.0.2"))), kept);
-    assert!(roots.join("org.scope_other-env@1.0.0/node_modules").is_dir());
+    assert!(roots
+        .join("org.scope_other-env@1.0.0/node_modules")
+        .is_dir());
 }
 
 /// Without either setting (a new workspace has both), a plain install writes no env roots.
 #[test]
 fn no_env_roots_without_the_setting() {
-    let (_h, w) = two_env_versions_imported(&[("teambit.workspace/workspace", "resolveEnvsFromRoots", json!(false)), (DR, "rootComponents", json!(false))]);
-    assert!(!w.path(&format!("node_modules/.bit_roots/{R}_empty-env@0.0.1")).exists());
+    let (_h, w) = two_env_versions_imported(&[
+        (
+            "teambit.workspace/workspace",
+            "resolveEnvsFromRoots",
+            json!(false),
+        ),
+        (DR, "rootComponents", json!(false)),
+    ]);
+    assert!(!w
+        .path(&format!("node_modules/.bit_roots/{R}_empty-env@0.0.1"))
+        .exists());
 }

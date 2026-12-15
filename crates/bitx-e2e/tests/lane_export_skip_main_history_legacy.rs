@@ -49,7 +49,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -88,7 +94,10 @@ fn lane_scopes(h: &Helper, scopes: &[&str]) {
 /// `getHead(id)` (in the workspace's local scope).
 fn head(h: &Helper, name: &str) -> String {
     let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {R}/{name}"))).unwrap();
-    v["head"].as_str().unwrap_or_else(|| panic!("no head for {name}: {v}")).to_string()
+    v["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {name}: {v}"))
+        .to_string()
 }
 
 /// `getHeadOfLane(lane, name)`: the head of `name` in the local lane object.
@@ -106,20 +115,36 @@ fn lane_head(h: &Helper, lane: &str, name: &str) -> String {
 
 /// `catObject(hash, false, <dir of scope>)` doesn't throw: the object is in the scope directory.
 fn has_object(h: &Helper, hash: &str, scope: &str) -> bool {
-    h.run(&format!("cat-object {hash} --scope {}", h.root.join(scope).display())).ok
+    h.run(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(scope).display()
+    ))
+    .ok
 }
 
 /// `catObject(hash, true, <dir of scope>)`.
 fn object_in(h: &Helper, hash: &str, scope: &str) -> Value {
-    serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {}", h.root.join(scope).display()))).unwrap()
+    serde_json::from_str(&h.bit(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(scope).display()
+    )))
+    .unwrap()
 }
 
 fn sha1(s: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut c = Command::new(sha1_tool())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     c.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     let out = c.wait_with_output().unwrap();
-    String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().to_string()
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// `catVersionHistory(id, <dir>)`: the VersionHistory object of `id` (`scope/name`) in the scope directory `scope`
@@ -138,7 +163,12 @@ fn vh(h: &Helper, id: &str, scope: Option<&str>) -> Value {
 }
 
 fn vh_hashes(h: &Helper, id: &str, scope: Option<&str>) -> Vec<String> {
-    vh(h, id, scope)["versions"].as_array().into_iter().flatten().map(|v| v["hash"].as_str().unwrap().to_string()).collect()
+    vh(h, id, scope)["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| v["hash"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// `danglingParentsIn(vh)`: parents that have no entry of their own.
@@ -147,9 +177,18 @@ fn dangling(vh: &Value) -> Vec<String> {
     let hashes: Vec<&str> = versions.iter().filter_map(|v| v["hash"].as_str()).collect();
     let mut out = Vec::new();
     for v in &versions {
-        for p in v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+        for p in v["parents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str())
+        {
             if !hashes.contains(&p) {
-                out.push(format!("{} -> {}", &v["hash"].as_str().unwrap()[..8], &p[..8.min(p.len())]));
+                out.push(format!(
+                    "{} -> {}",
+                    &v["hash"].as_str().unwrap()[..8],
+                    &p[..8.min(p.len())]
+                ));
             }
         }
     }
@@ -159,12 +198,19 @@ fn dangling(vh: &Value) -> Vec<String> {
 /// `logParsed(name)`: the hashes `log --json` lists.
 fn log_hashes(h: &Helper, name: &str) -> Vec<String> {
     let v = h.json(&format!("log {name}"));
-    v.as_array().unwrap_or_else(|| panic!("log {name} --json is not an array: {v}")).iter().map(|e| e["hash"].as_str().unwrap_or_default().to_string()).collect()
+    v.as_array()
+        .unwrap_or_else(|| panic!("log {name} --json is not an array: {v}"))
+        .iter()
+        .map(|e| e["hash"].as_str().unwrap_or_default().to_string())
+        .collect()
 }
 
 /// `status --json` stagedComponents.
 fn staged(h: &Helper) -> Vec<Value> {
-    h.status()["stagedComponents"].as_array().cloned().unwrap_or_default()
+    h.status()["stagedComponents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The `versions` of the staged entry whose id ends with `/name`.
@@ -172,13 +218,25 @@ fn staged_versions(h: &Helper, name: &str) -> Vec<String> {
     let s = staged(h);
     let e = s
         .iter()
-        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))))
+        .find(|c| {
+            c["id"]
+                .as_str()
+                .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
+        })
         .unwrap_or_else(|| panic!("{name} should be in stagedComponents; got: {s:?}"));
-    e["versions"].as_array().into_iter().flatten().map(|v| v.as_str().unwrap().to_string()).collect()
+    e["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
 }
 
 fn assert_has(hashes: &[String], hash: &str, what: &str) {
-    assert!(hashes.iter().any(|x| x == hash), "{what}: {hash} missing from {hashes:?}");
+    assert!(
+        hashes.iter().any(|x| x == hash),
+        "{what}: {hash} missing from {hashes:?}"
+    );
 }
 
 /// A fresh workspace of the case connected to all its scopes (`reInitWorkspace` + `addRemoteScope(...)`).
@@ -229,7 +287,15 @@ fn merge_main_into_lean_lane() -> MergeMain {
     sw(&h, "lane merge main --auto-merge-resolve theirs");
     let merge_snap = lane_head(&h, "dev", "comp1");
     sw(&h, "export");
-    MergeMain { h, main1, main2, main3, main4, lane_snap, merge_snap }
+    MergeMain {
+        h,
+        main1,
+        main2,
+        main3,
+        main4,
+        lane_snap,
+        merge_snap,
+    }
 }
 
 /// lane export skips main history objects › lane in scope-L … › what was pushed to lane scope (scope-L) › should
@@ -239,10 +305,22 @@ fn merge_main_into_lean_lane() -> MergeMain {
 fn lane_scope_holds_the_lane_snaps_but_not_older_main_snaps() {
     let s = merge_main_into_lean_lane();
     let h = &s.h;
-    assert!(has_object(h, &s.merge_snap, L), "the merge snap is on scope-L");
-    assert!(has_object(h, &s.lane_snap, L), "the lane-only snap is on scope-L");
-    assert!(!has_object(h, &s.main1, L), "pre-lane main snap 1 isn't on scope-L");
-    assert!(!has_object(h, &s.main2, L), "pre-lane main snap 2 isn't on scope-L");
+    assert!(
+        has_object(h, &s.merge_snap, L),
+        "the merge snap is on scope-L"
+    );
+    assert!(
+        has_object(h, &s.lane_snap, L),
+        "the lane-only snap is on scope-L"
+    );
+    assert!(
+        !has_object(h, &s.main1, L),
+        "pre-lane main snap 1 isn't on scope-L"
+    );
+    assert!(
+        !has_object(h, &s.main2, L),
+        "pre-lane main snap 2 isn't on scope-L"
+    );
 }
 
 /// lane export skips main history objects › lane in scope-L … › what was pushed to lane scope (scope-L) › SHOULD
@@ -250,8 +328,14 @@ fn lane_scope_holds_the_lane_snaps_but_not_older_main_snaps() {
 #[test]
 fn lane_scope_holds_the_home_scope_head_of_each_export() {
     let s = merge_main_into_lean_lane();
-    assert!(has_object(&s.h, &s.main3, L), "the home-scope head at the first lane export is on scope-L");
-    assert!(has_object(&s.h, &s.main4, L), "the home-scope head at the second lane export is on scope-L");
+    assert!(
+        has_object(&s.h, &s.main3, L),
+        "the home-scope head at the first lane export is on scope-L"
+    );
+    assert!(
+        has_object(&s.h, &s.main4, L),
+        "the home-scope head at the second lane export is on scope-L"
+    );
 }
 
 /// lane export skips main history objects › lane in scope-L … › what stayed on component home scope (scope-C) ›
@@ -318,7 +402,11 @@ fn fresh_consumer_of_the_lean_lane_checkout_head_n_does_not_crash() {
     let s = merge_main_into_lean_lane();
     let b = lean_lane_consumer(&s);
     let r = b.run("checkout head~3 comp1");
-    assert!(r.ok || !r.out.contains("panicked"), "checkout head~3 crashed:\n{}", r.out);
+    assert!(
+        r.ok || !r.out.contains("panicked"),
+        "checkout head~3 crashed:\n{}",
+        r.out
+    );
 }
 
 /// lane export skips main history objects › lane in scope-L … › fresh consumer imports the lane › VersionHistory on the
@@ -338,7 +426,14 @@ fn home_scope_version_history_has_the_full_main_chain() {
 fn lane_scope_version_history_is_closed() {
     let s = merge_main_into_lean_lane();
     let on_l = vh_hashes(&s.h, &format!("{R}/comp1"), Some(L));
-    for m in [&s.merge_snap, &s.lane_snap, &s.main1, &s.main2, &s.main3, &s.main4] {
+    for m in [
+        &s.merge_snap,
+        &s.lane_snap,
+        &s.main1,
+        &s.main2,
+        &s.main3,
+        &s.main4,
+    ] {
         assert_has(&on_l, m, "scope-L's VersionHistory");
     }
 }
@@ -388,7 +483,13 @@ fn fork_lean_lane() -> Fork {
     h.bit("snap --unmodified");
     let snap_on_fork = lane_head(&h, "forked", "comp1");
     sw(&h, "export --fork-lane-new-scope");
-    Fork { h, pre1, pre2, post, snap_on_fork }
+    Fork {
+        h,
+        pre1,
+        pre2,
+        post,
+        snap_on_fork,
+    }
 }
 
 /// lane export skips main history objects › fork a lean lane to a third scope … › fork the lane to scope-F and snap
@@ -396,7 +497,10 @@ fn fork_lean_lane() -> Fork {
 #[test]
 fn fork_scope_holds_the_forked_lane_head() {
     let s = fork_lean_lane();
-    assert!(has_object(&s.h, &s.snap_on_fork, FF), "scope-F holds the forked lane head");
+    assert!(
+        has_object(&s.h, &s.snap_on_fork, FF),
+        "scope-F holds the forked lane head"
+    );
 }
 
 /// lane export skips main history objects › fork a lean lane to a third scope … › fork the lane to scope-F and snap
@@ -430,7 +534,10 @@ fn fresh_consumer_of_the_forked_lane_merges_main() {
     let s = fork_lean_lane();
     let b = fresh(&s.h, "consumer");
     sw(&b, &format!("lane import {FF}/forked -x"));
-    sw(&b, "lane merge main --auto-merge-resolve theirs --ignore-config-changes -x");
+    sw(
+        &b,
+        "lane merge main --auto-merge-resolve theirs --ignore-config-changes -x",
+    );
 }
 
 /// lane export skips main history objects › fork a lean lane to a third scope … › traversal-dependent commands on a
@@ -442,7 +549,11 @@ fn fresh_consumer_of_the_forked_lane_has_a_closed_history() {
     let b = fresh(&s.h, "consumer");
     sw(&b, &format!("lane import {FF}/forked -x"));
     let d = dangling(&vh(&b, &format!("{R}/comp1"), None));
-    assert!(d.is_empty(), "dangling parent refs in consumer VH:\n{}", d.join("\n"));
+    assert!(
+        d.is_empty(),
+        "dangling parent refs in consumer VH:\n{}",
+        d.join("\n")
+    );
 }
 
 /// The legacy cases fork with `lane create <name> --scope <s> --fork-lane-new-scope` (fork a lane into a scope other
@@ -457,7 +568,9 @@ fn lane_create_accepts_fork_lane_new_scope() {
     h.bit(&format!("lane create original --scope {FL}"));
     h.bit("snap --unmodified");
     sw(&h, "export");
-    h.bit(&format!("lane create forked --scope {FF} --fork-lane-new-scope"));
+    h.bit(&format!(
+        "lane create forked --scope {FF} --fork-lane-new-scope"
+    ));
     let l: Value = serde_json::from_str(&h.bit("cat-lane forked")).unwrap();
     assert_eq!(l["scope"], FF, "the forked lane is in scope-F: {l}");
 }
@@ -546,7 +659,13 @@ fn deep_history_merged_repeatedly() -> Deep {
     sw(&h, "lane merge main --auto-merge-resolve theirs");
     let second_merge = lane_head(&h, "dev", "comp1");
     sw(&h, "export");
-    Deep { h, first_merge, second_merge, main_before_first, main_before_second }
+    Deep {
+        h,
+        first_merge,
+        second_merge,
+        main_before_first,
+        main_before_second,
+    }
 }
 
 /// lane export skips main history objects › lane with multiple components and deep main history merged repeatedly ›
@@ -558,7 +677,10 @@ fn repeated_merges_lane_scope_holds_merge_snaps_and_main_heads() {
         (&s.first_merge, "first merge snap"),
         (&s.second_merge, "second merge snap"),
         (&s.main_before_first, "main head at the first merge export"),
-        (&s.main_before_second, "main head at the second merge export"),
+        (
+            &s.main_before_second,
+            "main head at the second merge export",
+        ),
     ] {
         assert!(has_object(&s.h, hash, L), "scope-L holds the {what}");
     }
@@ -571,7 +693,10 @@ fn repeated_merges_home_scope_keeps_all_main_snaps() {
     let s = deep_history_merged_repeatedly();
     for c in ["comp1", "comp2", "comp3"] {
         let n = vh_hashes(&s.h, &format!("{R}/{c}"), Some(R)).len();
-        assert!(n >= 9, "scope-C's VersionHistory of {c} has all 9 main snaps, got {n}");
+        assert!(
+            n >= 9,
+            "scope-C's VersionHistory of {c} has all 9 main snaps, got {n}"
+        );
     }
 }
 
@@ -658,8 +783,14 @@ fn same_scope_lane_merge_keeps_everything() {
     sw(&h, "lane merge main --auto-merge-resolve theirs");
     let merge_snap = lane_head(&h, "dev", "comp1");
     sw(&h, "export");
-    assert!(has_object(&h, &merge_snap, R), "the merge snap is on the shared scope");
-    assert!(has_object(&h, &main_snap, R), "the old main snap is on the shared scope");
+    assert!(
+        has_object(&h, &merge_snap, R),
+        "the merge snap is on the shared scope"
+    );
+    assert!(
+        has_object(&h, &main_snap, R),
+        "the old main snap is on the shared scope"
+    );
     log_hashes(&h, "comp1");
 }
 
@@ -696,7 +827,10 @@ fn chained_local_forks() -> (Helper, String) {
 fn chained_local_forks_export_lane_c() {
     let (h, snap_on_c) = chained_local_forks();
     sw(&h, "export --fork-lane-new-scope");
-    assert!(has_object(&h, &snap_on_c, SC), "scope-C (lane-c's) holds the lane-c head");
+    assert!(
+        has_object(&h, &snap_on_c, SC),
+        "scope-C (lane-c's) holds the lane-c head"
+    );
 }
 
 /// lane export skips main history objects › chained local forks: lane-a (exported) → lane-b (local) → lane-c
@@ -706,7 +840,11 @@ fn chained_local_forks_lane_c_scope_version_history_is_closed() {
     let (h, _) = chained_local_forks();
     sw(&h, "export --fork-lane-new-scope");
     let d = dangling(&vh(&h, &format!("{R}/comp1"), Some(SC)));
-    assert!(d.is_empty(), "dangling parent refs in scope-C VH:\n{}", d.join("\n"));
+    assert!(
+        d.is_empty(),
+        "dangling parent refs in scope-C VH:\n{}",
+        d.join("\n")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -749,9 +887,18 @@ fn reset_after_merging_main_keeps_the_main_tags() {
     let (h, _) = far_behind_after_merging_main();
     h.bit("reset --silent");
     let comp: Value = serde_json::from_str(&h.bit(&format!("cat-component {R}/comp1"))).unwrap();
-    let tags: Vec<String> = comp["versions"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-    assert!(tags.iter().any(|t| t == "0.0.2"), "comp1.versions after reset: {tags:?}");
-    assert!(tags.iter().any(|t| t == "0.0.1"), "comp1.versions after reset: {tags:?}");
+    let tags: Vec<String> = comp["versions"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    assert!(
+        tags.iter().any(|t| t == "0.0.2"),
+        "comp1.versions after reset: {tags:?}"
+    );
+    assert!(
+        tags.iter().any(|t| t == "0.0.1"),
+        "comp1.versions after reset: {tags:?}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -806,7 +953,11 @@ fn cross_scope_chain_last_scope_holds_the_head() {
 fn cross_scope_chain_last_scope_version_history_is_closed() {
     let s = cross_scope_chain();
     let d = dangling(&vh(&s.h, &format!("{R}/comp1"), Some(XN)));
-    assert!(d.is_empty(), "dangling parent refs in scope-N VH:\n{}", d.join("\n"));
+    assert!(
+        d.is_empty(),
+        "dangling parent refs in scope-N VH:\n{}",
+        d.join("\n")
+    );
 }
 
 /// lane export skips main history objects › cross-scope chained lane forks … › scope-N's VH should include lane-A's
@@ -840,7 +991,10 @@ fn cross_scope_chain_fresh_consumer_status() {
 fn cross_scope_chain_fresh_consumer_merges_main() {
     let s = cross_scope_chain();
     let b = lane_c_consumer(&s);
-    sw(&b, "lane merge main --auto-merge-resolve theirs --ignore-config-changes -x");
+    sw(
+        &b,
+        "lane merge main --auto-merge-resolve theirs --ignore-config-changes -x",
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -876,8 +1030,15 @@ fn fork_heads_only_lane_then_delete_it() -> HeadsOnlyFork {
     b.bit(&format!("lane create lane-b --scope {XM}"));
     b.bit("snap --unmodified");
     sw(&b, "export --fork-lane-new-scope");
-    sw(&b, &format!("lane remove {XL}/lane-a --remote --silent --force"));
-    HeadsOnlyFork { h, lane_a_first_snap, first_snap_local_after_import }
+    sw(
+        &b,
+        &format!("lane remove {XL}/lane-a --remote --silent --force"),
+    );
+    HeadsOnlyFork {
+        h,
+        lane_a_first_snap,
+        first_snap_local_after_import,
+    }
 }
 
 /// lane export skips main history objects › fork a lane imported with its heads only to another scope, then delete
@@ -885,7 +1046,11 @@ fn fork_heads_only_lane_then_delete_it() -> HeadsOnlyFork {
 #[test]
 fn heads_only_fork_first_snap_is_not_local_after_lane_import() {
     let s = fork_heads_only_lane_then_delete_it();
-    assert!(!s.first_snap_local_after_import, "{} is local after lane import", s.lane_a_first_snap);
+    assert!(
+        !s.first_snap_local_after_import,
+        "{} is local after lane import",
+        s.lane_a_first_snap
+    );
 }
 
 /// lane export skips main history objects › fork a lane imported with its heads only to another scope, then delete
@@ -893,7 +1058,10 @@ fn heads_only_fork_first_snap_is_not_local_after_lane_import() {
 #[test]
 fn heads_only_fork_new_scope_holds_the_original_lane_snaps() {
     let s = fork_heads_only_lane_then_delete_it();
-    assert!(has_object(&s.h, &s.lane_a_first_snap, XM), "scope-M holds lane-A's non-head snap");
+    assert!(
+        has_object(&s.h, &s.lane_a_first_snap, XM),
+        "scope-M holds lane-A's non-head snap"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -914,7 +1082,10 @@ fn forked_from_lane_deleted_upstream() -> Helper {
     h.bit(&format!("lane create lane-b --scope {XM}"));
     h.bit("snap --unmodified");
     sw(&h, "export --fork-lane-new-scope");
-    sw(&h, &format!("lane remove {XL}/lane-a --remote --silent --force"));
+    sw(
+        &h,
+        &format!("lane remove {XL}/lane-a --remote --silent --force"),
+    );
     sw(&h, "switch main");
     h.write("comp2/index.js", "console.log(\"comp2\");");
     h.bit("add comp2");
@@ -940,7 +1111,11 @@ fn forked_from_lane_deleted_upstream_lane_scope_version_history_is_closed() {
     let h = forked_from_lane_deleted_upstream();
     sw(&h, "export");
     let d = dangling(&vh(&h, &format!("{R}/comp2"), Some(XM)));
-    assert!(d.is_empty(), "dangling parent refs in scope-M VH for comp2:\n{}", d.join("\n"));
+    assert!(
+        d.is_empty(),
+        "dangling parent refs in scope-M VH for comp2:\n{}",
+        d.join("\n")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -967,12 +1142,19 @@ fn lane_from_unexported_main_snaps() -> (Helper, String) {
 fn unexported_main_snaps_move_to_the_new_lane() {
     let (h, unexported) = lane_from_unexported_main_snaps();
     sw(&h, "switch main -x");
-    assert!(staged(&h).is_empty(), "main has nothing staged: {:?}", staged(&h));
+    assert!(
+        staged(&h).is_empty(),
+        "main has nothing staged: {:?}",
+        staged(&h)
+    );
     sw(&h, "switch dev -x");
     h.bit("snap --unmodified");
     sw(&h, "export");
     let version = object_in(&h, &unexported, L);
-    assert_eq!(version["origin"]["lane"]["name"], "dev", "the moved snap is a lane snap: {version}");
+    assert_eq!(
+        version["origin"]["lane"]["name"], "dev",
+        "the moved snap is a lane snap: {version}"
+    );
 }
 
 /// lane export skips main history objects › lane in scope-L created from main that has unexported snaps … › the lane
@@ -985,7 +1167,14 @@ fn unexported_main_snaps_lane_scope_version_history_is_closed() {
     h.bit("snap --unmodified");
     sw(&h, "export");
     let version = object_in(&h, &unexported, L);
-    assert_eq!(version["origin"]["lane"]["name"], "dev", "the moved snap is a lane snap: {version}");
+    assert_eq!(
+        version["origin"]["lane"]["name"], "dev",
+        "the moved snap is a lane snap: {version}"
+    );
     let d = dangling(&vh(&h, &format!("{R}/comp1"), Some(L)));
-    assert!(d.is_empty(), "dangling parent refs in scope-L VH:\n{}", d.join("\n"));
+    assert!(
+        d.is_empty(),
+        "dangling parent refs in scope-L VH:\n{}",
+        d.join("\n")
+    );
 }

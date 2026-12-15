@@ -2,8 +2,8 @@
 //! Mirrors ModelComponent.populateLocalAndRemoteHeads + getDivergeData
 //! (scopes/scope/objects/models/model-component.ts, scopes/component/snap-distance/get-diverge-data.ts).
 
-use std::cell::RefCell;
 use crate::program::BIT;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
@@ -25,7 +25,10 @@ pub struct LaneId {
 impl LaneId {
     pub fn parse(s: &str) -> Option<Self> {
         let (scope, name) = s.split_once('/')?;
-        Some(Self { scope: scope.into(), name: name.into() })
+        Some(Self {
+            scope: scope.into(),
+            name: name.into(),
+        })
     }
 }
 
@@ -48,40 +51,69 @@ pub struct Lane {
 impl Lane {
     pub fn load(repo: &Repository, id: &LaneId) -> Result<Option<Self>> {
         let index = repo.read_index()?;
-        let Some(item) = index.lanes.iter().find(|l| l.scope.as_deref() == Some(id.scope.as_str()) && l.name == id.name)
+        let Some(item) = index
+            .lanes
+            .iter()
+            .find(|l| l.scope.as_deref() == Some(id.scope.as_str()) && l.name == id.name)
         else {
             return Ok(None);
         };
-        let Some(obj) = repo.load(&item.hash)? else { return Ok(None) };
+        let Some(obj) = repo.load(&item.hash)? else {
+            return Ok(None);
+        };
         let v = obj.json_value()?;
         let is_new = repo
             .scope_json()?
             .and_then(|s| s["lanes"]["new"].as_array().cloned())
             .is_some_and(|a| a.iter().any(|l| l.as_str() == Some(id.name.as_str())));
         let forked_from = match (&v["forkedFrom"]["scope"], &v["forkedFrom"]["name"]) {
-            (Value::String(s), Value::String(n)) => Some(LaneId { scope: s.clone(), name: n.clone() }),
+            (Value::String(s), Value::String(n)) => Some(LaneId {
+                scope: s.clone(),
+                name: n.clone(),
+            }),
             _ => None,
         };
         let mut components = HashMap::new();
         for c in v["components"].as_array().into_iter().flatten() {
-            let cid = ComponentId::new(c["id"]["scope"].as_str().unwrap_or_default(), c["id"]["name"].as_str().unwrap_or_default());
+            let cid = ComponentId::new(
+                c["id"]["scope"].as_str().unwrap_or_default(),
+                c["id"]["name"].as_str().unwrap_or_default(),
+            );
             if let Some(h) = c["head"].as_str() {
                 components.insert(cid, h.to_string());
             }
         }
         let mut update_dependents = HashMap::new();
-        for s in v["updateDependents"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        for s in v["updateDependents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str())
+        {
             // `scope/name@hash`: the scope is always there (a dotless one included)
-            let Some((id, ver)) = s.rsplit_once('@') else { continue };
-            let Some((scope, name)) = id.split_once('/') else { continue };
+            let Some((id, ver)) = s.rsplit_once('@') else {
+                continue;
+            };
+            let Some((scope, name)) = id.split_once('/') else {
+                continue;
+            };
             update_dependents.insert(ComponentId::new(scope, name), ver.to_string());
         }
-        Ok(Some(Self { id: id.clone(), hash: item.hash.clone(), is_new, forked_from, components, update_dependents }))
+        Ok(Some(Self {
+            id: id.clone(),
+            hash: item.hash.clone(),
+            is_new,
+            forked_from,
+            components,
+            update_dependents,
+        }))
     }
 
     /// `getCompHeadIncludeUpdateDependents`
     pub fn head_of(&self, id: &ComponentId) -> Option<&String> {
-        self.components.get(id).or_else(|| self.update_dependents.get(id))
+        self.components
+            .get(id)
+            .or_else(|| self.update_dependents.get(id))
     }
 
     pub fn contains(&self, id: &ComponentId) -> bool {
@@ -97,7 +129,10 @@ pub struct RemoteRefs<'a> {
 
 impl<'a> RemoteRefs<'a> {
     pub fn new(repo: &'a Repository) -> Self {
-        Self { repo, cache: Mutex::new(HashMap::new()) }
+        Self {
+            repo,
+            cache: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn get(&self, lane: &LaneId, id: &ComponentId) -> Result<Option<String>> {
@@ -105,7 +140,13 @@ impl<'a> RemoteRefs<'a> {
         let mut cache = self.cache.lock().unwrap();
         if !cache.contains_key(&key) {
             let heads = self.repo.remote_lane_heads(&lane.scope, &lane.name)?;
-            cache.insert(key.clone(), heads.into_iter().map(|h| (format!("{}/{}", h.scope, h.name), h.head)).collect());
+            cache.insert(
+                key.clone(),
+                heads
+                    .into_iter()
+                    .map(|h| (format!("{}/{}", h.scope, h.name), h.head))
+                    .collect(),
+            );
         }
         Ok(cache[&key].get(&id.to_string()).cloned())
     }
@@ -122,9 +163,16 @@ pub struct Heads {
 }
 
 impl Heads {
-    pub fn populate(model: &ModelComponent, lane: Option<&Lane>, refs: &RemoteRefs) -> Result<Self> {
+    pub fn populate(
+        model: &ModelComponent,
+        lane: Option<&Lane>,
+        refs: &RemoteRefs,
+    ) -> Result<Self> {
         let id = model.id();
-        let mut h = Heads { head: model.head(), ..Default::default() };
+        let mut h = Heads {
+            head: model.head(),
+            ..Default::default()
+        };
         if let Some(lane) = lane {
             h.on_lane = true;
             h.lane_head_local = lane.head_of(&id).cloned();
@@ -132,14 +180,24 @@ impl Heads {
         if id.scope.is_empty() {
             return Ok(h); // local only, no remote
         }
-        h.remote_head = refs.get(&LaneId { scope: id.scope.clone(), name: DEFAULT_LANE.into() }, &id)?;
+        h.remote_head = refs.get(
+            &LaneId {
+                scope: id.scope.clone(),
+                name: DEFAULT_LANE.into(),
+            },
+            &id,
+        )?;
         // no main ref (the Component object came with a lane fetch, which records only the lane's refs) and no
         // version made here: the object is the remote's, so is its head (legacy writes the main ref on every fetch)
         if h.remote_head.is_none() && !has_local_versions(model) {
             h.remote_head = h.head.clone();
         }
         let Some(lane) = lane else { return Ok(h) };
-        h.lane_head_remote = if lane.is_new { None } else { refs.get(&lane.id, &id)? };
+        h.lane_head_remote = if lane.is_new {
+            None
+        } else {
+            refs.get(&lane.id, &id)?
+        };
         h.calculated_remote_on_lane = (|| -> Result<Option<String>> {
             if let Some(r) = &h.lane_head_remote {
                 return Ok(Some(r.clone()));
@@ -159,7 +217,11 @@ impl Heads {
 
     /// The divergence baseline for staged/export (`setDivergeData`).
     pub fn target(&self) -> Option<&str> {
-        if self.on_lane { self.calculated_remote_on_lane.as_deref() } else { self.remote_head.as_deref() }
+        if self.on_lane {
+            self.calculated_remote_on_lane.as_deref()
+        } else {
+            self.remote_head.as_deref()
+        }
     }
 
     /// `getHeadRegardlessOfLane`
@@ -169,7 +231,11 @@ impl Heads {
 
     /// The local head used as divergence source (`laneHeadLocal` on a lane, else `head`).
     pub fn local(&self) -> Option<&str> {
-        if self.on_lane { self.lane_head_local.as_deref() } else { self.head.as_deref() }
+        if self.on_lane {
+            self.lane_head_local.as_deref()
+        } else {
+            self.head.as_deref()
+        }
     }
 }
 
@@ -194,10 +260,19 @@ impl<'a> VersionGraph<'a> {
                 if let Some(h) = item["hash"].as_str() {
                     let ps = item["parents"]
                         .as_array()
-                        .map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| p.as_str().map(String::from))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     parents.insert(h.to_string(), ps);
-                    let mut x: Vec<String> = item["squashed"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+                    let mut x: Vec<String> = item["squashed"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect();
                     x.extend(item["unrelated"].as_str().map(String::from));
                     if !x.is_empty() {
                         extra.insert(h.to_string(), x);
@@ -206,7 +281,12 @@ impl<'a> VersionGraph<'a> {
             }
         }
         let listed = parents.keys().cloned().collect();
-        Ok(Self { repo, parents: RefCell::new(parents), extra: RefCell::new(extra), listed })
+        Ok(Self {
+            repo,
+            parents: RefCell::new(parents),
+            extra: RefCell::new(extra),
+            listed,
+        })
     }
 
     /// Whether the component's VersionHistory lists `hash` (its history up to it is local)
@@ -221,13 +301,25 @@ impl<'a> VersionGraph<'a> {
         let v = Version::load(self.repo, hash)?;
         let ps = v.as_ref().map(|v| v.parents()).unwrap_or_default();
         if let Some(v) = &v {
-            let mut x: Vec<String> = v.value["squashed"]["previousParents"].as_array().into_iter().flatten().filter_map(|p| p["hash"].as_str().or(p.as_str()).map(String::from)).collect();
-            x.extend(v.value["unrelated"]["head"]["hash"].as_str().or(v.value["unrelated"]["head"].as_str()).map(String::from));
+            let mut x: Vec<String> = v.value["squashed"]["previousParents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["hash"].as_str().or(p.as_str()).map(String::from))
+                .collect();
+            x.extend(
+                v.value["unrelated"]["head"]["hash"]
+                    .as_str()
+                    .or(v.value["unrelated"]["head"].as_str())
+                    .map(String::from),
+            );
             if !x.is_empty() {
                 self.extra.borrow_mut().entry(hash.to_string()).or_insert(x);
             }
         }
-        self.parents.borrow_mut().insert(hash.to_string(), ps.clone());
+        self.parents
+            .borrow_mut()
+            .insert(hash.to_string(), ps.clone());
         Ok(ps)
     }
 
@@ -255,7 +347,10 @@ impl<'a> VersionGraph<'a> {
             return Ok(Some(c));
         }
         let of_b: HashSet<String> = self.ancestors_full(b)?.into_iter().collect();
-        Ok(self.ancestors_full(a)?.into_iter().find(|h| of_b.contains(h)))
+        Ok(self
+            .ancestors_full(a)?
+            .into_iter()
+            .find(|h| of_b.contains(h)))
     }
 
     /// `from` and all its ancestors, in BFS order (newest first).
@@ -294,11 +389,21 @@ impl Divergence {
 }
 
 /// `getDivergeData(sourceHead, targetHead)`
-pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>) -> Result<Divergence> {
+pub fn diverge(
+    graph: &VersionGraph,
+    source: Option<&str>,
+    target: Option<&str>,
+) -> Result<Divergence> {
     match (source, target) {
         (None, None) => Ok(Divergence::default()),
-        (Some(s), None) => Ok(Divergence { source_only: graph.ancestors(s)?, target_only: vec![] }),
-        (None, Some(t)) => Ok(Divergence { source_only: vec![], target_only: graph.ancestors(t)? }),
+        (Some(s), None) => Ok(Divergence {
+            source_only: graph.ancestors(s)?,
+            target_only: vec![],
+        }),
+        (None, Some(t)) => Ok(Divergence {
+            source_only: vec![],
+            target_only: graph.ancestors(t)?,
+        }),
         (Some(s), Some(t)) if s == t => Ok(Divergence::default()),
         (Some(s), Some(t)) => {
             let mut src = graph.ancestors(s)?;
@@ -307,7 +412,11 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
             // that way aren't on either side (legacy)
             if !src.iter().any(|h| tgt.contains(h)) {
                 let full_t: HashSet<String> = graph.ancestors_full(t)?.into_iter().collect();
-                let common: HashSet<String> = graph.ancestors_full(s)?.into_iter().filter(|h| full_t.contains(h)).collect();
+                let common: HashSet<String> = graph
+                    .ancestors_full(s)?
+                    .into_iter()
+                    .filter(|h| full_t.contains(h))
+                    .collect();
                 if !common.is_empty() {
                     src.retain(|h| !common.contains(h));
                     tgt.retain(|h| !common.contains(h));
@@ -316,8 +425,16 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
             let src_set: HashSet<&String> = src.iter().collect();
             let tgt_set: HashSet<&String> = tgt.iter().collect();
             Ok(Divergence {
-                source_only: src.iter().filter(|h| !tgt_set.contains(h)).cloned().collect(),
-                target_only: tgt.iter().filter(|h| !src_set.contains(h)).cloned().collect(),
+                source_only: src
+                    .iter()
+                    .filter(|h| !tgt_set.contains(h))
+                    .cloned()
+                    .collect(),
+                target_only: tgt
+                    .iter()
+                    .filter(|h| !src_set.contains(h))
+                    .cloned()
+                    .collect(),
             })
         }
     }
@@ -334,10 +451,17 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
 /// - a source-only version that isn't here at all (no Version object, not in the VersionHistory) and not made here:
 ///   a remote head merged into the local Component before its Version came (an interrupted fetch). A version made
 ///   here always has its Version object, so it's the remote's.
-pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, source: Option<&str>, target: Option<&str>) -> Result<Divergence> {
+pub fn diverge_unexported(
+    repo: &Repository,
+    graph: &VersionGraph,
+    model: &ModelComponent,
+    source: Option<&str>,
+    target: Option<&str>,
+) -> Result<Divergence> {
     let mut d = diverge(graph, source, target)?;
     let target_unknown = target.is_some_and(|t| !graph.knows(t) && !repo.has(t));
-    d.source_only.retain(|h| made_here(model, h) || (!target_unknown && (graph.knows(h) || repo.has(h))));
+    d.source_only
+        .retain(|h| made_here(model, h) || (!target_unknown && (graph.knows(h) || repo.has(h))));
     Ok(d)
 }
 
@@ -346,13 +470,22 @@ pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &Model
 /// among them came from the remote's main (another workspace's tags or snaps the lane was forked from), exported
 /// already. Legacy marks only the head local and finds the rest by divergence from the remote ref; bitx marks them
 /// all, for its fallback when that ref's ancestry is unknown ([`diverge_unexported`]).
-pub fn merged_into_main(repo: &Repository, id: &ComponentId, head: &str, main_head: Option<&str>) -> Result<Vec<String>> {
+pub fn merged_into_main(
+    repo: &Repository,
+    id: &ComponentId,
+    head: &str,
+    main_head: Option<&str>,
+) -> Result<Vec<String>> {
     let brought = diverge(&VersionGraph::load(repo, id)?, Some(head), main_head)?.source_only;
     Ok(brought
         .into_iter()
         .filter(|b| b != head)
         .filter(|b| {
-            Version::load(repo, b).ok().flatten().is_some_and(|v| !v.value["origin"]["lane"].is_null() || v.value.get("squashed").is_some_and(|x| !x.is_null()) || v.value.get("unrelated").is_some_and(|x| !x.is_null()))
+            Version::load(repo, b).ok().flatten().is_some_and(|v| {
+                !v.value["origin"]["lane"].is_null()
+                    || v.value.get("squashed").is_some_and(|x| !x.is_null())
+                    || v.value.get("unrelated").is_some_and(|x| !x.is_null())
+            })
         })
         .collect())
 }
@@ -360,14 +493,24 @@ pub fn merged_into_main(repo: &Repository, id: &ComponentId, head: &str, main_he
 /// Whether the model's `state` marks `hash` (by its tag, or its hash for a snap) as made in this scope.
 fn made_here(model: &ModelComponent, hash: &str) -> bool {
     let state = &model.value["state"]["versions"];
-    state[hash]["local"] == true || model.tag_of(hash).is_some_and(|t| state[&t]["local"] == true)
+    state[hash]["local"] == true
+        || model
+            .tag_of(hash)
+            .is_some_and(|t| state[&t]["local"] == true)
 }
 
 /// Legacy's LocalHeadNotFound: the main head is a version made in this scope (so no remote can have it) and neither
 /// the VersionHistory lists it nor its Version object loads - the local scope lost it. A head fetched from a remote
 /// without its Version (a heads-only fetch) is fine.
-pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, id: &ComponentId) -> Result<()> {
-    let Some(head) = model.head() else { return Ok(()) };
+pub fn ensure_local_head(
+    repo: &Repository,
+    graph: &VersionGraph,
+    model: &ModelComponent,
+    id: &ComponentId,
+) -> Result<()> {
+    let Some(head) = model.head() else {
+        return Ok(());
+    };
     if graph.knows(&head) || repo.has(&head) || !made_here(model, &head) {
         return Ok(());
     }
@@ -378,5 +521,7 @@ pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelC
 
 /// Versions the model's `state` marks as made in this scope (snapped / tagged / merged, not exported yet).
 fn has_local_versions(model: &ModelComponent) -> bool {
-    model.value["state"]["versions"].as_object().is_some_and(|m| m.values().any(|s| s["local"] == true))
+    model.value["state"]["versions"]
+        .as_object()
+        .is_some_and(|m| m.values().any(|s| s["local"] == true))
 }

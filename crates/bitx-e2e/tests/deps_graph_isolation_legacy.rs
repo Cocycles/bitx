@@ -77,7 +77,10 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// A local npm CI registry (Verdaccio) and pnpm's registry-mock: not part of this harness.
@@ -126,7 +129,10 @@ fn round_trip_records_the_dev_only_dependency_with_lifecycle_dev() {
 #[ignore = "bitx differs: records no dependenciesGraphRef on snap/tag (deferred with the install engine); the registry and @pnpm.e2e packages are the harness's (common::npm_registry, pnpm_e2e)"]
 fn round_trip_records_the_runtime_dependency_with_lifecycle_runtime() {
     let graph = round_trip_graph();
-    assert_eq!(root_neighbour(&graph, "@pnpm.e2e/bar")["lifecycle"], "runtime");
+    assert_eq!(
+        root_neighbour(&graph, "@pnpm.e2e/bar")["lifecycle"],
+        "runtime"
+    );
 }
 
 /// dev and optional dependencies round-trip through the graph › should restore the lockfile from the graph
@@ -164,10 +170,13 @@ fn lock_deps_setup() -> Helper {
         if !v["teambit.workspace/variants"].is_object() {
             v["teambit.workspace/variants"] = json!({});
         }
-        v["teambit.workspace/variants"]["*"] = json!({ "teambit.pkg/pkg": { "packageJson": { "name": "@ci/xq7z.{name}" } } });
+        v["teambit.workspace/variants"]["*"] =
+            json!({ "teambit.pkg/pkg": { "packageJson": { "name": "@ci/xq7z.{name}" } } });
     });
     h.populate_in(R, 1);
-    edit_workspace_jsonc(&h, |v| v["teambit.dependencies/dependency-resolver"]["rootComponents"] = json!(true));
+    edit_workspace_jsonc(&h, |v| {
+        v["teambit.dependencies/dependency-resolver"]["rootComponents"] = json!(true)
+    });
     h.bit("install");
     h
 }
@@ -178,7 +187,11 @@ fn lock_deps_setup() -> Helper {
 fn snap_attaches_the_dependencies_graph_by_default() {
     let h = lock_deps_setup();
     h.bit("snap");
-    assert!(graph_ref(&h).is_string(), "{}", h.json("cat-component comp1@latest"));
+    assert!(
+        graph_ref(&h).is_string(),
+        "{}",
+        h.json("cat-component comp1@latest")
+    );
 }
 
 /// snap/tag with --no-lock-deps › should not attach the dependencies graph to the snap when --no-lock-deps is set
@@ -199,7 +212,11 @@ fn tag_attaches_the_dependencies_graph_by_default() {
     h.bit("snap");
     h.bit("snap --unmodified --no-lock-deps");
     h.bit("tag --unmodified");
-    assert!(graph_ref(&h).is_string(), "{}", h.json("cat-component comp1@latest"));
+    assert!(
+        graph_ref(&h).is_string(),
+        "{}",
+        h.json("cat-component comp1@latest")
+    );
 }
 
 /// snap/tag with --no-lock-deps › should not attach the dependencies graph to the tag when --no-lock-deps is set

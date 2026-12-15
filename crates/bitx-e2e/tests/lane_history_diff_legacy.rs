@@ -33,7 +33,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -64,7 +70,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -78,7 +89,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -101,7 +115,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// bit reset removes the lane-history entry of the reset snap: snap A → export → snap B → reset → snap C → export; a
@@ -120,7 +137,11 @@ fn history_after_reset() -> (Helper, Helper, Vec<Value>) {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     sw(&b, &format!("switch {R}/dev -x"));
-    let entries = b.json("lane history").as_array().cloned().unwrap_or_default();
+    let entries = b
+        .json("lane history")
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     (h, b, entries)
 }
 
@@ -129,10 +150,22 @@ fn history_after_reset() -> (Helper, Helper, Vec<Value>) {
 #[test]
 fn reset_snap_has_no_history_entry() {
     let (_h, _b, entries) = history_after_reset();
-    let messages: Vec<&str> = entries.iter().map(|e| e["message"].as_str().unwrap_or("")).collect();
-    assert!(messages.iter().any(|m| m.contains("snap A")), "{messages:?}");
-    assert!(messages.iter().any(|m| m.contains("snap C")), "{messages:?}");
-    assert!(!messages.iter().any(|m| m.contains("snap B")), "{messages:?}");
+    let messages: Vec<&str> = entries
+        .iter()
+        .map(|e| e["message"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.contains("snap A")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("snap C")),
+        "{messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|m| m.contains("snap B")),
+        "{messages:?}"
+    );
 }
 
 /// lane history-diff › bit reset removes the lane-history entry of the reset snap › no args: should diff latest against
@@ -163,5 +196,8 @@ fn history_diff_with_the_first_id_refuses() {
     let (_h, b, entries) = history_after_reset();
     let first = entries[0]["id"].as_str().unwrap().to_string();
     let out = b.fails(&format!("lane history-diff {first}"));
-    assert!(out.contains("is the first entry and has no predecessor"), "{out}");
+    assert!(
+        out.contains("is the first entry and has no predecessor"),
+        "{out}"
+    );
 }

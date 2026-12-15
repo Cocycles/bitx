@@ -5,7 +5,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pnpm_reporter::{FetchingProgressMessage, LifecycleMessage, LogEvent, LogLevel, Reporter, Stage};
+use pnpm_reporter::{
+    FetchingProgressMessage, LifecycleMessage, LogEvent, LogLevel, Reporter, Stage,
+};
 
 static SINK: OnceLock<fn(&str)> = OnceLock::new();
 static FETCHED: AtomicUsize = AtomicUsize::new(0);
@@ -29,7 +31,10 @@ fn short_url(url: &str) -> String {
     match u.split_once("://") {
         Some((scheme, rest)) => {
             let end = rest.find('/').unwrap_or(rest.len());
-            let host = rest[..end].rsplit_once('@').map(|(_, h)| h).unwrap_or(&rest[..end]);
+            let host = rest[..end]
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(&rest[..end]);
             format!("{scheme}://{host}{}", &rest[end..])
         }
         None => u.to_string(),
@@ -53,11 +58,28 @@ impl Reporter for LogReporter {
             }
             LogEvent::RequestRetry(r) => {
                 RETRIES.fetch_add(1, Ordering::Relaxed);
-                let status = r.error.http_status_code.as_deref().or(r.error.code.as_deref()).unwrap_or("");
-                log(&format!("pnpm: retry {}/{} {} {} {status}: {}", r.attempt, r.max_retries, r.method, short_url(&r.url), r.error.message));
+                let status = r
+                    .error
+                    .http_status_code
+                    .as_deref()
+                    .or(r.error.code.as_deref())
+                    .unwrap_or("");
+                log(&format!(
+                    "pnpm: retry {}/{} {} {} {status}: {}",
+                    r.attempt,
+                    r.max_retries,
+                    r.method,
+                    short_url(&r.url),
+                    r.error.message
+                ));
             }
             LogEvent::FetchingProgress(f) => {
-                if let FetchingProgressMessage::Started { attempt, package_id, .. } = &f.message {
+                if let FetchingProgressMessage::Started {
+                    attempt,
+                    package_id,
+                    ..
+                } = &f.message
+                {
                     FETCHED.fetch_add(1, Ordering::Relaxed);
                     if *attempt > 1 {
                         log(&format!("pnpm: fetching {package_id}, attempt {attempt}"));
@@ -68,14 +90,29 @@ impl Reporter for LogReporter {
                 LifecycleMessage::Script { .. } => {
                     SCRIPTS.fetch_add(1, Ordering::Relaxed);
                 }
-                LifecycleMessage::Exit { dep_path, exit_code, stage, optional, .. } if *exit_code != 0 => {
-                    log(&format!("pnpm: {dep_path} {stage} script exited {exit_code}{}", if *optional { " (optional)" } else { "" }));
+                LifecycleMessage::Exit {
+                    dep_path,
+                    exit_code,
+                    stage,
+                    optional,
+                    ..
+                } if *exit_code != 0 => {
+                    log(&format!(
+                        "pnpm: {dep_path} {stage} script exited {exit_code}{}",
+                        if *optional { " (optional)" } else { "" }
+                    ));
                 }
                 _ => {}
             },
-            LogEvent::BrokenModules(b) => log(&format!("pnpm: node_modules is missing {}", b.missing)),
-            LogEvent::Pnpm(p) if matches!(p.level, LogLevel::Warn | LogLevel::Error) => log(&format!("pnpm: {}", p.message)),
-            LogEvent::Global(g) if matches!(g.level, LogLevel::Warn | LogLevel::Error) => log(&format!("pnpm: {}", g.message)),
+            LogEvent::BrokenModules(b) => {
+                log(&format!("pnpm: node_modules is missing {}", b.missing))
+            }
+            LogEvent::Pnpm(p) if matches!(p.level, LogLevel::Warn | LogLevel::Error) => {
+                log(&format!("pnpm: {}", p.message))
+            }
+            LogEvent::Global(g) if matches!(g.level, LogLevel::Warn | LogLevel::Error) => {
+                log(&format!("pnpm: {}", g.message))
+            }
             _ => {}
         }
     }
@@ -106,6 +143,9 @@ mod tests {
 
     #[test]
     fn urls_lose_queries_and_credentials() {
-        assert_eq!(short_url("https://u:p@registry.example/a/-/a-1.tgz?token=x"), "https://registry.example/a/-/a-1.tgz");
+        assert_eq!(
+            short_url("https://u:p@registry.example/a/-/a-1.tgz?token=x"),
+            "https://registry.example/a/-/a-1.tgz"
+        );
     }
 }

@@ -26,7 +26,13 @@ fn persist_and_read_hooks_run_on_tag_and_status() {
     h.populate_in(R, 1);
     h.bit(&format!("use {R}/repository-hooks-aspect"));
     let tag = h.bit("tag");
-    assert!(tag.contains("on persist run") && tag.contains("Encryption successful"), "{tag}");
+    assert!(
+        tag.contains("on persist run") && tag.contains("Encryption successful"),
+        "{tag}"
+    );
     let status = h.bit("status");
-    assert!(status.contains("on read run") && status.contains("Decryption successful"), "{status}");
+    assert!(
+        status.contains("on read run") && status.contains("Decryption successful"),
+        "{status}"
+    );
 }

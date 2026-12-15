@@ -32,7 +32,10 @@ fn refactor_command_throws_for_a_non_exist_component_id() {
     let h = ws();
     h.bit("rename comp2 new-comp2");
     let out = h.fails("refactor dependency-name comp2 new-comp2");
-    assert!(out.contains("neither a valid scoped-package-name nor an existing component-id"), "{out}");
+    assert!(
+        out.contains("neither a valid scoped-package-name nor an existing component-id"),
+        "{out}"
+    );
     assert!(!h.read("comp1/index.js").contains("new-comp2"));
 }
 

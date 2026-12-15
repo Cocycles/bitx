@@ -32,16 +32,29 @@ impl ComponentJson {
     /// is an error (legacy refuses to load the component).
     pub fn load(comp_dir: &Path) -> Result<Option<Self>> {
         let path = Self::path(comp_dir);
-        let Ok(src) = std::fs::read_to_string(&path) else { return Ok(None) };
-        let parsed: Value = serde_json::from_str(&src).map_err(|e| anyhow!("failed parsing component.json file at {}. original error: {e}", comp_dir.display()))?;
-        if parsed["componentId"]["scope"].as_str().is_none_or(str::is_empty) {
+        let Ok(src) = std::fs::read_to_string(&path) else {
+            return Ok(None);
+        };
+        let parsed: Value = serde_json::from_str(&src).map_err(|e| {
+            anyhow!(
+                "failed parsing component.json file at {}. original error: {e}",
+                comp_dir.display()
+            )
+        })?;
+        if parsed["componentId"]["scope"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
             bail!("component.json file at {} is invalid, it must contain 'scope' property in the componentId", comp_dir.display());
         }
         Ok(Some(Self {
             component_id: parsed["componentId"].clone(),
             propagate: !crate::version_builder::js_falsy(&parsed["propagate"]),
             default_scope: parsed["defaultScope"].as_str().map(String::from),
-            extensions: parsed["extensions"].as_object().cloned().unwrap_or_default(),
+            extensions: parsed["extensions"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
         }))
     }
 
@@ -61,16 +74,25 @@ impl ComponentJson {
     pub fn write(&self, comp_dir: &Path, override_: bool) -> Result<PathBuf> {
         let path = Self::path(comp_dir);
         if path.exists() && !override_ {
-            bail!("config file at {} already exists. use override in case you want to override it", path.display());
+            bail!(
+                "config file at {} already exists. use override in case you want to override it",
+                path.display()
+            );
         }
-        std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&self.to_json())?))?;
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string_pretty(&self.to_json())?),
+        )?;
         Ok(path)
     }
 
     /// The key of an aspect's entry (legacy AspectList.get): the id as written, or a versionless id matching an
     /// entry of any version.
     fn key_of(&self, aspect: &str) -> Option<String> {
-        self.extensions.keys().find(|k| *k == aspect || bare_id(k) == aspect).cloned()
+        self.extensions
+            .keys()
+            .find(|k| *k == aspect || bare_id(k) == aspect)
+            .cloned()
     }
 
     pub fn get(&self, aspect: &str) -> Option<&Value> {
@@ -125,7 +147,9 @@ pub fn deep_merge(target: &mut Value, src: Value) {
         (Value::Object(t), Value::Object(s)) => {
             for (k, v) in s {
                 match t.get_mut(&k) {
-                    Some(existing) if existing.is_object() && v.is_object() => deep_merge(existing, v),
+                    Some(existing) if existing.is_object() && v.is_object() => {
+                        deep_merge(existing, v)
+                    }
                     _ => {
                         t.insert(k, v);
                     }
@@ -138,7 +162,13 @@ pub fn deep_merge(target: &mut Value, src: Value) {
 
 /// Where a component's specific config is written (legacy addSpecificComponentConfig): its component.json when it
 /// has one, else its .bitmap entry. Returns whether anything changed; the caller writes .bitmap when the entry did.
-pub fn set_component_config(root: &Path, entry: &mut BitMapEntry, aspect: &str, config: Value, merge: bool) -> Result<bool> {
+pub fn set_component_config(
+    root: &Path,
+    entry: &mut BitMapEntry,
+    aspect: &str,
+    config: Value,
+    merge: bool,
+) -> Result<bool> {
     let dir = root.join(entry.root_dir());
     if let Some(mut cj) = ComponentJson::load(&dir)? {
         let before = cj.extensions.clone();
@@ -149,13 +179,19 @@ pub fn set_component_config(root: &Path, entry: &mut BitMapEntry, aspect: &str, 
         cj.write(&dir, true)?;
         return Ok(true);
     }
-    let Some(obj) = entry.value.as_object_mut() else { return Ok(false) };
+    let Some(obj) = entry.value.as_object_mut() else {
+        return Ok(false);
+    };
     let cfg = obj.entry("config").or_insert_with(|| json!({}));
-    let Some(cfg) = cfg.as_object_mut() else { return Ok(false) };
+    let Some(cfg) = cfg.as_object_mut() else {
+        return Ok(false);
+    };
     // (legacy BitMap.addComponentConfig: keyed by the id exactly as given)
     let before = cfg.get(aspect).cloned();
     match cfg.get_mut(aspect) {
-        Some(existing) if merge && existing.is_object() && config.is_object() => deep_merge(existing, config),
+        Some(existing) if merge && existing.is_object() && config.is_object() => {
+            deep_merge(existing, config)
+        }
         _ => {
             cfg.insert(aspect.to_string(), config);
         }
@@ -166,7 +202,12 @@ pub fn set_component_config(root: &Path, entry: &mut BitMapEntry, aspect: &str, 
 /// legacy removeSpecificComponentConfig: drops the aspect's config from the component's component.json (when it has
 /// one) or .bitmap entry; when it isn't there and `mark_removed`, records it as removed (`"-"`). Whether anything
 /// changed; the caller writes .bitmap.
-pub fn remove_component_config(root: &Path, entry: &mut BitMapEntry, aspect: &str, mark_removed: bool) -> Result<bool> {
+pub fn remove_component_config(
+    root: &Path,
+    entry: &mut BitMapEntry,
+    aspect: &str,
+    mark_removed: bool,
+) -> Result<bool> {
     let dir = root.join(entry.root_dir());
     if let Some(mut cj) = ComponentJson::load(&dir)? {
         let removed = cj.remove_aspect(aspect, mark_removed);
@@ -175,10 +216,18 @@ pub fn remove_component_config(root: &Path, entry: &mut BitMapEntry, aspect: &st
         }
         return Ok(removed);
     }
-    let Some(obj) = entry.value.as_object_mut() else { return Ok(false) };
-    let has = obj.get("config").and_then(|c| c.get(aspect)).is_some_and(|c| !crate::version_builder::js_falsy(c));
+    let Some(obj) = entry.value.as_object_mut() else {
+        return Ok(false);
+    };
+    let has = obj
+        .get("config")
+        .and_then(|c| c.get(aspect))
+        .is_some_and(|c| !crate::version_builder::js_falsy(c));
     if has {
-        let cfg = obj.get_mut("config").and_then(|c| c.as_object_mut()).expect("config object");
+        let cfg = obj
+            .get_mut("config")
+            .and_then(|c| c.as_object_mut())
+            .expect("config object");
         cfg.shift_remove(aspect);
         // no empty `config: {}` left behind
         if cfg.is_empty() {

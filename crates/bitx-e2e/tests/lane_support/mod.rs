@@ -14,7 +14,11 @@ pub const R: &str = "remote-scope";
 /// lean `lane import`) so the next step (or a snapshot) doesn't race it.
 pub fn settle() {
     for _ in 0..200 {
-        let busy = Command::new("pgrep").args(["-f", "bit (refresh-heads|__complete-fetch)"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+        let busy = Command::new("pgrep")
+            .args(["-f", "bit (refresh-heads|__complete-fetch)"])
+            .output()
+            .map(|o| !o.stdout.is_empty())
+            .unwrap_or(false);
         if !busy {
             return;
         }
@@ -31,7 +35,13 @@ pub fn sw(h: &Helper, line: &str) -> String {
 
 pub fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -96,10 +106,18 @@ pub fn populate_with(h: &Helper, scope: &str, count: usize, suffix: &str, rewire
             format!("module.exports = () => 'comp{i}{suffix}';")
         } else {
             let next = i + 1;
-            let path = if rewire { format!("@{scope}/comp{next}") } else { format!("../comp{next}") };
+            let path = if rewire {
+                format!("@{scope}/comp{next}")
+            } else {
+                format!("../comp{next}")
+            };
             format!("const comp{next} = require('{path}');\n\nmodule.exports = () => `comp{i}{suffix} and ${{comp{next}()}}`;")
         };
-        let dir = h.bitmap().get(format!("comp{i}")).and_then(|c| c["rootDir"].as_str().map(String::from)).unwrap_or(format!("comp{i}"));
+        let dir = h
+            .bitmap()
+            .get(format!("comp{i}"))
+            .and_then(|c| c["rootDir"].as_str().map(String::from))
+            .unwrap_or(format!("comp{i}"));
         h.write(&format!("{dir}/index.js"), &body);
     }
     let tracked = h.bitmap();
@@ -111,7 +129,10 @@ pub fn populate_with(h: &Helper, scope: &str, count: usize, suffix: &str, rewire
     if rewire {
         h.bit("link");
     }
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// `populateComponents(count, true, suffix)` with the remote `R` as the scope.
@@ -127,7 +148,10 @@ pub fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope (`cat-component`).
 pub fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `getHeadOfLane(lane, name)`: the local lane's head of the component `name`.
@@ -137,7 +161,12 @@ pub fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
+        .find(|c| {
+            c["id"]
+                .as_str()
+                .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
+                || c["id"]["name"] == name
+        })
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {show}"))["head"]
         .as_str()
         .unwrap()
@@ -145,12 +174,20 @@ pub fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
 }
 
 pub fn parents(v: &Value) -> Vec<String> {
-    v["parents"].as_array().unwrap_or_else(|| panic!("no parents: {v}")).iter().map(|p| p.as_str().unwrap().to_string()).collect()
+    v["parents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no parents: {v}"))
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect()
 }
 
 /// `logParsed(id)`.
 pub fn log(h: &Helper, id: &str) -> Vec<Value> {
-    h.json(&format!("log {id}")).as_array().unwrap_or_else(|| panic!("log {id}")).clone()
+    h.json(&format!("log {id}"))
+        .as_array()
+        .unwrap_or_else(|| panic!("log {id}"))
+        .clone()
 }
 
 /// `catObject(hash)` succeeds: the object is in the local scope.
@@ -161,12 +198,20 @@ pub fn has_object(h: &Helper, hash: &str) -> bool {
 /// The lanes of `bit lane list --json` by name.
 pub fn lane_names(h: &Helper, extra: &str) -> Vec<String> {
     let v = h.json(&format!("lane list {extra}"));
-    v["lanes"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().map(String::from)).collect()
+    v["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(String::from))
+        .collect()
 }
 
 /// `expectCurrentLaneToBe(name)`.
 pub fn current_lane(h: &Helper) -> String {
-    h.json("lane list")["currentLane"].as_str().unwrap_or_default().to_string()
+    h.json("lane list")["currentLane"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `listRemoteLanesParsed()`: the lane names of `lane list --remote <R> --json`.
@@ -176,12 +221,21 @@ pub fn remote_lanes(h: &Helper) -> Vec<String> {
 
 /// The components tracked in `.bitmap` (keys not starting with `_` or `$`).
 pub fn bitmap_components(h: &Helper) -> Vec<String> {
-    h.bitmap().as_object().unwrap().iter().filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object()).map(|(k, _)| k.clone()).collect()
+    h.bitmap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object())
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// The workspace-relative directory of a tracked component (its `.bitmap` rootDir).
 pub fn root_dir(h: &Helper, key: &str) -> String {
-    h.bitmap()[key]["rootDir"].as_str().unwrap_or_else(|| panic!("{key} has no rootDir: {}", h.bitmap())).to_string()
+    h.bitmap()[key]["rootDir"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} has no rootDir: {}", h.bitmap()))
+        .to_string()
 }
 
 /// Add `name` → `dir` to the remotes of the bare scope `scope_dir` (`addRemoteScope(dir, scopePath)`).
@@ -195,11 +249,16 @@ pub fn connect_bare(scope_dir: &Path, name: &str, dir: &Path) {
 /// `workspaceJsonc.addDefaultScope(scope)`.
 pub fn set_default_scope(h: &Helper, scope: &str) {
     let text = h.read("workspace.jsonc");
-    let i = text.find("\"defaultScope\"").expect("defaultScope in workspace.jsonc");
+    let i = text
+        .find("\"defaultScope\"")
+        .expect("defaultScope in workspace.jsonc");
     let start = i + text[i..].find(':').unwrap() + 1;
     let q1 = start + text[start..].find('"').unwrap();
     let q2 = q1 + 1 + text[q1 + 1..].find('"').unwrap();
-    h.write("workspace.jsonc", &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]));
+    h.write(
+        "workspace.jsonc",
+        &format!("{}\"{scope}\"{}", &text[..q1], &text[q2 + 1..]),
+    );
 }
 
 /// `setWorkspaceWithRemoteScope` + `populateComponents(n)` + `tag` + `export` on main.
@@ -280,11 +339,17 @@ pub fn add_policy(h: &Helper, policy: Value) {
             p[k][dep] = ver.clone();
         }
     }
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `npm.addFakeNpmPackage(name, version)`: `node_modules/<name>` with an empty index.js and a package.json.
 pub fn add_fake_npm_package(h: &Helper, name: &str, version: &str) {
     h.write(&format!("node_modules/{name}/index.js"), "");
-    h.write(&format!("node_modules/{name}/package.json"), &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap());
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap(),
+    );
 }

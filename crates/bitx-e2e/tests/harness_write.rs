@@ -9,20 +9,40 @@ use std::fs;
 #[test]
 fn a_write_through_a_link_leaving_the_case_stays_in_the_case() {
     let h = Helper::new();
-    let outside = h.root.parent().unwrap().join(format!("bitx-e2e-outside-{}", std::process::id()));
+    let outside = h
+        .root
+        .parent()
+        .unwrap()
+        .join(format!("bitx-e2e-outside-{}", std::process::id()));
     let _ = fs::remove_dir_all(&outside);
     fs::create_dir_all(&outside).unwrap();
-    fs::write(outside.join("package.json"), "{\"name\":\"real\",\"main\":\"index.js\"}").unwrap();
+    fs::write(
+        outside.join("package.json"),
+        "{\"name\":\"real\",\"main\":\"index.js\"}",
+    )
+    .unwrap();
     fs::create_dir_all(h.path("node_modules/@teambit")).unwrap();
     common::symlink(&outside, h.path("node_modules/@teambit/ui")).unwrap();
 
-    h.write("node_modules/@teambit/ui/package.json", "{\"name\":\"stand-in\"}");
+    h.write(
+        "node_modules/@teambit/ui/package.json",
+        "{\"name\":\"stand-in\"}",
+    );
 
     let real = fs::read_to_string(outside.join("package.json")).unwrap();
     let _ = fs::remove_dir_all(&outside);
-    assert_eq!(real, "{\"name\":\"real\",\"main\":\"index.js\"}", "the linked package was written through");
-    assert_eq!(h.read("node_modules/@teambit/ui/package.json"), "{\"name\":\"stand-in\"}");
-    assert!(!fs::symlink_metadata(h.path("node_modules/@teambit/ui")).unwrap().file_type().is_symlink());
+    assert_eq!(
+        real, "{\"name\":\"real\",\"main\":\"index.js\"}",
+        "the linked package was written through"
+    );
+    assert_eq!(
+        h.read("node_modules/@teambit/ui/package.json"),
+        "{\"name\":\"stand-in\"}"
+    );
+    assert!(!fs::symlink_metadata(h.path("node_modules/@teambit/ui"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[test]

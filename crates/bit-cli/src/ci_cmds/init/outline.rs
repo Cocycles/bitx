@@ -22,7 +22,9 @@ pub struct Outline<'a> {
 
 impl<'a> Outline<'a> {
     pub fn new(text: &'a str) -> Self {
-        Outline { raw: text.split_inclusive('\n').collect() }
+        Outline {
+            raw: text.split_inclusive('\n').collect(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -49,7 +51,10 @@ impl<'a> Outline<'a> {
     /// Neither blank nor a comment nor a document marker or directive.
     pub fn structural(&self, i: usize) -> bool {
         let t = self.text(i);
-        !self.blank(i) && !self.comment(i) && !(self.indent(i) == 0 && (t.starts_with("---") || t.starts_with("...") || t.starts_with('%')))
+        !self.blank(i)
+            && !self.comment(i)
+            && !(self.indent(i) == 0
+                && (t.starts_with("---") || t.starts_with("...") || t.starts_with('%')))
     }
 
     /// The text from a node's column.
@@ -78,7 +83,9 @@ impl<'a> Outline<'a> {
 
     /// The value on a key's own line, without a trailing comment or an anchor (`key: &a` has none).
     pub fn inline_value(&self, n: Node) -> String {
-        let Some((_, rest)) = split_key(self.at(n)) else { return String::new() };
+        let Some((_, rest)) = split_key(self.at(n)) else {
+            return String::new();
+        };
         let rest = strip_comment(rest).trim();
         let rest = match rest.strip_prefix('&') {
             Some(a) => a.split_once(' ').map(|(_, v)| v.trim()).unwrap_or(""),
@@ -104,7 +111,11 @@ impl<'a> Outline<'a> {
     /// The line after a node's span.
     pub fn end(&self, n: Node) -> usize {
         let item = self.is_item(n);
-        let zero_seq = !item && self.inline_value(n).is_empty() && self.next_structural(n.line + 1).is_some_and(|j| self.dash_at(j, n.col));
+        let zero_seq = !item
+            && self.inline_value(n).is_empty()
+            && self
+                .next_structural(n.line + 1)
+                .is_some_and(|j| self.dash_at(j, n.col));
         let (mut last, mut stop) = (n.line, self.len());
         for j in n.line + 1..self.len() {
             if !self.structural(j) {
@@ -117,7 +128,9 @@ impl<'a> Outline<'a> {
             }
             last = j;
         }
-        while stop > last + 1 && (self.blank(stop - 1) || (self.comment(stop - 1) && self.indent(stop - 1) <= n.col)) {
+        while stop > last + 1
+            && (self.blank(stop - 1) || (self.comment(stop - 1) && self.indent(stop - 1) <= n.col))
+        {
             stop -= 1;
         }
         stop
@@ -126,21 +139,34 @@ impl<'a> Outline<'a> {
     /// A node's children (None: the top level): an item's inline key and the keys beside it, a key's entries.
     pub fn children(&self, n: Option<Node>) -> Vec<Node> {
         let Some(n) = n else {
-            return (0..self.len()).filter(|&i| self.structural(i) && self.indent(i) == 0).map(|line| Node { line, col: 0 }).collect();
+            return (0..self.len())
+                .filter(|&i| self.structural(i) && self.indent(i) == 0)
+                .map(|line| Node { line, col: 0 })
+                .collect();
         };
         let end = self.end(n);
         let mut out = Vec::new();
         let col = if self.is_item(n) {
             let c = self.content_col(n);
             if c < self.text(n.line).len() && !self.comment_from(n.line, c) {
-                out.push(Node { line: n.line, col: c });
+                out.push(Node {
+                    line: n.line,
+                    col: c,
+                });
             }
             Some(c)
         } else {
-            (n.line + 1..end).filter(|&j| self.structural(j)).map(|j| self.indent(j)).min()
+            (n.line + 1..end)
+                .filter(|&j| self.structural(j))
+                .map(|j| self.indent(j))
+                .min()
         };
         if let Some(col) = col {
-            out.extend((n.line + 1..end).filter(|&j| self.structural(j) && self.indent(j) == col).map(|line| Node { line, col }));
+            out.extend(
+                (n.line + 1..end)
+                    .filter(|&j| self.structural(j) && self.indent(j) == col)
+                    .map(|line| Node { line, col }),
+            );
         }
         out
     }
@@ -151,7 +177,9 @@ impl<'a> Outline<'a> {
 
     /// A node's child by key.
     pub fn child(&self, n: Option<Node>, key: &str) -> Option<Node> {
-        self.children(n).into_iter().find(|c| self.key(*c).as_deref() == Some(key))
+        self.children(n)
+            .into_iter()
+            .find(|c| self.key(*c).as_deref() == Some(key))
     }
 
     /// The nodes from the top level down to the innermost one containing `line`.
@@ -159,7 +187,13 @@ impl<'a> Outline<'a> {
         let mut path = Vec::new();
         let mut parent = None;
         loop {
-            let Some(c) = self.children(parent).into_iter().find(|c| c.line <= line && line < self.end(*c).max(c.line + 1)) else { break };
+            let Some(c) = self
+                .children(parent)
+                .into_iter()
+                .find(|c| c.line <= line && line < self.end(*c).max(c.line + 1))
+            else {
+                break;
+            };
             if path.last() == Some(&c) {
                 break;
             }
@@ -187,7 +221,10 @@ fn split_key(t: &str) -> Option<(String, &str)> {
             (close + 1, &t[close + 1..])
         }
         _ => {
-            let i = t.match_indices(':').map(|(i, _)| i).find(|&i| t[i + 1..].is_empty() || t[i + 1..].starts_with([' ', '\t']))?;
+            let i = t
+                .match_indices(':')
+                .map(|(i, _)| i)
+                .find(|&i| t[i + 1..].is_empty() || t[i + 1..].starts_with([' ', '\t']))?;
             if t[..i].contains(" #") || t.starts_with(['#', '[', '{', '|', '>']) {
                 return None;
             }
@@ -209,7 +246,12 @@ pub fn strip_comment(t: &str) -> &str {
         match b {
             b'\'' if !double => single = !single,
             b'"' if !single => double = !double,
-            b'#' if !single && !double && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') => return &t[..i],
+            b'#' if !single
+                && !double
+                && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') =>
+            {
+                return &t[..i]
+            }
             _ => {}
         }
     }
@@ -218,7 +260,9 @@ pub fn strip_comment(t: &str) -> &str {
 
 pub fn unquote(t: &str) -> String {
     let t = t.trim();
-    if t.len() >= 2 && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"'))) {
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
         t[1..t.len() - 1].replace("''", "'")
     } else {
         t.to_string()
@@ -229,7 +273,11 @@ pub fn unquote(t: &str) -> String {
 pub fn flow_scalars(v: &str) -> Vec<String> {
     let v = v.trim();
     match v.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
-        Some(inner) => inner.split(',').map(unquote).filter(|s| !s.is_empty()).collect(),
+        Some(inner) => inner
+            .split(',')
+            .map(unquote)
+            .filter(|s| !s.is_empty())
+            .collect(),
         None if v.is_empty() => Vec::new(),
         None => vec![unquote(v)],
     }
@@ -278,17 +326,26 @@ test:
         let steps = o.children(Some(steps));
         assert_eq!(steps.len(), 2);
         let first = o.children(Some(steps[0]));
-        assert_eq!(first.iter().map(|n| o.key(*n).unwrap()).collect::<Vec<_>>(), ["checkout", "fetchDepth"]);
+        assert_eq!(
+            first.iter().map(|n| o.key(*n).unwrap()).collect::<Vec<_>>(),
+            ["checkout", "fetchDepth"]
+        );
         assert_eq!(o.inline_value(first[0]), "self");
         assert_eq!(o.end(top[2]), o.len());
         let path = o.path_to(15);
-        assert_eq!(path.iter().map(|n| (n.line, n.col)).collect::<Vec<_>>(), [(11, 0), (13, 2), (14, 4), (15, 6)]);
+        assert_eq!(
+            path.iter().map(|n| (n.line, n.col)).collect::<Vec<_>>(),
+            [(11, 0), (13, 2), (14, 4), (15, 6)]
+        );
     }
 
     #[test]
     fn keys_values_and_comments() {
         assert_eq!(split_key("'**':").map(|(k, _)| k), Some("**".into()));
-        assert_eq!(split_key("a: b # c").map(|(k, r)| (k, r.to_string())), Some(("a".into(), " b # c".into())));
+        assert_eq!(
+            split_key("a: b # c").map(|(k, r)| (k, r.to_string())),
+            Some(("a".into(), " b # c".into()))
+        );
         assert_eq!(split_key("http://x"), None);
         assert_eq!(split_key("- x"), None);
         let o = Outline::new("step: &bit\n  name: x\nkey: v # c\n");

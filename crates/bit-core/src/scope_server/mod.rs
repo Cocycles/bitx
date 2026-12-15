@@ -22,9 +22,9 @@
 
 pub mod npm;
 
-use std::io::Read;
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,7 +62,10 @@ pub struct ScopeServer {
 /// Bind and serve until the process ends. `ready` is called with the server once it listens (the CLI prints the
 /// URL; a test harness reads it).
 pub fn serve(opts: &ServeOptions, ready: impl FnOnce(&ScopeServer)) -> Result<()> {
-    let dir = opts.dir.canonical().with_context(|| format!("{} doesn't exist", opts.dir.display()))?;
+    let dir = opts
+        .dir
+        .canonical()
+        .with_context(|| format!("{} doesn't exist", opts.dir.display()))?;
     let repo = Repository::open(&dir)?;
     let name = repo
         .scope_json()?
@@ -72,11 +75,22 @@ pub fn serve(opts: &ServeOptions, ready: impl FnOnce(&ScopeServer)) -> Result<()
     if dir.join(".bitmap").exists() || dir.join("workspace.jsonc").exists() {
         bail!("{} is a workspace: `{BIT} scope serve` serves a bare scope directory (`{BIT} init --bare <name>`)", dir.display());
     }
-    let listener = std::net::TcpListener::bind((opts.host.as_str(), opts.port)).with_context(|| format!("listening on {}:{}", opts.host, opts.port))?;
+    let listener = std::net::TcpListener::bind((opts.host.as_str(), opts.port))
+        .with_context(|| format!("listening on {}:{}", opts.host, opts.port))?;
     let addr = listener.local_addr()?;
-    let host = if addr.ip().is_ipv6() { format!("[{}]", addr.ip()) } else { addr.ip().to_string() };
+    let host = if addr.ip().is_ipv6() {
+        format!("[{}]", addr.ip())
+    } else {
+        addr.ip().to_string()
+    };
     let url = format!("http://{host}:{}", addr.port());
-    let server = Arc::new(ScopeServer { npm: npm::NpmApi::new(&name, &dir, opts.allow_publish, opts.uplink.clone()), name, dir, url, require_token: opts.require_token.clone() });
+    let server = Arc::new(ScopeServer {
+        npm: npm::NpmApi::new(&name, &dir, opts.allow_publish, opts.uplink.clone()),
+        name,
+        dir,
+        url,
+        require_token: opts.require_token.clone(),
+    });
     ready(&server);
     crate::ui::server::serve(listener, server)
 }
@@ -85,7 +99,13 @@ impl crate::ui::server::App for ScopeServer {
     fn http(&self, req: &Request) -> Response {
         let started = std::time::Instant::now();
         let res = self.route(req);
-        crate::progress::log(&format!("scope serve: {} {} → {} ({:?})", req.method, req.path, res.status, started.elapsed()));
+        crate::progress::log(&format!(
+            "scope serve: {} {} → {} ({:?})",
+            req.method,
+            req.path,
+            res.status,
+            started.elapsed()
+        ));
         res
     }
 
@@ -96,20 +116,40 @@ impl ScopeServer {
     fn route(&self, req: &Request) -> Response {
         if let Some(token) = &self.require_token {
             if req.header("authorization") != Some(format!("Bearer {token}").as_str()) {
-                return Response::new(401, "application/json; charset=utf-8", r#"{"error":"authentication required: send Authorization: Bearer <token>"}"#);
+                return Response::new(
+                    401,
+                    "application/json; charset=utf-8",
+                    r#"{"error":"authentication required: send Authorization: Bearer <token>"}"#,
+                );
             }
         }
-        if let Some(rest) = req.path.strip_prefix("/npm").filter(|r| r.is_empty() || r.starts_with('/')) {
+        if let Some(rest) = req
+            .path
+            .strip_prefix("/npm")
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        {
             // tarball links on the address the client reached (a server on 0.0.0.0 is reached by another name)
-            let base = match req.header("host").filter(|h| !h.is_empty() && !h.contains(['/', ' '])) {
+            let base = match req
+                .header("host")
+                .filter(|h| !h.is_empty() && !h.contains(['/', ' ']))
+            {
                 Some(host) => format!("http://{host}/npm"),
                 None => format!("{}/npm", self.url),
             };
             return self.npm.handle(req, rest, &base);
         }
         let result = match (req.method.as_str(), req.path.as_str()) {
-            ("GET" | "HEAD", "/api/_health") => Ok(Response::new(200, "text/plain; charset=utf-8", "ok")),
-            ("GET" | "HEAD", "/") => Ok(Response::new(200, "text/plain; charset=utf-8", format!("bitx scope server for {}\nnpm registry: {}/npm\n", self.name, self.url))),
+            ("GET" | "HEAD", "/api/_health") => {
+                Ok(Response::new(200, "text/plain; charset=utf-8", "ok"))
+            }
+            ("GET" | "HEAD", "/") => Ok(Response::new(
+                200,
+                "text/plain; charset=utf-8",
+                format!(
+                    "bitx scope server for {}\nnpm registry: {}/npm\n",
+                    self.name, self.url
+                ),
+            )),
             ("POST", "/api/scope/fetch") => self.fetch(req),
             ("POST", "/api/scope/put") => self.put(req),
             ("POST", "/api/scope/action") => self.action(req),
@@ -122,9 +162,16 @@ impl ScopeServer {
 
     /// The objects asked for, as a tar stream with legacy's start/end entries (ObjectList.fromObjectStreamToTar).
     fn fetch(&self, req: &Request) -> Result<Response> {
-        let body: Value = serde_json::from_slice(&req.body).context("the fetch request isn't JSON")?;
-        let ids: Vec<String> = body["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(String::from)).collect();
-        let objects = crate::file_remote::fetch(&self.dir, &self.name, &ids, &body["fetchOptions"])?;
+        let body: Value =
+            serde_json::from_slice(&req.body).context("the fetch request isn't JSON")?;
+        let ids: Vec<String> = body["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str().map(String::from))
+            .collect();
+        let objects =
+            crate::file_remote::fetch(&self.dir, &self.name, &ids, &body["fetchOptions"])?;
         let mut tar = tar::Builder::new(Vec::new());
         let mut entry = |name: &str, bytes: &[u8]| -> Result<()> {
             let mut header = tar::Header::new_ustar();
@@ -134,18 +181,40 @@ impl ScopeServer {
             tar.append_data(&mut header, name, bytes)?;
             Ok(())
         };
-        entry(".BIT.START", json!({ "schema": "1.0.0", "scopeName": self.name }).to_string().as_bytes())?;
+        entry(
+            ".BIT.START",
+            json!({ "schema": "1.0.0", "scopeName": self.name })
+                .to_string()
+                .as_bytes(),
+        )?;
         for o in &objects {
             entry(&o.hash, &o.compressed)?;
         }
-        entry(".BIT.END", json!({ "numOfFiles": objects.len(), "scopeName": self.name }).to_string().as_bytes())?;
+        entry(
+            ".BIT.END",
+            json!({ "numOfFiles": objects.len(), "scopeName": self.name })
+                .to_string()
+                .as_bytes(),
+        )?;
         Ok(Response::new(200, "application/x-tar", tar.into_inner()?))
     }
 
     /// An export's objects, kept pending under its client id until ExportPersist (or RemovePendingDir).
     fn put(&self, req: &Request) -> Result<Response> {
-        let Some(options) = req.header("push-options") else { return Ok(Response::new(400, "text/plain", "http is missing the push-options header")) };
-        let Ok(options) = serde_json::from_str::<Value>(options) else { return Ok(Response::new(400, "text/plain", "the push-options header is not a valid JSON")) };
+        let Some(options) = req.header("push-options") else {
+            return Ok(Response::new(
+                400,
+                "text/plain",
+                "http is missing the push-options header",
+            ));
+        };
+        let Ok(options) = serde_json::from_str::<Value>(options) else {
+            return Ok(Response::new(
+                400,
+                "text/plain",
+                "the push-options header is not a valid JSON",
+            ));
+        };
         let client_id = client_id(&options)?;
         let pending = self.pending_dir(&client_id);
         let repo = {
@@ -174,7 +243,8 @@ impl ScopeServer {
     }
 
     fn action(&self, req: &Request) -> Result<Response> {
-        let body: Value = serde_json::from_slice(&req.body).context("the action request isn't JSON")?;
+        let body: Value =
+            serde_json::from_slice(&req.body).context("the action request isn't JSON")?;
         let options = &body["options"];
         let result = match body["name"].as_str().unwrap_or_default() {
             "ExportValidate" => {
@@ -198,21 +268,48 @@ impl ScopeServer {
 
     /// legacy's `scope.delete({ids, force, lanes})`: lanes (`lanes: true`, ids as `scope/name`) or components removed.
     fn delete(&self, req: &Request) -> Result<Response> {
-        let body: Value = serde_json::from_slice(&req.body).context("the delete request isn't JSON")?;
-        let ids: Vec<&str> = body["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str()).collect();
+        let body: Value =
+            serde_json::from_slice(&req.body).context("the delete request isn't JSON")?;
+        let ids: Vec<&str> = body["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_str())
+            .collect();
         let force = body["force"] == true;
         if body["lanes"] == true {
             let mut removed = Vec::new();
             for id in &ids {
                 let (scope, name) = id.split_once('/').unwrap_or((self.name.as_str(), id));
-                crate::file_remote::delete_lane(&self.dir, &crate::heads::LaneId { scope: scope.to_string(), name: name.to_string() }, force)?;
+                crate::file_remote::delete_lane(
+                    &self.dir,
+                    &crate::heads::LaneId {
+                        scope: scope.to_string(),
+                        name: name.to_string(),
+                    },
+                    force,
+                )?;
                 removed.push(id.to_string());
             }
-            return Ok(Response::json(&json!({ "removedComponentIds": [], "missingComponents": [], "dependentBits": {}, "removedFromLane": [], "removedLanes": removed })));
+            return Ok(Response::json(
+                &json!({ "removedComponentIds": [], "missingComponents": [], "dependentBits": {}, "removedFromLane": [], "removedLanes": removed }),
+            ));
         }
-        let comps: Vec<ComponentId> = ids.iter().map(|i| self.component_id(i.rsplit_once('@').map_or(*i, |(i, _)| i))).collect();
+        let comps: Vec<ComponentId> = ids
+            .iter()
+            .map(|i| self.component_id(i.rsplit_once('@').map_or(*i, |(i, _)| i)))
+            .collect();
         let out = crate::file_remote::delete_components(&self.dir, &comps, force)?;
-        let dependents: serde_json::Map<String, Value> = out.dependents.iter().map(|(id, users)| (id.to_string(), json!(users.iter().map(|u| u.to_string()).collect::<Vec<_>>()))).collect();
+        let dependents: serde_json::Map<String, Value> = out
+            .dependents
+            .iter()
+            .map(|(id, users)| {
+                (
+                    id.to_string(),
+                    json!(users.iter().map(|u| u.to_string()).collect::<Vec<_>>()),
+                )
+            })
+            .collect();
         Ok(Response::json(&json!({
             "removedComponentIds": out.removed.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
             "missingComponents": out.missing.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
@@ -223,7 +320,8 @@ impl ScopeServer {
     }
 
     fn graphql(&self, req: &Request) -> Result<Response> {
-        let body: Value = serde_json::from_slice(&req.body).context("the GraphQL request isn't JSON")?;
+        let body: Value =
+            serde_json::from_slice(&req.body).context("the GraphQL request isn't JSON")?;
         let one = |q: &Value| -> Value {
             let src = q["query"].as_str().unwrap_or_default();
             let doc = match gql::parse(src) {
@@ -236,7 +334,18 @@ impl ScopeServer {
             };
             // the schema's `hasObjects(hashes: [String]!)`: a nullable list variable can't go there (as a Bit
             // scope's GraphQL server rejects it)
-            if let Some(t) = src.split("$hashes").nth(1).and_then(|r| r.trim_start().strip_prefix(':')).map(|r| r.trim_start().split(|c: char| c == ')' || c == ',' || c == '=' || c.is_whitespace()).next().unwrap_or_default().to_string()) {
+            if let Some(t) = src
+                .split("$hashes")
+                .nth(1)
+                .and_then(|r| r.trim_start().strip_prefix(':'))
+                .map(|r| {
+                    r.trim_start()
+                        .split(|c: char| c == ')' || c == ',' || c == '=' || c.is_whitespace())
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+            {
                 if src.contains("hasObjects") && !t.ends_with('!') {
                     return json!({ "errors": [{ "message": format!("Variable \"$hashes\" of type \"{t}\" used in position expecting type \"[String]!\".") }] });
                 }
@@ -265,8 +374,16 @@ impl ScopeServer {
 
 /// An export's client id from its push options: a plain token (it names a directory).
 fn client_id(options: &Value) -> Result<String> {
-    let id = options["clientId"].as_str().ok_or_else(|| anyhow!("the request has no clientId"))?;
-    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') || id.starts_with('.') {
+    let id = options["clientId"]
+        .as_str()
+        .ok_or_else(|| anyhow!("the request has no clientId"))?;
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || id.starts_with('.')
+    {
         bail!("invalid clientId \"{id}\"");
     }
     Ok(id.to_string())
@@ -284,7 +401,11 @@ fn scope_error(e: &anyhow::Error) -> Response {
         None
     };
     let status = if code.is_some() { 404 } else { 500 };
-    Response::new(status, "application/json; charset=utf-8", serde_json::to_vec(&json!({ "message": message, "code": code })).unwrap_or_default())
+    Response::new(
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&json!({ "message": message, "code": code })).unwrap_or_default(),
+    )
 }
 
 /// The GraphQL root: `scope` and `lanes`.
@@ -300,7 +421,10 @@ impl Obj for Root<'_> {
     fn field(&self, name: &str, _args: &Args) -> Result<Out> {
         let s = self.server;
         Ok(match name {
-            "scope" => Out::obj(ScopeObj { name: s.name.clone(), dir: s.dir.clone() }),
+            "scope" => Out::obj(ScopeObj {
+                name: s.name.clone(),
+                dir: s.dir.clone(),
+            }),
             "lanes" => Out::obj(LanesObj { dir: s.dir.clone() }),
             other => bail!("Cannot query field \"{other}\" on type \"Query\""),
         })
@@ -321,12 +445,20 @@ impl Obj for ScopeObj {
         Ok(match name {
             "name" => self.name.clone().into(),
             "components" => {
-                let namespaces: Vec<String> = args.get("namespaces").and_then(Value::as_array).into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+                let namespaces: Vec<String> = args
+                    .get("namespaces")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(String::from))
+                    .collect();
                 let patterns = namespace_matchers(&namespaces)?;
                 let list = crate::file_remote::list(&self.dir)?;
                 Out::List(
                     list.into_iter()
-                        .filter(|(id, _, _)| patterns.is_empty() || patterns.iter().any(|p| p.is_match(&id.name)))
+                        .filter(|(id, _, _)| {
+                            patterns.is_empty() || patterns.iter().any(|p| p.is_match(&id.name))
+                        })
                         .map(|(id, deprecated, version)| {
                             tree(json!({
                                 "id": { "scope": id.scope, "name": id.name, "version": version },
@@ -339,7 +471,15 @@ impl Obj for ScopeObj {
             }
             "hasObjects" => {
                 let repo = Repository::open(&self.dir)?;
-                let hashes: Vec<Value> = args.get("hashes").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.as_str()).filter(|h| crate::hash::is_hash(h) && repo.has(h)).map(|h| json!(h)).collect();
+                let hashes: Vec<Value> = args
+                    .get("hashes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| h.as_str())
+                    .filter(|h| crate::hash::is_hash(h) && repo.has(h))
+                    .map(|h| json!(h))
+                    .collect();
                 Out::Json(Value::Array(hashes))
             }
             other => bail!("Cannot query field \"{other}\" on type \"Scope\""),
@@ -349,7 +489,16 @@ impl Obj for ScopeObj {
 
 /// `ui/**`-style namespaces (legacy's wildcard list) as matchers on component names.
 fn namespace_matchers(namespaces: &[String]) -> Result<Vec<globset::GlobMatcher>> {
-    namespaces.iter().map(|n| Ok(globset::GlobBuilder::new(n).literal_separator(false).build().with_context(|| format!("namespace \"{n}\""))?.compile_matcher())).collect()
+    namespaces
+        .iter()
+        .map(|n| {
+            Ok(globset::GlobBuilder::new(n)
+                .literal_separator(false)
+                .build()
+                .with_context(|| format!("namespace \"{n}\""))?
+                .compile_matcher())
+        })
+        .collect()
 }
 
 struct LanesObj {
@@ -364,7 +513,13 @@ impl Obj for LanesObj {
     fn field(&self, name: &str, args: &Args) -> Result<Out> {
         Ok(match name {
             "list" => {
-                let ids: Vec<String> = args.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(|i| i.as_str().map(String::from)).collect();
+                let ids: Vec<String> = args
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i.as_str().map(String::from))
+                    .collect();
                 let lanes = crate::file_remote::list_lanes(&self.dir, &ids)?;
                 Out::List(
                     lanes
@@ -411,7 +566,10 @@ pub fn scope_dir(arg: Option<&Path>) -> Result<PathBuf> {
     if dir.join("scope.json").is_file() {
         return Ok(dir);
     }
-    bail!("{} is not a bare scope (no scope.json): create one with `{BIT} init --bare <name>`", dir.display())
+    bail!(
+        "{} is not a bare scope (no scope.json): create one with `{BIT} init --bare <name>`",
+        dir.display()
+    )
 }
 
 #[cfg(test)]

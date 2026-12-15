@@ -413,8 +413,8 @@ func main() {
 		files := pkgs[d]
 		sort.Strings(files)
 		prefix := ""
-		if d != root {
-			prefix = rel(d) + "/"
+		if r := rel(d); r != "." {
+			prefix = r + "/"
 		}
 		if p := readPackage(d, prefix, files); p != nil {
 			items = append(items, p.items...)

@@ -12,7 +12,12 @@ use common::*;
 const R: &str = "remote-scope";
 
 fn entry(list: &Value, id: &str) -> Value {
-    list.as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or_else(|| panic!("{id} not listed: {list}"))
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} not listed: {list}"))
 }
 
 /// when a component is created but not tagged › should display "found 0 components"

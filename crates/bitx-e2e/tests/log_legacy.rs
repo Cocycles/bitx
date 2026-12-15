@@ -12,5 +12,8 @@ use common::*;
 fn logging_with_global_log_flag_logs_successfully() {
     let h = Helper::new();
     let out = h.bit("status --log");
-    assert!(out.contains("[*] started a new command: \"status\""), "{out}");
+    assert!(
+        out.contains("[*] started a new command: \"status\""),
+        "{out}"
+    );
 }

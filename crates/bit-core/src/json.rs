@@ -17,7 +17,8 @@ pub fn stringify(value: &Value) -> Result<Vec<u8>> {
 pub fn stringify_indent(value: &Value, indent: usize) -> Result<String> {
     let pad = " ".repeat(indent);
     let mut out = Vec::new();
-    let mut ser = Serializer::with_formatter(&mut out, PrettyFormatter::with_indent(pad.as_bytes()));
+    let mut ser =
+        Serializer::with_formatter(&mut out, PrettyFormatter::with_indent(pad.as_bytes()));
     value.serialize(&mut ser)?;
     Ok(String::from_utf8(out)?)
 }

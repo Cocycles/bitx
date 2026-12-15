@@ -46,7 +46,10 @@ impl Cloud {
                 return v.clone();
             }
         }
-        let valid: Vec<&String> = ids.iter().filter(|i| i.contains('.') && !i.contains('/')).collect();
+        let valid: Vec<&String> = ids
+            .iter()
+            .filter(|i| i.contains('.') && !i.contains('/'))
+            .collect();
         let v = if valid.is_empty() {
             json!([])
         } else {
@@ -62,16 +65,35 @@ impl Cloud {
                 })
                 .unwrap_or(json!([]))
         };
-        self.scopes.lock().unwrap().insert(key, (Instant::now(), v.clone()));
+        self.scopes
+            .lock()
+            .unwrap()
+            .insert(key, (Instant::now(), v.clone()));
         v
     }
 
     /// bit.cloud's login page, returning to bitx's login listener (port 8888, as `bitx login` uses)
     pub fn login_url(&self) -> String {
         let cfg = crate::remote::GlobalConfig::load();
-        let domain = cfg.get("cloud_domain_login").unwrap_or_else(|| cfg.cloud_domain());
-        let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let domain = cfg
+            .get("cloud_domain_login")
+            .unwrap_or_else(|| cfg.cloud_domain());
+        let host = std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let enc = |s: &str| {
+            s.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        };
         format!("https://{domain}/bit-login?port=8888&clientId={}&responseType=token&deviceName={}&os={}", uuid::Uuid::new_v4(), enc(&host), node_os())
     }
 }

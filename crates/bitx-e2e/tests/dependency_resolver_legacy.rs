@@ -140,7 +140,13 @@ fn cat(h: &Helper, id: &str) -> Value {
 
 /// `comp.extensions.find((e) => e.name === aspect)`.
 fn ext(comp: &Value, aspect: &str) -> Value {
-    comp["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in {comp}"))
+    comp["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == aspect)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {aspect} in {comp}"))
 }
 
 /// `readPackageJsonOfChain(chain)`: the version of the last package, each resolved from the previous one's real dir.
@@ -153,21 +159,46 @@ for (const p of process.argv.slice(2)) {
 }
 process.stdout.write(JSON.parse(fs.readFileSync(dir + '/package.json', 'utf8')).version);
 "#;
-    let out = Command::new("node").arg("-e").arg(script).arg(&h.ws).args(chain).output().unwrap();
-    assert!(out.status.success(), "{chain:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&h.ws)
+        .args(chain)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{chain:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
 /// The items of a top-level YAML list (`key:` then `  - item` lines), quotes stripped.
 fn yaml_list(text: &str, key: &str) -> Option<Vec<String>> {
-    let mut lines = text.lines().skip_while(|l| l.trim_end() != format!("{key}:"));
+    let mut lines = text
+        .lines()
+        .skip_while(|l| l.trim_end() != format!("{key}:"));
     lines.next()?;
-    Some(lines.take_while(|l| l.trim_start().starts_with("- ")).map(|l| l.trim_start()[2..].trim().trim_matches('\'').trim_matches('"').to_string()).collect())
+    Some(
+        lines
+            .take_while(|l| l.trim_start().starts_with("- "))
+            .map(|l| {
+                l.trim_start()[2..]
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .collect(),
+    )
 }
 
 /// The `key: value` entries of a top-level YAML map (`key:` then indented `k: v` lines), quotes stripped.
 fn yaml_map(text: &str, key: &str) -> Option<Vec<(String, String)>> {
-    let mut lines = text.lines().skip_while(|l| l.trim_end() != format!("{key}:"));
+    let mut lines = text
+        .lines()
+        .skip_while(|l| l.trim_end() != format!("{key}:"));
     lines.next()?;
     let unq = |s: &str| s.trim().trim_matches('\'').trim_matches('"').to_string();
     Some(
@@ -176,7 +207,11 @@ fn yaml_map(text: &str, key: &str) -> Option<Vec<(String, String)>> {
             .filter_map(|l| {
                 let l = l.trim();
                 // a quoted key may hold a colon: split after its closing quote
-                let split = if l.starts_with('\'') || l.starts_with('"') { l[1..].find(&l[..1]).map(|i| i + 2) } else { l.find(':') };
+                let split = if l.starts_with('\'') || l.starts_with('"') {
+                    l[1..].find(&l[..1]).map(|i| i + 2)
+                } else {
+                    l.find(':')
+                };
                 split.map(|i| (unq(&l[..i]), unq(l[i..].trim_start_matches(':'))))
             })
             .collect(),
@@ -185,8 +220,14 @@ fn yaml_map(text: &str, key: &str) -> Option<Vec<(String, String)>> {
 
 /// `setEmptyEnv()`.
 fn set_empty_env(h: &Helper) {
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     h.bit("env set empty-env teambit.envs/env");
 }
@@ -202,7 +243,10 @@ fn empty_env_peer(h: &Helper, name: &str, version: &str, supported_range: &str) 
 /// `showDependenciesData(id)`: the entry with `packageName`.
 fn dep_by_package(h: &Helper, id: &str, package: &str) -> Value {
     let deps = dr_deps(h, id);
-    deps.iter().find(|d| d["packageName"] == package).cloned().unwrap_or_else(|| panic!("no {package} dependency of {id}: {deps:?}"))
+    deps.iter()
+        .find(|d| d["packageName"] == package)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {package} dependency of {id}: {deps:?}"))
 }
 
 /// The package.json `bit build` wrote for `pkg_name` under the build directory.
@@ -219,7 +263,8 @@ fn built_package_json(h: &Helper, pkg_name: &str) -> Value {
             return None;
         }
         for e in std::fs::read_dir(dir).ok()?.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.file_name() != "node_modules" {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.file_name() != "node_modules"
+            {
                 if let Some(v) = walk(&e.path(), name, depth - 1) {
                     return Some(v);
                 }
@@ -227,7 +272,8 @@ fn built_package_json(h: &Helper, pkg_name: &str) -> Value {
         }
         None
     }
-    walk(&h.path("build"), pkg_name, 3).unwrap_or_else(|| panic!("no built package.json of {pkg_name} under build/"))
+    walk(&h.path("build"), pkg_name, 3)
+        .unwrap_or_else(|| panic!("no built package.json of {pkg_name} under build/"))
 }
 
 // ---------------------------------------------------------------- workspace.jsonc
@@ -346,7 +392,11 @@ fn setup_default(h: &Helper) {
     // component packages live: offline stand-ins from the case's registry instead (`common::standins`)
     h.serve_standins();
     add_ws_key(h, "teambit.preview/preview", json!({ "disabled": true }));
-    add_ws_key(h, "teambit.component/issues", json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }));
+    add_ws_key(
+        h,
+        "teambit.component/issues",
+        json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }),
+    );
 }
 
 // ---------------------------------------------------------------- envs
@@ -407,17 +457,29 @@ fn generate_env_jsonc(h: &Helper, dir: &str, options: &Value) {
     if let Some(ext) = options.get("extends") {
         v["extends"] = ext.clone();
     }
-    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        &format!("{dir}/env.jsonc"),
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setCustomNewEnv(undefined, undefined, envJsonc, runInstall, targetFolder, id)`: the `react-based-env` fixture
 /// (a `*.bit-env.ts` extending `@teambit/react.react-env`) in `folder`, tracked (as `id` when given), its env.jsonc,
 /// `teambit.envs/env` on its variant and as its env, linked, and - with `run_install` - `install
 /// @teambit/react.react-env@1.3.5` (pinned in the workspace policy first, as legacy does).
-fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: Option<&str>, id: Option<&str>) -> String {
+fn set_custom_new_env(
+    h: &Helper,
+    env_jsonc: &Value,
+    run_install: bool,
+    folder: Option<&str>,
+    id: Option<&str>,
+) -> String {
     let dir = folder.unwrap_or("react-based-env");
     let mut v = workspace_jsonc(h);
-    let deps = v[DR]["policy"]["dependencies"].as_object().cloned().unwrap_or_default();
+    let deps = v[DR]["policy"]["dependencies"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut deps = Value::Object(deps);
     deps["@teambit/react.react-env"] = json!("1.3.5");
     if !v[DR]["policy"].is_object() {
@@ -426,7 +488,10 @@ fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: 
     v[DR]["policy"]["dependencies"] = deps;
     write_workspace_jsonc(h, &v);
     h.write(&format!("{dir}/index.ts"), REACT_BASED_ENV_INDEX);
-    h.write(&format!("{dir}/my-react-env.bit-env.ts"), REACT_BASED_ENV_MAIN);
+    h.write(
+        &format!("{dir}/my-react-env.bit-env.ts"),
+        REACT_BASED_ENV_MAIN,
+    );
     match id {
         Some(id) => h.bit(&format!("add {dir} -i {id}")),
         None => h.bit(&format!("add {dir}")),
@@ -451,23 +516,39 @@ fn show(h: &Helper, id: &str) -> Value {
 /// `showComponentParsedHarmonyByTitle(id, title)`.
 fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let s = show(h, id);
-    s.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
+    s.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == title)
+        .map(|f| f["json"].clone())
+        .unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
 }
 
 /// `showAspectConfig(id, aspect)`.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let conf = show_fragment(h, id, "configuration");
-    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
+    conf.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
 }
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies`.
 fn dr_deps(h: &Helper, id: &str) -> Vec<Value> {
-    aspect_config(h, id, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default()
+    aspect_config(h, id, DR)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn dr_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let deps = dr_deps(h, id);
-    deps.iter().find(|d| d["id"] == dep).cloned().unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
+    deps.iter()
+        .find(|d| d["id"] == dep)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
 }
 
 /// `showComponentParsed(id)` (`bit show --json --legacy`, which bitx doesn't have): the legacy component's
@@ -477,15 +558,29 @@ fn legacy_packages(h: &Helper, id: &str, lifecycle: &str) -> serde_json::Map<Str
     dr_deps(h, id)
         .into_iter()
         .filter(|d| d["__type"] == "package" && d["lifecycle"] == lifecycle)
-        .map(|d| (d["id"].as_str().unwrap_or_default().to_string(), d["version"].clone()))
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap_or_default().to_string(),
+                d["version"].clone(),
+            )
+        })
         .collect()
 }
 
 /// `resolveFrom(<ws>/<from>, [<pkg>/package.json]).version`: node's resolution from a workspace directory.
 fn resolved_version(h: &Helper, from: &str, pkg: &str) -> String {
     let script = format!("process.stdout.write(require(require.resolve('{pkg}/package.json', {{ paths: [process.argv[1]] }})).version)");
-    let out = std::process::Command::new("node").arg("-e").arg(script).arg(h.path(from)).output().unwrap();
-    assert!(out.status.success(), "{pkg} doesn't resolve from {from}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(h.path(from))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{pkg} doesn't resolve from {from}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -512,9 +607,18 @@ fn user_policies() -> Helper {
 #[test]
 fn user_policies_apply_to_the_configured_component() {
     let h = user_policies();
-    assert_eq!(legacy_packages(&h, "bar/foo", "runtime")["lodash.get"], "4.0.0");
-    assert_eq!(legacy_packages(&h, "bar/foo", "dev")["lodash.words"], "4.0.0");
-    assert_eq!(legacy_packages(&h, "bar/foo", "peer")["lodash.set"], "4.0.0");
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "runtime")["lodash.get"],
+        "4.0.0"
+    );
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "dev")["lodash.words"],
+        "4.0.0"
+    );
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "peer")["lodash.set"],
+        "4.0.0"
+    );
 }
 
 /// dependency-resolver extension › policies changes › policies added by the user › should not put the dependencies
@@ -522,9 +626,18 @@ fn user_policies_apply_to_the_configured_component() {
 #[test]
 fn user_policies_skip_other_components() {
     let h = user_policies();
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "runtime"), "lodash.get"));
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "dev"), "lodash.words"));
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "peer"), "lodash.set"));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "runtime"),
+        "lodash.get"
+    ));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "dev"),
+        "lodash.words"
+    ));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "peer"),
+        "lodash.set"
+    ));
 }
 
 // ================================================================ policies added by an env
@@ -536,8 +649,14 @@ fn core_env_on_a_variant_adds_its_policies() {
     let h = ws();
     h.bar_foo();
     add_to_variant(&h, "bar", "teambit.react/react", json!({}));
-    assert_eq!(legacy_packages(&h, "bar/foo", "peer")["react"], "^17.0.0 || ^18.0.0 || ^19.0.0");
-    assert_eq!(legacy_packages(&h, "bar/foo", "dev")["@types/react"], "^19.0.0");
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "peer")["react"],
+        "^17.0.0 || ^18.0.0 || ^19.0.0"
+    );
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "dev")["@types/react"],
+        "^19.0.0"
+    );
 }
 
 /// policies added by custom env: `setCustomEnv('env-add-dependencies')` on every component (`*`).
@@ -545,7 +664,10 @@ fn custom_env_policies() -> Helper {
     let h = ws();
     bar_foo_and_is_type(&h, "import \"lodash.zip\"");
     // setCustomEnv('env-add-dependencies')
-    h.write("env-add-dependencies/add-deps-env.extension.ts", ENV_ADD_DEPS_EXTENSION);
+    h.write(
+        "env-add-dependencies/add-deps-env.extension.ts",
+        ENV_ADD_DEPS_EXTENSION,
+    );
     h.write("env-add-dependencies/index.ts", ENV_ADD_DEPS_INDEX);
     h.bit("add env-add-dependencies");
     add_to_variant(&h, "env-add-dependencies", "teambit.envs/env", json!({}));
@@ -572,7 +694,10 @@ fn custom_env_adds_its_dev_dependencies() {
 #[ignore = "bitx missing: an env aspect's runtime code (node.overrideDependencies) isn't run, its policies aren't applied"]
 fn custom_env_peer_used_by_the_component() {
     let h = custom_env_policies();
-    assert_eq!(legacy_packages(&h, "bar/foo", "peer")["lodash.zip"], "^4.0.0");
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "peer")["lodash.zip"],
+        "^4.0.0"
+    );
 }
 
 /// … › policies added by custom env › auto detect peers policy › should not add peers when component is not using
@@ -580,7 +705,10 @@ fn custom_env_peer_used_by_the_component() {
 #[test]
 fn custom_env_peer_not_used_by_the_component() {
     let h = custom_env_policies();
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "peer"), "lodash.zip"));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "peer"),
+        "lodash.zip"
+    ));
 }
 
 // ================================================================ policies added by extension
@@ -590,8 +718,14 @@ fn extension_policies() -> Helper {
     setup_default(&h);
     bar_foo_and_is_type(&h, FOO_FIXTURE);
     let dir = "extension-add-dependencies";
-    h.write(&format!("{dir}/extension-add-dependencies.aspect.ts"), EXT_ADD_DEPS_ASPECT);
-    h.write(&format!("{dir}/extension-add-dependencies.main.runtime.ts"), EXT_ADD_DEPS_MAIN);
+    h.write(
+        &format!("{dir}/extension-add-dependencies.aspect.ts"),
+        EXT_ADD_DEPS_ASPECT,
+    );
+    h.write(
+        &format!("{dir}/extension-add-dependencies.main.runtime.ts"),
+        EXT_ADD_DEPS_MAIN,
+    );
     h.write(&format!("{dir}/index.ts"), EXT_ADD_DEPS_INDEX);
     h.bit(&format!("add {dir}"));
     h.bit("install @teambit/harmony");
@@ -608,9 +742,18 @@ fn extension_policies() -> Helper {
 #[ignore = "bitx missing: an aspect's runtime code (registerDependenciesPolicies) isn't run, its policies aren't applied"]
 fn extension_policies_apply_to_the_configured_component() {
     let h = extension_policies();
-    assert_eq!(legacy_packages(&h, "bar/foo", "runtime")["lodash.get"], "4.0.0");
-    assert_eq!(legacy_packages(&h, "bar/foo", "dev")["lodash.words"], "4.0.0");
-    assert_eq!(legacy_packages(&h, "bar/foo", "peer")["lodash.set"], "4.0.0");
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "runtime")["lodash.get"],
+        "4.0.0"
+    );
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "dev")["lodash.words"],
+        "4.0.0"
+    );
+    assert_eq!(
+        legacy_packages(&h, "bar/foo", "peer")["lodash.set"],
+        "4.0.0"
+    );
 }
 
 /// … › policies added by extension › extension that add simple dependency policy › should not put the dependencies
@@ -618,9 +761,18 @@ fn extension_policies_apply_to_the_configured_component() {
 #[test]
 fn extension_policies_skip_other_components() {
     let h = extension_policies();
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "runtime"), "lodash.get"));
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "dev"), "lodash.words"));
-    assert!(!has_key(&legacy_packages(&h, "utils/is-type", "peer"), "lodash.set"));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "runtime"),
+        "lodash.get"
+    ));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "dev"),
+        "lodash.words"
+    ));
+    assert!(!has_key(
+        &legacy_packages(&h, "utils/is-type", "peer"),
+        "lodash.set"
+    ));
 }
 
 // ================================================================ saving dependencies package names
@@ -630,7 +782,12 @@ const RAND: &str = "x7q2";
 fn custom_package_names() -> Helper {
     let h = ws();
     // configureCustomNameInPackageJsonHarmony(`react.${randomStr}.{name}`)
-    add_to_variant(&h, "*", PKG, json!({ "packageJson": { "name": format!("react.{RAND}.{{name}}"), "publishConfig": { "registry": "http://localhost:4873" } } }));
+    add_to_variant(
+        &h,
+        "*",
+        PKG,
+        json!({ "packageJson": { "name": format!("react.{RAND}.{{name}}"), "publishConfig": { "registry": "http://localhost:4873" } } }),
+    );
     // populateComponents(4): requires by the configured package names
     for i in 1..=4 {
         let body = if i == 4 {
@@ -649,7 +806,12 @@ fn custom_package_names() -> Helper {
 
 fn first_component_dep(comp: &Value) -> Value {
     let deps = ext(comp, DR)["data"]["dependencies"].clone();
-    deps.as_array().into_iter().flatten().find(|d| d["__type"] == "component").cloned().unwrap_or_else(|| panic!("no component dependency: {deps}"))
+    deps.as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["__type"] == "component")
+        .cloned()
+        .unwrap_or_else(|| panic!("no component dependency: {deps}"))
 }
 
 /// dependency-resolver extension › saving dependencies package names › should save the packageName data into the
@@ -664,7 +826,11 @@ fn package_name_is_saved_in_the_model() {
     assert_eq!(deps.len(), 3, "{data}");
     assert_eq!(deps[0]["componentId"]["name"], "comp3", "{data}");
     assert_eq!(deps[0]["componentId"]["version"], "0.0.1", "{data}");
-    assert_eq!(deps[0]["packageName"], format!("react.{RAND}.comp3"), "{data}");
+    assert_eq!(
+        deps[0]["packageName"],
+        format!("react.{RAND}.comp3"),
+        "{data}"
+    );
 }
 
 /// dependency-resolver extension › saving dependencies package names › exporting the component › should change the
@@ -686,7 +852,11 @@ fn package_name_is_kept_after_export() {
 fn overrides() -> Helper {
     let h = ws();
     add_dr_key(&h, "packageManager", json!("teambit.dependencies/pnpm"));
-    add_dr_key(&h, "overrides", json!({ "is-odd": "1.0.0", "glob@^7.1.3": "6.0.4", "inflight>once": "1.3.0" }));
+    add_dr_key(
+        &h,
+        "overrides",
+        json!({ "is-odd": "1.0.0", "glob@^7.1.3": "6.0.4", "inflight>once": "1.3.0" }),
+    );
     h.bit("install is-even@0.1.2 rimraf@3.0.2");
     h
 }
@@ -722,7 +892,10 @@ fn override_by_parent_skips_other_parents() {
 #[test]
 fn override_by_parent() {
     let h = overrides();
-    assert_eq!(chain_version(&h, &["rimraf", "glob", "inflight", "once"]), "1.3.0");
+    assert_eq!(
+        chain_version(&h, &["rimraf", "glob", "inflight", "once"]),
+        "1.3.0"
+    );
 }
 
 // ================================================================ hoist patterns
@@ -746,7 +919,10 @@ fn modules_hoist_pattern(h: &Helper) -> Option<Vec<String>> {
 #[ignore = "bitx missing: hoistPatterns (no node_modules/.modules.yaml; bitx hoists `*`)"]
 fn hoist_pattern_is_used() {
     let h = hoist_patterns();
-    assert_eq!(modules_hoist_pattern(&h), Some(vec!["hoist-pattern".to_string(), format!("!@{R}/comp1")]));
+    assert_eq!(
+        modules_hoist_pattern(&h),
+        Some(vec!["hoist-pattern".to_string(), format!("!@{R}/comp1")])
+    );
 }
 
 /// dependency-resolver extension › hoist patterns › hoist injected dependencies › should run pnpm with the specified
@@ -758,7 +934,10 @@ fn hoist_injected_dependencies() {
     add_dr_key(&h, "hoistInjectedDependencies", json!(true));
     h.remove("node_modules");
     h.bit("install");
-    assert_eq!(modules_hoist_pattern(&h), Some(vec!["hoist-pattern".to_string()]));
+    assert_eq!(
+        modules_hoist_pattern(&h),
+        Some(vec!["hoist-pattern".to_string()])
+    );
 }
 
 // ================================================================ install without readPackage hooks
@@ -769,7 +948,8 @@ fn pnpm_lock() -> String {
     // bitx writes pnpm-lock.yaml with `"lockfile": "pnpm"` (bit.lock otherwise)
     add_dr_key(&h, "lockfile", json!("pnpm"));
     h.bit("install is-positive@1.0.0");
-    std::fs::read_to_string(h.path("pnpm-lock.yaml")).unwrap_or_else(|e| panic!("pnpm-lock.yaml: {e}"))
+    std::fs::read_to_string(h.path("pnpm-lock.yaml"))
+        .unwrap_or_else(|e| panic!("pnpm-lock.yaml: {e}"))
 }
 
 fn top_level_key(yaml: &str, key: &str) -> bool {
@@ -789,13 +969,19 @@ fn lockfile_has_no_pnpmfile_checksum() {
 fn lockfile_records_the_teambit_legacy_override() {
     let lock = pnpm_lock();
     let overrides = yaml_map(&lock, "overrides").unwrap_or_default();
-    assert!(overrides.contains(&("@teambit/legacy@*".to_string(), "-".to_string())), "{overrides:?}");
+    assert!(
+        overrides.contains(&("@teambit/legacy@*".to_string(), "-".to_string())),
+        "{overrides:?}"
+    );
 }
 
 /// dependency-resolver extension › install without readPackage hooks › should not mark a readPackage hook as untracked
 #[test]
 fn lockfile_has_no_untracked_read_package_hook() {
-    assert!(!top_level_key(&pnpm_lock(), "untrackedPnpmfileReadPackageHook"));
+    assert!(!top_level_key(
+        &pnpm_lock(),
+        "untrackedPnpmfileReadPackageHook"
+    ));
 }
 
 // ================================================================ env.jsonc with policy.peer version="+"
@@ -816,9 +1002,21 @@ fn plus_peer() -> Helper {
 fn validate_plus_dep_data(h: &Helper, expected: &str) {
     let comp = cat(h, &format!("{R}/empty-env@latest"));
     let data = ext(&comp, DR)["data"].clone();
-    let policy = data["policy"].as_array().into_iter().flatten().find(|p| p["dependencyId"] == COMP1_PKG).cloned().unwrap_or_else(|| panic!("no policy of {COMP1_PKG}: {data}"));
+    let policy = data["policy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["dependencyId"] == COMP1_PKG)
+        .cloned()
+        .unwrap_or_else(|| panic!("no policy of {COMP1_PKG}: {data}"));
     assert_eq!(policy["value"]["version"], "+", "{data}");
-    let dep = data["dependencies"].as_array().into_iter().flatten().find(|d| d["packageName"] == COMP1_PKG).cloned().unwrap_or_else(|| panic!("no dependency {COMP1_PKG}: {data}"));
+    let dep = data["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["packageName"] == COMP1_PKG)
+        .cloned()
+        .unwrap_or_else(|| panic!("no dependency {COMP1_PKG}: {data}"));
     assert_eq!(dep["version"], expected, "{dep}");
     assert_eq!(dep["componentId"]["version"], expected, "{dep}");
 }
@@ -854,7 +1052,9 @@ fn plus_peer_env_package_installs() {
     let w = h.another_workspace("ws2", R);
     setup_default(&w);
     w.bit(&format!("install @{R}/empty-env"));
-    let pkg: Value = serde_json::from_str(&w.read(&format!("node_modules/@{R}/empty-env/package.json"))).unwrap();
+    let pkg: Value =
+        serde_json::from_str(&w.read(&format!("node_modules/@{R}/empty-env/package.json")))
+            .unwrap();
     assert_eq!(pkg["dependencies"][COMP1_PKG], "0.0.2", "{pkg}");
 }
 
@@ -886,7 +1086,11 @@ fn plus_peer_of_a_dependent_resolves_in_the_built_manifest() {
     h.bit("build --dir build");
     let pkg = built_package_json(&h, &format!("@{R}/comp1"));
     // "+" resolved to "^0.0.1" (the supportedRange with comp2's actual version)
-    assert_eq!(pkg["peerDependencies"][format!("@{R}/comp2")], "^0.0.1", "{pkg}");
+    assert_eq!(
+        pkg["peerDependencies"][format!("@{R}/comp2")],
+        "^0.0.1",
+        "{pkg}"
+    );
 }
 
 // ================================================================ env.jsonc with policy.peer version="*"
@@ -905,9 +1109,21 @@ fn star_peer() -> Helper {
 fn validate_star_pkg_data(h: &Helper) {
     let comp = cat(h, &format!("{R}/empty-env@latest"));
     let data = ext(&comp, DR)["data"].clone();
-    let policy = data["policy"].as_array().into_iter().flatten().find(|p| p["dependencyId"] == CI_LODASH).cloned().unwrap_or_else(|| panic!("no policy of {CI_LODASH}: {data}"));
+    let policy = data["policy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["dependencyId"] == CI_LODASH)
+        .cloned()
+        .unwrap_or_else(|| panic!("no policy of {CI_LODASH}: {data}"));
     assert_eq!(policy["value"]["version"], "*", "{data}");
-    let dep = data["dependencies"].as_array().into_iter().flatten().find(|d| d["id"] == CI_LODASH).cloned().unwrap_or_else(|| panic!("no dependency {CI_LODASH}: {data}"));
+    let dep = data["dependencies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"] == CI_LODASH)
+        .cloned()
+        .unwrap_or_else(|| panic!("no dependency {CI_LODASH}: {data}"));
     assert_eq!(dep["version"], "*", "{dep}");
 }
 
@@ -945,10 +1161,17 @@ fn star_peer_env_package_installs_the_latest() {
     setup_default(&w);
     add_dr_key(&w, "minimumReleaseAge", json!(0));
     w.bit(&format!("install @{R}/empty-env"));
-    let pkg: Value = serde_json::from_str(&w.read(&format!("node_modules/@{R}/empty-env/package.json"))).unwrap();
+    let pkg: Value =
+        serde_json::from_str(&w.read(&format!("node_modules/@{R}/empty-env/package.json")))
+            .unwrap();
     assert_eq!(pkg["dependencies"][CI_LODASH], "*", "{pkg}");
     // (legacy reads `@ci/lodash@0.0.2` in pnpm-lock.yaml: bitx's lockfile is bit.lock, the installed copy says it)
-    assert!(w.path(&format!("node_modules/.pnpm/@ci+lodash@0.0.2")).exists(), "{}", w.read("bit.lock"));
+    assert!(
+        w.path(&format!("node_modules/.pnpm/@ci+lodash@0.0.2"))
+            .exists(),
+        "{}",
+        w.read("bit.lock")
+    );
 }
 
 // ================================================================ component range support
@@ -969,7 +1192,13 @@ fn range_support() -> Helper {
 fn pkg_json_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let comp = cat(h, id);
     let data = ext(&comp, "teambit.pipelines/builder")["data"]["aspectsData"].clone();
-    let pkg = data.as_array().into_iter().flatten().find(|a| a["aspectId"] == PKG).cloned().unwrap_or(Value::Null);
+    let pkg = data
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["aspectId"] == PKG)
+        .cloned()
+        .unwrap_or(Value::Null);
     pkg["data"]["pkgJson"]["dependencies"][dep].clone()
 }
 
@@ -990,7 +1219,8 @@ fn range_prefix_in_the_installed_package_json() {
     let w = h.another_workspace("ws2", R);
     setup_default(&w);
     w.bit(&format!("install {COMP1_PKG}"));
-    let pkg: Value = serde_json::from_str(&w.read(&format!("node_modules/{COMP1_PKG}/package.json"))).unwrap();
+    let pkg: Value =
+        serde_json::from_str(&w.read(&format!("node_modules/{COMP1_PKG}/package.json"))).unwrap();
     assert_eq!(pkg["dependencies"][COMP2_PKG], "^0.0.1", "{pkg}");
 }
 
@@ -1114,7 +1344,9 @@ fn range_with_snaps() -> Helper {
 fn range_prefix_not_applied_to_snaps_in_dependency_data() {
     let h = range_with_snaps();
     let dep = dep_by_package(&h, "comp1", COMP2_PKG);
-    let version = dep["version"].as_str().unwrap_or_else(|| panic!("no version: {dep}"));
+    let version = dep["version"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no version: {dep}"));
     assert!(!version.contains('^'), "{dep}");
 }
 
@@ -1125,6 +1357,8 @@ fn range_prefix_not_applied_to_snaps_in_dependency_data() {
 fn range_prefix_not_applied_to_snaps_in_package_json() {
     let h = range_with_snaps();
     let v = pkg_json_dep(&h, "comp1@latest", COMP2_PKG);
-    let v = v.as_str().unwrap_or_else(|| panic!("no {COMP2_PKG} in comp1's pkgJson dependencies: {v}"));
+    let v = v
+        .as_str()
+        .unwrap_or_else(|| panic!("no {COMP2_PKG} in comp1's pkgJson dependencies: {v}"));
     assert!(!v.contains('^'), "{v}");
 }

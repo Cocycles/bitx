@@ -54,7 +54,10 @@ const ENV_INDEX: &str = "import { NodeEnv } from './node-env.extension';\n\nexpo
 fn workspace_using_exported_envs() -> (Helper, Helper) {
     let h = Helper::with_remote(R);
     no_bit_cloud(&h);
-    for (dir, import) in [("node-env-1", "import get from 'lodash.get'"), ("node-env-2", "import flatten from 'lodash.flatten'")] {
+    for (dir, import) in [
+        ("node-env-1", "import get from 'lodash.get'"),
+        ("node-env-2", "import flatten from 'lodash.flatten'"),
+    ] {
         h.write(&format!("{dir}/index.ts"), ENV_INDEX);
         h.write(&format!("{dir}/node-env.extension.ts"), &env_ext(import));
         h.bit(&format!("add {dir}"));
@@ -93,8 +96,12 @@ fn show_has_the_exported_envs() {
 fn capsules_have_the_env_packages() {
     let (_h, b) = workspace_using_exported_envs();
     let root = b.path("node_modules/.bit_capsules"); // legacy: `capsule list`'s scopeAspectsCapsulesRootDir
-    assert!(root.join(format!("{R}_node-env-1@0.0.1/node_modules/lodash.get")).exists());
-    assert!(root.join(format!("{R}_node-env-2@0.0.1/node_modules/lodash.flatten")).exists());
+    assert!(root
+        .join(format!("{R}_node-env-1@0.0.1/node_modules/lodash.get"))
+        .exists());
+    assert!(root
+        .join(format!("{R}_node-env-2@0.0.1/node_modules/lodash.flatten"))
+        .exists());
 }
 
 /// … › using pnpm › should add self-references to components.
@@ -105,7 +112,12 @@ fn capsules_have_self_references() {
     let root = b.path("node_modules/.bit_capsules");
     for env in ["node-env-1", "node-env-2"] {
         let dir = root.join(format!("{R}_{env}@0.0.1"));
-        let pj: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
-        assert!(dir.join("node_modules").join(pj["name"].as_str().unwrap()).exists());
+        let pj: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert!(dir
+            .join("node_modules")
+            .join(pj["name"].as_str().unwrap())
+            .exists());
     }
 }

@@ -33,7 +33,12 @@ fn fixture() -> Fixture {
     let comp3_on_lane = head_of_lane(&h, "dev", "comp3");
     h.bit("export");
     sw(&h, "switch main");
-    Fixture { h, comp1_on_lane, comp2_on_lane, comp3_on_lane }
+    Fixture {
+        h,
+        comp1_on_lane,
+        comp2_on_lane,
+        comp3_on_lane,
+    }
 }
 
 /// … › without --include-deps › should throw an error asking to enter --include-deps flag
@@ -41,13 +46,23 @@ fn fixture() -> Fixture {
 fn partial_merge_without_include_deps_is_refused() {
     let f = fixture();
     let out = f.h.fails(&format!("lane merge {R}/dev {R}/comp2 -x"));
-    assert!(out.contains("consider adding \"--include-deps\" flag"), "{out}");
-    assert_ne!(head(&f.h, &format!("{R}/comp2")), f.comp2_on_lane, "nothing merged");
+    assert!(
+        out.contains("consider adding \"--include-deps\" flag"),
+        "{out}"
+    );
+    assert_ne!(
+        head(&f.h, &format!("{R}/comp2")),
+        f.comp2_on_lane,
+        "nothing merged"
+    );
 }
 
 fn merged_with_include_deps() -> Fixture {
     let f = fixture();
-    sw(&f.h, &format!("lane merge {R}/dev {R}/comp2 --include-deps -x"));
+    sw(
+        &f.h,
+        &format!("lane merge {R}/dev {R}/comp2 --include-deps -x"),
+    );
     f
 }
 

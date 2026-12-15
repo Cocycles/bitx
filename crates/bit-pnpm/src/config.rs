@@ -194,7 +194,10 @@ fn hash_config_sources(dir: &Path, hasher: &mut DefaultHasher) {
     }
 
     if let Some(config_dir) = pnpm_config::default_config_dir::<Host>() {
-        hash_file(&config_dir.join(pnpm_config::GLOBAL_CONFIG_YAML_FILENAME), hasher);
+        hash_file(
+            &config_dir.join(pnpm_config::GLOBAL_CONFIG_YAML_FILENAME),
+            hasher,
+        );
         hash_file(&config_dir.join("auth.ini"), hasher);
     }
     if let Some(home_dir) = Host::home_dir() {
@@ -309,7 +312,9 @@ fn build_config(dir: &Path, overlay: &ConfigOverlay) -> Result<Config, LoadWorks
     config.apply_virtual_store_only_derivation();
     // Overlay fields may invalidate the path derived by `Config::current`.
     if let Some(global_virtual_store_dir) = &overlay.global_virtual_store_dir {
-        config.global_virtual_store_dir.clone_from(global_virtual_store_dir);
+        config
+            .global_virtual_store_dir
+            .clone_from(global_virtual_store_dir);
     }
     if overlay.global_virtual_store_dir.is_some()
         || overlay.enable_global_virtual_store.is_some()
@@ -318,7 +323,9 @@ fn build_config(dir: &Path, overlay: &ConfigOverlay) -> Result<Config, LoadWorks
     {
         let virtual_store_dir_explicit = config.explicit_settings.contains_key("virtualStoreDir");
         let global_virtual_store_dir_explicit = overlay.global_virtual_store_dir.is_some()
-            || config.explicit_settings.contains_key("globalVirtualStoreDir");
+            || config
+                .explicit_settings
+                .contains_key("globalVirtualStoreDir");
         config.apply_global_virtual_store_derivation(
             virtual_store_dir_explicit,
             global_virtual_store_dir_explicit,

@@ -22,15 +22,32 @@ use common::*;
 const R: &str = "remote-scope";
 
 fn tar_entries(path: &std::path::Path) -> Vec<String> {
-    let out = std::process::Command::new("tar").arg("-tf").arg(path).output().unwrap();
-    assert!(out.status.success(), "tar -tf {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim_start_matches("./").to_string()).collect()
+    let out = std::process::Command::new("tar")
+        .arg("-tf")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "tar -tf {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim_start_matches("./").to_string())
+        .collect()
 }
 
 /// legacy `_validateCheckResultFormat`
 fn is_check_result(r: &Value) -> bool {
     let m = &r["diagnosisMetaData"];
-    m["category"].is_string() && m["name"].is_string() && m["description"].is_string() && r["bareResult"]["valid"].is_boolean() && r["formattedSymptoms"].is_string() && r["formattedManualTreat"].is_string()
+    m["category"].is_string()
+        && m["name"].is_string()
+        && m["description"].is_string()
+        && r["bareResult"]["valid"].is_boolean()
+        && r["formattedSymptoms"].is_string()
+        && r["formattedManualTreat"].is_string()
 }
 
 /// bit doctor infra › run all diagnoses › should return all the fields for each check
@@ -38,7 +55,9 @@ fn is_check_result(r: &Value) -> bool {
 fn every_result_has_all_the_fields() {
     let h = Helper::new();
     let v = h.json("doctor");
-    let results = v["examineResults"].as_array().expect("examineResults is an array");
+    let results = v["examineResults"]
+        .as_array()
+        .expect("examineResults is an array");
     assert!(!results.is_empty());
     for r in results {
         assert!(is_check_result(r), "{r}");
@@ -51,7 +70,10 @@ fn every_result_has_all_the_fields() {
 fn save_with_the_default_file_name() {
     let h = Helper::new();
     let out = h.bit("doctor --save");
-    assert!(out.contains("File written to doctor-results-") && out.contains(".tar"), "{out}");
+    assert!(
+        out.contains("File written to doctor-results-") && out.contains(".tar"),
+        "{out}"
+    );
     let v = h.json("doctor --save");
     let file = h.path(v["savedFilePath"].as_str().unwrap());
     assert!(file.metadata().unwrap().len() > 0, "{}", file.display());
@@ -79,9 +101,17 @@ fn archive_includes_bitx_log_with_a_failed_commands_error() {
     h.bit("doctor --save doc-file");
     let entries = tar_entries(&h.path("doc-file.tar"));
     assert!(entries.iter().any(|e| e == "bitx.log"), "{entries:?}");
-    let out = std::process::Command::new("tar").arg("-xOf").arg(h.path("doc-file.tar")).arg("bitx.log").output().unwrap();
+    let out = std::process::Command::new("tar")
+        .arg("-xOf")
+        .arg(h.path("doc-file.tar"))
+        .arg("bitx.log")
+        .output()
+        .unwrap();
     let log = String::from_utf8_lossy(&out.stdout);
-    assert!(log.contains("error: diagnosis non-existing-diagnosis not found"), "{log}");
+    assert!(
+        log.contains("error: diagnosis non-existing-diagnosis not found"),
+        "{log}"
+    );
 }
 
 /// bit doctor infra › run one diagnosis › should show error when the diagnosis not exist
@@ -89,7 +119,10 @@ fn archive_includes_bitx_log_with_a_failed_commands_error() {
 fn an_unknown_diagnosis() {
     let h = Helper::new();
     let out = h.fails("doctor non-existing-diagnosis --json");
-    assert!(out.contains("diagnosis non-existing-diagnosis not found"), "{out}");
+    assert!(
+        out.contains("diagnosis non-existing-diagnosis not found"),
+        "{out}"
+    );
 }
 
 fn archive_excluding_local_scope() -> (Helper, Vec<String>) {
@@ -103,11 +136,21 @@ fn archive_excluding_local_scope() -> (Helper, Vec<String>) {
         .args(["doctor", "--archive"])
         .arg(&archive)
         .arg("--exclude-local-scope")
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
         .env("CI", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let entries = tar_entries(&h.path("doctor-archive.tar"));
     (h, entries)
 }
@@ -118,9 +161,19 @@ fn archive_excluding_local_scope() -> (Helper, Vec<String>) {
 fn archive_excludes_the_local_scope_objects() {
     let (_h, entries) = archive_excluding_local_scope();
     for dir in [".bit/objects/", ".bit/cache/", ".bit/tmp/"] {
-        assert!(!entries.iter().any(|e| e.contains(dir)), "{dir} in {entries:?}");
+        assert!(
+            !entries.iter().any(|e| e.contains(dir)),
+            "{dir} in {entries:?}"
+        );
     }
-    assert_eq!(entries.iter().filter(|e| e.contains(".bit/scope.json")).count(), 1, "{entries:?}");
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.contains(".bit/scope.json"))
+            .count(),
+        1,
+        "{entries:?}"
+    );
 }
 
 /// bit doctor infra › archive with --exclude-local-scope flag › should include .bit/command-history
@@ -128,7 +181,10 @@ fn archive_excludes_the_local_scope_objects() {
 #[ignore = "bitx differs: bitx keeps no .bit/command-history (legacy's command history file)"]
 fn archive_includes_the_command_history() {
     let (_h, entries) = archive_excluding_local_scope();
-    assert!(entries.iter().any(|e| e.contains(".bit/command-history")), "{entries:?}");
+    assert!(
+        entries.iter().any(|e| e.contains(".bit/command-history")),
+        "{entries:?}"
+    );
 }
 
 /// bit doctor infra › archive should exclude previously created doctor-results archives
@@ -142,8 +198,17 @@ fn archive_excludes_earlier_doctor_results() {
     h.bit(&format!("doctor --archive {}", second.display()));
     assert!(first.metadata().unwrap().len() > 0);
     let entries = tar_entries(&second);
-    assert!(entries.iter().any(|e| e.contains("workspace.jsonc")), "{entries:?}");
-    assert!(!entries.iter().any(|e| e.rsplit('/').next().is_some_and(|b| b.starts_with("doctor-results-") && b.ends_with(".tar"))), "{entries:?}");
+    assert!(
+        entries.iter().any(|e| e.contains("workspace.jsonc")),
+        "{entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|e| e
+            .rsplit('/')
+            .next()
+            .is_some_and(|b| b.starts_with("doctor-results-") && b.ends_with(".tar"))),
+        "{entries:?}"
+    );
 }
 
 /// bit doctor infra › list all checks › should return all the fields for each check item
@@ -154,7 +219,10 @@ fn list_the_diagnoses() {
     let list = v.as_array().expect("an array");
     assert!(!list.is_empty());
     for d in list {
-        assert!(d["category"].is_string() && d["name"].is_string() && d["description"].is_string(), "{d}");
+        assert!(
+            d["category"].is_string() && d["name"].is_string() && d["description"].is_string(),
+            "{d}"
+        );
     }
 }
 
@@ -172,7 +240,11 @@ fn exported_comp1() -> Helper {
 fn scope_objects_all_present() {
     let h = exported_comp1();
     let v = h.json("doctor \"validate scope objects\"");
-    assert_eq!(v["examineResult"]["bareResult"]["valid"], json!(true), "{v}");
+    assert_eq!(
+        v["examineResult"]["bareResult"]["valid"],
+        json!(true),
+        "{v}"
+    );
     assert_eq!(v["examineResult"]["formattedSymptoms"], json!(""));
 }
 
@@ -185,13 +257,29 @@ fn scope_objects_missing_head_on_the_remote() {
     let cat = h.bit(&format!("cat-component {R}/comp1"));
     let model: Value = serde_json::from_str(&cat[cat.find('{').unwrap()..]).unwrap();
     let head = model["head"].as_str().unwrap().to_string();
-    std::fs::remove_file(h.root.join(R).join("objects").join(&head[..2]).join(&head[2..])).unwrap();
+    std::fs::remove_file(
+        h.root
+            .join(R)
+            .join("objects")
+            .join(&head[..2])
+            .join(&head[2..]),
+    )
+    .unwrap();
     let v = h.json(&format!("doctor \"validate scope objects\" --remote {R}"));
     let r = &v["examineResult"];
     assert_eq!(r["bareResult"]["valid"], json!(false), "{v}");
     let symptoms = r["formattedSymptoms"].as_str().unwrap();
-    assert!(symptoms.contains("comp1") && symptoms.contains(&head), "{symptoms}");
-    assert!(r["formattedManualTreat"].as_str().unwrap().contains("restored from backups"), "{r}");
+    assert!(
+        symptoms.contains("comp1") && symptoms.contains(&head),
+        "{symptoms}"
+    );
+    assert!(
+        r["formattedManualTreat"]
+            .as_str()
+            .unwrap()
+            .contains("restored from backups"),
+        "{r}"
+    );
 }
 
 /// The head Version object of a component in the local scope (`cat-component`'s `head`), and its file there.
@@ -199,7 +287,11 @@ fn local_head(h: &Helper, comp: &str) -> (String, std::path::PathBuf) {
     let cat = h.bit(&format!("cat-component {R}/{comp}"));
     let model: Value = serde_json::from_str(&cat[cat.find('{').unwrap()..]).unwrap();
     let head = model["head"].as_str().unwrap().to_string();
-    let file = h.path(".bit").join("objects").join(&head[..2]).join(&head[2..]);
+    let file = h
+        .path(".bit")
+        .join("objects")
+        .join(&head[..2])
+        .join(&head[2..]);
     (head, file)
 }
 
@@ -217,12 +309,19 @@ fn scope_objects_ignore_dependencies_and_flag_workspace_components() {
     b.as_object_mut().unwrap().remove("comp2");
     let text = h.read(".bitmap");
     let header = &text[..text.find('{').unwrap()];
-    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&b).unwrap()));
+    h.write(
+        ".bitmap",
+        &format!("{header}{}", serde_json::to_string_pretty(&b).unwrap()),
+    );
     std::fs::remove_dir_all(h.path("comp2")).unwrap();
     let (dep_head, dep_file) = local_head(&h, "comp2");
     std::fs::remove_file(&dep_file).unwrap();
     let v = h.json("doctor \"validate scope objects\"");
-    assert_eq!(v["examineResult"]["bareResult"]["valid"], json!(true), "{v}");
+    assert_eq!(
+        v["examineResult"]["bareResult"]["valid"],
+        json!(true),
+        "{v}"
+    );
 
     let (head, file) = local_head(&h, "comp1");
     std::fs::remove_file(&file).unwrap();
@@ -230,8 +329,14 @@ fn scope_objects_ignore_dependencies_and_flag_workspace_components() {
     let r = &v["examineResult"];
     assert_eq!(r["bareResult"]["valid"], json!(false), "{v}");
     let symptoms = r["formattedSymptoms"].as_str().unwrap();
-    assert!(symptoms.contains(&format!("{R}/comp1")) && symptoms.contains(&head), "{symptoms}");
-    assert!(!symptoms.contains("comp2") && !symptoms.contains(&dep_head), "{symptoms}");
+    assert!(
+        symptoms.contains(&format!("{R}/comp1")) && symptoms.contains(&head),
+        "{symptoms}"
+    );
+    assert!(
+        !symptoms.contains("comp2") && !symptoms.contains(&dep_head),
+        "{symptoms}"
+    );
 }
 
 /// bit doctor - git exec validation › without configuration changes › should run the correct diagnosis; should pass
@@ -239,7 +344,10 @@ fn scope_objects_ignore_dependencies_and_flag_workspace_components() {
 fn git_exec_passes() {
     let h = Helper::new();
     let v = h.json("doctor \"validate git exec\"");
-    assert_eq!(v["examineResult"]["diagnosisMetaData"]["name"], json!("validate git exec"));
+    assert_eq!(
+        v["examineResult"]["diagnosisMetaData"]["name"],
+        json!("validate git exec")
+    );
     assert_eq!(v["examineResult"]["bareResult"]["valid"], json!(true));
 }
 
@@ -253,6 +361,9 @@ fn git_exec_with_a_wrong_git_path() {
     let v = h.json("doctor \"validate git exec\"");
     let r = &v["examineResult"];
     assert_eq!(r["bareResult"]["valid"], json!(false), "{v}");
-    assert_eq!(r["formattedSymptoms"], json!(format!("git executable not found (path '{dir}')")));
+    assert_eq!(
+        r["formattedSymptoms"],
+        json!(format!("git executable not found (path '{dir}')"))
+    );
     assert_eq!(r["formattedManualTreat"], json!("please ensure that git is installed and/or git_path is configured correctly - 'bit config set git_path <GIT_PATH>'"));
 }

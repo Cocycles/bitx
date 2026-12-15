@@ -159,7 +159,10 @@ fn strip_jsonc(s: &str) -> String {
 fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setCustomNewEnv('mocha-only-test-env', [...])`: returns the env id.
@@ -176,7 +179,10 @@ fn setup_mocha_env(h: &Helper) -> String {
             "tests": ["**/*.spec.*", "**/*.test.*"]
         }
     });
-    h.write(&format!("{ENV}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
+    h.write(
+        &format!("{ENV}/env.jsonc"),
+        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
+    );
     add_ext_to_variant(h, ENV, "teambit.envs/env");
     h.bit(&format!("envs set {ENV} teambit.envs/env"));
     h.bit("link");
@@ -215,7 +221,10 @@ fn passed(out: &str) -> bool {
 fn no_test_file_test_does_not_throw_and_finds_no_tests() {
     let h = mocha_component(None);
     let out = h.bit("test");
-    assert!(!out.contains("passing") && !out.contains("failing"), "{out}");
+    assert!(
+        !out.contains("passing") && !out.contains("failing"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -256,8 +265,16 @@ fn failing_test_in_ci_names_the_test_and_its_assertion() {
     let h = mocha_component(Some(FAILING));
     let r = h.run_with("test", &[("GITHUB_ACTIONS", "true")]);
     assert!(!r.ok, "{}", r.out);
-    let note = r.out.lines().find(|l| l.starts_with("::error file=comp1/comp1.spec.ts")).unwrap_or_else(|| panic!("no annotation at the spec file:\n{}", r.out));
-    assert!(note.contains("title=Test failed · should fail · ") && note.contains("AssertionError: expected true to be false"), "{note}");
+    let note = r
+        .out
+        .lines()
+        .find(|l| l.starts_with("::error file=comp1/comp1.spec.ts"))
+        .unwrap_or_else(|| panic!("no annotation at the spec file:\n{}", r.out));
+    assert!(
+        note.contains("title=Test failed · should fail · ")
+            && note.contains("AssertionError: expected true to be false"),
+        "{note}"
+    );
     assert!(!r.out.contains("its output is in the log"), "{}", r.out);
     assert!(r.out.contains("1 component · 1 failed test"), "{}", r.out);
 }
@@ -269,11 +286,25 @@ fn a_plain_error_and_a_node_assert_failure_keep_their_message_and_line() {
     let h = mocha_component(Some("import assert from 'assert';\ndescribe('test', () => {\n  it('throws', () => {\n    throw new Error('boom');\n  });\n  it('asserts', () => {\n    assert.strictEqual(1, 2);\n  });\n});\n"));
     let r = h.run_with("test", &[("GITHUB_ACTIONS", "true")]);
     assert!(!r.ok, "{}", r.out);
-    let note = |title: &str| r.out.lines().find(|l| l.starts_with("::error file=comp1/comp1.spec.ts,line=") && l.contains(title)).unwrap_or_else(|| panic!("no annotation at a line of the spec for {title}:\n{}", r.out)).to_string();
+    let note = |title: &str| {
+        r.out
+            .lines()
+            .find(|l| l.starts_with("::error file=comp1/comp1.spec.ts,line=") && l.contains(title))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no annotation at a line of the spec for {title}:\n{}",
+                    r.out
+                )
+            })
+            .to_string()
+    };
     let thrown = note("title=Test failed · throws · ");
     assert!(thrown.ends_with("::Error: boom"), "{thrown}");
     let asserted = note("title=Test failed · asserts · ");
-    assert!(asserted.contains("::AssertionError") && asserted.contains("strictly equal"), "{asserted}");
+    assert!(
+        asserted.contains("::AssertionError") && asserted.contains("strictly equal"),
+        "{asserted}"
+    );
     assert!(!r.out.contains("Error: undefined"), "{}", r.out);
     assert!(r.out.contains("1 component · 2 failed tests"), "{}", r.out);
 }

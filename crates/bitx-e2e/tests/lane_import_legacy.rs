@@ -38,7 +38,13 @@ fn len(v: &Value) -> usize {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -79,7 +85,12 @@ fn head_in(lane: &Value, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["id"]["name"] == name || c["id"].as_str().is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}"))))
+        .find(|c| {
+            c["id"]["name"] == name
+                || c["id"]
+                    .as_str()
+                    .is_some_and(|id| id.split('@').next().unwrap().ends_with(&format!("/{name}")))
+        })
         .unwrap_or_else(|| panic!("{name} not on the lane: {lane}"))["head"]
         .as_str()
         .unwrap()
@@ -89,7 +100,9 @@ fn head_in(lane: &Value, name: &str) -> String {
 /// `getHeadOfLane(lane, name)`: the local lane object (`lane show`'s hash, then `cat-object`).
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let show = h.json(&format!("lane show {lane}"));
-    let hash = show["hash"].as_str().unwrap_or_else(|| panic!("lane show {lane}: no hash: {show}"));
+    let hash = show["hash"]
+        .as_str()
+        .unwrap_or_else(|| panic!("lane show {lane}: no hash: {show}"));
     let obj: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap();
     head_in(&obj, name)
 }
@@ -97,7 +110,8 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
 /// `getHeadOfLane(lane, name, remotePath)`: the lane as stored in the remote scope directory.
 fn remote_head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let dir = h.root.join(R);
-    let idx: Value = serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
     let hash = idx["lanes"]
         .as_array()
         .into_iter()
@@ -107,34 +121,58 @@ fn remote_head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_str()
         .unwrap()
         .to_string();
-    let obj: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {}", dir.display()))).unwrap();
+    let obj: Value =
+        serde_json::from_str(&h.bit(&format!("cat-object {hash} --scope {}", dir.display())))
+            .unwrap();
     head_in(&obj, name)
 }
 
 /// `expectCurrentLaneToBe`: `lane list --json`'s currentLane.
 fn current_lane(h: &Helper) -> String {
     let v = h.json("lane list");
-    v["currentLane"].as_str().unwrap_or_else(|| panic!("no currentLane: {v}")).to_string()
+    v["currentLane"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no currentLane: {v}"))
+        .to_string()
 }
 
 fn lane_names(h: &Helper) -> Vec<String> {
     let v = h.json("lane list");
-    v["lanes"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().map(String::from)).collect()
+    v["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["name"].as_str().map(String::from))
+        .collect()
 }
 
 fn ids(h: &Helper) -> Vec<String> {
-    h.json("list").as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    h.json("list")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// The workspace-relative directory of a tracked component (its `.bitmap` rootDir).
 fn root_dir(h: &Helper, key: &str) -> String {
-    h.bitmap()[key]["rootDir"].as_str().unwrap_or_else(|| panic!("{key} has no rootDir: {}", h.bitmap())).to_string()
+    h.bitmap()[key]["rootDir"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{key} has no rootDir: {}", h.bitmap()))
+        .to_string()
 }
 
 /// `populateComponents(1, _, suffix)` over an existing comp1: rewrite its index.js with `suffix`.
 fn rewrite_comp1(h: &Helper, suffix: &str) {
-    let dir = h.bitmap()["comp1"]["rootDir"].as_str().map(String::from).unwrap_or("comp1".into());
-    h.write(&format!("{dir}/index.js"), &format!("module.exports = () => 'comp1{suffix}';"));
+    let dir = h.bitmap()["comp1"]["rootDir"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or("comp1".into());
+    h.write(
+        &format!("{dir}/index.js"),
+        &format!("module.exports = () => 'comp1{suffix}';"),
+    );
 }
 
 /// `expectStatusToBeClean`: every status section empty, except `componentsWithIssues`.
@@ -199,7 +237,13 @@ fn updates_from_remote_lane() -> Updates {
     let remote_before_second_export = snapshot_remote(&h, "before-second-export");
     h.bit("export");
     let remote_after_second_export = snapshot_remote(&h, "after-second-export");
-    Updates { h, after_first_export, before_second_export, remote_before_second_export, remote_after_second_export }
+    Updates {
+        h,
+        after_first_export,
+        before_second_export,
+        remote_before_second_export,
+        remote_after_second_export,
+    }
 }
 
 /// update components from remote lane › running "bit import" when the local is behind › bit import should not only
@@ -212,7 +256,10 @@ fn import_when_the_local_lane_is_behind() {
     restore(h, &u.after_first_export);
     h.bit("import");
     settle();
-    assert_eq!(head_of_lane(h, "dev", "comp1"), remote_head_of_lane(h, "dev", "comp1"));
+    assert_eq!(
+        head_of_lane(h, "dev", "comp1"),
+        remote_head_of_lane(h, "dev", "comp1")
+    );
     let s = h.status();
     assert_eq!(len(&s["outdatedComponents"]), 1, "{s}");
     h.bit("checkout head --all -x");
@@ -229,7 +276,10 @@ fn import_when_the_remote_lane_is_behind() {
     restore_remote(h, &u.remote_before_second_export);
     h.bit("import");
     settle();
-    assert_ne!(head_of_lane(h, "dev", "comp1"), remote_head_of_lane(h, "dev", "comp1"));
+    assert_ne!(
+        head_of_lane(h, "dev", "comp1"),
+        remote_head_of_lane(h, "dev", "comp1")
+    );
     let s = h.status();
     assert_eq!(len(&s["stagedComponents"]), 1, "{s}");
 }
@@ -255,7 +305,10 @@ fn import_when_the_local_and_remote_lanes_diverged() {
     assert_eq!(len(&s["mergePendingComponents"]), 1, "{s}");
     h.bit("merge --manual");
     let file = h.read(&format!("{}/index.js", root_dir(h, "comp1")));
-    assert!(file.contains("<<<<<<<") && file.contains(">>>>>>>"), "conflict markers expected: {file}");
+    assert!(
+        file.contains("<<<<<<<") && file.contains(">>>>>>>"),
+        "conflict markers expected: {file}"
+    );
     let s = h.status();
     assert_eq!(len(&s["mergePendingComponents"]), 0, "{s}");
 }
@@ -330,7 +383,12 @@ fn import_a_snap_of_another_lane_directly_is_blocked() {
     h.bit("export");
     let head_on_lane_a = head_of_lane(&h, "lane-a", "comp1");
     h.fails(&format!("import {R}/comp1@{head_on_lane_b}"));
-    assert_eq!(h.bitmap()["comp1"]["version"], head_on_lane_a.as_str(), "{}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["comp1"]["version"],
+        head_on_lane_a.as_str(),
+        "{}",
+        h.bitmap()
+    );
     assert_eq!(current_lane(&h), "lane-a");
 }
 
@@ -377,7 +435,12 @@ fn current_lane_has_the_component() -> OtherLaneSnap {
     h.bit("snap --unmodified");
     let head_on_lane_a = head_of_lane(&h, "lane-a", "comp1");
     assert_ne!(head_on_lane_a, head_on_lane_b);
-    OtherLaneSnap { _h: h, b, head_on_lane_a, head_on_lane_b }
+    OtherLaneSnap {
+        _h: h,
+        b,
+        head_on_lane_a,
+        head_on_lane_b,
+    }
 }
 
 /// import from one lane to another directly when current lane does have the component › should not bring that snap
@@ -389,7 +452,10 @@ fn import_a_snap_of_another_lane_when_the_current_lane_has_the_component_reports
     let b = &x.b;
     let r = b.run(&format!("import {R}/comp1@{} --override", x.head_on_lane_a));
     assert!(r.ok, "{}", r.out);
-    assert!(!b.run(&format!("cat-object {}", x.head_on_lane_a)).ok, "the lane-a snap must not be brought");
+    assert!(
+        !b.run(&format!("cat-object {}", x.head_on_lane_a)).ok,
+        "the lane-a snap must not be brought"
+    );
 }
 
 /// import from one lane to another directly when current lane does have the component › should not not change
@@ -399,8 +465,16 @@ fn import_a_snap_of_another_lane_when_the_current_lane_has_the_component_keeps_b
     let x = current_lane_has_the_component();
     let b = &x.b;
     let _ = b.run(&format!("import {R}/comp1@{} --override", x.head_on_lane_a));
-    assert!(!b.run(&format!("cat-object {}", x.head_on_lane_a)).ok, "the lane-a snap must not be brought");
-    assert_eq!(b.bitmap()["comp1"]["version"], x.head_on_lane_b.as_str(), "{}", b.bitmap());
+    assert!(
+        !b.run(&format!("cat-object {}", x.head_on_lane_a)).ok,
+        "the lane-a snap must not be brought"
+    );
+    assert_eq!(
+        b.bitmap()["comp1"]["version"],
+        x.head_on_lane_b.as_str(),
+        "{}",
+        b.bitmap()
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -456,17 +530,29 @@ fn status_with_a_new_component_named_like_a_fetched_lane_component() {
 #[test]
 fn lane_import_with_a_plus_peer_version_in_the_env() {
     let h = Helper::with_remote(R);
-    h.write("comp1/index.js", "module.exports = function() { return \"comp1\"; };");
+    h.write(
+        "comp1/index.js",
+        "module.exports = function() { return \"comp1\"; };",
+    );
     h.bit("add comp1");
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     h.bit("env set empty-env teambit.envs/env");
     h.write(
         "empty-env/env.jsonc",
         &format!("{{\n  \"policy\": {{\n    \"peers\": [\n      {{\n        \"name\": \"@{R}/comp1\",\n        \"version\": \"+\",\n        \"supportedRange\": \"^0.0.1\"\n      }}\n    ]\n  }}\n}}\n"),
     );
-    h.write("comp2/index.js", "module.exports = function() { return \"comp2\"; };");
+    h.write(
+        "comp2/index.js",
+        "module.exports = function() { return \"comp2\"; };",
+    );
     h.bit("add comp2");
     h.bit("env set comp2 empty-env");
     h.bit("lane create dev");
@@ -474,7 +560,10 @@ fn lane_import_with_a_plus_peer_version_in_the_env() {
     h.bit("export");
     let b = h.another_workspace("ws2", R);
     let out = sw(&b, &format!("lane import {R}/dev --pattern {R}/comp2"));
-    assert!(!out.contains("isn't supported by any available resolver"), "{out}");
+    assert!(
+        !out.contains("isn't supported by any available resolver"),
+        "{out}"
+    );
     assert!(!out.contains("@+"), "{out}");
     assert!(b.bitmap()["comp2"].is_object(), "{}", b.bitmap());
 }
@@ -498,13 +587,22 @@ fn new_components_on_the_lane() -> NewOnLane {
     let b = h.another_workspace("ws2", R);
     sw(&b, &format!("lane import {R}/dev -x"));
     let second_workspace = snapshot(&b, "second");
-    h.write("comp1/index.js", &format!("const comp2 = require('@{R}/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();"));
+    h.write(
+        "comp1/index.js",
+        &format!(
+            "const comp2 = require('@{R}/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();"
+        ),
+    );
     h.write("comp2/index.js", "module.exports = () => 'comp2';");
     h.bit("add comp2");
     h.bit("link");
     h.bit("snap");
     h.bit("export");
-    NewOnLane { h, b, second_workspace }
+    NewOnLane {
+        h,
+        b,
+        second_workspace,
+    }
 }
 
 /// getting new components from the lane › bit checkout with --workspace-only flag should not add the component …;
@@ -568,7 +666,10 @@ fn lane_import_from_another_lane_does_not_switch() {
     let h = remote_lane_a();
     let b = h.another_workspace("ws2", R);
     b.bit("lane create lane-b");
-    b.write("comp-on-b/index.js", "module.exports = () => 'comp-on-b initial';");
+    b.write(
+        "comp-on-b/index.js",
+        "module.exports = () => 'comp-on-b initial';",
+    );
     b.bit("add comp-on-b");
     b.bit("snap");
     let local_edit = "// uncommitted local edit on lane-b";
@@ -576,8 +677,16 @@ fn lane_import_from_another_lane_does_not_switch() {
     sw(&b, &format!("lane import {R}/lane-a -x"));
     assert_eq!(current_lane(&b), "lane-b");
     assert_eq!(b.read("comp-on-b/index.js"), local_edit);
-    assert!(ids(&b).iter().any(|id| id.contains("comp-on-b")), "{:?}", ids(&b));
-    assert!(lane_names(&b).contains(&"lane-a".to_string()), "{:?}", lane_names(&b));
+    assert!(
+        ids(&b).iter().any(|id| id.contains("comp-on-b")),
+        "{:?}",
+        ids(&b)
+    );
+    assert!(
+        lane_names(&b).contains(&"lane-a".to_string()),
+        "{:?}",
+        lane_names(&b)
+    );
 }
 
 /// "bit lane import" current-lane behavior › when on the same lane being imported › running "bit lane import" for the

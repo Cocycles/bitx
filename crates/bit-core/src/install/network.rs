@@ -49,13 +49,26 @@ fn usable(v: &str) -> bool {
 }
 
 fn json_str(v: &Value) -> Option<String> {
-    v.as_str().map(str::trim).filter(|s| usable(s)).map(String::from)
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| usable(s))
+        .map(String::from)
 }
 
 fn json_list(v: &Value) -> Vec<String> {
     match v {
-        Value::String(s) => s.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
-        Value::Array(a) => a.iter().filter_map(|e| e.as_str()).flat_map(|s| s.split(',')).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|e| e.as_str())
+            .flat_map(|s| s.split(','))
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -84,12 +97,35 @@ fn parse_count(v: &Value) -> Option<usize> {
 impl Network {
     /// The settings from npm's configuration, the environment, workspace.jsonc's dependency-resolver config (`dr`)
     /// and Bit's global config (`bit`).
-    pub fn resolve(npm: &NpmConfig, sys: &Inputs, dr: &Value, bit: &dyn Fn(&str) -> Option<String>) -> Self {
+    pub fn resolve(
+        npm: &NpmConfig,
+        sys: &Inputs,
+        dr: &Value,
+        bit: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         let mut n = Network::default();
         const WS: &str = "workspace.jsonc (teambit.dependencies/dependency-resolver)";
-        let npm_str = |keys: &[&str]| keys.iter().find_map(|k| npm.get_with_source(k).filter(|(v, _)| usable(v)).map(|(v, s)| (v.trim().to_string(), format!("{s} ({k})"))));
-        let bit_str = |keys: &[&str]| keys.iter().find_map(|k| bit(k).filter(|v| usable(v)).map(|v| (v.trim().to_string(), format!("Bit config {k}"))));
-        let env = |names: &[&str]| names.iter().find_map(|name| sys.var_any_case(name).filter(|(_, v)| usable(v)).map(|(k, v)| (v.trim().to_string(), format!("environment {k}"))));
+        let npm_str = |keys: &[&str]| {
+            keys.iter().find_map(|k| {
+                npm.get_with_source(k)
+                    .filter(|(v, _)| usable(v))
+                    .map(|(v, s)| (v.trim().to_string(), format!("{s} ({k})")))
+            })
+        };
+        let bit_str = |keys: &[&str]| {
+            keys.iter().find_map(|k| {
+                bit(k)
+                    .filter(|v| usable(v))
+                    .map(|v| (v.trim().to_string(), format!("Bit config {k}")))
+            })
+        };
+        let env = |names: &[&str]| {
+            names.iter().find_map(|name| {
+                sys.var_any_case(name)
+                    .filter(|(_, v)| usable(v))
+                    .map(|(k, v)| (v.trim().to_string(), format!("environment {k}")))
+            })
+        };
 
         let npm_proxy = npm_str(&["https-proxy", "proxy", "http-proxy"]);
         n.https_proxy = [json_str(&dr["httpsProxy"]), json_str(&dr["proxy"])]
@@ -110,25 +146,66 @@ impl Network {
             .or_else(|| bit_str(&["proxy", "https_proxy"]));
 
         let npm_no_proxy = ["noproxy", "no-proxy"].iter().find_map(|k| {
-            let list: Vec<String> = npm.get_list(k).iter().flat_map(|v| v.split(',')).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
-            (!list.is_empty()).then(|| (list, npm.get_with_source(k).map(|(_, s)| format!("{s} ({k})")).unwrap_or_default()))
+            let list: Vec<String> = npm
+                .get_list(k)
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            (!list.is_empty()).then(|| {
+                (
+                    list,
+                    npm.get_with_source(k)
+                        .map(|(_, s)| format!("{s} ({k})"))
+                        .unwrap_or_default(),
+                )
+            })
         });
         let ws_no_proxy = json_list(&dr["noProxy"]);
         n.no_proxy = (!ws_no_proxy.is_empty())
             .then(|| (ws_no_proxy, WS.to_string()))
             .or(npm_no_proxy)
             .or_else(|| env(&["no_proxy"]).map(|(v, s)| (json_list(&Value::String(v)), s)))
-            .or_else(|| bit_str(&["proxy.no_proxy"]).map(|(v, s)| (json_list(&Value::String(v)), s)));
+            .or_else(|| {
+                bit_str(&["proxy.no_proxy"]).map(|(v, s)| (json_list(&Value::String(v)), s))
+            });
 
         n.strict_ssl = parse_bool(&dr["strictSsl"])
             .map(|b| (b, WS.to_string()))
-            .or_else(|| npm.get_with_source("strict-ssl").and_then(|(v, s)| parse_bool(&Value::String(v.into())).map(|b| (b, format!("{s} (strict-ssl)")))))
-            .or_else(|| ["network.strict-ssl", "network.strict_ssl", "proxy.strict_ssl"].iter().find_map(|k| bit(k).and_then(|v| parse_bool(&Value::String(v))).map(|b| (b, format!("Bit config {k}")))));
+            .or_else(|| {
+                npm.get_with_source("strict-ssl").and_then(|(v, s)| {
+                    parse_bool(&Value::String(v.into())).map(|b| (b, format!("{s} (strict-ssl)")))
+                })
+            })
+            .or_else(|| {
+                [
+                    "network.strict-ssl",
+                    "network.strict_ssl",
+                    "proxy.strict_ssl",
+                ]
+                .iter()
+                .find_map(|k| {
+                    bit(k)
+                        .and_then(|v| parse_bool(&Value::String(v)))
+                        .map(|b| (b, format!("Bit config {k}")))
+                })
+            });
 
         n.concurrency = parse_count(&dr["networkConcurrency"])
             .map(|c| (c, WS.to_string()))
-            .or_else(|| npm.get_with_source("network-concurrency").and_then(|(v, s)| parse_count(&Value::String(v.into())).map(|c| (c, format!("{s} (network-concurrency)")))))
-            .or_else(|| bit("network.concurrency").and_then(|v| parse_count(&Value::String(v))).map(|c| (c, "Bit config network.concurrency".to_string())));
+            .or_else(|| {
+                npm.get_with_source("network-concurrency")
+                    .and_then(|(v, s)| {
+                        parse_count(&Value::String(v.into()))
+                            .map(|c| (c, format!("{s} (network-concurrency)")))
+                    })
+            })
+            .or_else(|| {
+                bit("network.concurrency")
+                    .and_then(|v| parse_count(&Value::String(v)))
+                    .map(|c| (c, "Bit config network.concurrency".to_string()))
+            });
 
         // extra CA certificates: every source's, added to the OS's trust store
         let mut add_pem = |pem: String, source: String| {
@@ -141,7 +218,10 @@ impl Network {
             add_pem(v, format!("{WS} ca"));
         }
         for v in npm.get_list("ca").into_iter().filter(|v| usable(v)) {
-            let s = npm.get_with_source("ca").map(|(_, s)| format!("{s} (ca)")).unwrap_or_default();
+            let s = npm
+                .get_with_source("ca")
+                .map(|(_, s)| format!("{s} (ca)"))
+                .unwrap_or_default();
             add_pem(v, s);
         }
         for k in ["network.ca", "proxy.ca"] {
@@ -162,30 +242,48 @@ impl Network {
             }
         }
         if let Some(f) = sys.var("NODE_EXTRA_CA_CERTS") {
-            files.push((sys_path(sys, f), "environment NODE_EXTRA_CA_CERTS".to_string()));
+            files.push((
+                sys_path(sys, f),
+                "environment NODE_EXTRA_CA_CERTS".to_string(),
+            ));
         }
         for (path, source) in files {
             match std::fs::read(&path) {
                 Ok(bytes) => n.ca.push((bytes, format!("{source}: {}", path.display()))),
-                Err(e) => n.warnings.push(format!("the CA file {} ({source}) can't be read: {e}", path.display())),
+                Err(e) => n.warnings.push(format!(
+                    "the CA file {} ({source}) can't be read: {e}",
+                    path.display()
+                )),
             }
         }
         n
     }
 
     pub fn tarball_concurrency(&self) -> usize {
-        self.concurrency.as_ref().map_or(DEFAULT_TARBALL_CONCURRENCY, |(c, _)| *c)
+        self.concurrency
+            .as_ref()
+            .map_or(DEFAULT_TARBALL_CONCURRENCY, |(c, _)| *c)
     }
 
     pub fn metadata_concurrency(&self) -> usize {
-        self.concurrency.as_ref().map_or(DEFAULT_METADATA_CONCURRENCY, |(c, _)| *c)
+        self.concurrency
+            .as_ref()
+            .map_or(DEFAULT_METADATA_CONCURRENCY, |(c, _)| *c)
     }
 
     /// The proxy a request to `url` goes through, if any.
     pub fn proxy_for(&self, url: &str) -> Option<&Sourced<String>> {
         let (scheme, host, _) = split_url(url)?;
-        let proxy = if scheme.eq_ignore_ascii_case("https") { self.https_proxy.as_ref() } else { self.http_proxy.as_ref() }?;
-        if self.no_proxy.as_ref().is_some_and(|(list, _)| no_proxy_matches(list, &host)) {
+        let proxy = if scheme.eq_ignore_ascii_case("https") {
+            self.https_proxy.as_ref()
+        } else {
+            self.http_proxy.as_ref()
+        }?;
+        if self
+            .no_proxy
+            .as_ref()
+            .is_some_and(|(list, _)| no_proxy_matches(list, &host))
+        {
             return None;
         }
         Some(proxy)
@@ -219,7 +317,13 @@ impl Network {
 }
 
 fn sys_path(sys: &Inputs, v: &str) -> std::path::PathBuf {
-    let home_rel = v.strip_prefix("~/").or_else(|| if sys.windows { v.strip_prefix("~\\") } else { None });
+    let home_rel = v.strip_prefix("~/").or_else(|| {
+        if sys.windows {
+            v.strip_prefix("~\\")
+        } else {
+            None
+        }
+    });
     match home_rel {
         Some(rest) => sys.home.join(rest),
         None if std::path::Path::new(v).is_absolute() => v.into(),
@@ -231,7 +335,12 @@ fn sys_path(sys: &Inputs, v: &str) -> std::path::PathBuf {
 fn json_list_raw(v: &Value) -> Vec<String> {
     match v {
         Value::String(s) if usable(s) => vec![s.clone()],
-        Value::Array(a) => a.iter().filter_map(|e| e.as_str()).filter(|s| usable(s)).map(String::from).collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|e| e.as_str())
+            .filter(|s| usable(s))
+            .map(String::from)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -239,7 +348,10 @@ fn json_list_raw(v: &Value) -> Vec<String> {
 /// npm's `isNoProxy`: an entry matches a host whose trailing labels are the entry's (`example.com` and
 /// `.example.com` match `example.com` and `a.example.com`); `*` matches every host (and a leading `*.` is a dot).
 pub fn no_proxy_matches(list: &[String], host: &str) -> bool {
-    let hostname = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    let hostname = host
+        .rsplit_once(':')
+        .filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit()))
+        .map_or(host, |(h, _)| h);
     let host_labels: Vec<&str> = hostname.split('.').rev().collect();
     list.iter().any(|entry| {
         let entry = entry.trim().to_ascii_lowercase();
@@ -248,7 +360,11 @@ pub fn no_proxy_matches(list: &[String], host: &str) -> bool {
         }
         let entry = entry.trim_start_matches('*');
         let labels: Vec<&str> = entry.split('.').filter(|l| !l.is_empty()).rev().collect();
-        !labels.is_empty() && labels.iter().enumerate().all(|(i, l)| host_labels.get(i) == Some(l))
+        !labels.is_empty()
+            && labels
+                .iter()
+                .enumerate()
+                .all(|(i, l)| host_labels.get(i) == Some(l))
     })
 }
 
@@ -262,8 +378,14 @@ pub struct Agents {
 
 impl Agents {
     pub fn for_url(&self, url: &str) -> &ureq::Agent {
-        let https = url.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("https:"));
-        let proxied = if https { self.https.as_ref() } else { self.http.as_ref() };
+        let https = url
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https:"));
+        let proxied = if https {
+            self.https.as_ref()
+        } else {
+            self.http.as_ref()
+        };
         match proxied {
             Some(a) if self.settings.proxy_for(url).is_some() => a,
             _ => &self.direct,
@@ -279,7 +401,9 @@ pub struct NetworkState {
 
 impl NetworkState {
     pub fn agents(&self) -> Arc<Agents> {
-        self.agents.get_or_init(|| Arc::new(build_agents(&self.settings))).clone()
+        self.agents
+            .get_or_init(|| Arc::new(build_agents(&self.settings)))
+            .clone()
     }
 }
 
@@ -291,7 +415,10 @@ pub fn install(settings: Network) -> Arc<NetworkState> {
     if let Some(c) = cur.as_ref().filter(|c| c.settings == settings) {
         return c.clone();
     }
-    let state = Arc::new(NetworkState { settings, agents: OnceLock::new() });
+    let state = Arc::new(NetworkState {
+        settings,
+        agents: OnceLock::new(),
+    });
     *cur = Some(state.clone());
     state
 }
@@ -299,7 +426,13 @@ pub fn install(settings: Network) -> Arc<NetworkState> {
 /// The settings the registry clients use: the last [`install`]ed (by `Registries::load`), else none.
 pub fn current() -> Arc<NetworkState> {
     let mut cur = CURRENT.lock().unwrap();
-    cur.get_or_insert_with(|| Arc::new(NetworkState { settings: Network::default(), agents: OnceLock::new() })).clone()
+    cur.get_or_insert_with(|| {
+        Arc::new(NetworkState {
+            settings: Network::default(),
+            agents: OnceLock::new(),
+        })
+    })
+    .clone()
 }
 
 pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
@@ -311,7 +444,13 @@ pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
 /// How long a registry may take to start answering a request (`BITX_REGISTRY_RESPONSE_TIMEOUT`, seconds; 60): a slow
 /// proxy can be given longer, and a test a registry that never answers without waiting a minute per request.
 fn response_timeout() -> Duration {
-    Duration::from_secs(std::env::var("BITX_REGISTRY_RESPONSE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(60))
+    Duration::from_secs(
+        std::env::var("BITX_REGISTRY_RESPONSE_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &u64| *n > 0)
+            .unwrap_or(60),
+    )
 }
 
 fn build_agents(n: &Network) -> Agents {
@@ -351,7 +490,10 @@ mod tests {
 
     fn sys(env: &[(&str, &str)]) -> Inputs {
         Inputs {
-            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             home: "/nonexistent-home".into(),
             cwd: "/nonexistent-cwd".into(),
             node: None,
@@ -370,23 +512,61 @@ mod tests {
     fn proxies_in_precedence() {
         let none = |_: &str| None;
         // the environment as npm reads it: https_proxy for https URLs, any case
-        let env = [("HTTPS_PROXY", "http://env-https:1"), ("http_proxy", "http://env-http:2")];
+        let env = [
+            ("HTTPS_PROXY", "http://env-https:1"),
+            ("http_proxy", "http://env-http:2"),
+        ];
         let n = Network::resolve(&npm(&[]), &sys(&env), &Value::Null, &none);
-        assert_eq!(n.proxy_for("https://registry.example/x").unwrap().0, "http://env-https:1");
-        assert_eq!(n.proxy_for("http://registry.example/x").unwrap().0, "http://env-https:1");
-        let n = Network::resolve(&npm(&[]), &sys(&[("http_proxy", "http://env-http:2")]), &Value::Null, &none);
-        assert!(n.proxy_for("https://registry.example/x").is_none(), "npm doesn't take http_proxy for https");
-        assert_eq!(n.proxy_for("http://registry.example/x").unwrap().0, "http://env-http:2");
+        assert_eq!(
+            n.proxy_for("https://registry.example/x").unwrap().0,
+            "http://env-https:1"
+        );
+        assert_eq!(
+            n.proxy_for("http://registry.example/x").unwrap().0,
+            "http://env-https:1"
+        );
+        let n = Network::resolve(
+            &npm(&[]),
+            &sys(&[("http_proxy", "http://env-http:2")]),
+            &Value::Null,
+            &none,
+        );
+        assert!(
+            n.proxy_for("https://registry.example/x").is_none(),
+            "npm doesn't take http_proxy for https"
+        );
+        assert_eq!(
+            n.proxy_for("http://registry.example/x").unwrap().0,
+            "http://env-http:2"
+        );
         // npm's config over the environment, workspace.jsonc over both, Bit's config last
-        let n = Network::resolve(&npm(&[("npm_config_proxy", "http://npm-proxy:3")]), &sys(&env), &Value::Null, &none);
-        assert_eq!(n.proxy_for("https://r.example/").unwrap().0, "http://npm-proxy:3");
-        let n = Network::resolve(&npm(&[("npm_config_proxy", "http://npm-proxy:3")]), &sys(&env), &json!({ "httpsProxy": "http://ws:4" }), &none);
+        let n = Network::resolve(
+            &npm(&[("npm_config_proxy", "http://npm-proxy:3")]),
+            &sys(&env),
+            &Value::Null,
+            &none,
+        );
+        assert_eq!(
+            n.proxy_for("https://r.example/").unwrap().0,
+            "http://npm-proxy:3"
+        );
+        let n = Network::resolve(
+            &npm(&[("npm_config_proxy", "http://npm-proxy:3")]),
+            &sys(&env),
+            &json!({ "httpsProxy": "http://ws:4" }),
+            &none,
+        );
         assert_eq!(n.proxy_for("https://r.example/").unwrap().0, "http://ws:4");
         let bit = |k: &str| (k == "proxy").then(|| "http://bit:5".to_string());
         let n = Network::resolve(&npm(&[]), &sys(&[]), &Value::Null, &bit);
         assert_eq!(n.proxy_for("https://r.example/").unwrap().0, "http://bit:5");
         // no proxy
-        let n = Network::resolve(&npm(&[("npm_config_noproxy", "internal.example,.corp")]), &sys(&env), &Value::Null, &none);
+        let n = Network::resolve(
+            &npm(&[("npm_config_noproxy", "internal.example,.corp")]),
+            &sys(&env),
+            &Value::Null,
+            &none,
+        );
         assert!(n.proxy_for("https://art.internal.example/x").is_none());
         assert!(n.proxy_for("https://corp/x").is_none());
         assert!(n.proxy_for("https://registry.npmjs.org/x").is_some());
@@ -395,16 +575,37 @@ mod tests {
     #[test]
     fn tls_and_concurrency() {
         let none = |_: &str| None;
-        let n = Network::resolve(&npm(&[("npm_config_strict_ssl", "false"), ("npm_config_network_concurrency", "4")]), &sys(&[]), &Value::Null, &none);
+        let n = Network::resolve(
+            &npm(&[
+                ("npm_config_strict_ssl", "false"),
+                ("npm_config_network_concurrency", "4"),
+            ]),
+            &sys(&[]),
+            &Value::Null,
+            &none,
+        );
         assert_eq!(n.strict_ssl.as_ref().unwrap().0, false);
         assert_eq!(n.tarball_concurrency(), 4);
         assert_eq!(n.metadata_concurrency(), 4);
-        let n = Network::resolve(&npm(&[]), &sys(&[]), &json!({ "networkConcurrency": 2, "strictSsl": "true" }), &none);
+        let n = Network::resolve(
+            &npm(&[]),
+            &sys(&[]),
+            &json!({ "networkConcurrency": 2, "strictSsl": "true" }),
+            &none,
+        );
         assert_eq!(n.tarball_concurrency(), 2);
         assert_eq!(n.strict_ssl.as_ref().unwrap().0, true);
         let n = Network::resolve(&npm(&[]), &sys(&[]), &Value::Null, &none);
-        assert_eq!((n.tarball_concurrency(), n.metadata_concurrency()), (DEFAULT_TARBALL_CONCURRENCY, DEFAULT_METADATA_CONCURRENCY));
-        let n = Network::resolve(&npm(&[]), &sys(&[("NODE_EXTRA_CA_CERTS", "/nonexistent/ca.pem")]), &Value::Null, &none);
+        assert_eq!(
+            (n.tarball_concurrency(), n.metadata_concurrency()),
+            (DEFAULT_TARBALL_CONCURRENCY, DEFAULT_METADATA_CONCURRENCY)
+        );
+        let n = Network::resolve(
+            &npm(&[]),
+            &sys(&[("NODE_EXTRA_CA_CERTS", "/nonexistent/ca.pem")]),
+            &Value::Null,
+            &none,
+        );
         assert!(n.ca.is_empty() && n.warnings.len() == 1, "{:?}", n.warnings);
     }
 
@@ -414,7 +615,10 @@ mod tests {
         assert!(no_proxy_matches(&l("example.com"), "a.example.com"));
         assert!(no_proxy_matches(&l(".example.com"), "example.com"));
         assert!(no_proxy_matches(&l("*.example.com"), "a.example.com"));
-        assert!(no_proxy_matches(&l("localhost,127.0.0.1"), "127.0.0.1:4873"));
+        assert!(no_proxy_matches(
+            &l("localhost,127.0.0.1"),
+            "127.0.0.1:4873"
+        ));
         assert!(!no_proxy_matches(&l("example.com"), "badexample.com"));
         assert!(no_proxy_matches(&l("*"), "anything"));
     }

@@ -104,8 +104,20 @@ impl SyncConfig {
         };
         let cfg = SyncConfig {
             branch_prefix: s("branchPrefix").unwrap_or_default(),
-            branches: raw["branches"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
-            lanes: raw["lanes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["*".into()]),
+            branches: raw["branches"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect(),
+            lanes: raw["lanes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["*".into()]),
             main_sync_branch: s("mainSyncBranch").unwrap_or_else(|| "bit-sync/main".into()),
             main_sync,
             on_conflict,
@@ -128,7 +140,10 @@ impl SyncConfig {
             return Ok(b.clone());
         }
         let derived = format!("{}{lane}", self.branch_prefix);
-        assert_valid_branch(&derived, &format!("the branch for lane \"{lane}\" (sync.branchPrefix + lane name)"))?;
+        assert_valid_branch(
+            &derived,
+            &format!("the branch for lane \"{lane}\" (sync.branchPrefix + lane name)"),
+        )?;
         Ok(derived)
     }
 
@@ -151,7 +166,9 @@ impl SyncConfig {
         if self.branches.iter().any(|(l, _)| *l == lane) {
             return Some(lane);
         }
-        validate_branch_name(&format!("{}{lane}", self.branch_prefix)).is_none().then_some(lane)
+        validate_branch_name(&format!("{}{lane}", self.branch_prefix))
+            .is_none()
+            .then_some(lane)
     }
 
     pub fn should_sync_lane(&self, lane: &str) -> bool {
@@ -160,7 +177,11 @@ impl SyncConfig {
 }
 
 pub fn is_valid_lane_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 800 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "$-_!".contains(c))
+    !name.is_empty()
+        && name.len() <= 800
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "$-_!".contains(c))
 }
 
 /// `*` matches anything (legacy globToRegExp).
@@ -172,12 +193,16 @@ fn glob_match(pattern: &str, s: &str) -> bool {
     let mut rest = s;
     for (i, part) in parts.iter().enumerate() {
         if i == 0 {
-            let Some(r) = rest.strip_prefix(part) else { return false };
+            let Some(r) = rest.strip_prefix(part) else {
+                return false;
+            };
             rest = r;
         } else if i == parts.len() - 1 {
             return rest.ends_with(part);
         } else {
-            let Some(pos) = rest.find(part) else { return false };
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
             rest = &rest[pos + part.len()..];
         }
     }
@@ -227,8 +252,14 @@ mod tests {
         assert!(validate_branch_name("refs/heads/main").is_some());
         assert!(validate_branch_name("feature/x").is_none());
         assert!(SyncConfig::resolve(&json!({ "mainSync": "nope" })).is_err());
-        assert_eq!(parse_lane_target("dev", "s").unwrap(), ("s".into(), "dev".into()));
-        assert_eq!(parse_lane_target("o.s/dev", "s").unwrap(), ("o.s".into(), "dev".into()));
+        assert_eq!(
+            parse_lane_target("dev", "s").unwrap(),
+            ("s".into(), "dev".into())
+        );
+        assert_eq!(
+            parse_lane_target("o.s/dev", "s").unwrap(),
+            ("o.s".into(), "dev".into())
+        );
         assert!(parse_lane_target("a/b/c", "s").is_err());
     }
 }

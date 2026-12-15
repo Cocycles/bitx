@@ -36,15 +36,32 @@ struct Watcher {
 impl Watcher {
     fn start(h: &Helper, envs: &[(&str, &str)]) -> Watcher {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let log = h.root.join(format!("watch-{}.log", h.ws.file_name().unwrap().to_string_lossy()));
+        let log = h.root.join(format!(
+            "watch-{}.log",
+            h.ws.file_name().unwrap().to_string_lossy()
+        ));
         let f = fs::File::create(&log).unwrap();
         let mut c = Command::new(bin());
-        c.current_dir(&h.ws).arg("watch").env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").stdout(Stdio::from(f.try_clone().unwrap())).stderr(Stdio::from(f));
+        c.current_dir(&h.ws)
+            .arg("watch")
+            .env("HOME", h.root.join("home"))
+            .env("USERPROFILE", h.root.join("home"))
+            .env(
+                "LOCALAPPDATA",
+                h.root.join("home").join("AppData").join("Local"),
+            )
+            .env("CI", "1")
+            .stdout(Stdio::from(f.try_clone().unwrap()))
+            .stderr(Stdio::from(f));
         for (k, v) in envs {
             c.env(k, v);
         }
         let child = c.spawn().unwrap();
-        let w = Watcher { child, log, _serial: serial };
+        let w = Watcher {
+            child,
+            log,
+            _serial: serial,
+        };
         // up: its first line printed (the initial compile done).
         let start = Instant::now();
         while w.output().trim().is_empty() && start.elapsed() < Duration::from_secs(30) {
@@ -52,7 +69,8 @@ impl Watcher {
         }
         // settled: the startup's own late events (a "recompiled · 0 files" pass) are over, the log unchanged for 3s.
         let (mut last, mut since) = (w.output(), Instant::now());
-        while since.elapsed() < Duration::from_secs(3) && start.elapsed() < Duration::from_secs(45) {
+        while since.elapsed() < Duration::from_secs(3) && start.elapsed() < Duration::from_secs(45)
+        {
             std::thread::sleep(Duration::from_millis(200));
             let now = w.output();
             if now != last {
@@ -79,7 +97,10 @@ impl Drop for Watcher {
 fn wait_for(h: &Helper, relative: &str, needle: &str) -> bool {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
-        if fs::read_to_string(h.path(relative)).map(|s| s.contains(needle)).unwrap_or(false) {
+        if fs::read_to_string(h.path(relative))
+            .map(|s| s.contains(needle))
+            .unwrap_or(false)
+        {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -94,14 +115,21 @@ fn dist(name: &str, file: &str) -> String {
 /// `populateComponentsTS(3)`: comp1 imports comp2 imports comp3, by package name; linked and compiled.
 fn populate_ts(h: &Helper) {
     for i in 1..=3 {
-        let body = if i == 3 { "export default () => 'comp3';".to_string() } else { format!("import comp{n} from '@{R}/comp{n}';\nexport default () => 'comp{i} and ' + comp{n}();", n = i + 1) };
+        let body = if i == 3 {
+            "export default () => 'comp3';".to_string()
+        } else {
+            format!("import comp{n} from '@{R}/comp{n}';\nexport default () => 'comp{i} and ' + comp{n}();", n = i + 1)
+        };
         h.write(&format!("comp{i}/index.ts"), &body);
     }
     for i in (1..=3).rev() {
         h.bit(&format!("add comp{i}"));
     }
     h.bit("link");
-    h.write("app.js", &format!("const comp1 = require('@{R}/comp1').default;\nconsole.log(comp1())"));
+    h.write(
+        "app.js",
+        &format!("const comp1 = require('@{R}/comp1').default;\nconsole.log(comp1())"),
+    );
     h.bit("compile");
 }
 
@@ -116,7 +144,10 @@ fn watching() -> (Helper, Watcher) {
 
 fn change_a_file(h: &Helper) {
     h.write("comp1/index.ts", "console.log(\"hello\")");
-    assert!(wait_for(h, &dist("comp1", "index.js"), "hello"), "comp1 not rebuilt");
+    assert!(
+        wait_for(h, &dist("comp1", "index.js"), "hello"),
+        "comp1 not rebuilt"
+    );
 }
 
 fn add_a_file(h: &Helper) {
@@ -151,8 +182,19 @@ fn a_new_file_in_a_component_is_one_of_its_files() {
     add_a_file(&h);
     std::thread::sleep(Duration::from_secs(2));
     let show = h.json("show comp1");
-    let files = show.as_array().unwrap().iter().find(|s| s["title"] == "files").map(|s| s["json"].clone()).unwrap();
-    let files: Vec<&str> = files.as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    let files = show
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["title"] == "files")
+        .map(|s| s["json"].clone())
+        .unwrap();
+    let files: Vec<&str> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
     assert_eq!(files.len(), 2, "{files:?}");
     assert!(files.contains(&"index2.ts"), "{files:?}");
 }
@@ -186,7 +228,10 @@ fn editing_after_a_tag_keeps_the_bitmap_version() {
     h.bit("tag comp1 --unmodified");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2");
     let body = h.read("comp1/index.ts");
-    h.write("comp1/index.ts", &format!("{body}   \nconsole.log('again');"));
+    h.write(
+        "comp1/index.ts",
+        &format!("{body}   \nconsole.log('again');"),
+    );
     assert!(wait_for(&h, &dist("comp1", "index.js"), "again"));
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2");
 }
@@ -197,7 +242,11 @@ fn without_parcel_the_watcher_still_rebuilds() {
     populate_ts(&h);
     let _w = Watcher::start(&h, &[("BIT_WATCHER_SIMULATE_PARCEL_UNAVAILABLE", "true")]);
     h.write("comp1/index.ts", "console.log(\"hello-from-chokidar\")");
-    assert!(wait_for(&h, &dist("comp1", "index.js"), "hello-from-chokidar"));
+    assert!(wait_for(
+        &h,
+        &dist("comp1", "index.js"),
+        "hello-from-chokidar"
+    ));
 }
 
 /// `setWorkspaceWithRemoteScope({ initGit })`: with git, the local scope is `.git/bit`.
@@ -212,7 +261,13 @@ fn scope_watching(git: bool) -> (Helper, Watcher, &'static str) {
                 fs::remove_file(p).unwrap();
             }
         }
-        assert!(Command::new("git").arg("init").arg("-q").current_dir(&h.ws).status().unwrap().success());
+        assert!(Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(&h.ws)
+            .status()
+            .unwrap()
+            .success());
         h.bit(&format!("init --bitmap --default-scope {R}"));
         assert!(h.path(".git/bit").is_dir(), "the scope is in .git/bit");
         let p = h.path(".git/bit/scope.json");
@@ -235,7 +290,11 @@ fn scope_files_are_ignored(git: bool) {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(w.output(), before, "a scope file triggered the watcher");
     h.write("comp1/index.ts", "console.log(\"scope-watch-test\")");
-    assert!(wait_for(&h, &dist("comp1", "index.js"), "scope-watch-test"), "comp1 not rebuilt; watch log:\n{}", w.output());
+    assert!(
+        wait_for(&h, &dist("comp1", "index.js"), "scope-watch-test"),
+        "comp1 not rebuilt; watch log:\n{}",
+        w.output()
+    );
     assert!(!w.output().contains("test-ignore-file"), "{}", w.output());
 }
 

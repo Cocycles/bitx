@@ -76,11 +76,15 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn pkg_version(h: &Helper, pkg: &str) -> String {
-    let v: Value = serde_json::from_str(&h.read(&format!("node_modules/{pkg}/package.json"))).unwrap();
+    let v: Value =
+        serde_json::from_str(&h.read(&format!("node_modules/{pkg}/package.json"))).unwrap();
     v["version"].as_str().unwrap().to_string()
 }
 
@@ -89,21 +93,34 @@ fn package_dependencies(h: &Helper, id: &str) -> serde_json::Map<String, Value> 
     let show = h.json(&format!("show {id}"));
     let mut out = serde_json::Map::new();
     let sections = show.as_array().cloned().unwrap_or_default();
-    for s in sections.iter().filter(|s| s["title"].as_str().is_some_and(|t| t.to_lowercase().contains("dependencies"))) {
+    for s in sections.iter().filter(|s| {
+        s["title"]
+            .as_str()
+            .is_some_and(|t| t.to_lowercase().contains("dependencies"))
+    }) {
         let entries: Vec<Value> = match &s["json"] {
             Value::Array(a) => a.clone(),
-            Value::Object(o) => o.values().flat_map(|v| v.as_array().cloned().unwrap_or_default()).collect(),
+            Value::Object(o) => o
+                .values()
+                .flat_map(|v| v.as_array().cloned().unwrap_or_default())
+                .collect(),
             _ => vec![],
         };
         for e in entries {
-            let name = e["packageName"].as_str().or(e["id"].as_str()).or(e["name"].as_str());
+            let name = e["packageName"]
+                .as_str()
+                .or(e["id"].as_str())
+                .or(e["name"].as_str());
             let ver = e["version"].as_str();
             if let (Some(n), Some(v)) = (name, ver) {
                 out.insert(n.to_string(), json!(v));
             }
         }
     }
-    assert!(!out.is_empty() || !sections.is_empty(), "no show output: {show}");
+    assert!(
+        !out.is_empty() || !sections.is_empty(),
+        "no show output: {show}"
+    );
     out
 }
 
@@ -116,14 +133,18 @@ fn user_policies() -> Helper {
         if !v["teambit.workspace/variants"].is_object() {
             v["teambit.workspace/variants"] = json!({});
         }
-        v["teambit.workspace/variants"]["comp1"] = json!({ DR: { "policy": { "devDependencies": { "is-negative": "1.0.0" } } } });
+        v["teambit.workspace/variants"]["comp1"] =
+            json!({ DR: { "policy": { "devDependencies": { "is-negative": "1.0.0" } } } });
     });
     let cj = json!({
         "componentId": { "scope": "my-scope", "name": "comp2" },
         "propagate": false,
         "extensions": { DR: { "policy": { "peerDependencies": { "is-odd": "1.0.0" } } } }
     });
-    h.write("comp2/component.json", &serde_json::to_string_pretty(&cj).unwrap());
+    h.write(
+        "comp2/component.json",
+        &serde_json::to_string_pretty(&cj).unwrap(),
+    );
     h.bit("install is-positive@1.0.0");
     h.bit("update --yes");
     h
@@ -138,8 +159,16 @@ fn component_json(h: &Helper) -> Value {
 fn user_policies_update_the_workspace_range() {
     let h = user_policies();
     let w = workspace_jsonc(&h);
-    assert_ne!(w[DR]["policy"]["dependencies"]["is-positive"], "1.0.0", "{}", w[DR]);
-    assert!(w[DR]["policy"]["dependencies"]["is-positive"].is_string(), "{}", w[DR]);
+    assert_ne!(
+        w[DR]["policy"]["dependencies"]["is-positive"], "1.0.0",
+        "{}",
+        w[DR]
+    );
+    assert!(
+        w[DR]["policy"]["dependencies"]["is-positive"].is_string(),
+        "{}",
+        w[DR]
+    );
 }
 
 /// … › should update the root dependency version in node_modules
@@ -154,8 +183,13 @@ fn user_policies_update_the_root_dependency_in_node_modules() {
 fn user_policies_update_the_variant_range() {
     let h = user_policies();
     let w = workspace_jsonc(&h);
-    let r = &w["teambit.workspace/variants"]["comp1"][DR]["policy"]["devDependencies"]["is-negative"];
-    assert!(r.is_string() && r != "1.0.0", "{}", w["teambit.workspace/variants"]);
+    let r =
+        &w["teambit.workspace/variants"]["comp1"][DR]["policy"]["devDependencies"]["is-negative"];
+    assert!(
+        r.is_string() && r != "1.0.0",
+        "{}",
+        w["teambit.workspace/variants"]
+    );
 }
 
 /// … › should update the variant dependency in node_modules
@@ -186,14 +220,21 @@ fn user_policies_update_the_component_dependency_in_node_modules() {
 fn by_patterns() -> (Helper, String) {
     let h = Helper::new();
     edit_workspace_jsonc(&h, |v| {
-        v[DR]["policy"]["dependencies"] = json!({ "is-odd": "1.0.0", "is-negative": "1.0.0", "is-positive": "1.0.0" });
+        v[DR]["policy"]["dependencies"] =
+            json!({ "is-odd": "1.0.0", "is-negative": "1.0.0", "is-positive": "1.0.0" });
     });
     h.bit("install");
     let before = h.read("workspace.jsonc");
-    let idx = before.find("\"is-odd\":").expect("is-odd in workspace.jsonc");
+    let idx = before
+        .find("\"is-odd\":")
+        .expect("is-odd in workspace.jsonc");
     let line_start = before[..idx].rfind('\n').unwrap() + 1;
     let indent = &before[line_start..idx];
-    let with_comment = format!("{}{indent}// this dependency must stay pinned\n{}", &before[..line_start], &before[line_start..]);
+    let with_comment = format!(
+        "{}{indent}// this dependency must stay pinned\n{}",
+        &before[..line_start],
+        &before[line_start..]
+    );
     assert_ne!(with_comment, before);
     h.write("workspace.jsonc", &with_comment);
     h.bit("update --yes is-posit*");
@@ -206,7 +247,11 @@ fn by_patterns() -> (Helper, String) {
 fn patterns_update_the_selected_package() {
     let (h, _) = by_patterns();
     let w = workspace_jsonc(&h);
-    assert_ne!(w[DR]["policy"]["dependencies"]["is-positive"], "1.0.0", "{}", w[DR]);
+    assert_ne!(
+        w[DR]["policy"]["dependencies"]["is-positive"], "1.0.0",
+        "{}",
+        w[DR]
+    );
 }
 
 /// … › should not update the version ranges of the packages that were not selected
@@ -214,15 +259,26 @@ fn patterns_update_the_selected_package() {
 fn patterns_leave_the_other_packages() {
     let (h, _) = by_patterns();
     let w = workspace_jsonc(&h);
-    assert_eq!(w[DR]["policy"]["dependencies"]["is-negative"], "1.0.0", "{}", w[DR]);
-    assert_eq!(w[DR]["policy"]["dependencies"]["is-odd"], "1.0.0", "{}", w[DR]);
+    assert_eq!(
+        w[DR]["policy"]["dependencies"]["is-negative"], "1.0.0",
+        "{}",
+        w[DR]
+    );
+    assert_eq!(
+        w[DR]["policy"]["dependencies"]["is-odd"], "1.0.0",
+        "{}",
+        w[DR]
+    );
 }
 
 /// … › should preserve a comment attached to a dependency inside the policy
 #[test]
 fn patterns_preserve_a_comment_in_the_policy() {
     let (_, after) = by_patterns();
-    assert!(after.contains("// this dependency must stay pinned"), "{after}");
+    assert!(
+        after.contains("// this dependency must stay pinned"),
+        "{after}"
+    );
 }
 
 fn deps_set(save_prefix: bool, flags: &str) -> Helper {
@@ -241,7 +297,9 @@ fn deps_set(save_prefix: bool, flags: &str) -> Helper {
 fn deps_set_policy_updated_to_latest() {
     let h = deps_set(false, "");
     let deps = package_dependencies(&h, "comp1");
-    let v = deps.get("is-negative").unwrap_or_else(|| panic!("no is-negative: {deps:?}"));
+    let v = deps
+        .get("is-negative")
+        .unwrap_or_else(|| panic!("no is-negative: {deps:?}"));
     assert_ne!(v, "1.0.0", "{deps:?}");
 }
 
@@ -287,7 +345,10 @@ fn from_the_model(save_prefix: bool) -> Helper {
     let h = Helper::with_remote(CI);
     let reg = h.npm_registry(&["@ci"]);
     let registry = format!("{}/", reg.url);
-    edit_workspace_jsonc(&h, |v| v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] = json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }));
+    edit_workspace_jsonc(&h, |v| {
+        v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] =
+            json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } })
+    });
     h.write("comp1/index.js", "const isNegative = require(\"is-negative\");\nconst isOdd = require(\"is-odd\");\nconst isPositive = require(\"is-positive\");");
     h.bit("add comp1");
     create_aspect(&h);
@@ -325,7 +386,10 @@ fn bitmap_dev_policy(h: &Helper, name: &str) -> Value {
 #[ignore = "bitx bug: install doesn't install a variant's peerDependencies policy (comp1: is-odd 1.0.0), so `tag --build` stops on MissingPackagesDependenciesOnFs; the registry part works (common::npm_registry)"]
 fn model_save_prefix_adds_workspace_policy() {
     let w = from_the_model(true);
-    assert_eq!(workspace_jsonc(&w)[DR]["policy"]["dependencies"]["is-positive"], "^3.1.0");
+    assert_eq!(
+        workspace_jsonc(&w)[DR]["policy"]["dependencies"]["is-positive"],
+        "^3.1.0"
+    );
 }
 
 /// … › with save prefix specified › should add an updated version of the dependency from the model to the bitmap
@@ -333,7 +397,12 @@ fn model_save_prefix_adds_workspace_policy() {
 #[ignore = "bitx bug: install doesn't install a variant's peerDependencies policy (comp1: is-odd 1.0.0), so `tag --build` stops on MissingPackagesDependenciesOnFs; the registry part works (common::npm_registry)"]
 fn model_save_prefix_adds_bitmap_policy() {
     let w = from_the_model(true);
-    assert_eq!(bitmap_dev_policy(&w, "is-negative"), "^2.1.0", "{}", w.bitmap());
+    assert_eq!(
+        bitmap_dev_policy(&w, "is-negative"),
+        "^2.1.0",
+        "{}",
+        w.bitmap()
+    );
 }
 
 /// … › with save prefix specified › should not update extensions from the model
@@ -341,7 +410,9 @@ fn model_save_prefix_adds_bitmap_policy() {
 #[ignore = "bitx bug: install doesn't install a variant's peerDependencies policy (comp1: is-odd 1.0.0), so `tag --build` stops on MissingPackagesDependenciesOnFs; the registry part works (common::npm_registry)"]
 fn model_save_prefix_skips_extensions() {
     let w = from_the_model(true);
-    assert!(workspace_jsonc(&w)[DR]["policy"]["dependencies"].get("@ci/remote.my-aspect").is_none());
+    assert!(workspace_jsonc(&w)[DR]["policy"]["dependencies"]
+        .get("@ci/remote.my-aspect")
+        .is_none());
 }
 
 /// … › with save prefix specified › should not update peer dependencies from the model
@@ -350,8 +421,16 @@ fn model_save_prefix_skips_extensions() {
 fn model_save_prefix_skips_peers() {
     let w = from_the_model(true);
     let ws = workspace_jsonc(&w);
-    assert!(ws[DR]["policy"]["dependencies"].get("is-odd").is_none(), "{}", ws[DR]);
-    assert!(ws[DR]["policy"]["peerDependencies"].get("is-odd").is_none(), "{}", ws[DR]);
+    assert!(
+        ws[DR]["policy"]["dependencies"].get("is-odd").is_none(),
+        "{}",
+        ws[DR]
+    );
+    assert!(
+        ws[DR]["policy"]["peerDependencies"].get("is-odd").is_none(),
+        "{}",
+        ws[DR]
+    );
 }
 
 /// … › with save prefix not specified › should add an updated version of the dependency from the model to the bitmap
@@ -359,7 +438,12 @@ fn model_save_prefix_skips_peers() {
 #[ignore = "bitx bug: install doesn't install a variant's peerDependencies policy (comp1: is-odd 1.0.0), so `tag --build` stops on MissingPackagesDependenciesOnFs; the registry part works (common::npm_registry)"]
 fn model_no_save_prefix_adds_bitmap_policy() {
     let w = from_the_model(false);
-    assert_eq!(bitmap_dev_policy(&w, "is-negative"), "~2.1.0", "{}", w.bitmap());
+    assert_eq!(
+        bitmap_dev_policy(&w, "is-negative"),
+        "~2.1.0",
+        "{}",
+        w.bitmap()
+    );
 }
 
 /// … › with save prefix not specified › should not update extensions from the model
@@ -367,7 +451,9 @@ fn model_no_save_prefix_adds_bitmap_policy() {
 #[ignore = "bitx bug: install doesn't install a variant's peerDependencies policy (comp1: is-odd 1.0.0), so `tag --build` stops on MissingPackagesDependenciesOnFs; the registry part works (common::npm_registry)"]
 fn model_no_save_prefix_skips_extensions() {
     let w = from_the_model(false);
-    assert!(workspace_jsonc(&w)[DR]["policy"]["dependencies"].get("@ci/remote.my-aspect").is_none());
+    assert!(workspace_jsonc(&w)[DR]["policy"]["dependencies"]
+        .get("@ci/remote.my-aspect")
+        .is_none());
 }
 
 /// … › with save prefix not specified › should not update peer dependencies from the model
@@ -376,8 +462,16 @@ fn model_no_save_prefix_skips_extensions() {
 fn model_no_save_prefix_skips_peers() {
     let w = from_the_model(false);
     let ws = workspace_jsonc(&w);
-    assert!(ws[DR]["policy"]["dependencies"].get("is-odd").is_none(), "{}", ws[DR]);
-    assert!(ws[DR]["policy"]["peerDependencies"].get("is-odd").is_none(), "{}", ws[DR]);
+    assert!(
+        ws[DR]["policy"]["dependencies"].get("is-odd").is_none(),
+        "{}",
+        ws[DR]
+    );
+    assert!(
+        ws[DR]["policy"]["peerDependencies"].get("is-odd").is_none(),
+        "{}",
+        ws[DR]
+    );
 }
 
 const R: &str = "remote-scope";
@@ -401,7 +495,11 @@ fn model_auto_detected_dependency_updated() {
     h3.bit(&format!("import {R}/comp1"));
     h3.bit("update --yes");
     let deps = package_dependencies(&h3, "comp1");
-    assert_eq!(deps.get(&format!("@{R}/comp2")), Some(&json!("0.0.2")), "{deps:?}");
+    assert_eq!(
+        deps.get(&format!("@{R}/comp2")),
+        Some(&json!("0.0.2")),
+        "{deps:?}"
+    );
 }
 
 /// dependency in the model is also a local component › should not update component that is available locally in the
@@ -418,9 +516,14 @@ fn model_dependency_that_is_a_local_component_not_updated() {
     h.bit("tag --unmodified");
     h.bit("export");
     let h2 = h.another_workspace("ws2", R);
-    h2.write("comp1new/index.js", &format!("const comp1 = require(\"@{R}/comp1\");"));
+    h2.write(
+        "comp1new/index.js",
+        &format!("const comp1 = require(\"@{R}/comp1\");"),
+    );
     h2.bit("add comp1new");
-    edit_workspace_jsonc(&h2, |v| v[DR]["policy"] = json!({ "dependencies": { format!("@{R}/comp1"): "0.0.1" } }));
+    edit_workspace_jsonc(&h2, |v| {
+        v[DR]["policy"] = json!({ "dependencies": { format!("@{R}/comp1"): "0.0.1" } })
+    });
     h2.bit("install");
     h2.bit("compile");
     h2.bit("tag");
@@ -430,5 +533,11 @@ fn model_dependency_that_is_a_local_component_not_updated() {
     h3.bit(&format!("import {R}/comp1new@0.0.1"));
     h3.bit("update --yes");
     let config = workspace_jsonc(&h3);
-    assert!(config[DR]["policy"]["dependencies"].get(format!("@{R}/comp1")).is_none(), "{}", config[DR]);
+    assert!(
+        config[DR]["policy"]["dependencies"]
+            .get(format!("@{R}/comp1"))
+            .is_none(),
+        "{}",
+        config[DR]
+    );
 }

@@ -52,7 +52,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(&h.ws)
+        .arg(&dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -61,7 +67,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(snap)
+        .arg(&h.ws)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
@@ -79,7 +91,12 @@ fn aspect(h: &Helper, id: &str, aspect_id: &str) -> Option<Value> {
 }
 
 fn must_aspect(h: &Helper, id: &str, aspect_id: &str) -> Value {
-    aspect(h, id, aspect_id).unwrap_or_else(|| panic!("no {aspect_id} config in show {id}: {}", h.json(&format!("show {id}"))))
+    aspect(h, id, aspect_id).unwrap_or_else(|| {
+        panic!(
+            "no {aspect_id} config in show {id}: {}",
+            h.json(&format!("show {id}"))
+        )
+    })
 }
 
 /// `showAspectConfig(id, teambit.component/deprecation).config.deprecate`.
@@ -89,25 +106,42 @@ fn deprecate_flag(h: &Helper, id: &str) -> Value {
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies`.
 fn deps_data(h: &Helper, id: &str) -> Vec<Value> {
-    must_aspect(h, id, DEP_RESOLVER)["data"]["dependencies"].as_array().cloned().unwrap_or_default()
+    must_aspect(h, id, DEP_RESOLVER)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The dependency `dep_id` of `deps_data`.
 fn dep(h: &Helper, id: &str, dep_id: &str) -> Value {
     let deps = deps_data(h, id);
-    deps.iter().find(|d| d["id"] == dep_id).cloned().unwrap_or_else(|| panic!("no dependency {dep_id} in {id}: {deps:?}"))
+    deps.iter()
+        .find(|d| d["id"] == dep_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no dependency {dep_id} in {id}: {deps:?}"))
 }
 
 /// `getCompDepsIdsFromData(id)`.
 fn dep_ids(h: &Helper, id: &str) -> Vec<String> {
-    deps_data(h, id).iter().filter_map(|d| d["id"].as_str().map(String::from)).collect()
+    deps_data(h, id)
+        .iter()
+        .filter_map(|d| d["id"].as_str().map(String::from))
+        .collect()
 }
 
 /// Whether `status --json` reports the issue `ISSUE` on any component.
 fn has_merge_config_issue(h: &Helper) -> bool {
-    h.status()["componentsWithIssues"].as_array().into_iter().flatten().any(|c| {
-        c["issues"].as_array().into_iter().flatten().any(|i| i["type"] == ISSUE || i.as_str() == Some(ISSUE))
-    })
+    h.status()["componentsWithIssues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            c["issues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|i| i["type"] == ISSUE || i.as_str() == Some(ISSUE))
+        })
 }
 
 /// `getConfigMergePath()`.
@@ -118,7 +152,11 @@ fn merge_conflict_path(h: &Helper) -> PathBuf {
 /// `fixMergeConfigConflict(strategy)`: keeps one side of each conflict block of the merge-conflict file.
 fn fix_merge_config_conflict(h: &Helper, strategy: &str) {
     let content = fs::read_to_string(merge_conflict_path(h)).expect("merge-conflict file");
-    let (to_remove, to_keep) = if strategy == "ours" { (">>>>>>>", "<<<<<<<") } else { ("<<<<<<<", ">>>>>>>") };
+    let (to_remove, to_keep) = if strategy == "ours" {
+        (">>>>>>>", "<<<<<<<")
+    } else {
+        ("<<<<<<<", ">>>>>>>")
+    };
     let (mut removing, mut keep) = (false, false);
     let mut out = Vec::new();
     for line in content.split('\n') {
@@ -150,7 +188,10 @@ fn fix_merge_config_conflict(h: &Helper, strategy: &str) {
 /// `npm.addFakeNpmPackage(name, version)`: a package in node_modules, not installed.
 fn fake_package(h: &Helper, name: &str, version: &str) {
     h.write(&format!("node_modules/{name}/index.js"), "");
-    h.write(&format!("node_modules/{name}/package.json"), &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap());
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &serde_json::to_string_pretty(&json!({"name": name, "version": version})).unwrap(),
+    );
 }
 
 /// workspace.jsonc without its comments.
@@ -214,7 +255,10 @@ fn add_policy(h: &Helper, policy: Value) {
     for (k, val) in policy.as_object().unwrap() {
         v[DEP_RESOLVER]["policy"][k] = val.clone();
     }
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `workspaceJsonc.addToVariant(variant, key, val)`.
@@ -227,13 +271,24 @@ fn add_to_variant(h: &Helper, variant: &str, key: &str, val: Value) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][key] = val;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setEmptyEnv()` under the name `name`: a workspace env component whose own env is `teambit.envs/env`.
 fn workspace_env(h: &Helper, name: &str) {
-    h.write(&format!("{name}/{name}.bit-env.ts"), "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write(&format!("{name}/index.ts"), "export { EmptyEnv } from './empty-env.bit-env';\n".replace("empty-env", name).as_str());
+    h.write(
+        &format!("{name}/{name}.bit-env.ts"),
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        &format!("{name}/index.ts"),
+        "export { EmptyEnv } from './empty-env.bit-env';\n"
+            .replace("empty-env", name)
+            .as_str(),
+    );
     h.bit(&format!("add {name}"));
     h.bit(&format!("env set {name} teambit.envs/env"));
 }
@@ -247,7 +302,10 @@ fn set_env_in_bitmap(h: &Helper, comp: &str, env: &str) {
     b[comp]["config"][ENVS] = json!({"env": env.split('@').next().unwrap()});
     let text = h.read(".bitmap");
     let header = &text[..text.find('{').unwrap()];
-    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&b).unwrap()));
+    h.write(
+        ".bitmap",
+        &format!("{header}{}", serde_json::to_string_pretty(&b).unwrap()),
+    );
 }
 
 /// `setWorkspaceWithRemoteScope()` + `populateComponents(1)`.
@@ -270,7 +328,14 @@ fn lane_merge_accepts_no_auto_snap() {
     let h = mergeable_config_before_merge();
     h.bit(&format!("lane merge {R}/dev --no-auto-snap -x --no-squash"));
     // the diverged component isn't snapped: it stays during the merge
-    assert_eq!(h.status()["componentsDuringMergeState"].as_array().map_or(0, |a| a.len()), 1, "{}", h.status());
+    assert_eq!(
+        h.status()["componentsDuringMergeState"]
+            .as_array()
+            .map_or(0, |a| a.len()),
+        1,
+        "{}",
+        h.status()
+    );
 }
 
 /// `mergeLaneWithoutBuild('main')`: `bit lane merge <remote>/main` merges main.
@@ -286,7 +351,10 @@ fn lane_merge_scope_slash_main_is_main() {
 fn envs_set_is_env_set() {
     let h = ws_with_comp1();
     h.bit("envs set comp1 teambit.harmony/node");
-    assert_eq!(h.bitmap()["comp1"]["config"][ENVS]["env"], "teambit.harmony/node");
+    assert_eq!(
+        h.bitmap()["comp1"]["config"][ENVS]["env"],
+        "teambit.harmony/node"
+    );
 }
 
 /// `setCustomEnv()` / `setEmptyEnv()` + `setEnv('comp1', '<remote>/<env>')`: a new workspace env set by its full id.
@@ -295,14 +363,19 @@ fn env_set_accepts_a_new_workspace_env() {
     let h = ws_with_comp1();
     workspace_env(&h, "empty-env");
     h.bit(&format!("env set comp1 {R}/empty-env"));
-    assert_eq!(h.bitmap()["comp1"]["config"][ENVS]["env"], format!("{R}/empty-env").as_str());
+    assert_eq!(
+        h.bitmap()["comp1"]["config"][ENVS]["env"],
+        format!("{R}/empty-env").as_str()
+    );
 }
 
 // ---------------------------------------------------------------- diverge with config that is possible to merge
 
 fn mergeable_config() -> Helper {
     let h = mergeable_config_before_merge();
-    h.bit(&format!("lane merge {R}/dev {NAS} --skip-dependency-installation --no-squash"));
+    h.bit(&format!(
+        "lane merge {R}/dev {NAS} --skip-dependency-installation --no-squash"
+    ));
     h
 }
 
@@ -330,7 +403,11 @@ fn diverge_with_mergeable_config() {
     let h = mergeable_config();
     assert!(!has_merge_config_issue(&h), "{}", h.status());
     assert_eq!(deprecate_flag(&h, "comp1"), true);
-    assert!(!merge_conflict_path(&h).exists(), "{}", h.read("merge-conflict"));
+    assert!(
+        !merge_conflict_path(&h).exists(),
+        "{}",
+        h.read("merge-conflict")
+    );
 }
 
 // ---------------------------------------------------------------- diverge with conflicted config
@@ -358,7 +435,9 @@ fn conflicted_config_before_merge() -> (Helper, Helper) {
 /// The `beforeConfigResolved` workspace: `conflicted_config_before_merge`, then dev merges main.
 fn conflicted_config() -> (Helper, Helper) {
     let (h, w) = conflicted_config_before_merge();
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation"));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation"
+    ));
     (h, w)
 }
 
@@ -388,7 +467,11 @@ fn diverge_with_conflicted_config_fix_theirs_then_snap() {
     fix_merge_config_conflict(&w, "theirs");
     assert_eq!(deprecate_flag(&w, "comp1"), false);
     w.bit("snap");
-    assert!(!merge_conflict_path(&w).exists(), "{}", w.read("merge-conflict"));
+    assert!(
+        !merge_conflict_path(&w).exists(),
+        "{}",
+        w.read("merge-conflict")
+    );
 }
 
 // ---------------------------------------------------------------- diverge with different dependencies config
@@ -413,7 +496,10 @@ fn deps_config(merge_flags: Option<&str>) -> (Helper, Helper) {
     h.bit("snap");
     h.bit("export");
     let w = fresh_ws_on_dev(&h, "--skip-dependency-installation");
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation {}", merge_flags.unwrap_or("")));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation {}",
+        merge_flags.unwrap_or("")
+    ));
     (h, w)
 }
 
@@ -452,7 +538,11 @@ fn diverge_deps_config_fix_theirs_then_deps_set() {
 #[test]
 fn diverge_deps_config_auto_merge_resolve_ours() {
     let (_h, w) = deps_config(Some("--auto-merge-resolve=ours"));
-    assert!(!merge_conflict_path(&w).exists(), "{}", w.read("merge-conflict"));
+    assert!(
+        !merge_conflict_path(&w).exists(),
+        "{}",
+        w.read("merge-conflict")
+    );
     let ramda = dep(&w, "comp1", "ramda");
     assert_eq!(ramda["version"], "0.0.20", "{ramda}");
     assert_eq!(ramda["lifecycle"], "dev", "{ramda}");
@@ -463,7 +553,11 @@ fn diverge_deps_config_auto_merge_resolve_ours() {
 #[test]
 fn diverge_deps_config_auto_merge_resolve_theirs() {
     let (_h, w) = deps_config(Some("--auto-merge-resolve=theirs"));
-    assert!(!merge_conflict_path(&w).exists(), "{}", w.read("merge-conflict"));
+    assert!(
+        !merge_conflict_path(&w).exists(),
+        "{}",
+        w.read("merge-conflict")
+    );
     assert_eq!(dep(&w, "comp1", "ramda")["version"], "0.0.21");
 }
 
@@ -510,7 +604,9 @@ fn auto_detected_deps_config() -> (Helper, Helper) {
     h.bit("snap");
     h.bit("export");
     let w = fresh_ws_on_dev(&h, "--skip-dependency-installation");
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation --ignore-config-changes"));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation --ignore-config-changes"
+    ));
     (h, w)
 }
 
@@ -575,8 +671,12 @@ fn envs_changes_with(explicit_main_env: bool) -> (Helper, Helper) {
     set_env_in_bitmap(&h, "comp1", &env_id());
     h.bit(&format!("tag {ENV_ISSUE}"));
     h.bit("export");
-    h.bit(&format!("tag {ENV_NAME} --skip-auto-tag --unmodified {ENV_ISSUE}")); // 0.0.2
-    h.bit(&format!("tag {ENV_NAME} --skip-auto-tag --unmodified {ENV_ISSUE}")); // 0.0.3
+    h.bit(&format!(
+        "tag {ENV_NAME} --skip-auto-tag --unmodified {ENV_ISSUE}"
+    )); // 0.0.2
+    h.bit(&format!(
+        "tag {ENV_NAME} --skip-auto-tag --unmodified {ENV_ISSUE}"
+    )); // 0.0.3
     h.bit("export");
     let main_before = snapshot(&h, "main-before-diverge");
     h.bit("lane create dev");
@@ -591,10 +691,15 @@ fn envs_changes_with(explicit_main_env: bool) -> (Helper, Helper) {
     }
     h.bit(&format!("snap {ENV_ISSUE}"));
     let staged = h.status()["stagedComponents"].clone();
-    assert!(staged.to_string().contains("comp1"), "comp1 should be snapped on main: {staged}");
+    assert!(
+        staged.to_string().contains("comp1"),
+        "comp1 should be snapped on main: {staged}"
+    );
     h.bit("export");
     let w = fresh_ws_on_dev(&h, "--skip-dependency-installation");
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation"));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation"
+    ));
     (h, w)
 }
 
@@ -616,8 +721,14 @@ fn envs_changes_fix_ours() {
     let (_h, w) = envs_changes();
     let env = env_id();
     fix_merge_config_conflict(&w, "ours");
-    assert_eq!(must_aspect(&w, "comp1", ENVS)["config"]["env"], env.as_str());
-    assert_eq!(must_aspect(&w, "comp1", &format!("{env}@0.0.2"))["config"], json!({}));
+    assert_eq!(
+        must_aspect(&w, "comp1", ENVS)["config"]["env"],
+        env.as_str()
+    );
+    assert_eq!(
+        must_aspect(&w, "comp1", &format!("{env}@0.0.2"))["config"],
+        json!({})
+    );
     assert!(aspect(&w, "comp1", &format!("{env}@0.0.3")).is_none());
     let env_dep = dep(&w, "comp1", &format!("{env}@0.0.2"));
     assert_eq!(env_dep["version"], "0.0.2", "{env_dep}");
@@ -633,8 +744,14 @@ fn envs_changes_fix_theirs() {
     let env = env_id();
     fix_merge_config_conflict(&w, "theirs");
     w.bit("status");
-    assert_eq!(must_aspect(&w, "comp1", ENVS)["config"]["env"], env.as_str());
-    assert_eq!(must_aspect(&w, "comp1", &format!("{env}@0.0.3"))["config"], json!({}));
+    assert_eq!(
+        must_aspect(&w, "comp1", ENVS)["config"]["env"],
+        env.as_str()
+    );
+    assert_eq!(
+        must_aspect(&w, "comp1", &format!("{env}@0.0.3"))["config"],
+        json!({})
+    );
     assert!(aspect(&w, "comp1", &format!("{env}@0.0.2")).is_none());
     let env_dep = dep(&w, "comp1", &format!("{env}@0.0.3"));
     assert_eq!(env_dep["version"], "0.0.3", "{env_dep}");
@@ -654,10 +771,16 @@ fn envs_changes_explicit_main_env_ours() {
     assert!(content.contains(ENVS), "{content}");
     assert!(!content.contains(DEP_RESOLVER), "{content}");
     fix_merge_config_conflict(&w, "ours");
-    assert_eq!(must_aspect(&w, "comp1", ENVS)["config"]["env"], env.as_str());
+    assert_eq!(
+        must_aspect(&w, "comp1", ENVS)["config"]["env"],
+        env.as_str()
+    );
     must_aspect(&w, "comp1", &format!("{env}@0.0.2"));
     assert!(aspect(&w, "comp1", &format!("{env}@0.0.3")).is_none());
-    assert_eq!(dep(&w, "comp1", &format!("{env}@0.0.2"))["lifecycle"], "dev");
+    assert_eq!(
+        dep(&w, "comp1", &format!("{env}@0.0.2"))["lifecycle"],
+        "dev"
+    );
 }
 
 /// As `envs_changes_explicit_main_env_ours`, resolved to theirs: main's env version.
@@ -666,10 +789,16 @@ fn envs_changes_explicit_main_env_theirs() {
     let (_h, w) = envs_changes_with(true);
     let env = env_id();
     fix_merge_config_conflict(&w, "theirs");
-    assert_eq!(must_aspect(&w, "comp1", ENVS)["config"]["env"], env.as_str());
+    assert_eq!(
+        must_aspect(&w, "comp1", ENVS)["config"]["env"],
+        env.as_str()
+    );
     must_aspect(&w, "comp1", &format!("{env}@0.0.3"));
     assert!(aspect(&w, "comp1", &format!("{env}@0.0.2")).is_none());
-    assert_eq!(dep(&w, "comp1", &format!("{env}@0.0.3"))["version"], "0.0.3");
+    assert_eq!(
+        dep(&w, "comp1", &format!("{env}@0.0.3"))["version"],
+        "0.0.3"
+    );
 }
 
 // ---------------------------------------------------------------- other lane bumped the env VERSION only
@@ -690,15 +819,24 @@ fn other_lane_bumped_workspace_env_version_only() {
     h.bit("export");
     let lane_ws = snapshot(&h, "lane");
     restore(&h, &base);
-    h.bit(&format!("tag empty-env --skip-auto-tag --unmodified {ENV_ISSUE}")); // 0.0.2
+    h.bit(&format!(
+        "tag empty-env --skip-auto-tag --unmodified {ENV_ISSUE}"
+    )); // 0.0.2
     set_env_in_bitmap(&h, "comp1", &format!("{env}@0.0.2"));
     h.bit(&format!("tag {ENV_ISSUE}"));
     h.bit("export");
     restore(&h, &lane_ws);
     h.bit("import");
     h.bit(&format!("lane merge {MAIN} {NAS} --ignore-config-changes"));
-    assert!(aspect(&h, "comp1", &format!("{env}@0.0.2")).is_none(), "{}", h.json("show comp1"));
-    assert_eq!(must_aspect(&h, "comp1", ENVS)["config"]["env"], env.as_str());
+    assert!(
+        aspect(&h, "comp1", &format!("{env}@0.0.2")).is_none(),
+        "{}",
+        h.json("show comp1")
+    );
+    assert_eq!(
+        must_aspect(&h, "comp1", ENVS)["config"]["env"],
+        env.as_str()
+    );
 }
 
 // ---------------------------------------------------------------- merge-able auto-detected deps + pre-config deps set
@@ -724,7 +862,9 @@ fn mergeable_auto_detected_deps_keeps_deps_set() {
     h.bit("snap");
     h.bit("export");
     let w = fresh_ws_on_dev(&h, "--skip-dependency-installation");
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation --ignore-config-changes"));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation --ignore-config-changes"
+    ));
     let ids = dep_ids(&w, "comp1");
     assert!(ids.contains(&"lodash".to_string()), "{ids:?}");
 }
@@ -736,7 +876,12 @@ fn variant_deps_auto_bump() -> (Helper, Helper) {
     h.write("comp1/index.js", "import R from 'ramda';");
     fake_package(&h, "ramda", "0.31.0");
     fake_package(&h, "@types/express", "4.17.21");
-    add_to_variant(&h, "comp1", DEP_RESOLVER, json!({"policy": {"devDependencies": {"@types/express": "4.17.21"}}}));
+    add_to_variant(
+        &h,
+        "comp1",
+        DEP_RESOLVER,
+        json!({"policy": {"devDependencies": {"@types/express": "4.17.21"}}}),
+    );
     h.bit("tag");
     h.bit("export");
     let main_before = snapshot(&h, "main-before-diverge");
@@ -750,7 +895,9 @@ fn variant_deps_auto_bump() -> (Helper, Helper) {
     h.bit("export");
     let w = fresh_ws_on_dev(&h, "--skip-dependency-installation");
     fake_package(&w, "ramda", "0.31.0");
-    w.bit(&format!("lane merge {MAIN} {NAS} --skip-dependency-installation"));
+    w.bit(&format!(
+        "lane merge {MAIN} {NAS} --skip-dependency-installation"
+    ));
     (h, w)
 }
 

@@ -73,7 +73,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// 'workspace with TS components' > 'publishing before tag' > 'should throw an error'
@@ -83,7 +86,12 @@ fn publishing_before_tag_throws() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 3);
     let out = h.fails("publish comp1");
-    assert!(out.contains("unable to publish the following component(s), please make sure they are exported"), "{out}");
+    assert!(
+        out.contains(
+            "unable to publish the following component(s), please make sure they are exported"
+        ),
+        "{out}"
+    );
     assert!(out.contains("comp1"), "{out}");
 }
 
@@ -107,7 +115,10 @@ fn populate_ts(h: &Helper, n: usize) -> String {
     }
     h.bit("install");
     h.bit("compile");
-    (1..=n).map(|i| format!("comp{i}")).collect::<Vec<_>>().join(" and ")
+    (1..=n)
+        .map(|i| format!("comp{i}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// 'workspace with TS components' with `npmCiRegistry.configureCiInPackageJsonHarmony()`: the components publish to
@@ -117,24 +128,57 @@ fn ci_workspace() -> (Helper, NpmRegistry, String) {
     let reg = h.npm_registry(&["@ci"]);
     let output = populate_ts(&h, 3);
     let registry = format!("{}/", reg.url);
-    edit_workspace_jsonc(&h, |v| v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] = json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }));
+    edit_workspace_jsonc(&h, |v| {
+        v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] =
+            json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } })
+    });
     (h, reg, output)
 }
 
 /// `reInitWorkspace` + `npm.initNpm()` + `npm.installNpmPackage(spec)`, then `node app.js` requiring `pkg`: its output.
 fn consume(h: &Helper, pkg: &str, spec: &str, app: &str) -> String {
-    let dir = h.root.join(format!("consumer-{}", spec.replace(['/', '@'], "_")));
+    let dir = h
+        .root
+        .join(format!("consumer-{}", spec.replace(['/', '@'], "_")));
     std::fs::create_dir_all(&dir).unwrap();
     let npm = |args: &[&str]| {
-        let out = std::process::Command::new(node_tool("npm")).args(args).current_dir(&dir).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).output().unwrap();
-        assert!(out.status.success(), "npm {args:?}:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let out = std::process::Command::new(node_tool("npm"))
+            .args(args)
+            .current_dir(&dir)
+            .env("HOME", h.root.join("home"))
+            .env("USERPROFILE", h.root.join("home"))
+            .env(
+                "LOCALAPPDATA",
+                h.root.join("home").join("AppData").join("Local"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "npm {args:?}:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).to_string()
     };
     npm(&["init", "-y"]);
-    npm(&["install", &format!("{pkg}@{spec}"), "--no-audit", "--no-fund"]);
+    npm(&[
+        "install",
+        &format!("{pkg}@{spec}"),
+        "--no-audit",
+        "--no-fund",
+    ]);
     std::fs::write(dir.join("app.js"), app).unwrap();
-    let out = std::process::Command::new("node").arg("app.js").current_dir(&dir).output().unwrap();
-    assert!(out.status.success(), "node app.js:\n{}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("node")
+        .arg("app.js")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node app.js:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -153,8 +197,19 @@ fn head(h: &Helper, name: &str) -> String {
 fn tag_pipeline_publishes_and_the_package_is_consumable() {
     let (h, reg, output) = ci_workspace();
     h.bit("tag --build");
-    assert!(reg.packument("@ci/remote.comp1").is_some(), "comp1 wasn't published");
-    assert_eq!(consume(&h, "@ci/remote.comp1", "0.0.1", &app_requiring("@ci/remote.comp1")), output);
+    assert!(
+        reg.packument("@ci/remote.comp1").is_some(),
+        "comp1 wasn't published"
+    );
+    assert_eq!(
+        consume(
+            &h,
+            "@ci/remote.comp1",
+            "0.0.1",
+            &app_requiring("@ci/remote.comp1")
+        ),
+        output
+    );
 }
 
 /// 'publishing the components' > 'automatically by snap pipeline' > 'should publish them successfully using the 0.0.0-snap version and not changing the "latest" tag'
@@ -176,7 +231,15 @@ fn snap_pipeline_publishes_and_the_package_is_consumable() {
     h.bit("tag --unmodified --ver 1.0.5 --build");
     h.bit("snap --unmodified --build");
     let snap = head(&h, "comp1");
-    assert_eq!(consume(&h, "@ci/remote.comp1", &format!("0.0.0-{snap}"), &app_requiring("@ci/remote.comp1")), output);
+    assert_eq!(
+        consume(
+            &h,
+            "@ci/remote.comp1",
+            &format!("0.0.0-{snap}"),
+            &app_requiring("@ci/remote.comp1")
+        ),
+        output
+    );
 }
 
 /// 'publishing the components' > 'using "bit publish"' > 'should publish them successfully and be able to consume them by installing the packages'
@@ -188,7 +251,15 @@ fn bit_publish_publishes_and_the_package_is_consumable() {
     for c in ["comp1", "comp2", "comp3"] {
         h.bit(&format!("publish {c} --allow-staged"));
     }
-    assert_eq!(consume(&h, "@ci/remote.comp1", "2.0.0", &app_requiring("@ci/remote.comp1")), output);
+    assert_eq!(
+        consume(
+            &h,
+            "@ci/remote.comp1",
+            "2.0.0",
+            &app_requiring("@ci/remote.comp1")
+        ),
+        output
+    );
 }
 
 /// 'publishing the components' > 'with pre-release' > 'should publish with the tag flag and be able to npm install them by the tag name'
@@ -196,7 +267,15 @@ fn bit_publish_publishes_and_the_package_is_consumable() {
 fn pre_release_is_published_with_its_dist_tag() {
     let (h, _reg, output) = ci_workspace();
     h.bit("tag --unmodified --ver 3.0.0-dev.1 --build");
-    assert_eq!(consume(&h, "@ci/remote.comp1", "dev", &app_requiring("@ci/remote.comp1")), output);
+    assert_eq!(
+        consume(
+            &h,
+            "@ci/remote.comp1",
+            "dev",
+            &app_requiring("@ci/remote.comp1")
+        ),
+        output
+    );
 }
 
 /// 'with custom package name': `ui/button` in `my-scope`, packaged as `react.<random>.ui.button` and published to
@@ -207,7 +286,9 @@ fn custom_name_workspace() -> (Helper, NpmRegistry, String, String) {
     h.write("ui/button.js", "console.log(\"hello button\");");
     h.bit("add ui -i ui/button");
     let registry = format!("{}/", reg.url);
-    edit_workspace_jsonc(&h, |v| v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] = json!({ "packageJson": { "name": "react.e2e1.{name}", "publishConfig": { "registry": registry } } }));
+    edit_workspace_jsonc(&h, |v| {
+        v["teambit.workspace/variants"]["*"]["teambit.pkg/pkg"] = json!({ "packageJson": { "name": "react.e2e1.{name}", "publishConfig": { "registry": registry } } })
+    });
     let out = h.bit("tag --build");
     (h, reg, out, "react.e2e1.ui.button".to_string())
 }
@@ -225,7 +306,10 @@ fn custom_package_name_is_published() {
 fn custom_package_name_is_consumable() {
     let (h, reg, _, pkg) = custom_name_workspace();
     reg.route_all(&h);
-    assert_eq!(consume(&h, &pkg, "0.0.1", &format!("require('{pkg}');\n")), "hello button");
+    assert_eq!(
+        consume(&h, &pkg, "0.0.1", &format!("require('{pkg}');\n")),
+        "hello button"
+    );
 }
 
 /// 'with custom package name' > 'installing the component as a package' > 'requiring the package from another component' > 'should recognize that the package is a component'
@@ -237,8 +321,14 @@ fn custom_package_name_package_is_recognized_as_a_component() {
         &format!("node_modules/{pkg}/package.json"),
         &format!(r#"{{"name": "{pkg}", "version": "0.0.1", "main": "index.js", "componentId": {{"scope": "my-scope", "name": "ui/button", "version": "0.0.1"}}}}"#),
     );
-    h.write(&format!("node_modules/{pkg}/index.js"), "console.log(\"hello button\");");
-    h.write("bar/foo.js", &format!("const pkg = require('{pkg}'); console.log(pkg);"));
+    h.write(
+        &format!("node_modules/{pkg}/index.js"),
+        "console.log(\"hello button\");",
+    );
+    h.write(
+        "bar/foo.js",
+        &format!("const pkg = require('{pkg}'); console.log(pkg);"),
+    );
     h.bit("add bar");
     let show = h.json("show bar");
     let deps: Vec<Value> = show
@@ -248,7 +338,12 @@ fn custom_package_name_package_is_recognized_as_a_component() {
         .filter(|s| s["title"] == "configuration")
         .flat_map(|s| s["json"].as_array().cloned().unwrap_or_default())
         .filter(|a| a["id"] == DR)
-        .flat_map(|a| a["data"]["dependencies"].as_array().cloned().unwrap_or_default())
+        .flat_map(|a| {
+            a["data"]["dependencies"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
         .filter(|d| d["__type"] == "component" && d["lifecycle"] == "runtime")
         .collect();
     assert_eq!(deps.len(), 1, "{deps:?}");
@@ -261,9 +356,10 @@ fn avoid_publish_to_npm_tag_does_not_throw() {
     let h = Helper::with_remote(R);
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
     h.bit("add comp1");
-    edit_workspace_jsonc(&h, |v| {
-        v["teambit.workspace/variants"] = json!({ "*": { "teambit.pkg/pkg": { "packageJson": { "name": "no" }, "avoidPublishToNPM": true } } })
-    });
+    edit_workspace_jsonc(
+        &h,
+        |v| v["teambit.workspace/variants"] = json!({ "*": { "teambit.pkg/pkg": { "packageJson": { "name": "no" }, "avoidPublishToNPM": true } } }),
+    );
     h.bit("tag");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1");
 }

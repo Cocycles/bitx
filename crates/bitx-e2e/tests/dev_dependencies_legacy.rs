@@ -32,8 +32,14 @@ fn cat(h: &Helper, id: &str) -> Value {
 
 /// `npm.addFakeNpmPackage(name, version)`.
 fn fake_npm_package(h: &Helper, name: &str, version: &str) {
-    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}"}}"#));
-    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &format!(r#"{{"name": "{name}", "version": "{version}"}}"#),
+    );
+    h.write(
+        &format!("node_modules/{name}/index.js"),
+        "module.exports = {};",
+    );
 }
 
 /// workspace.jsonc without its comments.
@@ -97,7 +103,10 @@ fn add_policy(h: &Helper, policy: Value) {
     for (k, val) in policy.as_object().unwrap() {
         v[DR]["policy"][k] = val.clone();
     }
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `extensions.addExtensionToVariant(variant, ext)`.
@@ -110,7 +119,10 @@ fn add_to_variant(h: &Helper, variant: &str, key: &str, val: Value) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][key] = val;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn id(name: &str, version: &str) -> Value {
@@ -118,11 +130,17 @@ fn id(name: &str, version: &str) -> Value {
 }
 
 fn flattened(comp: &Value) -> Vec<Value> {
-    comp["flattenedDependencies"].as_array().cloned().unwrap_or_default()
+    comp["flattenedDependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn flattened_names(comp: &Value) -> Vec<String> {
-    flattened(comp).iter().filter_map(|d| d["name"].as_str().map(str::to_string)).collect()
+    flattened(comp)
+        .iter()
+        .filter_map(|d| d["name"].as_str().map(str::to_string))
+        .collect()
 }
 
 fn len(v: &Value) -> usize {
@@ -162,7 +180,10 @@ fn assert_status_clean(h: &Helper) {
         "workspaceIssues",
         "pendingUpdateDependents",
     ] {
-        assert!(s[k].as_array().map_or(true, Vec::is_empty), "status.{k} should be empty: {s}");
+        assert!(
+            s[k].as_array().map_or(true, Vec::is_empty),
+            "status.{k} should be empty: {s}"
+        );
     }
 }
 
@@ -191,14 +212,22 @@ fn same_as_deps_no_dev_dependencies() {
 #[test]
 fn same_as_deps_chai_is_a_dev_package() {
     let (_h, comp1) = same_as_deps();
-    assert!(comp1["devPackageDependencies"].get("chai").is_some(), "{comp1}");
+    assert!(
+        comp1["devPackageDependencies"].get("chai").is_some(),
+        "{comp1}"
+    );
 }
 
 /// … › should not save "chai" in the packages because it is not required in non-test files.
 #[test]
 fn same_as_deps_no_packages() {
     let (_h, comp1) = same_as_deps();
-    assert!(comp1["packageDependencies"].as_object().is_some_and(|o| o.is_empty()), "{comp1}");
+    assert!(
+        comp1["packageDependencies"]
+            .as_object()
+            .is_some_and(|o| o.is_empty()),
+        "{comp1}"
+    );
 }
 
 /// … › should leave the dependencies intact.
@@ -225,7 +254,10 @@ fn same_as_deps_flattened_intact() {
 fn only_dev_deps() -> (Helper, Value) {
     let h = Helper::with_remote(R);
     h.populate_in(R, 3);
-    h.write("comp1/foo.spec.js", &format!("require(\"chai\"); require('@{R}/comp2');"));
+    h.write(
+        "comp1/foo.spec.js",
+        &format!("require(\"chai\"); require('@{R}/comp2');"),
+    );
     h.write("comp1/index.js", "");
     fake_npm_package(&h, "chai", "4.1.2");
     add_policy(&h, json!({"dependencies": "chai@4.1.2"}));
@@ -265,8 +297,18 @@ fn only_dev_deps_no_dependencies() {
 fn only_dev_deps_status_staged_not_modified() {
     let (h, _) = only_dev_deps();
     let s = h.status();
-    assert!(s["modifiedComponents"].as_array().unwrap().is_empty(), "{s}");
-    assert!(s["stagedComponents"].as_array().unwrap().iter().any(|c| c["id"] == format!("{R}/comp1")), "{s}");
+    assert!(
+        s["modifiedComponents"].as_array().unwrap().is_empty(),
+        "{s}"
+    );
+    assert!(
+        s["stagedComponents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == format!("{R}/comp1")),
+        "{s}"
+    );
 }
 
 // ---------------------------------------------------------------- dev-dependency of a nested component (prod)
@@ -290,7 +332,10 @@ fn nested_dev_from_prod_imports() {
     assert!(out.ok, "{}", out.out);
     let bitmap = b.bitmap();
     for i in 1..=4 {
-        assert!(bitmap.get(format!("comp{i}")).is_some(), "comp{i} not imported: {bitmap}");
+        assert!(
+            bitmap.get(format!("comp{i}")).is_some(),
+            "comp{i} not imported: {bitmap}"
+        );
     }
 }
 
@@ -356,18 +401,30 @@ fn dev_dep_requiring_prod_dep_flattened() {
 fn env_dev_dep_used_as_prod_removed_with_deps_remove_dev() {
     let h = Helper::with_remote(R);
     let env = "node-env-dev-dep";
-    h.write(&format!("{env}/{env}.bit-env.ts"), "export class NodeEnv {}\nexport default new NodeEnv();\n");
-    h.write(&format!("{env}/index.ts"), &format!("export {{ NodeEnv }} from './{env}.bit-env';\n"));
+    h.write(
+        &format!("{env}/{env}.bit-env.ts"),
+        "export class NodeEnv {}\nexport default new NodeEnv();\n",
+    );
+    h.write(
+        &format!("{env}/index.ts"),
+        &format!("export {{ NodeEnv }} from './{env}.bit-env';\n"),
+    );
     h.write(
         &format!("{env}/env.jsonc"),
-        &serde_json::to_string_pretty(&json!({"policy": {"dev": [{"name": "is-positive", "version": "1.0.0"}]}})).unwrap(),
+        &serde_json::to_string_pretty(
+            &json!({"policy": {"dev": [{"name": "is-positive", "version": "1.0.0"}]}}),
+        )
+        .unwrap(),
     );
     h.bit(&format!("add {env}"));
     add_to_variant(&h, env, "teambit.envs/env", json!({}));
     add_to_variant(&h, "*", &format!("{R}/{env}"), json!({}));
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
     h.bit("add comp1");
-    h.write("comp1/index.js", "const isPositive = require('is-positive');");
+    h.write(
+        "comp1/index.js",
+        "const isPositive = require('is-positive');",
+    );
     h.bit("install");
     h.bit("tag");
     h.bit("deps remove comp1 is-positive --dev");

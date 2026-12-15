@@ -46,7 +46,10 @@ impl Cloud for crate::remote::Remote {
             Err(e) if crate::remote::is_unreachable(&e) => Scope::Unknown,
             Err(e) => {
                 let msg = format!("{e:#}").to_lowercase();
-                if msg.contains("not found") || msg.contains("access denied") || msg.contains("doesn't exist") {
+                if msg.contains("not found")
+                    || msg.contains("access denied")
+                    || msg.contains("doesn't exist")
+                {
                     Scope::Missing
                 } else {
                     Scope::Unknown
@@ -59,7 +62,15 @@ impl Cloud for crate::remote::Remote {
     }
     fn create_scope(&self, owner: &str, name: &str, new: &NewScope) -> Result<()> {
         let packages = serde_json::Value::Array(new.packages.iter().map(|p| p.to_json()).collect());
-        crate::remote::Remote::create_scope(self, owner, name, new.description.as_deref(), new.display_name.as_deref(), new.public, &packages)
+        crate::remote::Remote::create_scope(
+            self,
+            owner,
+            name,
+            new.description.as_deref(),
+            new.display_name.as_deref(),
+            new.public,
+            &packages,
+        )
     }
 }
 
@@ -76,8 +87,12 @@ impl Policy {
     /// `create` or the environment's `BITX_CREATE_SCOPES=1` (how `bitx ci pr|merge|run --create-scopes` reach the
     /// export without passing it through every CI step)
     pub fn new(create: bool, ask: Option<fn(&str) -> bool>) -> Self {
-        let from_env = std::env::var("BITX_CREATE_SCOPES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-        Policy { create: create || from_env, ask }
+        let from_env = std::env::var("BITX_CREATE_SCOPES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        Policy {
+            create: create || from_env,
+            ask,
+        }
     }
 }
 
@@ -104,7 +119,10 @@ pub enum Outcome {
 /// answer, else createScope's own check) gets the scope created.
 pub fn create_one(cloud: &dyn Cloud, scope: &str, new: &NewScope) -> Result<Outcome> {
     crate::models::ensure_valid_scope_name(scope)?;
-    let Some((owner, name)) = scope.split_once('.').filter(|(o, n)| !o.is_empty() && !n.is_empty()) else {
+    let Some((owner, name)) = scope
+        .split_once('.')
+        .filter(|(o, n)| !o.is_empty() && !n.is_empty())
+    else {
         bail!("\"{scope}\" isn't a bit.cloud scope name: they're <owner>.<name>");
     };
     if cloud.scope(scope) == Scope::Exists {
@@ -130,7 +148,12 @@ pub fn create_one(cloud: &dyn Cloud, scope: &str, new: &NewScope) -> Result<Outc
 /// The scopes among `scopes` bit.cloud doesn't have, created when `policy` (and bit.cloud) allow; an error naming
 /// what to do otherwise. Returns the scopes created.
 /// `packages`: per scope, the packages the export sends there (for bit.cloud's generated scope metadata).
-pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &std::collections::BTreeMap<String, Vec<crate::package_naming::PackageHint>>) -> Result<Vec<String>> {
+pub fn ensure(
+    cloud: &dyn Cloud,
+    scopes: &[String],
+    policy: &Policy,
+    packages: &std::collections::BTreeMap<String, Vec<crate::package_naming::PackageHint>>,
+) -> Result<Vec<String>> {
     let mut to_create: Vec<(String, String, bool)> = Vec::new();
     for scope in scopes {
         if cloud.scope(scope) != Scope::Missing {
@@ -142,9 +165,16 @@ pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &
         match cloud.may_create_scopes(owner) {
             Ok(Some(false)) => bail!(not_admin(scope, owner)),
             Ok(Some(true)) => {
-                let yes = policy.create || policy.ask.is_some_and(|ask| ask(&format!("Scope {scope} doesn't exist. Create it? (Y/n)")));
+                let yes = policy.create
+                    || policy.ask.is_some_and(|ask| {
+                        ask(&format!("Scope {scope} doesn't exist. Create it? (Y/n)"))
+                    });
                 if !yes {
-                    let how = if policy.ask.is_some() { "it wasn't created" } else { "as an admin of the owner, create it with `--create-scopes` (in CI: `bitx ci pr|merge|run --create-scopes`, or BITX_CREATE_SCOPES=1)" };
+                    let how = if policy.ask.is_some() {
+                        "it wasn't created"
+                    } else {
+                        "as an admin of the owner, create it with `--create-scopes` (in CI: `bitx ci pr|merge|run --create-scopes`, or BITX_CREATE_SCOPES=1)"
+                    };
                     bail!("Scope {scope} doesn't exist on bit.cloud: {how}, {ALTERNATIVES}. Nothing was exported.");
                 }
                 to_create.push((owner.to_string(), name.to_string(), true));
@@ -166,7 +196,10 @@ pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &
     let mut created = Vec::new();
     for (owner, name, _) in to_create {
         let scope = format!("{owner}.{name}");
-        let new = NewScope { packages: packages.get(&scope).cloned().unwrap_or_default(), ..Default::default() };
+        let new = NewScope {
+            packages: packages.get(&scope).cloned().unwrap_or_default(),
+            ..Default::default()
+        };
         if let Err(e) = cloud.create_scope(&owner, &name, &new) {
             let msg = format!("{e:#}");
             if msg.to_lowercase().contains("admin") {
@@ -206,7 +239,12 @@ mod tests {
             Ok(self.admin)
         }
         fn create_scope(&self, owner: &str, name: &str, new: &NewScope) -> Result<()> {
-            self.packages.borrow_mut().push(new.packages.iter().map(|p| p.package_name.clone()).collect());
+            self.packages.borrow_mut().push(
+                new.packages
+                    .iter()
+                    .map(|p| p.package_name.clone())
+                    .collect(),
+            );
             if self.refuse_create {
                 bail!("Only admin users are allowed to create scopes.");
             }
@@ -216,7 +254,13 @@ mod tests {
     }
 
     fn fake(admin: Option<bool>) -> Fake {
-        Fake { existing: vec!["acme.ui"], admin, created: RefCell::new(Vec::new()), refuse_create: false, packages: RefCell::new(Vec::new()) }
+        Fake {
+            existing: vec!["acme.ui"],
+            admin,
+            created: RefCell::new(Vec::new()),
+            refuse_create: false,
+            packages: RefCell::new(Vec::new()),
+        }
     }
     fn scopes() -> Vec<String> {
         vec!["acme.ui".into(), "acme.billing".into()]
@@ -225,68 +269,180 @@ mod tests {
     #[test]
     fn an_admin_is_asked_and_yes_creates() {
         let f = fake(Some(true));
-        let hint = crate::package_naming::PackageHint { package_name: "@acme/billing.invoice".into(), description: None, keywords: vec![] };
-        let packages = [("acme.billing".to_string(), vec![hint])].into_iter().collect();
-        let created = ensure(&f, &scopes(), &Policy { create: false, ask: Some(|q| q == "Scope acme.billing doesn't exist. Create it? (Y/n)") }, &packages).unwrap();
+        let hint = crate::package_naming::PackageHint {
+            package_name: "@acme/billing.invoice".into(),
+            description: None,
+            keywords: vec![],
+        };
+        let packages = [("acme.billing".to_string(), vec![hint])]
+            .into_iter()
+            .collect();
+        let created = ensure(
+            &f,
+            &scopes(),
+            &Policy {
+                create: false,
+                ask: Some(|q| q == "Scope acme.billing doesn't exist. Create it? (Y/n)"),
+            },
+            &packages,
+        )
+        .unwrap();
         assert_eq!(created, ["acme.billing"]);
         // the packages exported there go along, for bit.cloud's generated scope metadata
-        assert_eq!(*f.packages.borrow(), [vec!["@acme/billing.invoice".to_string()]]);
+        assert_eq!(
+            *f.packages.borrow(),
+            [vec!["@acme/billing.invoice".to_string()]]
+        );
         assert_eq!(*f.created.borrow(), ["acme.billing"]);
     }
 
     #[test]
     fn an_admin_answering_no_creates_nothing() {
         let f = fake(Some(true));
-        let e = ensure(&f, &scopes(), &Policy { create: false, ask: Some(|_| false) }, &Default::default()).unwrap_err().to_string();
-        assert!(e.contains("it wasn't created") && e.contains("defaultScope"), "{e}");
+        let e = ensure(
+            &f,
+            &scopes(),
+            &Policy {
+                create: false,
+                ask: Some(|_| false),
+            },
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("it wasn't created") && e.contains("defaultScope"),
+            "{e}"
+        );
         assert!(f.created.borrow().is_empty());
     }
 
     #[test]
     fn a_non_admin_is_never_asked() {
         let f = fake(Some(false));
-        let e = ensure(&f, &scopes(), &Policy { create: true, ask: Some(|_| panic!("a non-admin was asked")) }, &Default::default()).unwrap_err().to_string();
-        assert!(e.contains("only admins of acme can create it") && e.contains("bit.scope"), "{e}");
+        let e = ensure(
+            &f,
+            &scopes(),
+            &Policy {
+                create: true,
+                ask: Some(|_| panic!("a non-admin was asked")),
+            },
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("only admins of acme can create it") && e.contains("bit.scope"),
+            "{e}"
+        );
         assert!(f.created.borrow().is_empty());
     }
 
     #[test]
     fn ci_creates_only_with_the_flag() {
         let f = fake(Some(true));
-        let e = ensure(&f, &scopes(), &Policy::default(), &Default::default()).unwrap_err().to_string();
+        let e = ensure(&f, &scopes(), &Policy::default(), &Default::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("--create-scopes"), "{e}");
         assert!(f.created.borrow().is_empty());
-        assert_eq!(ensure(&f, &scopes(), &Policy { create: true, ask: None }, &Default::default()).unwrap(), ["acme.billing"]);
+        assert_eq!(
+            ensure(
+                &f,
+                &scopes(),
+                &Policy {
+                    create: true,
+                    ask: None
+                },
+                &Default::default()
+            )
+            .unwrap(),
+            ["acme.billing"]
+        );
     }
 
     #[test]
     fn unknown_permission_falls_back_to_create_scopes_own_check() {
         // not asked, not created without the flag
         let f = fake(None);
-        let e = ensure(&f, &scopes(), &Policy { create: false, ask: Some(|_| panic!("asked without knowing")) }, &Default::default()).unwrap_err().to_string();
+        let e = ensure(
+            &f,
+            &scopes(),
+            &Policy {
+                create: false,
+                ask: Some(|_| panic!("asked without knowing")),
+            },
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("bitx login"), "{e}");
         // with it, bit.cloud's refusal reads as the non-admin message
-        let f = Fake { refuse_create: true, ..fake(None) };
-        let e = ensure(&f, &scopes(), &Policy { create: true, ask: None }, &Default::default()).unwrap_err().to_string();
+        let f = Fake {
+            refuse_create: true,
+            ..fake(None)
+        };
+        let e = ensure(
+            &f,
+            &scopes(),
+            &Policy {
+                create: true,
+                ask: None,
+            },
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("only admins of acme"), "{e}");
     }
 
     #[test]
     fn scope_create_is_idempotent_and_admin_only() {
         let f = fake(Some(true));
-        assert_eq!(create_one(&f, "acme.ui", &NewScope::default()).unwrap(), Outcome::AlreadyExists);
-        assert_eq!(create_one(&f, "acme.billing", &NewScope::default()).unwrap(), Outcome::Created);
-        assert_eq!(create_one(&f, "acme.billing", &NewScope::default()).unwrap(), Outcome::AlreadyExists);
-        let e = create_one(&fake(Some(false)), "acme.billing", &NewScope::default()).unwrap_err().to_string();
-        assert!(e.contains("only admins of acme can create it") && !e.contains("exported"), "{e}");
-        assert!(create_one(&f, "billing", &NewScope::default()).unwrap_err().to_string().contains("<owner>.<name>"));
+        assert_eq!(
+            create_one(&f, "acme.ui", &NewScope::default()).unwrap(),
+            Outcome::AlreadyExists
+        );
+        assert_eq!(
+            create_one(&f, "acme.billing", &NewScope::default()).unwrap(),
+            Outcome::Created
+        );
+        assert_eq!(
+            create_one(&f, "acme.billing", &NewScope::default()).unwrap(),
+            Outcome::AlreadyExists
+        );
+        let e = create_one(&fake(Some(false)), "acme.billing", &NewScope::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("only admins of acme can create it") && !e.contains("exported"),
+            "{e}"
+        );
+        assert!(create_one(&f, "billing", &NewScope::default())
+            .unwrap_err()
+            .to_string()
+            .contains("<owner>.<name>"));
     }
 
     #[test]
     fn existing_scopes_need_nothing() {
         let f = fake(Some(false));
-        assert!(ensure(&f, &["acme.ui".to_string()], &Policy::default(), &Default::default()).unwrap().is_empty());
-        let e = ensure(&f, &["local".to_string()], &Policy::default(), &Default::default()).unwrap_err().to_string();
+        assert!(ensure(
+            &f,
+            &["acme.ui".to_string()],
+            &Policy::default(),
+            &Default::default()
+        )
+        .unwrap()
+        .is_empty());
+        let e = ensure(
+            &f,
+            &["local".to_string()],
+            &Policy::default(),
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("<owner>.<name>"), "{e}");
     }
 }

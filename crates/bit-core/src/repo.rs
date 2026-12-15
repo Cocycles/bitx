@@ -26,7 +26,10 @@ impl Repository {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if !path.join("objects").is_dir() && !path.join("scope.json").is_file() {
-            bail!("{} is not a bit scope (no objects dir or scope.json)", path.display());
+            bail!(
+                "{} is not a bit scope (no objects dir or scope.json)",
+                path.display()
+            );
         }
         let repo = Self { path };
         repo.recover()?;
@@ -58,13 +61,16 @@ impl Repository {
     }
 
     pub fn load(&self, hash: &str) -> Result<Option<RawObject>> {
-        let Some(compressed) = self.read_compressed(hash)? else { return Ok(None) };
+        let Some(compressed) = self.read_compressed(hash)? else {
+            return Ok(None);
+        };
         let obj = RawObject::decompress(&compressed).with_context(|| format!("object {hash}"))?;
         Ok(Some(obj))
     }
 
     pub fn load_required(&self, hash: &str) -> Result<RawObject> {
-        self.load(hash)?.ok_or_else(|| anyhow!("object {hash} is missing from the local scope"))
+        self.load(hash)?
+            .ok_or_else(|| anyhow!("object {hash} is missing from the local scope"))
     }
 
     pub fn load_json(&self, hash: &str) -> Result<Option<(ObjectType, Value)>> {
@@ -86,7 +92,11 @@ impl Repository {
         // read-only mode: into the temporary store, never the scope
         if let Some(path) = overlay_path(hash) {
             fs::create_dir_all(path.parent().unwrap())?;
-            let tmp = path.with_extension(format!("{}.{}", std::process::id(), WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)));
+            let tmp = path.with_extension(format!(
+                "{}.{}",
+                std::process::id(),
+                WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::write(&tmp, compressed)?;
             fs::rename(&tmp, &path)?;
             return Ok(());
@@ -97,7 +107,11 @@ impl Repository {
         // in a workspace just removed) fails instead of bringing the directory back
         for d in [dir.parent().unwrap(), dir] {
             match fs::create_dir(d) {
-                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e).with_context(|| format!("writing object {hash} into {}", self.path.display())),
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(e).with_context(|| {
+                        format!("writing object {hash} into {}", self.path.display())
+                    })
+                }
                 _ => {}
             }
         }
@@ -173,7 +187,14 @@ impl Repository {
 
     /// `refs/remotes/<scope>/<lane>`: `[{"id":{"scope","name"},"head"}]`
     pub fn remote_lane_heads(&self, remote_scope: &str, lane: &str) -> Result<Vec<RemoteHead>> {
-        let v = read_json_opt(&self.path.join("refs").join("remotes").join(remote_scope).join(lane))?;
+        let v = read_json_opt(
+            &self
+                .path
+                .join("refs")
+                .join("remotes")
+                .join(remote_scope)
+                .join(lane),
+        )?;
         let mut out = Vec::new();
         if let Some(Value::Array(items)) = v {
             for item in items {
@@ -236,20 +257,30 @@ impl ScopeIndex {
         };
         Ok(match &v {
             // legacy: a bare array of component items
-            Value::Array(_) => ScopeIndex { components: parse(&v), lanes: vec![] },
-            Value::Object(_) => ScopeIndex { components: parse(&v["components"]), lanes: parse(&v["lanes"]) },
+            Value::Array(_) => ScopeIndex {
+                components: parse(&v),
+                lanes: vec![],
+            },
+            Value::Object(_) => ScopeIndex {
+                components: parse(&v["components"]),
+                lanes: parse(&v["lanes"]),
+            },
             _ => ScopeIndex::default(),
         })
     }
 
     pub fn find_component(&self, id: &str) -> Option<&IndexItem> {
-        self.components.iter().find(|c| !c.is_symlink && (c.id() == id || c.name == id))
+        self.components
+            .iter()
+            .find(|c| !c.is_symlink && (c.id() == id || c.name == id))
     }
 }
 
 pub fn read_json_opt(path: &Path) -> Result<Option<Value>> {
     match fs::read(path) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?)),
+        Ok(b) => Ok(Some(
+            serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
@@ -311,7 +342,10 @@ impl Transaction {
             }
             let tmp = target.with_file_name(format!(
                 ".{}.txn-{tag}",
-                target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
             ));
             fs::write(&tmp, bytes)?;
             renames.push((tmp, target));
@@ -365,10 +399,17 @@ impl Repository {
             return Ok(false);
         }
         // a live commit (another process) holds the lock: its journal isn't an interrupted one
-        let Some(_lock) = self.journal_lock(false) else { return Ok(false) };
+        let Some(_lock) = self.journal_lock(false) else {
+            return Ok(false);
+        };
         // (written whole before its commit point - see `commit` - so one that can't be read or parsed isn't a commit
         // that never started: deleting it would leave the interrupted commit half done, never rolled forward)
-        let bytes = fs::read(&journal).map_err(|e| anyhow::anyhow!("{} (an interrupted commit's journal) couldn't be read: {e}", journal.display()))?;
+        let bytes = fs::read(&journal).map_err(|e| {
+            anyhow::anyhow!(
+                "{} (an interrupted commit's journal) couldn't be read: {e}",
+                journal.display()
+            )
+        })?;
         let entries: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| {
             anyhow::anyhow!("{} (an interrupted commit's journal) is corrupt ({e}): the commit can't be finished. restore the scope from a backup or a fresh clone, or remove the file to keep the scope as it is", journal.display())
         })?;
@@ -377,7 +418,9 @@ impl Repository {
                 let _ = fs::remove_file(p);
                 continue;
             }
-            let (Some(from), Some(to)) = (e["from"].as_str(), e["to"].as_str()) else { continue };
+            let (Some(from), Some(to)) = (e["from"].as_str(), e["to"].as_str()) else {
+                continue;
+            };
             if Path::new(from).exists() {
                 fs::rename(from, to)?;
             }
@@ -393,7 +436,12 @@ impl Repository {
         #[cfg(unix)]
         let f = fs::File::open(&self.path).ok()?;
         #[cfg(not(unix))]
-        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(".bitx-journal.lock")).ok()?;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.path.join(".bitx-journal.lock"))
+            .ok()?;
         if wait {
             // (a wait logged; on Unix the lock is the directory, which names no holder)
             #[cfg(unix)]

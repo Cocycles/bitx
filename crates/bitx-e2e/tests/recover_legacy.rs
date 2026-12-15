@@ -37,7 +37,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
     settle();
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(&h.ws)
+        .arg(&dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", h.ws.display());
     dst
 }
@@ -46,13 +52,24 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 fn restore(h: &Helper, snap: &PathBuf) {
     settle();
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(snap)
+        .arg(&h.ws)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", snap.display());
 }
 
 /// `bit list --json` ids.
 fn ids(h: &Helper) -> Vec<String> {
-    h.json("list").as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    h.json("list")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// Ids in a `status --json` section (entries are ids or `{id}` objects; versions stripped).
@@ -62,7 +79,11 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
+        })
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -87,8 +108,12 @@ fn all_issues(h: &Helper) -> Vec<String> {
 /// `.bitmap` has `name`, and it is not marked removed.
 fn in_bitmap_unremoved(h: &Helper, name: &str) -> bool {
     let bm = h.bitmap();
-    let Some(entry) = bm.get(name) else { return false };
-    entry["config"]["teambit.component/remove"].get("removed").is_none_or(|v| v == false)
+    let Some(entry) = bm.get(name) else {
+        return false;
+    };
+    entry["config"]["teambit.component/remove"]
+        .get("removed")
+        .is_none_or(|v| v == false)
 }
 
 /// `showAspectConfig(id, teambit.component/remove)`: the remove aspect's entry in `show --json`'s configuration.
@@ -137,9 +162,18 @@ fn recover_before_snapping() {
     h.bit("delete comp2 --silent");
     h.bit("recover comp2");
     h.bit("link");
-    assert!(section(&h, "locallySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "locallySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
     let issues = all_issues(&h);
-    assert!(!issues.iter().any(|i| i == "MissingPackagesDependenciesOnFs"), "{issues:?}");
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i == "MissingPackagesDependenciesOnFs"),
+        "{issues:?}"
+    );
     assert_eq!(ids(&h).len(), 2, "{:?}", ids(&h));
     assert!(h.path("comp2/index.js").exists());
 }
@@ -155,7 +189,11 @@ fn recover_after_snapping() {
     h.bit("tag");
     h.bit(&format!("recover {R}/comp2"));
     assert!(in_bitmap_unremoved(&h, "comp2"), "{}", h.bitmap());
-    assert!(section(&h, "remotelySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "remotelySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
     assert_eq!(ids(&h).len(), 2, "{:?}", ids(&h));
     assert!(is_modified(&h, &format!("{R}/comp2")), "{}", h.status());
 }
@@ -194,7 +232,12 @@ fn imported_soft_removed() -> (Helper, Helper) {
 fn import_a_soft_removed_component() {
     let (_a, b) = imported_soft_removed();
     let id = format!("{R}/comp2");
-    assert_eq!(section(&b, "remotelySoftRemoved"), vec![id.clone()], "{}", b.status());
+    assert_eq!(
+        section(&b, "remotelySoftRemoved"),
+        vec![id.clone()],
+        "{}",
+        b.status()
+    );
     assert!(!is_modified(&b, &id), "{}", b.status());
 }
 
@@ -206,7 +249,11 @@ fn import_a_soft_removed_component_then_recover_it() {
     let id = format!("{R}/comp2");
     b.bit("recover comp2");
     assert!(is_modified(&b, &id), "{}", b.status());
-    assert!(section(&b, "remotelySoftRemoved").is_empty(), "{}", b.status());
+    assert!(
+        section(&b, "remotelySoftRemoved").is_empty(),
+        "{}",
+        b.status()
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -220,9 +267,18 @@ fn recover_on_a_lane_before_snapping() {
     h.bit("delete comp2 --silent --lane");
     h.bit("recover comp2");
     h.bit("link");
-    assert!(section(&h, "locallySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "locallySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
     let issues = all_issues(&h);
-    assert!(!issues.iter().any(|i| i == "MissingPackagesDependenciesOnFs"), "{issues:?}");
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i == "MissingPackagesDependenciesOnFs"),
+        "{issues:?}"
+    );
     assert_eq!(ids(&h).len(), 2, "{:?}", ids(&h));
 }
 
@@ -237,7 +293,11 @@ fn recover_on_a_lane_after_snapping() {
     h.bit("snap");
     h.bit(&format!("recover {R}/comp2"));
     assert!(in_bitmap_unremoved(&h, "comp2"), "{}", h.bitmap());
-    assert!(section(&h, "remotelySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "remotelySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
     assert_eq!(ids(&h).len(), 2, "{:?}", ids(&h));
     assert!(is_modified(&h, &format!("{R}/comp2")), "{}", h.status());
 }
@@ -318,7 +378,10 @@ fn recover_in_a_lane_that_lacks_the_component_fails() {
     h.bit("lane create lane-b");
     let before = h.read(".bitmap");
     let out = h.fails(&format!("recover {R}/comp1"));
-    assert!(!out.contains("0.0.0"), "not the legacy bug's version-not-found error: {out}");
+    assert!(
+        !out.contains("0.0.0"),
+        "not the legacy bug's version-not-found error: {out}"
+    );
     assert_eq!(h.read(".bitmap"), before);
 }
 
@@ -353,7 +416,11 @@ fn recover_by_pattern_before_snapping() {
     for c in ["comp1", "comp2", "comp3"] {
         assert!(in_bitmap_unremoved(&h, c), "{c}: {}", h.bitmap());
     }
-    assert!(section(&h, "locallySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "locallySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
     assert_eq!(ids(&h).len(), 3, "{:?}", ids(&h));
 }
 
@@ -370,7 +437,11 @@ fn recover_by_pattern_after_snapping() {
     assert_eq!(ids(&h).len(), 3, "{:?}", ids(&h));
     assert!(in_bitmap_unremoved(&h, "comp1"), "{}", h.bitmap());
     assert!(in_bitmap_unremoved(&h, "comp2"), "{}", h.bitmap());
-    assert!(section(&h, "remotelySoftRemoved").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "remotelySoftRemoved").is_empty(),
+        "{}",
+        h.status()
+    );
 }
 
 /// recover multiple components using pattern › recover with pattern when no components match › should throw an

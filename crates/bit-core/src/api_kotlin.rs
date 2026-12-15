@@ -12,8 +12,35 @@ use crate::api::{ApiItem, ApiMember};
 use crate::api_java::{render, simple_type, tokenize_with, Tok};
 
 const MODIFIERS: &[&str] = &[
-    "public", "protected", "private", "internal", "open", "final", "abstract", "sealed", "data", "inline", "value", "enum", "annotation", "suspend", "override",
-    "operator", "infix", "tailrec", "external", "const", "lateinit", "expect", "actual", "inner", "noinline", "crossinline", "reified", "companion", "fun",
+    "public",
+    "protected",
+    "private",
+    "internal",
+    "open",
+    "final",
+    "abstract",
+    "sealed",
+    "data",
+    "inline",
+    "value",
+    "enum",
+    "annotation",
+    "suspend",
+    "override",
+    "operator",
+    "infix",
+    "tailrec",
+    "external",
+    "const",
+    "lateinit",
+    "expect",
+    "actual",
+    "inner",
+    "noinline",
+    "crossinline",
+    "reified",
+    "companion",
+    "fun",
 ];
 
 struct P<'a> {
@@ -101,7 +128,10 @@ impl<'a> P<'a> {
                 if self.at('(') {
                     self.skip_group();
                 }
-            } else if let Some(m) = self.ident().filter(|m| *m != "fun" && MODIFIERS.contains(m)) {
+            } else if let Some(m) = self
+                .ident()
+                .filter(|m| *m != "fun" && MODIFIERS.contains(m))
+            {
                 out.push(m.to_string());
                 self.i += 1;
             } else {
@@ -141,7 +171,9 @@ fn params(toks: &[Tok]) -> Vec<(String, String, bool, bool, bool)> {
         if property {
             p.i += 1;
         }
-        let Some(name) = p.ident().map(String::from) else { continue };
+        let Some(name) = p.ident().map(String::from) else {
+            continue;
+        };
         p.i += 1;
         let ty = if p.at(':') {
             p.i += 1;
@@ -179,7 +211,9 @@ struct Out {
 }
 
 fn visible(mods: &[String], in_class: bool) -> bool {
-    !mods.iter().any(|m| m == "private" || m == "internal" || (!in_class && m == "protected"))
+    !mods
+        .iter()
+        .any(|m| m == "private" || m == "internal" || (!in_class && m == "protected"))
 }
 
 /// `fun [<T>] [Receiver.]name(params)[: R] [= expr | {body}]` at `fun`: the member (None: not API).
@@ -189,9 +223,18 @@ fn function(p: &mut P, mods: &[String], interface: bool) -> Option<Member> {
         p.skip_group();
     }
     let head = p.until(&['('], true);
-    let name = head.iter().rev().find_map(|t| if let Tok::Ident(s) = t { Some(s.clone()) } else { None })?;
+    let name = head.iter().rev().find_map(|t| {
+        if let Tok::Ident(s) = t {
+            Some(s.clone())
+        } else {
+            None
+        }
+    })?;
     // an extension function: its receiver is part of its name in the API (`String.slug`)
-    let receiver = head.iter().rposition(|t| *t == Tok::Sym('.')).map(|i| render(&head[..i]));
+    let receiver = head
+        .iter()
+        .rposition(|t| *t == Tok::Sym('.'))
+        .map(|i| render(&head[..i]));
     if !p.at('(') {
         return None;
     }
@@ -220,7 +263,16 @@ fn function(p: &mut P, mods: &[String], interface: bool) -> Option<Member> {
         Some(r) if !r.is_empty() => format!("{r}.{name}"),
         _ => name,
     };
-    Some(Member { name, kind: "method", params: Some(ps), ty: if ret == "Unit" { String::new() } else { ret }, is_static: false, optional: interface && (has_body || mods.iter().any(|m| m == "open")) && !mods.iter().any(|m| m == "abstract") })
+    Some(Member {
+        name,
+        kind: "method",
+        params: Some(ps),
+        ty: if ret == "Unit" { String::new() } else { ret },
+        is_static: false,
+        optional: interface
+            && (has_body || mods.iter().any(|m| m == "open"))
+            && !mods.iter().any(|m| m == "abstract"),
+    })
 }
 
 /// `val|var [Receiver.]name[: T] [= expr | by …]` (and its accessors) at `val`/`var`.
@@ -230,7 +282,13 @@ fn property(p: &mut P) -> Option<Member> {
         p.skip_group();
     }
     let head = p.until(&[':', '='], true);
-    let name = head.iter().rev().find_map(|t| if let Tok::Ident(s) = t { Some(s.clone()) } else { None })?;
+    let name = head.iter().rev().find_map(|t| {
+        if let Tok::Ident(s) = t {
+            Some(s.clone())
+        } else {
+            None
+        }
+    })?;
     let ty = if p.at(':') {
         p.i += 1;
         render(&p.until(&['='], true))
@@ -250,7 +308,14 @@ fn property(p: &mut P) -> Option<Member> {
         p.i = save;
         break;
     }
-    Some(Member { name, kind: "property", params: None, ty, is_static: false, optional: false })
+    Some(Member {
+        name,
+        kind: "property",
+        params: None,
+        ty,
+        is_static: false,
+        optional: false,
+    })
 }
 
 /// A class, interface, object or enum at its keyword; its nested declarations into `out`.
@@ -266,12 +331,22 @@ fn type_decl(p: &mut P, mods: &[String], prefix: &str, out: &mut Out) {
         }
         None => "Companion".to_string(),
     };
-    let full = if prefix.is_empty() { name.clone() } else { format!("{prefix}.{name}") };
+    let full = if prefix.is_empty() {
+        name.clone()
+    } else {
+        format!("{prefix}.{name}")
+    };
     let enum_class = mods.iter().any(|m| m == "enum");
     let interface = kw == "interface";
     let mut decl = Decl {
         name: full.clone(),
-        kind: if interface { "interface" } else if enum_class { "enum" } else { "class" },
+        kind: if interface {
+            "interface"
+        } else if enum_class {
+            "enum"
+        } else {
+            "class"
+        },
         header: String::new(),
         members: Vec::new(),
     };
@@ -293,12 +368,26 @@ fn type_decl(p: &mut P, mods: &[String], prefix: &str, out: &mut Out) {
         let ps = params(&p.until(&[')'], false));
         p.i += 1;
         if visible(&ctor_mods, true) && kw == "class" {
-            decl.members.push(Member { name: "constructor".into(), kind: "constructor", params: Some(ps.clone()), ty: String::new(), is_static: false, optional: false });
+            decl.members.push(Member {
+                name: "constructor".into(),
+                kind: "constructor",
+                params: Some(ps.clone()),
+                ty: String::new(),
+                is_static: false,
+                optional: false,
+            });
         }
         // `val`/`var` constructor parameters are properties
         for (n, ty, _, _, prop) in ps {
             if prop {
-                decl.members.push(Member { name: n, kind: "property", params: None, ty, is_static: false, optional: false });
+                decl.members.push(Member {
+                    name: n,
+                    kind: "property",
+                    params: None,
+                    ty,
+                    is_static: false,
+                    optional: false,
+                });
             }
         }
     } else {
@@ -310,17 +399,44 @@ fn type_decl(p: &mut P, mods: &[String], prefix: &str, out: &mut Out) {
         header.push(Tok::Sym(':'));
         header.extend(supers);
     }
-    let kind_word = if enum_class { "enum class".to_string() } else if mods.iter().any(|m| m == "data") { "data class".to_string() } else { kw.clone() };
-    decl.header = format!("{kind_word} {name}{}", render(&header).replace(":", " : ").replace("  ", " ")).trim().to_string();
+    let kind_word = if enum_class {
+        "enum class".to_string()
+    } else if mods.iter().any(|m| m == "data") {
+        "data class".to_string()
+    } else {
+        kw.clone()
+    };
+    decl.header = format!(
+        "{kind_word} {name}{}",
+        render(&header).replace(":", " : ").replace("  ", " ")
+    )
+    .trim()
+    .to_string();
     if p.at('{') {
         p.i += 1;
-        body(p, &mut decl, &full, interface, enum_class, mods.iter().any(|m| m == "companion"), out);
+        body(
+            p,
+            &mut decl,
+            &full,
+            interface,
+            enum_class,
+            mods.iter().any(|m| m == "companion"),
+            out,
+        );
     }
     out.decls.push(decl);
 }
 
 /// A class body (after `{`), up to its `}`.
-fn body(p: &mut P, decl: &mut Decl, full: &str, interface: bool, enum_class: bool, companion: bool, out: &mut Out) {
+fn body(
+    p: &mut P,
+    decl: &mut Decl,
+    full: &str,
+    interface: bool,
+    enum_class: bool,
+    companion: bool,
+    out: &mut Out,
+) {
     if enum_class {
         // the constants first, up to `;` (or the body's end)
         loop {
@@ -336,7 +452,14 @@ fn body(p: &mut P, decl: &mut Decl, full: &str, interface: bool, enum_class: boo
                     if p.at('{') {
                         p.skip_group();
                     }
-                    decl.members.push(Member { name: c, kind: "property", params: None, ty: String::new(), is_static: true, optional: false });
+                    decl.members.push(Member {
+                        name: c,
+                        kind: "property",
+                        params: None,
+                        ty: String::new(),
+                        is_static: true,
+                        optional: false,
+                    });
                     p.skip_newlines();
                     if p.at(',') {
                         p.i += 1;
@@ -390,7 +513,14 @@ fn body(p: &mut P, decl: &mut Decl, full: &str, interface: bool, enum_class: boo
                     p.skip_group();
                 }
                 if shown {
-                    decl.members.push(Member { name: "constructor".into(), kind: "constructor", params: Some(ps), ty: String::new(), is_static: false, optional: false });
+                    decl.members.push(Member {
+                        name: "constructor".into(),
+                        kind: "constructor",
+                        params: Some(ps),
+                        ty: String::new(),
+                        is_static: false,
+                        optional: false,
+                    });
                 }
             }
             Some("fun") => {
@@ -475,8 +605,17 @@ fn file(src: &str) -> Out {
                 let rest = p.until(&[], true);
                 if shown {
                     if let Some(Tok::Ident(n)) = rest.first() {
-                        let target = rest.iter().position(|t| *t == Tok::Sym('=')).map(|i| render(&rest[i + 1..])).unwrap_or_default();
-                        out.decls.push(Decl { name: n.clone(), kind: "type", header: format!("typealias {n} = {target}"), members: Vec::new() });
+                        let target = rest
+                            .iter()
+                            .position(|t| *t == Tok::Sym('='))
+                            .map(|i| render(&rest[i + 1..]))
+                            .unwrap_or_default();
+                        out.decls.push(Decl {
+                            name: n.clone(),
+                            kind: "type",
+                            header: format!("typealias {n} = {target}"),
+                            members: Vec::new(),
+                        });
                     }
                 }
             }
@@ -494,9 +633,31 @@ fn file(src: &str) -> Out {
 fn signature(key: &str, m: &Member) -> String {
     match &m.params {
         Some(ps) => {
-            let ps: Vec<String> = ps.iter().map(|(n, ty, opt, va, _)| format!("{}{n}{}{}", if *va { "..." } else { "" }, if *opt { "?" } else { "" }, if ty.is_empty() { String::new() } else { format!(": {ty}") })).collect();
-            let ret = if m.ty.is_empty() { String::new() } else { format!(": {}", m.ty) };
-            format!("{key}{}({}){ret}", if m.optional { "?" } else { "" }, ps.join(", "))
+            let ps: Vec<String> = ps
+                .iter()
+                .map(|(n, ty, opt, va, _)| {
+                    format!(
+                        "{}{n}{}{}",
+                        if *va { "..." } else { "" },
+                        if *opt { "?" } else { "" },
+                        if ty.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {ty}")
+                        }
+                    )
+                })
+                .collect();
+            let ret = if m.ty.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", m.ty)
+            };
+            format!(
+                "{key}{}({}){ret}",
+                if m.optional { "?" } else { "" },
+                ps.join(", ")
+            )
         }
         None if m.ty.is_empty() => key.to_string(),
         None => format!("{key}: {}", m.ty),
@@ -508,8 +669,25 @@ fn keys(members: &[Member]) -> Vec<String> {
     members
         .iter()
         .map(|m| match &m.params {
-            Some(ps) if members.iter().filter(|o| o.name == m.name && o.params.is_some()).count() > 1 => {
-                format!("{}~{}", m.name, ps.iter().map(|(_, ty, _, va, _)| format!("{}{}", simple_type(ty.trim_end_matches('?')), if *va { "..." } else { "" })).collect::<Vec<_>>().join(","))
+            Some(ps)
+                if members
+                    .iter()
+                    .filter(|o| o.name == m.name && o.params.is_some())
+                    .count()
+                    > 1 =>
+            {
+                format!(
+                    "{}~{}",
+                    m.name,
+                    ps.iter()
+                        .map(|(_, ty, _, va, _)| format!(
+                            "{}{}",
+                            simple_type(ty.trim_end_matches('?')),
+                            if *va { "..." } else { "" }
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
             }
             _ => m.name.clone(),
         })
@@ -521,7 +699,19 @@ fn items_of(out: Out, file_rel: &str) -> Vec<ApiItem> {
     let top_keys = keys(&out.top);
     for (m, key) in out.top.iter().zip(top_keys) {
         let sig = signature(&key, m);
-        items.push(ApiItem { name: key, kind: if m.params.is_some() { "function" } else { "variable" }.into(), signature: sig.clone(), file: file_rel.into(), summary: sig, ..Default::default() });
+        items.push(ApiItem {
+            name: key,
+            kind: if m.params.is_some() {
+                "function"
+            } else {
+                "variable"
+            }
+            .into(),
+            signature: sig.clone(),
+            file: file_rel.into(),
+            summary: sig,
+            ..Default::default()
+        });
     }
     for d in out.decls {
         let ks = keys(&d.members);
@@ -529,20 +719,46 @@ fn items_of(out: Out, file_rel: &str) -> Vec<ApiItem> {
             .members
             .iter()
             .zip(ks)
-            .map(|(m, key)| ApiMember { signature: signature(&key, m), name: key, kind: m.kind.into(), is_static: m.is_static, internal: false, from: None, release: None })
+            .map(|(m, key)| ApiMember {
+                signature: signature(&key, m),
+                name: key,
+                kind: m.kind.into(),
+                is_static: m.is_static,
+                internal: false,
+                from: None,
+                release: None,
+            })
             .collect();
-        items.push(ApiItem { name: d.name, kind: d.kind.into(), signature: d.header.clone(), file: file_rel.into(), summary: d.header, members, consumer_implemented: d.kind == "interface", ..Default::default() });
+        items.push(ApiItem {
+            name: d.name,
+            kind: d.kind.into(),
+            signature: d.header.clone(),
+            file: file_rel.into(),
+            summary: d.header,
+            members,
+            consumer_implemented: d.kind == "interface",
+            ..Default::default()
+        });
     }
     items
 }
 
 /// The module's Kotlin API: every `.kt` file under its `src/main`.
 pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut files: Vec<std::path::PathBuf> = ignore::WalkBuilder::new(dir.join("src/main")).build().flatten().map(|e| e.into_path()).filter(|p| p.extension().is_some_and(|x| x == "kt")).collect();
+    let mut files: Vec<std::path::PathBuf> = ignore::WalkBuilder::new(dir.join("src/main"))
+        .build()
+        .flatten()
+        .map(|e| e.into_path())
+        .filter(|p| p.extension().is_some_and(|x| x == "kt"))
+        .collect();
     files.sort();
     let mut items = Vec::new();
     for f in files {
-        let rel = f.strip_prefix(dir).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
         match std::fs::read_to_string(&f) {
             Ok(src) => items.extend(items_of(file(&src), &rel)),
             Err(e) => problems.push((rel, e.to_string())),
@@ -561,8 +777,16 @@ mod tests {
     }
 
     fn member<'a>(items: &'a [ApiItem], ty: &str, name: &str) -> &'a ApiMember {
-        let t = items.iter().find(|i| i.name == ty).unwrap_or_else(|| panic!("no {ty} in {:?}", items.iter().map(|i| &i.name).collect::<Vec<_>>()));
-        t.members.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no {ty}.{name} in {:?}", t.members))
+        let t = items.iter().find(|i| i.name == ty).unwrap_or_else(|| {
+            panic!(
+                "no {ty} in {:?}",
+                items.iter().map(|i| &i.name).collect::<Vec<_>>()
+            )
+        });
+        t.members
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("no {ty}.{name} in {:?}", t.members))
     }
 
     #[test]
@@ -598,15 +822,44 @@ internal class Hidden(val x: Int)
 "#;
         let items = api(src);
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["fmt", "CURRENCY", "LIMIT", "String.slug", "Money.Companion", "Money"]);
-        assert_eq!(items[0].signature, "fmt(amount: Int, sep?: String, ...extra: Int): String");
+        assert_eq!(
+            names,
+            vec![
+                "fmt",
+                "CURRENCY",
+                "LIMIT",
+                "String.slug",
+                "Money.Companion",
+                "Money"
+            ]
+        );
+        assert_eq!(
+            items[0].signature,
+            "fmt(amount: Int, sep?: String, ...extra: Int): String"
+        );
         assert_eq!(items[1].signature, "CURRENCY: String");
         let money = items.iter().find(|i| i.name == "Money").unwrap();
         assert_eq!(money.signature, "data class Money");
         let ms: Vec<&str> = money.members.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(ms, vec!["constructor", "cents", "currency", "plus~Money", "plus~Long", "positive"]);
-        assert_eq!(member(&items, "Money", "constructor").signature, "constructor(cents: Long, currency?: String)");
-        assert_eq!(member(&items, "Money.Companion", "zero").signature, "zero(): Money");
+        assert_eq!(
+            ms,
+            vec![
+                "constructor",
+                "cents",
+                "currency",
+                "plus~Money",
+                "plus~Long",
+                "positive"
+            ]
+        );
+        assert_eq!(
+            member(&items, "Money", "constructor").signature,
+            "constructor(cents: Long, currency?: String)"
+        );
+        assert_eq!(
+            member(&items, "Money.Companion", "zero").signature,
+            "zero(): Money"
+        );
     }
 
     #[test]
@@ -638,11 +891,30 @@ sealed class Result<out T> {
 "#;
         let items = api(src);
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["Pricing", "Registry", "Tier", "Result.Ok", "Result.Missing", "Result"]);
+        assert_eq!(
+            names,
+            vec![
+                "Pricing",
+                "Registry",
+                "Tier",
+                "Result.Ok",
+                "Result.Missing",
+                "Result"
+            ]
+        );
         assert!(items[0].consumer_implemented);
-        assert_eq!(member(&items, "Pricing", "price").signature, "price(sku: String): Long");
-        assert_eq!(member(&items, "Pricing", "discounted").signature, "discounted?(sku: String): Long");
-        assert_eq!(member(&items, "Registry", "price").signature, "price(sku: String): Long");
+        assert_eq!(
+            member(&items, "Pricing", "price").signature,
+            "price(sku: String): Long"
+        );
+        assert_eq!(
+            member(&items, "Pricing", "discounted").signature,
+            "discounted?(sku: String): Long"
+        );
+        assert_eq!(
+            member(&items, "Registry", "price").signature,
+            "price(sku: String): Long"
+        );
         let tier: Vec<&str> = items[2].members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(tier, vec!["constructor", "code", "FREE", "PRO", "label"]);
     }
@@ -650,15 +922,45 @@ sealed class Result<out T> {
     #[test]
     fn changes_get_kotlin_verdicts() {
         use crate::api::{diff, BREAKING, FEATURE};
-        let v = |old: &str, new: &str| diff(&api(old), &api(new)).into_iter().map(|c| (c.name, c.verdict)).collect::<Vec<_>>();
+        let v = |old: &str, new: &str| {
+            diff(&api(old), &api(new))
+                .into_iter()
+                .map(|c| (c.name, c.verdict))
+                .collect::<Vec<_>>()
+        };
         // a function removed: breaking; a parameter with a default added: a feature; without one: breaking
-        assert_eq!(v("fun a() {}\nfun b() {}\n", "fun a() {}\n"), vec![("b".to_string(), BREAKING.to_string())]);
-        assert_eq!(v("fun f(a: Int) {}\n", "fun f(a: Int, b: Int = 1) {}\n"), vec![("f".to_string(), FEATURE.to_string())]);
-        assert_eq!(v("fun f(a: Int) {}\n", "fun f(a: Int, b: Int) {}\n"), vec![("f".to_string(), BREAKING.to_string())]);
+        assert_eq!(
+            v("fun a() {}\nfun b() {}\n", "fun a() {}\n"),
+            vec![("b".to_string(), BREAKING.to_string())]
+        );
+        assert_eq!(
+            v("fun f(a: Int) {}\n", "fun f(a: Int, b: Int = 1) {}\n"),
+            vec![("f".to_string(), FEATURE.to_string())]
+        );
+        assert_eq!(
+            v("fun f(a: Int) {}\n", "fun f(a: Int, b: Int) {}\n"),
+            vec![("f".to_string(), BREAKING.to_string())]
+        );
         // internal and private aren't API
-        assert!(v("internal fun f(a: Int) {}\n", "internal fun f(a: Int, b: Int) {}\n").is_empty());
+        assert!(v(
+            "internal fun f(a: Int) {}\n",
+            "internal fun f(a: Int, b: Int) {}\n"
+        )
+        .is_empty());
         // an interface: an abstract member added breaks implementers, one with a body doesn't
-        assert_eq!(v("interface I {\n    fun a()\n}\n", "interface I {\n    fun a()\n    fun b()\n}\n"), vec![("I.b".to_string(), BREAKING.to_string())]);
-        assert_eq!(v("interface I {\n    fun a()\n}\n", "interface I {\n    fun a()\n    fun b() {}\n}\n"), vec![("I.b".to_string(), FEATURE.to_string())]);
+        assert_eq!(
+            v(
+                "interface I {\n    fun a()\n}\n",
+                "interface I {\n    fun a()\n    fun b()\n}\n"
+            ),
+            vec![("I.b".to_string(), BREAKING.to_string())]
+        );
+        assert_eq!(
+            v(
+                "interface I {\n    fun a()\n}\n",
+                "interface I {\n    fun a()\n    fun b() {}\n}\n"
+            ),
+            vec![("I.b".to_string(), FEATURE.to_string())]
+        );
     }
 }

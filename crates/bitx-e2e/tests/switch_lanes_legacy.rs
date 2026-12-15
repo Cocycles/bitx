@@ -54,9 +54,18 @@ fn diff_on_a_switched_lane_is_not_against_main() {
     let foo = format!("{}/foo.js", root_dir(&b, &bitmap_components(&b)[0]));
     b.write(&foo, FOO_V3);
     let diff = b.bit("diff");
-    assert!(diff.contains("-module.exports = function foo() { return 'got foo v2'; }"), "{diff}");
-    assert!(diff.contains("+module.exports = function foo() { return 'got foo v3'; }"), "{diff}");
-    assert!(!diff.contains("-module.exports = function foo() { return 'got foo'; }"), "{diff}");
+    assert!(
+        diff.contains("-module.exports = function foo() { return 'got foo v2'; }"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("+module.exports = function foo() { return 'got foo v3'; }"),
+        "{diff}"
+    );
+    assert!(
+        !diff.contains("-module.exports = function foo() { return 'got foo'; }"),
+        "{diff}"
+    );
 }
 
 /// … › snapping the component (so, it's an imported lane with local snaps) › bit status --verbose should show the
@@ -106,7 +115,13 @@ fn importing_comp1_on_a_lane_gets_the_lane_version() {
     let list = h.json("list");
     assert_eq!(len(&list), 1, "{list}");
     assert!(list[0]["id"].as_str().unwrap().contains("comp1"), "{list}");
-    assert!(!list[0]["currentVersion"].as_str().unwrap().contains("0.0.1"), "{list}");
+    assert!(
+        !list[0]["currentVersion"]
+            .as_str()
+            .unwrap()
+            .contains("0.0.1"),
+        "{list}"
+    );
 }
 
 /// switch to main when main has updates on the remote: comp1 0.0.1 on main, a snap on lane dev, exported; main
@@ -183,7 +198,12 @@ fn switch_to_a_lane_fetches_its_remote_updates_by_default() {
     h.bit("export");
     restore(&h, &before_updating_lane);
     sw(&h, "switch dev -x");
-    assert_eq!(h.bitmap()["comp1"]["version"], head_snap.as_str(), "{}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["comp1"]["version"],
+        head_snap.as_str(),
+        "{}",
+        h.bitmap()
+    );
     assert_ne!(h.bitmap()["comp1"]["version"], first_snap.as_str());
 }
 
@@ -286,7 +306,10 @@ fn the_dependency_comes_from_main_not_the_previous_lane() {
     b.bit("snap --unmodified -m s2");
     b.bit("export");
     sw(&b, "switch lane-a -x");
-    b.write("comp1/comp1.js", &format!("{}\n// change", b.read("comp1/comp1.js")));
+    b.write(
+        "comp1/comp1.js",
+        &format!("{}\n// change", b.read("comp1/comp1.js")),
+    );
     b.bit("snap -m s3");
     let v = cat(&b, "comp1@latest");
     assert_eq!(v["dependencies"][0]["id"]["version"], "0.0.1", "{v}");

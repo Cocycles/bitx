@@ -35,7 +35,11 @@ pub enum RemoteSpec {
     Tarball(String),
     /// a git repository: the URL `git` reads (`https://…`, `ssh://…`, `file://…`), a committish (None: its default
     /// branch), and its owner/repo on a known host
-    Git { url: String, committish: Option<String>, hosted: Option<(Hosted, String, String)> },
+    Git {
+        url: String,
+        committish: Option<String>,
+        hosted: Option<(Hosted, String, String)>,
+    },
 }
 
 impl RemoteSpec {
@@ -47,7 +51,11 @@ impl RemoteSpec {
             Some((b, _)) => (b, None),
             None => (spec, None),
         };
-        for (prefix, host) in [("github:", Hosted::GitHub), ("gitlab:", Hosted::GitLab), ("bitbucket:", Hosted::Bitbucket)] {
+        for (prefix, host) in [
+            ("github:", Hosted::GitHub),
+            ("gitlab:", Hosted::GitLab),
+            ("bitbucket:", Hosted::Bitbucket),
+        ] {
             if let Some(path) = body.strip_prefix(prefix) {
                 let (owner, repo) = owner_repo(path)?;
                 return Some(hosted_spec(host, owner, repo, committish));
@@ -69,7 +77,11 @@ impl RemoteSpec {
             return Some(RemoteSpec::Tarball(spec.to_string()));
         }
         // `owner/repo` (npm's GitHub shorthand): one slash, nothing else that makes it a path or a range
-        if !body.contains(':') && !body.starts_with(['.', '/', '@', '~']) && body.matches('/').count() == 1 && !body.contains(' ') {
+        if !body.contains(':')
+            && !body.starts_with(['.', '/', '@', '~'])
+            && body.matches('/').count() == 1
+            && !body.contains(' ')
+        {
             let (owner, repo) = owner_repo(body)?;
             return Some(hosted_spec(Hosted::GitHub, owner, repo, committish));
         }
@@ -80,7 +92,11 @@ impl RemoteSpec {
 fn owner_repo(path: &str) -> Option<(&str, &str)> {
     let (owner, repo) = path.split_once('/')?;
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
     (ok(owner) && ok(repo)).then_some((owner, repo))
 }
 
@@ -90,14 +106,21 @@ fn hosted_spec(host: Hosted, owner: &str, repo: &str, committish: Option<String>
         Hosted::GitLab => "gitlab.com",
         Hosted::Bitbucket => "bitbucket.org",
     };
-    RemoteSpec::Git { url: format!("https://{domain}/{owner}/{repo}.git"), committish, hosted: Some((host, owner.to_string(), repo.to_string())) }
+    RemoteSpec::Git {
+        url: format!("https://{domain}/{owner}/{repo}.git"),
+        committish,
+        hosted: Some((host, owner.to_string(), repo.to_string())),
+    }
 }
 
 /// `https://github.com/owner/repo(.git)`, `ssh://git@github.com/owner/repo.git`, `git@github.com:owner/repo.git` →
 /// the host, owner and repo
 fn hosted_url(url: &str) -> Option<(Hosted, String, String)> {
     let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let after_user = after_scheme.rsplit_once('@').map(|(_, r)| r).unwrap_or(after_scheme);
+    let after_user = after_scheme
+        .rsplit_once('@')
+        .map(|(_, r)| r)
+        .unwrap_or(after_scheme);
     let (domain, path) = after_user.split_once(['/', ':'])?;
     let host = match domain.to_ascii_lowercase().as_str() {
         "github.com" | "www.github.com" => Hosted::GitHub,
@@ -113,11 +136,27 @@ fn git_url_spec(url: &str, committish: Option<String>) -> RemoteSpec {
     // (an unsafe URL stays one: commit_of refuses it, with the reason)
     // (scp-like `git@github.com:owner/repo.git` - `git+ssh://git@github.com:owner/repo.git` in npm's form - is git's own)
     let url = match url.strip_prefix("ssh://") {
-        Some(rest) if rest.split('/').next().is_some_and(|h| h.contains(':') && !h.rsplit(':').next().unwrap_or("").chars().all(|c| c.is_ascii_digit())) => rest.to_string(),
+        Some(rest)
+            if rest.split('/').next().is_some_and(|h| {
+                h.contains(':')
+                    && !h
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+            }) =>
+        {
+            rest.to_string()
+        }
         _ => url.to_string(),
     };
     let hosted = hosted_url(&url);
-    RemoteSpec::Git { url, committish, hosted }
+    RemoteSpec::Git {
+        url,
+        committish,
+        hosted,
+    }
 }
 
 /// Whether the declared spec `spec` names the remote package `version` (a node id's version part) without asking its
@@ -129,10 +168,16 @@ pub fn names(spec: &str, version: &str, specs: &[&str]) -> bool {
     }
     match RemoteSpec::parse(spec) {
         Some(RemoteSpec::Tarball(url)) => url == version,
-        Some(RemoteSpec::Git { url, committish: Some(c), hosted }) if is_sha(&c) => {
+        Some(RemoteSpec::Git {
+            url,
+            committish: Some(c),
+            hosted,
+        }) if is_sha(&c) => {
             let c = c.to_ascii_lowercase();
             match (hosted, archive_commit(version)) {
-                (Some((host, owner, repo)), Some(_)) => archive_url(&host, &owner, &repo, &c) == version,
+                (Some((host, owner, repo)), Some(_)) => {
+                    archive_url(&host, &owner, &repo, &c) == version
+                }
                 _ => git_version_parts(version).is_some_and(|(u, sha)| u == url && sha == c),
             }
         }
@@ -152,13 +197,18 @@ pub struct Resolved {
 
 /// A node id's version part that names a remote package (a URL or a git repository).
 pub fn is_remote_version(version: &str) -> bool {
-    version.starts_with("https://") || version.starts_with("http://") || version.starts_with("git+") || version.starts_with("git://")
+    version.starts_with("https://")
+        || version.starts_with("http://")
+        || version.starts_with("git+")
+        || version.starts_with("git://")
 }
 
 /// A remote version whose content its commit pins (a host's archive of a commit, a git repository): stored under the
 /// integrity [`commit_integrity`] gives it, not checked against a digest of the download.
 pub fn is_commit_version(version: &str) -> bool {
-    version.starts_with("git+") || version.starts_with("git://") || archive_commit(version).is_some()
+    version.starts_with("git+")
+        || version.starts_with("git://")
+        || archive_commit(version).is_some()
 }
 
 /// GitHub's, GitLab's and Bitbucket's archive URL of a commit → (the repository's https URL, the commit)
@@ -166,17 +216,26 @@ fn archive_commit(url: &str) -> Option<(String, String)> {
     if let Some(rest) = url.strip_prefix("https://codeload.github.com/") {
         let parts: Vec<&str> = rest.split('/').collect();
         if let [owner, repo, "tar.gz", sha] = parts.as_slice() {
-            return Some((format!("https://github.com/{owner}/{repo}.git"), sha.to_string()));
+            return Some((
+                format!("https://github.com/{owner}/{repo}.git"),
+                sha.to_string(),
+            ));
         }
     }
     if let Some(rest) = url.strip_prefix("https://gitlab.com/api/v4/projects/") {
         let (project, query) = rest.split_once("/repository/archive.tar.gz?ref=")?;
-        return Some((format!("https://gitlab.com/{}.git", project.replace("%2F", "/")), query.to_string()));
+        return Some((
+            format!("https://gitlab.com/{}.git", project.replace("%2F", "/")),
+            query.to_string(),
+        ));
     }
     if let Some(rest) = url.strip_prefix("https://bitbucket.org/") {
         let parts: Vec<&str> = rest.split('/').collect();
         if let [owner, repo, "get", file] = parts.as_slice() {
-            return Some((format!("https://bitbucket.org/{owner}/{repo}.git"), file.strip_suffix(".tar.gz")?.to_string()));
+            return Some((
+                format!("https://bitbucket.org/{owner}/{repo}.git"),
+                file.strip_suffix(".tar.gz")?.to_string(),
+            ));
         }
     }
     None
@@ -192,7 +251,11 @@ fn archive_url(host: &Hosted, owner: &str, repo: &str, sha: &str) -> String {
 
 /// The package store's key of a package its commit pins.
 pub fn commit_integrity(version: &str) -> String {
-    format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(Sha512::digest(format!("bitx-git:{version}").as_bytes())))
+    format!(
+        "sha512-{}",
+        base64::engine::general_purpose::STANDARD
+            .encode(Sha512::digest(format!("bitx-git:{version}").as_bytes()))
+    )
 }
 
 /// `git+<url>#<sha>` → (url, sha)
@@ -214,11 +277,20 @@ const GIT_PROTOCOLS: &str = "https:http:ssh:git:file";
 /// A repository URL git reads as a URL, never as an option (`--upload-pack=…` from a package.json or a lockfile):
 /// `https://`, `http://`, `ssh://`, `git://`, `file://`, or scp-like `user@host:path`
 fn safe_git_url(url: &str) -> bool {
-    let scheme = ["https://", "http://", "ssh://", "git://", "file://"].iter().any(|s| url.starts_with(s));
+    let scheme = ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|s| url.starts_with(s));
     let scp = url.split_once(':').is_some_and(|(host, path)| {
-        host.contains('@') && !host.contains('/') && !path.starts_with("//") && host.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
+        host.contains('@')
+            && !host.contains('/')
+            && !path.starts_with("//")
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
     });
-    !url.starts_with('-') && !url.chars().any(|c| c.is_control() || c.is_whitespace()) && (scheme || scp)
+    !url.starts_with('-')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && (scheme || scp)
 }
 
 fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
@@ -236,15 +308,26 @@ fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS)
         .stdin(std::process::Stdio::null());
-    let out = crate::diag::proc::output(&mut out).with_context(|| format!("running git ls-remote {url} (is git installed?)"))?;
+    let out = crate::diag::proc::output(&mut out)
+        .with_context(|| format!("running git ls-remote {url} (is git installed?)"))?;
     if !out.status.success() {
-        bail!("git ls-remote {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "git ls-remote {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     let refs: Vec<(String, String)> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| l.split_once('\t').map(|(sha, r)| (sha.trim().to_string(), r.trim().to_string())))
+        .filter_map(|l| {
+            l.split_once('\t')
+                .map(|(sha, r)| (sha.trim().to_string(), r.trim().to_string()))
+        })
         .collect();
-    let find = |name: &str| refs.iter().find(|(_, r)| r == name).map(|(sha, _)| sha.clone());
+    let find = |name: &str| {
+        refs.iter()
+            .find(|(_, r)| r == name)
+            .map(|(sha, _)| sha.clone())
+    };
     match committish {
         None => find("HEAD").ok_or_else(|| anyhow!("{url} has no HEAD")),
         Some(c) => find(&format!("refs/tags/{c}^{{}}"))
@@ -252,24 +335,44 @@ fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
             .or_else(|| find(&format!("refs/heads/{c}")))
             .or_else(|| find(c))
             // an abbreviated commit: only the server knows it; not resolvable without a clone
-            .or_else(|| refs.iter().find(|(sha, _)| c.len() >= 7 && sha.starts_with(&c.to_ascii_lowercase())).map(|(sha, _)| sha.clone()))
+            .or_else(|| {
+                refs.iter()
+                    .find(|(sha, _)| c.len() >= 7 && sha.starts_with(&c.to_ascii_lowercase()))
+                    .map(|(sha, _)| sha.clone())
+            })
             .ok_or_else(|| anyhow!("{url} has no branch, tag or commit {c}")),
     }
 }
 
 impl Downloader {
     /// Resolve a remote spec: the package fetched into the store, its manifest read from there.
-    pub fn resolve_remote(&self, regs: &Registries, store: &Store, spec: &RemoteSpec) -> Result<Resolved> {
+    pub fn resolve_remote(
+        &self,
+        regs: &Registries,
+        store: &Store,
+        spec: &RemoteSpec,
+    ) -> Result<Resolved> {
         let version = match spec {
             RemoteSpec::Tarball(url) => {
                 let bytes = self.download(regs, url)?;
-                let integrity = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&bytes)));
+                let integrity = format!(
+                    "sha512-{}",
+                    base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&bytes))
+                );
                 if !store.has(&integrity) {
                     super::registry::extract(&bytes, &store.path_for(&integrity)?)?;
                 }
-                return Ok(Resolved { version: url.clone(), manifest: read_manifest(&store.path_for(&integrity)?)?, integrity });
+                return Ok(Resolved {
+                    version: url.clone(),
+                    manifest: read_manifest(&store.path_for(&integrity)?)?,
+                    integrity,
+                });
             }
-            RemoteSpec::Git { url, committish, hosted } => {
+            RemoteSpec::Git {
+                url,
+                committish,
+                hosted,
+            } => {
                 let sha = commit_of(url, committish.as_deref())?;
                 match hosted {
                     Some((host, owner, repo)) => archive_url(host, owner, repo, &sha),
@@ -279,12 +382,22 @@ impl Downloader {
         };
         let integrity = commit_integrity(&version);
         self.fetch_remote(regs, store, &version, &integrity)?;
-        Ok(Resolved { manifest: read_manifest(&store.path_for(&integrity)?)?, version, integrity })
+        Ok(Resolved {
+            manifest: read_manifest(&store.path_for(&integrity)?)?,
+            version,
+            integrity,
+        })
     }
 
     /// Fetch a remote package (a node id's version part: see [`is_remote_version`]) into the store, under `integrity`.
     /// Returns the bytes downloaded.
-    pub fn fetch_remote(&self, regs: &Registries, store: &Store, version: &str, integrity: &str) -> Result<usize> {
+    pub fn fetch_remote(
+        &self,
+        regs: &Registries,
+        store: &Store,
+        version: &str,
+        integrity: &str,
+    ) -> Result<usize> {
         if store.has(integrity) {
             return Ok(0);
         }
@@ -302,10 +415,13 @@ impl Downloader {
                     super::registry::extract(&bytes, &dest)?;
                     Ok(bytes.len())
                 }
-                Err(e) => clone_into(&repo, &sha, &dest).map(|_| 0).map_err(|c| anyhow!("{e:#}; cloning {repo}: {c:#}")),
+                Err(e) => clone_into(&repo, &sha, &dest)
+                    .map(|_| 0)
+                    .map_err(|c| anyhow!("{e:#}; cloning {repo}: {c:#}")),
             };
         }
-        let (url, sha) = git_version_parts(version).ok_or_else(|| anyhow!("{version}: not a git commit"))?;
+        let (url, sha) =
+            git_version_parts(version).ok_or_else(|| anyhow!("{version}: not a git commit"))?;
         clone_into(&url, &sha, &dest)?;
         Ok(0)
     }
@@ -325,16 +441,32 @@ fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
     // beside the entry under a short name, not `<entry>.git<id>`: the entry's 126-character name and git's own paths
     // inside (`.git/objects/info/alternates`) pass Windows' 260-character limit under a long home directory
     // (`.tmp`: an interrupted one is a leftover store pruning removes)
-    let tmp = dest.with_file_name(format!("git.tmp{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
+    let tmp = dest.with_file_name(format!(
+        "git.tmp{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    ));
     std::fs::create_dir_all(&tmp)?;
     // (Windows: and a repository's own deep paths past it too)
-    let long_paths: &[&str] = if cfg!(windows) { &["-c", "core.longpaths=true"] } else { &[] };
+    let long_paths: &[&str] = if cfg!(windows) {
+        &["-c", "core.longpaths=true"]
+    } else {
+        &[]
+    };
     let git = |args: &[&str]| -> Result<()> {
         let mut cmd = Command::new("git");
-        cmd.args(long_paths).args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS).stdin(std::process::Stdio::null());
+        cmd.args(long_paths)
+            .args(args)
+            .current_dir(&tmp)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS)
+            .stdin(std::process::Stdio::null());
         let out = crate::diag::proc::output(&mut cmd).context("running git")?;
         if !out.status.success() {
-            bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(())
     };
@@ -364,7 +496,8 @@ fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
 }
 
 fn read_manifest(dir: &PathBuf) -> Result<Value> {
-    let text = std::fs::read_to_string(dir.join("package.json")).with_context(|| format!("{}: no package.json", dir.display()))?;
+    let text = std::fs::read_to_string(dir.join("package.json"))
+        .with_context(|| format!("{}: no package.json", dir.display()))?;
     serde_json::from_str(&text).with_context(|| format!("{}: reading package.json", dir.display()))
 }
 
@@ -374,45 +507,129 @@ mod tests {
 
     #[test]
     fn only_urls_reach_git() {
-        for ok in ["https://github.com/a/b.git", "ssh://git@host/a/b.git", "git://host/a.git", "file:///tmp/repo", "git@github.com:a/b.git"] {
+        for ok in [
+            "https://github.com/a/b.git",
+            "ssh://git@host/a/b.git",
+            "git://host/a.git",
+            "file:///tmp/repo",
+            "git@github.com:a/b.git",
+        ] {
             assert!(safe_git_url(ok), "{ok}");
         }
-        for bad in ["--upload-pack=touch /tmp/x", "-u", "ext::sh -c touch% /tmp/x", "fd::3", "https://host/a b", "/tmp/repo", "host:path"] {
+        for bad in [
+            "--upload-pack=touch /tmp/x",
+            "-u",
+            "ext::sh -c touch% /tmp/x",
+            "fd::3",
+            "https://host/a b",
+            "/tmp/repo",
+            "host:path",
+        ] {
             assert!(!safe_git_url(bad), "{bad}");
         }
         assert!(commit_of("--upload-pack=touch /tmp/x", Some("main")).is_err());
-        assert!(clone_into("file:///tmp/x", "--upload-pack=x", Path::new("/nonexistent/x")).is_err());
+        assert!(clone_into(
+            "file:///tmp/x",
+            "--upload-pack=x",
+            Path::new("/nonexistent/x")
+        )
+        .is_err());
     }
 
     fn git(url: &str, c: Option<&str>, hosted: Option<(Hosted, &str, &str)>) -> RemoteSpec {
-        RemoteSpec::Git { url: url.into(), committish: c.map(String::from), hosted: hosted.map(|(h, o, r)| (h, o.into(), r.into())) }
+        RemoteSpec::Git {
+            url: url.into(),
+            committish: c.map(String::from),
+            hosted: hosted.map(|(h, o, r)| (h, o.into(), r.into())),
+        }
     }
 
     #[test]
     fn specs() {
-        let gh = |c: Option<&str>| git("https://github.com/jonschlinkert/is-odd.git", c, Some((Hosted::GitHub, "jonschlinkert", "is-odd")));
-        assert_eq!(RemoteSpec::parse("github:jonschlinkert/is-odd#3.0.1"), Some(gh(Some("3.0.1"))));
-        assert_eq!(RemoteSpec::parse("jonschlinkert/is-odd#3.0.1"), Some(gh(Some("3.0.1"))));
+        let gh = |c: Option<&str>| {
+            git(
+                "https://github.com/jonschlinkert/is-odd.git",
+                c,
+                Some((Hosted::GitHub, "jonschlinkert", "is-odd")),
+            )
+        };
+        assert_eq!(
+            RemoteSpec::parse("github:jonschlinkert/is-odd#3.0.1"),
+            Some(gh(Some("3.0.1")))
+        );
+        assert_eq!(
+            RemoteSpec::parse("jonschlinkert/is-odd#3.0.1"),
+            Some(gh(Some("3.0.1")))
+        );
         assert_eq!(RemoteSpec::parse("jonschlinkert/is-odd"), Some(gh(None)));
-        assert_eq!(RemoteSpec::parse("https://github.com/jonschlinkert/is-odd"), Some(gh(None)));
+        assert_eq!(
+            RemoteSpec::parse("https://github.com/jonschlinkert/is-odd"),
+            Some(gh(None))
+        );
         assert_eq!(
             RemoteSpec::parse("git+https://github.com/stevemao/left-pad.git#v1.3.0"),
-            Some(git("https://github.com/stevemao/left-pad.git", Some("v1.3.0"), Some((Hosted::GitHub, "stevemao", "left-pad"))))
+            Some(git(
+                "https://github.com/stevemao/left-pad.git",
+                Some("v1.3.0"),
+                Some((Hosted::GitHub, "stevemao", "left-pad"))
+            ))
         );
         assert_eq!(
             RemoteSpec::parse("git+ssh://git@github.com/stevemao/left-pad.git"),
-            Some(git("ssh://git@github.com/stevemao/left-pad.git", None, Some((Hosted::GitHub, "stevemao", "left-pad"))))
+            Some(git(
+                "ssh://git@github.com/stevemao/left-pad.git",
+                None,
+                Some((Hosted::GitHub, "stevemao", "left-pad"))
+            ))
         );
         assert_eq!(
             RemoteSpec::parse("git+ssh://git@github.com:stevemao/left-pad.git#main"),
-            Some(git("git@github.com:stevemao/left-pad.git", Some("main"), Some((Hosted::GitHub, "stevemao", "left-pad"))))
+            Some(git(
+                "git@github.com:stevemao/left-pad.git",
+                Some("main"),
+                Some((Hosted::GitHub, "stevemao", "left-pad"))
+            ))
         );
-        assert_eq!(RemoteSpec::parse("git+https://git.example.com/x/y.git#abc"), Some(git("https://git.example.com/x/y.git", Some("abc"), None)));
-        assert_eq!(RemoteSpec::parse("git+file:///tmp/r.git"), Some(git("file:///tmp/r.git", None, None)));
-        assert_eq!(RemoteSpec::parse("gitlab:o/r#v1"), Some(git("https://gitlab.com/o/r.git", Some("v1"), Some((Hosted::GitLab, "o", "r")))));
-        assert_eq!(RemoteSpec::parse("https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"), Some(RemoteSpec::Tarball("https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz".into())));
-        assert_eq!(RemoteSpec::parse("https://github.com/o/r/archive/v1.tar.gz"), Some(RemoteSpec::Tarball("https://github.com/o/r/archive/v1.tar.gz".into())));
-        for not in ["^1.0.0", "latest", "file:../x", "workspace:*", "link:../x", "npm:a@1", "./x/y", "@scope/pkg", "catalog:", ">=1 <2"] {
+        assert_eq!(
+            RemoteSpec::parse("git+https://git.example.com/x/y.git#abc"),
+            Some(git("https://git.example.com/x/y.git", Some("abc"), None))
+        );
+        assert_eq!(
+            RemoteSpec::parse("git+file:///tmp/r.git"),
+            Some(git("file:///tmp/r.git", None, None))
+        );
+        assert_eq!(
+            RemoteSpec::parse("gitlab:o/r#v1"),
+            Some(git(
+                "https://gitlab.com/o/r.git",
+                Some("v1"),
+                Some((Hosted::GitLab, "o", "r"))
+            ))
+        );
+        assert_eq!(
+            RemoteSpec::parse("https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"),
+            Some(RemoteSpec::Tarball(
+                "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz".into()
+            ))
+        );
+        assert_eq!(
+            RemoteSpec::parse("https://github.com/o/r/archive/v1.tar.gz"),
+            Some(RemoteSpec::Tarball(
+                "https://github.com/o/r/archive/v1.tar.gz".into()
+            ))
+        );
+        for not in [
+            "^1.0.0",
+            "latest",
+            "file:../x",
+            "workspace:*",
+            "link:../x",
+            "npm:a@1",
+            "./x/y",
+            "@scope/pkg",
+            "catalog:",
+            ">=1 <2",
+        ] {
             assert_eq!(RemoteSpec::parse(not), None, "{not}");
         }
     }
@@ -421,14 +638,34 @@ mod tests {
     fn a_declared_spec_names_a_locked_package() {
         let sha = "ff8e7ba8b4122829cf66125ca8445cac7f073bce";
         let locked = format!("https://codeload.github.com/stevemao/left-pad/tar.gz/{sha}");
-        assert!(names("git+https://github.com/stevemao/left-pad.git#v1.3.0", &locked, &["git+https://github.com/stevemao/left-pad.git#v1.3.0"]));
-        assert!(!names("git+https://github.com/stevemao/left-pad.git#v1.2.0", &locked, &["git+https://github.com/stevemao/left-pad.git#v1.3.0"]));
-        assert!(names(&format!("github:stevemao/left-pad#{sha}"), &locked, &[]));
+        assert!(names(
+            "git+https://github.com/stevemao/left-pad.git#v1.3.0",
+            &locked,
+            &["git+https://github.com/stevemao/left-pad.git#v1.3.0"]
+        ));
+        assert!(!names(
+            "git+https://github.com/stevemao/left-pad.git#v1.2.0",
+            &locked,
+            &["git+https://github.com/stevemao/left-pad.git#v1.3.0"]
+        ));
+        assert!(names(
+            &format!("github:stevemao/left-pad#{sha}"),
+            &locked,
+            &[]
+        ));
         assert!(!names("^1.3.0", &locked, &[]));
         let url = "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz";
         assert!(names(url, url, &[]));
-        assert!(!names("https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz", url, &[]));
-        assert!(names(&format!("git+file:///tmp/r.git#{sha}"), &format!("git+file:///tmp/r.git#{sha}"), &[]));
+        assert!(!names(
+            "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+            url,
+            &[]
+        ));
+        assert!(names(
+            &format!("git+file:///tmp/r.git#{sha}"),
+            &format!("git+file:///tmp/r.git#{sha}"),
+            &[]
+        ));
     }
 
     #[test]
@@ -439,8 +676,15 @@ mod tests {
             assert!(is_commit_version(&url), "{url}");
             assert_eq!(archive_commit(&url).unwrap().1, sha);
         }
-        assert!(is_commit_version(&format!("git+https://git.example.com/x.git#{sha}")));
-        assert!(!is_commit_version("https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"));
-        assert_eq!(git_version_parts(&format!("git+file:///tmp/r.git#{sha}")), Some(("file:///tmp/r.git".into(), sha.into())));
+        assert!(is_commit_version(&format!(
+            "git+https://git.example.com/x.git#{sha}"
+        )));
+        assert!(!is_commit_version(
+            "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz"
+        ));
+        assert_eq!(
+            git_version_parts(&format!("git+file:///tmp/r.git#{sha}")),
+            Some(("file:///tmp/r.git".into(), sha.into()))
+        );
     }
 }

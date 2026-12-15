@@ -1,9 +1,9 @@
 //! `bitx move <from> <to>` (legacy `bit move`): a component directory (or a directory of components) moves, and
 //! .bitmap's rootDirs and the components' node_modules links follow. Component ids don't change.
 
-use std::path::{Path, PathBuf};
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -22,8 +22,13 @@ pub struct Moved {
 pub fn move_component(ws: &Workspace, cwd: &Path, from: &str, to: &str) -> Result<Vec<Moved>> {
     let rel = |p: &str| -> Result<String> {
         let abs = normalize(&cwd.join(p));
-        let r = abs.strip_prefix(&ws.root).map_err(|_| anyhow!("\"{p}\" is outside the workspace"))?;
-        Ok(r.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string())
+        let r = abs
+            .strip_prefix(&ws.root)
+            .map_err(|_| anyhow!("\"{p}\" is outside the workspace"))?;
+        Ok(r.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string())
     };
     let (from_rel, to_rel) = (rel(from)?, rel(to)?);
     if from_rel.is_empty() || to_rel.is_empty() {
@@ -31,7 +36,9 @@ pub fn move_component(ws: &Workspace, cwd: &Path, from: &str, to: &str) -> Resul
     }
     let (from_abs, to_abs) = (ws.root.join(&from_rel), ws.root.join(&to_rel));
     match (from_abs.exists(), to_abs.exists()) {
-        (true, true) => bail!("unable to move because both paths from ({from_rel}) and to ({to_rel}) already exist"),
+        (true, true) => bail!(
+            "unable to move because both paths from ({from_rel}) and to ({to_rel}) already exist"
+        ),
         (false, false) => bail!("both paths from ({from_rel}) and to ({to_rel}) do not exist"),
         _ => {}
     }
@@ -49,16 +56,34 @@ pub fn move_component(ws: &Workspace, cwd: &Path, from: &str, to: &str) -> Resul
             continue;
         };
         let id = e.id();
-        let recorded = crate::models::ModelComponent::load(&repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
-        let package = recorded.as_ref().and_then(crate::install::recorded_package_name).unwrap_or_else(|| crate::deps::detect::component_package_name(&id));
-        moved.push(Moved { id: id.to_string(), from: rd, to: new_rd.clone(), package });
+        let recorded = crate::models::ModelComponent::load(&repo, &id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.resolve(e.version()))
+            .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
+        let package = recorded
+            .as_ref()
+            .and_then(crate::install::recorded_package_name)
+            .unwrap_or_else(|| crate::deps::detect::component_package_name(&id));
+        moved.push(Moved {
+            id: id.to_string(),
+            from: rd,
+            to: new_rd.clone(),
+            package,
+        });
         e.value["rootDir"] = new_rd.into();
     }
     if moved.is_empty() {
         bail!("no component is in \"{from_rel}\" ({BIT} move moves component directories)");
     }
-    if let Some(inside) = bitmap.entries.iter().find(|e| moved.iter().all(|m| m.id != e.id().to_string()) && to_rel.starts_with(&format!("{}/", e.root_dir()))) {
-        bail!("\"{to_rel}\" is inside component {}: components can't be nested", inside.id());
+    if let Some(inside) = bitmap.entries.iter().find(|e| {
+        moved.iter().all(|m| m.id != e.id().to_string())
+            && to_rel.starts_with(&format!("{}/", e.root_dir()))
+    }) {
+        bail!(
+            "\"{to_rel}\" is inside component {}: components can't be nested",
+            inside.id()
+        );
     }
     // the forms the components' links may use for the old place (as configured, resolved - /tmp vs /private/tmp)
     let old_forms = |from: &str| -> Vec<PathBuf> {
@@ -91,17 +116,24 @@ pub fn move_component(ws: &Workspace, cwd: &Path, from: &str, to: &str) -> Resul
 /// Links under `dir` (not its dist or node_modules) that point into the old place (any of its forms) are pointed at
 /// the same path under `new`.
 fn relink(dir: &Path, olds: &[PathBuf], new: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
-            let Ok(target) = std::fs::read_link(&p) else { continue };
+            let Ok(target) = std::fs::read_link(&p) else {
+                continue;
+            };
             if let Some(rest) = olds.iter().find_map(|o| target.strip_prefix(o).ok()) {
                 let _ = crate::platform::remove_symlink(&p);
                 let _ = symlink(&new.join(rest), &p);
             }
-        } else if meta.is_dir() && !matches!(e.file_name().to_str(), Some("dist" | "node_modules")) {
+        } else if meta.is_dir() && !matches!(e.file_name().to_str(), Some("dist" | "node_modules"))
+        {
             relink(&p, olds, new);
         }
     }

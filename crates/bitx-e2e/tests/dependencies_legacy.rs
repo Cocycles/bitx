@@ -34,12 +34,23 @@ const DR: &str = "teambit.dependencies/dependency-resolver";
 
 /// `catScope()`: the names of the components in a scope directory's index whose model object exists.
 fn scope_components(scope_dir: &Path) -> Vec<String> {
-    let idx: Value = fs::read_to_string(scope_dir.join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let idx: Value = fs::read_to_string(scope_dir.join("index.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
     idx["components"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| c["hash"].as_str().is_some_and(|h| scope_dir.join("objects").join(&h[..2]).join(&h[2..]).is_file()))
+        .filter(|c| {
+            c["hash"].as_str().is_some_and(|h| {
+                scope_dir
+                    .join("objects")
+                    .join(&h[..2])
+                    .join(&h[2..])
+                    .is_file()
+            })
+        })
         .filter_map(|c| c["id"]["name"].as_str().map(str::to_string))
         .collect()
 }
@@ -67,7 +78,12 @@ fn dr_deps(h: &Helper, id: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DR)).cloned())
+        .and_then(|f| {
+            f["json"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["id"] == DR))
+                .cloned()
+        })
         .unwrap_or_else(|| panic!("no {DR} config for {id}: {show}"))["data"]["dependencies"]
         .as_array()
         .cloned()
@@ -148,7 +164,10 @@ fn deps_set_wins_over_the_workspace_version() {
     assert_eq!(c.bitmap()["comp2"]["version"], "0.0.2", "{}", c.bitmap());
     c.bit(&format!("deps set comp1 @{R}/comp2@0.0.1"));
     let deps = dr_deps(&c, "comp1");
-    let dep = deps.iter().find(|d| d["id"] == format!("{R}/comp2@0.0.1")).unwrap_or_else(|| panic!("no {R}/comp2@0.0.1 dep: {deps:?}"));
+    let dep = deps
+        .iter()
+        .find(|d| d["id"] == format!("{R}/comp2@0.0.1"))
+        .unwrap_or_else(|| panic!("no {R}/comp2@0.0.1 dep: {deps:?}"));
     assert_eq!(dep["version"], "0.0.1", "{dep}");
 }
 
@@ -165,7 +184,10 @@ fn flattened_edges_of_a_new_dependent_have_the_scope_name() {
     h.bit("tag");
     h.bit("export");
     let comp = h.json("cat-component comp1@latest");
-    let edges_ref = comp["flattenedEdgesRef"].as_str().unwrap_or_else(|| panic!("no flattenedEdgesRef: {comp}")).to_string();
+    let edges_ref = comp["flattenedEdgesRef"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no flattenedEdgesRef: {comp}"))
+        .to_string();
     let out = h.bit(&format!("cat-object {edges_ref}"));
     let edges: Value = serde_json::from_str(&out[out.find(['[', '{']).unwrap()..]).unwrap();
     let first = &edges[0];
@@ -195,7 +217,11 @@ const MISSING_PACKAGES: &str = "MissingPackagesDependenciesOnFs";
 #[test]
 fn without_bit_ignore_the_missing_package_is_an_issue() {
     let h = bit_ignore_setup();
-    assert!(all_issues(&h).contains(&MISSING_PACKAGES.to_string()), "{}", h.status());
+    assert!(
+        all_issues(&h).contains(&MISSING_PACKAGES.to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 /// … › with bit-ignore it should not show an issue.
@@ -203,8 +229,15 @@ fn without_bit_ignore_the_missing_package_is_an_issue() {
 fn bit_ignore_hides_the_missing_package() {
     let h = bit_ignore_setup();
     h.status();
-    h.write("comp1/index.ts", "// @bit-ignore\nimport lodash from 'lodash';");
-    assert!(!all_issues(&h).contains(&MISSING_PACKAGES.to_string()), "{}", h.status());
+    h.write(
+        "comp1/index.ts",
+        "// @bit-ignore\nimport lodash from 'lodash';",
+    );
+    assert!(
+        !all_issues(&h).contains(&MISSING_PACKAGES.to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 /// … › with bit-no-check it should ignore the entire file.
@@ -216,7 +249,11 @@ fn bit_no_check_ignores_the_whole_file() {
         "comp1/index.ts",
         "// @bit-no-check\nimport lodash from 'lodash';\nimport R from 'ramda';\n\nconst isPositive = require('is-positive');\n",
     );
-    assert!(!all_issues(&h).contains(&MISSING_PACKAGES.to_string()), "{}", h.status());
+    assert!(
+        !all_issues(&h).contains(&MISSING_PACKAGES.to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 // ---------------------------------------------------------------- a file-dependency with a different extension
@@ -230,7 +267,11 @@ fn file_dependency_with_another_extension_is_not_missing() {
     h.write("comp1/bar.cjs", "import { foo } from './index.js';");
     h.bit("add comp1");
     let issues = all_issues(&h);
-    assert!(!issues.contains(&"MissingDependenciesOnFs".to_string()), "{}", h.status());
+    assert!(
+        !issues.contains(&"MissingDependenciesOnFs".to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 // ---------------------------------------------------------------- dev files from env.jsonc
@@ -241,19 +282,35 @@ fn file_dependency_with_another_extension_is_not_missing() {
 fn env_jsonc_dev_patterns_turn_the_dep_into_a_dev_dep() {
     let h = Helper::with_remote(R);
     // `env.setEmptyEnv()`
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     // `populateComponents(1, false)`
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
     h.bit("add comp1");
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
     h.write("comp1/some.content.tsx", "import lodash from 'lodash';");
     h.bit("envs set comp1 empty-env");
     h.bit("install lodash");
     h.bit("status"); // the comp is loaded and its deps are in the filesystem cache
-    h.write("empty-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "patterns": { "contents": ["**/*.content.tsx"] } })).unwrap());
+    h.write(
+        "empty-env/env.jsonc",
+        &serde_json::to_string_pretty(&json!({ "patterns": { "contents": ["**/*.content.tsx"] } }))
+            .unwrap(),
+    );
     let deps = dr_deps(&h, "comp1");
-    let lodash = deps.iter().find(|d| d["id"] == "lodash").unwrap_or_else(|| panic!("no lodash dep: {deps:?}"));
+    let lodash = deps
+        .iter()
+        .find(|d| d["id"] == "lodash")
+        .unwrap_or_else(|| panic!("no lodash dep: {deps:?}"));
     assert_eq!(lodash["lifecycle"], "dev", "{lodash}");
 }

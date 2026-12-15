@@ -18,7 +18,10 @@ use common::*;
 fn add_root_key(h: &Helper, key: &str, value: &str) {
     let s = h.read("workspace.jsonc");
     let end = s.rfind('}').unwrap();
-    h.write("workspace.jsonc", &format!("{},\n  \"{key}\": {value}\n}}\n", s[..end].trim_end()));
+    h.write(
+        "workspace.jsonc",
+        &format!("{},\n  \"{key}\": {value}\n}}\n", s[..end].trim_end()),
+    );
 }
 
 /// adding a non-component key › any command should throw a descriptive error
@@ -27,7 +30,10 @@ fn a_non_component_key_is_an_error() {
     let h = Helper::with_remote("remote-scope");
     add_root_key(&h, "non-comp", "{}");
     let out = h.fails("status");
-    assert!(out.contains("unable to parse the component-id \"non-comp\" from the workspace.jsonc file"), "{out}");
+    assert!(
+        out.contains("unable to parse the component-id \"non-comp\" from the workspace.jsonc file"),
+        "{out}"
+    );
 }
 
 /// adding a non-existing component to a variant › any command should throw a ComponentNotFound error with specific
@@ -37,9 +43,16 @@ fn a_non_component_key_is_an_error() {
 fn a_non_existing_aspect_in_a_variant_is_an_error() {
     let h = Helper::new();
     h.populate(1);
-    add_root_key(&h, "teambit.workspace/variants", r#"{ "*": { "teambit.harmony/non-exist": {} } }"#);
+    add_root_key(
+        &h,
+        "teambit.workspace/variants",
+        r#"{ "*": { "teambit.harmony/non-exist": {} } }"#,
+    );
     let out = h.fails("status");
-    assert!(out.contains("your workspace.jsonc has this component-id set"), "{out}");
+    assert!(
+        out.contains("your workspace.jsonc has this component-id set"),
+        "{out}"
+    );
 }
 
 const WITH_COMMENTS: &str = r#"{
@@ -66,7 +79,10 @@ fn after_set_scope() -> String {
 #[test]
 fn keeps_comments_above_the_workspace_aspect() {
     let after = after_set_scope();
-    assert!(after.contains("// Default scope for all components in workspace."), "{after}");
+    assert!(
+        after.contains("// Default scope for all components in workspace."),
+        "{after}"
+    );
 }
 
 /// … › should preserve comments inside the workspace aspect object

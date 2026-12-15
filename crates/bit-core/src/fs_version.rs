@@ -12,9 +12,11 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde_json::{Map, Value};
 
 use crate::deps::core_aspects::is_core_aspect_package;
-use crate::env_policy::{component_policy, core_env_policy, env_jsonc_policy, self_policy, PolicyEntry};
 use crate::deps::detect::component_package_name;
 use crate::deps::{is_builtin, is_relative, package_name, scan_file};
+use crate::env_policy::{
+    component_policy, core_env_policy, env_jsonc_policy, self_policy, PolicyEntry,
+};
 use crate::models::{ext_id, ComponentId, Version};
 use crate::workspace::files::ComponentFile;
 use crate::workspace::BitMapEntry;
@@ -48,7 +50,11 @@ impl Comparable {
     pub fn from_version(v: &Version) -> Self {
         let mut c = Comparable {
             main_file: v.main_file().unwrap_or_default().to_string(),
-            files: v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect(),
+            files: v
+                .files()
+                .into_iter()
+                .map(|f| (f.relative_path, f.hash))
+                .collect(),
             ..Default::default()
         };
         c.dependencies = dep_ids(&v.value["dependencies"]);
@@ -68,7 +74,11 @@ impl Comparable {
             let Some(id) = ext_id(ext) else { continue };
             if let Some(eid) = ext.get("extensionId").filter(|e| e.is_object()) {
                 let ver = eid["version"].as_str().unwrap_or_default();
-                c.extension_dependencies.insert(if ver.is_empty() { id.clone() } else { format!("{id}@{ver}") });
+                c.extension_dependencies.insert(if ver.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{id}@{ver}")
+                });
             }
             if let Some(cfg) = clean_config(&ext["config"]) {
                 c.extensions.insert(id, cfg);
@@ -86,12 +96,42 @@ impl Comparable {
         if self.files != fs.files {
             out.push("files".into());
         }
-        set_diff(&mut out, "dependencies", &self.dependencies, &fs.dependencies);
-        set_diff(&mut out, "devDependencies", &self.dev_dependencies, &fs.dev_dependencies);
-        set_diff(&mut out, "extensionDependencies", &self.extension_dependencies, &fs.extension_dependencies);
-        map_diff(&mut out, "packageDependencies", &self.packages, &fs.packages);
-        map_diff(&mut out, "devPackageDependencies", &self.dev_packages, &fs.dev_packages);
-        map_diff(&mut out, "peerPackageDependencies", &self.peer_packages, &fs.peer_packages);
+        set_diff(
+            &mut out,
+            "dependencies",
+            &self.dependencies,
+            &fs.dependencies,
+        );
+        set_diff(
+            &mut out,
+            "devDependencies",
+            &self.dev_dependencies,
+            &fs.dev_dependencies,
+        );
+        set_diff(
+            &mut out,
+            "extensionDependencies",
+            &self.extension_dependencies,
+            &fs.extension_dependencies,
+        );
+        map_diff(
+            &mut out,
+            "packageDependencies",
+            &self.packages,
+            &fs.packages,
+        );
+        map_diff(
+            &mut out,
+            "devPackageDependencies",
+            &self.dev_packages,
+            &fs.dev_packages,
+        );
+        map_diff(
+            &mut out,
+            "peerPackageDependencies",
+            &self.peer_packages,
+            &fs.peer_packages,
+        );
         if self.overrides != fs.overrides {
             out.push("overrides".into());
         }
@@ -120,7 +160,12 @@ fn set_diff(out: &mut Vec<String>, label: &str, a: &BTreeSet<String>, b: &BTreeS
     }
 }
 
-fn map_diff(out: &mut Vec<String>, label: &str, a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) {
+fn map_diff(
+    out: &mut Vec<String>,
+    label: &str,
+    a: &BTreeMap<String, String>,
+    b: &BTreeMap<String, String>,
+) {
     for (k, v) in b {
         match a.get(k) {
             None => out.push(format!("{label}: + {k}@{v}")),
@@ -156,7 +201,9 @@ fn dep_ids(v: &Value) -> BTreeSet<String> {
         .map(|d| {
             let id = &d["id"];
             let base = match id["scope"].as_str() {
-                Some(s) if !s.is_empty() => format!("{s}/{}", id["name"].as_str().unwrap_or_default()),
+                Some(s) if !s.is_empty() => {
+                    format!("{s}/{}", id["name"].as_str().unwrap_or_default())
+                }
                 _ => id["name"].as_str().unwrap_or_default().to_string(),
             };
             match id["version"].as_str() {
@@ -169,7 +216,11 @@ fn dep_ids(v: &Value) -> BTreeSet<String> {
 
 fn str_map(v: &Value) -> BTreeMap<String, String> {
     v.as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect())
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -237,7 +288,10 @@ impl WorkspaceContext {
         };
         // its own env is `teambit.envs/env` (a variant configuring it so)
         let env_by_config = self.matching_variants(&cid, root_dir).iter().any(|v| {
-            v.contains_key("teambit.envs/env") || v.get(ENVS_ASPECT).and_then(|c| c["env"].as_str()).is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
+            v.contains_key("teambit.envs/env")
+                || v.get(ENVS_ASPECT)
+                    .and_then(|c| c["env"].as_str())
+                    .is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
         });
         let dir = self.root.join(root_dir);
         env_by_config
@@ -254,7 +308,14 @@ impl WorkspaceContext {
     /// component.json, a matching variant: what could set its env over the one its Version records.
     pub fn may_set_env(&self, e: &BitMapEntry) -> bool {
         let id = e.id();
-        e.config().is_some() || self.merge_configs.contains_key(&id) || self.root.join(e.root_dir()).join("component.json").is_file() || !self.matching_variants(&id, e.root_dir()).is_empty()
+        e.config().is_some()
+            || self.merge_configs.contains_key(&id)
+            || self
+                .root
+                .join(e.root_dir())
+                .join("component.json")
+                .is_file()
+            || !self.matching_variants(&id, e.root_dir()).is_empty()
     }
 
     /// The local scope has `id` and its latest version's env is `teambit.envs/env` (legacy isUsingEnvEnv).
@@ -265,24 +326,56 @@ impl WorkspaceContext {
             return false;
         }
         let cid = self.parse_id(id).0;
-        let Some(version) = version.filter(|v| !v.is_empty() && !self.components.contains_key(&cid)) else { return self.is_env_id(id) };
+        let Some(version) =
+            version.filter(|v| !v.is_empty() && !self.components.contains_key(&cid))
+        else {
+            return self.is_env_id(id);
+        };
         if cid.scope.is_empty() {
             return false;
         }
-        let Ok(repo) = crate::repo::Repository::open(crate::workspace::scope_path_for(&self.root)) else { return false };
-        let Some(model) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten() else { return false };
-        let Some(hash) = model.resolve(version) else { return false };
-        crate::models::Version::load(&repo, &hash).ok().flatten().and_then(|v| v.env()).is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
+        let Ok(repo) = crate::repo::Repository::open(crate::workspace::scope_path_for(&self.root))
+        else {
+            return false;
+        };
+        let Some(model) = crate::models::ModelComponent::load(&repo, &cid)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(hash) = model.resolve(version) else {
+            return false;
+        };
+        crate::models::Version::load(&repo, &hash)
+            .ok()
+            .flatten()
+            .and_then(|v| v.env())
+            .is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
     }
 
     fn scope_says_env(&self, id: &ComponentId) -> bool {
         if id.scope.is_empty() {
             return false;
         }
-        let Ok(repo) = crate::repo::Repository::open(crate::workspace::scope_path_for(&self.root)) else { return false };
-        let Some(model) = crate::models::ModelComponent::load(&repo, id).ok().flatten() else { return false };
-        let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { return false };
-        crate::models::Version::load(&repo, &head).ok().flatten().and_then(|v| v.env()).is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
+        let Ok(repo) = crate::repo::Repository::open(crate::workspace::scope_path_for(&self.root))
+        else {
+            return false;
+        };
+        let Some(model) = crate::models::ModelComponent::load(&repo, id)
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else {
+            return false;
+        };
+        crate::models::Version::load(&repo, &head)
+            .ok()
+            .flatten()
+            .and_then(|v| v.env())
+            .is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
     }
 
     /// A `scope/name@version` string as an id: a scope without a dot (a local scope like `my-scope`) can't be told from
@@ -290,7 +383,11 @@ impl WorkspaceContext {
     pub fn parse_id(&self, s: &str) -> (ComponentId, Option<String>) {
         let (cid, ver) = ComponentId::parse(s);
         if cid.scope.is_empty() {
-            if let Some(known) = self.components.keys().find(|k| !k.scope.is_empty() && k.to_string() == cid.name) {
+            if let Some(known) = self
+                .components
+                .keys()
+                .find(|k| !k.scope.is_empty() && k.to_string() == cid.name)
+            {
                 return (known.clone(), ver);
             }
             // not a workspace component (an exported env, an aspect from a remote): `scope/name`, as legacy reads
@@ -319,14 +416,25 @@ impl WorkspaceContext {
         let policy = workspace_config.map(|c| &c[DEP_RESOLVER_ASPECT]["policy"]);
         let variants = workspace_config
             .and_then(|c| c["teambit.workspace/variants"].as_object())
-            .map(|m| m.iter().filter_map(|(k, v)| v.as_object().map(|o| (k.clone(), o.clone()))).collect())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_object().map(|o| (k.clone(), o.clone())))
+                    .collect()
+            })
             .unwrap_or_default();
-        let bitmap_versions = components.iter().map(|(id, (v, _))| (id.clone(), v.clone())).collect();
+        let bitmap_versions = components
+            .iter()
+            .map(|(id, (v, _))| (id.clone(), v.clone()))
+            .collect();
         let package_root = entries.iter().find(|e| e.is_package_root()).map(|e| e.id());
         // the workspace policy: workspace.jsonc's, with a .bitmap workspace's root package.json over it per package and
         // lifecycle (legacy's merged root policy, which applyWorkspacePolicy gives the components' dependencies)
-        let mut policy_dependencies = policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default();
-        let mut policy_peers = policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default();
+        let mut policy_dependencies = policy
+            .map(|p| str_map(&p["dependencies"]))
+            .unwrap_or_default();
+        let mut policy_peers = policy
+            .map(|p| str_map(&p["peerDependencies"]))
+            .unwrap_or_default();
         let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(root);
         policy_dependencies.extend(pj_deps);
         policy_peers.extend(pj_peers);
@@ -350,11 +458,15 @@ impl WorkspaceContext {
             lock_first: false,
             exclude_variants: false,
             exclude_component_json: false,
-            aspect_configs: workspace_config.and_then(|c| c.as_object().cloned()).unwrap_or_default(),
+            aspect_configs: workspace_config
+                .and_then(|c| c.as_object().cloned())
+                .unwrap_or_default(),
             merge_configs: load_merge_configs(root),
             scan_cache: None,
             derive_manifest_deps: false,
-            component_package_json: crate::workspace::component_package_json_enabled(workspace_config),
+            component_package_json: crate::workspace::component_package_json_enabled(
+                workspace_config,
+            ),
         }
     }
 
@@ -371,7 +483,9 @@ impl WorkspaceContext {
     fn component_at(&self, ws_rel_path: &str) -> Option<ComponentId> {
         self.components
             .iter()
-            .filter(|(_, (_, dir))| ws_rel_path == dir || ws_rel_path.starts_with(&format!("{dir}/")))
+            .filter(|(_, (_, dir))| {
+                ws_rel_path == dir || ws_rel_path.starts_with(&format!("{dir}/"))
+            })
             .max_by_key(|(_, (_, dir))| dir.len())
             .map(|(id, _)| id.clone())
             // a package root owns whatever no other component does (its nested components carve theirs out); the
@@ -398,7 +512,10 @@ impl WorkspaceContext {
             }
             d = cur.parent();
         }
-        self.pkg_dir_cache.lock().unwrap().insert(key, found.clone());
+        self.pkg_dir_cache
+            .lock()
+            .unwrap()
+            .insert(key, found.clone());
         found
     }
 
@@ -406,10 +523,15 @@ impl WorkspaceContext {
     /// else any copy under node_modules/.pnpm or node_modules/.bit_roots.
     pub fn installed_package_at(&self, dir: &Path, pkg: &str, version: &str) -> Option<PathBuf> {
         let wanted = |p: &Path| -> bool {
-            std::fs::read(p.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|pj| {
-                let v = pj["version"].as_str().unwrap_or_default();
-                v == version || v == format!("0.0.0-{version}") || pj["componentId"]["version"].as_str() == Some(version)
-            })
+            std::fs::read(p.join("package.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|pj| {
+                    let v = pj["version"].as_str().unwrap_or_default();
+                    v == version
+                        || v == format!("0.0.0-{version}")
+                        || pj["componentId"]["version"].as_str() == Some(version)
+                })
         };
         if let Some(d) = self.package_dir(dir, pkg) {
             if wanted(&d) {
@@ -426,15 +548,31 @@ impl WorkspaceContext {
         found
     }
 
-    fn store_copy(&self, pkg: &str, version: &str, wanted: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    fn store_copy(
+        &self,
+        pkg: &str,
+        version: &str,
+        wanted: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
         let nm = self.root.join("node_modules");
         let flat = pkg.replace('/', "+");
         let entries = self.pnpm_entries.get_or_init(|| {
-            std::fs::read_dir(nm.join(".pnpm")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()
+            std::fs::read_dir(nm.join(".pnpm"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
         });
-        for prefix in [format!("{flat}@{version}"), format!("{flat}@0.0.0-{version}")] {
+        for prefix in [
+            format!("{flat}@{version}"),
+            format!("{flat}@0.0.0-{version}"),
+        ] {
             for name in entries {
-                if name == &prefix || name.starts_with(&format!("{prefix}_")) || name.starts_with(&format!("{prefix}(")) {
+                if name == &prefix
+                    || name.starts_with(&format!("{prefix}_"))
+                    || name.starts_with(&format!("{prefix}("))
+                {
                     let d = nm.join(".pnpm").join(name).join("node_modules").join(pkg);
                     if wanted(&d) {
                         return Some(d);
@@ -459,8 +597,13 @@ impl WorkspaceContext {
         if let Some(v) = self.pkg_json_cache.lock().unwrap().get(&key) {
             return v.clone();
         }
-        let mut d = Some(dir).filter(|_| !self.lock_first || self.locked_package_json(pkg).is_none());
-        let mut found = if self.lock_first { self.locked_package_json(pkg).map(std::sync::Arc::new) } else { None };
+        let mut d =
+            Some(dir).filter(|_| !self.lock_first || self.locked_package_json(pkg).is_none());
+        let mut found = if self.lock_first {
+            self.locked_package_json(pkg).map(std::sync::Arc::new)
+        } else {
+            None
+        };
         while let Some(cur) = d {
             let p = cur.join("node_modules").join(pkg).join("package.json");
             if let Ok(s) = std::fs::read(&p) {
@@ -472,7 +615,10 @@ impl WorkspaceContext {
             }
             d = cur.parent();
         }
-        self.pkg_json_cache.lock().unwrap().insert(key, found.clone());
+        self.pkg_json_cache
+            .lock()
+            .unwrap()
+            .insert(key, found.clone());
         found
     }
 
@@ -480,7 +626,8 @@ impl WorkspaceContext {
     /// recorded integrity, so the same every run), else its name and version.
     fn locked_package_json(&self, pkg: &str) -> Option<Value> {
         let roots = self.lock_roots.get_or_init(|| {
-            let packages = crate::workspace::manifest::read_packages(&self.root).unwrap_or(Value::Null);
+            let packages =
+                crate::workspace::manifest::read_packages(&self.root).unwrap_or(Value::Null);
             packages["roots"]
                 .as_object()
                 .into_iter()
@@ -489,15 +636,24 @@ impl WorkspaceContext {
                     let id = id.as_str()?;
                     let base = id.split('(').next()?;
                     let version = base.strip_prefix(&format!("{name}@"))?;
-                    let integrity = [id, base].iter().find_map(|k| packages["resolved"][*k]["integrity"].as_str()).map(String::from);
+                    let integrity = [id, base]
+                        .iter()
+                        .find_map(|k| packages["resolved"][*k]["integrity"].as_str())
+                        .map(String::from);
                     Some((name.clone(), (version.to_string(), integrity)))
                 })
                 .collect()
         });
         let (version, integrity) = roots.get(pkg)?;
         let stored = integrity.as_deref().and_then(|i| {
-            let dir = crate::install::registry::Store::open().ok()?.path_for(i).ok()?;
-            dir.join(".complete").exists().then(|| std::fs::read(dir.join("package.json")).ok()).flatten()
+            let dir = crate::install::registry::Store::open()
+                .ok()?
+                .path_for(i)
+                .ok()?;
+            dir.join(".complete")
+                .exists()
+                .then(|| std::fs::read(dir.join("package.json")).ok())
+                .flatten()
         });
         stored
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -508,15 +664,29 @@ impl WorkspaceContext {
     /// The env the workspace variants matching a component set (legacy hasEnvConfigured from the variants): the
     /// most specific variant's `teambit.envs/envs.env`, or an env aspect it lists (`"teambit.react/react": {}`).
     pub fn variant_env(&self, id: &ComponentId, root_dir: &str) -> Option<String> {
-        self.matching_variants(id, root_dir).into_iter().rev().find_map(|v| {
-            v.get(ENVS_ASPECT)
-                .and_then(|c| c["env"].as_str())
-                .map(|e| e.split('@').next().unwrap_or(e).to_string())
-                .or_else(|| v.keys().find(|k| !k.starts_with('$') && self.is_env_id(k.split('@').next().unwrap_or(k))).map(|k| k.split('@').next().unwrap_or(k).to_string()))
-        })
+        self.matching_variants(id, root_dir)
+            .into_iter()
+            .rev()
+            .find_map(|v| {
+                v.get(ENVS_ASPECT)
+                    .and_then(|c| c["env"].as_str())
+                    .map(|e| e.split('@').next().unwrap_or(e).to_string())
+                    .or_else(|| {
+                        v.keys()
+                            .find(|k| {
+                                !k.starts_with('$')
+                                    && self.is_env_id(k.split('@').next().unwrap_or(k))
+                            })
+                            .map(|k| k.split('@').next().unwrap_or(k).to_string())
+                    })
+            })
     }
 
-    pub(crate) fn matching_variants(&self, id: &ComponentId, root_dir: &str) -> Vec<&Map<String, Value>> {
+    pub(crate) fn matching_variants(
+        &self,
+        id: &ComponentId,
+        root_dir: &str,
+    ) -> Vec<&Map<String, Value>> {
         let mut matched: Vec<(usize, &Map<String, Value>)> = Vec::new();
         for (pattern, cfg) in &self.variants {
             if let Some(spec) = variant_specificity(pattern, id, root_dir) {
@@ -532,23 +702,42 @@ impl WorkspaceContext {
 /// configures it (legacy merges variants most-specific-first).
 /// Each component's merge config (legacy AspectsMerger: the merge-conflict file's entry, once resolved, combined
 /// with unmerged.json's mergedConfig - arrays concatenated).
-fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> {
+fn load_merge_configs(
+    root: &Path,
+) -> HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> {
     let mut out = HashMap::new();
-    let scope = [root.join(".bit"), root.join(".git").join("bit")].into_iter().find(|p| p.join("unmerged.json").exists());
+    let scope = [root.join(".bit"), root.join(".git").join("bit")]
+        .into_iter()
+        .find(|p| p.join("unmerged.json").exists());
     let mut merged: HashMap<ComponentId, Map<String, Value>> = HashMap::new();
-    if let Some(entries) = scope.and_then(|s| std::fs::read(s.join("unmerged.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+    if let Some(entries) = scope
+        .and_then(|s| std::fs::read(s.join("unmerged.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
         for e in entries.as_array().into_iter().flatten() {
             if let Some(m) = e["mergedConfig"].as_object() {
-                merged.insert(ComponentId::new(e["id"]["scope"].as_str().unwrap_or_default(), e["id"]["name"].as_str().unwrap_or_default()), m.clone());
+                merged.insert(
+                    ComponentId::new(
+                        e["id"]["scope"].as_str().unwrap_or_default(),
+                        e["id"]["name"].as_str().unwrap_or_default(),
+                    ),
+                    m.clone(),
+                );
             }
         }
     }
-    let mut conflicts: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> = HashMap::new();
+    let mut conflicts: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> =
+        HashMap::new();
     let path = root.join("merge-conflict");
     if let Ok(src) = std::fs::read_to_string(&path) {
         let divider = "-".repeat(80);
         // the kept lines with their line numbers in the file (for pointing at an invalid line)
-        let kept: Vec<(usize, &str)> = src.split('\n').enumerate().filter(|(_, l)| *l != divider && !l.starts_with('#')).map(|(i, l)| (i + 1, l)).collect();
+        let kept: Vec<(usize, &str)> = src
+            .split('\n')
+            .enumerate()
+            .filter(|(_, l)| *l != divider && !l.starts_with('#'))
+            .map(|(i, l)| (i + 1, l))
+            .collect();
         let joined = kept.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
         let mut offset = 0;
         for item in joined.split("[*]") {
@@ -572,7 +761,11 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
             };
             // (the id always has its scope here, a dotless one - a scope directory - included)
             let cid = match ComponentId::parse(id).0 {
-                c if c.scope.is_empty() => c.name.split_once('/').map(|(s, n)| ComponentId::new(s, n)).unwrap_or(c),
+                c if c.scope.is_empty() => c
+                    .name
+                    .split_once('/')
+                    .map(|(s, n)| ComponentId::new(s, n))
+                    .unwrap_or(c),
                 c => c,
             };
             conflicts.insert(cid, parsed);
@@ -602,11 +795,21 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
 /// the file's line, and what to change there. Legacy's generateMergeConflictFile writes no comma between whole-aspect
 /// conflicts whose sides fit on one line (`"id": "-"` / `"id": {}`), so keeping one side of each leaves the entries
 /// without commas - the usual cause.
-fn invalid_entry_message(path: &Path, id: &str, body: &str, e: &serde_json::Error, file_line: impl Fn(usize) -> Option<usize>) -> String {
+fn invalid_entry_message(
+    path: &Path,
+    id: &str,
+    body: &str,
+    e: &serde_json::Error,
+    file_line: impl Fn(usize) -> Option<usize>,
+) -> String {
     let lines: Vec<&str> = body.split('\n').collect();
     let msg = e.to_string();
     let msg = msg.split(" at line ").next().unwrap_or(&msg).to_string();
-    let at = |body_line: usize| file_line(body_line).map(|n| format!("{}:{n}", path.display())).unwrap_or_else(|| path.display().to_string());
+    let at = |body_line: usize| {
+        file_line(body_line)
+            .map(|n| format!("{}:{n}", path.display()))
+            .unwrap_or_else(|| path.display().to_string())
+    };
     let hint = if msg.starts_with("expected `,` or `}`") || msg.starts_with("expected `,` or `]`") {
         // the comma belongs at the end of the last non-blank line before the error
         match (1..e.line()).rev().find(|l| lines.get(l - 1).is_some_and(|s| !s.trim().is_empty())) {
@@ -616,7 +819,13 @@ fn invalid_entry_message(path: &Path, id: &str, body: &str, e: &serde_json::Erro
     } else if msg.starts_with("trailing comma") {
         "remove the comma after the last entry of the object".to_string()
     } else {
-        format!("fix the JSON at that line (`{}`)", lines.get(e.line().saturating_sub(1)).map(|s| s.trim()).unwrap_or_default())
+        format!(
+            "fix the JSON at that line (`{}`)",
+            lines
+                .get(e.line().saturating_sub(1))
+                .map(|s| s.trim())
+                .unwrap_or_default()
+        )
     };
     format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid at {}:{} ({msg}) - {hint}", at(e.line()), e.column())
 }
@@ -634,7 +843,12 @@ fn merge_with_concat(target: &mut Map<String, Value>, src: Map<String, Value>) {
     }
 }
 
-pub fn variant_aspect_config(workspace_config: &Value, id: &ComponentId, root_dir: &str, aspect: &str) -> Option<Value> {
+pub fn variant_aspect_config(
+    workspace_config: &Value,
+    id: &ComponentId,
+    root_dir: &str,
+    aspect: &str,
+) -> Option<Value> {
     let variants = workspace_config["teambit.workspace/variants"].as_object()?;
     let mut best: Option<(usize, &Value)> = None;
     for (pattern, cfg) in variants {
@@ -669,7 +883,8 @@ fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Optio
         } else {
             // a directory: the component's rootDir is it or inside it; each level is one unit
             let dir = p.trim_end_matches('/');
-            (root_dir == dir || root_dir.starts_with(&format!("{dir}/"))).then(|| dir.split('/').count() * 1000)
+            (root_dir == dir || root_dir.starts_with(&format!("{dir}/")))
+                .then(|| dir.split('/').count() * 1000)
         };
         if let Some(spec) = spec {
             if neg {
@@ -691,7 +906,10 @@ fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Optio
 fn name_pattern_specificity(name: &str, item: &str) -> Option<usize> {
     let p = item.replacen('{', "", 1).replacen('}', "", 1);
     let p = p.trim().trim_end_matches('/').trim();
-    let glob = globset::GlobBuilder::new(p).literal_separator(true).build().ok()?;
+    let glob = globset::GlobBuilder::new(p)
+        .literal_separator(true)
+        .build()
+        .ok()?;
     if !glob.compile_matcher().is_match(name) {
         return None;
     }
@@ -714,7 +932,11 @@ fn expand_extglob(p: &str) -> Vec<String> {
     let mut i = 0;
     while i < chars.len() {
         if matches!(chars[i], '+' | '@' | '?' | '*' | '!') && chars.get(i + 1) == Some(&'(') {
-            if let Some(close) = chars[i + 2..].iter().position(|c| *c == ')').map(|x| x + i + 2) {
+            if let Some(close) = chars[i + 2..]
+                .iter()
+                .position(|c| *c == ')')
+                .map(|x| x + i + 2)
+            {
                 let prefix: String = chars[..i].iter().collect();
                 let suffix: String = chars[close + 1..].iter().collect();
                 let inner: String = chars[i + 2..close].iter().collect();
@@ -742,7 +964,9 @@ pub struct DevGlobs {
 
 impl DevGlobs {
     pub fn is_match(&self, path: &str) -> bool {
-        self.groups.iter().any(|(include, exclude)| include.is_match(path) && !exclude.is_match(path))
+        self.groups
+            .iter()
+            .any(|(include, exclude)| include.is_match(path) && !exclude.is_match(path))
     }
 }
 
@@ -755,7 +979,8 @@ fn globset_of<'a>(patterns: impl Iterator<Item = &'a str>) -> GlobSet {
             }
         }
     }
-    b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+    b.build()
+        .unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
 }
 
 /// One group of patterns.
@@ -768,7 +993,8 @@ pub fn dev_globs_groups(groups: &[Vec<String>]) -> DevGlobs {
         groups: groups
             .iter()
             .map(|g| {
-                let include = globset_of(g.iter().filter(|p| !p.starts_with('!')).map(String::as_str));
+                let include =
+                    globset_of(g.iter().filter(|p| !p.starts_with('!')).map(String::as_str));
                 let exclude = globset_of(g.iter().filter_map(|p| p.strip_prefix('!')));
                 (include, exclude)
             })
@@ -782,7 +1008,13 @@ pub fn stored_dev_patterns(v: &Version) -> Vec<Vec<String>> {
     for ext in v.value["extensions"].as_array().into_iter().flatten() {
         if ext_id(ext).as_deref() == Some(DEV_FILES_ASPECT) {
             for (_, pats) in ext["data"]["devPatterns"].as_object().into_iter().flatten() {
-                out.push(pats.as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect());
+                out.push(
+                    pats.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect(),
+                );
             }
         }
     }
@@ -797,10 +1029,15 @@ fn stored_policy(v: &Version) -> Vec<PolicyEntry> {
             continue;
         }
         for p in ext["data"]["policy"].as_array().into_iter().flatten() {
-            let Some(id) = p["dependencyId"].as_str() else { continue };
+            let Some(id) = p["dependencyId"].as_str() else {
+                continue;
+            };
             out.push(PolicyEntry {
                 name: id.to_string(),
-                version: p["value"]["version"].as_str().unwrap_or_default().to_string(),
+                version: p["value"]["version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
                 lifecycle: p["lifecycleType"].as_str().unwrap_or("runtime").to_string(),
                 force: p["force"].as_bool().unwrap_or(false),
                 source: p["source"].as_str().unwrap_or_default().to_string(),
@@ -808,7 +1045,15 @@ fn stored_policy(v: &Version) -> Vec<PolicyEntry> {
                 value: Some(p["value"].clone()),
                 hidden: p["hidden"].as_bool(),
                 // (the recorded key order kept)
-                force_first: p.as_object().and_then(|o| Some(o.keys().position(|k| k == "force")? < o.keys().position(|k| k == "hidden")?)).unwrap_or(false),
+                force_first: p
+                    .as_object()
+                    .and_then(|o| {
+                        Some(
+                            o.keys().position(|k| k == "force")?
+                                < o.keys().position(|k| k == "hidden")?,
+                        )
+                    })
+                    .unwrap_or(false),
             });
         }
     }
@@ -818,7 +1063,10 @@ fn stored_policy(v: &Version) -> Vec<PolicyEntry> {
 /// The env's env.jsonc `patterns` by name (with what it extends), as legacy's dev-files reads them from the env
 /// component's manifest (computeDevPatternsFromEnvJsoncFile): a workspace env's, else the installed env package's at
 /// the env's version (`id@version`). None for a core env, or an env without patterns.
-pub fn env_jsonc_named_patterns_of(ctx: &WorkspaceContext, env: &str) -> Option<Map<String, Value>> {
+pub fn env_jsonc_named_patterns_of(
+    ctx: &WorkspaceContext,
+    env: &str,
+) -> Option<Map<String, Value>> {
     let (bare, ver) = match env.split_once('@') {
         Some((b, v)) => (b, Some(v)),
         None => (env, None),
@@ -840,7 +1088,14 @@ pub fn stored_dev_pattern_groups(v: &Version) -> Vec<(String, Vec<String>)> {
     for ext in v.value["extensions"].as_array().into_iter().flatten() {
         if ext_id(ext).as_deref() == Some(DEV_FILES_ASPECT) {
             for (k, pats) in ext["data"]["devPatterns"].as_object().into_iter().flatten() {
-                out.push((k.clone(), pats.as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()));
+                out.push((
+                    k.clone(),
+                    pats.as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect(),
+                ));
             }
         }
     }
@@ -849,7 +1104,12 @@ pub fn stored_dev_pattern_groups(v: &Version) -> Vec<(String, Vec<String>)> {
 
 /// The env's current policy for its users: workspace env.jsonc → the installed env package at the
 /// component's env version → core env. None means "use the stored policy".
-fn current_env_policy(ctx: &WorkspaceContext, env_id: &str, env_version: Option<&str>, comp_dir: &Path) -> Option<Vec<PolicyEntry>> {
+fn current_env_policy(
+    ctx: &WorkspaceContext,
+    env_id: &str,
+    env_version: Option<&str>,
+    comp_dir: &Path,
+) -> Option<Vec<PolicyEntry>> {
     let cid = ctx.parse_id(env_id).0;
     if let Some((_, root_dir)) = ctx.components.get(&cid) {
         return env_jsonc_policy(&ctx.root.join(root_dir)).map(|p| component_policy(&p));
@@ -960,7 +1220,10 @@ impl FsIssues {
     /// The missing packages legacy reports as MissingPackagesDependenciesOnFs: `missing_packages` (which install
     /// also reads) without the ones only a forced `+` policy entry asks for - those are MissingManuallyConfiguredPackages.
     pub fn missing_on_fs(&self) -> BTreeSet<String> {
-        self.missing_packages.difference(&self.missing_plus_only).cloned().collect()
+        self.missing_packages
+            .difference(&self.missing_plus_only)
+            .cloned()
+            .collect()
     }
 }
 
@@ -981,14 +1244,21 @@ pub fn from_filesystem(
         // (manifest mode: a package that isn't published and has no entry file - a type-test project, a fixture - has
         // no main to lose)
         let unpublished_manifest = !ctx.root.join(crate::workspace::BITMAP).exists()
-            && std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|pj| !crate::workspace::manifest::publishes(&pj));
+            && std::fs::read(comp_dir.join("package.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|pj| !crate::workspace::manifest::publishes(&pj));
         if !unpublished_manifest {
             issues.main_file_removed = Some(entry.main_file().to_string());
         }
     }
     // custom package names of the model's component deps (`packageName` in dependency-resolver data)
     let mut known_packages: HashMap<String, ComponentId> = HashMap::new();
-    for dep in model_c.dependencies.iter().chain(model_c.dev_dependencies.iter()) {
+    for dep in model_c
+        .dependencies
+        .iter()
+        .chain(model_c.dev_dependencies.iter())
+    {
         let cid = ComponentId::parse(dep).0;
         known_packages.insert(component_package_name(&cid), cid);
     }
@@ -997,22 +1267,33 @@ pub fn from_filesystem(
             continue;
         }
         for d in ext["data"]["dependencies"].as_array().into_iter().flatten() {
-            if let (Some(pkg), Some(cid)) = (d["packageName"].as_str(), d["componentId"].as_object()) {
+            if let (Some(pkg), Some(cid)) =
+                (d["packageName"].as_str(), d["componentId"].as_object())
+            {
                 let cid = ComponentId::new(
-                    cid.get("scope").and_then(|v| v.as_str()).unwrap_or_default(),
+                    cid.get("scope")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
                     cid.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
                 );
                 known_packages.insert(pkg.to_string(), cid);
             }
         }
     }
-    let mut c = Comparable { main_file: entry.main_file().to_string(), files: file_hashes.clone(), ..Default::default() };
+    let mut c = Comparable {
+        main_file: entry.main_file().to_string(),
+        files: file_hashes.clone(),
+        ..Default::default()
+    };
 
     // ---- extensions: bitmap config → model specific → variants → model non-specific
     let mut final_ext: BTreeMap<String, (Value, Option<String>)> = BTreeMap::new();
     let mut removed: BTreeSet<String> = BTreeSet::new();
     let mut env_seen: Option<String> = None;
-    let mut add = |key: &str, cfg: &Value, version: Option<String>, final_ext: &mut BTreeMap<String, (Value, Option<String>)>| {
+    let mut add = |key: &str,
+                   cfg: &Value,
+                   version: Option<String>,
+                   final_ext: &mut BTreeMap<String, (Value, Option<String>)>| {
         let (bare, ver) = match key.rsplit_once('@') {
             Some((b, v)) if !b.is_empty() => (b.to_string(), Some(v.to_string())),
             _ => (key.to_string(), None),
@@ -1045,9 +1326,17 @@ pub fn from_filesystem(
         None => None,
     };
     if let Some(mut mc) = merge_config {
-        if let Some(env) = mc.get(ENVS_ASPECT).and_then(|e| e["env"].as_str()).map(String::from) {
+        if let Some(env) = mc
+            .get(ENVS_ASPECT)
+            .and_then(|e| e["env"].as_str())
+            .map(String::from)
+        {
             let specific = mc[ENVS_ASPECT]["__specific"] == true;
-            let extra = if specific { serde_json::json!({ "__specific": true }) } else { serde_json::json!({}) };
+            let extra = if specific {
+                serde_json::json!({ "__specific": true })
+            } else {
+                serde_json::json!({})
+            };
             let mut envs = serde_json::json!({ "env": env.split('@').next().unwrap_or(&env) });
             if specific {
                 envs["__specific"] = true.into();
@@ -1055,13 +1344,36 @@ pub fn from_filesystem(
             mc.insert(ENVS_ASPECT.into(), envs);
             mc.insert(env, extra);
         }
-        if let Some(policy) = mc.get_mut(DEP_RESOLVER_ASPECT).and_then(|c| c.get_mut("policy")).and_then(|p| p.as_object_mut()) {
-            for (field, lifecycle) in [("dependencies", "dependencies"), ("devDependencies", "devDependencies"), ("peerDependencies", "peerDependencies")] {
-                let Some(list) = policy.get(field).and_then(|l| l.as_array()).cloned() else { continue };
+        if let Some(policy) = mc
+            .get_mut(DEP_RESOLVER_ASPECT)
+            .and_then(|c| c.get_mut("policy"))
+            .and_then(|p| p.as_object_mut())
+        {
+            for (field, lifecycle) in [
+                ("dependencies", "dependencies"),
+                ("devDependencies", "devDependencies"),
+                ("peerDependencies", "peerDependencies"),
+            ] {
+                let Some(list) = policy.get(field).and_then(|l| l.as_array()).cloned() else {
+                    continue;
+                };
                 for d in list.iter().filter(|d| d["force"] != true) {
-                    merge_auto.push((lifecycle, d["name"].as_str().unwrap_or_default().to_string(), d["version"].as_str().unwrap_or_default().to_string()));
+                    merge_auto.push((
+                        lifecycle,
+                        d["name"].as_str().unwrap_or_default().to_string(),
+                        d["version"].as_str().unwrap_or_default().to_string(),
+                    ));
                 }
-                let forced: Map<String, Value> = list.iter().filter(|d| d["force"] == true).map(|d| (d["name"].as_str().unwrap_or_default().to_string(), d["version"].clone())).collect();
+                let forced: Map<String, Value> = list
+                    .iter()
+                    .filter(|d| d["force"] == true)
+                    .map(|d| {
+                        (
+                            d["name"].as_str().unwrap_or_default().to_string(),
+                            d["version"].clone(),
+                        )
+                    })
+                    .collect();
                 if forced.is_empty() {
                     policy.shift_remove(field);
                 } else {
@@ -1075,19 +1387,31 @@ pub fn from_filesystem(
     }
     // the component's component.json (legacy ComponentJsonFile origin), after .bitmap and the merge config; its
     // `propagate` (false by default) decides whether the variants and the model's non-specific config apply too
-    let config_file = if ctx.exclude_component_json { None } else { crate::component_json::ComponentJson::load(&comp_dir)? };
+    let config_file = if ctx.exclude_component_json {
+        None
+    } else {
+        crate::component_json::ComponentJson::load(&comp_dir)?
+    };
     if let Some(cj) = &config_file {
         for (k, v) in &cj.extensions {
             add(k, v, None, &mut final_ext);
         }
     }
     let mut propagate = config_file.as_ref().is_none_or(|c| c.propagate);
-    let model_exts: Vec<&Value> = model.value["extensions"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let model_exts: Vec<&Value> = model.value["extensions"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
     let model_ext_version = |e: &Value| e["extensionId"]["version"].as_str().map(String::from);
     // legacy's filterEnvsFromExtensionsIfNeeded: once a source set the env, the env a later source carries (its own
     // extension entry) doesn't count - an env changed by .bitmap or a merge replaces the one the Version had
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
-    let env_set = |final_ext: &BTreeMap<String, (Value, Option<String>)>| final_ext.get(ENVS_ASPECT).and_then(|(c, _)| c["env"].as_str()).map(bare);
+    let env_set = |final_ext: &BTreeMap<String, (Value, Option<String>)>| {
+        final_ext
+            .get(ENVS_ASPECT)
+            .and_then(|(c, _)| c["env"].as_str())
+            .map(bare)
+    };
     let model_env = model_exts
         .iter()
         .find(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT))
@@ -1127,7 +1451,10 @@ pub fn from_filesystem(
     propagate = propagate && variants_propagate;
     for variant in variants {
         let current = env_set(&final_ext);
-        let variant_env = variant.get(ENVS_ASPECT).and_then(|c| c["env"].as_str()).map(bare);
+        let variant_env = variant
+            .get(ENVS_ASPECT)
+            .and_then(|c| c["env"].as_str())
+            .map(bare);
         for (k, v) in variant {
             if VARIANT_INTERNAL_FIELDS.contains(&k.as_str()) {
                 continue;
@@ -1155,17 +1482,26 @@ pub fn from_filesystem(
     issues.dropped_envs = dropped_envs;
     // only the first env counts
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {
-        env_seen = cfg["env"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string());
+        env_seen = cfg["env"]
+            .as_str()
+            .map(|s| s.split('@').next().unwrap_or(s).to_string());
     }
     // a core aspect configured by its own aspect (teambit.envs/envs's env, dependency-resolver's policy)
     // keeps that entry, like legacy
     for (eid, (cfg, ver)) in &final_ext {
-        let is_core = match model_exts.iter().find(|e| ext_id(e).as_deref() == Some(eid.as_str())) {
+        let is_core = match model_exts
+            .iter()
+            .find(|e| ext_id(e).as_deref() == Some(eid.as_str()))
+        {
             Some(e) => !e.get("extensionId").is_some_and(|x| x.is_object()),
             None => is_core_aspect_id(eid),
         };
         if !is_core {
-            let ws_ver = ctx.components.get(&ctx.parse_id(eid).0).map(|(v, _)| v.clone()).filter(|v| !v.is_empty());
+            let ws_ver = ctx
+                .components
+                .get(&ctx.parse_id(eid).0)
+                .map(|(v, _)| v.clone())
+                .filter(|v| !v.is_empty());
             let ver = ws_ver.or_else(|| ver.clone());
             c.extension_dependencies.insert(match ver {
                 Some(v) => format!("{eid}@{v}"),
@@ -1176,7 +1512,13 @@ pub fn from_filesystem(
             // (manifest mode: the snap leaves out a package name Bit derives anyway, so the comparison does too -
             // else every tagged package reads as modified. A Version tagged before that, which recorded the derived
             // name, still compares equal: the name is the same either way)
-            if eid == "teambit.pkg/pkg" && !ctx.root.join(crate::workspace::BITMAP).exists() && !model_c.extensions.get(eid).is_some_and(|m| m["packageJson"]["name"] == clean["packageJson"]["name"]) {
+            if eid == "teambit.pkg/pkg"
+                && !ctx.root.join(crate::workspace::BITMAP).exists()
+                && !model_c
+                    .extensions
+                    .get(eid)
+                    .is_some_and(|m| m["packageJson"]["name"] == clean["packageJson"]["name"])
+            {
                 crate::version_builder::drop_derived_package_name(&mut clean, &id);
             }
             c.extensions.insert(eid.clone(), clean);
@@ -1193,12 +1535,20 @@ pub fn from_filesystem(
         // dependency and a peer stays a peer)
         // (mergePolices reverses the whole list, so within a lifecycle the entries are in reverse config order; an
         // entry with no value - null, "" - is no entry: VariantPolicy's entriesFromObjectKey skips falsy values)
-        for (key, lifecycle) in [("peerDependencies", "peer"), ("devDependencies", "dev"), ("dependencies", "runtime")] {
+        for (key, lifecycle) in [
+            ("peerDependencies", "peer"),
+            ("devDependencies", "dev"),
+            ("dependencies", "runtime"),
+        ] {
             for (name, ver) in cfg["policy"][key].as_object().into_iter().flatten().rev() {
                 if crate::version_builder::js_falsy(ver) {
                     continue;
                 }
-                let version = ver.as_str().map(String::from).or_else(|| ver["version"].as_str().map(String::from)).unwrap_or_default();
+                let version = ver
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| ver["version"].as_str().map(String::from))
+                    .unwrap_or_default();
                 policy.push(PolicyEntry {
                     name: name.clone(),
                     version,
@@ -1241,19 +1591,35 @@ pub fn from_filesystem(
     // what's hidden - decide them as a .bitmap component's: what `bitx deps fix` brings the package.json to)
     // (and a .bitmap workspace that asks for it: `componentPackageJson`)
     if !ctx.root.join(crate::workspace::BITMAP).exists() || ctx.component_package_json {
-        if let Some(pj) = std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        if let Some(pj) = std::fs::read(comp_dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        {
             // the exceptions (legacy's component policy, written by `bitx deps set/remove`): a version forces a
             // package in, "-" leaves a detected one out - first, so they win over the fields below
-            for (key, lifecycle) in [("devDependencies", "dev"), ("dependencies", "runtime"), ("peerDependencies", "peer")] {
+            for (key, lifecycle) in [
+                ("devDependencies", "dev"),
+                ("dependencies", "runtime"),
+                ("peerDependencies", "peer"),
+            ] {
                 for (name, ver) in pj["bit"][key].as_object().into_iter().flatten() {
-                    let version = ver.as_str().map(String::from).or_else(|| ver["version"].as_str().map(String::from)).unwrap_or_default();
+                    let version = ver
+                        .as_str()
+                        .map(String::from)
+                        .or_else(|| ver["version"].as_str().map(String::from))
+                        .unwrap_or_default();
                     if version.is_empty() || policy.iter().any(|p| p.name == *name) {
                         continue;
                     }
                     policy.push(PolicyEntry::new(name, &version, lifecycle, true, "config"));
                 }
             }
-            for (key, lifecycle) in [("devDependencies", "dev"), ("dependencies", "runtime"), ("optionalDependencies", "runtime"), ("peerDependencies", "peer")] {
+            for (key, lifecycle) in [
+                ("devDependencies", "dev"),
+                ("dependencies", "runtime"),
+                ("optionalDependencies", "runtime"),
+                ("peerDependencies", "peer"),
+            ] {
                 for (name, ver) in pj[key].as_object().into_iter().flatten() {
                     if policy.iter().any(|p| p.name == *name) {
                         continue;
@@ -1264,7 +1630,11 @@ pub fn from_filesystem(
                     policy.push(PolicyEntry {
                         name: name.clone(),
                         // a pnpm catalog version (`catalog:`) is its range from pnpm-workspace.yaml
-                        version: crate::workspace::manifest::resolve_catalog(&ctx.root, name, ver.as_str().unwrap_or_default()),
+                        version: crate::workspace::manifest::resolve_catalog(
+                            &ctx.root,
+                            name,
+                            ver.as_str().unwrap_or_default(),
+                        ),
                         lifecycle: lifecycle.into(),
                         // one of the workspace's own packages is the workspace component, at its workspace version,
                         // whatever range names it (`workspace:*`, or `^5.49.2` - not a version to fetch from a scope)
@@ -1289,24 +1659,45 @@ pub fn from_filesystem(
         // kept while it recorded Bit's fallback env (the env didn't load then): what the Version recorded is only the
         // last resort
         .or_else(|| {
-            let mut ordered: Vec<&String> = model_exts.iter().filter_map(|e| ext_id(e)).filter_map(|n| final_ext.get_key_value(&n).map(|(k, _)| k)).collect();
+            let mut ordered: Vec<&String> = model_exts
+                .iter()
+                .filter_map(|e| ext_id(e))
+                .filter_map(|n| final_ext.get_key_value(&n).map(|(k, _)| k))
+                .collect();
             for k in final_ext.keys() {
                 if !ordered.contains(&k) {
                     ordered.push(k);
                 }
             }
-            ordered.into_iter().find(|k| ctx.parse_id(k).0 != id && ctx.is_env_at(k, final_ext.get(*k).and_then(|(_, v)| v.as_deref()))).cloned()
+            ordered
+                .into_iter()
+                .find(|k| {
+                    ctx.parse_id(k).0 != id
+                        && ctx.is_env_at(k, final_ext.get(*k).and_then(|(_, v)| v.as_deref()))
+                })
+                .cloned()
         })
         .or_else(|| model.env());
     // a workspace env is at its .bitmap version (as loaded before a snap makes its new one), else as configured
-    let ws_env_version = |e: &str| ctx.bitmap_versions.get(&ctx.parse_id(e).0).cloned().filter(|v| !v.is_empty());
-    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())) {
-        Some(v) => format!("{e}@{v}"),
-        None => e.clone(),
+    let ws_env_version = |e: &str| {
+        ctx.bitmap_versions
+            .get(&ctx.parse_id(e).0)
+            .cloned()
+            .filter(|v| !v.is_empty())
+    };
+    issues.env = env_id.as_ref().map(|e| {
+        match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())) {
+            Some(v) => format!("{e}@{v}"),
+            None => e.clone(),
+        }
     });
     // the env's env.jsonc `patterns` (a workspace env's, or the installed env's) make dev files as they are now:
     // legacy reads the env's current manifest, its groups replacing the ones the version recorded
-    if let Some((env, named)) = issues.env.as_deref().and_then(|e| Some((e, env_jsonc_named_patterns_of(ctx, e)?))) {
+    if let Some((env, named)) = issues
+        .env
+        .as_deref()
+        .and_then(|e| Some((e, env_jsonc_named_patterns_of(ctx, e)?)))
+    {
         let mut groups = stored_dev_pattern_groups(model);
         crate::env_aspects::apply_env_jsonc_patterns(&mut groups, &named, env);
         dev_groups = groups.into_iter().map(|(_, p)| p).collect();
@@ -1316,10 +1707,32 @@ pub fn from_filesystem(
     if dev_groups.is_empty() && !ctx.root.join(crate::workspace::BITMAP).exists() {
         if let Some(env) = env_id.as_deref() {
             let patterns = if crate::env_policy::is_core_env(env) {
-                Some(["**/*.spec.*", "**/*.test.*", "**/*.composition.*", "**/*.compositions.*", "**/*.docs.*"].iter().map(|s| s.to_string()).collect())
+                Some(
+                    [
+                        "**/*.spec.*",
+                        "**/*.test.*",
+                        "**/*.composition.*",
+                        "**/*.compositions.*",
+                        "**/*.docs.*",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                )
             } else {
-                let version = issues.env.as_deref().and_then(|e| e.rsplit_once('@')).map(|(_, v)| v.to_string()).unwrap_or_default();
-                ctx.installed_package_at(&comp_dir, &component_package_name(&ctx.parse_id(env).0), &version).and_then(|d| crate::env_policy::env_jsonc_patterns(&d)).filter(|p| !p.is_empty())
+                let version = issues
+                    .env
+                    .as_deref()
+                    .and_then(|e| e.rsplit_once('@'))
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default();
+                ctx.installed_package_at(
+                    &comp_dir,
+                    &component_package_name(&ctx.parse_id(env).0),
+                    &version,
+                )
+                .and_then(|d| crate::env_policy::env_jsonc_patterns(&d))
+                .filter(|p| !p.is_empty())
             };
             if let Some(p) = patterns {
                 dev_groups.push(p);
@@ -1331,10 +1744,32 @@ pub fn from_filesystem(
         // stories, build configs (vite.config.ts, tailwind.config.js): their imports are dev dependencies
         dev_groups.push(
             [
-                "**/*.test.*", "**/*.spec.*", "**/*.bench.*", "**/*.stories.*", "**/*.story.*", "**/*.config.*", "**/*.test-d.*", "**/*.spec-d.*",
-                "**/test-setup.*", "**/setup-tests.*", "**/setupTests.*", "**/vitest.setup.*", "**/jest.setup.*",
-                "**/__tests__/**", "**/__test__/**", "**/__mocks__/**", "**/__fixtures__/**", "**/__testfixtures__/**", "**/fixtures/**",
-                "**/test/**", "**/tests/**", "**/e2e/**", "**/bench/**", "**/benchmarks/**", "**/scripts/**", "**/stories/**",
+                "**/*.test.*",
+                "**/*.spec.*",
+                "**/*.bench.*",
+                "**/*.stories.*",
+                "**/*.story.*",
+                "**/*.config.*",
+                "**/*.test-d.*",
+                "**/*.spec-d.*",
+                "**/test-setup.*",
+                "**/setup-tests.*",
+                "**/setupTests.*",
+                "**/vitest.setup.*",
+                "**/jest.setup.*",
+                "**/__tests__/**",
+                "**/__test__/**",
+                "**/__mocks__/**",
+                "**/__fixtures__/**",
+                "**/__testfixtures__/**",
+                "**/fixtures/**",
+                "**/test/**",
+                "**/tests/**",
+                "**/e2e/**",
+                "**/bench/**",
+                "**/benchmarks/**",
+                "**/scripts/**",
+                "**/stories/**",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -1345,10 +1780,19 @@ pub fn from_filesystem(
     let stored = stored_policy(model);
     // an env component (it carries the teambit.envs/env aspect) also applies its own env.jsonc peers
     // envs.isEnv: env data type "env", or an env plugin file (`*.bit-env.*`), or the env aspect itself
-    let is_env = model_exts.iter().any(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT) && e["data"]["type"] == "env")
-        || files.iter().any(|f| f.relative_path.rsplit('/').next().is_some_and(|n| n.contains(".bit-env.")))
+    let is_env = model_exts
+        .iter()
+        .any(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT) && e["data"]["type"] == "env")
+        || files.iter().any(|f| {
+            f.relative_path
+                .rsplit('/')
+                .next()
+                .is_some_and(|n| n.contains(".bit-env."))
+        })
         || final_ext.contains_key("teambit.envs/env")
-        || model_exts.iter().any(|e| ext_id(e).as_deref() == Some("teambit.envs/env"));
+        || model_exts
+            .iter()
+            .any(|e| ext_id(e).as_deref() == Some("teambit.envs/env"));
     // the env's own peers (its selfPolicy), in env.jsonc order: what legacy's applyAutoDetectedPeersFromEnvOnEnvItSelf
     // sets the env's packages from
     let mut env_self: Vec<PolicyEntry> = Vec::new();
@@ -1360,7 +1804,10 @@ pub fn from_filesystem(
                     .map(|mut e| {
                         // `+`, `+^`, `+~`: take the version installed in the workspace
                         if let Some(rest) = e.version.strip_prefix('+') {
-                            if let Some(installed) = ctx.package_json(&comp_dir, &e.name).and_then(|pj| pj["version"].as_str().map(String::from)) {
+                            if let Some(installed) = ctx
+                                .package_json(&comp_dir, &e.name)
+                                .and_then(|pj| pj["version"].as_str().map(String::from))
+                            {
                                 e.version = format!("{rest}{installed}");
                             }
                         }
@@ -1374,7 +1821,11 @@ pub fn from_filesystem(
     } else if crate::env_policy::is_core_env(&id.to_string()) {
         // a core env (teambit.harmony/aspect, teambit.mdx/readme…) is an env too: its legacy
         // peerDependencies are runtime dependencies of its own (includeLegacyPeersInSelfPolicy)
-        let stored_own: Vec<PolicyEntry> = stored.iter().filter(|p| p.source == "env-own").cloned().collect();
+        let stored_own: Vec<PolicyEntry> = stored
+            .iter()
+            .filter(|p| p.source == "env-own")
+            .cloned()
+            .collect();
         if !stored_own.is_empty() {
             policy.extend(stored_own);
         } else if let Some(core) = core_env_policy(&id.to_string()) {
@@ -1390,7 +1841,8 @@ pub fn from_filesystem(
                     hidden: Some(false),
                     force_first: false,
                 };
-                e.value = Some(serde_json::json!({ "version": e.version, "resolveFromEnv": false }));
+                e.value =
+                    Some(serde_json::json!({ "version": e.version, "resolveFromEnv": false }));
                 policy.push(e);
             }
             // (reversed by mergePolices, like an env.jsonc's peers)
@@ -1398,7 +1850,9 @@ pub fn from_filesystem(
             policy[n..].reverse();
         }
     }
-    let env_version = env_id.as_ref().and_then(|e| final_ext.get(e).and_then(|(_, v)| v.clone()));
+    let env_version = env_id
+        .as_ref()
+        .and_then(|e| final_ext.get(e).and_then(|(_, v)| v.clone()));
     // no env configured nor recorded (a component never snapped): legacy's default env, whose policy the first snap
     // records (new_component_base) - so a new component's forced packages are the ones its snap will have: missing
     // ones are issues now and `install` installs them, rather than the issue showing up only once it's snapped.
@@ -1410,12 +1864,20 @@ pub fn from_filesystem(
             && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
         default_applies.then(|| "teambit.harmony/node".to_string())
     });
-    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    match policy_env
+        .as_deref()
+        .and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir))
+    {
         Some(entries) => policy.extend(entries),
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
     // other recorded sources (slots, root policy…) are kept as stored
-    policy.extend(stored.iter().filter(|p| !matches!(p.source.as_str(), "env" | "env-own" | "config")).cloned());
+    policy.extend(
+        stored
+            .iter()
+            .filter(|p| !matches!(p.source.as_str(), "env" | "env-own" | "config"))
+            .cloned(),
+    );
     // same package + lifecycle: the higher-priority source wins (config > env-own > env)
     let mut seen_pl: BTreeSet<(String, String)> = BTreeSet::new();
     policy.retain(|p| seen_pl.insert((p.name.clone(), p.lifecycle.clone())));
@@ -1440,8 +1902,18 @@ pub fn from_filesystem(
     // project's or a Java module's: their manifests say what they depend on, and a script or web asset they carry
     // (a bundled UI, a minified app.js) isn't an npm package's code
     let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
-    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
-    walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
+    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component {
+        Vec::new()
+    } else {
+        files.iter().collect()
+    };
+    walk.sort_by(|a, b| {
+        a.relative_path
+            .matches('/')
+            .count()
+            .cmp(&b.relative_path.matches('/').count())
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
     // manifest mode: a file in a folder with its own package.json (a project template create-vite ships, a test
     // fixture package) belongs to that package - its imports aren't this one's dependencies
     let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
@@ -1449,26 +1921,53 @@ pub fn from_filesystem(
     // imports, not anything in a package that isn't published (a private app, a fixture, a playground), not a file a
     // build or framework generates (an import into a git-ignored dist/, SvelteKit's `./$types`): those stay the repo's
     // own tools' to check
-    let published = !manifest_mode || std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_none_or(|pj| crate::workspace::manifest::publishes(&pj));
+    let published = !manifest_mode
+        || std::fs::read(comp_dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .is_none_or(|pj| crate::workspace::manifest::publishes(&pj));
     issues.missing_packages_soft = manifest_mode && !published;
     // manifest mode: modules the package's own declaration files declare (`declare module '@vite/env'` - a virtual
     // module its build provides) aren't packages; nor is an optional dependency missing when it isn't installed (a
     // platform's binary: napi-windows-process-start-time on macOS)
     let (ambient_modules, optional_deps): (BTreeSet<String>, BTreeSet<String>) = if manifest_mode {
         let mut ambient = BTreeSet::new();
-        for f in files.iter().filter(|f| f.relative_path.ends_with(".d.ts") || f.relative_path.ends_with(".d.mts") || f.relative_path.ends_with(".d.cts")) {
-            let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };
+        for f in files.iter().filter(|f| {
+            f.relative_path.ends_with(".d.ts")
+                || f.relative_path.ends_with(".d.mts")
+                || f.relative_path.ends_with(".d.cts")
+        }) {
+            let Ok(src) = std::fs::read_to_string(&f.abs) else {
+                continue;
+            };
             for line in src.lines() {
                 let t = line.trim_start();
-                let Some(rest) = t.strip_prefix("declare module ") else { continue };
+                let Some(rest) = t.strip_prefix("declare module ") else {
+                    continue;
+                };
                 let rest = rest.trim_start();
-                let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
-                if let Some(name) = rest[1..].split(q).next().filter(|n| !n.is_empty() && !n.contains('*')) {
+                let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+                    continue;
+                };
+                if let Some(name) = rest[1..]
+                    .split(q)
+                    .next()
+                    .filter(|n| !n.is_empty() && !n.contains('*'))
+                {
                     ambient.insert(name.to_string());
                 }
             }
         }
-        let optional = std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|pj| pj["optionalDependencies"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()).unwrap_or_default();
+        let optional = std::fs::read(comp_dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|pj| {
+                pj["optionalDependencies"]
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
         (ambient, optional)
     } else {
         (BTreeSet::new(), BTreeSet::new())
@@ -1479,13 +1978,18 @@ pub fn from_filesystem(
             return true;
         }
         let target = normalize(&format!("{file_dir}/{spec}"));
-        ws_ignore.get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(&ctx.root, false).ok()).as_ref().is_some_and(|ig| ig.is_ignored(&target))
+        ws_ignore
+            .get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(&ctx.root, false).ok())
+            .as_ref()
+            .is_some_and(|ig| ig.is_ignored(&target))
     };
     let mut nested_dirs: HashMap<String, bool> = HashMap::new();
     let mut in_nested_package = |rel: &str| -> bool {
         let mut dir = rel.rsplit_once('/').map(|(d, _)| d.to_string());
         while let Some(d) = dir {
-            let hit = *nested_dirs.entry(d.clone()).or_insert_with(|| comp_dir.join(&d).join("package.json").is_file());
+            let hit = *nested_dirs
+                .entry(d.clone())
+                .or_insert_with(|| comp_dir.join(&d).join("package.json").is_file());
             if hit {
                 return true;
             }
@@ -1497,10 +2001,15 @@ pub fn from_filesystem(
         if manifest_mode && in_nested_package(&f.relative_path) {
             continue;
         }
-        let cached = ctx.scan_cache.as_ref().zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
+        let cached = ctx
+            .scan_cache
+            .as_ref()
+            .zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
         let specs = match cached {
             Some((cache, hash)) => cache.scan(&f.relative_path, &f.abs, hash),
-            None => std::fs::read_to_string(&f.abs).ok().and_then(|src| scan_file(&f.relative_path, &src)),
+            None => std::fs::read_to_string(&f.abs)
+                .ok()
+                .and_then(|src| scan_file(&f.relative_path, &src)),
         };
         let Some(specs) = specs else { continue };
         let is_dev = dev.is_match(&f.relative_path);
@@ -1517,24 +2026,48 @@ pub fn from_filesystem(
         for spec in specs {
             // manifest mode: `~x` is a bundler alias in a script (Node never resolves it) - only a stylesheet's `~pkg`
             // names a package; and Yarn PnP's virtual `pnpapi` is never installed
-            let style = [".css", ".scss", ".sass", ".less", ".styl"].iter().any(|e| f.relative_path.ends_with(e));
-            let class = if !ctx.root.join(crate::workspace::BITMAP).exists() && ((spec.starts_with('~') && !style) || spec == "pnpapi" || ambient_modules.contains(spec.as_str())) {
+            let style = [".css", ".scss", ".sass", ".less", ".styl"]
+                .iter()
+                .any(|e| f.relative_path.ends_with(e));
+            let class = if !ctx.root.join(crate::workspace::BITMAP).exists()
+                && ((spec.starts_with('~') && !style)
+                    || spec == "pnpapi"
+                    || ambient_modules.contains(spec.as_str()))
+            {
                 Import::Ignored
             } else {
                 classify(ctx, &id, &comp_dir, &known_packages, &file_dir, &spec)
             };
-            issues.trace.push((f.relative_path.clone(), spec.clone(), format!("{}{class:?}", if is_dev { "dev " } else { "" })));
+            issues.trace.push((
+                f.relative_path.clone(),
+                spec.clone(),
+                format!("{}{class:?}", if is_dev { "dev " } else { "" }),
+            ));
             match class {
                 // within the component, an import of a directory (`.`, `x/..`): resolved, but legacy flags it
-                Import::Ignored if spec == "." || spec.ends_with("/..") => issues.import_from_directory.entry(f.relative_path.clone()).or_default().push(spec.clone()),
+                Import::Ignored if spec == "." || spec.ends_with("/..") => issues
+                    .import_from_directory
+                    .entry(f.relative_path.clone())
+                    .or_default()
+                    .push(spec.clone()),
                 Import::Ignored => {}
                 // a missing file with an extension whose name without it is one of the component's files
                 // (`require.resolve('./config/x.js')` with `config/x.cjs`): legacy takes it as fine, the file may be
                 // what a build outputs (processMissing)
                 Import::MissingFile if has_file_by_stem(&files, root_dir, &file_dir, &spec) => {}
-                Import::MissingFile if manifest_mode && (is_dev || !published || generated_target(&file_dir, &spec)) => {}
-                Import::MissingFile => issues.missing_files.entry(f.relative_path.clone()).or_default().push(spec.clone()),
-                Import::Untracked => issues.untracked.entry(f.relative_path.clone()).or_default().push(spec.clone()),
+                Import::MissingFile
+                    if manifest_mode
+                        && (is_dev || !published || generated_target(&file_dir, &spec)) => {}
+                Import::MissingFile => issues
+                    .missing_files
+                    .entry(f.relative_path.clone())
+                    .or_default()
+                    .push(spec.clone()),
+                Import::Untracked => issues
+                    .untracked
+                    .entry(f.relative_path.clone())
+                    .or_default()
+                    .push(spec.clone()),
                 // (manifest mode: a package importing its own name - Node resolves it through its exports)
                 Import::SelfReference if manifest_mode => {}
                 Import::SelfReference => issues.self_reference = true,
@@ -1545,39 +2078,76 @@ pub fn from_filesystem(
                     // that isn't published - a dependency still, not an issue)
                     if !(manifest_mode && (is_dev || !published)) {
                         issues.relative_to_components.insert(other.to_string());
-                        issues.relative_imports.entry(f.relative_path.clone()).or_default().push((spec.clone(), other.to_string()));
+                        issues
+                            .relative_imports
+                            .entry(f.relative_path.clone())
+                            .or_default()
+                            .push((spec.clone(), other.to_string()));
                     }
-                    let map = if is_dev { &mut comp_dev } else { &mut comp_runtime };
+                    let map = if is_dev {
+                        &mut comp_dev
+                    } else {
+                        &mut comp_runtime
+                    };
                     map.insert(other, ver);
                 }
                 Import::Component(other, ver, pkg) => {
                     // core aspects aren't component dependencies to legacy's check
-                    let core = is_core_aspect_id(&other.to_string()) || crate::env_policy::is_core_env(&other.to_string()) || pkg == "@teambit/harmony";
-                    if let Some(nm) = (!core).then(|| non_main_import(ctx, f.abs.parent().unwrap_or(&comp_dir), &pkg, &spec)).flatten() {
+                    let core = is_core_aspect_id(&other.to_string())
+                        || crate::env_policy::is_core_env(&other.to_string())
+                        || pkg == "@teambit/harmony";
+                    if let Some(nm) = (!core)
+                        .then(|| {
+                            non_main_import(ctx, f.abs.parent().unwrap_or(&comp_dir), &pkg, &spec)
+                        })
+                        .flatten()
+                    {
                         // manifest mode: a deep import (`@repo/test-utils/ref-stability`) is how npm workspaces share
                         // files - fine as long as Node resolves it: no `exports` map, or one that exposes the subpath
                         let manifest = !ctx.root.join(crate::workspace::BITMAP).exists();
-                        let sub = spec.strip_prefix(pkg.as_str()).unwrap_or("").trim_start_matches('/');
+                        let sub = spec
+                            .strip_prefix(pkg.as_str())
+                            .unwrap_or("")
+                            .trim_start_matches('/');
                         let allowed = manifest
-                            && ctx.package_dir(f.abs.parent().unwrap_or(&comp_dir), &pkg).is_some_and(|d| {
-                                std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|pj| exports_allow(&pj["exports"], sub))
-                            });
+                            && ctx
+                                .package_dir(f.abs.parent().unwrap_or(&comp_dir), &pkg)
+                                .is_some_and(|d| {
+                                    std::fs::read(d.join("package.json"))
+                                        .ok()
+                                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                                        .is_some_and(|pj| exports_allow(&pj["exports"], sub))
+                                });
                         if !allowed {
-                            issues.import_non_main.entry(f.relative_path.clone()).or_default().push(nm);
+                            issues
+                                .import_non_main
+                                .entry(f.relative_path.clone())
+                                .or_default()
+                                .push(nm);
                         }
                     }
                     // a component outside the workspace is used through its installed package: not installed, it's
                     // missing (legacy's "missing packages or links from node_modules to the source")
-                    if !core && !ctx.packages.contains_key(&pkg) && ctx.package_json(&comp_dir, &pkg).is_none() {
+                    if !core
+                        && !ctx.packages.contains_key(&pkg)
+                        && ctx.package_json(&comp_dir, &pkg).is_none()
+                    {
                         issues.missing_packages.insert(pkg.clone());
                     }
                     file_comps.push(other.clone());
                     comp_pkg.insert(other.clone(), pkg);
-                    let map = if is_dev { &mut comp_dev } else { &mut comp_runtime };
+                    let map = if is_dev {
+                        &mut comp_dev
+                    } else {
+                        &mut comp_runtime
+                    };
                     map.insert(other, ver);
                 }
                 Import::Package(name, installed) => {
-                    if !installed && !model_has_package(&model_c, &name) && !optional_deps.contains(&name) {
+                    if !installed
+                        && !model_has_package(&model_c, &name)
+                        && !optional_deps.contains(&name)
+                    {
                         issues.missing_packages.insert(name.clone());
                     }
                     if is_ts && !name.starts_with("@types/") {
@@ -1601,14 +2171,29 @@ pub fn from_filesystem(
             let target = match ctx.components.get(c).filter(|_| file_relative.contains(c)) {
                 Some((_, dir)) => dir.clone(),
                 None => {
-                    let pkg = comp_pkg.get(c).cloned().unwrap_or_else(|| component_package_name(c));
-                    let found = ctx.package_dir(&ctx.root.join(&file_dir), &pkg).and_then(|d| d.strip_prefix(&ctx.root).ok().map(|r| r.to_string_lossy().into_owned()));
-                    found.or_else(|| ctx.components.get(c).map(|(_, dir)| dir.clone())).unwrap_or_else(|| format!("node_modules/{pkg}"))
+                    let pkg = comp_pkg
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| component_package_name(c));
+                    let found = ctx
+                        .package_dir(&ctx.root.join(&file_dir), &pkg)
+                        .and_then(|d| {
+                            d.strip_prefix(&ctx.root)
+                                .ok()
+                                .map(|r| r.to_string_lossy().into_owned())
+                        });
+                    found
+                        .or_else(|| ctx.components.get(c).map(|(_, dir)| dir.clone()))
+                        .unwrap_or_else(|| format!("node_modules/{pkg}"))
                 }
             };
             format!("{}/", relative_to(root_dir, &target))
         });
-        let comp_order = if is_dev { &mut comp_order_dev } else { &mut comp_order_rt };
+        let comp_order = if is_dev {
+            &mut comp_order_dev
+        } else {
+            &mut comp_order_rt
+        };
         for c in file_comps {
             if !comp_order.contains(&c) {
                 comp_order.push(c);
@@ -1616,8 +2201,18 @@ pub fn from_filesystem(
         }
         // (packages too: one installed in the component's own node_modules sorts after those found up the tree)
         file_pkgs.sort_by_cached_key(|p| {
-            let found = ctx.package_dir(&ctx.root.join(&file_dir), p).and_then(|d| d.strip_prefix(&ctx.root).ok().map(|r| r.to_string_lossy().replace('\\', "/")));
-            format!("{}/", relative_to(root_dir, &found.unwrap_or_else(|| format!("node_modules/{p}"))))
+            let found = ctx.package_dir(&ctx.root.join(&file_dir), p).and_then(|d| {
+                d.strip_prefix(&ctx.root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            });
+            format!(
+                "{}/",
+                relative_to(
+                    root_dir,
+                    &found.unwrap_or_else(|| format!("node_modules/{p}"))
+                )
+            )
         });
         // a TS file's @types/X go in before the file's own packages, always among the dev packages
         // (_addTypesPackagesForTypeScript runs before processPackages assigns them); kept only when a version is known
@@ -1629,7 +2224,11 @@ pub fn from_filesystem(
                 }
             }
         }
-        let pkg_order = if is_dev { &mut pkg_order_dev } else { &mut pkg_order_rt };
+        let pkg_order = if is_dev {
+            &mut pkg_order_dev
+        } else {
+            &mut pkg_order_rt
+        };
         for p in file_pkgs {
             if !pkg_order.contains(&p) {
                 pkg_order.push(p);
@@ -1640,9 +2239,17 @@ pub fn from_filesystem(
     // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
     // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
     // recording them now would mark every existing crate modified.)
-    if core_env_component && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) {
-        for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
-            let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
+    if core_env_component
+        && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir)
+            != Some(crate::toolchain::Toolchain::Cargo)
+    {
+        for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir)
+        {
+            let ver = ctx
+                .components
+                .get(&cid)
+                .map(|(v, _)| v.clone())
+                .unwrap_or_default();
             if dev {
                 comp_dev.insert(cid, ver);
             } else {
@@ -1658,7 +2265,13 @@ pub fn from_filesystem(
     // (not hashed), "-" → dropped, dev/runtime → moved
     let mut pending_env_peers: Vec<(ComponentId, String, String, Option<bool>)> = Vec::new();
     for p in policy.iter().filter(|p| !p.force) {
-        let Some(cid) = comp_pkg.iter().find(|(_, pkg)| **pkg == p.name).map(|(c, _)| c.clone()) else { continue };
+        let Some(cid) = comp_pkg
+            .iter()
+            .find(|(_, pkg)| **pkg == p.name)
+            .map(|(c, _)| c.clone())
+        else {
+            continue;
+        };
         let ver = comp_runtime.remove(&cid).or_else(|| comp_dev.remove(&cid));
         let Some(ver) = ver else { continue };
         match (p.version.as_str(), p.lifecycle.as_str()) {
@@ -1681,7 +2294,12 @@ pub fn from_filesystem(
     }
     // version resolution order (dependencies-versions-resolver.ts): forced exact version → .bitmap →
     // installed (pkg in workspace policy) → installed (pkg in auto-detect overrides) → model → installed
-    let auto_detect_pkgs: BTreeSet<&str> = policy.iter().chain(merge_overrides.iter()).filter(|p| !p.force).map(|p| p.name.as_str()).collect();
+    let auto_detect_pkgs: BTreeSet<&str> = policy
+        .iter()
+        .chain(merge_overrides.iter())
+        .filter(|p| !p.force)
+        .map(|p| p.name.as_str())
+        .collect();
     // the overrides strategy: forced entries with a valid component version (ranges coerced); env-own entries
     // of workspace components are skipped so their .bitmap version wins
     let forced_exact: HashMap<&str, String> = policy
@@ -1691,11 +2309,20 @@ pub fn from_filesystem(
         .filter_map(|p| valid_component_version(&p.version).map(|v| (p.name.as_str(), v)))
         .collect();
     let resolve_comp_version = |cid: &ComponentId, pkg: Option<&String>| -> String {
-        let installed = || pkg.and_then(|p| ctx.package_json(&comp_dir, p)).and_then(|pj| {
-            pj["componentId"]["version"].as_str().or_else(|| pj["version"].as_str()).map(String::from)
-        });
+        let installed = || {
+            pkg.and_then(|p| ctx.package_json(&comp_dir, p))
+                .and_then(|pj| {
+                    pj["componentId"]["version"]
+                        .as_str()
+                        .or_else(|| pj["version"].as_str())
+                        .map(String::from)
+                })
+        };
         let from_model = || {
-            model_c.dependencies.iter().chain(model_c.dev_dependencies.iter())
+            model_c
+                .dependencies
+                .iter()
+                .chain(model_c.dev_dependencies.iter())
                 .find_map(|d| d.strip_prefix(&format!("{cid}@")).map(String::from))
         };
         if let Some(v) = pkg.and_then(|p| forced_exact.get(p.as_str())) {
@@ -1704,7 +2331,9 @@ pub fn from_filesystem(
         // a component deleted on the lane whose package `delete --lane` pinned to its main tag: not a workspace
         // component any more (legacy leaves removed components out), so the installed main version - not its lane
         // snap, nor the deletion being snapped
-        if ctx.soft_removed.contains(cid) && pkg.is_some_and(|p| ctx.policy_dependencies.contains_key(p)) {
+        if ctx.soft_removed.contains(cid)
+            && pkg.is_some_and(|p| ctx.policy_dependencies.contains_key(p))
+        {
             if let Some(v) = installed() {
                 return v;
             }
@@ -1720,7 +2349,10 @@ pub fn from_filesystem(
             }
         }
         // the merge config (the last dependency field that lists it), when a valid component version
-        if let Some(v) = pkg.and_then(|p| merge_auto.iter().rev().find(|(_, n, _)| n == p)).and_then(|(_, _, v)| valid_component_version(v)) {
+        if let Some(v) = pkg
+            .and_then(|p| merge_auto.iter().rev().find(|(_, n, _)| n == p))
+            .and_then(|(_, _, v)| valid_component_version(v))
+        {
             return v;
         }
         if pkg.is_some_and(|p| auto_detect_pkgs.contains(p.as_str())) {
@@ -1733,18 +2365,30 @@ pub fn from_filesystem(
     for (cid, range, pkg, optional) in pending_env_peers {
         let version = resolve_comp_version(&cid, Some(&pkg));
         issues.env_peer_components.retain(|e| e.0 != cid);
-        issues.env_peer_components.push((cid, version, range, pkg, optional, "env".to_string()));
+        issues
+            .env_peer_components
+            .push((cid, version, range, pkg, optional, "env".to_string()));
     }
     // a component whose package the workspace policy lists as a peer is a peer dependency (legacy's
     // applyWorkspacePolicy): recorded with the policy's range, outside the hashed dependency fields
     let mut comp_peers: Vec<(ComponentId, String, String)> = Vec::new();
     // the component's own config removing that peer ("-"): legacy applies it after the workspace policy, so
     // the peer goes (and a forced runtime entry, below, may add it back as a dependency)
-    let peer_removed = |name: &str| policy.iter().any(|x| x.force && x.version == "-" && x.lifecycle == "peer" && x.name == name);
-    for (map, out) in [(&comp_runtime, &mut c.dependencies), (&comp_dev, &mut c.dev_dependencies)] {
+    let peer_removed = |name: &str| {
+        policy
+            .iter()
+            .any(|x| x.force && x.version == "-" && x.lifecycle == "peer" && x.name == name)
+    };
+    for (map, out) in [
+        (&comp_runtime, &mut c.dependencies),
+        (&comp_dev, &mut c.dev_dependencies),
+    ] {
         for cid in map.keys() {
             let ver = resolve_comp_version(cid, comp_pkg.get(cid));
-            let pkg = comp_pkg.get(cid).cloned().unwrap_or_else(|| component_package_name(cid));
+            let pkg = comp_pkg
+                .get(cid)
+                .cloned()
+                .unwrap_or_else(|| component_package_name(cid));
             if ctx.policy_peers.contains_key(&pkg) && peer_removed(&pkg) {
                 continue;
             }
@@ -1755,11 +2399,28 @@ pub fn from_filesystem(
                 continue;
             }
             // the dependency is a peer by its own config (`bitx set-peer`: `bit.peer` in its package.json)
-            if let Some(pj) = ctx.package_json(&comp_dir, &pkg).filter(|pj| pj["bit"]["peer"] == true) {
-                let concrete = pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from).unwrap_or_else(|| if ver.is_empty() { "0.0.1-new".into() } else { ver.clone() });
+            if let Some(pj) = ctx
+                .package_json(&comp_dir, &pkg)
+                .filter(|pj| pj["bit"]["peer"] == true)
+            {
+                let concrete = pj["version"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        if ver.is_empty() {
+                            "0.0.1-new".into()
+                        } else {
+                            ver.clone()
+                        }
+                    });
                 let range = match pj["bit"]["defaultPeerRange"].as_str() {
                     None => "*".to_string(),
-                    Some(p @ ("~" | "^" | ">=")) if crate::semver::Semver::parse(&concrete).is_some() => format!("{p}{concrete}"),
+                    Some(p @ ("~" | "^" | ">="))
+                        if crate::semver::Semver::parse(&concrete).is_some() =>
+                    {
+                        format!("{p}{concrete}")
+                    }
                     Some(p @ ("~" | "^" | ">=")) => format!("{p}0.0.0-{concrete}"),
                     Some(r) => r.to_string(),
                 };
@@ -1768,7 +2429,11 @@ pub fn from_filesystem(
                 }
                 continue;
             }
-            out.insert(if ver.is_empty() { cid.to_string() } else { format!("{cid}@{ver}") });
+            out.insert(if ver.is_empty() {
+                cid.to_string()
+            } else {
+                format!("{cid}@{ver}")
+            });
         }
     }
 
@@ -1789,7 +2454,10 @@ pub fn from_filesystem(
             return v.clone();
         }
         model_pkg_version(name)
-            .or_else(|| ctx.package_json(&comp_dir, name).and_then(|p| p["version"].as_str().map(String::from)))
+            .or_else(|| {
+                ctx.package_json(&comp_dir, name)
+                    .and_then(|p| p["version"].as_str().map(String::from))
+            })
             .unwrap_or_default()
     };
     // a package with no version to record (not installed, not in the workspace policy nor the model: a missing
@@ -1813,8 +2481,17 @@ pub fn from_filesystem(
         if c.packages.contains_key(&t) || c.dev_packages.contains_key(&t) {
             continue;
         }
-        let from_merge = merge_auto.iter().rev().find(|(_, n, _)| *n == t).map(|(_, _, v)| v);
-        let v = ctx.policy_dependencies.get(&t).or_else(|| ctx.policy_peers.get(&t)).or(from_merge).or_else(|| model_c.dev_packages.get(&t));
+        let from_merge = merge_auto
+            .iter()
+            .rev()
+            .find(|(_, n, _)| *n == t)
+            .map(|(_, _, v)| v);
+        let v = ctx
+            .policy_dependencies
+            .get(&t)
+            .or_else(|| ctx.policy_peers.get(&t))
+            .or(from_merge)
+            .or_else(|| model_c.dev_packages.get(&t));
         if let Some(v) = v.filter(|v| v.as_str() != "-") {
             c.dev_packages.insert(t, v.clone());
         }
@@ -1837,17 +2514,32 @@ pub fn from_filesystem(
     }
     // a "-" policy for a package that is a workspace component removes the component dependency (legacy); a package
     // it removes isn't missing either
-    for p in policy.iter().chain(merge_overrides.iter()).filter(|p| p.version == "-") {
+    for p in policy
+        .iter()
+        .chain(merge_overrides.iter())
+        .filter(|p| p.version == "-")
+    {
         issues.missing_packages.remove(&p.name);
-        if let Some(cid) = ctx.packages.get(&p.name).or_else(|| known_packages.get(&p.name)).cloned() {
+        if let Some(cid) = ctx
+            .packages
+            .get(&p.name)
+            .or_else(|| known_packages.get(&p.name))
+            .cloned()
+        {
             c.dependencies.retain(|d| ctx.parse_id(d).0 != cid);
             c.dev_dependencies.retain(|d| ctx.parse_id(d).0 != cid);
         }
     }
     // auto-detect overrides (env/variants policy, force:false, then the merge config's), only for detected packages
-    for p in policy.iter().chain(merge_overrides.iter()).filter(|p| !p.force) {
+    for p in policy
+        .iter()
+        .chain(merge_overrides.iter())
+        .filter(|p| !p.force)
+    {
         let name = &p.name;
-        let detected = c.packages.contains_key(name) || c.dev_packages.contains_key(name) || c.peer_packages.contains_key(name);
+        let detected = c.packages.contains_key(name)
+            || c.dev_packages.contains_key(name)
+            || c.peer_packages.contains_key(name);
         if !detected {
             continue;
         }
@@ -1869,7 +2561,10 @@ pub fn from_filesystem(
         touched.push((name.clone(), p.source.clone(), first.optional, first.hidden));
         // "+": the version installed for the component (legacy); not installed, it's a missing package
         let version = if p.version == "+" {
-            match ctx.package_json(&comp_dir, name).and_then(|pj| pj["version"].as_str().map(String::from)) {
+            match ctx
+                .package_json(&comp_dir, name)
+                .and_then(|pj| pj["version"].as_str().map(String::from))
+            {
                 Some(v) => v,
                 None => {
                     issues.missing_packages.insert(name.clone());
@@ -1904,7 +2599,11 @@ pub fn from_filesystem(
         "devDependencies" => 1,
         _ => 2,
     };
-    for p in policy.iter().filter(|p| p.force && p.version == "-").chain(policy.iter().filter(|p| p.force && p.version != "-")) {
+    for p in policy
+        .iter()
+        .filter(|p| p.force && p.version == "-")
+        .chain(policy.iter().filter(|p| p.force && p.version != "-"))
+    {
         let key = match p.lifecycle.as_str() {
             "peer" => "peerDependencies",
             "dev" => "devDependencies",
@@ -1917,10 +2616,22 @@ pub fn from_filesystem(
                 _ => c.packages.remove(&p.name),
             };
             if removed.is_some() && p.source == "config" {
-                issues.manually_removed.entry(key.into()).or_default().push(p.name.clone());
+                issues
+                    .manually_removed
+                    .entry(key.into())
+                    .or_default()
+                    .push(p.name.clone());
             }
-            c.overrides.entry(key.into()).or_default().insert(p.name.clone(), p.version.clone());
-            if !issues.ordered.overrides.iter().any(|(k, n)| k == key && *n == p.name) {
+            c.overrides
+                .entry(key.into())
+                .or_default()
+                .insert(p.name.clone(), p.version.clone());
+            if !issues
+                .ordered
+                .overrides
+                .iter()
+                .any(|(k, n)| k == key && *n == p.name)
+            {
                 issues.ordered.overrides.push((key.into(), p.name.clone()));
             }
             continue;
@@ -1928,8 +2639,16 @@ pub fn from_filesystem(
         if !seen_versioned.insert(p.name.as_str()) {
             continue;
         }
-        c.overrides.entry(key.into()).or_default().insert(p.name.clone(), p.version.clone());
-        if !issues.ordered.overrides.iter().any(|(k, n)| k == key && *n == p.name) {
+        c.overrides
+            .entry(key.into())
+            .or_default()
+            .insert(p.name.clone(), p.version.clone());
+        if !issues
+            .ordered
+            .overrides
+            .iter()
+            .any(|(k, n)| k == key && *n == p.name)
+        {
             issues.ordered.overrides.push((key.into(), p.name.clone()));
         }
         let in_place = match p.lifecycle.as_str() {
@@ -1941,22 +2660,36 @@ pub fn from_filesystem(
         c.dev_packages.remove(&p.name);
         c.peer_packages.remove(&p.name);
         // a forced package that is a component becomes a component dependency
-        let as_component = ctx.packages.get(&p.name).or_else(|| known_packages.get(&p.name)).cloned().or_else(|| {
-            ctx.package_json(&comp_dir, &p.name).and_then(|pj| {
-                pj.get("componentId").filter(|x| x.is_object()).map(|cid| {
-                    ComponentId::new(cid["scope"].as_str().unwrap_or_default(), cid["name"].as_str().unwrap_or_default())
+        let as_component = ctx
+            .packages
+            .get(&p.name)
+            .or_else(|| known_packages.get(&p.name))
+            .cloned()
+            .or_else(|| {
+                ctx.package_json(&comp_dir, &p.name).and_then(|pj| {
+                    pj.get("componentId").filter(|x| x.is_object()).map(|cid| {
+                        ComponentId::new(
+                            cid["scope"].as_str().unwrap_or_default(),
+                            cid["name"].as_str().unwrap_or_default(),
+                        )
+                    })
                 })
-            })
-        });
+            });
         if let Some(cid) = as_component {
-            comp_pkg.entry(cid.clone()).or_insert_with(|| p.name.clone());
+            comp_pkg
+                .entry(cid.clone())
+                .or_insert_with(|| p.name.clone());
             let version = resolve_comp_version(&cid, Some(&p.name));
             let entry = format!("{cid}@{version}");
             c.dependencies.retain(|d| ctx.parse_id(d).0 != cid);
             c.dev_dependencies.retain(|d| ctx.parse_id(d).0 != cid);
             // the workspace policy lists its package as a peer: a peer wins (applyWorkspacePolicy), unless the
             // component's config removes the peer
-            if let Some(range) = ctx.policy_peers.get(&p.name).filter(|_| !peer_removed(&p.name)) {
+            if let Some(range) = ctx
+                .policy_peers
+                .get(&p.name)
+                .filter(|_| !peer_removed(&p.name))
+            {
                 if !comp_peers.iter().any(|(id, _, _)| *id == cid) {
                     comp_peers.push((cid.clone(), version.clone(), range.clone()));
                 }
@@ -1977,7 +2710,14 @@ pub fn from_filesystem(
                 "peer" => {
                     issues.env_peer_components.retain(|e| e.0 != cid);
                     // (recorded with the entry's source: the component's config, when it lists the peer)
-                    issues.env_peer_components.push((cid.clone(), version.clone(), p.version.clone(), p.name.clone(), p.optional, p.source.clone()));
+                    issues.env_peer_components.push((
+                        cid.clone(),
+                        version.clone(),
+                        p.version.clone(),
+                        p.name.clone(),
+                        p.optional,
+                        p.source.clone(),
+                    ));
                 }
                 _ => {
                     c.dependencies.insert(entry);
@@ -2002,7 +2742,10 @@ pub fn from_filesystem(
         // reads `missing_packages`) and, unless a file imports it (then it's missing on the filesystem), a manually
         // configured one missing (legacy's MissingManuallyConfiguredPackages)
         let version = if p.version == "+" {
-            match ctx.package_json(&comp_dir, &p.name).and_then(|pj| pj["version"].as_str().map(String::from)) {
+            match ctx
+                .package_json(&comp_dir, &p.name)
+                .and_then(|pj| pj["version"].as_str().map(String::from))
+            {
                 Some(v) => v,
                 None => {
                     if issues.missing_packages.insert(p.name.clone()) {
@@ -2044,19 +2787,36 @@ pub fn from_filesystem(
     // ---- recorded order
     // a scope without a dot (a local scope like `my-scope`) can't be told from the name by the string's form: the ids
     // known here (detected dependencies, workspace components) resolve it
-    let known: HashMap<String, ComponentId> =
-        comp_runtime.keys().chain(comp_dev.keys()).chain(ctx.components.keys()).map(|id| (id.to_string(), id.clone())).collect();
+    let known: HashMap<String, ComponentId> = comp_runtime
+        .keys()
+        .chain(comp_dev.keys())
+        .chain(ctx.components.keys())
+        .map(|id| (id.to_string(), id.clone()))
+        .collect();
     let parse_dep = |d: &str| -> (ComponentId, String) {
         let (cid, ver) = ComponentId::parse(d);
-        (known.get(&cid.to_string()).cloned().unwrap_or(cid), ver.unwrap_or_default())
+        (
+            known.get(&cid.to_string()).cloned().unwrap_or(cid),
+            ver.unwrap_or_default(),
+        )
     };
-    let runtime_ids: Vec<(ComponentId, String)> = c.dependencies.iter().map(|d| parse_dep(d)).collect();
-    let dev_ids: Vec<(ComponentId, String)> = c.dev_dependencies.iter().map(|d| parse_dep(d)).collect();
-    let pkg_name_of = |cid: &ComponentId| comp_pkg.get(cid).cloned().unwrap_or_else(|| component_package_name(cid));
+    let runtime_ids: Vec<(ComponentId, String)> =
+        c.dependencies.iter().map(|d| parse_dep(d)).collect();
+    let dev_ids: Vec<(ComponentId, String)> =
+        c.dev_dependencies.iter().map(|d| parse_dep(d)).collect();
+    let pkg_name_of = |cid: &ComponentId| {
+        comp_pkg
+            .get(cid)
+            .cloned()
+            .unwrap_or_else(|| component_package_name(cid))
+    };
     for (dev, list) in [(false, &runtime_ids), (true, &dev_ids)] {
         let comp_order = if dev { &comp_order_dev } else { &comp_order_rt };
         let mut ordered: Vec<&(ComponentId, String)> = Vec::new();
-        for cid in comp_order.iter().chain(manual_comps.iter().filter(|m| !comp_order.contains(m))) {
+        for cid in comp_order
+            .iter()
+            .chain(manual_comps.iter().filter(|m| !comp_order.contains(m)))
+        {
             if let Some(x) = list.iter().find(|(id, _)| id == cid) {
                 ordered.push(x);
             }
@@ -2067,17 +2827,37 @@ pub fn from_filesystem(
             }
         }
         for (cid, ver) in ordered {
-            issues.ordered.components.push(OrderedComponentDep { id: cid.clone(), version: ver.clone(), package_name: pkg_name_of(cid), dev, peer_range: None });
+            issues.ordered.components.push(OrderedComponentDep {
+                id: cid.clone(),
+                version: ver.clone(),
+                package_name: pkg_name_of(cid),
+                dev,
+                peer_range: None,
+            });
         }
     }
     for (cid, ver, range) in &comp_peers {
-        issues.ordered.components.push(OrderedComponentDep { id: cid.clone(), version: ver.clone(), package_name: pkg_name_of(cid), dev: false, peer_range: Some(range.clone()) });
+        issues.ordered.components.push(OrderedComponentDep {
+            id: cid.clone(),
+            version: ver.clone(),
+            package_name: pkg_name_of(cid),
+            dev: false,
+            peer_range: Some(range.clone()),
+        });
     }
     let touched_names: Vec<&String> = touched.iter().map(|t| &t.0).collect();
-    let pkg_order: Vec<String> = pkg_order_rt.iter().chain(pkg_order_dev.iter()).cloned().collect();
+    let pkg_order: Vec<String> = pkg_order_rt
+        .iter()
+        .chain(pkg_order_dev.iter())
+        .cloned()
+        .collect();
     issues.ordered.imported = pkg_order.iter().cloned().collect();
     issues.ordered.imported_runtime = pkg_order_rt.iter().cloned().collect();
-    for (lifecycle, map) in [("runtime", &c.packages), ("dev", &c.dev_packages), ("peer", &c.peer_packages)] {
+    for (lifecycle, map) in [
+        ("runtime", &c.packages),
+        ("dev", &c.dev_packages),
+        ("peer", &c.peer_packages),
+    ] {
         let pkg_order: &Vec<String> = match lifecycle {
             "runtime" => &pkg_order_rt,
             "dev" => &pkg_order_dev,
@@ -2085,8 +2865,18 @@ pub fn from_filesystem(
         };
         // a detected package: "auto", unless a forced entry updated it in place
         let detected = |name: &String| {
-            let (source, optional, hidden) = in_place_src.get(name).cloned().unwrap_or_else(|| ("auto".into(), None, None));
-            OrderedPackageDep { name: name.clone(), version: map[name].clone(), lifecycle, source, optional, hidden }
+            let (source, optional, hidden) = in_place_src
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| ("auto".into(), None, None));
+            OrderedPackageDep {
+                name: name.clone(),
+                version: map[name].clone(),
+                lifecycle,
+                source,
+                optional,
+                hidden,
+            }
         };
         for name in pkg_order {
             if map.contains_key(name) && !touched_names.contains(&name) {
@@ -2100,12 +2890,22 @@ pub fn from_filesystem(
         }
         for (name, source, optional, hidden) in &touched {
             if let Some(v) = map.get(name) {
-                issues.ordered.packages.push(OrderedPackageDep { name: name.clone(), version: v.clone(), lifecycle, source: source.clone(), optional: *optional, hidden: *hidden });
+                issues.ordered.packages.push(OrderedPackageDep {
+                    name: name.clone(),
+                    version: v.clone(),
+                    lifecycle,
+                    source: source.clone(),
+                    optional: *optional,
+                    hidden: *hidden,
+                });
             }
         }
     }
     issues.ordered.policy = policy.clone();
-    issues.extensions = final_ext.iter().map(|(k, (cfg, ver))| (k.clone(), cfg.clone(), ver.clone())).collect();
+    issues.extensions = final_ext
+        .iter()
+        .map(|(k, (cfg, ver))| (k.clone(), cfg.clone(), ver.clone()))
+        .collect();
     Ok((c, issues))
 }
 
@@ -2140,30 +2940,49 @@ pub fn is_core_aspect_id(id: &str) -> bool {
 /// the package compiled (its `dist` exists), eslintrc configs excepted. A compiled package resolves to its main;
 
 /// one whose main is missing (`dist` without its entry) falls back to its sources.
-fn non_main_import(ctx: &WorkspaceContext, from_dir: &std::path::Path, pkg: &str, spec: &str) -> Option<String> {
+fn non_main_import(
+    ctx: &WorkspaceContext,
+    from_dir: &std::path::Path,
+    pkg: &str,
+    spec: &str,
+) -> Option<String> {
     let dir = ctx.package_dir(from_dir, pkg)?;
-    let sub = spec.strip_prefix(pkg).unwrap_or("").trim_start_matches('/').to_string();
+    let sub = spec
+        .strip_prefix(pkg)
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_string();
     let key = (dir.clone(), sub);
     if let Some(v) = ctx.non_main_cache.lock().unwrap().get(&key) {
         return v.clone();
     }
     let found = non_main_file(&dir, pkg, &key.1);
-    ctx.non_main_cache.lock().unwrap().insert(key, found.clone());
+    ctx.non_main_cache
+        .lock()
+        .unwrap()
+        .insert(key, found.clone());
     found
 }
 
 /// Node resolves `<pkg>/<sub>` through the package's `exports`: no map at all (every file reachable), or one with
 /// `./<sub>`, a pattern matching it (`./*`, `./utils/*`) or a folder mapping (`./utils/`)
 fn exports_allow(exports: &Value, sub: &str) -> bool {
-    let Value::Object(map) = exports else { return exports.is_null() };
+    let Value::Object(map) = exports else {
+        return exports.is_null();
+    };
     if !map.keys().any(|k| k.starts_with('.')) {
         return false;
     }
     let want = format!("./{sub}");
-    let stems: Vec<String> = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].iter().filter_map(|e| want.strip_suffix(e).map(String::from)).collect();
+    let stems: Vec<String> = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]
+        .iter()
+        .filter_map(|e| want.strip_suffix(e).map(String::from))
+        .collect();
     map.iter().filter(|(_, v)| !v.is_null()).any(|(k, _)| {
         let hit = |w: &str| match k.split_once('*') {
-            Some((pre, suf)) => w.len() >= pre.len() + suf.len() && w.starts_with(pre) && w.ends_with(suf),
+            Some((pre, suf)) => {
+                w.len() >= pre.len() + suf.len() && w.starts_with(pre) && w.ends_with(suf)
+            }
             None => k == w || (k.ends_with('/') && w.starts_with(k.as_str())),
         };
         hit(&want) || stems.iter().any(|s| hit(s))
@@ -2176,15 +2995,25 @@ fn non_main_file(dir: &std::path::Path, pkg: &str, sub: &str) -> Option<String> 
     let main = pj["main"].as_str()?.trim_start_matches("./").to_string();
     let exts = ["", ".js", ".jsx", ".ts", ".tsx", ".json"];
     let find = |base: &str| -> Option<String> {
-        exts.iter().map(|e| format!("{base}{e}")).chain(exts[1..].iter().map(|e| format!("{base}/index{e}"))).find(|c| !c.is_empty() && dir.join(c).is_file())
+        exts.iter()
+            .map(|e| format!("{base}{e}"))
+            .chain(exts[1..].iter().map(|e| format!("{base}/index{e}")))
+            .find(|c| !c.is_empty() && dir.join(c).is_file())
     };
-    let resolved = if !sub.is_empty() { find(sub)? } else { find(&main).or_else(|| find("index").map(|f| f.trim_start_matches('/').to_string()))? };
+    let resolved = if !sub.is_empty() {
+        find(sub)?
+    } else {
+        find(&main).or_else(|| find("index").map(|f| f.trim_start_matches('/').to_string()))?
+    };
     let resolved = resolved.trim_start_matches('/').to_string();
     if resolved.ends_with(&main) {
         return None;
     }
     let ext = std::path::Path::new(&resolved).extension()?.to_str()?;
-    if !matches!(ext, "ts" | "tsx" | "js" | "jsx") || !dir.join("dist").is_dir() || resolved.contains("eslintrc") {
+    if !matches!(ext, "ts" | "tsx" | "js" | "jsx")
+        || !dir.join("dist").is_dir()
+        || resolved.contains("eslintrc")
+    {
         return None;
     }
     Some(format!("{pkg}/{resolved}"))
@@ -2217,7 +3046,14 @@ fn has_file_by_stem(files: &[ComponentFile], root_dir: &str, file_dir: &str, spe
         }
     };
     let target = normalize(&format!("{file_dir}/{spec}"));
-    let in_comp = if root_dir == "." { target.as_str() } else { match target.strip_prefix(&format!("{root_dir}/")) { Some(r) => r, None => return false } };
+    let in_comp = if root_dir == "." {
+        target.as_str()
+    } else {
+        match target.strip_prefix(&format!("{root_dir}/")) {
+            Some(r) => r,
+            None => return false,
+        }
+    };
     let name = in_comp.rsplit('/').next().unwrap_or(in_comp);
     if name.len() < 2 || !name[1..].contains('.') {
         return false;
@@ -2231,9 +3067,16 @@ fn has_file_by_stem(files: &[ComponentFile], root_dir: &str, file_dir: &str, spe
 /// A name npm could publish (`lodash`, `@scope/pkg`; legacy names may have capitals): what can't be one - a
 /// framework's alias (`$app`, `$lib`, `@/x`) - is never a package to install
 fn npm_name_valid(name: &str) -> bool {
-    let part = |p: &str| !p.is_empty() && !p.starts_with(['.', '_']) && p.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c));
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['.', '_'])
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+    };
     match name.strip_prefix('@') {
-        Some(rest) => rest.split_once('/').is_some_and(|(scope, n)| part(scope) && part(n)),
+        Some(rest) => rest
+            .split_once('/')
+            .is_some_and(|(scope, n)| part(scope) && part(n)),
         None => part(name),
     }
 }
@@ -2258,12 +3101,24 @@ mod ts_alias {
     /// One config's options merged over what it extends (a relative `extends` only: a package's config sets no
     /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them
     fn read(file: &Path, depth: usize) -> Aliases {
-        let Some(v) = std::fs::read_to_string(file).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s)) else { return Aliases::default() };
+        let Some(v) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|s| crate::env_policy::parse_env_jsonc(&s))
+        else {
+            return Aliases::default();
+        };
         let dir = file.parent().unwrap_or(Path::new("."));
         let mut out = match v["extends"].as_str() {
             Some(e) if depth < 5 && e.starts_with('.') => {
                 let p = dir.join(e);
-                read(&if p.extension().is_some() { p } else { p.with_extension("json") }, depth + 1)
+                read(
+                    &if p.extension().is_some() {
+                        p
+                    } else {
+                        p.with_extension("json")
+                    },
+                    depth + 1,
+                )
             }
             _ => Aliases::default(),
         };
@@ -2275,7 +3130,17 @@ mod ts_alias {
             let base = out.base_url.clone().unwrap_or_else(|| dir.to_path_buf());
             out.paths = paths
                 .iter()
-                .map(|(k, t)| (k.clone(), t.as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| base.join(t)).collect()))
+                .map(|(k, t)| {
+                    (
+                        k.clone(),
+                        t.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|t| t.as_str())
+                            .map(|t| base.join(t))
+                            .collect(),
+                    )
+                })
                 .collect();
         }
         out
@@ -2290,7 +3155,11 @@ mod ts_alias {
         let mut dir = Some(comp_dir);
         let mut found = Aliases::default();
         while let Some(d) = dir {
-            if let Some(f) = ["tsconfig.json", "jsconfig.json"].iter().map(|n| d.join(n)).find(|f| f.is_file()) {
+            if let Some(f) = ["tsconfig.json", "jsconfig.json"]
+                .iter()
+                .map(|n| d.join(n))
+                .find(|f| f.is_file())
+            {
                 found = read(&f, 0);
                 break;
             }
@@ -2309,14 +3178,24 @@ mod ts_alias {
         let exists = |p: &Path| super::relative_target_exists(p) || p.is_dir();
         for (pattern, targets) in &a.paths {
             let hit = match pattern.split_once('*') {
-                Some((pre, suf)) => spec.len() >= pre.len() + suf.len() && spec.starts_with(pre) && spec.ends_with(suf),
+                Some((pre, suf)) => {
+                    spec.len() >= pre.len() + suf.len()
+                        && spec.starts_with(pre)
+                        && spec.ends_with(suf)
+                }
                 None => spec == pattern,
             };
             if !hit {
                 continue;
             }
-            let star = pattern.split_once('*').map(|(pre, suf)| &spec[pre.len()..spec.len() - suf.len()]).unwrap_or("");
-            if targets.iter().any(|t| exists(Path::new(&t.to_string_lossy().replacen('*', star, 1)))) {
+            let star = pattern
+                .split_once('*')
+                .map(|(pre, suf)| &spec[pre.len()..spec.len() - suf.len()])
+                .unwrap_or("");
+            if targets
+                .iter()
+                .any(|t| exists(Path::new(&t.to_string_lossy().replacen('*', star, 1))))
+            {
                 return true;
             }
         }
@@ -2325,26 +3204,46 @@ mod ts_alias {
 }
 
 fn relative_target_exists(p: &Path) -> bool {
-    const EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "d.ts", "css", "scss", "sass", "less", "mdx", "md", "node", "vue", "svelte", "astro"];
+    const EXTS: &[&str] = &[
+        "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "d.ts", "css", "scss",
+        "sass", "less", "mdx", "md", "node", "vue", "svelte", "astro",
+    ];
     if p.is_file() {
         return true;
     }
     // ESM TypeScript imports the emitted name: `./foo.js` is `foo.ts` / `foo.tsx` on disk
     let s = p.as_os_str().to_string_lossy();
     // (and a declaration file's `./foo.js` is `foo.d.ts`)
-    for (js, ts) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts", ".d.mts"][..]), (".cjs", &[".cts", ".d.cts"][..])] {
+    for (js, ts) in [
+        (".js", &[".ts", ".tsx", ".d.ts"][..]),
+        (".jsx", &[".tsx"][..]),
+        (".mjs", &[".mts", ".d.mts"][..]),
+        (".cjs", &[".cts", ".d.cts"][..]),
+    ] {
         if let Some(stem) = s.strip_suffix(js) {
-            if ts.iter().any(|t| Path::new(&format!("{stem}{t}")).is_file()) {
+            if ts
+                .iter()
+                .any(|t| Path::new(&format!("{stem}{t}")).is_file())
+            {
                 return true;
             }
         }
     }
     // Sass partials: `@use './theme'` is `_theme.scss`
     let partial = || {
-        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return false };
-        ["scss", "sass", "css"].iter().any(|e| dir.join(format!("_{}.{e}", name.to_string_lossy())).is_file() || dir.join(format!("_{}", name.to_string_lossy())).is_file())
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+            return false;
+        };
+        ["scss", "sass", "css"].iter().any(|e| {
+            dir.join(format!("_{}.{e}", name.to_string_lossy()))
+                .is_file()
+                || dir.join(format!("_{}", name.to_string_lossy())).is_file()
+        })
     };
-    EXTS.iter().any(|e| Path::new(&format!("{s}.{e}")).is_file()) || (p.is_dir() && EXTS.iter().any(|e| p.join(format!("index.{e}")).is_file())) || partial()
+    EXTS.iter()
+        .any(|e| Path::new(&format!("{s}.{e}")).is_file())
+        || (p.is_dir() && EXTS.iter().any(|e| p.join(format!("index.{e}")).is_file()))
+        || partial()
 }
 
 fn classify(
@@ -2364,7 +3263,11 @@ fn classify(
         let target = normalize(&format!("{file_dir}/{spec}"));
         return match ctx.component_at(&target) {
             Some(other) if other != *id => {
-                let ver = ctx.components.get(&other).map(|(v, _)| v.clone()).unwrap_or_default();
+                let ver = ctx
+                    .components
+                    .get(&other)
+                    .map(|(v, _)| v.clone())
+                    .unwrap_or_default();
                 Import::RelativeComponent(other, ver)
             }
             _ if !relative_target_exists(&ctx.root.join(&target)) => Import::MissingFile,
@@ -2379,7 +3282,10 @@ fn classify(
     // manifest mode: an import the component's tsconfig / jsconfig maps to its own files (`baseUrl: "src"` with
     // `components/nav`, `paths: { "@/*": ["./src/*"] }`) is a file of it, not a package - TypeScript and the bundlers
     // resolve it there before node_modules. (A .bitmap workspace keeps legacy's reading: a missing package.)
-    if !ctx.root.join(crate::workspace::BITMAP).exists() && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
+    if !ctx.root.join(crate::workspace::BITMAP).exists()
+        && (ts_alias::resolves(&ctx.root, comp_dir, spec)
+            || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec))))
+    {
         return Import::Ignored;
     }
     let spec = spec.strip_prefix('~').unwrap_or(spec);
@@ -2393,21 +3299,39 @@ fn classify(
     if core {
         return Import::Ignored;
     }
-    if let Some(other) = ctx.packages.get(&name).or_else(|| known_packages.get(&name)) {
+    if let Some(other) = ctx
+        .packages
+        .get(&name)
+        .or_else(|| known_packages.get(&name))
+    {
         if other == id {
             return Import::SelfReference;
         }
-        let ver = ctx.components.get(other).map(|(v, _)| v.clone()).unwrap_or_default();
+        let ver = ctx
+            .components
+            .get(other)
+            .map(|(v, _)| v.clone())
+            .unwrap_or_default();
         return Import::Component(other.clone(), ver, name);
     }
     // an installed package that is a bit component
     let pj = ctx.package_json(comp_dir, &name);
-    if let Some(cid) = pj.as_ref().and_then(|p| p.get("componentId")).filter(|c| c.is_object()) {
-        let other = ComponentId::new(cid["scope"].as_str().unwrap_or_default(), cid["name"].as_str().unwrap_or_default());
+    if let Some(cid) = pj
+        .as_ref()
+        .and_then(|p| p.get("componentId"))
+        .filter(|c| c.is_object())
+    {
+        let other = ComponentId::new(
+            cid["scope"].as_str().unwrap_or_default(),
+            cid["name"].as_str().unwrap_or_default(),
+        );
         if other == *id {
             return Import::SelfReference;
         }
-        let ver = cid["version"].as_str().or_else(|| pj.as_ref().and_then(|p| p["version"].as_str())).unwrap_or_default();
+        let ver = cid["version"]
+            .as_str()
+            .or_else(|| pj.as_ref().and_then(|p| p["version"].as_str()))
+            .unwrap_or_default();
         return Import::Component(other, ver.to_string(), name);
     }
     Import::Package(name, pj.is_some())
@@ -2415,7 +3339,9 @@ fn classify(
 
 /// The stored version records the package with a version (an empty one was never resolved).
 fn model_has_package(c: &Comparable, name: &str) -> bool {
-    [&c.packages, &c.dev_packages, &c.peer_packages].iter().any(|m| m.get(name).is_some_and(|v| !v.is_empty()))
+    [&c.packages, &c.dev_packages, &c.peer_packages]
+        .iter()
+        .any(|m| m.get(name).is_some_and(|v| !v.is_empty()))
 }
 
 /// `getValidComponentVersion`: exact semver or snap as-is, `0.0.0-<snap>` → snap, a range → its coerced version.
@@ -2465,8 +3391,14 @@ fn normalize(p: &str) -> String {
 
 /// `to` as a path relative to `from` (both workspace-relative dirs), e.g. `a/b` → `node_modules/x`: `../../node_modules/x`.
 fn relative_to(from: &str, to: &str) -> String {
-    let f: Vec<&str> = from.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    let t: Vec<&str> = to.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let f: Vec<&str> = from
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let t: Vec<&str> = to
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
     let common = f.iter().zip(&t).take_while(|(a, b)| a == b).count();
     let mut parts: Vec<&str> = vec![".."; f.len() - common];
     parts.extend(&t[common..]);
@@ -2481,36 +3413,75 @@ mod tests {
         // no exports map: every file reachable
         assert!(exports_allow(&Value::Null, "ref-stability.tsx"));
         // a map exposing it: exactly, by a pattern, by a folder, or by its extensionless name
-        assert!(exports_allow(&json!({ ".": "./index.ts", "./ref-stability.tsx": "./ref-stability.tsx" }), "ref-stability.tsx"));
-        assert!(exports_allow(&json!({ ".": "./index.ts", "./*": "./src/*" }), "ref-stability.tsx"));
-        assert!(exports_allow(&json!({ "./utils/": "./utils/" }), "utils/x.js"));
-        assert!(exports_allow(&json!({ "./ref-stability": "./ref-stability.tsx" }), "ref-stability.tsx"));
+        assert!(exports_allow(
+            &json!({ ".": "./index.ts", "./ref-stability.tsx": "./ref-stability.tsx" }),
+            "ref-stability.tsx"
+        ));
+        assert!(exports_allow(
+            &json!({ ".": "./index.ts", "./*": "./src/*" }),
+            "ref-stability.tsx"
+        ));
+        assert!(exports_allow(
+            &json!({ "./utils/": "./utils/" }),
+            "utils/x.js"
+        ));
+        assert!(exports_allow(
+            &json!({ "./ref-stability": "./ref-stability.tsx" }),
+            "ref-stability.tsx"
+        ));
         // a map that doesn't: Node refuses it (ERR_PACKAGE_PATH_NOT_EXPORTED)
-        assert!(!exports_allow(&json!({ ".": "./index.ts" }), "ref-stability.tsx"));
+        assert!(!exports_allow(
+            &json!({ ".": "./index.ts" }),
+            "ref-stability.tsx"
+        ));
         assert!(!exports_allow(&json!({ "import": "./index.mjs" }), "x.js"));
         assert!(!exports_allow(&json!("./index.js"), "x.js"));
     }
 
     #[test]
     fn npm_names() {
-        assert!(npm_name_valid("lodash") && npm_name_valid("@scope/pkg") && npm_name_valid("JSONStream"));
-        assert!(!npm_name_valid("$app") && !npm_name_valid("@/components") && !npm_name_valid("_private") && !npm_name_valid("@scope"));
+        assert!(
+            npm_name_valid("lodash")
+                && npm_name_valid("@scope/pkg")
+                && npm_name_valid("JSONStream")
+        );
+        assert!(
+            !npm_name_valid("$app")
+                && !npm_name_valid("@/components")
+                && !npm_name_valid("_private")
+                && !npm_name_valid("@scope")
+        );
     }
 
     #[test]
     fn relative_to_component_dir() {
-        assert_eq!(super::relative_to("review/ui/x", "node_modules/@a/b"), "../../../node_modules/@a/b");
-        assert_eq!(super::relative_to("review/ui/x", "review/ui/x/node_modules/@a/b"), "node_modules/@a/b");
-        assert_eq!(super::relative_to("review/ui/x", "review/hooks/y"), "../../hooks/y");
+        assert_eq!(
+            super::relative_to("review/ui/x", "node_modules/@a/b"),
+            "../../../node_modules/@a/b"
+        );
+        assert_eq!(
+            super::relative_to("review/ui/x", "review/ui/x/node_modules/@a/b"),
+            "node_modules/@a/b"
+        );
+        assert_eq!(
+            super::relative_to("review/ui/x", "review/hooks/y"),
+            "../../hooks/y"
+        );
     }
 
     use super::*;
 
     #[test]
     fn extglob_conversion() {
-        assert_eq!(expand_extglob("**/*.composition?(s).*"), vec!["**/*.composition.*", "**/*.compositions.*"]);
+        assert_eq!(
+            expand_extglob("**/*.composition?(s).*"),
+            vec!["**/*.composition.*", "**/*.compositions.*"]
+        );
         let g = dev_globset(&["**/*.spec.+(js|ts)".into(), "**/*.composition?(s).*".into()]);
-        let preview = dev_globs_groups(&[vec!["**/*.preview.*".into(), "!**/*.preview.runtime.*".into()], vec!["**/*.docs.*".into()]]);
+        let preview = dev_globs_groups(&[
+            vec!["**/*.preview.*".into(), "!**/*.preview.runtime.*".into()],
+            vec!["**/*.docs.*".into()],
+        ]);
         assert!(preview.is_match("x.preview.tsx"));
         assert!(!preview.is_match("compositions.preview.runtime.ts"));
         assert!(preview.is_match("x.docs.mdx"));
@@ -2539,8 +3510,13 @@ mod tests {
         // a directory pattern isn't a name
         assert!(variant_specificity("ui/button", &id, "comps/ui/button").is_none());
         // more specific wins: an exact level beats a wildcard, a deeper dir beats a shallower one
-        assert!(variant_specificity("{ui/button}", &id, "x") > variant_specificity("{ui/*}", &id, "x"));
-        assert!(variant_specificity("comps/ui", &id, "comps/ui/button") > variant_specificity("comps", &id, "comps/ui/button"));
+        assert!(
+            variant_specificity("{ui/button}", &id, "x") > variant_specificity("{ui/*}", &id, "x")
+        );
+        assert!(
+            variant_specificity("comps/ui", &id, "comps/ui/button")
+                > variant_specificity("comps", &id, "comps/ui/button")
+        );
     }
 }
 
@@ -2553,20 +3529,39 @@ mod env_self_peer_tests {
     #[test]
     fn env_own_peers_follow_detected_packages_in_env_jsonc_order() {
         let mut c = Comparable::default();
-        for p in ["lodash-es", "@testing-library/react", "@vitejs/plugin-react"] {
+        for p in [
+            "lodash-es",
+            "@testing-library/react",
+            "@vitejs/plugin-react",
+        ] {
             c.packages.insert(p.into(), "1.0.0".into());
         }
-        c.dev_packages.insert("@testing-library/jest-dom".into(), "6.0.0".into());
-        let own: Vec<PolicyEntry> = [("react", "19.0.0"), ("vite", "^5.3.5"), ("@testing-library/jest-dom", "^6.4.0"), ("@testing-library/react", "^16.0.0")]
-            .iter()
-            .map(|(n, v)| PolicyEntry::new(n, v, "runtime", true, "env-own"))
-            .collect();
+        c.dev_packages
+            .insert("@testing-library/jest-dom".into(), "6.0.0".into());
+        let own: Vec<PolicyEntry> = [
+            ("react", "19.0.0"),
+            ("vite", "^5.3.5"),
+            ("@testing-library/jest-dom", "^6.4.0"),
+            ("@testing-library/react", "^16.0.0"),
+        ]
+        .iter()
+        .map(|(n, v)| PolicyEntry::new(n, v, "runtime", true, "env-own"))
+        .collect();
         let mut touched: Touched = vec![("@vitejs/plugin-react".into(), "auto".into(), None, None)];
         apply_env_self_peers(&own, &mut c, &mut touched);
         assert!(c.dev_packages.is_empty());
         assert_eq!(c.packages["@testing-library/react"], "^16.0.0");
         let order: Vec<&str> = touched.iter().map(|t| t.0.as_str()).collect();
-        assert_eq!(order, ["@vitejs/plugin-react", "react", "vite", "@testing-library/jest-dom", "@testing-library/react"]);
+        assert_eq!(
+            order,
+            [
+                "@vitejs/plugin-react",
+                "react",
+                "vite",
+                "@testing-library/jest-dom",
+                "@testing-library/react"
+            ]
+        );
         assert!(touched[1..].iter().all(|t| t.1 == "env-own"));
     }
 }
@@ -2584,7 +3579,11 @@ mod merge_conflict_tests {
         assert_eq!(m.len(), 1, "{m:?}");
         let (id, v) = m.iter().next().unwrap();
         assert_eq!(id.scope, "remote-scope");
-        assert!(v.as_ref().is_err_and(|e| e.contains("unresolved configuration conflicts")), "{v:?}");
+        assert!(
+            v.as_ref()
+                .is_err_and(|e| e.contains("unresolved configuration conflicts")),
+            "{v:?}"
+        );
     }
 
     /// whole-aspect conflicts resolved by keeping one side: legacy writes them without commas between them, and
@@ -2599,6 +3598,9 @@ mod merge_conflict_tests {
         let _ = std::fs::remove_dir_all(&d);
         let e = m.values().next().unwrap().as_ref().unwrap_err();
         assert!(e.contains("merge-conflict:8:3"), "{e}");
-        assert!(e.contains("add a comma at the end of line 7 (`\"remote-scope/a@0.0.2\": {}`)"), "{e}");
+        assert!(
+            e.contains("add a comma at the end of line 7 (`\"remote-scope/a@0.0.2\": {}`)"),
+            "{e}"
+        );
     }
 }

@@ -29,7 +29,12 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["id"].as_str().is_some_and(|id| id == name || id.ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
+        .find(|c| {
+            c["id"]
+                .as_str()
+                .is_some_and(|id| id == name || id.ends_with(&format!("/{name}")))
+                || c["id"]["name"] == name
+        })
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
@@ -37,15 +42,26 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
 }
 
 fn cat_head(h: &Helper, id: &str) -> String {
-    h.json(&format!("cat-component {id}"))["head"].as_str().unwrap_or_default().to_string()
+    h.json(&format!("cat-component {id}"))["head"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `showAspectConfig`: the config of `aspect` on `id` - from `show --json`'s extensions, else `.bitmap`'s config.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    let ext = show.as_array().into_iter().flatten().find(|s| s["title"] == "extensions" || s["title"] == "configuration").map(|s| s["json"].clone());
+    let ext = show
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["title"] == "extensions" || s["title"] == "configuration")
+        .map(|s| s["json"].clone());
     if let Some(list) = ext.as_ref().and_then(|e| e.as_array()) {
-        if let Some(e) = list.iter().find(|e| e["name"] == aspect || e["id"] == aspect || e["extensionId"] == aspect) {
+        if let Some(e) = list
+            .iter()
+            .find(|e| e["name"] == aspect || e["id"] == aspect || e["extensionId"] == aspect)
+        {
             return e["config"].clone();
         }
     }
@@ -66,7 +82,12 @@ fn rename_with_delete_flag() {
     h.bit("rename comp1 comp2 --delete");
     let s = h.status();
     assert_eq!(s["newComponents"].as_array().map(Vec::len), Some(1), "{s}");
-    assert_eq!(aspect_config(&h, "comp1", "teambit.component/remove")["removed"], true, "{}", h.bitmap());
+    assert_eq!(
+        aspect_config(&h, "comp1", "teambit.component/remove")["removed"],
+        true,
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// rename a new component when the scope is different than the defaultScope › should rename successfully
@@ -76,7 +97,14 @@ fn rename_a_new_component_with_a_non_default_scope() {
     let mut map = h.bitmap();
     map["comp1"]["defaultScope"] = json!("different-scope");
     let raw = h.read(".bitmap");
-    h.write(".bitmap", &format!("{}{}", &raw[..raw.find('{').unwrap()], serde_json::to_string_pretty(&map).unwrap()));
+    h.write(
+        ".bitmap",
+        &format!(
+            "{}{}",
+            &raw[..raw.find('{').unwrap()],
+            serde_json::to_string_pretty(&map).unwrap()
+        ),
+    );
     assert!(h.json("list").to_string().contains("different-scope/comp1"));
     h.bit("rename comp1 comp2");
     let map = h.bitmap();
@@ -102,7 +130,12 @@ fn rename_on_a_lane_merges_the_lane_head_to_main() {
     h.bit("switch main -x");
     h.bit("lane merge my-lane -x");
     assert_eq!(cat_head(&h, "comp1"), head_on_lane);
-    assert_eq!(aspect_config(&h, "comp1", "teambit.component/remove")["removed"], true, "{}", h.bitmap());
+    assert_eq!(
+        aspect_config(&h, "comp1", "teambit.component/remove")["removed"],
+        true,
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// rename an exported component from a lane that does not exist on main › should not merge the component to main

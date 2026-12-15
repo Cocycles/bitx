@@ -29,14 +29,31 @@ fn rows(v: &Value) -> Vec<(String, u64, String, String)> {
     v.as_array()
         .unwrap()
         .iter()
-        .map(|d| (d["id"].as_str().unwrap().to_string(), d["depth"].as_u64().unwrap(), d["parent"].as_str().unwrap().to_string(), d["dependencyType"].as_str().unwrap_or_default().to_string()))
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap().to_string(),
+                d["depth"].as_u64().unwrap(),
+                d["parent"].as_str().unwrap().to_string(),
+                d["dependencyType"].as_str().unwrap_or_default().to_string(),
+            )
+        })
         .collect()
 }
 
 fn chain_rows() -> Vec<(String, u64, String, String)> {
     vec![
-        (format!("{R}/comp2@0.0.1"), 1, format!("{R}/comp3@0.0.1"), "prod".into()),
-        (format!("{R}/comp1@0.0.1"), 2, format!("{R}/comp2@0.0.1"), "prod".into()),
+        (
+            format!("{R}/comp2@0.0.1"),
+            1,
+            format!("{R}/comp3@0.0.1"),
+            "prod".into(),
+        ),
+        (
+            format!("{R}/comp1@0.0.1"),
+            2,
+            format!("{R}/comp2@0.0.1"),
+            "prod".into(),
+        ),
     ]
 }
 
@@ -46,7 +63,10 @@ fn a_new_component_has_no_data_in_the_scope() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 2);
     let out = h.fails("dependents comp2");
-    assert!(out.contains("comp2 is a new component, there is no data about it in the scope"), "{out}");
+    assert!(
+        out.contains("comp2 is a new component, there is no data about it in the scope"),
+        "{out}"
+    );
 }
 
 /// dependents of an exported component: the direct and the indirect dependents, from both graphs, by depth.
@@ -64,9 +84,17 @@ fn direct_and_indirect_dependents_from_the_workspace_and_the_scope() {
 fn the_report_has_a_section_per_origin() {
     let h = exported_chain();
     let out = h.bit("dependents comp3");
-    assert!(out.contains("Dependents originated from workspace"), "{out}");
+    assert!(
+        out.contains("Dependents originated from workspace"),
+        "{out}"
+    );
     assert!(out.contains("Dependents originated from scope"), "{out}");
-    assert!(out.contains("Dependent ID") && out.contains("Immediate Dependency") && out.contains("Dependent type"), "{out}");
+    assert!(
+        out.contains("Dependent ID")
+            && out.contains("Immediate Dependency")
+            && out.contains("Dependent type"),
+        "{out}"
+    );
     assert!(out.contains("<self>"), "{out}");
     assert!(out.contains(&format!("{R}/comp1@0.0.1")), "{out}");
 }
@@ -76,8 +104,14 @@ fn the_report_has_a_section_per_origin() {
 fn no_dependents() {
     let h = exported_chain();
     let out = h.bit("dependents comp1");
-    assert!(out.contains(&format!("no dependents found for {R}/comp1@0.0.1.")), "{out}");
-    assert!(out.contains(&format!("bit cat-component {R}/comp1")), "{out}");
+    assert!(
+        out.contains(&format!("no dependents found for {R}/comp1@0.0.1.")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("bit cat-component {R}/comp1")),
+        "{out}"
+    );
     let v = h.json("dependents comp1");
     assert_eq!(v["scopeDependents"], json!([]));
     assert_eq!(v["workspaceDependents"], json!([]));

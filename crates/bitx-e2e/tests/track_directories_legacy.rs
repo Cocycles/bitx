@@ -30,7 +30,11 @@ fn files(h: &Helper, id: &str) -> Vec<String> {
 
 fn listed_in(status: &Value, key: &str, id: &str) -> bool {
     let base = |c: &str| c.split('@').next().unwrap_or_default().to_string();
-    status[key].as_array().into_iter().flatten().any(|c| c.as_str().map(base).as_deref() == Some(id) || c["id"] == id)
+    status[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c.as_str().map(base).as_deref() == Some(id) || c["id"] == id)
 }
 
 fn issues_of(status: &Value, id: &str) -> Vec<String> {
@@ -74,7 +78,11 @@ fn adds_the_directory_as_root_dir() {
 fn new_file_in_the_directory_is_tracked_and_a_rename_followed() {
     let h = authored();
     h.write("utils/bar/foo2.js", "");
-    assert!(listed_in(&h.status(), "newComponents", ID), "{}", h.status());
+    assert!(
+        listed_in(&h.status(), "newComponents", ID),
+        "{}",
+        h.status()
+    );
     let f = files(&h, "utils/bar");
     assert!(has(&f, "foo.js") && has(&f, "foo2.js"), "{f:?}");
 
@@ -97,11 +105,20 @@ fn status_from_an_inner_directory() {
     let out = std::process::Command::new(bin())
         .current_dir(h.path("utils"))
         .args(["status", "--json"])
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
         .env("CI", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let s = String::from_utf8_lossy(&out.stdout);
     let status: Value = serde_json::from_str(&s[s.find('{').unwrap()..]).unwrap();
     assert!(listed_in(&status, "newComponents", ID), "{status}");
@@ -116,7 +133,10 @@ fn renaming_the_main_file_is_a_main_file_removed_issue() {
     let h = authored();
     std::fs::rename(h.path("utils/bar/foo.js"), h.path("utils/bar/foo2.js")).unwrap();
     let status = h.status();
-    assert!(issues_of(&status, ID).contains(&"MainFileRemoved".to_string()), "{status}");
+    assert!(
+        issues_of(&status, ID).contains(&"MainFileRemoved".to_string()),
+        "{status}"
+    );
 }
 
 /// `add a directory as authored › tagging the component › should save the files with relativePaths relative to the
@@ -131,7 +151,11 @@ fn tag_saves_paths_relative_to_root_dir_then_new_file_modifies() {
     assert_eq!(cat["mainFile"], "foo.js");
 
     h.write("utils/bar/foo2.js", "");
-    assert!(listed_in(&h.status(), "modifiedComponents", ID), "{}", h.status());
+    assert!(
+        listed_in(&h.status(), "modifiedComponents", ID),
+        "{}",
+        h.status()
+    );
     let f = files(&h, "utils/bar@0.0.1");
     assert!(has(&f, "foo.js") && has(&f, "foo2.js"), "{f:?}");
 }
@@ -186,7 +210,11 @@ fn add_multiple_directories() {
     h.bit("add utils/* -n utils");
     let bm = h.bitmap();
     for d in ["foo", "bar", "baz"] {
-        assert_eq!(bm[format!("utils/{d}")]["rootDir"], format!("utils/{d}"), "{bm}");
+        assert_eq!(
+            bm[format!("utils/{d}")]["rootDir"],
+            format!("utils/{d}"),
+            "{bm}"
+        );
     }
 }
 

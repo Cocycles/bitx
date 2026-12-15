@@ -24,7 +24,11 @@ fn ids(v: &Value) -> Vec<String> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|e| e.as_str().map(str::to_string).or_else(|| e["id"].as_str().map(str::to_string)))
+        .filter_map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .or_else(|| e["id"].as_str().map(str::to_string))
+        })
         .map(|i| i.split('@').next().unwrap().to_string())
         .collect();
     out.sort();
@@ -43,13 +47,23 @@ fn json_raw(h: &Helper, args: &[&str]) -> Value {
         .current_dir(&h.ws)
         .args(args)
         .arg("--json")
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
         .env("CI", "1")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(out.status.success(), "bit {args:?} failed:\n{text}{}", String::from_utf8_lossy(&out.stderr));
-    serde_json::from_str(&text[text.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}: {text}"))
+    assert!(
+        out.status.success(),
+        "bit {args:?} failed:\n{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_str(&text[text.find(['[', '{']).unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
 fn remote_ids(h: &Helper) -> Vec<String> {
@@ -75,7 +89,11 @@ fn tag_with_a_wildcard_tags_the_matched_ids() {
     let h = wildcard_workspace();
     h.bit(r#"tag "**/utils/is/*""#);
     let status = h.status();
-    assert_eq!(ids(&status["stagedComponents"]), full(&["utils/is/string", "utils/is/type"]), "{status}");
+    assert_eq!(
+        ids(&status["stagedComponents"]),
+        full(&["utils/is/string", "utils/is/type"]),
+        "{status}"
+    );
 }
 
 /// remove with wildcard › when wildcard match some of the components › should indicate the removed components
@@ -85,15 +103,34 @@ fn remove_with_a_wildcard_removes_the_matched_ids() {
     h.bit("tag");
     assert_eq!(h.status()["stagedComponents"].as_array().unwrap().len(), 5);
     h.bit(r#"remove "**/utils/fs/*" --silent"#);
-    assert_eq!(ids(&h.json("list")), full(&["bar/foo", "utils/is/string", "utils/is/type"]));
+    assert_eq!(
+        ids(&h.json("list")),
+        full(&["bar/foo", "utils/is/string", "utils/is/type"])
+    );
 }
 
 /// `removeComponentFromRemote(id)`: `delete <id> --silent --hard` with the hard-delete feature on.
 fn remove_from_remote(h: &Helper, id: &str) -> Run {
     let mut c = std::process::Command::new(bin());
-    c.current_dir(&h.ws).args(["delete", id, "--silent", "--hard"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BIT_FEATURES", "hard-delete");
+    c.current_dir(&h.ws)
+        .args(["delete", id, "--silent", "--hard"])
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .env("BIT_FEATURES", "hard-delete");
     let o = c.output().unwrap();
-    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))), ok: o.status.success() }
+    Run {
+        out: strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        ok: o.status.success(),
+    }
 }
 
 /// The workspace tagged and exported: the remote has all 5.
@@ -122,7 +159,10 @@ fn remove_from_remote_with_a_wildcard_matching_nothing_fails() {
 fn remove_from_remote_with_a_wildcard() {
     let h = exported();
     assert!(remove_from_remote(&h, &format!("{R}/utils/fs/*")).ok);
-    assert_eq!(remote_ids(&h), full(&["bar/foo", "utils/is/string", "utils/is/type"]));
+    assert_eq!(
+        remote_ids(&h),
+        full(&["bar/foo", "utils/is/string", "utils/is/type"])
+    );
 }
 
 /// remove from remote with wildcard after removed locally › should indicate the removed components; should remove only
@@ -133,7 +173,10 @@ fn remove_from_remote_with_a_wildcard_after_removed_locally() {
     h.bit(&format!("remove {R}/** --silent"));
     assert_eq!(h.json("list").as_array().unwrap().len(), 0);
     assert!(remove_from_remote(&h, &format!("{R}/utils/fs/*")).ok);
-    assert_eq!(remote_ids(&h), full(&["bar/foo", "utils/is/string", "utils/is/type"]));
+    assert_eq!(
+        remote_ids(&h),
+        full(&["bar/foo", "utils/is/string", "utils/is/type"])
+    );
 }
 
 /// export with wildcard › when wildcard match some of the components › should indicate the exported components; should
@@ -144,7 +187,10 @@ fn export_with_a_wildcard_exports_only_the_matched() {
     h.bit("tag");
     h.bit(r#"export "*/fs/*""#);
     assert_eq!(remote_ids(&h), full(&["utils/fs/read", "utils/fs/write"]));
-    assert_eq!(ids(&h.status()["stagedComponents"]), full(&["bar/foo", "utils/is/string", "utils/is/type"]));
+    assert_eq!(
+        ids(&h.status()["stagedComponents"]),
+        full(&["bar/foo", "utils/is/string", "utils/is/type"])
+    );
 }
 
 /// untag with wildcard › when wildcard match some of the components › should indicate the untagged components
@@ -153,7 +199,10 @@ fn reset_with_a_wildcard_resets_the_matched_ids() {
     let h = wildcard_workspace();
     h.bit("tag");
     h.bit(r#"reset "**/*/is/*""#);
-    assert_eq!(ids(&h.status()["newComponents"]), full(&["utils/is/string", "utils/is/type"]));
+    assert_eq!(
+        ids(&h.status()["newComponents"]),
+        full(&["utils/is/string", "utils/is/type"])
+    );
 }
 
 /// list with wildcard › should list only the matched components; should not list unmatched components
@@ -170,5 +219,8 @@ fn list_remote_with_a_namespace_wildcard() {
     let h = wildcard_workspace();
     h.bit("tag");
     h.bit("export");
-    assert_eq!(ids(&json_raw(&h, &["list", R, "bar/*"])), full(&["bar/foo"]));
+    assert_eq!(
+        ids(&json_raw(&h, &["list", R, "bar/*"])),
+        full(&["bar/foo"])
+    );
 }

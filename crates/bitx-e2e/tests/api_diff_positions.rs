@@ -12,14 +12,24 @@ use std::path::{Path, PathBuf};
 /// else the user's own `~/.bitx/runtime` (the tests may run with another `HOME`). None when there's none - the case
 /// is skipped ([`common::skipped_without_typescript`]).
 fn runtime_package(store_prefix: &str, path: &[&str], marker: &str) -> Option<PathBuf> {
-    let own = std::process::Command::new("sh").arg("-c").arg("eval echo ~$(id -un)").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|h| !h.is_empty());
+    let own = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("eval echo ~$(id -un)")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|h| !h.is_empty());
     for home in std::env::var("HOME").ok().into_iter().chain(own) {
         let runtime = PathBuf::from(home).join(".bitx").join("runtime");
         for r in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
             let pnpm = r.path().join("node_modules").join(".pnpm");
             for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-                let pkg = path.iter().fold(e.path().join("node_modules"), |p, s| p.join(s));
-                if e.file_name().to_string_lossy().starts_with(store_prefix) && pkg.join(marker).is_file() {
+                let pkg = path
+                    .iter()
+                    .fold(e.path().join("node_modules"), |p, s| p.join(s));
+                if e.file_name().to_string_lossy().starts_with(store_prefix)
+                    && pkg.join(marker).is_file()
+                {
                     return Some(pkg);
                 }
             }
@@ -44,7 +54,10 @@ fn workspace(name: &str, src: &str, react: bool) -> Option<Helper> {
         match runtime_package("@types+react@", &["@types", "react"], "index.d.ts") {
             Some(t) => Some(t),
             None => {
-                common::skipped_without_typescript(&format!("{} (no @types/react)", module_path!()));
+                common::skipped_without_typescript(&format!(
+                    "{} (no @types/react)",
+                    module_path!()
+                ));
                 return None;
             }
         }
@@ -54,8 +67,14 @@ fn workspace(name: &str, src: &str, react: bool) -> Option<Helper> {
     let h = Helper::new();
     link(&ts, &h.ws.join("node_modules").join("typescript"));
     if let Some(types) = types {
-        link(&types, &h.ws.join("node_modules").join("@types").join("react"));
-        h.write("node_modules/react/package.json", r#"{ "name": "react", "version": "19.0.0", "types": "../@types/react/index.d.ts" }"#);
+        link(
+            &types,
+            &h.ws.join("node_modules").join("@types").join("react"),
+        );
+        h.write(
+            "node_modules/react/package.json",
+            r#"{ "name": "react", "version": "19.0.0", "types": "../@types/react/index.d.ts" }"#,
+        );
     }
     h.write(&format!("ui/{name}/index.ts"), src);
     h.bit(&format!("add ui/{name}"));
@@ -66,12 +85,28 @@ fn workspace(name: &str, src: &str, react: bool) -> Option<Helper> {
 /// Each change's name and verdict in `api --diff --json`.
 fn verdicts(h: &Helper) -> (Vec<(String, String, String)>, String) {
     let v = h.json("api --diff");
-    let changes = v.as_array().into_iter().flatten().flat_map(|c| c["changes"].as_array().cloned().unwrap_or_default()).map(|c| (c["name"].as_str().unwrap_or_default().to_string(), c["verdict"].as_str().unwrap_or_default().to_string(), c["reason"].as_str().unwrap_or_default().to_string())).collect();
+    let changes = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["changes"].as_array().cloned().unwrap_or_default())
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap_or_default().to_string(),
+                c["verdict"].as_str().unwrap_or_default().to_string(),
+                c["reason"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
     (changes, v.to_string())
 }
 
 fn verdict_of(changes: &[(String, String, String)], name: &str) -> String {
-    changes.iter().find(|(n, _, _)| n == name).map(|(_, v, _)| v.clone()).unwrap_or_else(|| "absent".into())
+    changes
+        .iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(_, v, _)| v.clone())
+        .unwrap_or_else(|| "absent".into())
 }
 
 const BUTTON_BEFORE: &str = r#"import type { ReactNode, ButtonHTMLAttributes } from 'react';
@@ -113,10 +148,27 @@ export const Button = ({ icon, suffixIcon, size, loading, ...props }: ButtonProp
 /// The six members of the icon-less variant commented out: `ButtonPropsWithoutIcon` and `BaseButtonProps` & {} are
 /// assignable both ways, yet `<Button size="xSmall">` and `(p: ButtonPropsWithoutIcon) => p.size` stop compiling.
 fn button_after() -> String {
-    let start = BUTTON_BEFORE.find("export type ButtonPropsWithoutIcon").unwrap();
+    let start = BUTTON_BEFORE
+        .find("export type ButtonPropsWithoutIcon")
+        .unwrap();
     let end = BUTTON_BEFORE[start..].find("};").unwrap() + start;
-    let body: String = BUTTON_BEFORE[start..end].lines().map(|l| if l.trim_start().starts_with("export") { l.to_string() } else { format!("  // {}", l.trim()) }).collect::<Vec<_>>().join("\n");
-    format!("{}{}\n{}", &BUTTON_BEFORE[..start], body, &BUTTON_BEFORE[end..])
+    let body: String = BUTTON_BEFORE[start..end]
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("export") {
+                l.to_string()
+            } else {
+                format!("  // {}", l.trim())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{}{}\n{}",
+        &BUTTON_BEFORE[..start],
+        body,
+        &BUTTON_BEFORE[end..]
+    )
 }
 
 /// A Button component whose icon-less props variant loses its members: breaking in `api --diff`, `status` and
@@ -128,14 +180,30 @@ fn a_props_variant_losing_its_members_is_breaking_through_the_types_that_name_it
     };
     h.write("ui/button/index.ts", &button_after());
     let (changes, text) = verdicts(&h);
-    assert_eq!(verdict_of(&changes, "ButtonPropsWithoutIcon"), "breaking", "{text}");
+    assert_eq!(
+        verdict_of(&changes, "ButtonPropsWithoutIcon"),
+        "breaking",
+        "{text}"
+    );
     assert_eq!(verdict_of(&changes, "ButtonProps"), "breaking", "{text}");
     assert_eq!(verdict_of(&changes, "Button"), "breaking", "{text}");
     assert!(!text.contains("equivalent type"), "{text}");
     // the reasons name the member and the declaration the dependents lead back to
-    let reason = |n: &str| changes.iter().find(|(x, _, _)| x == n).map(|(_, _, r)| r.clone()).unwrap_or_default();
-    assert!(reason("ButtonPropsWithoutIcon").contains("`size` removed"), "{text}");
-    assert!(reason("ButtonProps").contains("through `ButtonPropsWithoutIcon`"), "{text}");
+    let reason = |n: &str| {
+        changes
+            .iter()
+            .find(|(x, _, _)| x == n)
+            .map(|(_, _, r)| r.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        reason("ButtonPropsWithoutIcon").contains("`size` removed"),
+        "{text}"
+    );
+    assert!(
+        reason("ButtonProps").contains("through `ButtonPropsWithoutIcon`"),
+        "{text}"
+    );
     assert!(reason("Button").contains("xSmall"), "{text}");
     let diff = h.bit("api --diff");
     assert!(diff.contains("breaking · major"), "{diff}");
@@ -143,11 +211,19 @@ fn a_props_variant_losing_its_members_is_breaking_through_the_types_that_name_it
     let status = h.bit("status");
     assert!(status.contains("⚠ breaking"), "{status}");
     let json = h.json("status").to_string();
-    assert!(json.contains("\"bump\":\"major\"") && json.contains("ButtonProps") && json.contains("through `ButtonPropsWithoutIcon`"), "{json}");
+    assert!(
+        json.contains("\"bump\":\"major\"")
+            && json.contains("ButtonProps")
+            && json.contains("through `ButtonPropsWithoutIcon`"),
+        "{json}"
+    );
     let impact = common::strip_ansi(&h.bit("impact --offline"));
     assert!(impact.contains("breaking"), "{impact}");
     let impact_json = h.json("impact --offline").to_string();
-    assert!(impact_json.contains("\"ButtonProps\"") && impact_json.contains("\"Button\""), "{impact_json}");
+    assert!(
+        impact_json.contains("\"ButtonProps\"") && impact_json.contains("\"Button\""),
+        "{impact_json}"
+    );
 }
 
 /// Members compared by name and position: an optional property removed from an interface breaks, one added doesn't.
@@ -163,7 +239,11 @@ fn optional_properties_removed_break_and_added_ones_do_not() {
     h.write("ui/opts/index.ts", "export interface Options { mode?: string }\nexport type Settings = { a: string } & { retries?: number; label?: string; extra?: string };\n");
     let (changes, text) = verdicts(&h);
     assert_eq!(verdict_of(&changes, "Options.debug"), "breaking", "{text}");
-    assert!(verdict_of(&changes, "Settings") == "compatible" || verdict_of(&changes, "Settings") == "feature", "{text}");
+    assert!(
+        verdict_of(&changes, "Settings") == "compatible"
+            || verdict_of(&changes, "Settings") == "feature",
+        "{text}"
+    );
 }
 
 /// A function's parameter is an input: widened is fine, narrowed breaks; its return is an output: narrowed is fine,
@@ -201,7 +281,10 @@ fn status_shows_a_compatible_api_change() {
     h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("· api compatible"), "{status}");
-    assert!(!status.contains("breaking") && !status.contains("api review"), "{status}");
+    assert!(
+        !status.contains("breaking") && !status.contains("api review"),
+        "{status}"
+    );
 }
 
 /// What the audit of verdicts against consumer compilation found TypeScript's assignability can't see: a `?` on a
@@ -225,14 +308,23 @@ export function money(cents: number, currency: Currency): number { return cents;
     h.write(
         "ui/audit/index.ts",
         &src.replace("content?: unknown", "content: unknown")
-            .replace("align?: 'start' | 'end'", "align?: 'start' | 'end' | 'stretch'")
+            .replace(
+                "align?: 'start' | 'end'",
+                "align?: 'start' | 'end' | 'stretch'",
+            )
             .replace("hours: number", "hours?: number")
             .replace("MINUTES = 'minutes'", "MINUTES = 'mins'")
             .replace("Low = 1", "Low = 0")
-            .replace("forHeat(heat: Heat)", "forHeat(heat: Heat.Low | Heat.Medium)")
+            .replace(
+                "forHeat(heat: Heat)",
+                "forHeat(heat: Heat.Low | Heat.Medium)",
+            )
             .replace("K extends keyof any", "K extends string")
             .replace("pick<T extends string>", "pick<T extends string | number>")
-            .replace("'new' | 'baking' | 'done'", "'new' | 'baking' | 'done' | 'cancelled'")
+            .replace(
+                "'new' | 'baking' | 'done'",
+                "'new' | 'baking' | 'done' | 'cancelled'",
+            )
             .replace("'USD' | 'EUR'", "'USD'"),
     );
     let (changes, text) = verdicts(&h);
@@ -270,7 +362,19 @@ fn a_type_narrowed_in_another_component_reaches_the_components_using_it() {
     h.write("ui/tooltip/index.ts", "export interface TooltipProps { placement?: 'top' | 'right' | 'bottom'; content?: string }\n");
     let v = h.json("api --diff button");
     let text = v.to_string();
-    let changes: Vec<(String, String, String)> = v.as_array().into_iter().flatten().flat_map(|c| c["changes"].as_array().cloned().unwrap_or_default()).map(|c| (c["name"].as_str().unwrap_or_default().to_string(), c["verdict"].as_str().unwrap_or_default().to_string(), c["reason"].as_str().unwrap_or_default().to_string())).collect();
+    let changes: Vec<(String, String, String)> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["changes"].as_array().cloned().unwrap_or_default())
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap_or_default().to_string(),
+                c["verdict"].as_str().unwrap_or_default().to_string(),
+                c["reason"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
     assert_eq!(verdict_of(&changes, "ButtonProps"), "breaking", "{text}");
     assert_eq!(verdict_of(&changes, "Button"), "breaking", "{text}");
     assert_eq!(verdict_of(&changes, "size"), "absent", "{text}");

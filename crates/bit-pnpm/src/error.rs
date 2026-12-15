@@ -39,7 +39,11 @@ pub fn to_engine_error<Diag: Diagnostic + ?Sized>(error: &Diag) -> engine_error:
     let code = error.code().map(|code| code.to_string());
     let hint = error.help().map(|help| help.to_string());
     let message = error.to_string();
-    let envelope = ErrorEnvelope { code, message, hint };
+    let envelope = ErrorEnvelope {
+        code,
+        message,
+        hint,
+    };
     let reason = match serde_json::to_string(&envelope) {
         Ok(json) => format!("{ENVELOPE_PREFIX}{json}"),
         // If the envelope itself fails to serialize, fall back to the plain

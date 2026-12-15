@@ -43,7 +43,10 @@ fn remote_ws(count: usize) -> Helper {
 }
 
 fn bm_version(h: &Helper, key: &str) -> String {
-    h.bitmap()[key]["version"].as_str().unwrap_or_default().to_string()
+    h.bitmap()[key]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The component entries of `.bitmap` (`readComponentsMapOnly`).
@@ -84,12 +87,16 @@ fn cat_remote_component(h: &Helper, id: &str) -> Value {
 /// `catObject(hash, false, remotePath)` succeeds.
 fn remote_has_object(h: &Helper, hash: &str) -> bool {
     let dir = h.root.join(R);
-    h.run(&format!("cat-object {hash} --scope {}", dir.display())).ok
+    h.run(&format!("cat-object {hash} --scope {}", dir.display()))
+        .ok
 }
 
 /// The Version object of `id@version` in the workspace's scope.
 fn version_object(h: &Helper, id: &str, version: &str) -> Value {
-    let hash = cat_component(h, id)["versions"][version].as_str().unwrap_or_else(|| panic!("{id}@{version} in the model")).to_string();
+    let hash = cat_component(h, id)["versions"][version]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id}@{version} in the model"))
+        .to_string();
     h.json_raw(&format!("cat-object {hash}"))
 }
 
@@ -117,7 +124,12 @@ fn imported_components_have_the_schema_and_are_not_modified() {
     let ver = version_object(&b, &format!("{R}/comp1"), "0.0.1");
     assert_eq!(ver["schema"], "2.0.0", "{ver}");
     let s = b.status();
-    assert!(s["modifiedComponents"].as_array().is_none_or(|a| a.is_empty()), "{s}");
+    assert!(
+        s["modifiedComponents"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "{s}"
+    );
 }
 
 /// workspace with standard components › tag without build after full tag › should not save the builder data from
@@ -128,13 +140,19 @@ fn retag_does_not_copy_builder_data_and_exports() {
     let (_h, b) = imported_standard();
     b.bit("tag --ver 1.0.0 --unmodified --skip-build");
     let ver = version_object(&b, &format!("{R}/comp1"), "1.0.0");
-    let builder = ver["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder");
+    let builder = ver["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == "teambit.pipelines/builder");
     if let Some(builder) = builder {
         assert!(builder["data"].get("pipeline").is_none(), "{builder}");
         assert!(builder["data"].get("artifacts").is_none(), "{builder}");
     }
     b.bit("export");
-    assert!(cat_remote_component(&b, &format!("{R}/comp1"))["versions"].get("1.0.0").is_some());
+    assert!(cat_remote_component(&b, &format!("{R}/comp1"))["versions"]
+        .get("1.0.0")
+        .is_some());
 }
 
 // ---------------------------------------------------------------- tag on Harmony
@@ -152,7 +170,12 @@ fn tagged_twice() -> Helper {
 fn unmodified_retag_is_not_modified() {
     let h = tagged_twice();
     let s = h.status();
-    assert!(s["modifiedComponents"].as_array().is_none_or(|a| a.is_empty()), "{s}");
+    assert!(
+        s["modifiedComponents"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "{s}"
+    );
 }
 
 /// tag on Harmony › should not show the dependency with an older version
@@ -181,7 +204,11 @@ fn soft_tag_records_next_version() {
     for (k, c) in bitmap_components(&h) {
         assert_eq!(c["nextVersion"]["version"], "patch", "{k}: {c}");
     }
-    assert!(status_has(&h, "softTaggedComponents", &format!("{R}/comp1")), "{}", h.status());
+    assert!(
+        status_has(&h, "softTaggedComponents", &format!("{R}/comp1")),
+        "{}",
+        h.status()
+    );
 }
 
 /// soft tag › tagging with --persist flag › should tag and remove the nextVersion property in .bitmap file
@@ -195,7 +222,12 @@ fn persist_tags_and_drops_next_version() {
         assert_eq!(c["version"], "0.0.1", "{k}: {c}");
     }
     let s = h.status();
-    assert!(s["softTaggedComponents"].as_array().is_none_or(|a| a.is_empty()), "{s}");
+    assert!(
+        s["softTaggedComponents"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "{s}"
+    );
 }
 
 /// soft tag › tagging with --persist flag › modify a component that has dependents and soft-tag it › should save
@@ -223,7 +255,10 @@ fn soft_tag_with_version_and_message() {
     for (k, c) in bitmap_components(&h) {
         assert_eq!(c["nextVersion"]["version"], "2.0.0", "{k}: {c}");
         let msg = c["nextVersion"]["message"].as_str().unwrap_or_default();
-        assert!(msg.contains("bump dependencies versions") || msg.contains("my custom message"), "{k}: {c}");
+        assert!(
+            msg.contains("bump dependencies versions") || msg.contains("my custom message"),
+            "{k}: {c}"
+        );
     }
 }
 
@@ -240,7 +275,12 @@ fn soft_tag_comp_at_version() -> Helper {
 #[test]
 fn soft_tag_with_an_id_version() {
     let h = soft_tag_comp_at_version();
-    assert_eq!(h.bitmap()["comp1"]["nextVersion"]["version"], "0.0.5", "{}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["comp1"]["nextVersion"]["version"],
+        "0.0.5",
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// soft tag › soft tag after soft tag › should show the output according to the new soft-tag
@@ -330,7 +370,11 @@ fn auto_tag_follows_the_prerelease() {
     let h = auto_tag_pending();
     h.bit("tag comp3 --unmodified --increment prerelease --prerelease-id dev");
     for c in ["comp1", "comp2", "comp3"] {
-        assert_eq!(bm_version(&h, c), "0.0.2-dev.0", "{c}: 3 tagged, the dependents auto-tagged");
+        assert_eq!(
+            bm_version(&h, c),
+            "0.0.2-dev.0",
+            "{c}: 3 tagged, the dependents auto-tagged"
+        );
     }
 }
 
@@ -456,7 +500,8 @@ fn invalid_prerelease_fails_without_a_version() {
 fn tag_updates_the_workspace_package_json() {
     let h = remote_ws(1);
     h.bit("tag");
-    let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
+    let pj: Value =
+        serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
     assert_eq!(pj["version"], "0.0.1", "{pj}");
     assert_eq!(pj["componentId"]["version"], "0.0.1", "{pj}");
 }
@@ -513,7 +558,15 @@ fn versions_file_with_default() {
         assert!(staged.contains(want), "{staged}");
     }
     for (c, v) in [("comp1", "2.0.0"), ("comp2", "0.1.0"), ("comp3", "1.5.0")] {
-        assert_eq!(cat_component(&h, &format!("{R}/{c}"))["versions"].as_object().unwrap().keys().collect::<Vec<_>>(), vec![v], "{c}");
+        assert_eq!(
+            cat_component(&h, &format!("{R}/{c}"))["versions"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec![v],
+            "{c}"
+        );
     }
 }
 
@@ -525,7 +578,10 @@ fn two_branches() -> (Helper, String) {
     h.bit("tag --ver 1.0.0");
     populate_with(&h, R, 1, "version2");
     h.bit("tag --ver 2.0.0");
-    let head = cat_component(&h, "comp1")["head"].as_str().unwrap().to_string();
+    let head = cat_component(&h, "comp1")["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
     h.bit("export");
     h.bit("checkout 1.0.0 comp1 -x");
     populate_with(&h, R, 1, "version101");
@@ -555,10 +611,16 @@ fn detached_unexported_head() -> (Helper, String, String) {
     h.bit("tag");
     h.bit("export");
     h.bit("tag --ver 2.0.0 --unmodified");
-    let v200 = cat_component(&h, &id)["versions"]["2.0.0"].as_str().unwrap().to_string();
+    let v200 = cat_component(&h, &id)["versions"]["2.0.0"]
+        .as_str()
+        .unwrap()
+        .to_string();
     h.bit("checkout 0.0.1 --all -x");
     h.bit("tag --unmodified --detach-head");
-    let v201 = cat_component(&h, &id)["versions"]["2.0.1"].as_str().unwrap_or_default().to_string();
+    let v201 = cat_component(&h, &id)["versions"]["2.0.1"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     h.bit("export");
     (h, v200, v201)
 }
@@ -590,16 +652,25 @@ fn export_detached_head_with_unexported_head_and_parent() {
     h.bit("tag");
     h.bit("export");
     h.bit("tag --ver 2.0.0 --unmodified");
-    let v200 = cat_component(&h, &id)["versions"]["2.0.0"].as_str().unwrap().to_string();
+    let v200 = cat_component(&h, &id)["versions"]["2.0.0"]
+        .as_str()
+        .unwrap()
+        .to_string();
     // bitx snap has no --unmodified: a file change stands in for it
     append(&h, "comp1/index.js", "\n");
     h.bit("snap");
     let snap = cat_component(&h, &id)["head"].as_str().unwrap().to_string();
     h.bit("tag --ver 2.0.1 --unmodified");
-    let v201 = cat_component(&h, &id)["versions"]["2.0.1"].as_str().unwrap().to_string();
+    let v201 = cat_component(&h, &id)["versions"]["2.0.1"]
+        .as_str()
+        .unwrap()
+        .to_string();
     h.bit("checkout 0.0.1 --all -x");
     h.bit("tag --unmodified --detach-head");
-    let v202 = cat_component(&h, &id)["versions"]["2.0.2"].as_str().unwrap_or_default().to_string();
+    let v202 = cat_component(&h, &id)["versions"]["2.0.2"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     h.bit("export");
     // should have exported all versions: 2.0.0, snap, 2.0.1 (head), and 2.0.2 (detached-head)
     let remote = cat_remote_component(&h, &id);
@@ -642,10 +713,15 @@ fn export_after_a_detached_lane_merge() {
     h.bit("export");
     h.bit("switch main -x");
     h.bit("tag --unmodified --ver 2.0.0");
-    let main_head = cat_component(&h, "comp1")["head"].as_str().unwrap().to_string();
+    let main_head = cat_component(&h, "comp1")["head"]
+        .as_str()
+        .unwrap()
+        .to_string();
     h.bit(&format!("lane merge {R}/dev --detach-head -x"));
     h.bit("export");
-    assert!(cat_remote_component(&h, &id)["versions"].get("2.0.0").is_some());
+    assert!(cat_remote_component(&h, &id)["versions"]
+        .get("2.0.0")
+        .is_some());
     for hash in [&main_head, &first, &lane_head] {
         assert!(remote_has_object(&h, hash), "{hash}");
     }
@@ -658,7 +734,12 @@ fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["id"].as_str().is_some_and(|id| id == name || id.ends_with(&format!("/{name}"))) || c["id"]["name"] == name)
+        .find(|c| {
+            c["id"]
+                .as_str()
+                .is_some_and(|id| id == name || id.ends_with(&format!("/{name}")))
+                || c["id"]["name"] == name
+        })
         .unwrap_or_else(|| panic!("{name} not on lane {lane}: {lane_obj}"))["head"]
         .as_str()
         .unwrap()

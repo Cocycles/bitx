@@ -84,7 +84,10 @@ fn add_to_variant(h: &Helper, variant: &str, ext: &str) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = json!({});
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// Legacy's CI (`.circleci/config.yml` › `set_bit_cloud_registry`) routes `@teambit` and `@bitdev` packages to
@@ -113,7 +116,15 @@ fn env_jsonc(policy: Value) -> String {
 }
 
 /// `env.setCustomNewEnv(..)`: `files` written into `target`, tracked as `id`, made an env.
-fn set_custom_new_env(h: &Helper, files: &[(&str, &str)], base_packages: &[&str], policy: Value, run_install: bool, target: &str, id: &str) {
+fn set_custom_new_env(
+    h: &Helper,
+    files: &[(&str, &str)],
+    base_packages: &[&str],
+    policy: Value,
+    run_install: bool,
+    target: &str,
+    id: &str,
+) {
     for (name, body) in files {
         h.write(&format!("{target}/{name}"), body);
     }
@@ -166,7 +177,10 @@ fn custom_envs_ws() -> Helper {
     bit_cloud_registry(&h, &[]);
     set_custom_new_env(
         &h,
-        &[("my-node-env.bit-env.ts", NODE_ENV_FILE), ("index.ts", NODE_ENV_INDEX)],
+        &[
+            ("my-node-env.bit-env.ts", NODE_ENV_FILE),
+            ("index.ts", NODE_ENV_INDEX),
+        ],
         &["@teambit/node.node"],
         json!({ "runtime": [{ "name": "is-negative", "version": "1.0.0", "force": true }] }),
         false,
@@ -175,7 +189,10 @@ fn custom_envs_ws() -> Helper {
     );
     set_custom_new_env(
         &h,
-        &[("my-mdx-env.bit-env.ts", MDX_ENV_FILE), ("index.ts", MDX_ENV_INDEX)],
+        &[
+            ("my-mdx-env.bit-env.ts", MDX_ENV_FILE),
+            ("index.ts", MDX_ENV_INDEX),
+        ],
         &["@teambit/mdx.mdx-env", "@teambit/node.node"],
         json!({ "runtime": [{ "name": "is-odd", "version": "1.0.0", "force": true }] }),
         true,
@@ -197,7 +214,9 @@ fn custom_envs_ws() -> Helper {
 #[test]
 fn custom_envs_compile_component_with_mdx_env() {
     let h = custom_envs_ws();
-    assert!(h.path(&format!("node_modules/@{R}/comp/dist/comp.mdx.js")).exists());
+    assert!(h
+        .path(&format!("node_modules/@{R}/comp/dist/comp.mdx.js"))
+        .exists());
 }
 
 /// 'all custom envs are compiled during installation' > 'should install the dependencies dynamically added by the
@@ -237,7 +256,10 @@ const REACT_ENV_INDEX: &str = "import { MyReactEnv } from './my-react-env.bit-en
 fn set_dr_policy_dep(h: &Helper, name: &str, version: &str) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"][name] = json!(version);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// 'environment adding a peer dependency should not cause an infinite lop of install compile install' > 'should not
@@ -250,7 +272,10 @@ fn env_adding_peer_no_install_loop() {
     set_dr_policy_dep(&h, "@teambit/react.react-env", "1.3.5");
     set_custom_new_env(
         &h,
-        &[("my-react-env.bit-env.ts", REACT_ENV_FILE), ("index.ts", REACT_ENV_INDEX)],
+        &[
+            ("my-react-env.bit-env.ts", REACT_ENV_FILE),
+            ("index.ts", REACT_ENV_INDEX),
+        ],
         &["@teambit/react.react-env@1.3.5"],
         json!({ "peers": [{ "name": "react", "supportedRange": "^16.8.0", "version": "16.14.0" }] }),
         true,
@@ -279,7 +304,9 @@ fn skip_compile_ws() -> Helper {
 #[test]
 fn skip_compile_links_component() {
     let h = skip_compile_ws();
-    assert!(h.path(&format!("node_modules/@{R}/comp1/package.json")).exists());
+    assert!(h
+        .path(&format!("node_modules/@{R}/comp1/package.json"))
+        .exists());
 }
 
 /// 'skipping compilation on install' > 'should not compile the component'
@@ -448,13 +475,22 @@ fn tsconfig_issue_workspace_install_succeeds() {
         "my-scope/buttons/js-button/js-button.jsx",
         "import React from 'react';\n\nexport function JsButton({ children }) {\n  return (\n    <div>\n      {children}\n    </div>\n  );\n}\n",
     );
-    h.write("my-scope/buttons/js-button/index.js", "export { JsButton } from './js-button';\n");
+    h.write(
+        "my-scope/buttons/js-button/index.js",
+        "export { JsButton } from './js-button';\n",
+    );
     h.write(
         "my-scope/buttons/js-button/js-button.composition.jsx",
         "import React from 'react';\nimport { JsButton } from './js-button';\n\nexport const BasicJsButton = () => {\n  return (\n    <JsButton>hello world!</JsButton>\n  );\n}\n",
     );
-    h.write("my-scope/envs/my-react-env/env.jsonc", TSCONFIG_ISSUE_ENV_JSONC);
-    h.write("my-scope/envs/my-react-env/my-react-env.bit-env.ts", TSCONFIG_ISSUE_ENV_FILE);
+    h.write(
+        "my-scope/envs/my-react-env/env.jsonc",
+        TSCONFIG_ISSUE_ENV_JSONC,
+    );
+    h.write(
+        "my-scope/envs/my-react-env/my-react-env.bit-env.ts",
+        TSCONFIG_ISSUE_ENV_FILE,
+    );
     h.write("my-scope/envs/my-react-env/index.ts", "import { MyReactEnv } from './my-react-env.bit-env';\nexport { MyReactEnv };\nexport default MyReactEnv;\n");
     h.write(
         "my-scope/envs/my-react-env/config/tsconfig.json",

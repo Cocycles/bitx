@@ -14,8 +14,16 @@ use std::path::{Path, PathBuf};
 
 fn registry(h: &Helper) {
     let reg = h.npm_registry(&[]);
-    reg.publish(h, &Package::new("gvs-a", "1.0.0").manifest(json!({ "dependencies": { "gvs-b": "1.0.0" } })).file("index.js", "module.exports = require('gvs-b');"));
-    reg.publish(h, &Package::new("gvs-b", "1.0.0").file("index.js", "module.exports = 'b';"));
+    reg.publish(
+        h,
+        &Package::new("gvs-a", "1.0.0")
+            .manifest(json!({ "dependencies": { "gvs-b": "1.0.0" } }))
+            .file("index.js", "module.exports = require('gvs-b');"),
+    );
+    reg.publish(
+        h,
+        &Package::new("gvs-b", "1.0.0").file("index.js", "module.exports = 'b';"),
+    );
     reg.route_all(h);
     h.keep(reg);
 }
@@ -27,7 +35,10 @@ fn cache(h: &Helper) -> (PathBuf, PathBuf) {
 
 fn env(h: &Helper) -> Vec<(String, String)> {
     let (store, virt) = cache(h);
-    vec![("BITX_STORE".into(), store.display().to_string()), ("BITX_VIRTUAL_STORE".into(), virt.display().to_string())]
+    vec![
+        ("BITX_STORE".into(), store.display().to_string()),
+        ("BITX_VIRTUAL_STORE".into(), virt.display().to_string()),
+    ]
 }
 
 fn install(h: &Helper, line: &str, env: &[(String, String)]) {
@@ -42,7 +53,12 @@ fn pnpm_entry(h: &Helper, name: &str) -> PathBuf {
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(&format!("{name}@")))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{name}@"))
+        })
         .unwrap_or_else(|| panic!("no .pnpm entry for {name}"))
 }
 
@@ -52,7 +68,10 @@ fn virtual_nodes(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     for shard in fs::read_dir(root).into_iter().flatten().flatten() {
         for e in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if n.len() == 22 && n.chars().all(|c| c.is_ascii_hexdigit()) && e.path().join(".complete").exists() {
+            if n.len() == 22
+                && n.chars().all(|c| c.is_ascii_hexdigit())
+                && e.path().join(".complete").exists()
+            {
                 nodes.push(e.path());
             } else {
                 other.push(e.path());
@@ -73,12 +92,30 @@ fn packages_link_into_the_shared_virtual_store_and_a_second_workspace_builds_not
     // .pnpm's entries are links into the virtual store, whose nodes link each other
     for name in ["gvs-a", "gvs-b"] {
         let entry = pnpm_entry(&h, name);
-        assert!(fs::symlink_metadata(&entry).unwrap().file_type().is_symlink(), "{} isn't a link", entry.display());
-        assert!(entry.canonicalize().unwrap().starts_with(virt.canonicalize().unwrap()), "{} links outside the virtual store", entry.display());
+        assert!(
+            fs::symlink_metadata(&entry)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{} isn't a link",
+            entry.display()
+        );
+        assert!(
+            entry
+                .canonicalize()
+                .unwrap()
+                .starts_with(virt.canonicalize().unwrap()),
+            "{} links outside the virtual store",
+            entry.display()
+        );
     }
     let a = h.path("node_modules/gvs-a").canonicalize().unwrap();
     assert!(a.starts_with(virt.canonicalize().unwrap()));
-    assert_eq!(fs::read_to_string(a.parent().unwrap().join("gvs-b/index.js")).unwrap(), "module.exports = 'b';", "gvs-a's dependency is beside it");
+    assert_eq!(
+        fs::read_to_string(a.parent().unwrap().join("gvs-b/index.js")).unwrap(),
+        "module.exports = 'b';",
+        "gvs-a's dependency is beside it"
+    );
     let (nodes, other) = virtual_nodes(&virt);
     assert_eq!(nodes.len(), 2, "{nodes:?}");
     assert!(other.is_empty(), "left behind: {other:?}");
@@ -87,7 +124,10 @@ fn packages_link_into_the_shared_virtual_store_and_a_second_workspace_builds_not
     let h2 = h.another_workspace("ws2", "my-scope");
     install(&h2, "install gvs-a@1.0.0", &env);
     assert_eq!(virtual_nodes(&virt).0, nodes);
-    assert_eq!(pnpm_entry(&h2, "gvs-a").canonicalize().unwrap(), pnpm_entry(&h, "gvs-a").canonicalize().unwrap());
+    assert_eq!(
+        pnpm_entry(&h2, "gvs-a").canonicalize().unwrap(),
+        pnpm_entry(&h, "gvs-a").canonicalize().unwrap()
+    );
 }
 
 #[test]
@@ -97,8 +137,14 @@ fn workspaces_installing_at_once_share_one_build() {
     let env = env(&h);
     let (_, virt) = cache(&h);
     // the store filled first, so both installs reach the virtual store together
-    install(&h, "install gvs-a@1.0.0", &[env[0].clone(), ("BITX_GVS".into(), "0".into())]);
-    let workspaces: Vec<Helper> = (0..4).map(|i| h.another_workspace(&format!("ws{i}"), "my-scope")).collect();
+    install(
+        &h,
+        "install gvs-a@1.0.0",
+        &[env[0].clone(), ("BITX_GVS".into(), "0".into())],
+    );
+    let workspaces: Vec<Helper> = (0..4)
+        .map(|i| h.another_workspace(&format!("ws{i}"), "my-scope"))
+        .collect();
     std::thread::scope(|s| {
         for w in &workspaces {
             let env = env.clone();
@@ -122,7 +168,12 @@ fn bitx_gvs_0_turns_it_off() {
     let mut env = env(&h);
     env.push(("BITX_GVS".into(), "0".into()));
     install(&h, "install gvs-a@1.0.0", &env);
-    assert!(fs::symlink_metadata(pnpm_entry(&h, "gvs-a")).unwrap().is_dir(), "a real directory in the workspace");
+    assert!(
+        fs::symlink_metadata(pnpm_entry(&h, "gvs-a"))
+            .unwrap()
+            .is_dir(),
+        "a real directory in the workspace"
+    );
     assert!(!cache(&h).1.exists());
 }
 
@@ -131,9 +182,20 @@ fn bitx_gvs_1_puts_it_inside_the_package_store() {
     let h = Helper::new();
     registry(&h);
     let (store, _) = cache(&h);
-    install(&h, "install gvs-a@1.0.0", &[("BITX_STORE".into(), store.display().to_string()), ("BITX_GVS".into(), "1".into())]);
+    install(
+        &h,
+        "install gvs-a@1.0.0",
+        &[
+            ("BITX_STORE".into(), store.display().to_string()),
+            ("BITX_GVS".into(), "1".into()),
+        ],
+    );
     let target = pnpm_entry(&h, "gvs-a").canonicalize().unwrap();
-    assert!(target.starts_with(store.join("virtual").canonicalize().unwrap()), "{}", target.display());
+    assert!(
+        target.starts_with(store.join("virtual").canonicalize().unwrap()),
+        "{}",
+        target.display()
+    );
 }
 
 /// A package whose install script runs writes into its own directory: it stays in the workspace, never in the shared
@@ -143,7 +205,11 @@ fn a_package_that_runs_install_scripts_stays_out_of_the_shared_store() {
     let h = Helper::new();
     let reg = h.npm_registry(&[]);
     reg.publish(&h, &Package::new("gvs-built", "1.0.0").manifest(json!({ "scripts": { "postinstall": "node -e \"require('fs').writeFileSync('built.txt', 'x')\"" } })));
-    reg.publish(&h, &Package::new("gvs-uses-built", "1.0.0").manifest(json!({ "dependencies": { "gvs-built": "1.0.0" } })));
+    reg.publish(
+        &h,
+        &Package::new("gvs-uses-built", "1.0.0")
+            .manifest(json!({ "dependencies": { "gvs-built": "1.0.0" } })),
+    );
     reg.publish(&h, &Package::new("gvs-b", "1.0.0"));
     reg.route_all(&h);
     h.keep(reg);
@@ -151,15 +217,38 @@ fn a_package_that_runs_install_scripts_stays_out_of_the_shared_store() {
     env.push(("BIT_ALLOW_SCRIPTS".into(), r#"{"gvs-built": true}"#.into()));
     let (_, virt) = cache(&h);
     install(&h, "install gvs-uses-built@1.0.0 gvs-b@1.0.0", &env);
-    assert!(h.path("node_modules/gvs-uses-built/node_modules/gvs-built/built.txt").exists() || pnpm_entry(&h, "gvs-built").join("node_modules/gvs-built/built.txt").exists(), "the script ran");
+    assert!(
+        h.path("node_modules/gvs-uses-built/node_modules/gvs-built/built.txt")
+            .exists()
+            || pnpm_entry(&h, "gvs-built")
+                .join("node_modules/gvs-built/built.txt")
+                .exists(),
+        "the script ran"
+    );
     for name in ["gvs-built", "gvs-uses-built"] {
         let entry = pnpm_entry(&h, name);
-        assert!(!fs::symlink_metadata(&entry).unwrap().file_type().is_symlink(), "{name} is linked into the shared store");
+        assert!(
+            !fs::symlink_metadata(&entry)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{name} is linked into the shared store"
+        );
     }
-    assert!(fs::symlink_metadata(pnpm_entry(&h, "gvs-b")).unwrap().file_type().is_symlink(), "gvs-b, with no scripts, is shared");
+    assert!(
+        fs::symlink_metadata(pnpm_entry(&h, "gvs-b"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "gvs-b, with no scripts, is shared"
+    );
     let (nodes, other) = virtual_nodes(&virt);
     assert!(other.is_empty(), "left behind: {other:?}");
     for n in nodes {
-        assert!(!n.join("node_modules/gvs-built").exists(), "gvs-built in the shared store: {}", n.display());
+        assert!(
+            !n.join("node_modules/gvs-built").exists(),
+            "gvs-built in the shared store: {}",
+            n.display()
+        );
     }
 }

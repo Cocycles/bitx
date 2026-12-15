@@ -75,7 +75,9 @@ pub fn scan_js(src: &str) -> Vec<String> {
                                         if src[k..].starts_with("resolve") {
                                             let k = skip_ws(b, k + 7);
                                             if b.get(k) == Some(&b'(') {
-                                                if let Some((s, _)) = string_at(b, skip_ws(b, k + 1)) {
+                                                if let Some((s, _)) =
+                                                    string_at(b, skip_ws(b, k + 1))
+                                                {
                                                     push(s, &mut out);
                                                 }
                                             }
@@ -102,7 +104,9 @@ pub fn scan_js(src: &str) -> Vec<String> {
                     "export" => {
                         let j = skip_ws(b, i);
                         // export * from 'x' / export { a } from 'x' / export type { A } from 'x'
-                        if matches!(b.get(j), Some(b'*') | Some(b'{')) || src[j..].starts_with("type ") {
+                        if matches!(b.get(j), Some(b'*') | Some(b'{'))
+                            || src[j..].starts_with("type ")
+                        {
                             if let Some((s, end)) = from_clause(src, j) {
                                 push(s, &mut out);
                                 i = end;
@@ -142,12 +146,18 @@ pub fn scan_css(src: &str) -> Vec<String> {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'*') => i = find(b, i + 2, b"*/").map(|p| p + 2).unwrap_or(b.len()),
-            b'/' if b.get(i + 1) == Some(&b'/') => i = memchr(b'\n', &b[i..]).map(|p| i + p).unwrap_or(b.len()),
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = find(b, i + 2, b"*/").map(|p| p + 2).unwrap_or(b.len())
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = memchr(b'\n', &b[i..]).map(|p| i + p).unwrap_or(b.len())
+            }
             b'\'' | b'"' => i = skip_string(b, i),
             b'@' => {
                 let rest = &src[i + 1..];
-                let kw = ["import", "use", "forward"].into_iter().find(|k| rest.starts_with(k));
+                let kw = ["import", "use", "forward"]
+                    .into_iter()
+                    .find(|k| rest.starts_with(k));
                 if let Some(k) = kw {
                     let mut j = skip_ws(b, i + 1 + k.len());
                     if src[j..].starts_with("url(") {
@@ -155,7 +165,9 @@ pub fn scan_css(src: &str) -> Vec<String> {
                     }
                     // comma-separated list: @import 'a', 'b';
                     loop {
-                        let Some((s, end)) = string_at(b, j) else { break };
+                        let Some((s, end)) = string_at(b, j) else {
+                            break;
+                        };
                         if !s.is_empty() && !out.contains(&s) {
                             out.push(s);
                         }
@@ -210,7 +222,10 @@ fn from_clause(src: &str, mut j: usize) -> Option<(String, usize)> {
                 }
                 return None;
             }
-            b'f' if depth <= 0 && src[j..].starts_with("from") && (j == 0 || !is_ident_char(b[j - 1])) => {
+            b'f' if depth <= 0
+                && src[j..].starts_with("from")
+                && (j == 0 || !is_ident_char(b[j - 1])) =>
+            {
                 let k = j + 4;
                 if b.get(k).is_some_and(|c| is_ident_char(*c)) {
                     j += 1;
@@ -339,7 +354,10 @@ fn find(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
     if from >= b.len() {
         return None;
     }
-    b[from..].windows(pat.len()).position(|w| w == pat).map(|p| p + from)
+    b[from..]
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .map(|p| p + from)
 }
 
 #[cfg(test)]
@@ -374,8 +392,20 @@ const app = import.meta.resolve('@acme/app');
         assert_eq!(
             got,
             vec![
-                "react", "./local", "@acme/types", "@acme/ns/sub/path", "side-effect", "./x", "./all", "./y",
-                "./lazy", "fs", "@babel/preset-env", "legacy", "in-template-expr", "@acme/app"
+                "react",
+                "./local",
+                "@acme/types",
+                "@acme/ns/sub/path",
+                "side-effect",
+                "./x",
+                "./all",
+                "./y",
+                "./lazy",
+                "fs",
+                "@babel/preset-env",
+                "legacy",
+                "in-template-expr",
+                "@acme/app"
             ]
         );
     }

@@ -12,7 +12,11 @@ pub fn versions(root: &Path) -> HashMap<String, String> {
     all(root)
         .into_iter()
         .filter_map(|(name, vs)| {
-            let best = vs.iter().filter_map(|v| Semver::parse(v).map(|s| (s, v))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, v)| v.clone())?;
+            let best = vs
+                .iter()
+                .filter_map(|v| Semver::parse(v).map(|s| (s, v)))
+                .max_by(|a, b| a.0.cmp(&b.0))
+                .map(|(_, v)| v.clone())?;
             Some((name, best))
         })
         .collect()
@@ -28,7 +32,9 @@ pub fn locked(root: &Path) -> HashMap<String, Vec<String>> {
         yarn(&s, &mut out);
         yarn_ranges(&s, &mut out);
     }
-    if let Ok(Ok(v)) = std::fs::read(root.join("package-lock.json")).map(|b| serde_json::from_slice::<serde_json::Value>(&b)) {
+    if let Ok(Ok(v)) = std::fs::read(root.join("package-lock.json"))
+        .map(|b| serde_json::from_slice::<serde_json::Value>(&b))
+    {
         npm_all(&v, &mut out);
     }
     // the repo's own pnpm-lock.yaml (not one bitx wrote): each importer's specifier → the version pnpm chose for it
@@ -43,16 +49,29 @@ pub fn locked(root: &Path) -> HashMap<String, Vec<String>> {
 /// `name@specifier` → [version] for every importer's dependency in a pnpm-lock.yaml (`version: 15.5.28(react@…)`,
 /// its peer suffix dropped; `link:`/`workspace:` ones left out)
 fn pnpm_importers(src: &str, out: &mut HashMap<String, Vec<String>>) {
-    let Some(doc) = super::pnpm_lock::lock_document(src) else { return };
+    let Some(doc) = super::pnpm_lock::lock_document(src) else {
+        return;
+    };
     for (_, imp) in doc["importers"].as_hash().into_iter().flatten() {
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             for (name, d) in imp[section].as_hash().into_iter().flatten() {
-                let (Some(name), Some(spec), Some(version)) = (name.as_str(), d["specifier"].as_str(), d["version"].as_str()) else { continue };
+                let (Some(name), Some(spec), Some(version)) = (
+                    name.as_str(),
+                    d["specifier"].as_str(),
+                    d["version"].as_str(),
+                ) else {
+                    continue;
+                };
                 let version = version.split('(').next().unwrap_or(version);
-                if version.starts_with("link:") || version.starts_with("file:") || spec.starts_with("workspace:") || spec.starts_with("catalog:") {
+                if version.starts_with("link:")
+                    || version.starts_with("file:")
+                    || spec.starts_with("workspace:")
+                    || spec.starts_with("catalog:")
+                {
                     continue;
                 }
-                out.entry(format!("{name}@{spec}")).or_insert_with(|| vec![version.to_string()]);
+                out.entry(format!("{name}@{spec}"))
+                    .or_insert_with(|| vec![version.to_string()]);
                 // and by name: a range no importer lists (a transitive one) still picks among the repo's versions
                 let by_name = out.entry(name.to_string()).or_default();
                 if !by_name.iter().any(|v| v == version) {
@@ -74,15 +93,25 @@ fn yarn_ranges(s: &str, out: &mut HashMap<String, Vec<String>>) {
                 .split(',')
                 .map(|p| p.trim().trim_matches('"').to_string())
                 .filter_map(|spec| {
-                    let at = if let Some(rest) = spec.strip_prefix('@') { rest.find('@').map(|i| i + 1)? } else { spec.find('@')? };
+                    let at = if let Some(rest) = spec.strip_prefix('@') {
+                        rest.find('@').map(|i| i + 1)?
+                    } else {
+                        spec.find('@')?
+                    };
                     let (name, range) = (&spec[..at], &spec[at + 1..]);
-                    Some(format!("{name}@{}", range.strip_prefix("npm:").unwrap_or(range)))
+                    Some(format!(
+                        "{name}@{}",
+                        range.strip_prefix("npm:").unwrap_or(range)
+                    ))
                 })
                 .collect();
             continue;
         }
         let t = line.trim();
-        if let Some(v) = t.strip_prefix("version ").or_else(|| t.strip_prefix("version: ")) {
+        if let Some(v) = t
+            .strip_prefix("version ")
+            .or_else(|| t.strip_prefix("version: "))
+        {
             let v = v.trim().trim_matches('"').to_string();
             for spec in specs.drain(..) {
                 out.entry(spec).or_insert_with(|| vec![v.clone()]);
@@ -93,7 +122,9 @@ fn yarn_ranges(s: &str, out: &mut HashMap<String, Vec<String>>) {
 
 fn npm_all(v: &serde_json::Value, out: &mut HashMap<String, Vec<String>>) {
     for (path, p) in v["packages"].as_object().into_iter().flatten() {
-        let Some((_, name)) = path.rsplit_once("node_modules/") else { continue };
+        let Some((_, name)) = path.rsplit_once("node_modules/") else {
+            continue;
+        };
         if let Some(ver) = p["version"].as_str() {
             let vs = out.entry(name.to_string()).or_default();
             if !vs.iter().any(|x| x == ver) {
@@ -108,7 +139,9 @@ fn all(root: &Path) -> HashMap<String, Vec<String>> {
     if let Ok(s) = std::fs::read_to_string(root.join("yarn.lock")) {
         yarn(&s, &mut out);
     }
-    if let Ok(v) = std::fs::read(root.join("package-lock.json")).map(|b| serde_json::from_slice::<serde_json::Value>(&b)) {
+    if let Ok(v) = std::fs::read(root.join("package-lock.json"))
+        .map(|b| serde_json::from_slice::<serde_json::Value>(&b))
+    {
         if let Ok(v) = v {
             npm(&v, &mut out);
         }
@@ -121,8 +154,18 @@ fn all(root: &Path) -> HashMap<String, Vec<String>> {
 
 /// The package name in a lock key's first spec: `"@scope/x@^1"`, `x@npm:^2`, `"x@^1, x@^1.2"`
 fn key_name(key: &str) -> Option<String> {
-    let first = key.trim().trim_end_matches(':').split(',').next()?.trim().trim_matches('"');
-    let at = if let Some(rest) = first.strip_prefix('@') { rest.find('@').map(|i| i + 1)? } else { first.find('@')? };
+    let first = key
+        .trim()
+        .trim_end_matches(':')
+        .split(',')
+        .next()?
+        .trim()
+        .trim_matches('"');
+    let at = if let Some(rest) = first.strip_prefix('@') {
+        rest.find('@').map(|i| i + 1)?
+    } else {
+        first.find('@')?
+    };
     let name = &first[..at];
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -136,8 +179,14 @@ fn yarn(s: &str, out: &mut HashMap<String, Vec<String>>) {
         }
         let t = line.trim();
         // classic: `version "1.3.5"`; Berry: `version: 1.3.5`
-        if let (Some(name), Some(v)) = (&current, t.strip_prefix("version ").or_else(|| t.strip_prefix("version: "))) {
-            out.entry(name.clone()).or_default().push(v.trim().trim_matches('"').to_string());
+        if let (Some(name), Some(v)) = (
+            &current,
+            t.strip_prefix("version ")
+                .or_else(|| t.strip_prefix("version: ")),
+        ) {
+            out.entry(name.clone())
+                .or_default()
+                .push(v.trim().trim_matches('"').to_string());
             current = None;
         }
     }
@@ -146,9 +195,16 @@ fn yarn(s: &str, out: &mut HashMap<String, Vec<String>>) {
 fn npm(v: &serde_json::Value, out: &mut HashMap<String, Vec<String>>) {
     // only the hoisted copy (`node_modules/<name>`): what an undeclared import resolves to
     for (path, p) in v["packages"].as_object().into_iter().flatten() {
-        let Some(name) = path.strip_prefix("node_modules/").filter(|n| !n.contains("node_modules/")) else { continue };
+        let Some(name) = path
+            .strip_prefix("node_modules/")
+            .filter(|n| !n.contains("node_modules/"))
+        else {
+            continue;
+        };
         if let Some(ver) = p["version"].as_str() {
-            out.entry(name.to_string()).or_default().push(ver.to_string());
+            out.entry(name.to_string())
+                .or_default()
+                .push(ver.to_string());
         }
     }
 }
@@ -164,11 +220,22 @@ fn pnpm(s: &str, out: &mut HashMap<String, Vec<String>>) {
         if !in_packages || !line.starts_with("  ") || line.starts_with("   ") {
             continue;
         }
-        let key = line.trim().trim_end_matches(':').trim_matches('\'').trim_matches('"').trim_start_matches('/');
+        let key = line
+            .trim()
+            .trim_end_matches(':')
+            .trim_matches('\'')
+            .trim_matches('"')
+            .trim_start_matches('/');
         let key = key.split('(').next().unwrap_or(key);
-        let at = if let Some(rest) = key.strip_prefix('@') { rest.find('@').map(|i| i + 1) } else { key.find('@') };
+        let at = if let Some(rest) = key.strip_prefix('@') {
+            rest.find('@').map(|i| i + 1)
+        } else {
+            key.find('@')
+        };
         if let Some(i) = at {
-            out.entry(key[..i].to_string()).or_default().push(key[i + 1..].to_string());
+            out.entry(key[..i].to_string())
+                .or_default()
+                .push(key[i + 1..].to_string());
         }
     }
 }
@@ -181,8 +248,14 @@ mod tests {
     fn reads_each_lockfile_kind() {
         let mut m = HashMap::new();
         yarn("prism-react-renderer@^1.2.1:\n  version \"1.3.5\"\n  resolved \"x\"\n\n\"@babel/core@^7.0.0\", \"@babel/core@^7.1.0\":\n  version \"7.22.0\"\n", &mut m);
-        yarn("\"lodash@npm:^4.17.0\":\n  version: 4.17.21\n  resolution: \"lodash@npm:4.17.21\"\n", &mut m);
-        npm(&serde_json::json!({ "packages": { "": {}, "node_modules/clsx": { "version": "2.1.1" }, "node_modules/a/node_modules/clsx": { "version": "1.2.1" } } }), &mut m);
+        yarn(
+            "\"lodash@npm:^4.17.0\":\n  version: 4.17.21\n  resolution: \"lodash@npm:4.17.21\"\n",
+            &mut m,
+        );
+        npm(
+            &serde_json::json!({ "packages": { "": {}, "node_modules/clsx": { "version": "2.1.1" }, "node_modules/a/node_modules/clsx": { "version": "1.2.1" } } }),
+            &mut m,
+        );
         pnpm("lockfileVersion: '9.0'\n\npackages:\n\n  '@scope/x@1.0.0':\n    resolution: {}\n\n  react-dom@19.0.0(react@19.0.0):\n    resolution: {}\n", &mut m);
         assert_eq!(m["prism-react-renderer"], ["1.3.5"]);
         assert_eq!(m["@babel/core"], ["7.22.0"]);

@@ -17,8 +17,14 @@ const R: &str = "remote-scope";
 fn two_env_versions_exported() -> (Helper, Helper) {
     let h = Helper::with_remote(R);
     // (a harmony-style env, loaded from its package as any env from bit.cloud is)
-    h.write("node-env/node-env.bit-env.ts", "export class NodeEnv {\n  name = 'node-env';\n}\n\nexport default new NodeEnv();\n");
-    h.write("node-env/index.ts", "export { NodeEnv } from './node-env.bit-env';\n");
+    h.write(
+        "node-env/node-env.bit-env.ts",
+        "export class NodeEnv {\n  name = 'node-env';\n}\n\nexport default new NodeEnv();\n",
+    );
+    h.write(
+        "node-env/index.ts",
+        "export { NodeEnv } from './node-env.bit-env';\n",
+    );
     h.write("comp1/index.ts", "export const a: number = 1;\n");
     h.write("comp2/index.ts", "export const b: number = 2;\n");
     h.bit("add node-env comp1 comp2");
@@ -36,13 +42,18 @@ fn two_env_versions_exported() -> (Helper, Helper) {
 }
 
 fn env_root_version(w: &Helper, ver: &str) -> Option<String> {
-    let pj = w.path(&format!("node_modules/.bit_roots/{R}_node-env@{ver}/node_modules/@{R}/node-env/package.json"));
+    let pj = w.path(&format!(
+        "node_modules/.bit_roots/{R}_node-env@{ver}/node_modules/@{R}/node-env/package.json"
+    ));
     let v: Value = serde_json::from_str(&fs::read_to_string(pj).ok()?).ok()?;
     v["version"].as_str().map(String::from)
 }
 
 fn links_user(w: &Helper, ver: &str, comp: &str) -> bool {
-    fs::symlink_metadata(w.path(&format!("node_modules/.bit_roots/{R}_node-env@{ver}/node_modules/@{R}/{comp}"))).is_ok()
+    fs::symlink_metadata(w.path(&format!(
+        "node_modules/.bit_roots/{R}_node-env@{ver}/node_modules/@{R}/{comp}"
+    )))
+    .is_ok()
 }
 
 /// The build's output: it passed, built each component with the env version it's on, and loaded every env (none fell
@@ -50,9 +61,18 @@ fn links_user(w: &Helper, ver: &str, comp: &str) -> bool {
 fn builds_on(w: &Helper, expected: &[&str]) {
     let out = w.run("build --unmodified");
     assert!(out.ok, "{}", out.out);
-    assert!(!out.out.contains("couldn't load the env") && !out.out.contains("of env teambit.harmony/node"), "{}", out.out);
+    assert!(
+        !out.out.contains("couldn't load the env")
+            && !out.out.contains("of env teambit.harmony/node"),
+        "{}",
+        out.out
+    );
     for env in expected {
-        assert!(out.out.contains(&format!("of env {R}/node-env@{env}")), "no component built on {env}:\n{}", out.out);
+        assert!(
+            out.out.contains(&format!("of env {R}/node-env@{env}")),
+            "no component built on {env}:\n{}",
+            out.out
+        );
     }
 }
 

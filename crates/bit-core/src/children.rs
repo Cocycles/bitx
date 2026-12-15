@@ -27,7 +27,9 @@ pub fn unregister(pid: u32) {
 /// The process group `pgid` (a child started as its own group's leader - out of the terminal's foreground group, so a
 /// Ctrl-C reaches bitx alone) is stopped, every process in it, when bitx is (until `unregister_group`)
 pub fn register_group(pgid: u32) {
-    let Ok(pgid) = i32::try_from(pgid) else { return };
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return;
+    };
     if pgid > 0 {
         register_slot(-pgid);
     }
@@ -35,7 +37,9 @@ pub fn register_group(pgid: u32) {
 
 /// The group `pgid` is gone (or bitx stopped it): never signalled again
 pub fn unregister_group(pgid: u32) {
-    let Ok(pgid) = i32::try_from(pgid) else { return };
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return;
+    };
     for slot in &CHILDREN {
         let _ = slot.compare_exchange(-pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
@@ -43,7 +47,10 @@ pub fn unregister_group(pgid: u32) {
 
 fn register_slot(v: i32) {
     for slot in &CHILDREN {
-        if slot.compare_exchange(0, v, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if slot
+            .compare_exchange(0, v, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
             return;
         }
     }
@@ -75,8 +82,15 @@ pub fn terminate_all() {
         libc::kill(v, 0) == 0
     };
     let mut waited = 0;
-    while waited < GRACE_MS && CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) != 0 && alive(s.load(Ordering::SeqCst))) {
-        let pause = libc::timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+    while waited < GRACE_MS
+        && CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) != 0 && alive(s.load(Ordering::SeqCst)))
+    {
+        let pause = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
         unsafe {
             libc::nanosleep(&pause, std::ptr::null_mut());
         }
@@ -136,7 +150,11 @@ pub fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     if !win_job::terminate(child.id()) {
-        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     let _ = child.kill();
 }
@@ -175,7 +193,11 @@ pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process
         let tracked = crate::diag::proc::track(cmd, child.id());
         // while the app has the terminal bitx is a background group: SIGTTOU ignored, so a line bitx writes meanwhile
         // doesn't stop it (a terminal set to `stty tostop`). (After the spawn: the app doesn't inherit it.)
-        let ttou = if fg { Some(unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) }) } else { None };
+        let ttou = if fg {
+            Some(unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) })
+        } else {
+            None
+        };
         // whether bitx gave the app the terminal and has been in the foreground since (not suspended, not `bg`)
         let mut handed = false;
         if fg {
@@ -218,7 +240,9 @@ pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process
         // the terminal back from the app's group - which may be gone, a terminal's foreground then naming no group
         if handed {
             let owner = unsafe { libc::tcgetpgrp(0) };
-            let gone = owner > 0 && unsafe { libc::kill(-owner, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let gone = owner > 0
+                && unsafe { libc::kill(-owner, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
             if owner == pid || gone {
                 give_terminal(unsafe { libc::getpgrp() });
             }
@@ -317,9 +341,20 @@ mod win_job {
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-        fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+        fn QueryInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
         fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
@@ -331,7 +366,12 @@ mod win_job {
         let mut info = ExtendedLimit::default();
         info.basic.limit_flags = flags;
         unsafe {
-            SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<ExtendedLimit>() as u32);
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<ExtendedLimit>() as u32,
+            );
         }
     }
 
@@ -341,12 +381,17 @@ mod win_job {
             if job.is_null() {
                 return;
             }
-            set_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+            set_flags(
+                job,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            );
             if AssignProcessToJobObject(job, child.as_raw_handle() as *mut c_void) == 0 {
                 CloseHandle(job);
                 return;
             }
-            JOBS.lock().unwrap_or_else(|p| p.into_inner()).push((child.id(), job as usize));
+            JOBS.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((child.id(), job as usize));
         }
     }
 
@@ -354,7 +399,9 @@ mod win_job {
     pub fn release(pid: u32) {
         let job = {
             let mut jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(i) = jobs.iter().position(|(p, _)| *p == pid) else { return };
+            let Some(i) = jobs.iter().position(|(p, _)| *p == pid) else {
+                return;
+            };
             jobs.remove(i).1
         };
         set_flags(job as *mut c_void, JOB_OBJECT_LIMIT_BREAKAWAY_OK);
@@ -382,8 +429,20 @@ mod win_job {
                 .iter()
                 .map(|&(_, job)| {
                     let mut info = BasicAccounting::default();
-                    let ok = unsafe { QueryInformationJobObject(job as *mut c_void, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<BasicAccounting>() as u32, std::ptr::null_mut()) };
-                    if ok == 0 { 0 } else { info.active_processes }
+                    let ok = unsafe {
+                        QueryInformationJobObject(
+                            job as *mut c_void,
+                            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                            &mut info as *mut _ as *mut c_void,
+                            std::mem::size_of::<BasicAccounting>() as u32,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        0
+                    } else {
+                        info.active_processes
+                    }
                 })
                 .sum();
             if active == 0 {
@@ -397,14 +456,25 @@ mod win_job {
 /// Temp files that go when bitx is stopped by a signal (the run's script): the handlers re-raise the signal, so the
 /// code that removes them after the child exits never runs. Paths kept as C strings, leaked, for `unlink(2)` alone.
 const FILE_SLOTS: usize = 8;
-static TEMP_FILES: [std::sync::atomic::AtomicPtr<libc::c_char>; FILE_SLOTS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; FILE_SLOTS];
+static TEMP_FILES: [std::sync::atomic::AtomicPtr<libc::c_char>; FILE_SLOTS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; FILE_SLOTS];
 
 /// `path` is removed when a signal stops bitx (until `unregister_temp_file`)
 pub fn register_temp_file(path: &std::path::Path) {
-    let Ok(c) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else { return };
+    let Ok(c) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return;
+    };
     let raw = c.into_raw();
     for slot in &TEMP_FILES {
-        if slot.compare_exchange(std::ptr::null_mut(), raw, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if slot
+            .compare_exchange(
+                std::ptr::null_mut(),
+                raw,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
             return;
         }
     }
@@ -417,7 +487,12 @@ pub fn unregister_temp_file(path: &std::path::Path) {
     let want = path.to_string_lossy();
     for slot in &TEMP_FILES {
         let p = slot.load(Ordering::SeqCst);
-        if !p.is_null() && unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy() == want && slot.compare_exchange(p, std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if !p.is_null()
+            && unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy() == want
+            && slot
+                .compare_exchange(p, std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
             drop(unsafe { std::ffi::CString::from_raw(p) });
         }
     }
@@ -444,21 +519,33 @@ mod tests {
     fn registered_pids_come_and_go() {
         register(4_000_001);
         register(4_000_002);
-        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == 4_000_001));
+        assert!(CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == 4_000_001));
         unregister(4_000_001);
-        assert!(!CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == 4_000_001));
-        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == 4_000_002));
+        assert!(!CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == 4_000_001));
+        assert!(CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == 4_000_002));
         unregister(4_000_002);
     }
 
     #[test]
     fn registered_groups_are_negative_slots() {
         register_group(4_000_003);
-        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
+        assert!(CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == -4_000_003));
         // (a pid of the same number isn't the group)
         unregister(4_000_003);
-        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
+        assert!(CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == -4_000_003));
         unregister_group(4_000_003);
-        assert!(!CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
+        assert!(!CHILDREN
+            .iter()
+            .any(|s| s.load(Ordering::SeqCst) == -4_000_003));
     }
 }

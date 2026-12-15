@@ -1,8 +1,8 @@
 //! `bitx watch` / `bitx run <app> -w` (legacy WatchMain): component files are watched and each change recompiled
 //! with bitx's compiler, only the components it touched (an app's dev server picks the new dist up).
 
-use std::collections::BTreeSet;
 use crate::platform::Canonical;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -18,14 +18,22 @@ pub enum Event {
     /// here on is reported; what changed before it (since the caller last looked) is this list's to tell
     Ready(Vec<ComponentId>),
     /// components recompiled (ids, files transpiled, ms), or failed (id, error)
-    Compiled { ids: Vec<ComponentId>, files: usize, ms: u128, errors: Vec<(ComponentId, String)> },
+    Compiled {
+        ids: Vec<ComponentId>,
+        files: usize,
+        ms: u128,
+        errors: Vec<(ComponentId, String)>,
+    },
     /// files of these components changed but nothing compiled (no compiler for them, or the same output): what
     /// shows them (bitx start's UI) refreshes them all the same
     Touched(Vec<ComponentId>),
     /// a change outside any component (workspace.jsonc…): nothing compiled
     Ignored(PathBuf),
     /// .bitmap changed: components added or removed (their directories are watched from now on)
-    Components { added: Vec<ComponentId>, removed: Vec<ComponentId> },
+    Components {
+        added: Vec<ComponentId>,
+        removed: Vec<ComponentId>,
+    },
     /// another process wrote an IPC event into `<scope>/events` (legacy IpcEvents: `onPostInstall` after an install
     /// elsewhere); `compiled`: the components it recompiled
     Ipc { name: String, compiled: usize },
@@ -47,7 +55,12 @@ const MANIFEST_RESCAN: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 fn skipped(rel: &Path) -> bool {
-    rel.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "dist" | ".bit" | ".git" | "public" | "artifacts")))
+    rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("node_modules" | "dist" | ".bit" | ".git" | "public" | "artifacts")
+        )
+    })
 }
 
 /// Watch until the process ends, calling `on_event` after each batch of changes (changes within 100 ms are one).
@@ -56,7 +69,12 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     let handler = |tx: mpsc::Sender<PathBuf>| {
         move |res: notify::Result<notify::Event>| {
             if let Ok(e) = res {
-                if matches!(e.kind, notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)) {
+                if matches!(
+                    e.kind,
+                    notify::EventKind::Create(_)
+                        | notify::EventKind::Modify(_)
+                        | notify::EventKind::Remove(_)
+                ) {
                     for p in e.paths {
                         let _ = tx.send(p);
                     }
@@ -67,11 +85,19 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     let mut watcher = notify::recommended_watcher(handler(tx.clone()))?;
     // a poll of the component dirs (and .bitmap) every second backs the OS events up: FSEvents lags by tens of
     // seconds under heavy disk load, and a change seen twice is compiled once (the compile cache)
-    let mut poller = notify::PollWatcher::new(handler(tx), notify::Config::default().with_poll_interval(POLL_INTERVAL))?;
+    let mut poller = notify::PollWatcher::new(
+        handler(tx),
+        notify::Config::default().with_poll_interval(POLL_INTERVAL),
+    )?;
     // each component's root dir (not the whole workspace: node_modules is huge)
     let component_dirs = |ws: &Workspace| -> Result<Vec<(String, ComponentId)>> {
         let bitmap = ws.bitmap()?;
-        let mut dirs: Vec<(String, ComponentId)> = bitmap.entries.iter().filter(|e| e.root_dir() != ".").map(|e| (e.root_dir().to_string(), e.id())).collect();
+        let mut dirs: Vec<(String, ComponentId)> = bitmap
+            .entries
+            .iter()
+            .filter(|e| e.root_dir() != ".")
+            .map(|e| (e.root_dir().to_string(), e.id()))
+            .collect();
         dirs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         Ok(dirs)
     };
@@ -93,7 +119,11 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     // macOS: one FSEvents stream on the whole workspace (node_modules' events are dropped by `skipped`): FSEvents
     // watches trees at no per-directory cost, and notify restarts its stream for every path added to it
     let one_stream = cfg!(target_os = "macos");
-    let watch_new = |dirs: &[(String, ComponentId)], watched: &mut BTreeSet<String>, watcher: &mut notify::RecommendedWatcher, poller: &mut notify::PollWatcher| -> Result<()> {
+    let watch_new = |dirs: &[(String, ComponentId)],
+                     watched: &mut BTreeSet<String>,
+                     watcher: &mut notify::RecommendedWatcher,
+                     poller: &mut notify::PollWatcher|
+     -> Result<()> {
         for (d, _) in dirs {
             // a nested component's dir is covered by its parent's watch
             if watched.contains(d) || watched.iter().any(|w| d.starts_with(&format!("{w}/"))) {
@@ -133,11 +163,18 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     // recursively - so the manifests are also re-read every couple of seconds (cheap: globs and small files)
     let manifest_mode = ws.is_manifest_mode();
     let defines_components = |p: &Path| -> bool {
-        let Ok(rel) = p.strip_prefix(&ws.root) else { return false };
+        let Ok(rel) = p.strip_prefix(&ws.root) else {
+            return false;
+        };
         if skipped(rel) {
             return false;
         }
-        rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, ".bitmap" | "bit.lock" | "workspace.jsonc" | "pnpm-workspace.yaml") || crate::toolchain::MANIFESTS.contains(&n))
+        rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            matches!(
+                n,
+                ".bitmap" | "bit.lock" | "workspace.jsonc" | "pnpm-workspace.yaml"
+            ) || crate::toolchain::MANIFESTS.contains(&n)
+        })
     };
     // read again now that everything is watched: a component added between the first read and the watchers starting
     // (a `bit add` right as the watch starts) is in neither - the read was before it, the watchers came after it (the
@@ -148,7 +185,9 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
             dirs = now;
         }
     }
-    on_event(Event::Ready(dirs.iter().map(|(_, id)| id.clone()).collect()));
+    on_event(Event::Ready(
+        dirs.iter().map(|(_, id)| id.clone()).collect(),
+    ));
     let mut last_rediscover = Instant::now();
     // one env host for the watch's compiles (Node and the env's compiler loaded once, not per edit)
     let host = crate::env_host::EnvHost::new();
@@ -175,11 +214,17 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
                 }
             }
             let rescan_due = manifest_mode && last_rediscover.elapsed() >= MANIFEST_RESCAN;
-            if rescan_due || paths.iter().any(|p| p == &bitmap_path || defines_components(p)) {
+            if rescan_due
+                || paths
+                    .iter()
+                    .any(|p| p == &bitmap_path || defines_components(p))
+            {
                 last_rediscover = Instant::now();
                 if let Ok(now) = component_dirs(ws) {
-                    let before: BTreeSet<ComponentId> = dirs.iter().map(|(_, id)| id.clone()).collect();
-                    let after: BTreeSet<ComponentId> = now.iter().map(|(_, id)| id.clone()).collect();
+                    let before: BTreeSet<ComponentId> =
+                        dirs.iter().map(|(_, id)| id.clone()).collect();
+                    let after: BTreeSet<ComponentId> =
+                        now.iter().map(|(_, id)| id.clone()).collect();
                     let added: Vec<ComponentId> = after.difference(&before).cloned().collect();
                     let removed: Vec<ComponentId> = before.difference(&after).cloned().collect();
                     let _ = watch_new(&now, &mut watched, &mut watcher, &mut poller);
@@ -195,7 +240,9 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
             }
             let mut events: BTreeSet<String> = BTreeSet::new();
             for p in &paths {
-                let in_events = p.parent().is_some_and(|d| d.canonical().is_ok_and(|d| d == events_dir));
+                let in_events = p
+                    .parent()
+                    .is_some_and(|d| d.canonical().is_ok_and(|d| d == events_dir));
                 if let (true, Some(name)) = (in_events, p.file_name()) {
                     events.insert(name.to_string_lossy().to_string());
                 }
@@ -205,7 +252,9 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
                 let compiled = if name == "onPostInstall" {
                     // (the install may have replaced the compilers' packages too)
                     host.restart();
-                    crate::compile::compile_with(ws, &[], false, &host).map(|r| r.compiled).unwrap_or(0)
+                    crate::compile::compile_with(ws, &[], false, &host)
+                        .map(|r| r.compiled)
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -216,7 +265,9 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
                 if p == &bitmap_path {
                     continue;
                 }
-                let Ok(rel) = p.strip_prefix(&ws.root) else { continue };
+                let Ok(rel) = p.strip_prefix(&ws.root) else {
+                    continue;
+                };
                 if skipped(rel) {
                     continue;
                 }
@@ -234,17 +285,27 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
             }
             let t = Instant::now();
             let only: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-            let (compiled, files, errors) = match crate::compile::compile_with(ws, &only, false, &host) {
-                Ok(r) => (r.compiled, r.files, r.errors),
-                Err(e) => (0, 0, ids.iter().map(|i| (i.clone(), format!("{e:#}"))).collect()),
-            };
+            let (compiled, files, errors) =
+                match crate::compile::compile_with(ws, &only, false, &host) {
+                    Ok(r) => (r.compiled, r.files, r.errors),
+                    Err(e) => (
+                        0,
+                        0,
+                        ids.iter().map(|i| (i.clone(), format!("{e:#}"))).collect(),
+                    ),
+                };
             // nothing compiled: a file whose content didn't change (a late event of the startup, an editor's touch), or a
             // component nothing compiles (a plain package) - no compile to report, but its files may be new
             if compiled == 0 && errors.is_empty() {
                 on_event(Event::Touched(ids.into_iter().collect()));
                 continue;
             }
-            on_event(Event::Compiled { ids: ids.into_iter().collect(), files, ms: t.elapsed().as_millis(), errors });
+            on_event(Event::Compiled {
+                ids: ids.into_iter().collect(),
+                files,
+                ms: t.elapsed().as_millis(),
+                errors,
+            });
         }
     })
 }

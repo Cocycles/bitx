@@ -18,20 +18,33 @@ fn publish(h: &Helper, reg: &NpmRegistry) {
     for v in ["1.0.0", "1.1.0", "2.0.0"] {
         reg.publish(h, &Package::new("@ci/t", v));
     }
-    let with = |name: &str, deps: Value| Package::new(name, "1.0.0").manifest(json!({ "dependencies": deps }));
+    let with = |name: &str, deps: Value| {
+        Package::new(name, "1.0.0").manifest(json!({ "dependencies": deps }))
+    };
     reg.publish(h, &with("@ci/c", json!({ "@ci/t": "^1.0.0" })));
-    reg.publish(h, &with("@ci/a", json!({ "@ci/t": "1.0.0", "@ci/c": "1.0.0" })));
+    reg.publish(
+        h,
+        &with("@ci/a", json!({ "@ci/t": "1.0.0", "@ci/c": "1.0.0" })),
+    );
     reg.publish(h, &with("@ci/d", json!({ "@ci/t": "^1.0.0" })));
     reg.publish(h, &with("@ci/b", json!({ "@ci/d": "1.0.0" })));
     reg.publish(h, &with("@ci/g", json!({ "@ci/t": "^1.0.0" })));
     reg.publish(h, &with("@ci/f", json!({ "@ci/g": "1.0.0" })));
-    reg.publish(h, &with("@ci/e", json!({ "@ci/t": "1.0.0", "@ci/f": "1.0.0" })));
+    reg.publish(
+        h,
+        &with("@ci/e", json!({ "@ci/t": "1.0.0", "@ci/f": "1.0.0" })),
+    );
 }
 
 /// The @ci/t version `pkg`'s own node_modules links.
 fn t_of(h: &Helper, pkg: &str) -> String {
-    let p = h.path(&format!("node_modules/.pnpm/@ci+{pkg}@1.0.0/node_modules/@ci/t/package.json"));
-    let pj: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).unwrap();
+    let p = h.path(&format!(
+        "node_modules/.pnpm/@ci+{pkg}@1.0.0/node_modules/@ci/t/package.json"
+    ));
+    let pj: Value = serde_json::from_str(
+        &std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
+    .unwrap();
     pj["version"].as_str().unwrap().to_string()
 }
 
@@ -48,8 +61,20 @@ fn a_range_prefers_the_versions_above_it_not_an_unrelated_branchs() {
             h.remove("bit.lock");
             h.bit("install");
         }
-        assert_eq!(t_of(&h, "c"), "1.0.0", "a sibling's version (fresh: {fresh}) {out}");
-        assert_eq!(t_of(&h, "g"), "1.0.0", "an ancestor's sibling's version (fresh: {fresh})");
-        assert_eq!(t_of(&h, "d"), "1.1.0", "only a cousin's: the highest (fresh: {fresh})");
+        assert_eq!(
+            t_of(&h, "c"),
+            "1.0.0",
+            "a sibling's version (fresh: {fresh}) {out}"
+        );
+        assert_eq!(
+            t_of(&h, "g"),
+            "1.0.0",
+            "an ancestor's sibling's version (fresh: {fresh})"
+        );
+        assert_eq!(
+            t_of(&h, "d"),
+            "1.1.0",
+            "only a cousin's: the highest (fresh: {fresh})"
+        );
     }
 }

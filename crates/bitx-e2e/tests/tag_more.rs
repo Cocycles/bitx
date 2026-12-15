@@ -6,7 +6,10 @@ use crate::common;
 use common::*;
 
 fn ver(h: &Helper, id: &str) -> String {
-    h.listed(id)["localVersion"].as_str().unwrap_or_default().to_string()
+    h.listed(id)["localVersion"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn append(h: &Helper, rel: &str, text: &str) {
@@ -21,13 +24,23 @@ fn write_bitmap(h: &Helper, v: &Value) {
 /// The Version object of `id` at the version `.bitmap` has for `key` (a tag through the model, a snap is its hash).
 fn version_object(h: &Helper, id: &str, key: &str) -> Value {
     let v = bm_version(h, key);
-    let hash = if v.len() == 40 { v } else { h.json_raw(&format!("cat-component {id}"))["versions"][&v].as_str().unwrap().to_string() };
+    let hash = if v.len() == 40 {
+        v
+    } else {
+        h.json_raw(&format!("cat-component {id}"))["versions"][&v]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
     h.json_raw(&format!("cat-object {hash}"))
 }
 
 /// The bitmap version of a component (`""` for new).
 fn bm_version(h: &Helper, key: &str) -> String {
-    h.bitmap()[key]["version"].as_str().unwrap_or_default().to_string()
+    h.bitmap()[key]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// True when `id` appears anywhere under the status JSON key `key`.
@@ -54,9 +67,19 @@ fn lane_with_snap() -> Helper {
 fn lane_soft_tag_is_recorded() {
     let h = lane_with_snap();
     h.bit("tag --soft bar/foo --message planned");
-    assert_eq!(h.bitmap()["bar/foo"]["nextVersion"]["version"], "patch", "{}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["bar/foo"]["nextVersion"]["version"],
+        "patch",
+        "{}",
+        h.bitmap()
+    );
     h.bit("tag --soft bar/foo --minor --message revised");
-    assert_eq!(h.bitmap()["bar/foo"]["nextVersion"]["version"], "minor", "{}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["bar/foo"]["nextVersion"]["version"],
+        "minor",
+        "{}",
+        h.bitmap()
+    );
     assert_eq!(h.bitmap()["bar/foo"]["nextVersion"]["message"], "revised");
 }
 
@@ -102,13 +125,21 @@ fn soft_tag_then_persist() {
     assert_eq!(b["bar/foo"]["nextVersion"]["version"], "patch", "{b}");
     assert_eq!(b["bar/foo"]["version"], "", "{b}");
     let s = h.status();
-    assert!(s["softTaggedComponents"].to_string().contains("my-scope/bar/foo"), "{s}");
+    assert!(
+        s["softTaggedComponents"]
+            .to_string()
+            .contains("my-scope/bar/foo"),
+        "{s}"
+    );
     h.bit("tag --persist=skip-build");
     let b = h.bitmap();
     assert!(b["bar/foo"].get("nextVersion").is_none(), "{b}");
     assert_eq!(b["bar/foo"]["version"], "0.0.1");
     let s = h.status();
-    assert!(!s["softTaggedComponents"].to_string().contains("bar/foo"), "{s}");
+    assert!(
+        !s["softTaggedComponents"].to_string().contains("bar/foo"),
+        "{s}"
+    );
     assert!(status_has(&h, "stagedComponents", "bar/foo"), "{s}");
 }
 
@@ -155,7 +186,10 @@ fn versions_file_applies_explicit_and_default() {
     h.populate(2);
     h.bit("tag --message initial");
     append(&h, "comp2/index.js", "\n// changed dependency");
-    h.write("versions.txt", "my-scope/comp2: 2.3.0-beta.1\nDEFAULT: minor\n");
+    h.write(
+        "versions.txt",
+        "my-scope/comp2: 2.3.0-beta.1\nDEFAULT: minor\n",
+    );
     h.bit("tag comp2 --versions-file versions.txt --message versions");
     assert_eq!(bm_version(&h, "comp2"), "2.3.0-beta.1");
     assert_eq!(bm_version(&h, "comp1"), "0.1.0");
@@ -203,7 +237,10 @@ fn ignore_newest_version_tags_an_old_checkout() {
 #[test]
 fn ignored_missing_package_issue_tags() {
     let h = Helper::new();
-    h.write("bar/foo.js", "require('missing-snapshot-fixture-package');\n");
+    h.write(
+        "bar/foo.js",
+        "require('missing-snapshot-fixture-package');\n",
+    );
     h.bit("add bar -i bar/foo");
     h.bit("link");
     h.fails("tag bar/foo --message blocked");
@@ -220,11 +257,19 @@ fn numeric_increment_by() {
     h.bit("tag --message initial");
     append(&h, "bar/foo.js", "\n// increment 0");
     h.bit("tag --increment-by 0 --message numeric");
-    assert_eq!(bm_version(&h, "bar/foo"), "0.0.2", "--increment-by 0 bumps once");
+    assert_eq!(
+        bm_version(&h, "bar/foo"),
+        "0.0.2",
+        "--increment-by 0 bumps once"
+    );
     append(&h, "bar/foo.js", "\n// increment non-integer");
     for count in ["1.5", "1e1"] {
         h.fails(&format!("tag --increment-by {count} --message numeric"));
-        assert_eq!(bm_version(&h, "bar/foo"), "0.0.2", "--increment-by {count}: no version allocated");
+        assert_eq!(
+            bm_version(&h, "bar/foo"),
+            "0.0.2",
+            "--increment-by {count}: no version allocated"
+        );
     }
 }
 
@@ -265,12 +310,25 @@ fn assert_package(h: &Helper, pkg: &str, file: &str, key: &str) {
     assert!(pj.is_file(), "{pkg}/package.json recreated");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&pj).unwrap()).unwrap();
     if let Some(version) = v["componentId"]["version"].as_str() {
-        assert_eq!(version, bm_version(h, key), "package.json's componentId.version: {v}");
+        assert_eq!(
+            version,
+            bm_version(h, key),
+            "package.json's componentId.version: {v}"
+        );
     }
     let src = h.path(&format!("{pkg}/{file}"));
     assert!(src.exists(), "{pkg}/{file} present");
-    assert!(std::fs::symlink_metadata(&src).unwrap().file_type().is_symlink(), "{pkg}/{file} is a link to the source");
-    assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(h.path(&format!("{key}/{file}").replace("bar/foo/", "bar/"))).unwrap());
+    assert!(
+        std::fs::symlink_metadata(&src)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "{pkg}/{file} is a link to the source"
+    );
+    assert_eq!(
+        std::fs::read(&src).unwrap(),
+        std::fs::read(h.path(&format!("{key}/{file}").replace("bar/foo/", "bar/"))).unwrap()
+    );
 }
 
 /// tag/unlinked (the linked half of every case there): after a tag, the generated package.json names the new
@@ -390,15 +448,24 @@ fn snap_modified_state_selector() {
 fn snap_records_a_node_app() {
     let h = Helper::new();
     h.bar_foo();
-    h.write("bar/foo.node-app.js", "module.exports.default = { name: 'foo-app', entry: require.resolve('./foo.js') };\n");
+    h.write(
+        "bar/foo.node-app.js",
+        "module.exports.default = { name: 'foo-app', entry: require.resolve('./foo.js') };\n",
+    );
     h.bit("link");
     let ws = h.read("workspace.jsonc");
     let mut v: Value = jsonc(&ws);
     v["my-scope/bar/foo"] = json!({});
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     h.bit("snap bar/foo --ignore-issues * --message application");
     let c = version_object(&h, "my-scope/bar/foo", "bar/foo");
-    let has = c["extensions"].as_array().into_iter().flatten().any(|e| e["name"] == "teambit.harmony/application" && e["data"]["appName"] == "foo-app");
+    let has =
+        c["extensions"].as_array().into_iter().flatten().any(|e| {
+            e["name"] == "teambit.harmony/application" && e["data"]["appName"] == "foo-app"
+        });
     assert!(has, "{}", c["extensions"]);
 }
 
@@ -410,7 +477,10 @@ fn a_tracked_package_json_stays_as_written() {
     let ws = h.read("workspace.jsonc");
     let mut v: Value = jsonc(&ws);
     v["teambit.workspace/workspace"]["trackAllFiles"] = json!(true);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     h.write("bar/foo.js", "module.exports = 'tracked package';");
     let pj = r#"{"name":"tracked-source","version":"7.8.9","custom":true}"#;
     h.write("bar/package.json", pj);
@@ -420,9 +490,16 @@ fn a_tracked_package_json_stays_as_written() {
     assert_eq!(bm_version(&h, "bar/foo"), "0.0.1");
     assert_eq!(h.read("bar/package.json"), pj);
     let generated: Value = serde_json::from_str(&h.read(&format!("{PKG}/package.json"))).unwrap();
-    assert_eq!(generated["name"], "@my-scope/bar.foo", "the generated package keeps its own name: {generated}");
+    assert_eq!(
+        generated["name"], "@my-scope/bar.foo",
+        "the generated package keeps its own name: {generated}"
+    );
     let c = version_object(&h, "my-scope/bar/foo", "bar/foo");
-    assert!(c["files"].to_string().contains("package.json"), "package.json is a component file: {}", c["files"]);
+    assert!(
+        c["files"].to_string().contains("package.json"),
+        "package.json is a component file: {}",
+        c["files"]
+    );
 }
 
 // ---------------------------------------------------------------- reset.rs
@@ -456,7 +533,11 @@ fn reset_all_removes_only_local_components() {
     assert_eq!(h.listed("my-remote/bar/foo3")["stagedVersions"], 0);
     h.bit("reset --all");
     for id in ["bar/foo", "bar/foo2"] {
-        assert_eq!(ver(&h, &format!("my-remote/{id}")), "N/A", "{id} back to new");
+        assert_eq!(
+            ver(&h, &format!("my-remote/{id}")),
+            "N/A",
+            "{id} back to new"
+        );
     }
     assert_eq!(ver(&h, "my-remote/bar/foo3"), "0.0.1");
 }
@@ -475,7 +556,10 @@ fn reset_all_head_removes_only_the_head() {
 fn with_dependencies_in(h: &Helper, scope: &str) {
     h.write("is-type/is-type.js", FOO_FIXTURE);
     h.bit("add is-type -i utils/is-type");
-    h.write("is-string/is-string.js", &IS_STRING.replace("my-scope", scope));
+    h.write(
+        "is-string/is-string.js",
+        &IS_STRING.replace("my-scope", scope),
+    );
     h.bit("add is-string -i utils/is-string");
     h.bit("link");
     h.bit("tag");
@@ -485,7 +569,10 @@ fn with_dependencies() -> Helper {
     let h = Helper::new();
     with_dependencies_in(&h, "my-scope");
     let deps = h.listed("my-scope/utils/is-string");
-    assert!(deps.to_string().contains("is-type") || h.bit("show utils/is-string").contains("is-type"), "is-string depends on is-type");
+    assert!(
+        deps.to_string().contains("is-type") || h.bit("show utils/is-string").contains("is-type"),
+        "is-string depends on is-type"
+    );
     h
 }
 
@@ -519,7 +606,11 @@ fn reset_all_keeps_the_modification() {
     assert_eq!(ver(&b, "my-remote/utils/is-string"), "0.0.2");
     b.bit("reset --all");
     assert_eq!(ver(&b, "my-remote/utils/is-string"), "0.0.1");
-    assert!(status_has(&b, "modifiedComponents", "utils/is-string"), "{}", b.status());
+    assert!(
+        status_has(&b, "modifiedComponents", "utils/is-string"),
+        "{}",
+        b.status()
+    );
 }
 
 /// reset: reset_by_an_id_without_scope.
@@ -542,21 +633,35 @@ fn reset_keeps_the_bitmap_config() {
     h.bit("tag");
     assert!(deprecated(&h, "comp1"), "deprecated after the tag");
     h.bit("reset --all");
-    assert!(deprecated(&h, "comp1"), "still deprecated after the reset: {}", h.bitmap());
+    assert!(
+        deprecated(&h, "comp1"),
+        "still deprecated after the reset: {}",
+        h.bitmap()
+    );
     h.bit("tag --unmodified");
     h.bit("export");
     let staged = h.path(".bit/staged-config/main.json");
     if staged.is_file() {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(staged).unwrap()).unwrap();
-        assert!(v.as_array().map_or(true, |a| a.is_empty()) && v.as_object().map_or(true, |o| o.is_empty()), "{v}");
+        assert!(
+            v.as_array().map_or(true, |a| a.is_empty())
+                && v.as_object().map_or(true, |o| o.is_empty()),
+            "{v}"
+        );
     }
 }
 
 fn deprecated(h: &Helper, id: &str) -> bool {
     let show = h.json_raw(&format!("show {id} --json"));
-    show.as_array().into_iter().flatten().filter(|sec| sec["title"] == "configuration").any(|sec| {
-        sec["json"].as_array().into_iter().flatten().any(|e| e["id"] == "teambit.component/deprecation" && e["config"]["deprecate"] == true)
-    })
+    show.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|sec| sec["title"] == "configuration")
+        .any(|sec| {
+            sec["json"].as_array().into_iter().flatten().any(|e| {
+                e["id"] == "teambit.component/deprecation" && e["config"]["deprecate"] == true
+            })
+        })
 }
 
 fn env_after_snaps(between: Option<(&str, &str)>) -> Helper {
@@ -579,7 +684,9 @@ fn env_after_snaps(between: Option<(&str, &str)>) -> Helper {
 
 fn set_env(h: &Helper, comp: &str, env: &str) {
     let mut b = h.bitmap();
-    let old = b[comp]["config"]["teambit.envs/envs"]["env"].as_str().map(str::to_owned);
+    let old = b[comp]["config"]["teambit.envs/envs"]["env"]
+        .as_str()
+        .map(str::to_owned);
     if let Some(old) = old.filter(|o| o != env) {
         b[comp]["config"].as_object_mut().unwrap().remove(&old);
     }
@@ -590,10 +697,25 @@ fn set_env(h: &Helper, comp: &str, env: &str) {
 
 fn env_of(h: &Helper, id: &str) -> String {
     let show = h.json_raw(&format!("show {id} --json"));
-    let from_show = show.as_array().into_iter().flatten().filter(|sec| sec["title"] == "configuration").find_map(|sec| {
-        sec["json"].as_array().into_iter().flatten().find(|e| e["id"] == "teambit.envs/envs").and_then(|e| e["config"]["env"].as_str().map(str::to_owned))
-    });
-    from_show.unwrap_or_else(|| h.bitmap()[id]["config"]["teambit.envs/envs"]["env"].as_str().unwrap_or_default().to_string())
+    let from_show = show
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|sec| sec["title"] == "configuration")
+        .find_map(|sec| {
+            sec["json"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["id"] == "teambit.envs/envs")
+                .and_then(|e| e["config"]["env"].as_str().map(str::to_owned))
+        });
+    from_show.unwrap_or_else(|| {
+        h.bitmap()[id]["config"]["teambit.envs/envs"]["env"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    })
 }
 
 /// reset: reset_restores_the_env_of_the_first_snap.
@@ -638,7 +760,11 @@ fn reset_head_deletes_only_the_head_tag() {
     h.bit("reset bar/foo --head");
     assert_eq!(ver(&h, "my-scope/bar/foo"), "0.0.1");
     assert_eq!(bm_version(&h, "bar/foo"), "0.0.1");
-    assert!(status_has(&h, "stagedComponents", "bar/foo"), "{}", h.status());
+    assert!(
+        status_has(&h, "stagedComponents", "bar/foo"),
+        "{}",
+        h.status()
+    );
     h.bit("show bar/foo");
 }
 

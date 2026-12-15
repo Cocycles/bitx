@@ -46,7 +46,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -77,7 +83,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -91,7 +102,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -114,7 +128,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// `fixtures.appPrintComp1(remote)`.
@@ -124,8 +141,17 @@ fn app_print_comp1() -> String {
 
 fn run_app(h: &Helper) -> String {
     h.write("app.cjs", &app_print_comp1());
-    let out = Command::new("node").arg("app.cjs").current_dir(&h.ws).output().unwrap();
-    assert!(out.status.success(), "node app.cjs: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg("app.cjs")
+        .current_dir(&h.ws)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node app.cjs: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -163,7 +189,13 @@ fn fetch_leaves_the_bitmap_empty() {
     let (h, _) = exported_lane();
     let b = fetched(&h);
     let bm = b.bitmap();
-    let comps: Vec<&String> = bm.as_object().unwrap().iter().filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object()).map(|(k, _)| k).collect();
+    let comps: Vec<&String> = bm
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| !k.starts_with('_') && !k.starts_with('$') && v.is_object())
+        .map(|(k, _)| k)
+        .collect();
     assert!(comps.is_empty(), "{bm}");
 }
 
@@ -221,7 +253,10 @@ fn switch_makes_the_remote_lane_current() {
     let b = h.another_workspace("ws2", R);
     sw(&b, &format!("switch {R}/dev -x"));
     let lanes = b.json("lane list");
-    assert!(lanes["currentLane"] == "dev" || lanes["currentLane"] == format!("{R}/dev"), "{lanes}");
+    assert!(
+        lanes["currentLane"] == "dev" || lanes["currentLane"] == format!("{R}/dev"),
+        "{lanes}"
+    );
     let cur = b.json("lane current");
     assert_eq!(cur["name"], "dev", "{cur}");
     assert_eq!(cur["scope"], R, "{cur}");

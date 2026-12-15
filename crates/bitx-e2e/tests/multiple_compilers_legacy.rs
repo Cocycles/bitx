@@ -176,13 +176,19 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
     let mut v = workspace_jsonc(h);
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setBabelWithTsHarmony()`: returns the env name.
 fn set_babel_with_ts(h: &Helper) -> &'static str {
     h.write(&format!("{ENV}/babel.config.json"), BABEL_CONFIG);
-    h.write(&format!("{ENV}/multiple-compilers-env.extension.ts"), ENV_FILE);
+    h.write(
+        &format!("{ENV}/multiple-compilers-env.extension.ts"),
+        ENV_FILE,
+    );
     h.write(&format!("{ENV}/index.ts"), ENV_INDEX);
     h.write(&format!("{ENV}/ts/tsconfig.json"), TS_CONFIG);
     h.bit(&format!("add {ENV}"));
@@ -220,7 +226,10 @@ fn populate_ts(h: &Helper, n: usize) {
         h.bit(&format!("add comp{i}"));
     }
     h.bit("link");
-    h.write("app.js", &format!("const comp1 = require('@{R}/comp1').default;\nconsole.log(comp1())"));
+    h.write(
+        "app.js",
+        &format!("const comp1 = require('@{R}/comp1').default;\nconsole.log(comp1())"),
+    );
     h.bit("compile");
 }
 
@@ -238,8 +247,17 @@ fn simple_ts() -> Helper {
 /// `getArtifacts(id)`: the builder's artifacts of `<id>@latest`.
 fn artifacts(h: &Helper, id: &str) -> Vec<Value> {
     let comp = h.json(&format!("cat-component {id}@latest"));
-    let builder = comp["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap_or_else(|| panic!("no builder data for {id}: {comp}"));
-    builder["data"]["artifacts"].as_array().cloned().unwrap_or_else(|| panic!("no artifacts data for {id}: {builder}"))
+    let builder = comp["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == "teambit.pipelines/builder")
+        .cloned()
+        .unwrap_or_else(|| panic!("no builder data for {id}: {comp}"));
+    builder["data"]["artifacts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("no artifacts data for {id}: {builder}"))
 }
 
 // ---------------------------------------------------------------- compile simple ts component
@@ -249,8 +267,16 @@ fn simple_ts_generates_dists_on_the_workspace_and_runs_the_dist_file() {
     let h = simple_ts();
     let foo = h.path(&format!("node_modules/@{R}/bar/dist/foo.js"));
     assert!(foo.is_file(), "{} is missing", foo.display());
-    let out = Command::new("node").arg(&foo).current_dir(&h.ws).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg(&foo)
+        .current_dir(&h.ws)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
 }
 
@@ -259,8 +285,16 @@ fn simple_ts_tag_saves_js_files_under_dist_artifact() {
     let h = simple_ts();
     h.bit("tag --build");
     let arts = artifacts(&h, "bar");
-    let dist = arts.iter().find(|a| a["name"] == "dist").expect("dist artifact");
-    let files: Vec<&str> = dist["files"].as_array().unwrap().iter().map(|f| f["relativePath"].as_str().unwrap()).collect();
+    let dist = arts
+        .iter()
+        .find(|a| a["name"] == "dist")
+        .expect("dist artifact");
+    let files: Vec<&str> = dist["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["relativePath"].as_str().unwrap())
+        .collect();
     assert_eq!(files, vec!["dist/foo.js", "dist/foo.js.map"]);
     assert_eq!(dist["generatedBy"], "teambit.compilation/babel");
 }
@@ -270,7 +304,10 @@ fn simple_ts_tag_saves_d_ts_files_under_declaration_artifact() {
     let h = simple_ts();
     h.bit("tag --build");
     let arts = artifacts(&h, "bar");
-    let decl = arts.iter().find(|a| a["name"] == "declaration").expect("declaration artifact");
+    let decl = arts
+        .iter()
+        .find(|a| a["name"] == "declaration")
+        .expect("declaration artifact");
     let files = decl["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["relativePath"], "dist/foo.d.ts");
@@ -309,8 +346,16 @@ fn mixed_graph_builds_successfully() {
 #[test]
 fn mixed_graph_runs_pre_build_and_post_build() {
     let (_h, run) = mixed_graph();
-    assert!(run.out.contains("running pre-build for all tasks"), "{}", run.out);
-    assert!(run.out.contains("running post-build for all tasks"), "{}", run.out);
+    assert!(
+        run.out.contains("running pre-build for all tasks"),
+        "{}",
+        run.out
+    );
+    assert!(
+        run.out.contains("running post-build for all tasks"),
+        "{}",
+        run.out
+    );
 }
 
 #[test]

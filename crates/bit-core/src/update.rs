@@ -57,7 +57,10 @@ pub struct Outdated {
 impl Outdated {
     /// Whether the change is within the current range's major (legacy colors it green; else red).
     pub fn safe(&self) -> bool {
-        match (Semver::parse(strip_prefix(&self.current)), Semver::parse(strip_prefix(&self.latest))) {
+        match (
+            Semver::parse(strip_prefix(&self.current)),
+            Semver::parse(strip_prefix(&self.latest)),
+        ) {
             (Some(a), Some(b)) => a.major == b.major && (a.major != 0 || a.minor == b.minor),
             _ => false,
         }
@@ -97,7 +100,9 @@ fn field_of(lifecycle: &str) -> &'static str {
 }
 
 fn policy_range(v: &Value) -> Option<String> {
-    v.as_str().or_else(|| v["version"].as_str()).map(String::from)
+    v.as_str()
+        .or_else(|| v["version"].as_str())
+        .map(String::from)
 }
 
 /// The packages whose policy or dependency has a newer version, sorted like legacy's picker
@@ -106,11 +111,22 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     let cfg = ws.config()?.unwrap_or(Value::Null);
     let dr = &cfg[DEP_RESOLVER_ASPECT];
     let mut cands: Vec<Candidate> = Vec::new();
-    let cand = |name: &str, current: String, field, source: Source| Candidate { name: name.to_string(), current, field, source, component: None, auto: false, from_model: false };
+    let cand = |name: &str, current: String, field, source: Source| Candidate {
+        name: name.to_string(),
+        current,
+        field,
+        source,
+        component: None,
+        auto: false,
+        from_model: false,
+    };
 
     // workspace.jsonc's policy
     let mut root_names: HashSet<String> = HashSet::new();
-    for (key, field) in [("dependencies", "dependencies"), ("peerDependencies", "peerDependencies")] {
+    for (key, field) in [
+        ("dependencies", "dependencies"),
+        ("peerDependencies", "peerDependencies"),
+    ] {
         for (name, v) in dr["policy"][key].as_object().into_iter().flatten() {
             if let Some(r) = policy_range(v) {
                 root_names.insert(name.clone());
@@ -121,7 +137,11 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     // variants
     for (pattern, v) in cfg[VARIANTS].as_object().into_iter().flatten() {
         for field in ["dependencies", "devDependencies", "peerDependencies"] {
-            for (name, r) in v[DEP_RESOLVER_ASPECT]["policy"][field].as_object().into_iter().flatten() {
+            for (name, r) in v[DEP_RESOLVER_ASPECT]["policy"][field]
+                .as_object()
+                .into_iter()
+                .flatten()
+            {
                 if let Some(r) = policy_range(r).filter(|r| r != "-") {
                     cands.push(cand(name, r, field, Source::Variant(pattern.clone())));
                 }
@@ -131,13 +151,26 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     let bitmap = ws.bitmap()?;
     // workspace envs' env.jsonc (a `+` version follows the workspace's, nothing to update)
     for e in &bitmap.entries {
-        let Ok(src) = std::fs::read_to_string(ws.root.join(e.root_dir()).join("env.jsonc")) else { continue };
-        let Some(env) = crate::env_policy::parse_env_jsonc(&src) else { continue };
-        for (key, field) in [("peers", "peerDependencies"), ("dev", "devDependencies"), ("runtime", "dependencies")] {
+        let Ok(src) = std::fs::read_to_string(ws.root.join(e.root_dir()).join("env.jsonc")) else {
+            continue;
+        };
+        let Some(env) = crate::env_policy::parse_env_jsonc(&src) else {
+            continue;
+        };
+        for (key, field) in [
+            ("peers", "peerDependencies"),
+            ("dev", "devDependencies"),
+            ("runtime", "dependencies"),
+        ] {
             for d in env["policy"][key].as_array().into_iter().flatten() {
                 if let (Some(name), Some(v)) = (d["name"].as_str(), d["version"].as_str()) {
                     if !v.starts_with('+') {
-                        cands.push(cand(name, v.to_string(), field, Source::EnvJsonc(e.id(), e.root_dir().to_string())));
+                        cands.push(cand(
+                            name,
+                            v.to_string(),
+                            field,
+                            Source::EnvJsonc(e.id(), e.root_dir().to_string()),
+                        ));
                     }
                 }
             }
@@ -148,29 +181,82 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     crate::progress::phase("reading the components' dependencies", 0);
     let report = crate::status::status(ws)?;
     let ws_ids: HashSet<ComponentId> = bitmap.entries.iter().map(|e| e.id()).collect();
-    let ws_packages: HashSet<&str> =
-        report.components.iter().flat_map(|s| s.issues.ordered.components.iter()).filter(|c| ws_ids.contains(&c.id)).map(|c| c.package_name.as_str()).collect();
+    let ws_packages: HashSet<&str> = report
+        .components
+        .iter()
+        .flat_map(|s| s.issues.ordered.components.iter())
+        .filter(|c| ws_ids.contains(&c.id))
+        .map(|c| c.package_name.as_str())
+        .collect();
     for st in &report.components {
         // (a peer only when the component's own config sets it: legacy reads component policies, peers included)
-        let deps = st.issues.ordered.packages.iter().filter(|p| p.hidden != Some(true)).map(|p| (p.name.as_str(), p.version.as_str(), p.lifecycle, p.source == "auto", p.source == "config")).chain(
-            st.issues.ordered.components.iter().filter(|c| c.peer_range.is_none() && !ws_ids.contains(&c.id)).map(|c| {
-                // set by the component's policy (an env's own, a config): not detected
-                let auto = !st.issues.ordered.policy.iter().any(|p| p.name == c.package_name);
-                (c.package_name.as_str(), c.version.as_str(), if c.dev { "dev" } else { "runtime" }, auto, false)
-            }),
-        );
+        let deps = st
+            .issues
+            .ordered
+            .packages
+            .iter()
+            .filter(|p| p.hidden != Some(true))
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.version.as_str(),
+                    p.lifecycle,
+                    p.source == "auto",
+                    p.source == "config",
+                )
+            })
+            .chain(
+                st.issues
+                    .ordered
+                    .components
+                    .iter()
+                    .filter(|c| c.peer_range.is_none() && !ws_ids.contains(&c.id))
+                    .map(|c| {
+                        // set by the component's policy (an env's own, a config): not detected
+                        let auto = !st
+                            .issues
+                            .ordered
+                            .policy
+                            .iter()
+                            .any(|p| p.name == c.package_name);
+                        (
+                            c.package_name.as_str(),
+                            c.version.as_str(),
+                            if c.dev { "dev" } else { "runtime" },
+                            auto,
+                            false,
+                        )
+                    }),
+            );
         for (name, version, lifecycle, auto, own_config) in deps {
-            if (lifecycle == "peer" && !own_config) || ws_packages.contains(name) || root_names.contains(name) || Range::parse(version).is_none() || crate::hash::is_hash(version) {
+            if (lifecycle == "peer" && !own_config)
+                || ws_packages.contains(name)
+                || root_names.contains(name)
+                || Range::parse(version).is_none()
+                || crate::hash::is_hash(version)
+            {
                 continue;
             }
-            cands.push(Candidate { name: name.to_string(), current: version.to_string(), field: field_of(lifecycle), source: Source::Root, component: Some(st.id.clone()), auto, from_model: true });
+            cands.push(Candidate {
+                name: name.to_string(),
+                current: version.to_string(),
+                field: field_of(lifecycle),
+                source: Source::Root,
+                component: Some(st.id.clone()),
+                auto,
+                from_model: true,
+            });
         }
     }
 
     if !patterns.is_empty() {
         let mut b = globset::GlobSetBuilder::new();
         for p in patterns {
-            b.add(globset::GlobBuilder::new(p).literal_separator(true).build()?);
+            b.add(
+                globset::GlobBuilder::new(p)
+                    .literal_separator(true)
+                    .build()?,
+            );
         }
         let set = b.build()?;
         cands.retain(|c| set.is_match(&c.name));
@@ -186,20 +272,36 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
     let names: BTreeSet<String> = cands.iter().map(|c| c.name.clone()).collect();
     crate::progress::phase("checking the latest versions", names.len());
     use rayon::prelude::*;
-    let metas: HashMap<String, Value> = names.into_par_iter().filter_map(|n| {
-        let m = dl.metadata(&regs, &n, age.applies(&n, &regs)).ok().map(|m| (n, m));
-        crate::progress::tick();
-        m
-    }).collect();
+    let metas: HashMap<String, Value> = names
+        .into_par_iter()
+        .filter_map(|n| {
+            let m = dl
+                .metadata(&regs, &n, age.applies(&n, &regs))
+                .ok()
+                .map(|m| (n, m));
+            crate::progress::tick();
+            m
+        })
+        .collect();
     let save_prefix = dr["savePrefix"].as_str();
 
     let mut found: Vec<(Candidate, String)> = Vec::new();
     for c in cands {
-        let Some(meta) = metas.get(c.name.as_str()) else { continue };
-        let Some(spec) = target_spec(&c, bump) else { continue };
-        let Some(latest) = crate::install::resolve::pick_allowed(meta, &c.name, &regs, &spec, &age) else { continue };
+        let Some(meta) = metas.get(c.name.as_str()) else {
+            continue;
+        };
+        let Some(spec) = target_spec(&c, bump) else {
+            continue;
+        };
+        let Some(latest) = crate::install::resolve::pick_allowed(meta, &c.name, &regs, &spec, &age)
+        else {
+            continue;
+        };
         // the current version is already the newest (or newer)
-        if let (Some(cur), Some(new)) = (Semver::parse(strip_prefix(&c.current)).filter(|_| is_exact(strip_prefix(&c.current))), Semver::parse(&latest)) {
+        if let (Some(cur), Some(new)) = (
+            Semver::parse(strip_prefix(&c.current)).filter(|_| is_exact(strip_prefix(&c.current))),
+            Semver::parse(&latest),
+        ) {
             if cur >= new {
                 continue;
             }
@@ -211,8 +313,17 @@ pub fn outdated(ws: &Workspace, patterns: &[String], bump: Bump) -> Result<Vec<O
         found.push((c, range));
     }
     let mut out = merge_model(found);
-    let order = |f: &str| ["dependencies", "devDependencies", "peerDependencies"].iter().position(|x| *x == f).unwrap_or(3);
-    out.sort_by(|a, b| order(a.field).cmp(&order(b.field)).then_with(|| a.name.cmp(&b.name)));
+    let order = |f: &str| {
+        ["dependencies", "devDependencies", "peerDependencies"]
+            .iter()
+            .position(|x| *x == f)
+            .unwrap_or(3)
+    };
+    out.sort_by(|a, b| {
+        order(a.field)
+            .cmp(&order(b.field))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(out)
 }
 
@@ -237,7 +348,11 @@ fn target_spec(c: &Candidate, bump: Bump) -> Option<String> {
 
 fn fmt(v: &Semver) -> String {
     let core = format!("{}.{}.{}", v.major, v.minor, v.patch);
-    if v.pre.is_empty() { core } else { format!("{core}-{}", v.pre.join(".")) }
+    if v.pre.is_empty() {
+        core
+    } else {
+        format!("{core}-{}", v.pre.join("."))
+    }
 }
 
 /// The new version with the current range's `^`/`~`.
@@ -284,7 +399,16 @@ fn merge_model(found: Vec<(Candidate, String)>) -> Vec<Outdated> {
                     e.dependents.push(id);
                 }
             }
-            _ => rest.push(Outdated { name: c.name, current: c.current, latest, field: c.field, source: c.source, dependents: vec![], different_ranges: false, auto: c.auto }),
+            _ => rest.push(Outdated {
+                name: c.name,
+                current: c.current,
+                latest,
+                field: c.field,
+                source: c.source,
+                dependents: vec![],
+                different_ranges: false,
+                auto: c.auto,
+            }),
         }
     }
     merged.into_values().chain(rest).collect()
@@ -294,7 +418,10 @@ fn lowest(a: &str, b: &str) -> String {
     if a == "*" || b == "*" {
         return "*".into();
     }
-    match (Semver::parse(strip_prefix(a)), Semver::parse(strip_prefix(b))) {
+    match (
+        Semver::parse(strip_prefix(a)),
+        Semver::parse(strip_prefix(b)),
+    ) {
         (Some(x), Some(y)) => if y < x { b } else { a }.to_string(),
         _ => "*".into(),
     }
@@ -313,27 +440,59 @@ pub fn apply(ws: &Workspace, picked: &[Outdated]) -> Result<Applied> {
     let path = ws.root.join(WORKSPACE_JSONC);
     let mut src = std::fs::read_to_string(&path)?;
     let cfg = jsonc::parse(&src)?;
-    let mut applied = Applied { workspace_jsonc: 0, env_jsonc: 0, components: 0 };
-    let mut components: BTreeMap<ComponentId, Vec<(&'static str, String, String)>> = BTreeMap::new();
+    let mut applied = Applied {
+        workspace_jsonc: 0,
+        env_jsonc: 0,
+        components: 0,
+    };
+    let mut components: BTreeMap<ComponentId, Vec<(&'static str, String, String)>> =
+        BTreeMap::new();
     let mut envs: BTreeMap<String, Vec<&Outdated>> = BTreeMap::new();
     let mut root: BTreeMap<&'static str, serde_json::Map<String, Value>> = BTreeMap::new();
     let mut picked: Vec<&Outdated> = picked.iter().collect();
     picked.sort_by(|a, b| a.name.cmp(&b.name));
     // the root policy field a package's new range goes to (dev goes to `dependencies`, like legacy)
-    let root_field = |o: &Outdated| if o.field == "peerDependencies" { "peerDependencies" } else { "dependencies" };
+    let root_field = |o: &Outdated| {
+        if o.field == "peerDependencies" {
+            "peerDependencies"
+        } else {
+            "dependencies"
+        }
+    };
     // already in that field: its version is set in place; a field gaining an entry is rewritten, sorted
-    let in_place = |o: &Outdated| cfg[DEP_RESOLVER_ASPECT]["policy"][root_field(o)].get(&o.name).is_some_and(|v| v.is_string() || v["version"].is_string());
+    let in_place = |o: &Outdated| {
+        cfg[DEP_RESOLVER_ASPECT]["policy"][root_field(o)]
+            .get(&o.name)
+            .is_some_and(|v| v.is_string() || v["version"].is_string())
+    };
     for o in picked.iter().copied() {
         match &o.source {
             Source::Root if !o.dependents.is_empty() && !o.auto => {
                 for id in &o.dependents {
-                    components.entry(id.clone()).or_default().push((o.field, o.name.clone(), o.latest.clone()));
+                    components.entry(id.clone()).or_default().push((
+                        o.field,
+                        o.name.clone(),
+                        o.latest.clone(),
+                    ));
                 }
             }
-            Source::Root if in_place(o) && !picked.iter().any(|p| matches!(p.source, Source::Root) && (p.dependents.is_empty() || p.auto) && root_field(p) == root_field(o) && !in_place(p)) => {
+            Source::Root
+                if in_place(o)
+                    && !picked.iter().any(|p| {
+                        matches!(p.source, Source::Root)
+                            && (p.dependents.is_empty() || p.auto)
+                            && root_field(p) == root_field(o)
+                            && !in_place(p)
+                    }) =>
+            {
                 // a policy entry already there, in a field gaining none: its version set in place (the rest of
                 // the file - comments in the policy too - as written)
-                let base = [DEP_RESOLVER_ASPECT, "policy", root_field(o), o.name.as_str()];
+                let base = [
+                    DEP_RESOLVER_ASPECT,
+                    "policy",
+                    root_field(o),
+                    o.name.as_str(),
+                ];
                 src = if cfg[DEP_RESOLVER_ASPECT]["policy"][root_field(o)][&o.name].is_object() {
                     jsonc::set_string(&src, &[&base[..], &["version"]].concat(), &o.latest)?
                 } else {
@@ -343,7 +502,12 @@ pub fn apply(ws: &Workspace, picked: &[Outdated]) -> Result<Applied> {
             }
             Source::Root => {
                 let field = root_field(o);
-                let entry = root.entry(field).or_insert_with(|| cfg[DEP_RESOLVER_ASPECT]["policy"][field].as_object().cloned().unwrap_or_default());
+                let entry = root.entry(field).or_insert_with(|| {
+                    cfg[DEP_RESOLVER_ASPECT]["policy"][field]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default()
+                });
                 match entry.get_mut(&o.name) {
                     Some(Value::Object(v)) => {
                         v.insert("version".into(), Value::String(o.latest.clone()));
@@ -355,8 +519,17 @@ pub fn apply(ws: &Workspace, picked: &[Outdated]) -> Result<Applied> {
                 applied.workspace_jsonc += 1;
             }
             Source::Variant(pattern) => {
-                let base = [VARIANTS, pattern.as_str(), DEP_RESOLVER_ASPECT, "policy", o.field, o.name.as_str()];
-                src = if cfg[VARIANTS][pattern][DEP_RESOLVER_ASPECT]["policy"][o.field][&o.name].is_object() {
+                let base = [
+                    VARIANTS,
+                    pattern.as_str(),
+                    DEP_RESOLVER_ASPECT,
+                    "policy",
+                    o.field,
+                    o.name.as_str(),
+                ];
+                src = if cfg[VARIANTS][pattern][DEP_RESOLVER_ASPECT]["policy"][o.field][&o.name]
+                    .is_object()
+                {
                     jsonc::set_string(&src, &[&base[..], &["version"]].concat(), &o.latest)?
                 } else {
                     jsonc::set_string(&src, &base, &o.latest)?
@@ -368,8 +541,16 @@ pub fn apply(ws: &Workspace, picked: &[Outdated]) -> Result<Applied> {
     }
     // the root policy's fields, sorted by name (legacy writes them so)
     for (field, entries) in root {
-        let sorted: serde_json::Map<String, Value> = entries.into_iter().collect::<BTreeMap<_, _>>().into_iter().collect();
-        src = jsonc::set_value_pretty(&src, &[DEP_RESOLVER_ASPECT, "policy", field], &Value::Object(sorted))?;
+        let sorted: serde_json::Map<String, Value> = entries
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        src = jsonc::set_value_pretty(
+            &src,
+            &[DEP_RESOLVER_ASPECT, "policy", field],
+            &Value::Object(sorted),
+        )?;
     }
     // valid before anything is written
     jsonc::parse(&src)?;
@@ -384,15 +565,30 @@ pub fn apply(ws: &Workspace, picked: &[Outdated]) -> Result<Applied> {
                 "peerDependencies" => "peers",
                 _ => "runtime",
             };
-            let Some(list) = env["policy"][key].as_array() else { continue };
-            let Some(i) = list.iter().position(|d| d["name"].as_str() == Some(o.name.as_str())) else { continue };
+            let Some(list) = env["policy"][key].as_array() else {
+                continue;
+            };
+            let Some(i) = list
+                .iter()
+                .position(|d| d["name"].as_str() == Some(o.name.as_str()))
+            else {
+                continue;
+            };
             let at = format!("#{i}");
             text = jsonc::set_string(&text, &["policy", key, &at, "version"], &o.latest)?;
             // a peer's supportedRange widens to take the new version (a `+` one follows it already)
-            if let Some(sr) = list[i]["supportedRange"].as_str().filter(|s| key == "peers" && !s.starts_with('+')) {
-                let fits = Semver::parse(strip_prefix(&o.latest)).is_some_and(|v| Range::parse(sr).is_some_and(|r| r.satisfies(&v)));
+            if let Some(sr) = list[i]["supportedRange"]
+                .as_str()
+                .filter(|s| key == "peers" && !s.starts_with('+'))
+            {
+                let fits = Semver::parse(strip_prefix(&o.latest))
+                    .is_some_and(|v| Range::parse(sr).is_some_and(|r| r.satisfies(&v)));
                 if !fits {
-                    text = jsonc::set_string(&text, &["policy", key, &at, "supportedRange"], &format!("{sr} || {}", o.latest))?;
+                    text = jsonc::set_string(
+                        &text,
+                        &["policy", key, &at, "supportedRange"],
+                        &format!("{sr} || {}", o.latest),
+                    )?;
                 }
             }
             applied.env_jsonc += 1;
@@ -421,16 +617,39 @@ mod tests {
     use super::*;
 
     fn c(current: &str, from_model: bool) -> Candidate {
-        Candidate { name: "x".into(), current: current.into(), field: "dependencies", source: Source::Root, component: None, auto: true, from_model }
+        Candidate {
+            name: "x".into(),
+            current: current.into(),
+            field: "dependencies",
+            source: Source::Root,
+            component: None,
+            auto: true,
+            from_model,
+        }
     }
 
     #[test]
     fn target_specs() {
-        assert_eq!(target_spec(&c("^1.2.3", false), Bump::Latest).unwrap(), "latest");
-        assert_eq!(target_spec(&c("^1.2.3", false), Bump::Semver).unwrap(), "^1.2.3");
-        assert_eq!(target_spec(&c("1.2.3", true), Bump::Semver).unwrap(), "^1.2.3");
-        assert_eq!(target_spec(&c("~1.2.3", false), Bump::Patch).unwrap(), ">=1.2.3 <1.3.0");
-        assert_eq!(target_spec(&c("1.2.3", false), Bump::Minor).unwrap(), ">=1.2.3 <2.0.0");
+        assert_eq!(
+            target_spec(&c("^1.2.3", false), Bump::Latest).unwrap(),
+            "latest"
+        );
+        assert_eq!(
+            target_spec(&c("^1.2.3", false), Bump::Semver).unwrap(),
+            "^1.2.3"
+        );
+        assert_eq!(
+            target_spec(&c("1.2.3", true), Bump::Semver).unwrap(),
+            "^1.2.3"
+        );
+        assert_eq!(
+            target_spec(&c("~1.2.3", false), Bump::Patch).unwrap(),
+            ">=1.2.3 <1.3.0"
+        );
+        assert_eq!(
+            target_spec(&c("1.2.3", false), Bump::Minor).unwrap(),
+            ">=1.2.3 <2.0.0"
+        );
         assert!(target_spec(&c(">=1", false), Bump::Minor).is_none());
     }
 

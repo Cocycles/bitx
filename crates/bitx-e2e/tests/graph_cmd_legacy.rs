@@ -20,7 +20,18 @@ use common::*;
 const R: &str = "remote-scope";
 
 fn edges(v: &Value) -> Vec<(String, String, String)> {
-    v["edges"].as_array().unwrap().iter().map(|e| (e["sourceId"].as_str().unwrap().to_string(), e["targetId"].as_str().unwrap().to_string(), e["attr"].as_str().unwrap().to_string())).collect()
+    v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["sourceId"].as_str().unwrap().to_string(),
+                e["targetId"].as_str().unwrap().to_string(),
+                e["attr"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
 }
 
 /// the workspace's graph: sorted nodes, sorted edges with every field (graph-cmd.spec.ts: "keeps every edge field").
@@ -29,8 +40,21 @@ fn the_workspace_graph_as_json() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 3);
     let v = h.json("graph");
-    assert_eq!(v["nodes"], json!([format!("{R}/comp1"), format!("{R}/comp2"), format!("{R}/comp3")]));
-    assert_eq!(edges(&v), vec![(format!("{R}/comp1"), format!("{R}/comp2"), "prod".into()), (format!("{R}/comp2"), format!("{R}/comp3"), "prod".into())]);
+    assert_eq!(
+        v["nodes"],
+        json!([
+            format!("{R}/comp1"),
+            format!("{R}/comp2"),
+            format!("{R}/comp3")
+        ])
+    );
+    assert_eq!(
+        edges(&v),
+        vec![
+            (format!("{R}/comp1"), format!("{R}/comp2"), "prod".into()),
+            (format!("{R}/comp2"), format!("{R}/comp3"), "prod".into())
+        ]
+    );
     let e = &v["edges"][0];
     assert_eq!(e["id"], format!("{R}/comp1->{R}/comp2"));
     assert_eq!(e["bidirectional"], json!(false));
@@ -43,7 +67,14 @@ fn tagged_components_are_nodes_at_their_versions() {
     h.populate_in(R, 3);
     h.bit("tag");
     let v = h.json("graph");
-    assert_eq!(v["nodes"], json!([format!("{R}/comp1@0.0.1"), format!("{R}/comp2@0.0.1"), format!("{R}/comp3@0.0.1")]));
+    assert_eq!(
+        v["nodes"],
+        json!([
+            format!("{R}/comp1@0.0.1"),
+            format!("{R}/comp2@0.0.1"),
+            format!("{R}/comp3@0.0.1")
+        ])
+    );
     assert_eq!(edges(&v).len(), 2);
 }
 
@@ -53,8 +84,14 @@ fn the_graph_of_one_component() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 3);
     let v = h.json("graph comp2");
-    assert_eq!(v["nodes"], json!([format!("{R}/comp2"), format!("{R}/comp3")]));
-    assert_eq!(edges(&v), vec![(format!("{R}/comp2"), format!("{R}/comp3"), "prod".into())]);
+    assert_eq!(
+        v["nodes"],
+        json!([format!("{R}/comp2"), format!("{R}/comp3")])
+    );
+    assert_eq!(
+        edges(&v),
+        vec![(format!("{R}/comp2"), format!("{R}/comp3"), "prod".into())]
+    );
 }
 
 /// Every file under `dir` with its bytes.
@@ -92,13 +129,38 @@ fn only_workspace_components_unless_include_dependencies() {
     let before = files(&b.ws);
     let all = b.json("graph --include-dependencies");
     assert!(files(&b.ws) == before, "graph wrote into the workspace");
-    assert_eq!(all["nodes"], json!([format!("{R}/comp1@0.0.1"), format!("{R}/comp2@0.0.1"), format!("{R}/comp3@0.0.1")]));
-    assert_eq!(edges(&all), vec![(format!("{R}/comp1@0.0.1"), format!("{R}/comp2@0.0.1"), "prod".into()), (format!("{R}/comp2@0.0.1"), format!("{R}/comp3@0.0.1"), "prod".into())]);
+    assert_eq!(
+        all["nodes"],
+        json!([
+            format!("{R}/comp1@0.0.1"),
+            format!("{R}/comp2@0.0.1"),
+            format!("{R}/comp3@0.0.1")
+        ])
+    );
+    assert_eq!(
+        edges(&all),
+        vec![
+            (
+                format!("{R}/comp1@0.0.1"),
+                format!("{R}/comp2@0.0.1"),
+                "prod".into()
+            ),
+            (
+                format!("{R}/comp2@0.0.1"),
+                format!("{R}/comp3@0.0.1"),
+                "prod".into()
+            )
+        ]
+    );
 }
 
 /// The image path `bit graph` prints (legacy: formatSuccessSummary(`image created at ${path}`)), and its bytes.
 fn image(out: &str) -> (std::path::PathBuf, Vec<u8>) {
-    let path = out.split("image created at ").nth(1).unwrap_or_else(|| panic!("{out}")).trim();
+    let path = out
+        .split("image created at ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{out}"))
+        .trim();
     let path = std::path::PathBuf::from(path);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     (path, bytes)
@@ -113,17 +175,36 @@ fn an_svg_image_in_the_temp_dir() {
     let out = h.bit("graph --svg");
     let (path, bytes) = image(&out);
     assert_eq!(path.extension().unwrap(), "svg");
-    assert!(path.starts_with(std::env::temp_dir()) || path.starts_with(std::env::temp_dir().canonicalize().unwrap()), "{}", path.display());
+    assert!(
+        path.starts_with(std::env::temp_dir())
+            || path.starts_with(std::env::temp_dir().canonicalize().unwrap()),
+        "{}",
+        path.display()
+    );
     let svg = String::from_utf8(bytes).unwrap();
     assert!(svg.contains("<svg "), "{svg}");
     for i in 1..=3 {
-        assert!(svg.contains(&format!("<title>{R}/comp{i}</title>")), "{svg}");
+        assert!(
+            svg.contains(&format!("<title>{R}/comp{i}</title>")),
+            "{svg}"
+        );
         assert!(svg.contains(&format!(">{R}/comp{i}</text>")), "{svg}");
     }
     assert_eq!(svg.matches("<g class=\"edge\"").count(), 2, "{svg}");
-    assert!(svg.contains(&format!("<title>{R}/comp1-&gt;{R}/comp2</title>")), "{svg}");
-    assert!(svg.contains(&format!("<title>{R}/comp2-&gt;{R}/comp3</title>")), "{svg}");
-    assert!(svg.contains("fill=\"black\"") && svg.contains("stroke=\"green\"") && svg.contains("#c6c5fe"), "{svg}");
+    assert!(
+        svg.contains(&format!("<title>{R}/comp1-&gt;{R}/comp2</title>")),
+        "{svg}"
+    );
+    assert!(
+        svg.contains(&format!("<title>{R}/comp2-&gt;{R}/comp3</title>")),
+        "{svg}"
+    );
+    assert!(
+        svg.contains("fill=\"black\"")
+            && svg.contains("stroke=\"green\"")
+            && svg.contains("#c6c5fe"),
+        "{svg}"
+    );
     // no component asked about: nothing marked
     assert!(!svg.contains("fill=\"red\""), "{svg}");
     let _ = std::fs::remove_file(path);
@@ -137,8 +218,14 @@ fn the_image_of_one_component_marks_it() {
     let (path, bytes) = image(&h.bit("graph comp2 --svg"));
     let svg = String::from_utf8(bytes).unwrap();
     assert!(!svg.contains(&format!("<title>{R}/comp1</title>")), "{svg}");
-    let comp2 = svg.split(&format!("<title>{R}/comp2</title>")).nth(1).unwrap();
-    assert!(comp2.split("</g>").next().unwrap().contains("fill=\"red\""), "{svg}");
+    let comp2 = svg
+        .split(&format!("<title>{R}/comp2</title>"))
+        .nth(1)
+        .unwrap();
+    assert!(
+        comp2.split("</g>").next().unwrap().contains("fill=\"red\""),
+        "{svg}"
+    );
     assert_eq!(svg.matches("fill=\"red\"").count(), 1, "{svg}");
     let _ = std::fs::remove_file(path);
 }
@@ -151,20 +238,40 @@ fn cycles_only() {
     h.populate_in(R, 4);
     let (path, bytes) = image(&h.bit("graph --cycles --svg"));
     let svg = String::from_utf8(bytes).unwrap();
-    assert!(!svg.contains("Cycle #") && !svg.contains("class=\"node\""), "{svg}");
+    assert!(
+        !svg.contains("Cycle #") && !svg.contains("class=\"node\""),
+        "{svg}"
+    );
     let _ = std::fs::remove_file(path);
     // comp1 -> comp2 -> comp3 -> comp2 (comp4 out of the cycle, comp1 only into it)
     h.write("comp3/index.js", &format!("const comp2 = require('@{R}/comp2');\nconst comp4 = require('@{R}/comp4');\nmodule.exports = () => 'comp3' + comp4();"));
     let (path, bytes) = image(&h.bit("graph --cycles --svg"));
     let svg = String::from_utf8(bytes).unwrap();
-    assert!(svg.contains("Cycle #1") && !svg.contains("Cycle #2"), "{svg}");
-    assert!(svg.contains(&format!("<title>{R}/comp2</title>")) && svg.contains(&format!("<title>{R}/comp3</title>")), "{svg}");
-    assert!(!svg.contains(&format!("<title>{R}/comp1</title>")) && !svg.contains(&format!("<title>{R}/comp4</title>")), "{svg}");
+    assert!(
+        svg.contains("Cycle #1") && !svg.contains("Cycle #2"),
+        "{svg}"
+    );
+    assert!(
+        svg.contains(&format!("<title>{R}/comp2</title>"))
+            && svg.contains(&format!("<title>{R}/comp3</title>")),
+        "{svg}"
+    );
+    assert!(
+        !svg.contains(&format!("<title>{R}/comp1</title>"))
+            && !svg.contains(&format!("<title>{R}/comp4</title>")),
+        "{svg}"
+    );
     assert_eq!(svg.matches("<g class=\"edge\"").count(), 2, "{svg}");
     let _ = std::fs::remove_file(path);
     // the full graph still has every component
     let (path, bytes) = image(&h.bit("graph --svg"));
-    assert_eq!(String::from_utf8(bytes).unwrap().matches("class=\"node\"").count(), 4);
+    assert_eq!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .matches("class=\"node\"")
+            .count(),
+        4
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -187,5 +294,8 @@ fn only_the_dot_layout() {
     let (path, _) = image(&h.bit("graph --layout dot"));
     let _ = std::fs::remove_file(path);
     let out = h.fails("graph --layout neato");
-    assert!(out.contains("\"dot\" only") && out.contains("neato"), "{out}");
+    assert!(
+        out.contains("\"dot\" only") && out.contains("neato"),
+        "{out}"
+    );
 }

@@ -13,7 +13,6 @@ use crate::common;
 
 use common::*;
 
-
 fn ok(h: &Helper, line: &str) -> String {
     h.bit(line)
 }
@@ -51,7 +50,12 @@ fn all_unmodified() -> Helper {
 #[test]
 fn passes_all_checks() {
     let out = ok(&clean(), "validate");
-    for s in ["1/3 Type Checking", "2/3 Linting", "3/3 Testing", "All validation checks passed"] {
+    for s in [
+        "1/3 Type Checking",
+        "2/3 Linting",
+        "3/3 Testing",
+        "All validation checks passed",
+    ] {
         assert!(out.contains(s), "{s}: {out}");
     }
 }
@@ -69,7 +73,12 @@ fn continue_on_error_is_deprecated() {
 #[test]
 fn type_error_runs_all_checks() {
     let out = failing(&with_type_error(), "validate");
-    for s in ["1/3 Type Checking", "2/3 Linting", "3/3 Testing", "Validation failed"] {
+    for s in [
+        "1/3 Type Checking",
+        "2/3 Linting",
+        "3/3 Testing",
+        "Validation failed",
+    ] {
         assert!(out.contains(s), "{s}: {out}");
     }
 }
@@ -90,7 +99,13 @@ fn type_error_fail_fast_stops() {
 #[test]
 fn lint_error_runs_all_checks() {
     let out = failing(&with_lint_error(), "validate");
-    for s in ["1/3 Type Checking", "2/3 Linting", "3/3 Testing", "Validation failed", "error"] {
+    for s in [
+        "1/3 Type Checking",
+        "2/3 Linting",
+        "3/3 Testing",
+        "Validation failed",
+        "error",
+    ] {
         assert!(out.contains(s), "{s}: {out}");
     }
 }
@@ -125,7 +140,10 @@ fn skip_tasks_comma_separated() {
 /// validating components with lint errors › with --skip-tasks flag › should show warning when all tasks are skipped
 #[test]
 fn skipping_every_task_warns() {
-    let out = ok(&with_lint_error(), "validate --skip-tasks check-types,lint,test");
+    let out = ok(
+        &with_lint_error(),
+        "validate --skip-tasks check-types,lint,test",
+    );
     assert!(out.contains("All validation tasks were skipped"), "{out}");
 }
 
@@ -155,7 +173,10 @@ fn unmodified_validates_all() {
 #[test]
 fn all_is_deprecated_for_unmodified() {
     let out = ok(&all_unmodified(), "validate --all");
-    assert!(out.contains("--all is deprecated, use --unmodified instead"), "{out}");
+    assert!(
+        out.contains("--all is deprecated, use --unmodified instead"),
+        "{out}"
+    );
     assert!(out.contains("Validating 2 component(s)"), "{out}");
     assert!(out.contains("All validation checks passed"), "{out}");
 }

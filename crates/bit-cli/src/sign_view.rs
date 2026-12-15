@@ -35,7 +35,9 @@ fn duration(ms: u128) -> String {
 fn aspect_label(aspect: &str) -> String {
     let last = aspect.rsplit('/').next().unwrap_or(aspect);
     let mut c = last.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
 }
 
 /// the next-gen view's step name for a task
@@ -59,7 +61,17 @@ fn skipped_step(task: &str) -> String {
     }
     let (aspect, rest) = task.split_once(':').unwrap_or((task, ""));
     let name = rest.split_whitespace().next().unwrap_or(rest);
-    let t = TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: None, start: 0, end: 0, components: Vec::new(), skipped: None, native: true };
+    let t = TaskRun {
+        aspect: aspect.into(),
+        name: name.into(),
+        description: String::new(),
+        env: None,
+        start: 0,
+        end: 0,
+        components: Vec::new(),
+        skipped: None,
+        native: true,
+    };
     step_name(&t)
 }
 
@@ -73,14 +85,22 @@ fn tsc_line(line: &str) -> String {
         }
         let mut parts = loc.rsplitn(3, ':');
         let (col, ln, file) = (parts.next()?, parts.next()?, parts.next()?);
-        (col.chars().all(|c| c.is_ascii_digit()) && ln.chars().all(|c| c.is_ascii_digit())).then(|| format!("✖ {file}({ln},{col}): error {code}: {msg}"))
+        (col.chars().all(|c| c.is_ascii_digit()) && ln.chars().all(|c| c.is_ascii_digit()))
+            .then(|| format!("✖ {file}({ln},{col}): error {code}: {msg}"))
     })();
     parsed.unwrap_or_else(|| line.to_string())
 }
 
 /// a task's errors as lines (its error text split, the `compile: ` prefix bitx adds dropped)
 fn error_lines(errors: &[String]) -> Vec<String> {
-    errors.iter().flat_map(|e| e.lines().map(|l| l.strip_prefix("compile: ").unwrap_or(l).to_string()).collect::<Vec<_>>()).collect()
+    errors
+        .iter()
+        .flat_map(|e| {
+            e.lines()
+                .map(|l| l.strip_prefix("compile: ").unwrap_or(l).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The next-gen view.
@@ -104,19 +124,38 @@ pub fn print_nextgen(r: &SignReport, st: &Style, total_ms: u128, pushed: bool) {
         st.dim(&format!("   bitx {}", env!("CARGO_PKG_VERSION")))
     );
     for (name, ms, detail) in &r.phases {
-        println!(" {} {:<9} {:<58} {}", st.dim("◇"), name, detail, st.dim(&duration(*ms)));
+        println!(
+            " {} {:<9} {:<58} {}",
+            st.dim("◇"),
+            name,
+            detail,
+            st.dim(&duration(*ms))
+        );
     }
     for env in &envs {
-        let comps: Vec<&ComponentId> = r.envs.iter().filter(|(_, e)| e == env).map(|(id, _)| id).collect();
+        let comps: Vec<&ComponentId> = r
+            .envs
+            .iter()
+            .filter(|(_, e)| e == env)
+            .map(|(id, _)| id)
+            .collect();
         println!();
-        println!(" {} · {} component{}", st.cyan(env), comps.len(), if comps.len() == 1 { "" } else { "s" });
+        println!(
+            " {} · {} component{}",
+            st.cyan(env),
+            comps.len(),
+            if comps.len() == 1 { "" } else { "s" }
+        );
         // the tasks that ran but aren't legacy's yet (listed as not native), and the ones that didn't run at all
         let mut not_native: Vec<(String, String)> = Vec::new();
         for (id, tasks) in &r.unsupported {
             if comps.contains(&id) {
                 for t in tasks {
                     let step = skipped_step(t);
-                    let why = t.split_once(" (").map(|(_, w)| w.trim_end_matches(')').to_string()).unwrap_or_default();
+                    let why = t
+                        .split_once(" (")
+                        .map(|(_, w)| w.trim_end_matches(')').to_string())
+                        .unwrap_or_default();
                     if !not_native.iter().any(|(s, _)| *s == step) {
                         not_native.push((step, why));
                     }
@@ -124,23 +163,57 @@ pub fn print_nextgen(r: &SignReport, st: &Style, total_ms: u128, pushed: bool) {
             }
         }
         for t in &r.tasks {
-            let mine: Vec<&(ComponentId, Vec<String>)> = t.components.iter().filter(|(id, _)| comps.contains(&id)).collect();
+            let mine: Vec<&(ComponentId, Vec<String>)> = t
+                .components
+                .iter()
+                .filter(|(id, _)| comps.contains(&id))
+                .collect();
             if mine.is_empty() {
                 continue;
             }
-            let failed: Vec<&&(ComponentId, Vec<String>)> = mine.iter().filter(|(_, e)| !e.is_empty()).collect();
+            let failed: Vec<&&(ComponentId, Vec<String>)> =
+                mine.iter().filter(|(_, e)| !e.is_empty()).collect();
             let ms = t.end.saturating_sub(t.start) as u128;
             let step = step_name(t);
             if let Some((_, why)) = not_native.iter().find(|(s, _)| *s == step) {
                 // ran, but its output isn't legacy's yet: the build doesn't count it
-                let detail = format!("ran · {}", if why.is_empty() { "not legacy's output yet".to_string() } else { why.clone() });
-                println!("   {} {:<9} {:<56} {}", st.yellow("◐"), step, st.dim(&detail), st.dim(&duration(ms)));
+                let detail = format!(
+                    "ran · {}",
+                    if why.is_empty() {
+                        "not legacy's output yet".to_string()
+                    } else {
+                        why.clone()
+                    }
+                );
+                println!(
+                    "   {} {:<9} {:<56} {}",
+                    st.yellow("◐"),
+                    step,
+                    st.dim(&detail),
+                    st.dim(&duration(ms))
+                );
             } else if failed.is_empty() {
-                let detail = format!("{} component{}", mine.len(), if mine.len() == 1 { "" } else { "s" });
-                println!("   {} {:<9} {:<56} {}", st.green("✓"), step, detail, st.dim(&duration(ms)));
+                let detail = format!(
+                    "{} component{}",
+                    mine.len(),
+                    if mine.len() == 1 { "" } else { "s" }
+                );
+                println!(
+                    "   {} {:<9} {:<56} {}",
+                    st.green("✓"),
+                    step,
+                    detail,
+                    st.dim(&duration(ms))
+                );
             } else {
                 let n: usize = failed.iter().map(|(_, e)| error_lines(e).len()).sum();
-                println!("   {} {:<9} {:<56} {}", st.red("✗"), step_name(t), format!("{n} error{}", if n == 1 { "" } else { "s" }), st.dim(&duration(ms)));
+                println!(
+                    "   {} {:<9} {:<56} {}",
+                    st.red("✗"),
+                    step_name(t),
+                    format!("{n} error{}", if n == 1 { "" } else { "s" }),
+                    st.dim(&duration(ms))
+                );
                 for (id, errors) in failed {
                     if comps.len() > 1 {
                         println!("     {}", st.dim(&id.to_string()));
@@ -152,15 +225,33 @@ pub fn print_nextgen(r: &SignReport, st: &Style, total_ms: u128, pushed: bool) {
             }
         }
         // the tasks it didn't run at all (`--partial`)
-        let ran: Vec<String> = r.tasks.iter().filter(|t| t.components.iter().any(|(id, _)| comps.contains(&id))).map(step_name).collect();
+        let ran: Vec<String> = r
+            .tasks
+            .iter()
+            .filter(|t| t.components.iter().any(|(id, _)| comps.contains(&id)))
+            .map(step_name)
+            .collect();
         for (step, _) in not_native.iter().filter(|(s, _)| !ran.contains(s)) {
-            println!("   {} {:<9} {}", st.dim("○"), step, st.dim("skipped · not native yet (--partial)"));
+            println!(
+                "   {} {:<9} {}",
+                st.dim("○"),
+                step,
+                st.dim("skipped · not native yet (--partial)")
+            );
         }
     }
     println!();
     let ok = r.build_status == bit_core::sign::SUCCEED;
-    let verdict = if ok { st.green(&st.bold("✓ succeed")) } else { st.red(&st.bold("✗ failed")) };
-    println!(" {verdict} · {} signed · {}", r.signed.len(), duration(total_ms));
+    let verdict = if ok {
+        st.green(&st.bold("✓ succeed"))
+    } else {
+        st.red(&st.bold("✗ failed"))
+    };
+    println!(
+        " {verdict} · {} signed · {}",
+        r.signed.len(),
+        duration(total_ms)
+    );
     if pushed {
         let mut scopes: Vec<String> = r.signed.iter().map(|(id, _)| id.scope.clone()).collect();
         scopes.sort();
@@ -201,11 +292,19 @@ pub fn legacy_lines(r: &SignReport) -> String {
     }
     let mut failed_tasks: Vec<&TaskRun> = Vec::new();
     for (i, t) in r.tasks.iter().enumerate() {
-        let label = format!("({}/{total}) [{}: {}]", i + 1, aspect_label(&t.aspect), t.name);
+        let label = format!(
+            "({}/{total}) [{}: {}]",
+            i + 1,
+            aspect_label(&t.aspect),
+            t.name
+        );
         println!("- {label} {}", t.description);
         let ms = t.end.saturating_sub(t.start);
         if t.components.iter().all(|(_, e)| e.is_empty()) {
-            println!("✔ {label} Completed successfully in {}", legacy_duration(ms));
+            println!(
+                "✔ {label} Completed successfully in {}",
+                legacy_duration(ms)
+            );
         } else {
             for (_, errors) in &t.components {
                 for line in error_lines(errors) {
@@ -221,7 +320,11 @@ pub fn legacy_lines(r: &SignReport) -> String {
     if failed_tasks.is_empty() {
         println!("✔ Running build pipeline using {envs} environment(s), total {total} tasks. Succeeded in {secs}");
     } else {
-        println!("✖ Total {total} tasks. {} succeeded. {} failed.", total - failed_tasks.len(), failed_tasks.len());
+        println!(
+            "✖ Total {total} tasks. {} succeeded. {} failed.",
+            total - failed_tasks.len(),
+            failed_tasks.len()
+        );
         println!("The following errors were found while running the build pipeline");
         let mut count = 0;
         let mut comps_failed: Vec<&ComponentId> = Vec::new();
@@ -291,14 +394,33 @@ fn iso_ms(ms: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, (rem % 3600) / 60, rem % 60, ms % 1000)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        ms % 1000
+    )
 }
 
 /// The artifacts a signed Version records (its builder data): name, the task that made them, each file's path and
 /// object hash.
 fn recorded_artifacts(r: &SignReport, id: &ComponentId) -> Value {
-    let Some(v) = r.objects.iter().find(|(i, _)| i == id).and_then(|(_, o)| o.json_value().ok()) else { return json!([]) };
-    let builder = v["extensions"].as_array().into_iter().flatten().find(|e| bit_core::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder")).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+    let Some(v) = r
+        .objects
+        .iter()
+        .find(|(i, _)| i == id)
+        .and_then(|(_, o)| o.json_value().ok())
+    else {
+        return json!([]);
+    };
+    let builder = v["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| bit_core::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder"))
+        .map(|e| e["data"].clone())
+        .unwrap_or(Value::Null);
     Value::Array(
         builder["artifacts"]
             .as_array()
@@ -322,13 +444,23 @@ fn recorded_artifacts(r: &SignReport, id: &ComponentId) -> Value {
 /// The whole run's output (legacy's lines) is `sign.log`, shared. A component that failed never keeps the others'
 /// reports from being written; a run that failed before building writes each asked component as failed with the
 /// error.
-pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result<Option<&SignReport>, String>, total_ms: u128, exit_code: i32, lane: Option<&str>) -> anyhow::Result<()> {
+pub fn write_report_dir(
+    dir: &std::path::Path,
+    asked: &[String],
+    outcome: Result<Option<&SignReport>, String>,
+    total_ms: u128,
+    exit_code: i32,
+    lane: Option<&str>,
+) -> anyhow::Result<()> {
     let comps_dir = dir.join("components");
     std::fs::create_dir_all(&comps_dir)?;
     let now = bit_core::lane::now_ms().parse::<u64>().unwrap_or_default();
     let mut summary_comps: Vec<Value> = Vec::new();
     let write_comp = |stem: &str, report: &Value, log: &str| -> anyhow::Result<()> {
-        std::fs::write(comps_dir.join(format!("{stem}.json")), serde_json::to_string_pretty(report)? + "\n")?;
+        std::fs::write(
+            comps_dir.join(format!("{stem}.json")),
+            serde_json::to_string_pretty(report)? + "\n",
+        )?;
         std::fs::write(comps_dir.join(format!("{stem}.log")), log)?;
         Ok(())
     };
@@ -342,7 +474,11 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                     "durationMs": 0, "tasks": [], "artifacts": [], "error": e,
                     "log": { "path": format!("components/{stem}.log"), "attribution": "per-component" },
                 });
-                write_comp(&stem, &report, &format!("{id}: the sign failed before the build\n{e}\n"))?;
+                write_comp(
+                    &stem,
+                    &report,
+                    &format!("{id}: the sign failed before the build\n{e}\n"),
+                )?;
                 summary_comps.push(json!({ "id": cid.to_string(), "version": ver, "status": "failed", "durationMs": 0, "report": format!("components/{stem}.json") }));
             }
             ("error", Value::Null, Some(e.clone()), 0u128, Vec::new())
@@ -356,19 +492,35 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                     "reason": "already signed successfully or marked as skipped", "durationMs": 0, "tasks": [], "artifacts": [],
                     "log": { "path": format!("components/{stem}.log"), "attribution": "per-component" },
                 });
-                write_comp(&stem, &report, &format!("{id}: skipped (already signed successfully or marked as skipped)\n"))?;
+                write_comp(
+                    &stem,
+                    &report,
+                    &format!("{id}: skipped (already signed successfully or marked as skipped)\n"),
+                )?;
                 summary_comps.push(json!({ "id": id.to_string(), "version": null, "status": "skipped", "durationMs": 0, "report": format!("components/{stem}.json") }));
             }
             for (id, hash) in &r.signed {
                 let stem = report_file_stem(&id.to_string());
                 let env = r.envs.iter().find(|(i, _)| i == id).map(|(_, e)| e.clone());
-                let not_native: Vec<String> = r.unsupported.iter().filter(|(i, _)| i == id).flat_map(|(_, t)| t.clone()).collect();
-                let mut log = format!("{id}@{hash}{}\n", env.as_ref().map(|e| format!(" (env {e})")).unwrap_or_default());
+                let not_native: Vec<String> = r
+                    .unsupported
+                    .iter()
+                    .filter(|(i, _)| i == id)
+                    .flat_map(|(_, t)| t.clone())
+                    .collect();
+                let mut log = format!(
+                    "{id}@{hash}{}\n",
+                    env.as_ref()
+                        .map(|e| format!(" (env {e})"))
+                        .unwrap_or_default()
+                );
                 let mut tasks: Vec<Value> = Vec::new();
                 let mut own_failed = false;
                 let mut duration: u64 = 0;
                 for t in r.tasks.iter() {
-                    let Some((_, errors)) = t.components.iter().find(|(i, _)| i == id) else { continue };
+                    let Some((_, errors)) = t.components.iter().find(|(i, _)| i == id) else {
+                        continue;
+                    };
                     let lines = error_lines(errors);
                     let status = if t.skipped.is_some() {
                         "skipped"
@@ -380,7 +532,19 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                     };
                     duration += t.ms();
                     let shared = t.components.len() > 1;
-                    let _ = std::fmt::Write::write_fmt(&mut log, format_args!("{} {} {status} in {}{}\n", t.label(), t.description, legacy_duration(t.ms()), t.skipped.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut log,
+                        format_args!(
+                            "{} {} {status} in {}{}\n",
+                            t.label(),
+                            t.description,
+                            legacy_duration(t.ms()),
+                            t.skipped
+                                .as_ref()
+                                .map(|w| format!(" ({w})"))
+                                .unwrap_or_default()
+                        ),
+                    );
                     for l in &lines {
                         log.push_str("  ");
                         log.push_str(&tsc_line(l));
@@ -399,8 +563,15 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                 for t in &not_native {
                     log.push_str(&format!("not run natively (--partial): {t}\n"));
                 }
-                let status = if own_failed || !not_native.is_empty() { "failed" } else { "succeeded" };
-                log.push_str(&format!("{status} (the run's build status: {})\n", r.build_status));
+                let status = if own_failed || !not_native.is_empty() {
+                    "failed"
+                } else {
+                    "succeeded"
+                };
+                log.push_str(&format!(
+                    "{status} (the run's build status: {})\n",
+                    r.build_status
+                ));
                 let report = json!({
                     "schema": REPORT_SCHEMA, "id": id.to_string(), "version": hash, "env": env, "status": status,
                     // what the Version records: legacy decides it for the whole run (one failure fails every Version)
@@ -413,8 +584,23 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
                 summary_comps.push(json!({ "id": id.to_string(), "version": hash, "env": env, "status": status, "durationMs": duration, "report": format!("components/{stem}.json") }));
             }
             std::fs::write(dir.join("sign.log"), legacy_lines(r))?;
-            let result = if r.signed.is_empty() { "nothing-to-sign" } else if r.build_status == bit_core::sign::SUCCEED { "succeeded" } else { "failed" };
-            (result, json!(r.build_status), r.error.clone(), r.build_ms, r.phases.iter().map(|(n, ms, d)| json!({ "name": n, "durationMs": ms, "detail": d })).collect())
+            let result = if r.signed.is_empty() {
+                "nothing-to-sign"
+            } else if r.build_status == bit_core::sign::SUCCEED {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            (
+                result,
+                json!(r.build_status),
+                r.error.clone(),
+                r.build_ms,
+                r.phases
+                    .iter()
+                    .map(|(n, ms, d)| json!({ "name": n, "durationMs": ms, "detail": d }))
+                    .collect(),
+            )
         }
     };
     let summary = json!({
@@ -433,6 +619,9 @@ pub fn write_report_dir(dir: &std::path::Path, asked: &[String], outcome: Result
         "error": error,
         "sharedLog": if matches!(outcome, Ok(Some(_))) { json!("sign.log") } else { Value::Null },
     });
-    std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(&summary)? + "\n")?;
+    std::fs::write(
+        dir.join("summary.json"),
+        serde_json::to_string_pretty(&summary)? + "\n",
+    )?;
     Ok(())
 }

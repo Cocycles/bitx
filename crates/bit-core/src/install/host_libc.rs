@@ -20,14 +20,25 @@ pub fn host() -> &'static str {
     static LIBC: OnceLock<&'static str> = OnceLock::new();
     LIBC.get_or_init(|| {
         let node = crate::env_host::node_binary();
-        detect(node.as_deref(), Path::new("/bin/sh"), Path::new("/usr/bin/ldd"))
+        detect(
+            node.as_deref(),
+            Path::new("/bin/sh"),
+            Path::new("/usr/bin/ldd"),
+        )
     })
 }
 
 /// [`host`]'s answer from the given files (each optional: a file that isn't there, or tells nothing, is skipped).
 pub fn detect(node: Option<&Path>, sh: &Path, ldd: &Path) -> &'static str {
-    let interp = |p: &Path| read_head(p).and_then(|b| elf_interpreter(&b)).and_then(|i| libc_of_interpreter(&i));
-    node.and_then(interp).or_else(|| interp(sh)).or_else(|| read_head(ldd).and_then(|b| libc_of_ldd(&b))).unwrap_or("glibc")
+    let interp = |p: &Path| {
+        read_head(p)
+            .and_then(|b| elf_interpreter(&b))
+            .and_then(|i| libc_of_interpreter(&i))
+    };
+    node.and_then(interp)
+        .or_else(|| interp(sh))
+        .or_else(|| read_head(ldd).and_then(|b| libc_of_ldd(&b)))
+        .unwrap_or("glibc")
 }
 
 /// The first 64 KiB of a file (an ELF's program headers and interpreter are at its start; ldd's script is small),
@@ -46,7 +57,10 @@ pub fn libc_of_interpreter(interp: &str) -> Option<&'static str> {
     let name = interp.rsplit('/').next().unwrap_or(interp);
     if name.contains("musl") {
         Some("musl")
-    } else if name.starts_with("ld-linux") || name.starts_with("ld64.so") || name.starts_with("ld.so") {
+    } else if name.starts_with("ld-linux")
+        || name.starts_with("ld64.so")
+        || name.starts_with("ld.so")
+    {
         Some("glibc")
     } else {
         None
@@ -91,13 +105,21 @@ pub fn elf_interpreter(b: &[u8]) -> Option<String> {
         Some(v)
     };
     // (e_phoff, e_phentsize, e_phnum) and each program header's (p_type, p_offset, p_filesz) offsets, by class
-    let (phoff, phentsize, phnum) = if wide { (int(0x20, 8)?, int(0x36, 2)?, int(0x38, 2)?) } else { (int(0x1c, 4)?, int(0x2a, 2)?, int(0x2c, 2)?) };
+    let (phoff, phentsize, phnum) = if wide {
+        (int(0x20, 8)?, int(0x36, 2)?, int(0x38, 2)?)
+    } else {
+        (int(0x1c, 4)?, int(0x2a, 2)?, int(0x2c, 2)?)
+    };
     for i in 0..phnum {
         let h = usize::try_from(phoff + i * phentsize).ok()?;
         if int(h, 4)? != 3 {
             continue;
         }
-        let (off, size) = if wide { (int(h + 0x08, 8)?, int(h + 0x20, 8)?) } else { (int(h + 0x04, 4)?, int(h + 0x10, 4)?) };
+        let (off, size) = if wide {
+            (int(h + 0x08, 8)?, int(h + 0x20, 8)?)
+        } else {
+            (int(h + 0x04, 4)?, int(h + 0x10, 4)?)
+        };
         let (off, size) = (usize::try_from(off).ok()?, usize::try_from(size).ok()?);
         let raw = b.get(off..off.checked_add(size)?)?;
         let raw = raw.split(|c| *c == 0).next().unwrap_or(raw);
@@ -155,8 +177,16 @@ mod tests {
     #[test]
     fn reads_the_interpreter_of_each_elf_class_and_byte_order() {
         for (wide, little) in [(true, true), (true, false), (false, true), (false, false)] {
-            let b = elf(wide, little, &[(6, b"phdr"), (3, b"/lib64/ld-linux-x86-64.so.2\0")]);
-            assert_eq!(elf_interpreter(&b).as_deref(), Some("/lib64/ld-linux-x86-64.so.2"), "wide {wide} little {little}");
+            let b = elf(
+                wide,
+                little,
+                &[(6, b"phdr"), (3, b"/lib64/ld-linux-x86-64.so.2\0")],
+            );
+            assert_eq!(
+                elf_interpreter(&b).as_deref(),
+                Some("/lib64/ld-linux-x86-64.so.2"),
+                "wide {wide} little {little}"
+            );
         }
         // a static binary (bitx's own musl build) names none; not ELF at all is none
         assert_eq!(elf_interpreter(&elf(true, true, &[(1, b"code")])), None);
@@ -169,14 +199,29 @@ mod tests {
 
     #[test]
     fn interpreters_and_ldd_texts_name_their_libc() {
-        assert_eq!(libc_of_interpreter("/lib/ld-musl-x86_64.so.1"), Some("musl"));
-        assert_eq!(libc_of_interpreter("/lib/ld-musl-aarch64.so.1"), Some("musl"));
-        assert_eq!(libc_of_interpreter("/lib64/ld-linux-x86-64.so.2"), Some("glibc"));
-        assert_eq!(libc_of_interpreter("/lib/ld-linux-aarch64.so.1"), Some("glibc"));
+        assert_eq!(
+            libc_of_interpreter("/lib/ld-musl-x86_64.so.1"),
+            Some("musl")
+        );
+        assert_eq!(
+            libc_of_interpreter("/lib/ld-musl-aarch64.so.1"),
+            Some("musl")
+        );
+        assert_eq!(
+            libc_of_interpreter("/lib64/ld-linux-x86-64.so.2"),
+            Some("glibc")
+        );
+        assert_eq!(
+            libc_of_interpreter("/lib/ld-linux-aarch64.so.1"),
+            Some("glibc")
+        );
         assert_eq!(libc_of_interpreter("/lib64/ld64.so.2"), Some("glibc"));
         assert_eq!(libc_of_interpreter("/system/bin/linker64"), None);
         assert_eq!(libc_of_ldd(b"#! /bin/bash\n# Copyright (C) 1996-2024 Free Software Foundation, Inc.\n# This file is part of the GNU C Library.\n"), Some("glibc"));
-        assert_eq!(libc_of_ldd(b"#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n"), Some("musl"));
+        assert_eq!(
+            libc_of_ldd(b"#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n"),
+            Some("musl")
+        );
         assert_eq!(libc_of_ldd(b"something else"), None);
     }
 
@@ -191,14 +236,35 @@ mod tests {
             std::fs::write(&p, b).unwrap();
             p
         };
-        let glibc_node = write("node-glibc", &elf(true, true, &[(3, b"/lib64/ld-linux-x86-64.so.2\0")]));
-        let glibc_sh = write("sh-glibc", &elf(true, true, &[(3, b"/lib64/ld-linux-x86-64.so.2\0")]));
-        let musl_node = write("node-musl", &elf(true, true, &[(3, b"/lib/ld-musl-x86_64.so.1\0")]));
-        let musl_sh = write("sh-musl", &elf(true, true, &[(3, b"/lib/ld-musl-x86_64.so.1\0")]));
+        let glibc_node = write(
+            "node-glibc",
+            &elf(true, true, &[(3, b"/lib64/ld-linux-x86-64.so.2\0")]),
+        );
+        let glibc_sh = write(
+            "sh-glibc",
+            &elf(true, true, &[(3, b"/lib64/ld-linux-x86-64.so.2\0")]),
+        );
+        let musl_node = write(
+            "node-musl",
+            &elf(true, true, &[(3, b"/lib/ld-musl-x86_64.so.1\0")]),
+        );
+        let musl_sh = write(
+            "sh-musl",
+            &elf(true, true, &[(3, b"/lib/ld-musl-x86_64.so.1\0")]),
+        );
         let static_bin = write("static", &elf(true, true, &[(1, b"code")]));
-        let glibc_ldd = write("ldd-glibc", b"#!/bin/bash\n# This file is part of the GNU C Library.\n");
-        let musl_ldd = write("ldd-musl", b"#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n");
-        write("lib/ld-musl-x86_64.so.1", b"musl's loader, installed by musl-tools");
+        let glibc_ldd = write(
+            "ldd-glibc",
+            b"#!/bin/bash\n# This file is part of the GNU C Library.\n",
+        );
+        let musl_ldd = write(
+            "ldd-musl",
+            b"#!/bin/sh\nexec /lib/ld-musl-x86_64.so.1 --list \"$@\"\n",
+        );
+        write(
+            "lib/ld-musl-x86_64.so.1",
+            b"musl's loader, installed by musl-tools",
+        );
         let none = dir.join("missing");
 
         assert_eq!(detect(Some(&glibc_node), &glibc_sh, &glibc_ldd), "glibc");

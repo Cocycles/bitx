@@ -22,7 +22,11 @@ impl Drop for Guard {
 
 /// Turn read-only mode on.
 pub fn enable() -> Guard {
-    let dir = std::env::temp_dir().join(format!("bitx-read-only-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!(
+        "bitx-read-only-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     if OVERLAY.set(dir.join("objects")).is_err() {
         return Guard(None);
     }

@@ -4,8 +4,8 @@
 //! recorded in unmerged.json and snapped with both heads as parents (unless conflicts are left or
 //! `no_snap`). A component only the remote moved is fast-forwarded (checked out to its remote head).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::program::BIT;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -45,7 +45,9 @@ pub struct MergeOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     AlreadyMerged,
-    FastForward { to: String },
+    FastForward {
+        to: String,
+    },
     Merged,
     /// conflicts left in files (manual) or configuration
     Conflicts,
@@ -97,17 +99,33 @@ pub(crate) struct MergeContext {
 }
 
 impl MergeContext {
-    pub(crate) fn new(bitmap: &crate::workspace::bitmap::BitMap, other_lane: &[(ComponentId, String)]) -> Self {
+    pub(crate) fn new(
+        bitmap: &crate::workspace::bitmap::BitMap,
+        other_lane: &[(ComponentId, String)],
+    ) -> Self {
         let workspace_ids = bitmap
             .entries
             .iter()
             .map(|e| {
                 let id = e.id().to_string();
                 let v = e.version();
-                (id.clone(), if v.is_empty() { id } else { format!("{id}@{v}") })
+                (
+                    id.clone(),
+                    if v.is_empty() {
+                        id
+                    } else {
+                        format!("{id}@{v}")
+                    },
+                )
             })
             .collect();
-        Self { workspace_ids, other_lane_ids: other_lane.iter().map(|(id, h)| format!("{id}@{h}")).collect() }
+        Self {
+            workspace_ids,
+            other_lane_ids: other_lane
+                .iter()
+                .map(|(id, h)| format!("{id}@{h}"))
+                .collect(),
+        }
     }
 }
 
@@ -124,25 +142,55 @@ pub(crate) struct WorkspaceLoad {
 impl WorkspaceLoad {
     pub(crate) fn new(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap) -> Result<Self> {
         Ok(Self {
-            ctx: crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref()),
+            ctx: crate::fs_version::WorkspaceContext::new(
+                &ws.root,
+                &bitmap.entries,
+                ws.config()?.as_ref(),
+            ),
             ignore: crate::workspace::files::WorkspaceIgnore::new(&ws.root, false)?,
-            root_dirs: bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect(),
+            root_dirs: bitmap
+                .entries
+                .iter()
+                .map(|e| e.root_dir().to_string())
+                .collect(),
         })
     }
 
     /// the component as the workspace loads it (None when it can't be loaded: the caller keeps the Version's side)
-    pub(crate) fn current(&self, repo: &Repository, entry: &crate::workspace::BitMapEntry) -> Option<Version> {
+    pub(crate) fn current(
+        &self,
+        repo: &Repository,
+        entry: &crate::workspace::BitMapEntry,
+    ) -> Option<Version> {
         let model = ModelComponent::load(repo, &entry.id()).ok().flatten();
-        match crate::show::build_from_workspace(&self.ctx, &self.ignore, &self.root_dirs, entry, Some(repo), model.as_ref()) {
+        match crate::show::build_from_workspace(
+            &self.ctx,
+            &self.ignore,
+            &self.root_dirs,
+            entry,
+            Some(repo),
+            model.as_ref(),
+        ) {
             Ok(b) => {
                 let mut value = b.value;
                 if let Some(stored) = &b.stored {
-                    missing_from_model(&mut value, stored, &self.ctx.root.join(entry.root_dir()), &self.ctx.root);
+                    missing_from_model(
+                        &mut value,
+                        stored,
+                        &self.ctx.root.join(entry.root_dir()),
+                        &self.ctx.root,
+                    );
                 }
-                Some(Version { hash: String::new(), value })
+                Some(Version {
+                    hash: String::new(),
+                    value,
+                })
             }
             Err(e) => {
-                crate::progress::log(&format!("merge: loading {} from the workspace for its config merge: {e:#}", entry.id()));
+                crate::progress::log(&format!(
+                    "merge: loading {} from the workspace for its config merge: {e:#}",
+                    entry.id()
+                ));
                 None
             }
         }
@@ -156,7 +204,12 @@ impl WorkspaceLoad {
 /// that's both a dependency and an aspect at the same version is listed once). So in a workspace without node_modules,
 /// a component aspect's dev entry comes before the runtime entry of the same component, and the config merge, which
 /// looks a dependency up by its id without version, compares that one.
-fn missing_from_model(value: &mut Value, stored: &Version, comp_dir: &std::path::Path, ws_root: &std::path::Path) {
+fn missing_from_model(
+    value: &mut Value,
+    stored: &Version,
+    comp_dir: &std::path::Path,
+    ws_root: &std::path::Path,
+) {
     const DEP_RESOLVER: &str = "teambit.dependencies/dependency-resolver";
     let installed = |pkg: &str| {
         let mut d = Some(comp_dir);
@@ -172,14 +225,22 @@ fn missing_from_model(value: &mut Value, stored: &Version, comp_dir: &std::path:
         false
     };
     let data_of = |v: &Value| -> Option<Vec<Value>> {
-        v["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))?["data"]["dependencies"].as_array().cloned()
+        v["extensions"]
+            .as_array()?
+            .iter()
+            .find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))?["data"]
+            ["dependencies"]
+            .as_array()
+            .cloned()
     };
     let Some(deps) = data_of(value) else { return };
     let model_deps = data_of(&stored.value).unwrap_or_default();
     let mut missing: Vec<String> = Vec::new();
     let mut list: Vec<Value> = Vec::new();
     for d in deps {
-        let pkg = d["packageName"].as_str().filter(|_| d["__type"] == "component" && d["isExtension"] != true);
+        let pkg = d["packageName"]
+            .as_str()
+            .filter(|_| d["__type"] == "component" && d["isExtension"] != true);
         match pkg {
             Some(p) if !installed(p) => {
                 if !missing.iter().any(|m| m == p) {
@@ -189,23 +250,48 @@ fn missing_from_model(value: &mut Value, stored: &Version, comp_dir: &std::path:
             _ => list.push(d),
         }
     }
-    list.extend(model_deps.into_iter().filter(|d| d["packageName"].as_str().is_some_and(|p| missing.iter().any(|m| m == p))));
+    list.extend(model_deps.into_iter().filter(|d| {
+        d["packageName"]
+            .as_str()
+            .is_some_and(|p| missing.iter().any(|m| m == p))
+    }));
     let mut seen: HashSet<String> = HashSet::new();
-    list.retain(|d| d["id"].as_str().is_none_or(|id| seen.insert(id.to_string())));
-    if let Some(dr) = value["extensions"].as_array_mut().and_then(|l| l.iter_mut().find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))) {
+    list.retain(|d| {
+        d["id"]
+            .as_str()
+            .is_none_or(|id| seen.insert(id.to_string()))
+    });
+    if let Some(dr) = value["extensions"].as_array_mut().and_then(|l| {
+        l.iter_mut()
+            .find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))
+    }) {
         dr["data"]["dependencies"] = Value::Array(list);
     }
 }
 
-pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions) -> Result<MergeReport> {
+pub fn merge(
+    ws: &Workspace,
+    remote: &crate::remote::Remote,
+    opts: &MergeOptions,
+) -> Result<MergeReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let lane_id = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
     let lane = match &lane_id {
-        Some(l) => Some(Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?),
+        Some(l) => Some(
+            Lane::load(&repo, l)?.ok_or_else(|| anyhow!("lane {l} isn't in the local scope"))?,
+        ),
         None => None,
     };
-    let other_lane_comps: Vec<(ComponentId, String)> = lane.as_ref().map(|l| l.components.iter().map(|(i, h)| (i.clone(), h.clone())).collect()).unwrap_or_default();
+    let other_lane_comps: Vec<(ComponentId, String)> = lane
+        .as_ref()
+        .map(|l| {
+            l.components
+                .iter()
+                .map(|(i, h)| (i.clone(), h.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
     let ctx = MergeContext::new(&bitmap, &other_lane_comps);
     let ws_load = WorkspaceLoad::new(ws, &bitmap)?;
     let refs = RemoteRefs::new(&repo);
@@ -215,14 +301,21 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
     // candidates: the pattern's, else every diverged component
     let ids: Vec<ComponentId> = match &opts.pattern {
         Some(p) => crate::deprecation::matching(ws, &bitmap.entries, p)?,
-        None => bitmap.entries.iter().filter(|e| e.is_available_on_current_lane() && !e.is_new()).map(|e| e.id()).collect(),
+        None => bitmap
+            .entries
+            .iter()
+            .filter(|e| e.is_available_on_current_lane() && !e.is_new())
+            .map(|e| e.id())
+            .collect(),
     };
     let mut failures: Vec<String> = Vec::new();
     let mut plans: Vec<Plan> = Vec::new();
     let mut results: Vec<ComponentMerge> = Vec::new();
     let mut fast_forward: Vec<ComponentId> = Vec::new();
     for id in ids {
-        let Some(entry) = bitmap.entries.iter().find(|e| e.id() == id) else { continue };
+        let Some(entry) = bitmap.entries.iter().find(|e| e.id() == id) else {
+            continue;
+        };
         let Some(model) = ModelComponent::load(&repo, &id)? else {
             if opts.pattern.is_some() {
                 failures.push(format!("{id} - its objects were not found, re-import it"));
@@ -231,12 +324,19 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         };
         let heads = Heads::populate(&model, lane.as_ref(), &refs)?;
         let local = heads.local().map(String::from);
-        let target = if lane.is_some() { heads.lane_head_remote.clone() } else { heads.remote_head.clone() };
+        let target = if lane.is_some() {
+            heads.lane_head_remote.clone()
+        } else {
+            heads.remote_head.clone()
+        };
         let in_merge = unmerged.entry(&id).is_some();
         let graph = VersionGraph::load(&repo, &id)?;
         let Some(target) = target else {
             if opts.pattern.is_some() {
-                let where_ = lane_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| format!("{}/main", id.scope));
+                let where_ = lane_id
+                    .as_ref()
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| format!("{}/main", id.scope));
                 failures.push(format!("{id} - unable to find a remote head of it in \"{where_}\" ({BIT} import / {BIT} checkout head first)"));
             }
             continue;
@@ -256,7 +356,9 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
             continue;
         }
         if in_merge {
-            failures.push(format!("{id} - it's during a merge already: snap it (or {BIT} merge --resolve / --abort)"));
+            failures.push(format!(
+                "{id} - it's during a merge already: snap it (or {BIT} merge --resolve / --abort)"
+            ));
             continue;
         }
         let st = status.components.iter().find(|s| s.id == id);
@@ -265,37 +367,76 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
             continue;
         }
         if st.is_some_and(|s| !s.modified_reasons.is_empty()) {
-            failures.push(format!("{id} - it has config changes: snap or tag it first"));
+            failures.push(format!(
+                "{id} - it has config changes: snap or tag it first"
+            ));
             continue;
         }
         if !d.is_diverged() {
             if d.is_target_ahead() {
                 fast_forward.push(id.clone());
             } else {
-                results.push(ComponentMerge { id: id.clone(), outcome: Outcome::AlreadyMerged, merged: vec![], conflicts: vec![], config_conflicts: vec![] });
+                results.push(ComponentMerge {
+                    id: id.clone(),
+                    outcome: Outcome::AlreadyMerged,
+                    merged: vec![],
+                    conflicts: vec![],
+                    config_conflicts: vec![],
+                });
             }
             continue;
         }
         // diverged: the closest common snap (breadth-first from the local head)
         let local = local.unwrap_or_default();
         let target_set: HashSet<String> = graph.ancestors(&target)?.into_iter().collect();
-        let Some(common) = graph.ancestors(&local)?.into_iter().find(|h| target_set.contains(h)) else {
-            failures.push(format!("{id} - its local and remote histories have no snap in common"));
+        let Some(common) = graph
+            .ancestors(&local)?
+            .into_iter()
+            .find(|h| target_set.contains(h))
+        else {
+            failures.push(format!(
+                "{id} - its local and remote histories have no snap in common"
+            ));
             continue;
         };
         for h in [&local, &target, &common] {
             crate::checkout::ensure_version(&repo, remote, &id, h)?;
         }
-        let load = |h: &str| -> Result<Version> { Version::load(&repo, h)?.ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope")) };
+        let load = |h: &str| -> Result<Version> {
+            Version::load(&repo, h)?
+                .ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope"))
+        };
         let (base, current, other) = (load(&common)?, load(&local)?, load(&target)?);
         let current_version = entry.version().to_string();
-        let lane_name = lane_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (id.scope.clone(), "main".into()));
-        let labels = (format!("{current_version} (current)"), format!("{target} (incoming)"));
+        let lane_name = lane_id
+            .as_ref()
+            .map(|l| (l.scope.clone(), l.name.clone()))
+            .unwrap_or_else(|| (id.scope.clone(), "main".into()));
+        let labels = (
+            format!("{current_version} (current)"),
+            format!("{target} (incoming)"),
+        );
         let loaded = ws_load.current(&repo, entry);
-        plans.push(plan_merge(&repo, &id, entry.root_dir(), &labels, &target, lane_name, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
+        plans.push(plan_merge(
+            &repo,
+            &id,
+            entry.root_dir(),
+            &labels,
+            &target,
+            lane_name,
+            &base,
+            &current,
+            &other,
+            opts.strategy,
+            &ctx,
+            loaded.as_ref(),
+        )?);
     }
     if !failures.is_empty() {
-        bail!("unable to merge due to the following failures:\n{}", failures.join("\n"));
+        bail!(
+            "unable to merge due to the following failures:\n{}",
+            failures.join("\n")
+        );
     }
 
     // fast-forwards: checked out to their remote head (like bitx checkout head)
@@ -304,18 +445,31 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         let co = crate::checkout::checkout(
             ws,
             remote,
-            &crate::checkout::Options { to: crate::checkout::To::Head, patterns: fast_forward.iter().map(|i| i.to_string()).collect(), all: false, strategy: crate::checkout::Strategy::None, workspace_only: true },
+            &crate::checkout::Options {
+                to: crate::checkout::To::Head,
+                patterns: fast_forward.iter().map(|i| i.to_string()).collect(),
+                all: false,
+                strategy: crate::checkout::Strategy::None,
+                workspace_only: true,
+            },
         )?;
         for c in &co.checked {
             fast_forwarded += 1;
-            results.push(ComponentMerge { id: c.id.clone(), outcome: Outcome::FastForward { to: c.to.clone() }, merged: vec![], conflicts: vec![], config_conflicts: vec![] });
+            results.push(ComponentMerge {
+                id: c.id.clone(),
+                outcome: Outcome::FastForward { to: c.to.clone() },
+                merged: vec![],
+                conflicts: vec![],
+                config_conflicts: vec![],
+            });
         }
     }
 
     // diverged: files written, unmerged.json entries, the merge-conflict file
     let mut any_markers = false;
     // workspace.jsonc's dependency policy and the merge-conflict file, from all the config merges
-    let mut configs: Vec<crate::config_merge::ConfigMergeResult> = plans.iter().map(|p| p.config.clone()).collect();
+    let mut configs: Vec<crate::config_merge::ConfigMergeResult> =
+        plans.iter().map(|p| p.config.clone()).collect();
     let ws_deps = crate::config_merge::write_outcome(ws, &mut configs)?;
     let any_config_conflicts = configs.iter().any(|c| c.has_conflicts());
     for (p, config) in plans.iter().zip(&configs) {
@@ -335,9 +489,15 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         }
         // legacy's entry: id, head, laneId, shouldSquash, mergedConfig, unmergedPaths
         let mut e = Map::new();
-        e.insert("id".into(), json!({ "name": p.id.name, "scope": p.id.scope }));
+        e.insert(
+            "id".into(),
+            json!({ "name": p.id.name, "scope": p.id.scope }),
+        );
         e.insert("head".into(), p.other_head.clone().into());
-        e.insert("laneId".into(), json!({ "scope": p.lane_id.0, "name": p.lane_id.1 }));
+        e.insert(
+            "laneId".into(),
+            json!({ "scope": p.lane_id.0, "name": p.lane_id.1 }),
+        );
         e.insert("shouldSquash".into(), false.into());
         let ours_conflict = opts.strategy == Some(Strategy::Ours) && !p.conflicts.is_empty();
         if !ours_conflict {
@@ -348,8 +508,18 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         }
         unmerged.add(Value::Object(e))?;
         any_markers |= p.left_markers;
-        let outcome = if p.left_markers || config.has_conflicts() { Outcome::Conflicts } else { Outcome::Merged };
-        results.push(ComponentMerge { id: p.id.clone(), outcome, merged: p.merged.clone(), conflicts: p.conflicts.clone(), config_conflicts: config.conflicted_aspects() });
+        let outcome = if p.left_markers || config.has_conflicts() {
+            Outcome::Conflicts
+        } else {
+            Outcome::Merged
+        };
+        results.push(ComponentMerge {
+            id: p.id.clone(),
+            outcome,
+            merged: p.merged.clone(),
+            conflicts: p.conflicts.clone(),
+            config_conflicts: config.conflicted_aspects(),
+        });
     }
     unmerged.write(&repo)?;
 
@@ -366,19 +536,46 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
     } else {
         let ids: Vec<String> = plans.iter().map(|p| p.id.to_string()).collect();
         let r = crate::snap::snap(ws, opts.message.as_deref().unwrap_or(""), &ids)?;
-        snapped = r.snapped.iter().map(|s| (s.id.clone(), s.hash.clone(), plans.iter().any(|p| p.id == s.id))).collect();
+        snapped = r
+            .snapped
+            .iter()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    s.hash.clone(),
+                    plans.iter().any(|p| p.id == s.id),
+                )
+            })
+            .collect();
         None
     };
     results.sort_by_key(|r| r.id.to_string());
-    Ok(MergeReport { components: results, snapped, snap_skipped, fast_forwarded, workspace_deps: ws_deps })
+    Ok(MergeReport {
+        components: results,
+        snapped,
+        snap_skipped,
+        fast_forwarded,
+        workspace_deps: ws_deps,
+    })
 }
 
 /// `--resolve [pattern]`: snap what's during a merge (both heads as parents). (id, hash, a merge snap -
 /// else a dependent snapped along)
-pub fn resolve(ws: &Workspace, pattern: Option<&str>, message: Option<&str>) -> Result<Vec<(ComponentId, String, bool)>> {
+pub fn resolve(
+    ws: &Workspace,
+    pattern: Option<&str>,
+    message: Option<&str>,
+) -> Result<Vec<(ComponentId, String, bool)>> {
     let ids = resolving(ws, pattern)?;
-    let r = crate::snap::snap(ws, message.unwrap_or(""), &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>())?;
-    Ok(r.snapped.iter().map(|s| (s.id.clone(), s.hash.clone(), ids.contains(&s.id))).collect())
+    let r = crate::snap::snap(
+        ws,
+        message.unwrap_or(""),
+        &ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+    )?;
+    Ok(r.snapped
+        .iter()
+        .map(|s| (s.id.clone(), s.hash.clone(), ids.contains(&s.id)))
+        .collect())
 }
 
 /// The components `--resolve [pattern]` would snap (an error when none are during a merge).
@@ -388,14 +585,24 @@ pub fn resolving(ws: &Workspace, pattern: Option<&str>) -> Result<Vec<ComponentI
 }
 
 /// `--abort [pattern]`: files back to the .bitmap version, the entries gone.
-pub fn abort(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&str>) -> Result<Vec<ComponentId>> {
+pub fn abort(
+    ws: &Workspace,
+    remote: &crate::remote::Remote,
+    pattern: Option<&str>,
+) -> Result<Vec<ComponentId>> {
     let repo = Repository::open(&ws.scope_path)?;
     let mut unmerged = Unmerged::load(&repo)?;
     let ids = selected(ws, &unmerged, pattern, "merge-abort")?;
     crate::checkout::checkout(
         ws,
         remote,
-        &crate::checkout::Options { to: crate::checkout::To::Reset, patterns: ids.iter().map(|i| i.to_string()).collect(), all: false, strategy: crate::checkout::Strategy::None, workspace_only: false },
+        &crate::checkout::Options {
+            to: crate::checkout::To::Reset,
+            patterns: ids.iter().map(|i| i.to_string()).collect(),
+            all: false,
+            strategy: crate::checkout::Strategy::None,
+            workspace_only: false,
+        },
     )?;
     for id in &ids {
         unmerged.remove(id);
@@ -404,7 +611,12 @@ pub fn abort(ws: &Workspace, remote: &crate::remote::Remote, pattern: Option<&st
     Ok(ids)
 }
 
-fn selected(ws: &Workspace, unmerged: &Unmerged, pattern: Option<&str>, what: &str) -> Result<Vec<ComponentId>> {
+fn selected(
+    ws: &Workspace,
+    unmerged: &Unmerged,
+    pattern: Option<&str>,
+    what: &str,
+) -> Result<Vec<ComponentId>> {
     let during: Vec<ComponentId> = unmerged.ids();
     match pattern {
         None if during.is_empty() => bail!("all components are resolved already, nothing to do"),
@@ -437,9 +649,18 @@ pub(crate) fn plan_merge(
     current_loaded: Option<&Version>,
 ) -> Result<Plan> {
     let (current_label, other_label) = (current_label.clone(), other_label.clone());
-    let files = |v: &Version| -> BTreeMap<String, String> { v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect() };
+    let files = |v: &Version| -> BTreeMap<String, String> {
+        v.files()
+            .into_iter()
+            .map(|f| (f.relative_path, f.hash))
+            .collect()
+    };
     let (bf, cf, of) = (files(base), files(current), files(other));
-    let read = |h: &str| -> Result<Vec<u8>> { Ok(crate::workspace::files::normalize_eol(repo.load_required(h)?.body)) };
+    let read = |h: &str| -> Result<Vec<u8>> {
+        Ok(crate::workspace::files::normalize_eol(
+            repo.load_required(h)?.body,
+        ))
+    };
     let mut plan = Plan {
         id: id.clone(),
         root_dir: root_dir.to_string(),
@@ -449,7 +670,12 @@ pub(crate) fn plan_merge(
         merged: vec![],
         conflicts: vec![],
         left_markers: false,
-        config: crate::config_merge::ConfigMergeResult { comp_id: id.to_string(), current_label: current_label.clone(), other_label: other_label.clone(), results: vec![] },
+        config: crate::config_merge::ConfigMergeResult {
+            comp_id: id.to_string(),
+            current_label: current_label.clone(),
+            other_label: other_label.clone(),
+            results: vec![],
+        },
     };
     let paths: BTreeSet<&String> = bf.keys().chain(cf.keys()).chain(of.keys()).collect();
     // legacy's 3-way classification (three-way-merge.ts): the workspace equals current (unmodified)
@@ -549,19 +775,35 @@ pub struct ConfigSync {
 /// from) its lane head: main's head and history fetched, the aspects config merged 3-way (the pull request's side
 /// wins a genuine conflict), and an unmerged.json entry recorded with main's head - so the next snap is a merge snap
 /// carrying the merged config. Source files stay git's. Best-effort per component.
-pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec<ConfigSync>> {
+pub fn sync_config_from_main(
+    ws: &Workspace,
+    remote: &crate::remote::Remote,
+) -> Result<Vec<ConfigSync>> {
     config_from_main(ws, remote, true)
 }
 
 /// `sync_config_from_main`, applied (`write`: main's heads and histories fetched, the unmerged.json entries recorded)
 /// or only worked out from what the local scope has (`!write`: nothing fetched, nothing written - what it would sync;
 /// `ci pr`'s import has fetched main's heads by then).
-pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: bool) -> Result<Vec<ConfigSync>> {
+pub fn config_from_main(
+    ws: &Workspace,
+    remote: &crate::remote::Remote,
+    write: bool,
+) -> Result<Vec<ConfigSync>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let Some(lane_id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok(Vec::new()) };
-    let Some(lane) = Lane::load(&repo, &lane_id)? else { return Ok(Vec::new()) };
-    let tracked: Vec<(ComponentId, String)> = lane.components.iter().filter(|(id, _)| bitmap.entries.iter().any(|e| e.id() == **id)).map(|(i, h)| (i.clone(), h.clone())).collect();
+    let Some(lane_id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else {
+        return Ok(Vec::new());
+    };
+    let Some(lane) = Lane::load(&repo, &lane_id)? else {
+        return Ok(Vec::new());
+    };
+    let tracked: Vec<(ComponentId, String)> = lane
+        .components
+        .iter()
+        .filter(|(id, _)| bitmap.entries.iter().any(|e| e.id() == **id))
+        .map(|(i, h)| (i.clone(), h.clone()))
+        .collect();
     if tracked.is_empty() {
         return Ok(Vec::new());
     }
@@ -569,7 +811,9 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
     // main's heads as the remote has them (the lane switch fetched the lane's side only)
     if write {
         if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &ids) {
-            crate::progress::log(&format!("ci pr: fetching main heads for the config sync: {e:#}"));
+            crate::progress::log(&format!(
+                "ci pr: fetching main heads for the config sync: {e:#}"
+            ));
         }
     }
     // main's head Versions, the histories down to the fork points and the common snaps (a fresh runner never fetched
@@ -577,7 +821,11 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
     let pairs: Vec<(ComponentId, String, String)> = tracked
         .iter()
         .filter_map(|(id, lane_head)| {
-            let main_head = ModelComponent::load(&repo, id).ok().flatten()?.head().filter(|h| h != lane_head)?;
+            let main_head = ModelComponent::load(&repo, id)
+                .ok()
+                .flatten()?
+                .head()
+                .filter(|h| h != lane_head)?;
             Some((id.clone(), lane_head.clone(), main_head))
         })
         .collect();
@@ -588,15 +836,27 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
     let mut unmerged = Unmerged::load(&repo)?;
     let mut out = Vec::new();
     for (id, lane_head) in tracked {
-        let skip = |why: String| ConfigSync { id: id.clone(), aspects: Vec::new(), skipped: Some(why) };
-        let Some(main_head) = ModelComponent::load(&repo, &id)?.and_then(|m| m.head()).filter(|h| *h != lane_head) else { continue };
+        let skip = |why: String| ConfigSync {
+            id: id.clone(),
+            aspects: Vec::new(),
+            skipped: Some(why),
+        };
+        let Some(main_head) = ModelComponent::load(&repo, &id)?
+            .and_then(|m| m.head())
+            .filter(|h| *h != lane_head)
+        else {
+            continue;
+        };
         let r = (|| -> Result<Option<Vec<String>>> {
             let graph = VersionGraph::load(&repo, &id)?;
             let d = diverge(&graph, Some(&lane_head), Some(&main_head))?;
             if !d.is_target_ahead() {
                 return Ok(None);
             }
-            let load = |h: &str| -> Result<Version> { Version::load(&repo, h)?.ok_or_else(|| anyhow!("the Version {h} of {id} was not found")) };
+            let load = |h: &str| -> Result<Version> {
+                Version::load(&repo, h)?
+                    .ok_or_else(|| anyhow!("the Version {h} of {id} was not found"))
+            };
             let current = load(&lane_head)?;
             let other = load(&main_head)?;
             // strictly behind main: the lane head is the common ancestor
@@ -627,14 +887,21 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
             let mut e = Map::new();
             e.insert("id".into(), json!({ "name": id.name, "scope": id.scope }));
             e.insert("head".into(), main_head.clone().into());
-            e.insert("laneId".into(), json!({ "scope": id.scope, "name": "main" }));
+            e.insert(
+                "laneId".into(),
+                json!({ "scope": id.scope, "name": "main" }),
+            );
             e.insert("shouldSquash".into(), false.into());
             e.insert("mergedConfig".into(), Value::Object(merged));
             unmerged.add(Value::Object(e))?;
             Ok(Some(aspects))
         })();
         match r {
-            Ok(Some(aspects)) => out.push(ConfigSync { id: id.clone(), aspects, skipped: None }),
+            Ok(Some(aspects)) => out.push(ConfigSync {
+                id: id.clone(),
+                aspects,
+                skipped: None,
+            }),
             Ok(None) => {}
             Err(e) => out.push(skip(format!("{e:#}"))),
         }
@@ -647,19 +914,36 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
 
 /// A file's 3-way merge, like legacy (`git merge-file -L <current> -L "Base File" -L <other> … -p`): the merged
 /// content, or Err with conflict markers labelled `current` / `other`. Without git, the same merge in process.
-pub(crate) fn merge_text(base: &[u8], current: &[u8], other: &[u8], current_label: &str, other_label: &str) -> std::result::Result<Vec<u8>, Vec<u8>> {
+pub(crate) fn merge_text(
+    base: &[u8],
+    current: &[u8],
+    other: &[u8],
+    current_label: &str,
+    other_label: &str,
+) -> std::result::Result<Vec<u8>, Vec<u8>> {
     if let Some(r) = git_merge_file(base, current, other, current_label, other_label) {
         return r;
     }
     let mut m = diffy::MergeOptions::new();
     m.set_conflict_style(diffy::ConflictStyle::Merge);
-    m.merge_bytes(base, current, other).map_err(|conflicted| relabel(&conflicted, current_label, other_label))
+    m.merge_bytes(base, current, other)
+        .map_err(|conflicted| relabel(&conflicted, current_label, other_label))
 }
 
 /// `git merge-file` on temp copies; None when git can't run (the caller merges in process).
-fn git_merge_file(base: &[u8], current: &[u8], other: &[u8], current_label: &str, other_label: &str) -> Option<std::result::Result<Vec<u8>, Vec<u8>>> {
+fn git_merge_file(
+    base: &[u8],
+    current: &[u8],
+    other: &[u8],
+    current_label: &str,
+    other_label: &str,
+) -> Option<std::result::Result<Vec<u8>, Vec<u8>>> {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("bitx-merge-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let dir = std::env::temp_dir().join(format!(
+        "bitx-merge-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).ok()?;
     let write = |name: &str, bytes: &[u8]| -> Option<std::path::PathBuf> {
         let p = dir.join(name);
@@ -667,8 +951,27 @@ fn git_merge_file(base: &[u8], current: &[u8], other: &[u8], current_label: &str
         Some(p)
     };
     let run = || -> Option<std::process::Output> {
-        let (c, b, o) = (write("current", current)?, write("base", base)?, write("other", other)?);
-        std::process::Command::new("git").args(["merge-file", "-L", current_label, "-L", "Base File", "-L", other_label]).arg(&c).arg(&b).arg(&o).arg("-p").output().ok()
+        let (c, b, o) = (
+            write("current", current)?,
+            write("base", base)?,
+            write("other", other)?,
+        );
+        std::process::Command::new("git")
+            .args([
+                "merge-file",
+                "-L",
+                current_label,
+                "-L",
+                "Base File",
+                "-L",
+                other_label,
+            ])
+            .arg(&c)
+            .arg(&b)
+            .arg(&o)
+            .arg("-p")
+            .output()
+            .ok()
     };
     let out = run();
     let _ = std::fs::remove_dir_all(&dir);
@@ -698,4 +1001,3 @@ fn relabel(merged: &[u8], current: &str, other: &str) -> Vec<u8> {
     }
     out
 }
-

@@ -4,9 +4,9 @@
 //! Components on the same env run in one tester process; spec files are the env's tester dev patterns. Python
 //! projects run with pytest from the workspace's .venv (its own test file patterns), all in one process.
 
-use std::collections::BTreeMap;
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,14 +26,27 @@ pub enum Runner {
     /// the env's Vitest: `vitest run --config <config>`, on the source spec files
     Vitest { bin: PathBuf, config: PathBuf },
     /// the env's Jest (Bit's JestTester): the compiled spec files in node_modules/<package>/dist
-    Jest { jest: PathBuf, config: PathBuf, snapshot_resolver: Option<PathBuf> },
+    Jest {
+        jest: PathBuf,
+        config: PathBuf,
+        snapshot_resolver: Option<PathBuf>,
+    },
     /// the env's Mocha (Bit's MochaTester): the source spec files through @babel/register with the env's config
-    Mocha { mocha: PathBuf, register: PathBuf, config: Option<PathBuf>, babel_config: Option<PathBuf> },
+    Mocha {
+        mocha: PathBuf,
+        register: PathBuf,
+        config: Option<PathBuf>,
+        babel_config: Option<PathBuf>,
+    },
     /// a core env's own test runner (pytest, Maven / Gradle test)
     CoreEnv(crate::toolchain::Toolchain),
     /// the env's own tester class (one bitx has no native runner for: a framework's Vitest tester that prepares the
     /// framework per component), run through the env as legacy's TesterService runs it (env_tester_run.cjs)
-    EnvTester { env_id: String, env_version: String, env_main: PathBuf },
+    EnvTester {
+        env_id: String,
+        env_version: String,
+        env_main: PathBuf,
+    },
     /// a tester bitx can't run natively yet
     Unsupported(String),
 }
@@ -74,21 +87,39 @@ pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Gro
 
 /// [`plan`], and every component the arguments select - those without spec files too (legacy's components to test,
 /// what `test --json --summary` counts).
-pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Result<(Vec<Group>, Vec<ComponentId>)> {
+pub fn plan_selected(
+    ws: &Workspace,
+    args: &[String],
+    unmodified: bool,
+) -> Result<(Vec<Group>, Vec<ComponentId>)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ws.root.clone());
-    let (file_args, pattern_args): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| cwd.join(a).is_file());
+    let (file_args, pattern_args): (Vec<&String>, Vec<&String>) =
+        args.iter().partition(|a| cwd.join(a).is_file());
     if !file_args.is_empty() && !pattern_args.is_empty() {
         let non_files: Vec<&str> = pattern_args.iter().map(|a| a.as_str()).collect();
         bail!("unable to mix test-file paths with component patterns. the following are not files: {}", non_files.join(", "));
     }
     let bitmap = ws.bitmap()?;
-    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let root_dirs: Vec<String> = bitmap
+        .entries
+        .iter()
+        .map(|e| e.root_dir().to_string())
+        .collect();
     // spec files given by path: (as given, relative to the workspace root, the rootDir of the component owning it)
     let ws_root = ws.root.canonical().unwrap_or_else(|_| ws.root.clone());
     let mut given: Vec<(&str, String, String)> = Vec::new();
     for a in &file_args {
-        let rel = cwd.join(a).canonical().ok().and_then(|p| p.strip_prefix(&ws_root).ok().map(|r| r.to_string_lossy().replace('\\', "/")));
-        let owner = rel.as_ref().and_then(|rel| root_dirs.iter().filter(|d| *d == "." || rel.starts_with(&format!("{d}/"))).max_by_key(|d| if *d == "." { 0 } else { d.len() }));
+        let rel = cwd.join(a).canonical().ok().and_then(|p| {
+            p.strip_prefix(&ws_root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        });
+        let owner = rel.as_ref().and_then(|rel| {
+            root_dirs
+                .iter()
+                .filter(|d| *d == "." || rel.starts_with(&format!("{d}/")))
+                .max_by_key(|d| if *d == "." { 0 } else { d.len() })
+        });
         match (rel, owner) {
             (Some(rel), Some(owner)) => given.push((a.as_str(), rel, owner.clone())),
             _ => bail!("the file \"{a}\" does not belong to any component in this workspace, unable to test it"),
@@ -96,7 +127,15 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     }
     let files: Vec<String> = given.iter().map(|(_, rel, _)| rel.clone()).collect();
     // component patterns: comma-separated lists too (`"a, b"`), like the other commands
-    let patterns: Vec<String> = pattern_args.iter().flat_map(|a| a.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()).collect();
+    let patterns: Vec<String> = pattern_args
+        .iter()
+        .flat_map(|a| {
+            a.split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let changed = patterns.is_empty() && files.is_empty() && !unmodified;
     let repo = Repository::open(&ws.scope_path).ok();
     let report = crate::status::status(ws)?;
@@ -105,22 +144,43 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     let ctx = crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, config.as_ref());
     let matches = |id: &ComponentId| {
         // with spec files given, every component is a candidate and only those files run
-        patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p)
+        patterns.is_empty()
+            || patterns.iter().any(|p| {
+                crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p
+            })
     };
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut selected: Vec<ComponentId> = Vec::new();
     // by default the new and modified components and their workspace dependents, transitively (legacy's
     // getComponentsByUserInput with includeDependents: a change is tested where it's used too)
     let dependents: std::collections::BTreeSet<ComponentId> = if changed {
-        let seeds: Vec<ComponentId> = report.components.iter().filter(|st| st.is_new || st.is_modified()).map(|st| st.id.clone()).collect();
+        let seeds: Vec<ComponentId> = report
+            .components
+            .iter()
+            .filter(|st| st.is_new || st.is_modified())
+            .map(|st| st.id.clone())
+            .collect();
         // (a component pending import isn't loaded: its dependents only count for `impact`, not here)
-        let pending: std::collections::HashSet<&ComponentId> = report.components.iter().filter(|st| st.import_pending).map(|st| &st.id).collect();
-        crate::impact::workspace_dependents(&report, &seeds).into_keys().filter(|id| !pending.contains(id)).collect()
+        let pending: std::collections::HashSet<&ComponentId> = report
+            .components
+            .iter()
+            .filter(|st| st.import_pending)
+            .map(|st| &st.id)
+            .collect();
+        crate::impact::workspace_dependents(&report, &seeds)
+            .into_keys()
+            .filter(|id| !pending.contains(id))
+            .collect()
     } else {
         Default::default()
     };
-    for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))) {
-        let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
+    for st in report.components.iter().filter(|st| {
+        matches(&st.id)
+            && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))
+    }) {
+        let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else {
+            continue;
+        };
         // (the workspace's components only, as build selects them - legacy's getAllIdsAvailableOnLane: a soft-removed
         // one, or one only on another lane, has nothing here to test)
         if entry.is_soft_removed() || !entry.is_available_on_current_lane() {
@@ -132,12 +192,21 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         }
         let dir = ws.root.join(entry.root_dir());
         let version = repo.as_ref().and_then(|r| {
-            let m = crate::models::ModelComponent::load(r, &st.id).ok().flatten()?;
-            Version::load(r, &m.resolve(entry.version())?).ok().flatten()
+            let m = crate::models::ModelComponent::load(r, &st.id)
+                .ok()
+                .flatten()?;
+            Version::load(r, &m.resolve(entry.version())?)
+                .ok()
+                .flatten()
         });
-        let env = st.issues.env.clone().or_else(|| version.as_ref().and_then(|v| v.env()));
+        let env = st
+            .issues
+            .env
+            .clone()
+            .or_else(|| version.as_ref().and_then(|v| v.env()));
         // a core env that runs its components' tests (pytest, Maven / Gradle test)
-        let core = crate::core_envs::for_dir(&ws.root, &dir).filter(|e| e.test_patterns().is_some());
+        let core =
+            crate::core_envs::for_dir(&ws.root, &dir).filter(|e| e.test_patterns().is_some());
         // spec files: the core env's test files, else the env's tester patterns (as recorded, else what the env
         // records on a snap)
         let mut patterns = match core.and_then(|e| e.test_patterns()) {
@@ -146,9 +215,24 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         };
         if patterns.is_empty() {
             if let (Some(r), Some(e)) = (&repo, &env) {
-                let data = crate::env_aspects::for_new_component(&ws.root, r, &ctx.components, &st.id, e, entry.main_file());
-                if let Some((_, d)) = data.iter().find(|(n, _)| *n == crate::fs_version::DEV_FILES_ASPECT) {
-                    patterns = d["devPatterns"]["teambit.defender/tester"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect();
+                let data = crate::env_aspects::for_new_component(
+                    &ws.root,
+                    r,
+                    &ctx.components,
+                    &st.id,
+                    e,
+                    entry.main_file(),
+                );
+                if let Some((_, d)) = data
+                    .iter()
+                    .find(|(n, _)| *n == crate::fs_version::DEV_FILES_ASPECT)
+                {
+                    patterns = d["devPatterns"]["teambit.defender/tester"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect();
                 }
             }
         }
@@ -157,34 +241,63 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
         }
         let set = crate::fs_version::dev_globset(&patterns);
         let prefix = format!("{}/", entry.root_dir());
-        let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+        let nested: Vec<String> = root_dirs
+            .iter()
+            .filter(|d| d.starts_with(&prefix) && d.len() > prefix.len())
+            .cloned()
+            .collect();
         // (a core env component whose manifest turns its tests off: none of its files run here)
         let tests_off = core.is_some_and(|e| e.tests_off(&dir));
         let all_specs: Vec<String> = component_files(&ignore, entry.root_dir(), &nested)?
             .into_iter()
             .filter(|_| !tests_off)
-            .filter(|f| set.is_match(&f.relative_path) || core.is_some_and(|e| e.is_test_file(&f.relative_path, &f.abs)))
+            .filter(|f| {
+                set.is_match(&f.relative_path)
+                    || core.is_some_and(|e| e.is_test_file(&f.relative_path, &f.abs))
+            })
             .map(|f| f.relative_path)
             .collect();
         // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles)
-        for (arg, rel, _) in given.iter().filter(|(_, _, owner)| owner == entry.root_dir()) {
-            let in_comp = if entry.root_dir() == "." { rel.as_str() } else { &rel[prefix.len()..] };
+        for (arg, rel, _) in given
+            .iter()
+            .filter(|(_, _, owner)| owner == entry.root_dir())
+        {
+            let in_comp = if entry.root_dir() == "." {
+                rel.as_str()
+            } else {
+                &rel[prefix.len()..]
+            };
             if !all_specs.iter().any(|s| s == in_comp) {
                 let suggestion = if all_specs.is_empty() {
                     format!("the component \"{}\" has no test files", st.id)
                 } else {
-                    format!("the test files of \"{}\" are: {}", st.id, all_specs.join(", "))
+                    format!(
+                        "the test files of \"{}\" are: {}",
+                        st.id,
+                        all_specs.join(", ")
+                    )
                 };
                 bail!("the file \"{arg}\" is not a recognized test file. {suggestion}");
             }
         }
-        let specs: Vec<String> = all_specs.into_iter().map(|f| format!("{prefix}{f}")).filter(|f| files.is_empty() || files.contains(f)).collect();
+        let specs: Vec<String> = all_specs
+            .into_iter()
+            .map(|f| format!("{prefix}{f}"))
+            .filter(|f| files.is_empty() || files.contains(f))
+            .collect();
         if specs.is_empty() {
             continue;
         }
-        let comp = TestComponent { id: st.id.clone(), root_dir: entry.root_dir().to_string(), specs };
+        let comp = TestComponent {
+            id: st.id.clone(),
+            root_dir: entry.root_dir().to_string(),
+            specs,
+        };
         // the package's own test script wins
-        let script = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|pj| pj["scripts"]["test"].as_str().map(String::from));
+        let script = std::fs::read(dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|pj| pj["scripts"]["test"].as_str().map(String::from));
         let (key, label, runner) = match script {
             _ if core.is_some() => {
                 let env = core.unwrap();
@@ -192,16 +305,32 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
                     Ok(()) => Runner::CoreEnv(env.toolchain()),
                     Err(why) => Runner::Unsupported(format!("{why:#}")),
                 };
-                (format!("core:{}", env.toolchain().name()), env.test_label(ws), runner)
+                (
+                    format!("core:{}", env.toolchain().name()),
+                    env.test_label(ws),
+                    runner,
+                )
             }
-            Some(s) => (format!("script:{}", st.id), format!("{} · its test script", st.id), Runner::Script(s)),
+            Some(s) => (
+                format!("script:{}", st.id),
+                format!("{} · its test script", st.id),
+                Runner::Script(s),
+            ),
             None => {
                 let env = env.clone().unwrap_or_else(|| "teambit.harmony/node".into());
                 let runner = env_runner(ws, &env);
                 (format!("env:{env}"), env.clone(), runner)
             }
         };
-        groups.entry(key).or_insert_with(|| Group { label, runner, components: Vec::new() }).components.push(comp);
+        groups
+            .entry(key)
+            .or_insert_with(|| Group {
+                label,
+                runner,
+                components: Vec::new(),
+            })
+            .components
+            .push(comp);
     }
     Ok((groups.into_values().collect(), selected))
 }
@@ -223,7 +352,13 @@ pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
         }
         at = d.parent();
     }
-    Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
+    Ok(std::env::join_paths(
+        bins.into_iter().chain(
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )?)
 }
 
 /// A tester's run: streamed to the terminal, or kept for `run_captured`.
@@ -242,7 +377,11 @@ pub(crate) fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatu
 }
 
 /// `run` with the testers' output kept instead of streamed (a build shows it only when a test fails): (passed, output).
-pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<(bool, String)> {
+pub fn run_captured(
+    ws: &Workspace,
+    group: &Group,
+    results: Option<&Path>,
+) -> Result<(bool, String)> {
     CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
     let r = run(ws, group, results);
     let output = CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
@@ -253,12 +392,24 @@ pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Re
 /// per-file results there as JSON (an array of [`FileResult`]): Jest, Vitest, Mocha and an env's own tester (not a
 /// package's script, nor a core env's runner).
 pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool> {
-    crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
+    crate::progress::mark(format!(
+        "test: {} ({} components)",
+        group.label,
+        group.components.len()
+    ));
     // (only the env's testers need Node: a Python-only workspace may not have it)
-    let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed ({BIT} test runs the env's tester with it)"));
+    let node = || {
+        crate::env_host::node_binary().ok_or_else(|| {
+            anyhow!("node isn't installed ({BIT} test runs the env's tester with it)")
+        })
+    };
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
-            let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();
+            let components: Vec<(String, Vec<String>)> = group
+                .components
+                .iter()
+                .map(|c| (c.root_dir.clone(), c.specs.clone()))
+                .collect();
             return crate::core_envs::of(*t).test(ws, &components);
         }
         Runner::Vitest { bin, config } => {
@@ -268,16 +419,39 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             std::fs::create_dir_all(script.parent().unwrap())?;
             std::fs::write(&script, include_str!("vitest_run.mjs"))?;
             // the vitest package: <dir>/<bin>
-            let vitest_dir = bin.ancestors().find(|d| d.join("package.json").is_file()).map(|d| d.to_path_buf()).unwrap_or_else(|| bin.clone());
+            let vitest_dir = bin
+                .ancestors()
+                .find(|d| d.join("package.json").is_file())
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| bin.clone());
             let mut cmd = crate::env_host::node_command(&node()?);
             results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
-            exec(cmd.arg(&script).arg(&vitest_dir).arg(config).arg(&ws.root).args(specs).current_dir(&ws.root))?
+            exec(
+                cmd.arg(&script)
+                    .arg(&vitest_dir)
+                    .arg(config)
+                    .arg(&ws.root)
+                    .args(specs)
+                    .current_dir(&ws.root),
+            )?
         }
-        Runner::Jest { jest, config, snapshot_resolver } => {
+        Runner::Jest {
+            jest,
+            config,
+            snapshot_resolver,
+        } => {
             // the source spec files, like legacy's TesterService (patterns resolved in the component dirs),
             // transformed by the env's Jest config; imports of other components resolve to their packages
-            let specs: Vec<String> = group.components.iter().flat_map(|c| c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string())).collect();
+            let specs: Vec<String> = group
+                .components
+                .iter()
+                .flat_map(|c| {
+                    c.specs
+                        .iter()
+                        .map(|s| ws.root.join(s).to_string_lossy().to_string())
+                })
+                .collect();
             let script = crate::platform::bitx_dir().join("jest-run.cjs");
             std::fs::create_dir_all(script.parent().unwrap())?;
             std::fs::write(&script, include_str!("jest_run.js"))?;
@@ -299,14 +473,29 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
                 }
             }
             // Bit's local snapshot resolver (the jest tester assigns it): x.spec.ts → __snapshots__/x.spec.js.snap
-            let resolver = snapshot_resolver.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let resolver = snapshot_resolver
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
             let mut cmd = crate::env_host::node_command(&node()?);
-            cmd.arg(&script).arg(jest).arg(config).arg(&ws.root).arg(resolver).args(specs).env("BITX_JEST_SOURCE_ROOTS", source_roots.join("\n")).current_dir(&ws.root);
+            cmd.arg(&script)
+                .arg(jest)
+                .arg(config)
+                .arg(&ws.root)
+                .arg(resolver)
+                .args(specs)
+                .env("BITX_JEST_SOURCE_ROOTS", source_roots.join("\n"))
+                .current_dir(&ws.root);
             results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(&mut cmd)?
         }
-        Runner::Mocha { mocha, register, config, babel_config } => {
+        Runner::Mocha {
+            mocha,
+            register,
+            config,
+            babel_config,
+        } => {
             let script = crate::platform::bitx_dir().join("mocha-run.cjs");
             std::fs::create_dir_all(script.parent().unwrap())?;
             std::fs::write(&script, include_str!("mocha_run.js"))?;
@@ -315,20 +504,23 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
                 .iter()
                 .map(|c| serde_json::json!({ "id": c.id.to_string(), "componentDir": ws.root.join(&c.root_dir).to_string_lossy(), "specs": c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string()).collect::<Vec<_>>() }))
                 .collect();
-            let opt = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let opt = |p: &Option<PathBuf>| {
+                p.as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
             let mut cmd = crate::env_host::node_command(&node()?);
             results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(
-                cmd
-                .arg(&script)
-                .arg(mocha)
-                .arg(register)
-                .arg(opt(config))
-                .arg(opt(babel_config))
-                .arg(&ws.root)
-                .env("BITX_MOCHA_COMPONENTS", serde_json::to_string(&components)?)
-                .current_dir(&ws.root),
+                cmd.arg(&script)
+                    .arg(mocha)
+                    .arg(register)
+                    .arg(opt(config))
+                    .arg(opt(babel_config))
+                    .arg(&ws.root)
+                    .env("BITX_MOCHA_COMPONENTS", serde_json::to_string(&components)?)
+                    .current_dir(&ws.root),
             )?
         }
         Runner::Script(script) => {
@@ -336,9 +528,17 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             let dir = ws.root.join(&c.root_dir);
             let mut cmd = crate::platform::shell(script);
             // no terminal input: a tester that watches when it has one (vitest) runs once and exits
-            exec(cmd.current_dir(&dir).env("PATH", script_path(&ws.root, &dir)?).stdin(std::process::Stdio::null()))?
+            exec(
+                cmd.current_dir(&dir)
+                    .env("PATH", script_path(&ws.root, &dir)?)
+                    .stdin(std::process::Stdio::null()),
+            )?
         }
-        Runner::EnvTester { env_id, env_version, env_main } => {
+        Runner::EnvTester {
+            env_id,
+            env_version,
+            env_main,
+        } => {
             let script = crate::platform::bitx_dir().join("env-tester-run.cjs");
             std::fs::create_dir_all(script.parent().unwrap())?;
             std::fs::write(&script, include_str!("env_tester_run.cjs"))?;
@@ -361,7 +561,11 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             }
             results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
-            exec(cmd.arg(&script).env("BITX_ENV_TESTER", job.to_string()).current_dir(&ws.root))?
+            exec(
+                cmd.arg(&script)
+                    .env("BITX_ENV_TESTER", job.to_string())
+                    .current_dir(&ws.root),
+            )?
         }
         Runner::Unsupported(_) => return Ok(true),
     };
@@ -383,23 +587,36 @@ fn results_env(results: Option<&Path>, cmd: &mut Command) {
 /// The tester's env for `test --json` (see [`run_legacy_json`]): the file to write legacy's Tests to, and the
 /// components with their spec files (absolute).
 fn legacy_json_env(ws: &Workspace, group: &Group, cmd: &mut Command) -> Result<()> {
-    let Some(file) = LEGACY_JSON.with(|f| f.borrow().clone()) else { return Ok(()) };
+    let Some(file) = LEGACY_JSON.with(|f| f.borrow().clone()) else {
+        return Ok(());
+    };
     let components: Vec<Value> =
         group.components.iter().map(|c| serde_json::json!({ "id": c.id.to_string(), "componentDir": ws.root.join(&c.root_dir).to_string_lossy(), "specs": c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string()).collect::<Vec<_>>() })).collect();
-    cmd.env("BITX_TEST_LEGACY_JSON", file).env("BITX_TEST_COMPONENTS", serde_json::to_string(&components)?);
+    cmd.env("BITX_TEST_LEGACY_JSON", file)
+        .env("BITX_TEST_COMPONENTS", serde_json::to_string(&components)?);
     Ok(())
 }
 
 /// `run` for `bitx test --json`: the tester's output kept (legacy silences it), and its results as legacy's Tests
 /// (`{ components: [{ componentId, results: { testFiles, success, start, … }, errors }] }`) when the tester reports
 /// them (Jest, Mocha, an env's own tester; else None): (passed, Tests, output).
-pub fn run_legacy_json(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<(bool, Option<Value>, String)> {
-    let file = std::env::temp_dir().join(format!("bitx-test-legacy-{}-{}.json", std::process::id(), group.label.replace(['/', '@', ':', ' '], "_")));
+pub fn run_legacy_json(
+    ws: &Workspace,
+    group: &Group,
+    results: Option<&Path>,
+) -> Result<(bool, Option<Value>, String)> {
+    let file = std::env::temp_dir().join(format!(
+        "bitx-test-legacy-{}-{}.json",
+        std::process::id(),
+        group.label.replace(['/', '@', ':', ' '], "_")
+    ));
     let _ = std::fs::remove_file(&file);
     LEGACY_JSON.with(|f| *f.borrow_mut() = Some(file.clone()));
     let r = run_captured(ws, group, results);
     LEGACY_JSON.with(|f| *f.borrow_mut() = None);
-    let tests = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let tests = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let _ = std::fs::remove_file(&file);
     let (ok, output) = r?;
     Ok((ok, tests, output))
@@ -434,21 +651,61 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
         // compared resolved: the tester may report a symlinked root's real path (/var → /private/var)
         let real = |p: &Path| p.canonical().unwrap_or_else(|_| p.to_path_buf());
         let specs: Vec<PathBuf> = c.specs.iter().map(|s| real(&ws_root.join(s))).collect();
-        let files: Vec<&FileResult> = results.iter().filter(|r| specs.contains(&real(Path::new(&r.path)))).collect();
+        let files: Vec<&FileResult> = results
+            .iter()
+            .filter(|r| specs.contains(&real(Path::new(&r.path))))
+            .collect();
         // (classname, name, error, failure, skipped, seconds)
-        let mut cases: Vec<(String, String, Option<String>, Option<String>, bool, Option<f64>)> = Vec::new();
+        let mut cases: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<f64>,
+        )> = Vec::new();
         for f in &files {
-            let file = Path::new(&f.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let file = Path::new(&f.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             if let Some(e) = &f.error {
-                cases.push((file.clone(), file.clone(), Some(e.clone()), None, false, None));
+                cases.push((
+                    file.clone(),
+                    file.clone(),
+                    Some(e.clone()),
+                    None,
+                    false,
+                    None,
+                ));
             }
             for t in &f.tests {
                 let skipped = t.status == "skipped" || t.status == "pending";
-                cases.push((file.clone(), t.name.clone(), None, t.failure.clone(), skipped, (t.duration > 0.0).then(|| t.duration / 1000.0)));
+                cases.push((
+                    file.clone(),
+                    t.name.clone(),
+                    None,
+                    t.failure.clone(),
+                    skipped,
+                    (t.duration > 0.0).then(|| t.duration / 1000.0),
+                ));
             }
         }
-        let count = |f: &dyn Fn(&(String, String, Option<String>, Option<String>, bool, Option<f64>)) -> bool| cases.iter().filter(|c| f(c)).count();
-        let timestamp = files.iter().find_map(|f| f.start.clone()).map(|t| format!(" timestamp=\"{}\"", xml_attr(&t))).unwrap_or_default();
+        let count = |f: &dyn Fn(
+            &(
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                bool,
+                Option<f64>,
+            ),
+        ) -> bool| cases.iter().filter(|c| f(c)).count();
+        let timestamp = files
+            .iter()
+            .find_map(|f| f.start.clone())
+            .map(|t| format!(" timestamp=\"{}\"", xml_attr(&t)))
+            .unwrap_or_default();
         xml.push_str(&format!(
             "  <testsuite name=\"{}\"{timestamp} tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\"",
             xml_attr(&c.id.to_string()),
@@ -466,7 +723,10 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
             let time = time.map(|t| format!(" time=\"{t}\"")).unwrap_or_default();
             let mut children = Vec::new();
             if let Some(f) = failure {
-                children.push(format!("<failure message=\"{}\"/>", xml_attr(&strip_ansi(f))));
+                children.push(format!(
+                    "<failure message=\"{}\"/>",
+                    xml_attr(&strip_ansi(f))
+                ));
             }
             if let Some(e) = error {
                 children.push(format!("<error message=\"{}\"/>", xml_attr(&strip_ansi(e))));
@@ -474,11 +734,21 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
             if *skipped {
                 children.push("<skipped/>".to_string());
             }
-            let open = format!("    <testcase classname=\"{}\" name=\"{}\"{time}", xml_attr(classname), xml_attr(name));
+            let open = format!(
+                "    <testcase classname=\"{}\" name=\"{}\"{time}",
+                xml_attr(classname),
+                xml_attr(name)
+            );
             if children.is_empty() {
                 xml.push_str(&format!("{open}/>\n"));
             } else {
-                xml.push_str(&format!("{open}>\n{}    </testcase>\n", children.iter().map(|c| format!("      {c}\n")).collect::<String>()));
+                xml.push_str(&format!(
+                    "{open}>\n{}    </testcase>\n",
+                    children
+                        .iter()
+                        .map(|c| format!("      {c}\n"))
+                        .collect::<String>()
+                ));
             }
         }
         xml.push_str("  </testsuite>\n");
@@ -489,7 +759,12 @@ pub fn junit_xml(groups: &[Group], results: &[FileResult], ws_root: &Path) -> St
 
 /// An XML attribute value, escaped as xmlbuilder escapes it.
 fn xml_attr(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\t', "&#x9;").replace('\n', "&#xA;").replace('\r', "&#xD;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;")
+        .replace('\t', "&#x9;")
+        .replace('\n', "&#xA;")
+        .replace('\r', "&#xD;")
 }
 
 /// Text without terminal colour codes (`ESC[…m`).
@@ -518,7 +793,14 @@ fn tester_patterns(version: Option<&Version>) -> Vec<String> {
         .into_iter()
         .flatten()
         .find(|e| crate::models::ext_id(e).as_deref() == Some(crate::fs_version::DEV_FILES_ASPECT))
-        .map(|e| e["data"]["devPatterns"]["teambit.defender/tester"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())
+        .map(|e| {
+            e["data"]["devPatterns"]["teambit.defender/tester"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -532,7 +814,9 @@ fn env_runner(ws: &Workspace, env: &str) -> Runner {
     let (id, ver) = ComponentId::parse_scoped(env);
     let pkg = crate::deps::detect::component_package_name(&id);
     let nm = ws.root.join("node_modules");
-    let Some(dir) = crate::compile::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or("")).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")) else {
+    let Some(dir) = crate::compile::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or(""))
+        .or_else(|| crate::compile::find_package_version(&nm, &pkg, ""))
+    else {
         return Runner::Unsupported(format!("not installed (run {BIT} install)"));
     };
     if let Some(runner) = tester_of(&dir, 0) {
@@ -542,8 +826,14 @@ fn env_runner(ws: &Workspace, env: &str) -> Runner {
             if let Some((core, config)) = aspect_env_tester(&dir) {
                 return core_runner(ws, core, config);
             }
-            let Some(env_main) = env_main_file(&dir) else { return Runner::Unsupported("no env file to run its tester from".into()) };
-            return Runner::EnvTester { env_id: id.to_string(), env_version: ver.unwrap_or_default(), env_main };
+            let Some(env_main) = env_main_file(&dir) else {
+                return Runner::Unsupported("no env file to run its tester from".into());
+            };
+            return Runner::EnvTester {
+                env_id: id.to_string(),
+                env_version: ver.unwrap_or_default(),
+                env_main,
+            };
         }
         return runner;
     }
@@ -565,7 +855,9 @@ fn core_runner(ws: &Workspace, core: &str, config: Option<PathBuf>) -> Runner {
     } else {
         match crate::ui::runtime::bit_core() {
             Ok(nm) => nm.join("@teambit").join("react"),
-            Err(e) => return Runner::Unsupported(format!("its Jest tester needs Bit's runtime: {e:#}")),
+            Err(e) => {
+                return Runner::Unsupported(format!("its Jest tester needs Bit's runtime: {e:#}"))
+            }
         }
     };
     // @teambit/node beside the @teambit/react in use (the workspace's, else the runtime's), before following its link
@@ -573,18 +865,45 @@ fn core_runner(ws: &Workspace, core: &str, config: Option<PathBuf>) -> Runner {
     let node = react.parent().map(|p| p.join("node"));
     let node_config = || {
         let node = node.as_ref()?;
-        ["dist/jest/jest.config.js", "jest/jest.config.js"].iter().map(|p| node.join(p)).find(|p| p.is_file())
+        ["dist/jest/jest.config.js", "jest/jest.config.js"]
+            .iter()
+            .map(|p| node.join(p))
+            .find(|p| p.is_file())
     };
     let react = react.canonical().unwrap_or(react);
-    let react_config = || ["jest/jest.cjs.config.js", "dist/jest/jest.cjs.config.js"].iter().map(|p| react.join(p)).find(|p| p.is_file());
-    let config = config.or_else(|| if core == "teambit.harmony/node" { node_config() } else { None }).or_else(react_config);
+    let react_config = || {
+        ["jest/jest.cjs.config.js", "dist/jest/jest.cjs.config.js"]
+            .iter()
+            .map(|p| react.join(p))
+            .find(|p| p.is_file())
+    };
+    let config = config
+        .or_else(|| {
+            if core == "teambit.harmony/node" {
+                node_config()
+            } else {
+                None
+            }
+        })
+        .or_else(react_config);
     let jest = resolve_package(&react, "jest");
     let snapshot_resolver = resolve_package(&react, "@teambit/defender.jest-tester")
-        .map(|t| t.join("dist").join("config").join("custom-resolver").join("snapshotResolverLocal.js"))
+        .map(|t| {
+            t.join("dist")
+                .join("config")
+                .join("custom-resolver")
+                .join("snapshotResolverLocal.js")
+        })
         .filter(|p| p.exists());
     match (config, jest) {
-        (Some(config), Some(jest)) => Runner::Jest { jest, config, snapshot_resolver },
-        _ => Runner::Unsupported(format!("its Jest tester needs Bit's runtime installed (run {BIT} install)")),
+        (Some(config), Some(jest)) => Runner::Jest {
+            jest,
+            config,
+            snapshot_resolver,
+        },
+        _ => Runner::Unsupported(format!(
+            "its Jest tester needs Bit's runtime installed (run {BIT} install)"
+        )),
     }
 }
 
@@ -599,12 +918,30 @@ fn aspect_env_tester(dir: &Path) -> Option<(&'static str, Option<PathBuf>)> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().is_some_and(|n| n.to_str().is_some_and(|n| n.ends_with(".main.runtime.js") || n.ends_with(".extension.js"))))
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                n.to_str().is_some_and(|n| {
+                    n.ends_with(".main.runtime.js") || n.ends_with(".extension.js")
+                })
+            })
+        })
         .collect();
     files.sort();
     // (commented-out code isn't the env's: a template's `// react.overrideJestConfig(...)` left as a hint)
-    let (file, src) = files.into_iter().filter_map(|p| std::fs::read_to_string(&p).ok().map(|s| (p, without_comments(&s)))).find(|(_, s)| s.contains("registerEnv("))?;
-    let requires = |pkg: &str| src.contains(&format!("require(\"{pkg}\")")) || src.contains(&format!("require('{pkg}')")) || src.contains(&format!("from '{pkg}'")) || src.contains(&format!("from \"{pkg}\""));
+    let (file, src) = files
+        .into_iter()
+        .filter_map(|p| {
+            std::fs::read_to_string(&p)
+                .ok()
+                .map(|s| (p, without_comments(&s)))
+        })
+        .find(|(_, s)| s.contains("registerEnv("))?;
+    let requires = |pkg: &str| {
+        src.contains(&format!("require(\"{pkg}\")"))
+            || src.contains(&format!("require('{pkg}')"))
+            || src.contains(&format!("from '{pkg}'"))
+            || src.contains(&format!("from \"{pkg}\""))
+    };
     // the core env it's built on: named by its env property when it merges one, else by the core aspect it depends on
     // (the node env before react: the node env is built on react's)
     let core = if src.contains(".nodeEnv") {
@@ -673,13 +1010,18 @@ fn without_comments(src: &str) -> String {
 /// `overrideJestConfig(require.resolve('./jest.config'))` — or of a variable set to one — in an aspect-based env.
 fn override_jest_config(src: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
     let i = src.find("overrideJestConfig(")?;
-    let arg = src[i + "overrideJestConfig(".len()..].split(')').next()?.trim();
+    let arg = src[i + "overrideJestConfig(".len()..]
+        .split(')')
+        .next()?
+        .trim();
     let line = if arg.contains("resolve(") {
         format!("{arg})")
     } else {
         // a variable (`const jestConfig = require.resolve('…')`)
         let name = arg.rsplit('.').next()?;
-        src.lines().find(|l| l.contains(&format!("{name} = ")) && l.contains("resolve("))?.to_string()
+        src.lines()
+            .find(|l| l.contains(&format!("{name} = ")) && l.contains("resolve("))?
+            .to_string()
     };
     let q = line.find("resolve(")?;
     let lit = line[q + 8..].trim_start();
@@ -687,7 +1029,9 @@ fn override_jest_config(src: &str, file: &Path, dir: &Path) -> Option<PathBuf> {
     let rel = &lit[1..1 + lit[1..].find(quote)?];
     [file.parent()?.join(rel), dir.join(rel)]
         .into_iter()
-        .flat_map(|base| ["", ".js", ".cjs"].map(|ext| PathBuf::from(format!("{}{ext}", base.display()))))
+        .flat_map(|base| {
+            ["", ".js", ".cjs"].map(|ext| PathBuf::from(format!("{}{ext}", base.display())))
+        })
         .find(|p| p.is_file())
 }
 
@@ -700,26 +1044,48 @@ fn tester_of(dir: &Path, depth: usize) -> Option<Runner> {
     // the tester exactly (`VitestTester.from(…)`), not a framework's own tester class named after it
     // (`NuxtjsVitestTester`), which bitx's runner for the standard one would misconfigure
     let names = |body: &str, class: &str| {
-        body.match_indices(class).any(|(i, _)| !body[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') && !body[i + class.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        body.match_indices(class).any(|(i, _)| {
+            !body[..i]
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                && !body[i + class.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
     };
     match method_body(&src, "tester()") {
         Some(body) if names(&body, "VitestTester") => {
             let config = config_path(&body, &src, &main, dir, "vitestConfigPath")?;
             let vitest = resolve_package(dir, "vitest")?;
-            let pj: Value = serde_json::from_slice(&std::fs::read(vitest.join("package.json")).ok()?).ok()?;
-            let bin = pj["bin"].as_str().or_else(|| pj["bin"]["vitest"].as_str())?;
-            Some(Runner::Vitest { bin: vitest.join(bin), config })
+            let pj: Value =
+                serde_json::from_slice(&std::fs::read(vitest.join("package.json")).ok()?).ok()?;
+            let bin = pj["bin"]
+                .as_str()
+                .or_else(|| pj["bin"]["vitest"].as_str())?;
+            Some(Runner::Vitest {
+                bin: vitest.join(bin),
+                config,
+            })
         }
         Some(body) if names(&body, "JestTester") => {
             let config = config_path(&body, &src, &main, dir, "jestConfigPath")?;
             let tester = resolve_package(dir, "@teambit/defender.jest-tester");
             // the env's own jest, else the tester package's dependency (an isolated install doesn't hoist it to the
             // env), as MochaTester's mocha
-            let jest = resolve_package(dir, "jest").or_else(|| resolve_package(tester.as_ref()?, "jest"))?;
+            let jest = resolve_package(dir, "jest")
+                .or_else(|| resolve_package(tester.as_ref()?, "jest"))?;
             let snapshot_resolver = tester
-                .map(|t| t.join("dist").join("config").join("custom-resolver").join("snapshotResolverLocal.js"))
+                .map(|t| {
+                    t.join("dist")
+                        .join("config")
+                        .join("custom-resolver")
+                        .join("snapshotResolverLocal.js")
+                })
                 .filter(|p| p.exists());
-            Some(Runner::Jest { jest, config, snapshot_resolver })
+            Some(Runner::Jest {
+                jest,
+                config,
+                snapshot_resolver,
+            })
         }
         Some(body) if names(&body, "MochaTester") => {
             // mocha and @babel/register: the tester package's own dependencies
@@ -731,7 +1097,11 @@ fn tester_of(dir: &Path, depth: usize) -> Option<Runner> {
                 babel_config: config_path(&body, &src, &main, dir, "babelConfig"),
             })
         }
-        Some(_) => Some(Runner::EnvTester { env_id: String::new(), env_version: String::new(), env_main: main }),
+        Some(_) => Some(Runner::EnvTester {
+            env_id: String::new(),
+            env_version: String::new(),
+            env_main: main,
+        }),
         // not defined here: the env it extends
         None => {
             let parent = parent_env_package(&src)?;
@@ -753,20 +1123,37 @@ fn config_path(body: &str, src: &str, main: &Path, dir: &Path, prop: &str) -> Op
         .find("config:")
         .and_then(|i| {
             let line = body[i..].lines().next()?;
-            if line.contains("resolve(") { resolved_literal(line) } else { None }
+            if line.contains("resolve(") {
+                resolved_literal(line)
+            } else {
+                None
+            }
         })
         .or_else(|| {
             // `prop = …resolve('…')`, Babel's `_defineProperty(this, "prop", …resolve('…'))`, or `prop: …resolve('…')`
             // in the tester's options
-            [format!("{prop} = "), format!("\"{prop}\", "), format!("{prop}: ")]
-                .iter()
-                .filter_map(|k| src.find(k.as_str()))
-                .find_map(|i| src[i..].lines().next().filter(|l| l.contains("resolve(")).and_then(resolved_literal))
+            [
+                format!("{prop} = "),
+                format!("\"{prop}\", "),
+                format!("{prop}: "),
+            ]
+            .iter()
+            .filter_map(|k| src.find(k.as_str()))
+            .find_map(|i| {
+                src[i..]
+                    .lines()
+                    .next()
+                    .filter(|l| l.contains("resolve("))
+                    .and_then(resolved_literal)
+            })
         })?;
     // like require.resolve: the path as is, else with Node's extensions
     [main.parent()?.join(&rel), dir.join(&rel)]
         .into_iter()
-        .flat_map(|base| ["", ".js", ".cjs", ".mjs", "/index.js"].map(|ext| PathBuf::from(format!("{}{ext}", base.display()))))
+        .flat_map(|base| {
+            ["", ".js", ".cjs", ".mjs", "/index.js"]
+                .map(|ext| PathBuf::from(format!("{}{ext}", base.display())))
+        })
         .find(|p| p.is_file())
 }
 
@@ -776,17 +1163,33 @@ mod tests {
 
     #[test]
     fn cant_run_is_worded_per_label() {
-        let g = |label: &str| Group { label: label.into(), runner: Runner::Unsupported(String::new()), components: Vec::new() };
-        assert_eq!(g("acme.envs/node@1.0.0").cant_run("no tester bitx can run"), "the env acme.envs/node@1.0.0's tester can't run here: no tester bitx can run");
-        assert_eq!(g("pytest").cant_run("no .venv"), "pytest can't run here: no .venv");
-        assert_eq!(g("acme.ui/button · its test script").cant_run("x"), "acme.ui/button · its test script can't run here: x");
+        let g = |label: &str| Group {
+            label: label.into(),
+            runner: Runner::Unsupported(String::new()),
+            components: Vec::new(),
+        };
+        assert_eq!(
+            g("acme.envs/node@1.0.0").cant_run("no tester bitx can run"),
+            "the env acme.envs/node@1.0.0's tester can't run here: no tester bitx can run"
+        );
+        assert_eq!(
+            g("pytest").cant_run("no .venv"),
+            "pytest can't run here: no .venv"
+        );
+        assert_eq!(
+            g("acme.ui/button · its test script").cant_run("x"),
+            "acme.ui/button · its test script can't run here: x"
+        );
     }
     #[test]
     fn commented_out_code_is_not_read() {
         let src = "// react.overrideJestConfig(require.resolve('./jest/jest.config')),\nconst u = 'http://x'; /* block\n overrideJestConfig( */ env.registerEnv(a);\n";
         let s = super::without_comments(src);
         assert!(!s.contains("overrideJestConfig"), "{s}");
-        assert!(s.contains("'http://x'") && s.contains("registerEnv(a)"), "{s}");
+        assert!(
+            s.contains("'http://x'") && s.contains("registerEnv(a)"),
+            "{s}"
+        );
         assert_eq!(s.lines().count(), src.lines().count());
     }
 }

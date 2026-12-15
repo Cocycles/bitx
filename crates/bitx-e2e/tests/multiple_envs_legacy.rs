@@ -25,7 +25,6 @@ const ASPECT: &str = "teambit.harmony/aspect";
 
 // ---------------------------------------------------------------- helpers
 
-
 /// workspace.jsonc without its comments.
 fn strip_jsonc(s: &str) -> String {
     let (mut out, mut chars) = (String::new(), s.chars().peekable());
@@ -85,7 +84,10 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, repla
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][ext] = config;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.getComponentEnv(id)`: the `env` fragment of `show --json`.
@@ -106,7 +108,12 @@ fn issue_types(h: &Helper) -> Vec<String> {
         .into_iter()
         .flatten()
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
-        .filter_map(|i| i["type"].as_str().map(String::from).or_else(|| i.as_str().map(String::from)))
+        .filter_map(|i| {
+            i["type"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| i.as_str().map(String::from))
+        })
         .collect()
 }
 
@@ -127,21 +134,36 @@ fn populate(h: &Helper, n: usize, rewire: bool) {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
 }
 
 /// `createBitEnvPluginEnv`: an env defined solely by a `*.bit-env.*` plugin file (no env-of-env configured).
 fn create_bit_env_plugin_env(h: &Helper) {
-    h.write("my-env/my-env.bit-env.ts", "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n");
-    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';");
+    h.write(
+        "my-env/my-env.bit-env.ts",
+        "export class MyEnv {\n  name = 'my-env';\n}\nexport default new MyEnv();\n",
+    );
+    h.write(
+        "my-env/index.ts",
+        "export { MyEnv } from './my-env.bit-env';",
+    );
     h.bit("add my-env");
     h.bit("compile");
 }
 
 /// `env.setEmptyEnv()`.
 fn set_empty_env(h: &Helper) {
-    h.write("empty-env/empty-env.bit-env.ts", "export class EmptyEnv {}\nexport default new EmptyEnv();\n");
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/empty-env.bit-env.ts",
+        "export class EmptyEnv {}\nexport default new EmptyEnv();\n",
+    );
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     h.bit("add empty-env");
     h.bit("envs set empty-env teambit.envs/env");
 }
@@ -185,8 +207,12 @@ fn env_policy() -> Value {
 /// in `folder`, an env (`teambit.envs/env`), `@teambit/react.react-env` pinned at 1.3.5 (the registry's stand-in).
 fn set_custom_new_env(h: &Helper, folder: &str, run_install: bool) {
     let mut v = workspace_jsonc(h);
-    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]["@teambit/react.react-env"] = json!("1.3.5");
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    v["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"]
+        ["@teambit/react.react-env"] = json!("1.3.5");
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     for (f, c) in REACT_BASED_ENV {
         h.write(&format!("{folder}/{f}"), c);
     }
@@ -195,7 +221,10 @@ fn set_custom_new_env(h: &Helper, folder: &str, run_install: bool) {
         "policy": env_policy(),
         "patterns": { "compositions": ["**/*.composition.*", "**/*.preview.*"], "docs": ["**/*.docs.*"], "tests": ["**/*.spec.*", "**/*.test.*"] }
     });
-    h.write(&format!("{folder}/env.jsonc"), &serde_json::to_string_pretty(&env_jsonc).unwrap());
+    h.write(
+        &format!("{folder}/env.jsonc"),
+        &serde_json::to_string_pretty(&env_jsonc).unwrap(),
+    );
     add_ext_to_variant(h, folder, "teambit.envs/env", json!({}), false);
     h.bit(&format!("envs set {folder} teambit.envs/env"));
     h.bit("link");
@@ -213,10 +242,19 @@ fn model_only_env_switched() -> (Helper, Helper, String) {
     let reg = h.npm_registry_over_npm(&["@ci"]);
     reg.publish_standins(&h);
     let registry = format!("{}/", reg.url);
-    add_ext_to_variant(&h, "*", "teambit.pkg/pkg", json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }), false);
+    add_ext_to_variant(
+        &h,
+        "*",
+        "teambit.pkg/pkg",
+        json!({ "packageJson": { "publishConfig": { "scope": "@ci", "registry": registry } } }),
+        false,
+    );
     set_custom_new_env(&h, "react-based-env", false);
     set_custom_new_env(&h, "react-based-env2", true);
-    let (env1, env2) = (format!("{CI}/react-based-env"), format!("{CI}/react-based-env2"));
+    let (env1, env2) = (
+        format!("{CI}/react-based-env"),
+        format!("{CI}/react-based-env2"),
+    );
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
     h.bit("add comp1");
     h.bit(&format!("aspect set comp1 {env1}"));
@@ -236,7 +274,11 @@ fn model_only_env_switched() -> (Helper, Helper, String) {
 #[test]
 fn model_only_env_switched_no_multiple_envs() {
     let (_h, w, _) = model_only_env_switched();
-    assert!(!issue_types(&w).contains(&"MultipleEnvs".to_string()), "{}", w.status());
+    assert!(
+        !issue_types(&w).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        w.status()
+    );
 }
 
 /// … › the env should be the newly set one.
@@ -267,7 +309,11 @@ fn variants_and_bitmap() -> Helper {
 #[test]
 fn variants_and_bitmap_no_multiple_envs() {
     let h = variants_and_bitmap();
-    assert!(!issue_types(&h).contains(&"MultipleEnvs".to_string()), "{}", h.status());
+    assert!(
+        !issue_types(&h).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 /// … › expect the env to be the one that was set in the .bitmap file.
@@ -293,7 +339,11 @@ fn two_variants() -> Helper {
 #[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env; then no MultipleEnvs issue"]
 fn two_variants_show_multiple_envs() {
     let h = two_variants();
-    assert!(issue_types(&h).contains(&"MultipleEnvs".to_string()), "{}", h.status());
+    assert!(
+        issue_types(&h).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        h.status()
+    );
 }
 
 /// … › bit env set should fix the issue.
@@ -301,5 +351,9 @@ fn two_variants_show_multiple_envs() {
 fn two_variants_env_set_fixes_it() {
     let h = two_variants();
     h.bit(&format!("envs set comp1 {ASPECT}"));
-    assert!(!issue_types(&h).contains(&"MultipleEnvs".to_string()), "{}", h.status());
+    assert!(
+        !issue_types(&h).contains(&"MultipleEnvs".to_string()),
+        "{}",
+        h.status()
+    );
 }

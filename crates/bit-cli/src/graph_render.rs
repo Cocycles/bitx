@@ -3,8 +3,8 @@
 //! (Mermaid, which GitHub renders in Markdown; Graphviz's DOT). Pure functions of a [`Model`]: graph_view.rs builds
 //! it from the workspace.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bit_core::program::BIT;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::pretty::{vlen, Style};
@@ -59,8 +59,12 @@ impl Model {
         let (mut down, mut up): (Adjacency, Adjacency) = Default::default();
         for (s, t, k) in &self.edges {
             if self.nodes.contains_key(s) && self.nodes.contains_key(t) && s != t {
-                down.entry(s.as_str()).or_default().push((t.as_str(), k.as_str()));
-                up.entry(t.as_str()).or_default().push((s.as_str(), k.as_str()));
+                down.entry(s.as_str())
+                    .or_default()
+                    .push((t.as_str(), k.as_str()));
+                up.entry(t.as_str())
+                    .or_default()
+                    .push((s.as_str(), k.as_str()));
             }
         }
         for list in down.values_mut().chain(up.values_mut()) {
@@ -75,9 +79,18 @@ impl Model {
     }
 
     /// `from` and every node it reaches in `dir`, at most `depth` edges away.
-    pub fn reach(&self, from: &BTreeSet<String>, dir: Direction, depth: Option<usize>) -> BTreeSet<String> {
+    pub fn reach(
+        &self,
+        from: &BTreeSet<String>,
+        dir: Direction,
+        depth: Option<usize>,
+    ) -> BTreeSet<String> {
         let (down, up) = self.adjacency();
-        let mut out: BTreeSet<String> = from.iter().filter(|k| self.nodes.contains_key(*k)).cloned().collect();
+        let mut out: BTreeSet<String> = from
+            .iter()
+            .filter(|k| self.nodes.contains_key(*k))
+            .cloned()
+            .collect();
         for (go, adj) in [(dir.down(), &down), (dir.up(), &up)] {
             if !go {
                 continue;
@@ -105,7 +118,8 @@ impl Model {
     /// Only the `keep` nodes, and the edges between them.
     pub fn retain(&mut self, keep: &BTreeSet<String>) {
         self.nodes.retain(|k, _| keep.contains(k));
-        self.edges.retain(|(s, t, _)| keep.contains(s) && keep.contains(t));
+        self.edges
+            .retain(|(s, t, _)| keep.contains(s) && keep.contains(t));
     }
 
     /// The cycles (strongly connected components of more than one node), as `--cycles` draws them.
@@ -117,7 +131,11 @@ impl Model {
     /// Each node's layer: 0 for what nothing uses, else one more than its deepest user's - the order the layered
     /// view lists units in (a unit above what it uses). A cycle's members share a layer.
     pub fn layers(&self) -> HashMap<String, usize> {
-        let mut rep: HashMap<&str, &str> = self.nodes.keys().map(|k| (k.as_str(), k.as_str())).collect();
+        let mut rep: HashMap<&str, &str> = self
+            .nodes
+            .keys()
+            .map(|k| (k.as_str(), k.as_str()))
+            .collect();
         let cycles = self.cycles();
         for c in &cycles {
             for n in c {
@@ -127,13 +145,20 @@ impl Model {
         let mut succ: HashMap<&str, BTreeSet<&str>> = HashMap::new();
         let mut users: HashMap<&str, usize> = rep.values().map(|r| (*r, 0)).collect();
         for (s, t, _) in &self.edges {
-            let (Some(rs), Some(rt)) = (rep.get(s.as_str()).copied(), rep.get(t.as_str()).copied()) else { continue };
+            let (Some(rs), Some(rt)) = (rep.get(s.as_str()).copied(), rep.get(t.as_str()).copied())
+            else {
+                continue;
+            };
             if rs != rt && succ.entry(rs).or_default().insert(rt) {
                 *users.entry(rt).or_default() += 1;
             }
         }
         let mut level: HashMap<&str, usize> = HashMap::new();
-        let mut ready: Vec<&str> = users.iter().filter(|(_, n)| **n == 0).map(|(r, _)| *r).collect();
+        let mut ready: Vec<&str> = users
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(r, _)| *r)
+            .collect();
         while let Some(r) = ready.pop() {
             let l = *level.entry(r).or_insert(0);
             for t in succ.get(r).into_iter().flatten() {
@@ -146,7 +171,10 @@ impl Model {
                 }
             }
         }
-        self.nodes.keys().map(|k| (k.clone(), level.get(rep[k.as_str()]).copied().unwrap_or(0))).collect()
+        self.nodes
+            .keys()
+            .map(|k| (k.clone(), level.get(rep[k.as_str()]).copied().unwrap_or(0)))
+            .collect()
     }
 }
 
@@ -168,13 +196,21 @@ fn fit(prefix: &str, items: &[String], width: usize) -> String {
         return String::new();
     }
     for k in (1..=items.len()).rev() {
-        let more = if k < items.len() { format!(" +{} more", items.len() - k) } else { String::new() };
+        let more = if k < items.len() {
+            format!(" +{} more", items.len() - k)
+        } else {
+            String::new()
+        };
         let s = format!("{prefix}{}{more}", items[..k].join(", "));
         if s.chars().count() <= width {
             return s;
         }
     }
-    format!("{prefix}{} unit{}", items.len(), if items.len() == 1 { "" } else { "s" })
+    format!(
+        "{prefix}{} unit{}",
+        items.len(),
+        if items.len() == 1 { "" } else { "s" }
+    )
 }
 
 /// A unit's dependencies as a row shows them: `→ a, b (dev: c)`, as many as fit in `width`.
@@ -207,44 +243,106 @@ fn deps_text(prod: &[String], other: &[(String, Vec<String>)], width: usize) -> 
         }
         s
     };
-    (1..=total).rev().map(render).find(|s| s.chars().count() <= width).unwrap_or_else(|| format!("→ {total} units"))
+    (1..=total)
+        .rev()
+        .map(render)
+        .find(|s| s.chars().count() <= width)
+        .unwrap_or_else(|| format!("→ {total} units"))
 }
 
 /// The rows of the layered view, one section per group: name, kind, what it uses, what uses it. `marked` units (the
 /// ones asked about, or changed) get a `●`.
-fn rows(m: &Model, groups: &[(String, Vec<&String>)], marked: &BTreeSet<String>, st: &Style, out: &mut String) {
+fn rows(
+    m: &Model,
+    groups: &[(String, Vec<&String>)],
+    marked: &BTreeSet<String>,
+    st: &Style,
+    out: &mut String,
+) {
     let (down, up) = m.adjacency();
     let in_cycle: HashSet<String> = m.cycles().into_iter().flatten().collect();
     let all: Vec<&String> = groups.iter().flat_map(|(_, v)| v.iter().copied()).collect();
     let mark_w = if marked.is_empty() { 0 } else { 2 };
-    let name_w = all.iter().map(|k| m.label(k).chars().count()).max().unwrap_or(0).min(40);
+    let name_w = all
+        .iter()
+        .map(|k| m.label(k).chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(40);
     // (a scope says how many components it has instead)
     let kind_text = |k: &str| {
         let n = &m.nodes[k];
-        let kind = if n.kind == "scope" { n.version.as_deref().unwrap_or("scope") } else { n.kind.as_str() };
+        let kind = if n.kind == "scope" {
+            n.version.as_deref().unwrap_or("scope")
+        } else {
+            n.kind.as_str()
+        };
         format!("{kind}{}", if in_cycle.contains(k) { " ↻" } else { "" })
     };
-    let kind_w = all.iter().map(|k| kind_text(k).chars().count()).max().unwrap_or(0);
-    let labels = |list: Option<&Vec<(&str, &str)>>, want: &dyn Fn(&str) -> bool| -> Vec<String> { list.into_iter().flatten().filter(|(_, t)| want(t)).map(|(n, _)| m.label(n).to_string()).collect() };
+    let kind_w = all
+        .iter()
+        .map(|k| kind_text(k).chars().count())
+        .max()
+        .unwrap_or(0);
+    let labels = |list: Option<&Vec<(&str, &str)>>, want: &dyn Fn(&str) -> bool| -> Vec<String> {
+        list.into_iter()
+            .flatten()
+            .filter(|(_, t)| want(t))
+            .map(|(n, _)| m.label(n).to_string())
+            .collect()
+    };
     let deps_of = |k: &str| -> (Vec<String>, Vec<(String, Vec<String>)>) {
         let d = down.get(k);
         let prod = labels(d, &|t| t == "prod");
         // the other types apart, labelled: dev, peer, then ext (an env or aspect) and anything else
-        let mut kinds: Vec<&str> = d.into_iter().flatten().map(|(_, t)| *t).filter(|t| *t != "prod").collect();
-        kinds.sort_by_key(|t| (["dev", "peer", "ext"].iter().position(|x| x == t).unwrap_or(3), *t));
+        let mut kinds: Vec<&str> = d
+            .into_iter()
+            .flatten()
+            .map(|(_, t)| *t)
+            .filter(|t| *t != "prod")
+            .collect();
+        kinds.sort_by_key(|t| {
+            (
+                ["dev", "peer", "ext"]
+                    .iter()
+                    .position(|x| x == t)
+                    .unwrap_or(3),
+                *t,
+            )
+        });
         kinds.dedup();
-        let other = kinds.into_iter().map(|t| (t.to_string(), labels(d, &|x| x == t))).collect();
+        let other = kinds
+            .into_iter()
+            .map(|t| (t.to_string(), labels(d, &|x| x == t)))
+            .collect();
         (prod, other)
     };
     let used_of = |k: &str| labels(up.get(k), &|_| true);
     // the columns: what fits of each list in what's left of the width, the dependencies first
-    let avail = st.width.saturating_sub(2 + mark_w + name_w + 2 + kind_w + 2).max(20);
-    let deps_max = all.iter().map(|k| {
-        let (p, o) = deps_of(k);
-        deps_text(&p, &o, usize::MAX).chars().count()
-    }).max().unwrap_or(0);
-    let used_max = all.iter().map(|k| fit("used by ", &used_of(k), usize::MAX).chars().count()).max().unwrap_or(0);
-    let deps_w = if deps_max + 3 + used_max <= avail { deps_max } else { (avail * 55 / 100).max(avail.saturating_sub(used_max + 3)).min(deps_max) };
+    let avail = st
+        .width
+        .saturating_sub(2 + mark_w + name_w + 2 + kind_w + 2)
+        .max(20);
+    let deps_max = all
+        .iter()
+        .map(|k| {
+            let (p, o) = deps_of(k);
+            deps_text(&p, &o, usize::MAX).chars().count()
+        })
+        .max()
+        .unwrap_or(0);
+    let used_max = all
+        .iter()
+        .map(|k| fit("used by ", &used_of(k), usize::MAX).chars().count())
+        .max()
+        .unwrap_or(0);
+    let deps_w = if deps_max + 3 + used_max <= avail {
+        deps_max
+    } else {
+        (avail * 55 / 100)
+            .max(avail.saturating_sub(used_max + 3))
+            .min(deps_max)
+    };
     let used_w = avail.saturating_sub(deps_w + 3);
     for (heading, keys) in groups {
         if keys.is_empty() {
@@ -252,10 +350,23 @@ fn rows(m: &Model, groups: &[(String, Vec<&String>)], marked: &BTreeSet<String>,
         }
         let _ = writeln!(out, "\n {}", st.bold(heading));
         for k in keys {
-            let mark = if marked.is_empty() { String::new() } else if marked.contains(*k) { format!("{} ", st.yellow("●")) } else { "  ".into() };
+            let mark = if marked.is_empty() {
+                String::new()
+            } else if marked.contains(*k) {
+                format!("{} ", st.yellow("●"))
+            } else {
+                "  ".into()
+            };
             let name = crate::pretty::truncate(m.label(k), name_w);
-            let name = format!("{name}{}", " ".repeat(name_w.saturating_sub(name.chars().count())));
-            let name = if marked.contains(*k) { st.bold(&name) } else { name };
+            let name = format!(
+                "{name}{}",
+                " ".repeat(name_w.saturating_sub(name.chars().count()))
+            );
+            let name = if marked.contains(*k) {
+                st.bold(&name)
+            } else {
+                name
+            };
             let (p, o) = deps_of(k);
             let deps = deps_text(&p, &o, deps_w);
             let deps_cell = match deps.strip_prefix('→') {
@@ -263,12 +374,20 @@ fn rows(m: &Model, groups: &[(String, Vec<&String>)], marked: &BTreeSet<String>,
                 None => deps.clone(),
             };
             let used = fit("used by ", &used_of(k), used_w);
-            let mut line = format!("  {mark}{name}  {}", st.dim(&format!("{:<kind_w$}", kind_text(k))));
+            let mut line = format!(
+                "  {mark}{name}  {}",
+                st.dim(&format!("{:<kind_w$}", kind_text(k)))
+            );
             if !deps.is_empty() || !used.is_empty() {
                 let _ = write!(line, "  {deps_cell}");
             }
             if !used.is_empty() {
-                let _ = write!(line, "{}   {}", " ".repeat(deps_w.saturating_sub(deps.chars().count())), st.dim(&used));
+                let _ = write!(
+                    line,
+                    "{}   {}",
+                    " ".repeat(deps_w.saturating_sub(deps.chars().count())),
+                    st.dim(&used)
+                );
             }
             out.push_str(line.trim_end());
             out.push('\n');
@@ -290,7 +409,12 @@ fn header(m: &Model, st: &Style) -> String {
         counts.push(format!("{outside} outside"));
     }
     counts.push(plural(m.edges.len(), "dependency", "dependencies"));
-    format!(" {} {} {}\n", st.cyan(&st.bold(&m.name)), st.dim("·"), st.dim(&counts.join(" · ")))
+    format!(
+        " {} {} {}\n",
+        st.cyan(&st.bold(&m.name)),
+        st.dim("·"),
+        st.dim(&counts.join(" · "))
+    )
 }
 
 /// The layered view: apps and services, libraries, other units, then what's outside the workspace; within each,
@@ -305,16 +429,32 @@ pub fn layered(m: &Model, marked: &BTreeSet<String>, st: &Style) -> String {
     let mut groups: BTreeMap<usize, (String, Vec<&String>)> = BTreeMap::new();
     for (k, n) in &m.nodes {
         let (rank, heading) = section(n);
-        groups.entry(rank).or_insert_with(|| (heading.to_string(), Vec::new())).1.push(k);
+        groups
+            .entry(rank)
+            .or_insert_with(|| (heading.to_string(), Vec::new()))
+            .1
+            .push(k);
     }
     for (_, keys) in groups.values_mut() {
-        keys.sort_by(|a, b| layers[*a].cmp(&layers[*b]).then(m.label(a).cmp(m.label(b))).then(a.cmp(b)));
+        keys.sort_by(|a, b| {
+            layers[*a]
+                .cmp(&layers[*b])
+                .then(m.label(a).cmp(m.label(b)))
+                .then(a.cmp(b))
+        });
     }
     let groups: Vec<(String, Vec<&String>)> = groups.into_values().collect();
     rows(m, &groups, marked, st, &mut out);
     let cycles = m.cycles().len();
     if cycles > 0 {
-        let _ = writeln!(out, "\n {}", st.yellow(&format!("↻ {} ({BIT} graph --cycles)", plural(cycles, "dependency cycle", "dependency cycles"))));
+        let _ = writeln!(
+            out,
+            "\n {}",
+            st.yellow(&format!(
+                "↻ {} ({BIT} graph --cycles)",
+                plural(cycles, "dependency cycle", "dependency cycles")
+            ))
+        );
     }
     out
 }
@@ -327,14 +467,30 @@ pub fn cycles_view(m: &Model, marked: &BTreeSet<String>, st: &Style) -> String {
         let _ = writeln!(out, " {} {}", st.green("✔"), "no dependency cycles");
         return out;
     }
-    let _ = writeln!(out, " {} {} {}", st.cyan(&st.bold(&m.name)), st.dim("·"), st.dim(&plural(cycles.len(), "dependency cycle", "dependency cycles")));
+    let _ = writeln!(
+        out,
+        " {} {} {}",
+        st.cyan(&st.bold(&m.name)),
+        st.dim("·"),
+        st.dim(&plural(
+            cycles.len(),
+            "dependency cycle",
+            "dependency cycles"
+        ))
+    );
     for (i, c) in cycles.iter().enumerate() {
         let keep: BTreeSet<String> = c.iter().cloned().collect();
         let mut sub = m.clone();
         sub.retain(&keep);
         let mut keys: Vec<&String> = sub.nodes.keys().collect();
         keys.sort_by(|a, b| sub.label(a).cmp(sub.label(b)));
-        rows(&sub, &[(format!("Cycle #{}", i + 1), keys)], marked, st, &mut out);
+        rows(
+            &sub,
+            &[(format!("Cycle #{}", i + 1), keys)],
+            marked,
+            st,
+            &mut out,
+        );
     }
     out
 }
@@ -343,11 +499,26 @@ pub fn cycles_view(m: &Model, marked: &BTreeSet<String>, st: &Style) -> String {
 /// subtree is shown above), a way back to an ancestor `(cycle)`, a subtree past `depth` as `…`.
 fn tree(m: &Model, adj: &Adjacency, root: &str, depth: Option<usize>, st: &Style) -> Vec<String> {
     #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(m: &Model, adj: &Adjacency<'a>, node: &'a str, prefix: &str, left: Option<usize>, path: &mut Vec<&'a str>, expanded: &mut HashSet<&'a str>, st: &Style, out: &mut Vec<String>) {
+    fn walk<'a>(
+        m: &Model,
+        adj: &Adjacency<'a>,
+        node: &'a str,
+        prefix: &str,
+        left: Option<usize>,
+        path: &mut Vec<&'a str>,
+        expanded: &mut HashSet<&'a str>,
+        st: &Style,
+        out: &mut Vec<String>,
+    ) {
         let children = adj.get(node).map(|v| v.as_slice()).unwrap_or_default();
         for (i, (c, kind)) in children.iter().enumerate() {
             let last = i + 1 == children.len();
-            let mut line = format!("{}{}{}", st.dim(prefix), st.dim(if last { "└─ " } else { "├─ " }), m.label(c));
+            let mut line = format!(
+                "{}{}{}",
+                st.dim(prefix),
+                st.dim(if last { "└─ " } else { "├─ " }),
+                m.label(c)
+            );
             if *kind != "prod" {
                 let _ = write!(line, " {}", st.dim(&format!("({kind})")));
             }
@@ -372,13 +543,33 @@ fn tree(m: &Model, adj: &Adjacency, root: &str, depth: Option<usize>, st: &Style
             out.push(line);
             expanded.insert(c);
             path.push(c);
-            walk(m, adj, c, &format!("{prefix}{}", if last { "   " } else { "│  " }), left.map(|l| l - 1), path, expanded, st, out);
+            walk(
+                m,
+                adj,
+                c,
+                &format!("{prefix}{}", if last { "   " } else { "│  " }),
+                left.map(|l| l - 1),
+                path,
+                expanded,
+                st,
+                out,
+            );
             path.pop();
         }
     }
     let mut out = vec![st.bold(m.label(root))];
     let (mut path, mut expanded) = (vec![root], HashSet::from([root]));
-    walk(m, adj, root, "", depth, &mut path, &mut expanded, st, &mut out);
+    walk(
+        m,
+        adj,
+        root,
+        "",
+        depth,
+        &mut path,
+        &mut expanded,
+        st,
+        &mut out,
+    );
     if out.len() == 1 {
         out.push(st.dim("(nothing in the view)"));
     }
@@ -392,7 +583,14 @@ pub fn focus(m: &Model, root: &str, dir: Direction, depth: Option<usize>, st: &S
     let n = &m.nodes[root];
     let one = BTreeSet::from([root.to_string()]);
     let count = |d: Direction| m.reach(&one, d, None).len() - 1;
-    let mut out = format!(" {} {} {} {} {}", st.cyan(&st.bold(&n.label)), st.dim("·"), n.kind, st.dim("·"), n.version.as_deref().unwrap_or("new"));
+    let mut out = format!(
+        " {} {} {} {} {}",
+        st.cyan(&st.bold(&n.label)),
+        st.dim("·"),
+        n.kind,
+        st.dim("·"),
+        n.version.as_deref().unwrap_or("new")
+    );
     let mut counts = Vec::new();
     if dir.down() {
         counts.push(format!("uses {}", count(Direction::Dependencies)));
@@ -403,13 +601,24 @@ pub fn focus(m: &Model, root: &str, dir: Direction, depth: Option<usize>, st: &S
     let _ = writeln!(out, " {} {}", st.dim("·"), st.dim(&counts.join(" · ")));
     let mut panes: Vec<Vec<String>> = Vec::new();
     if dir.down() {
-        panes.push(std::iter::once(st.bold("uses")).chain(tree(m, &down, root, depth, st)).collect());
+        panes.push(
+            std::iter::once(st.bold("uses"))
+                .chain(tree(m, &down, root, depth, st))
+                .collect(),
+        );
     }
     if dir.up() {
-        panes.push(std::iter::once(st.bold("used by")).chain(tree(m, &up, root, depth, st)).collect());
+        panes.push(
+            std::iter::once(st.bold("used by"))
+                .chain(tree(m, &up, root, depth, st))
+                .collect(),
+        );
     }
     out.push('\n');
-    let widths: Vec<usize> = panes.iter().map(|p| p.iter().map(|l| vlen(l)).max().unwrap_or(0)).collect();
+    let widths: Vec<usize> = panes
+        .iter()
+        .map(|p| p.iter().map(|l| vlen(l)).max().unwrap_or(0))
+        .collect();
     if panes.len() == 2 && 2 + widths[0] + 4 + widths[1] <= st.width {
         for i in 0..panes[0].len().max(panes[1].len()) {
             let l = panes[0].get(i).map(String::as_str).unwrap_or("");
@@ -440,7 +649,12 @@ fn mermaid_label(s: &str) -> String {
 /// outside the workspace as subroutines, dependencies other than prod ones dotted and labelled with their type, `marked` units bold-bordered,
 /// with `cycles` one subgraph per cycle.
 pub fn mermaid(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
-    let ids: HashMap<&str, String> = m.nodes.keys().enumerate().map(|(i, k)| (k.as_str(), format!("n{i}"))).collect();
+    let ids: HashMap<&str, String> = m
+        .nodes
+        .keys()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), format!("n{i}")))
+        .collect();
     let node = |k: &str| {
         let n = &m.nodes[k];
         let l = mermaid_label(&n.label);
@@ -465,16 +679,25 @@ pub fn mermaid(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
         }
     }
     for (s, t, kind) in &m.edges {
-        let (Some(s), Some(t)) = (ids.get(s.as_str()), ids.get(t.as_str())) else { continue };
+        let (Some(s), Some(t)) = (ids.get(s.as_str()), ids.get(t.as_str())) else {
+            continue;
+        };
         if kind == "prod" {
             let _ = writeln!(out, "  {s} --> {t}");
         } else {
             let _ = writeln!(out, "  {s} -.->|{kind}| {t}");
         }
     }
-    let focus: Vec<&str> = marked.iter().filter_map(|k| ids.get(k.as_str()).map(String::as_str)).collect();
+    let focus: Vec<&str> = marked
+        .iter()
+        .filter_map(|k| ids.get(k.as_str()).map(String::as_str))
+        .collect();
     if !focus.is_empty() {
-        let _ = writeln!(out, "  classDef focus stroke-width:3px\n  class {} focus", focus.join(","));
+        let _ = writeln!(
+            out,
+            "  classDef focus stroke-width:3px\n  class {} focus",
+            focus.join(",")
+        );
     }
     out
 }
@@ -503,7 +726,12 @@ pub fn dot(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
     };
     if cycles {
         for (i, c) in m.cycles().iter().enumerate() {
-            let _ = writeln!(out, "  subgraph cluster_{} {{\n    label={};", i + 1, dot_str(&format!("Cycle #{}", i + 1)));
+            let _ = writeln!(
+                out,
+                "  subgraph cluster_{} {{\n    label={};",
+                i + 1,
+                dot_str(&format!("Cycle #{}", i + 1))
+            );
             for k in c {
                 let _ = writeln!(out, "    {}", node(k));
             }
@@ -531,17 +759,46 @@ mod tests {
     use super::*;
 
     fn st(width: usize) -> Style {
-        Style { color: false, width }
+        Style {
+            color: false,
+            width,
+        }
     }
 
     /// web (app) → ui, utils; api (service) → db, utils; ui → utils; dev: ui → testing
     fn model() -> Model {
-        let mut m = Model { name: "acme".into(), ..Default::default() };
-        for (k, kind) in [("web", "app"), ("api", "service"), ("ui", "library"), ("utils", "library"), ("db", "library"), ("testing", "library")] {
-            m.nodes.insert(format!("acme/{k}"), Node { label: k.into(), kind: kind.into(), version: Some("1.0.0".into()), local: true });
+        let mut m = Model {
+            name: "acme".into(),
+            ..Default::default()
+        };
+        for (k, kind) in [
+            ("web", "app"),
+            ("api", "service"),
+            ("ui", "library"),
+            ("utils", "library"),
+            ("db", "library"),
+            ("testing", "library"),
+        ] {
+            m.nodes.insert(
+                format!("acme/{k}"),
+                Node {
+                    label: k.into(),
+                    kind: kind.into(),
+                    version: Some("1.0.0".into()),
+                    local: true,
+                },
+            );
         }
-        for (s, t, k) in [("web", "ui", "prod"), ("web", "utils", "prod"), ("api", "db", "prod"), ("api", "utils", "prod"), ("ui", "utils", "prod"), ("ui", "testing", "dev")] {
-            m.edges.push((format!("acme/{s}"), format!("acme/{t}"), k.into()));
+        for (s, t, k) in [
+            ("web", "ui", "prod"),
+            ("web", "utils", "prod"),
+            ("api", "db", "prod"),
+            ("api", "utils", "prod"),
+            ("ui", "utils", "prod"),
+            ("ui", "testing", "dev"),
+        ] {
+            m.edges
+                .push((format!("acme/{s}"), format!("acme/{t}"), k.into()));
         }
         m
     }
@@ -563,7 +820,8 @@ mod tests {
     #[test]
     fn a_cycle_shares_one_layer() {
         let mut m = model();
-        m.edges.push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
+        m.edges
+            .push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
         let l = m.layers();
         assert_eq!(l["acme/ui"], l["acme/utils"]);
         assert_eq!(l["acme/testing"], l["acme/ui"] + 1);
@@ -574,49 +832,112 @@ mod tests {
         let out = layered(&model(), &BTreeSet::new(), &st(120));
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], " acme · 6 units · 6 dependencies");
-        let pos = |s: &str| lines.iter().position(|l| l.trim_start().starts_with(s)).unwrap_or_else(|| panic!("{s} in\n{out}"));
-        assert!(pos("apps & services") < pos("api ") && pos("api ") < pos("web ") && pos("web ") < pos("libraries"));
-        assert!(pos("libraries") < pos("db ") && pos("ui ") < pos("utils ") && pos("ui ") < pos("testing "));
+        let pos = |s: &str| {
+            lines
+                .iter()
+                .position(|l| l.trim_start().starts_with(s))
+                .unwrap_or_else(|| panic!("{s} in\n{out}"))
+        };
+        assert!(
+            pos("apps & services") < pos("api ")
+                && pos("api ") < pos("web ")
+                && pos("web ") < pos("libraries")
+        );
+        assert!(
+            pos("libraries") < pos("db ")
+                && pos("ui ") < pos("utils ")
+                && pos("ui ") < pos("testing ")
+        );
         let web = lines[pos("web ")];
         assert!(web.contains("app") && web.contains("→ ui, utils"), "{web}");
         let ui = lines[pos("ui ")];
-        assert!(ui.contains("→ utils (dev: testing)") && ui.contains("used by web"), "{ui}");
+        assert!(
+            ui.contains("→ utils (dev: testing)") && ui.contains("used by web"),
+            "{ui}"
+        );
         let utils = lines[pos("utils ")];
-        assert!(utils.contains("used by api, ui, web") && !utils.contains('→'), "{utils}");
+        assert!(
+            utils.contains("used by api, ui, web") && !utils.contains('→'),
+            "{utils}"
+        );
         assert!(!out.contains('\x1b'));
     }
 
     #[test]
     fn other_dependency_types_are_labelled() {
         let mut m = model();
-        m.edges.push(("acme/web".into(), "acme/db".into(), "ext".into()));
-        m.edges.push(("acme/web".into(), "acme/testing".into(), "dev".into()));
+        m.edges
+            .push(("acme/web".into(), "acme/db".into(), "ext".into()));
+        m.edges
+            .push(("acme/web".into(), "acme/testing".into(), "dev".into()));
         let out = layered(&m, &BTreeSet::new(), &st(160));
-        let web = out.lines().find(|l| l.trim_start().starts_with("web ")).unwrap();
-        assert!(web.contains("→ ui, utils (dev: testing) (ext: db)"), "{out}");
+        let web = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("web "))
+            .unwrap();
+        assert!(
+            web.contains("→ ui, utils (dev: testing) (ext: db)"),
+            "{out}"
+        );
         assert!(mermaid(&m, &BTreeSet::new(), false).contains("n5 -.->|ext| n1"));
-        assert!(dot(&m, &BTreeSet::new(), false).contains("\"acme/web\" -> \"acme/db\" [style=dotted, label=\"ext\"];"));
-        assert!(focus(&m, "acme/web", Direction::Dependencies, None, &st(160)).contains("db (ext)"));
+        assert!(dot(&m, &BTreeSet::new(), false)
+            .contains("\"acme/web\" -> \"acme/db\" [style=dotted, label=\"ext\"];"));
+        assert!(
+            focus(&m, "acme/web", Direction::Dependencies, None, &st(160)).contains("db (ext)")
+        );
     }
 
     #[test]
     fn a_scope_row_counts_its_components() {
-        let mut m = Model { name: "acme".into(), noun: Some(("scope", "scopes")), ..Default::default() };
-        m.nodes.insert("acme.payments".into(), Node { label: "payments".into(), kind: "scope".into(), version: Some("12 components".into()), local: true });
-        m.nodes.insert("acme.design".into(), Node { label: "design".into(), kind: "scope".into(), version: Some("1 component".into()), local: true });
-        m.edges.push(("acme.payments".into(), "acme.design".into(), "prod".into()));
+        let mut m = Model {
+            name: "acme".into(),
+            noun: Some(("scope", "scopes")),
+            ..Default::default()
+        };
+        m.nodes.insert(
+            "acme.payments".into(),
+            Node {
+                label: "payments".into(),
+                kind: "scope".into(),
+                version: Some("12 components".into()),
+                local: true,
+            },
+        );
+        m.nodes.insert(
+            "acme.design".into(),
+            Node {
+                label: "design".into(),
+                kind: "scope".into(),
+                version: Some("1 component".into()),
+                local: true,
+            },
+        );
+        m.edges
+            .push(("acme.payments".into(), "acme.design".into(), "prod".into()));
         let out = layered(&m, &BTreeSet::new(), &st(100));
-        assert!(out.starts_with(" acme · 2 scopes · 1 dependency\n\n scopes\n"), "{out}");
+        assert!(
+            out.starts_with(" acme · 2 scopes · 1 dependency\n\n scopes\n"),
+            "{out}"
+        );
         assert!(out.contains("  payments  12 components  → design"), "{out}");
-        assert!(out.contains("  design    1 component               used by payments"), "{out}");
+        assert!(
+            out.contains("  design    1 component               used by payments"),
+            "{out}"
+        );
     }
 
     #[test]
     fn narrow_rows_count_what_doesnt_fit() {
         let out = layered(&model(), &BTreeSet::new(), &st(60));
-        let utils = out.lines().find(|l| l.trim_start().starts_with("utils ")).unwrap();
+        let utils = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("utils "))
+            .unwrap();
         // what fits, else the count
-        assert!(utils.contains("used by 3 units") || utils.contains("more"), "{out}");
+        assert!(
+            utils.contains("used by 3 units") || utils.contains("more"),
+            "{out}"
+        );
         for l in out.lines() {
             assert!(l.chars().count() <= 60, "{l:?} wider than 60");
         }
@@ -632,27 +953,49 @@ mod tests {
     #[test]
     fn reach_follows_one_direction_or_both_to_a_depth() {
         let m = model();
-        assert_eq!(m.reach(&keys(&["web"]), Direction::Dependencies, None), keys(&["web", "ui", "utils", "testing"]));
-        assert_eq!(m.reach(&keys(&["web"]), Direction::Dependencies, Some(1)), keys(&["web", "ui", "utils"]));
-        assert_eq!(m.reach(&keys(&["utils"]), Direction::Dependents, None), keys(&["utils", "web", "api", "ui"]));
-        assert_eq!(m.reach(&keys(&["ui"]), Direction::Both, Some(1)), keys(&["ui", "web", "utils", "testing"]));
+        assert_eq!(
+            m.reach(&keys(&["web"]), Direction::Dependencies, None),
+            keys(&["web", "ui", "utils", "testing"])
+        );
+        assert_eq!(
+            m.reach(&keys(&["web"]), Direction::Dependencies, Some(1)),
+            keys(&["web", "ui", "utils"])
+        );
+        assert_eq!(
+            m.reach(&keys(&["utils"]), Direction::Dependents, None),
+            keys(&["utils", "web", "api", "ui"])
+        );
+        assert_eq!(
+            m.reach(&keys(&["ui"]), Direction::Both, Some(1)),
+            keys(&["ui", "web", "utils", "testing"])
+        );
     }
 
     #[test]
     fn the_focus_view_has_both_trees_with_dedupe_markers() {
         let mut m = model();
         // a diamond: web → ui → utils and web → utils, utils → db
-        m.edges.push(("acme/utils".into(), "acme/db".into(), "prod".into()));
+        m.edges
+            .push(("acme/utils".into(), "acme/db".into(), "prod".into()));
         let out = focus(&m, "acme/web", Direction::Both, None, &st(120));
-        assert!(out.starts_with(" web · app · 1.0.0 · uses 4 · used by 0\n"), "{out}");
+        assert!(
+            out.starts_with(" web · app · 1.0.0 · uses 4 · used by 0\n"),
+            "{out}"
+        );
         let lines: Vec<&str> = out.lines().collect();
-        assert!(lines[2].contains("uses") && lines[2].contains("used by"), "side by side:\n{out}");
+        assert!(
+            lines[2].contains("uses") && lines[2].contains("used by"),
+            "side by side:\n{out}"
+        );
         assert!(out.contains("├─ ui"), "{out}");
         assert!(out.contains("│  ├─ testing (dev)"), "{out}");
         assert!(out.contains("│  └─ utils"), "{out}");
         assert!(out.contains("│     └─ db"), "{out}");
         assert!(out.contains("└─ utils (deduped)"), "{out}");
-        assert!(out.contains("(nothing in the view)"), "nothing uses web:\n{out}");
+        assert!(
+            out.contains("(nothing in the view)"),
+            "nothing uses web:\n{out}"
+        );
     }
 
     #[test]
@@ -670,7 +1013,8 @@ mod tests {
     #[test]
     fn the_focus_view_marks_a_cycle_and_shows_one_direction() {
         let mut m = model();
-        m.edges.push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
+        m.edges
+            .push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
         let out = focus(&m, "acme/ui", Direction::Dependencies, None, &st(120));
         assert!(!out.contains("used by"), "{out}");
         assert!(out.contains("ui (cycle)"), "{out}");
@@ -685,7 +1029,10 @@ mod tests {
         assert!(out.contains("  n3[\"ui\"]\n"), "{out}");
         assert!(out.contains("  n5 --> n3\n"), "{out}");
         assert!(out.contains("  n3 -.->|dev| n2\n"), "{out}");
-        assert!(out.ends_with("  classDef focus stroke-width:3px\n  class n5 focus\n"), "{out}");
+        assert!(
+            out.ends_with("  classDef focus stroke-width:3px\n  class n5 focus\n"),
+            "{out}"
+        );
         let mut m = model();
         m.nodes.get_mut("acme/ui").unwrap().label = "say \"hi\"".into();
         assert!(mermaid(&m, &BTreeSet::new(), false).contains("n3[\"say #quot;hi#quot;\"]"));
@@ -695,22 +1042,33 @@ mod tests {
     fn dot_names_nodes_by_id_and_styles_edges() {
         let out = dot(&model(), &BTreeSet::new(), false);
         assert!(out.starts_with("digraph \"acme\" {\n"), "{out}");
-        assert!(out.contains("  \"acme/web\" [label=\"web\", style=rounded];\n"), "{out}");
+        assert!(
+            out.contains("  \"acme/web\" [label=\"web\", style=rounded];\n"),
+            "{out}"
+        );
         assert!(out.contains("  \"acme/web\" -> \"acme/ui\";\n"), "{out}");
-        assert!(out.contains("  \"acme/ui\" -> \"acme/testing\" [style=dashed, label=\"dev\"];\n"), "{out}");
+        assert!(
+            out.contains("  \"acme/ui\" -> \"acme/testing\" [style=dashed, label=\"dev\"];\n"),
+            "{out}"
+        );
         assert!(out.ends_with("}\n"));
     }
 
     #[test]
     fn cycles_are_clusters_and_text_sections() {
         let mut m = model();
-        m.edges.push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
+        m.edges
+            .push(("acme/utils".into(), "acme/ui".into(), "prod".into()));
         let keep: BTreeSet<String> = m.cycles().into_iter().flatten().collect();
         m.retain(&keep);
-        assert!(dot(&m, &BTreeSet::new(), true).contains("subgraph cluster_1 {\n    label=\"Cycle #1\";"));
+        assert!(dot(&m, &BTreeSet::new(), true)
+            .contains("subgraph cluster_1 {\n    label=\"Cycle #1\";"));
         assert!(mermaid(&m, &BTreeSet::new(), true).contains("subgraph cycle1[\"Cycle #1\"]"));
         let text = cycles_view(&m, &BTreeSet::new(), &st(100));
-        assert!(text.contains("Cycle #1") && text.contains("ui ") && text.contains("↻"), "{text}");
+        assert!(
+            text.contains("Cycle #1") && text.contains("ui ") && text.contains("↻"),
+            "{text}"
+        );
         assert!(cycles_view(&model(), &BTreeSet::new(), &st(100)).contains("no dependency cycles"));
     }
 }

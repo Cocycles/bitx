@@ -81,18 +81,30 @@ pub fn set_dependency_resolver(h: &Helper, key: &str, val: Value) {
 /// The json of the `show --json` fragment titled `title` (Null when absent).
 pub fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let show = h.json(&format!("show {id}"));
-    show.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or(Value::Null)
+    show.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == title)
+        .map(|f| f["json"].clone())
+        .unwrap_or(Value::Null)
 }
 
 /// `showAspectConfig(id, aspect)`: the aspect's entry in `show --json`'s configuration (Null when absent).
 pub fn show_aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
-    show_fragment(h, id, "configuration").as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or(Value::Null)
+    show_fragment(h, id, "configuration")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// `bit cat-component <id>` parsed.
 pub fn cat_component(h: &Helper, id: &str) -> Value {
     let out = h.bit(&format!("cat-component {id}"));
-    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap_or_else(|e| panic!("cat-component {id}: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap()..])
+        .unwrap_or_else(|e| panic!("cat-component {id}: {e}\n{out}"))
 }
 
 /// Every issue type in `status --json`.

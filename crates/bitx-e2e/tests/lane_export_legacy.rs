@@ -49,7 +49,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -80,7 +86,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -94,7 +105,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -117,7 +131,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 const FOO_V2: &str = "module.exports = function foo() { return 'got foo v2'; }";
@@ -135,7 +152,11 @@ fn recreate_local_scope(h: &Helper) {
 
 /// `catObject(hash, false, remotePath)` doesn't throw: the object is in the remote scope directory.
 fn remote_has_object(h: &Helper, hash: &str) -> bool {
-    h.run(&format!("cat-object {hash} --scope {}", h.root.join(R).display())).ok
+    h.run(&format!(
+        "cat-object {hash} --scope {}",
+        h.root.join(R).display()
+    ))
+    .ok
 }
 
 /// re-exporting specific lane components with --all-versions: lane dev with comp1 and comp2 (independent of each
@@ -144,7 +165,10 @@ fn lane_versions_lost_on_the_remote() -> (Helper, String, String) {
     let h = Helper::with_remote(R);
     h.bit("lane create dev");
     for i in 1..=2 {
-        h.write(&format!("comp{i}/index.js"), &format!("module.exports = () => 'comp{i}';"));
+        h.write(
+            &format!("comp{i}/index.js"),
+            &format!("module.exports = () => 'comp{i}';"),
+        );
         h.bit(&format!("add comp{i}"));
     }
     h.bit("snap");
@@ -153,7 +177,14 @@ fn lane_versions_lost_on_the_remote() -> (Helper, String, String) {
     let comp2_head = head_of_lane(&h, "dev", "comp2");
     for hash in [&comp1_head, &comp2_head] {
         assert!(remote_has_object(&h, hash), "{hash} reached the remote");
-        fs::remove_file(h.root.join(R).join("objects").join(&hash[..2]).join(&hash[2..])).unwrap();
+        fs::remove_file(
+            h.root
+                .join(R)
+                .join("objects")
+                .join(&hash[..2])
+                .join(&hash[2..]),
+        )
+        .unwrap();
     }
     (h, comp1_head, comp2_head)
 }
@@ -165,7 +196,10 @@ fn lane_versions_lost_on_the_remote() -> (Helper, String, String) {
 fn lane_export_ids_without_all_versions_errors() {
     let (h, _, _) = lane_versions_lost_on_the_remote();
     let out = h.fails("export comp1");
-    assert!(out.contains("please omit the ids") || out.contains("without component names"), "{out}");
+    assert!(
+        out.contains("please omit the ids") || out.contains("without component names"),
+        "{out}"
+    );
 }
 
 /// … › should throw when the id is not part of the lane
@@ -181,7 +215,10 @@ fn lane_export_all_versions_id_not_on_the_lane_errors() {
 fn lane_export_all_versions_pattern_matching_nothing_errors() {
     let (h, _, _) = lane_versions_lost_on_the_remote();
     let out = h.fails("export \"**/non-exist*\" --all-versions");
-    assert!(out.contains("does not match any component of the current lane"), "{out}");
+    assert!(
+        out.contains("does not match any component of the current lane"),
+        "{out}"
+    );
 }
 
 /// … › exporting one component with --all-versions › should re-send the Version object of the given component only
@@ -190,7 +227,10 @@ fn lane_export_all_versions_of_one_component_resends_it_only() {
     let (h, comp1_head, comp2_head) = lane_versions_lost_on_the_remote();
     sw(&h, "export comp1 --all-versions");
     assert!(remote_has_object(&h, &comp1_head), "comp1's head re-sent");
-    assert!(!remote_has_object(&h, &comp2_head), "comp2's head not re-sent");
+    assert!(
+        !remote_has_object(&h, &comp2_head),
+        "comp2's head not re-sent"
+    );
 }
 
 /// … › exporting one component with --all-versions › should throw when another lane component has a staged snap
@@ -268,7 +308,13 @@ fn staged_versions_are_the_lane_snaps() {
     h.bit("snap");
     let hash = head_of_lane(&h, "dev", "comp1");
     let s = h.status();
-    let staged = s["stagedComponents"].as_array().into_iter().flatten().find(|c| c["id"] == format!("{R}/comp1")).cloned().unwrap_or_else(|| panic!("{s}"));
+    let staged = s["stagedComponents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == format!("{R}/comp1"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{s}"));
     assert_eq!(staged["versions"], json!([hash]), "{s}");
 }
 

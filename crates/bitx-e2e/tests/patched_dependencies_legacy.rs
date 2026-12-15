@@ -67,7 +67,11 @@ fn strip_jsonc(s: &str) -> String {
 /// The patch of `is-positive`'s index.js (a `// patched` line after the first), built from the installed file.
 fn patch_for(contents: &str) -> String {
     let trailing = contents.ends_with('\n');
-    let body = if trailing { &contents[..contents.len() - 1] } else { contents };
+    let body = if trailing {
+        &contents[..contents.len() - 1]
+    } else {
+        contents
+    };
     let lines: Vec<&str> = body.split('\n').collect();
     let mut out = vec![
         "diff --git a/index.js b/index.js".to_string(),
@@ -78,7 +82,11 @@ fn patch_for(contents: &str) -> String {
         "+// patched".to_string(),
     ];
     out.extend(lines[1..].iter().map(|l| format!(" {l}")));
-    out.push(if trailing { String::new() } else { "\\ No newline at end of file".to_string() });
+    out.push(if trailing {
+        String::new()
+    } else {
+        "\\ No newline at end of file".to_string()
+    });
     out.join("\n")
 }
 
@@ -88,13 +96,19 @@ fn patched_ws() -> Helper {
     let h = Helper::new();
     h.populate(1);
     // the capsule only installs what the component depends on
-    h.write("comp1/index.js", "const isPositive = require('is-positive');\nmodule.exports = isPositive;\n");
+    h.write(
+        "comp1/index.js",
+        "const isPositive = require('is-positive');\nmodule.exports = isPositive;\n",
+    );
     h.bit("install is-positive@1.0.0");
     let contents = h.read("node_modules/is-positive/index.js");
     h.write("patches/is-positive.patch", &patch_for(&contents));
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v[DR]["patchedDependencies"] = json!({ "is-positive@1.0.0": "patches/is-positive.patch" });
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
     h.bit("install");
     h
 }
@@ -105,7 +119,9 @@ fn patched_ws() -> Helper {
 #[ignore = "bitx missing: patchedDependencies (install ignores it: \"already up to date\", and with --force node_modules/is-positive/index.js stays unpatched)"]
 fn patch_applied_in_workspace() {
     let h = patched_ws();
-    assert!(h.read("node_modules/is-positive/index.js").contains("// patched"));
+    assert!(h
+        .read("node_modules/is-positive/index.js")
+        .contains("// patched"));
 }
 
 /// 'patched dependencies' > 'a patch configured with a workspace-relative path' > 'should apply the patch in the
@@ -121,6 +137,13 @@ fn patch_applied_in_capsule() {
         .take_while(|d| d.starts_with(&h.ws))
         .map(|d| d.join("node_modules/is-positive/index.js"))
         .find(|p| p.is_file());
-    let resolved = resolved.unwrap_or_else(|| panic!("is-positive isn't resolvable from {}", capsule.display()));
-    assert!(std::fs::read_to_string(&resolved).unwrap().contains("// patched"), "{}", resolved.display());
+    let resolved = resolved
+        .unwrap_or_else(|| panic!("is-positive isn't resolvable from {}", capsule.display()));
+    assert!(
+        std::fs::read_to_string(&resolved)
+            .unwrap()
+            .contains("// patched"),
+        "{}",
+        resolved.display()
+    );
 }

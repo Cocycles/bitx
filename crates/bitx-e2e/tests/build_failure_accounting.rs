@@ -98,9 +98,15 @@ const COMP2_OK: &str = "module.exports = () => 'comp2';\n";
 /// A workspace with both envs (compiled, installed), comp1 (app-env) depending on comp2 (lib-env).
 fn two_envs_ws() -> Helper {
     let h = Helper::with_remote(R);
-    for (env, class, code) in [("lib-env", "LibEnv", LIB_ENV), ("app-env", "AppEnv", APP_ENV)] {
+    for (env, class, code) in [
+        ("lib-env", "LibEnv", LIB_ENV),
+        ("app-env", "AppEnv", APP_ENV),
+    ] {
         h.write(&format!("{env}/{env}.bit-env.ts"), code);
-        h.write(&format!("{env}/index.ts"), &format!("export {{ {class} }} from './{env}.bit-env';\n"));
+        h.write(
+            &format!("{env}/index.ts"),
+            &format!("export {{ {class} }} from './{env}.bit-env';\n"),
+        );
         h.bit(&format!("add {env}"));
         h.bit(&format!("env set {env} teambit.envs/env"));
     }
@@ -126,10 +132,27 @@ fn assert_failed(r: &Run, error: &str) {
     assert!(!r.ok, "the build passed:\n{}", r.out);
     assert!(r.out.contains("has failed"), "{}", r.out);
     assert!(r.out.contains(error), "the error isn't printed:\n{}", r.out);
-    assert!(r.out.contains(&format!("component: {R}/comp1")), "{}", r.out);
-    assert!(r.out.contains("Failed task 1: \"teambit.compilation/compiler:TypeCheckCompile\""), "{}", r.out);
-    assert!(r.out.contains(" 1 failed. "), "the failure isn't counted:\n{}", r.out);
-    assert!(r.out.contains("Failed in") && !r.out.contains("Succeeded in"), "the pipeline's line says it succeeded:\n{}", r.out);
+    assert!(
+        r.out.contains(&format!("component: {R}/comp1")),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out
+            .contains("Failed task 1: \"teambit.compilation/compiler:TypeCheckCompile\""),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out.contains(" 1 failed. "),
+        "the failure isn't counted:\n{}",
+        r.out
+    );
+    assert!(
+        r.out.contains("Failed in") && !r.out.contains("Succeeded in"),
+        "the pipeline's line says it succeeded:\n{}",
+        r.out
+    );
 }
 
 /// comp2's type error, found by comp1's compile (lib-env's compile checks nothing), fails comp1's compile: printed,
@@ -137,11 +160,21 @@ fn assert_failed(r: &Run, error: &str) {
 #[test]
 fn a_type_error_another_envs_compile_doesnt_check_fails_the_build_run_after_run() {
     let h = two_envs_ws();
-    h.write("comp2/index.js", "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n");
+    h.write(
+        "comp2/index.js",
+        "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n",
+    );
     let first = build(&h, &[]);
-    assert_failed(&first, "error TS2322: Type 'string' is not assignable to type 'number'.");
+    assert_failed(
+        &first,
+        "error TS2322: Type 'string' is not assignable to type 'number'.",
+    );
     // (the env joins the capsule's path with node's `path`: `\` on Windows)
-    assert!(first.out.contains("comp2/index.js(1,1)") || first.out.contains("comp2\\index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
+    assert!(
+        first.out.contains("comp2/index.js(1,1)") || first.out.contains("comp2\\index.js(1,1)"),
+        "the diagnostic names comp2's file:\n{}",
+        first.out
+    );
     // a failed run leaves nothing a later one replays as a success
     let second = build(&h, &[]);
     assert_failed(&second, "error TS2322");
@@ -161,7 +194,10 @@ fn a_compile_failing_without_a_message_is_counted_failed_with_a_reason() {
     let h = two_envs_ws();
     h.write("comp1/index.js", "// SILENT_FAIL\nconst comp2 = require('@fail-scope/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();\n");
     let r = build(&h, &[]);
-    assert_failed(&r, "the task failed this component without an error message");
+    assert_failed(
+        &r,
+        "the task failed this component without an error message",
+    );
 }
 
 // ---------------------------------------------------------------- ci verify and ci pr --build
@@ -178,14 +214,26 @@ fn git(h: &Helper, args: &[&str]) -> String {
         .env_remove("CIRCLE_BRANCH")
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn remote_lanes(h: &Helper) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(h.root.join(R).join("index.json")) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(h.root.join(R).join("index.json")) else {
+        return Vec::new();
+    };
     let v: Value = serde_json::from_str(&text).unwrap();
-    v["lanes"].as_array().into_iter().flatten().filter_map(|l| l["id"]["name"].as_str().map(String::from)).collect()
+    v["lanes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["id"]["name"].as_str().map(String::from))
+        .collect()
 }
 
 /// `ci verify` fails on the type error; `ci pr --build` fails, rolls back and exports nothing.
@@ -196,25 +244,49 @@ fn ci_verify_and_ci_pr_build_fail_on_the_compile_failure_and_export_nothing() {
     h.bit("export");
     h.write(".gitignore", ".bit/\nnode_modules/\nbuild/\n");
     let origin = h.root.join("origin.git");
-    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    Command::new("git")
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(&origin)
+        .output()
+        .unwrap();
     git(&h, &["init", "-q", "-b", "main"]);
     git(&h, &["add", "-A"]);
     git(&h, &["commit", "-q", "-m", "initial"]);
     git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
     git(&h, &["push", "-q", "-u", "origin", "main"]);
     git(&h, &["checkout", "-q", "-b", "feature/type-error"]);
-    h.write("comp2/index.js", "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n");
+    h.write(
+        "comp2/index.js",
+        "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n",
+    );
     git(&h, &["commit", "-q", "-am", "feat: a type error"]);
 
     let verify = h.run("ci verify");
     assert!(!verify.ok, "ci verify passed:\n{}", verify.out);
     assert!(verify.out.contains("error TS2322"), "{}", verify.out);
     // the error names the workspace's file, not the build's capsule
-    assert!(verify.out.contains("comp2/index.js(1,1): error TS2322"), "{}", verify.out);
-    assert!(!verify.out.lines().any(|l| l.contains("/capsules/") && l.contains("error TS2322")), "{}", verify.out);
+    assert!(
+        verify.out.contains("comp2/index.js(1,1): error TS2322"),
+        "{}",
+        verify.out
+    );
+    assert!(
+        !verify
+            .out
+            .lines()
+            .any(|l| l.contains("/capsules/") && l.contains("error TS2322")),
+        "{}",
+        verify.out
+    );
 
     let r = h.run("ci pr --build");
     assert!(!r.ok, "ci pr --build passed:\n{}", r.out);
-    assert!(r.out.contains("Failed task 1: \"teambit.compilation/compiler:TypeCheckCompile\"") && r.out.contains("error TS2322"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("Failed task 1: \"teambit.compilation/compiler:TypeCheckCompile\"")
+            && r.out.contains("error TS2322"),
+        "{}",
+        r.out
+    );
     assert!(remote_lanes(&h).is_empty(), "nothing exported");
 }

@@ -42,7 +42,10 @@ impl Start {
         let _ = s.read_to_end(&mut out);
         let text = String::from_utf8_lossy(&out).into_owned();
         let (head, body) = text.split_once("\r\n\r\n")?;
-        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
             return Some(dechunk(body));
         }
         Some(body.to_string())
@@ -61,12 +64,24 @@ impl Start {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|c| (format!("{}/{}", c["id"]["scope"].as_str().unwrap_or(""), c["id"]["name"].as_str().unwrap_or("")), c["server"]["url"].as_str().map(String::from)))
+            .map(|c| {
+                (
+                    format!(
+                        "{}/{}",
+                        c["id"]["scope"].as_str().unwrap_or(""),
+                        c["id"]["name"].as_str().unwrap_or("")
+                    ),
+                    c["server"]["url"].as_str().map(String::from),
+                )
+            })
             .collect()
     }
 
     fn server_of(&self, id: &str) -> Option<String> {
-        self.components().into_iter().find(|(c, _)| c == id).and_then(|(_, url)| url)
+        self.components()
+            .into_iter()
+            .find(|(c, _)| c == id)
+            .and_then(|(_, url)| url)
     }
 
     fn console(&self) -> String {
@@ -82,7 +97,11 @@ impl Start {
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        panic!("timed out waiting for {what}\ncomponents: {:?}\nconsole:\n{}", self.components(), self.console());
+        panic!(
+            "timed out waiting for {what}\ncomponents: {:?}\nconsole:\n{}",
+            self.components(),
+            self.console()
+        );
     }
 }
 
@@ -105,17 +124,34 @@ fn dechunk(mut body: &str) -> String {
 /// it's in use, and another port is tried.
 fn start(h: &Helper) -> Start {
     for attempt in 1..=5 {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let log = h.root.join(format!("start-{port}.log"));
         let child = Command::new(bin())
             .current_dir(&h.ws)
-            .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
-            .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+            .args([
+                "start",
+                "--port",
+                &port.to_string(),
+                "--no-browser",
+                "--skip-compilation",
+            ])
+            .env("HOME", h.root.join("home"))
+            .env("USERPROFILE", h.root.join("home"))
+            .env(
+                "LOCALAPPDATA",
+                h.root.join("home").join("AppData").join("Local"),
+            )
             .env("CI", "1")
             .env("BITX_BIT_CLOUD", "off")
             .env_remove("BITX_DEBUG")
             .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
-            .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
+            .stderr(Stdio::from(
+                std::fs::File::options().append(true).open(&log).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut s = Start { child, port, log };
@@ -129,9 +165,13 @@ fn start(h: &Helper) -> Start {
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        let taken = s.child.try_wait().ok().flatten().is_some() && s.console().contains(&format!("port {port} is in use"));
+        let taken = s.child.try_wait().ok().flatten().is_some()
+            && s.console().contains(&format!("port {port} is in use"));
         if !taken || attempt == 5 {
-            panic!("the UI didn't answer (bitx start exited, or 60s passed)\nconsole:\n{}", s.console());
+            panic!(
+                "the UI didn't answer (bitx start exited, or 60s passed)\nconsole:\n{}",
+                s.console()
+            );
         }
     }
     unreachable!()
@@ -139,10 +179,22 @@ fn start(h: &Helper) -> Start {
 
 /// Stand-ins for the prebuilt UI (@teambit/ui) and preview runtime (@teambit/preview) at bitx's pinned versions.
 fn ui_packages(h: &Helper) {
-    h.write("node_modules/@teambit/ui/package.json", &json!({ "name": "@teambit/ui", "version": UI_VERSION }).to_string());
-    h.write("node_modules/@teambit/ui/artifacts/ui-bundle/public/bit/workspace.html", "<!doctype html><title>workspace</title>");
-    h.write("node_modules/@teambit/preview/package.json", &json!({ "name": "@teambit/preview", "version": PREVIEW_VERSION }).to_string());
-    h.write("node_modules/@teambit/preview/artifacts/ui-bundle/static/js/main.stand-in.cjs", "exports.run = function () {};\n");
+    h.write(
+        "node_modules/@teambit/ui/package.json",
+        &json!({ "name": "@teambit/ui", "version": UI_VERSION }).to_string(),
+    );
+    h.write(
+        "node_modules/@teambit/ui/artifacts/ui-bundle/public/bit/workspace.html",
+        "<!doctype html><title>workspace</title>",
+    );
+    h.write(
+        "node_modules/@teambit/preview/package.json",
+        &json!({ "name": "@teambit/preview", "version": PREVIEW_VERSION }).to_string(),
+    );
+    h.write(
+        "node_modules/@teambit/preview/artifacts/ui-bundle/static/js/main.stand-in.cjs",
+        "exports.run = function () {};\n",
+    );
 }
 
 /// A stand-in env package `@acme/envs.<name>` (env id `acme.envs/<name>`): its preview's dev server answers every
@@ -150,7 +202,10 @@ fn ui_packages(h: &Helper) {
 fn stand_in_env(h: &Helper, name: &str, dev_env: &str) {
     let dir = format!("node_modules/@acme/envs.{name}");
     h.write(&format!("{dir}/package.json"), &json!({ "name": format!("@acme/envs.{name}"), "version": "1.0.0", "main": "dist/index.js" }).to_string());
-    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(
+        &format!("{dir}/dist/index.js"),
+        "module.exports = require('./env.bit-env.js');\n",
+    );
     h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
     h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
     h.write(
@@ -179,7 +234,11 @@ module.exports = {{
 
 /// Previews run on Node: without it on PATH there's nothing to preview.
 fn node_missing() -> bool {
-    Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true)
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
 }
 
 /// `comp` (a directory with an index.js), added on `env`
@@ -190,7 +249,12 @@ fn add_on_env(h: &Helper, comp: &str, env: &str) {
 
 /// `/__bitx/preview-status` for a preview URL: ready, starting or failed: …
 fn preview_status(s: &Start, url: &str) -> String {
-    s.request("GET", &format!("/__bitx/preview-status?path={}", url.replace('/', "%2F")), "").unwrap_or_default()
+    s.request(
+        "GET",
+        &format!("/__bitx/preview-status?path={}", url.replace('/', "%2F")),
+        "",
+    )
+    .unwrap_or_default()
 }
 
 #[test]
@@ -204,19 +268,36 @@ fn a_component_on_a_new_env_is_previewed_without_a_restart() {
     stand_in_env(&h, "env-b", "acme.dev/b");
     add_on_env(&h, "comp-a", "acme.envs/env-a");
     let s = start(&h);
-    let url_a = s.server_of("my-scope/comp-a").expect("comp-a has a preview server");
+    let url_a = s
+        .server_of("my-scope/comp-a")
+        .expect("comp-a has a preview server");
     assert!(url_a.contains("acme.envs/env-a"), "{url_a}");
-    s.wait_for(60, "env-a's preview server", |s| preview_status(s, &url_a) == "ready");
+    s.wait_for(60, "env-a's preview server", |s| {
+        preview_status(s, &url_a) == "ready"
+    });
 
     add_on_env(&h, "comp-b", "acme.envs/env-b");
-    s.wait_for(60, "comp-b in the UI, previewed by env-b's server", |s| s.server_of("my-scope/comp-b").is_some_and(|u| u.contains("acme.envs/env-b")));
+    s.wait_for(60, "comp-b in the UI, previewed by env-b's server", |s| {
+        s.server_of("my-scope/comp-b")
+            .is_some_and(|u| u.contains("acme.envs/env-b"))
+    });
     let url_b = s.server_of("my-scope/comp-b").unwrap();
-    s.wait_for(60, "env-b's preview server", |s| preview_status(s, &url_b) == "ready");
-    assert_eq!(s.request("GET", &url_b, "").as_deref(), Some("env-b"), "the request reaches env-b's dev server");
+    s.wait_for(60, "env-b's preview server", |s| {
+        preview_status(s, &url_b) == "ready"
+    });
+    assert_eq!(
+        s.request("GET", &url_b, "").as_deref(),
+        Some("env-b"),
+        "the request reaches env-b's dev server"
+    );
     // env-a's server kept running
     assert_eq!(preview_status(&s, &url_a), "ready");
     assert_eq!(s.request("GET", &url_a, "").as_deref(), Some("env-a"));
-    assert!(!s.console().contains("restart bitx start"), "{}", s.console());
+    assert!(
+        !s.console().contains("restart bitx start"),
+        "{}",
+        s.console()
+    );
 }
 
 #[test]
@@ -230,11 +311,17 @@ fn a_new_env_with_a_known_dev_env_joins_its_server() {
     stand_in_env(&h, "env-c", "acme.dev/shared");
     add_on_env(&h, "comp-a", "acme.envs/env-a");
     let s = start(&h);
-    let url_a = s.server_of("my-scope/comp-a").expect("comp-a has a preview server");
+    let url_a = s
+        .server_of("my-scope/comp-a")
+        .expect("comp-a has a preview server");
     add_on_env(&h, "comp-c", "acme.envs/env-c");
-    s.wait_for(60, "comp-c in the UI", |s| s.server_of("my-scope/comp-c").is_some());
+    s.wait_for(60, "comp-c in the UI", |s| {
+        s.server_of("my-scope/comp-c").is_some()
+    });
     // planned at runtime, it shares env-a's server (same dev env id)
-    s.wait_for(30, "env-c planned into env-a's server", |s| s.console().contains("new env"));
+    s.wait_for(30, "env-c planned into env-a's server", |s| {
+        s.console().contains("new env")
+    });
     assert_eq!(s.server_of("my-scope/comp-c"), Some(url_a));
 }
 
@@ -248,9 +335,13 @@ fn bitx_add_and_remove_show_in_the_ui() {
     assert!(s.components().iter().any(|(c, _)| c == "my-scope/comp1"));
     h.write("comp2/index.js", "module.exports = 2;\n");
     h.bit("add comp2");
-    s.wait_for(30, "comp2 in the UI", |s| s.components().iter().any(|(c, _)| c == "my-scope/comp2"));
+    s.wait_for(30, "comp2 in the UI", |s| {
+        s.components().iter().any(|(c, _)| c == "my-scope/comp2")
+    });
     h.bit("remove comp1 --silent");
-    s.wait_for(30, "comp1 gone from the UI", |s| !s.components().iter().any(|(c, _)| c == "my-scope/comp1"));
+    s.wait_for(30, "comp1 gone from the UI", |s| {
+        !s.components().iter().any(|(c, _)| c == "my-scope/comp1")
+    });
 }
 
 #[test]
@@ -259,17 +350,39 @@ fn a_new_manifest_package_shows_in_the_ui() {
     ui_packages(&h);
     // manifest mode: no .bitmap, components are the root package.json's workspaces
     h.remove(".bitmap");
-    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
-    h.write("packages/one/package.json", &json!({ "name": "one", "version": "1.0.0" }).to_string());
+    h.write(
+        "package.json",
+        &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string(),
+    );
+    h.write(
+        "packages/one/package.json",
+        &json!({ "name": "one", "version": "1.0.0" }).to_string(),
+    );
     h.write("packages/one/index.js", "module.exports = 1;\n");
     let s = start(&h);
-    let names = |s: &Start| s.components().into_iter().map(|(c, _)| c.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>();
-    assert!(names(&s).contains(&"one".to_string()), "{:?}", s.components());
-    h.write("packages/two/package.json", &json!({ "name": "two", "version": "1.0.0" }).to_string());
+    let names = |s: &Start| {
+        s.components()
+            .into_iter()
+            .map(|(c, _)| c.rsplit('/').next().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        names(&s).contains(&"one".to_string()),
+        "{:?}",
+        s.components()
+    );
+    h.write(
+        "packages/two/package.json",
+        &json!({ "name": "two", "version": "1.0.0" }).to_string(),
+    );
     h.write("packages/two/index.js", "module.exports = 2;\n");
-    s.wait_for(30, "packages/two in the UI", |s| names(s).contains(&"two".to_string()));
+    s.wait_for(30, "packages/two in the UI", |s| {
+        names(s).contains(&"two".to_string())
+    });
     h.remove("packages/two");
-    s.wait_for(30, "packages/two gone from the UI", |s| !names(s).contains(&"two".to_string()));
+    s.wait_for(30, "packages/two gone from the UI", |s| {
+        !names(s).contains(&"two".to_string())
+    });
 }
 
 /// A stand-in env `@acme/envs.refresh` whose dev server builds with webpack (a stand-in that returns the config it
@@ -277,14 +390,30 @@ fn a_new_manifest_package_shows_in_the_ui() {
 /// @bitdev/react.webpack.refresh-overlay 0.0.6) predates `clearRuntimeErrors`; the server answers with the overlay
 /// module the bundler would get.
 fn refresh_env(h: &Helper) {
-    h.write("node_modules/webpack/package.json", &json!({ "name": "webpack", "version": "5.0.0", "main": "lib/index.js" }).to_string());
-    h.write("node_modules/webpack/lib/index.js", "module.exports = function webpack(config) { return config; };\n");
+    h.write(
+        "node_modules/webpack/package.json",
+        &json!({ "name": "webpack", "version": "5.0.0", "main": "lib/index.js" }).to_string(),
+    );
+    h.write(
+        "node_modules/webpack/lib/index.js",
+        "module.exports = function webpack(config) { return config; };\n",
+    );
     let dir = "node_modules/@acme/envs.refresh";
-    h.write(&format!("{dir}/package.json"), &json!({ "name": "@acme/envs.refresh", "version": "1.0.0", "main": "dist/index.js" }).to_string());
-    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(
+        &format!("{dir}/package.json"),
+        &json!({ "name": "@acme/envs.refresh", "version": "1.0.0", "main": "dist/index.js" })
+            .to_string(),
+    );
+    h.write(
+        &format!("{dir}/dist/index.js"),
+        "module.exports = require('./env.bit-env.js');\n",
+    );
     h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
     h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
-    h.write(&format!("{dir}/dist/overlay.js"), "module.exports = { showCompileError: () => 'own', handleRuntimeError: () => 'own' };\n");
+    h.write(
+        &format!("{dir}/dist/overlay.js"),
+        "module.exports = { showCompileError: () => 'own', handleRuntimeError: () => 'own' };\n",
+    );
     h.write(
         &format!("{dir}/dist/env.bit-env.js"),
         r#"const http = require('http');
@@ -323,19 +452,36 @@ fn an_old_refresh_overlay_gets_an_es_module_shim_the_bundler_can_load() {
     refresh_env(&h);
     add_on_env(&h, "comp-r", "acme.envs/refresh");
     let s = start(&h);
-    let url = s.server_of("my-scope/comp-r").expect("comp-r has a preview server");
-    s.wait_for(60, "the env's preview server", |s| preview_status(s, &url) == "ready");
+    let url = s
+        .server_of("my-scope/comp-r")
+        .expect("comp-r has a preview server");
+    s.wait_for(60, "the env's preview server", |s| {
+        preview_status(s, &url) == "ready"
+    });
     let shim = s.request("GET", &url, "").expect("the dev server answers");
     // an ES module in a node_modules dir: rspack bundled the CommonJS shim as an ES module, `require` left as is
     // ("require is not defined" in the browser: no preview rendered), and outside node_modules the refresh loader
     // and the env's Babel rule processed it
-    assert!(shim.contains("bitx-refresh-overlay") && shim.replace('\\', "/").contains("/node_modules/") && shim.ends_with(".mjs"), "{shim}");
+    assert!(
+        shim.contains("bitx-refresh-overlay")
+            && shim.replace('\\', "/").contains("/node_modules/")
+            && shim.ends_with(".mjs"),
+        "{shim}"
+    );
     // the env's own functions, and what the old overlay lacks as no-ops
     let check = format!(
         "import {{ pathToFileURL }} from 'url'; const o = await import(pathToFileURL({shim:?}).href); console.log([o.showCompileError(), o.handleRuntimeError(), typeof o.clearRuntimeErrors, typeof o.clearCompileError, typeof o.default.clearRuntimeErrors].join(' '));"
     );
-    let out = Command::new("node").args(["--input-type=module", "-e", &check]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "own own function function function", "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .args(["--input-type=module", "-e", &check])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "own own function function function",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The default preview (an rspack React preview, for envs that run only on Bit's runtime) is installed into ~/.bitx by
@@ -349,16 +495,34 @@ fn the_default_preview_is_installed_by_start() {
     let h = Helper::new();
     let runtime = h.root.join("home/.bitx/runtime");
     for e in std::fs::read_dir(&runtime).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with("default-preview-") {
+        if e.file_name()
+            .to_string_lossy()
+            .starts_with("default-preview-")
+        {
             unlink(&e.path());
         }
     }
     let default_previews = || -> Vec<String> {
-        std::fs::read_dir(&runtime).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("default-preview-") && !n.ends_with(".lock")).collect()
+        std::fs::read_dir(&runtime)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("default-preview-") && !n.ends_with(".lock"))
+            .collect()
     };
     let reg = h.npm_registry(&[]);
     reg.route_all(&h);
-    for (name, version) in [("@teambit/rspack.dev-services.preview.react-preview", "1.0.10"), ("react", "19.2.7"), ("react-dom", "19.2.7"), ("@mdx-js/react", "3.0.0"), ("@teambit/mdx.ui.mdx-scope-context", "1.0.0")] {
+    for (name, version) in [
+        (
+            "@teambit/rspack.dev-services.preview.react-preview",
+            "1.0.10",
+        ),
+        ("react", "19.2.7"),
+        ("react-dom", "19.2.7"),
+        ("@mdx-js/react", "3.0.0"),
+        ("@teambit/mdx.ui.mdx-scope-context", "1.0.0"),
+    ] {
         reg.publish(&h, &Package::new(name, version));
     }
     ui_packages(&h);
@@ -368,7 +532,14 @@ fn the_default_preview_is_installed_by_start() {
     assert!(default_previews().is_empty(), "{:?}", default_previews());
     let s = start(&h);
     s.wait_for(120, "the default preview's install into ~/.bitx", |_| {
-        default_previews().iter().any(|d| runtime.join(d).join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists())
+        default_previews().iter().any(|d| {
+            runtime
+                .join(d)
+                .join(
+                    "node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json",
+                )
+                .exists()
+        })
     });
 }
 
@@ -378,14 +549,24 @@ fn the_default_preview_is_installed_by_start() {
 /// appends its pid and the process's first argument (a preview host's mode: probe, serve) to `loads.txt` in the
 /// workspace.
 fn rspack_env(h: &Helper, version: &str, flag: &str) {
-    h.write("node_modules/@rspack/core/package.json", &json!({ "name": "@rspack/core", "version": version, "main": "index.js" }).to_string());
+    h.write(
+        "node_modules/@rspack/core/package.json",
+        &json!({ "name": "@rspack/core", "version": version, "main": "index.js" }).to_string(),
+    );
     h.write(
         "node_modules/@rspack/core/index.js",
         &format!("function rspack(options) {{ return {{ options, hooks: {{ done: {{ tap() {{}} }} }} }}; }}\nrspack.rspackVersion = {version:?};\nmodule.exports = rspack;\n"),
     );
     let dir = "node_modules/@acme/envs.rs";
-    h.write(&format!("{dir}/package.json"), &json!({ "name": "@acme/envs.rs", "version": "1.0.0", "main": "dist/index.js" }).to_string());
-    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(
+        &format!("{dir}/package.json"),
+        &json!({ "name": "@acme/envs.rs", "version": "1.0.0", "main": "dist/index.js" })
+            .to_string(),
+    );
+    h.write(
+        &format!("{dir}/dist/index.js"),
+        "module.exports = require('./env.bit-env.js');\n",
+    );
     h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
     h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
     h.write(
@@ -422,8 +603,12 @@ module.exports = {{
 /// What the stand-in rspack env's dev server answers (`rspack_env`), from a start that's running
 fn rspack_answer(h: &Helper) -> (Start, Value) {
     let s = start(h);
-    let url = s.server_of("my-scope/comp-rs").expect("comp-rs has a preview server");
-    s.wait_for(60, "the env's preview server", |s| preview_status(s, &url) == "ready");
+    let url = s
+        .server_of("my-scope/comp-rs")
+        .expect("comp-rs has a preview server");
+    s.wait_for(60, "the env's preview server", |s| {
+        preview_status(s, &url) == "ready"
+    });
     let body = s.request("GET", &url, "").expect("the dev server answers");
     let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
     (s, v)
@@ -431,7 +616,12 @@ fn rspack_answer(h: &Helper) -> (Start, Value) {
 
 /// The processes that loaded the stand-in env as a dev server (`rspack_env`), in the order they loaded it
 fn server_loads(h: &Helper) -> Vec<u64> {
-    std::fs::read_to_string(h.ws.join("loads.txt")).unwrap_or_default().lines().filter_map(|l| l.strip_suffix(" serve")).filter_map(|p| p.parse().ok()).collect()
+    std::fs::read_to_string(h.ws.join("loads.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_suffix(" serve"))
+        .filter_map(|p| p.parse().ok())
+        .collect()
 }
 
 /// rspack 1.x keeps its persistent cache under `experiments.cache` (its top-level `cache` is a boolean: an object there
@@ -451,10 +641,18 @@ fn a_dev_servers_rspack_gets_a_persistent_cache_keyed_on_its_config() {
     assert_eq!(first["cache"], true, "{first}");
     let cache = &first["experiments"]["cache"];
     assert_eq!(cache["type"], "persistent", "{first}");
-    let dir = cache["storage"]["directory"].as_str().unwrap_or_default().replace('\\', "/");
-    assert!(dir.contains("node_modules/.cache/bitx/rspack/acme.envs_rs") && dir.ends_with("-0"), "{dir}");
+    let dir = cache["storage"]["directory"]
+        .as_str()
+        .unwrap_or_default()
+        .replace('\\', "/");
+    assert!(
+        dir.contains("node_modules/.cache/bitx/rspack/acme.envs_rs") && dir.ends_with("-0"),
+        "{dir}"
+    );
     // the workspace's component packages aren't managed (their dist changes without a version change): pnpm's store is
-    let managed = cache["snapshot"]["managedPaths"][0].as_str().unwrap_or_default();
+    let managed = cache["snapshot"]["managedPaths"][0]
+        .as_str()
+        .unwrap_or_default();
     assert!(managed.contains(".pnpm"), "{managed}");
     let version = cache["version"].as_str().unwrap_or_default().to_string();
     assert!(version.starts_with("acme.envs/rs"), "{version}");
@@ -462,24 +660,39 @@ fn a_dev_servers_rspack_gets_a_persistent_cache_keyed_on_its_config() {
     // the same config: the same cache
     let (s, again) = rspack_answer(&h);
     drop(s);
-    assert_eq!(again["experiments"]["cache"]["version"], version.as_str(), "{again}");
+    assert_eq!(
+        again["experiments"]["cache"]["version"],
+        version.as_str(),
+        "{again}"
+    );
 
     // a loader option changed: another version - nothing built the old way is reused
     rspack_env(&h, "1.7.0", "two");
     let (s, changed) = rspack_answer(&h);
     drop(s);
-    let other = changed["experiments"]["cache"]["version"].as_str().unwrap_or_default();
-    assert!(other.starts_with("acme.envs/rs") && other != version, "{version} → {other}");
+    let other = changed["experiments"]["cache"]["version"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        other.starts_with("acme.envs/rs") && other != version,
+        "{version} → {other}"
+    );
 
     // rspack 2 takes it at the top level; rspack before 1.2 has none, and keeps its config
     rspack_env(&h, "2.0.0", "two");
     let (s, v2) = rspack_answer(&h);
     drop(s);
     assert_eq!(v2["cache"]["type"], "persistent", "{v2}");
-    assert!(v2["experiments"].is_null() || v2["experiments"]["cache"].is_null(), "{v2}");
+    assert!(
+        v2["experiments"].is_null() || v2["experiments"]["cache"].is_null(),
+        "{v2}"
+    );
     rspack_env(&h, "1.1.0", "two");
     let (_s, old) = rspack_answer(&h);
-    assert!(old["cache"].is_null() && old["experiments"].is_null(), "{old}");
+    assert!(
+        old["cache"].is_null() && old["experiments"].is_null(),
+        "{old}"
+    );
 }
 
 /// The servers a start warmed are started by the next one as soon as it begins - loading their env while it compiles
@@ -496,8 +709,15 @@ fn a_warm_server_starts_with_the_next_start_and_its_env_loads_once() {
     let (s, _) = rspack_answer(&h);
     drop(s);
     let warm = h.ws.join("node_modules/.cache/bitx/preview/warm.json");
-    let listed: Value = serde_json::from_slice(&std::fs::read(&warm).expect("the warm servers are kept")).unwrap();
-    assert_eq!(listed[0]["id"].as_str().map(|i| i.starts_with("acme.envs/rs")), Some(true), "{listed}");
+    let listed: Value =
+        serde_json::from_slice(&std::fs::read(&warm).expect("the warm servers are kept")).unwrap();
+    assert_eq!(
+        listed[0]["id"]
+            .as_str()
+            .map(|i| i.starts_with("acme.envs/rs")),
+        Some(true),
+        "{listed}"
+    );
     let before = server_loads(&h).len();
     let (s, v) = rspack_answer(&h);
     let after = server_loads(&h);

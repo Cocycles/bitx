@@ -178,7 +178,11 @@ fn setup_default(h: &Helper) {
     // component packages live: offline stand-ins from the case's registry instead (`common::standins`)
     h.serve_standins();
     add_ws_key(h, "teambit.preview/preview", json!({ "disabled": true }));
-    add_ws_key(h, "teambit.component/issues", json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }));
+    add_ws_key(
+        h,
+        "teambit.component/issues",
+        json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }),
+    );
 }
 
 // ---------------------------------------------------------------- envs
@@ -239,17 +243,29 @@ fn generate_env_jsonc(h: &Helper, dir: &str, options: &Value) {
     if let Some(ext) = options.get("extends") {
         v["extends"] = ext.clone();
     }
-    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        &format!("{dir}/env.jsonc"),
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setCustomNewEnv(undefined, undefined, envJsonc, runInstall, targetFolder, id)`: the `react-based-env` fixture
 /// (a `*.bit-env.ts` extending `@teambit/react.react-env`) in `folder`, tracked (as `id` when given), its env.jsonc,
 /// `teambit.envs/env` on its variant and as its env, linked, and - with `run_install` - `install
 /// @teambit/react.react-env@1.3.5` (pinned in the workspace policy first, as legacy does).
-fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: Option<&str>, id: Option<&str>) -> String {
+fn set_custom_new_env(
+    h: &Helper,
+    env_jsonc: &Value,
+    run_install: bool,
+    folder: Option<&str>,
+    id: Option<&str>,
+) -> String {
     let dir = folder.unwrap_or("react-based-env");
     let mut v = workspace_jsonc(h);
-    let deps = v[DR]["policy"]["dependencies"].as_object().cloned().unwrap_or_default();
+    let deps = v[DR]["policy"]["dependencies"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut deps = Value::Object(deps);
     deps["@teambit/react.react-env"] = json!("1.3.5");
     if !v[DR]["policy"].is_object() {
@@ -258,7 +274,10 @@ fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: 
     v[DR]["policy"]["dependencies"] = deps;
     write_workspace_jsonc(h, &v);
     h.write(&format!("{dir}/index.ts"), REACT_BASED_ENV_INDEX);
-    h.write(&format!("{dir}/my-react-env.bit-env.ts"), REACT_BASED_ENV_MAIN);
+    h.write(
+        &format!("{dir}/my-react-env.bit-env.ts"),
+        REACT_BASED_ENV_MAIN,
+    );
     match id {
         Some(id) => h.bit(&format!("add {dir} -i {id}")),
         None => h.bit(&format!("add {dir}")),
@@ -283,23 +302,39 @@ fn show(h: &Helper, id: &str) -> Value {
 /// `showComponentParsedHarmonyByTitle(id, title)`.
 fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let s = show(h, id);
-    s.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
+    s.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == title)
+        .map(|f| f["json"].clone())
+        .unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
 }
 
 /// `showAspectConfig(id, aspect)`.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let conf = show_fragment(h, id, "configuration");
-    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
+    conf.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
 }
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies`.
 fn dr_deps(h: &Helper, id: &str) -> Vec<Value> {
-    aspect_config(h, id, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default()
+    aspect_config(h, id, DR)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn dr_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let deps = dr_deps(h, id);
-    deps.iter().find(|d| d["id"] == dep).cloned().unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
+    deps.iter()
+        .find(|d| d["id"] == dep)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
 }
 
 /// `showComponentParsed(id)` (`bit show --json --legacy`, which bitx doesn't have): the legacy component's
@@ -309,15 +344,29 @@ fn legacy_packages(h: &Helper, id: &str, lifecycle: &str) -> serde_json::Map<Str
     dr_deps(h, id)
         .into_iter()
         .filter(|d| d["__type"] == "package" && d["lifecycle"] == lifecycle)
-        .map(|d| (d["id"].as_str().unwrap_or_default().to_string(), d["version"].clone()))
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap_or_default().to_string(),
+                d["version"].clone(),
+            )
+        })
         .collect()
 }
 
 /// `resolveFrom(<ws>/<from>, [<pkg>/package.json]).version`: node's resolution from a workspace directory.
 fn resolved_version(h: &Helper, from: &str, pkg: &str) -> String {
     let script = format!("process.stdout.write(require(require.resolve('{pkg}/package.json', {{ paths: [process.argv[1]] }})).version)");
-    let out = std::process::Command::new("node").arg("-e").arg(script).arg(h.path(from)).output().unwrap();
-    assert!(out.status.success(), "{pkg} doesn't resolve from {from}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(h.path(from))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{pkg} doesn't resolve from {from}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -336,10 +385,17 @@ fn deps_set_wins_over_workspace_policy_and_env_peers() {
         &json!({ "peers": [{ "name": "is-positive", "supportedRange": "^3.0.0", "version": "3.0.0" }] }),
     );
     add_to_variant(&h, "custom-react", "teambit.envs/env", json!({}));
-    add_dr_key(&h, "policy", json!({ "dependencies": { "is-positive": "1.0.0" } }));
+    add_dr_key(
+        &h,
+        "policy",
+        json!({ "dependencies": { "is-positive": "1.0.0" } }),
+    );
     h.bit("deps set custom-react/env1 is-positive@2.0.0");
     h.bit("install");
-    assert_eq!(resolved_version(&h, "custom-react/env1", "is-positive"), "2.0.0");
+    assert_eq!(
+        resolved_version(&h, "custom-react/env1", "is-positive"),
+        "2.0.0"
+    );
 }
 
 // ---------------------------------------------------------------- env own dependency
@@ -356,5 +412,8 @@ fn env_own_peer_is_a_dependency_of_the_env() {
         Some("custom-react/env1"),
     );
     h.bit("install");
-    assert_eq!(dr_dep(&h, "custom-react/env1", "react")["version"], "16.0.0");
+    assert_eq!(
+        dr_dep(&h, "custom-react/env1", "react")["version"],
+        "16.0.0"
+    );
 }

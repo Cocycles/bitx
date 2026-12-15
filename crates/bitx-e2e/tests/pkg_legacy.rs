@@ -69,7 +69,10 @@ fn strip_jsonc(s: &str) -> String {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn add_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
@@ -94,8 +97,13 @@ fn two_components(h: &Helper) {
 /// The package.json `bitx build` wrote for the component whose package name ends with `pkg_suffix` (the capsule's).
 fn built_package_json(h: &Helper, pkg_suffix: &str) -> Value {
     let build = h.path("build");
-    for e in fs::read_dir(&build).unwrap_or_else(|e| panic!("{}: {e}", build.display())).flatten() {
-        let Ok(s) = fs::read_to_string(e.path().join("package.json")) else { continue };
+    for e in fs::read_dir(&build)
+        .unwrap_or_else(|e| panic!("{}: {e}", build.display()))
+        .flatten()
+    {
+        let Ok(s) = fs::read_to_string(e.path().join("package.json")) else {
+            continue;
+        };
         let v: Value = serde_json::from_str(&s).unwrap();
         if v["name"].as_str().is_some_and(|n| n.ends_with(pkg_suffix)) {
             return v;
@@ -108,7 +116,12 @@ fn built_package_json(h: &Helper, pkg_suffix: &str) -> Value {
 fn user_config() -> Helper {
     let h = Helper::with_remote(R);
     two_components(&h);
-    add_to_variant(&h, "bar", "teambit.pkg/pkg", json!({ "packageJson": { "some-key": "some-val" } }));
+    add_to_variant(
+        &h,
+        "bar",
+        "teambit.pkg/pkg",
+        json!({ "packageJson": { "some-key": "some-val" } }),
+    );
     h.bit("install");
     h.bit("build --dir build");
     h
@@ -125,7 +138,9 @@ fn user_config_is_in_the_configured_components_package_json() {
 #[test]
 fn user_config_is_not_in_another_components_package_json() {
     let h = user_config();
-    assert!(built_package_json(&h, "utils.is-type").get("some-key").is_none());
+    assert!(built_package_json(&h, "utils.is-type")
+        .get("some-key")
+        .is_none());
 }
 
 /// 'config added by the user' > 'after import' > 'should have the updated config in the package.json of the configured component in capsule'
@@ -147,7 +162,10 @@ fn extension_config() -> Helper {
     two_components(&h);
     let dir = "extension-add-config/simple-config";
     h.write(&format!("{dir}/index.ts"), SIMPLE_CONFIG_INDEX);
-    h.write(&format!("{dir}/simple-config.extension.ts"), SIMPLE_CONFIG_EXT);
+    h.write(
+        &format!("{dir}/simple-config.extension.ts"),
+        SIMPLE_CONFIG_EXT,
+    );
     h.bit(&format!("add {dir}"));
     add_to_variant(&h, dir, "teambit.harmony/aspect", json!({}));
     add_to_variant(&h, "bar", "my-scope/simple-config", json!({ "key": "val" }));
@@ -163,12 +181,17 @@ fn extension_config() -> Helper {
 #[ignore = "bitx missing: a workspace aspect's provider (pkg.registerPackageJsonNewProps) isn't run; its props aren't in the built package.json"]
 fn extension_config_is_in_the_package_json_of_the_component_with_the_extension() {
     let h = extension_config();
-    assert_eq!(built_package_json(&h, "bar.foo")["my-custom-key"], "my-custom-val");
+    assert_eq!(
+        built_package_json(&h, "bar.foo")["my-custom-key"],
+        "my-custom-val"
+    );
 }
 
 /// 'config added by extension' > 'extension that add simple config' > 'should not have the updated config in the package.json of another component without the defined extension in capsule'
 #[test]
 fn extension_config_is_not_in_another_components_package_json() {
     let h = extension_config();
-    assert!(built_package_json(&h, "utils.is-type").get("my-custom-key").is_none());
+    assert!(built_package_json(&h, "utils.is-type")
+        .get("my-custom-key")
+        .is_none());
 }

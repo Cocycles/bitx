@@ -51,7 +51,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -168,7 +174,10 @@ fn add_to_variant(h: &Helper, variant: &str, key: &str, val: Value) {
         v["teambit.workspace/variants"][variant] = json!({});
     }
     v["teambit.workspace/variants"][variant][key] = val;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `expectStatusToBeClean`: every status section empty, except `componentsWithIssues`.
@@ -186,12 +195,19 @@ fn assert_clean(h: &Helper) {
 
 /// The components listed in the scope directory's index.json: (scope, name).
 fn scope_components(h: &Helper, scope: &str) -> Vec<(String, String)> {
-    let idx: Value = serde_json::from_str(&fs::read_to_string(h.root.join(scope).join("index.json")).unwrap()).unwrap();
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(h.root.join(scope).join("index.json")).unwrap())
+            .unwrap();
     idx["components"]
         .as_array()
         .unwrap_or_else(|| panic!("{scope}/index.json has no components: {idx}"))
         .iter()
-        .map(|c| (c["id"]["scope"].as_str().unwrap_or_default().to_string(), c["id"]["name"].as_str().unwrap_or_default().to_string()))
+        .map(|c| {
+            (
+                c["id"]["scope"].as_str().unwrap_or_default().to_string(),
+                c["id"]["name"].as_str().unwrap_or_default().to_string(),
+            )
+        })
         .collect()
 }
 
@@ -215,10 +231,18 @@ fn cat_component(h: &Helper, id: &str, scope: Option<&str>) -> Option<Value> {
 
 fn sha1(s: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut c = Command::new(sha1_tool())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
     c.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     let out = c.wait_with_output().unwrap();
-    String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().to_string()
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// The hash of the VersionHistory object of `id` (`scope/name`): sha1 of `<id>:VersionHistory`.
@@ -228,7 +252,11 @@ fn vh_hash(id: &str) -> String {
 
 /// `catVersionHistory(id, <dir of scope>)`: an empty one when the object is missing (as legacy's command returns).
 fn vh(h: &Helper, id: &str, scope: &str) -> Value {
-    let r = h.run(&format!("cat-object {} --scope {}", vh_hash(id), h.root.join(scope).display()));
+    let r = h.run(&format!(
+        "cat-object {} --scope {}",
+        vh_hash(id),
+        h.root.join(scope).display()
+    ));
     if !r.ok {
         return json!({ "versions": [] });
     }
@@ -238,7 +266,12 @@ fn vh(h: &Helper, id: &str, scope: &str) -> Value {
 /// `fs.deleteRemoteObject(getHashPathOfObject(hash))`: the object file `objects/<2>/<38>` of the scope directory (when
 /// there: bitx's lane export may not have sent it in the first place, which the case's "it's missing" check covers).
 fn delete_object(h: &Helper, scope: &str, hash: &str) {
-    let p = h.root.join(scope).join("objects").join(&hash[..2]).join(&hash[2..]);
+    let p = h
+        .root
+        .join(scope)
+        .join("objects")
+        .join(&hash[..2])
+        .join(&hash[2..]);
     let _ = fs::remove_file(&p);
 }
 
@@ -248,11 +281,21 @@ fn run_action(h: &Helper, name: &str, remote: &str, options: &Value) {
     let out = Command::new(bin())
         .current_dir(&h.ws)
         .args(["run-action", name, remote, &options.to_string()])
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
         .env("CI", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "bit run-action {name} {remote} failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "bit run-action {name} {remote} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The versions of each `status --json` stagedComponents entry.
@@ -262,7 +305,12 @@ fn staged_versions(h: &Helper) -> Vec<(String, usize)> {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|c| (c["id"].as_str().unwrap_or_default().to_string(), c["versions"].as_array().map(|a| a.len()).unwrap_or(0)))
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap_or_default().to_string(),
+                c["versions"].as_array().map(|a| a.len()).unwrap_or(0),
+            )
+        })
         .collect()
 }
 
@@ -302,13 +350,29 @@ fn exporting_a_lane_with_components_of_two_scopes() {
     let m = multiple_scopes();
     let h = &m.h;
     sw(h, "export");
-    let staged = h.ws.join(".bit").join("staged-config").join(R).join("dev.json");
-    let entries = fs::read_to_string(&staged).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_array().map(|a| a.len())).unwrap_or(0);
-    assert_eq!(entries, 0, "the lane's staged-config is emptied by the export ({})", staged.display());
+    let staged =
+        h.ws.join(".bit")
+            .join("staged-config")
+            .join(R)
+            .join("dev.json");
+    let entries = fs::read_to_string(&staged)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().map(|a| a.len()))
+        .unwrap_or(0);
+    assert_eq!(
+        entries,
+        0,
+        "the lane's staged-config is emptied by the export ({})",
+        staged.display()
+    );
     let comps = scope_components(h, R);
     let bar2: Vec<_> = comps.iter().filter(|(_, n)| n == "bar2").collect();
     assert!(!bar2.is_empty(), "bar2 is on the lane scope: {comps:?}");
-    assert!(bar2.iter().all(|(s, _)| s == R2), "bar2 keeps its scope {R2} on the remote: {comps:?}");
+    assert!(
+        bar2.iter().all(|(s, _)| s == R2),
+        "bar2 keeps its scope {R2} on the remote: {comps:?}"
+    );
 }
 
 /// bit lane multiple scopes › multiple scopes › importing the lane › should not show the component as staged
@@ -322,7 +386,10 @@ fn importing_a_lane_with_components_of_two_scopes_is_clean() {
     let b = h.another_workspace("ws2", R);
     sw(&b, &format!("switch {R}/dev --get-all"));
     let bm = b.bitmap();
-    assert!(bm.get("bar1").is_some() && bm.get("bar2").is_some(), "both lane components are in the workspace: {bm}");
+    assert!(
+        bm.get("bar1").is_some() && bm.get("bar2").is_some(),
+        "both lane components are in the workspace: {bm}"
+    );
     assert_clean(&b);
 }
 
@@ -335,7 +402,12 @@ fn add_applies_a_variants_default_scope() {
     h.write("bar2/foo2.js", "console.log(\"v1\");");
     add_to_variant(&h, "bar2", "defaultScope", json!(R2));
     h.bit("add bar2");
-    assert_eq!(h.bitmap()["bar2"]["defaultScope"], R2, ".bitmap: {}", h.bitmap());
+    assert_eq!(
+        h.bitmap()["bar2"]["defaultScope"],
+        R2,
+        ".bitmap: {}",
+        h.bitmap()
+    );
 }
 
 /// The same variant, tagged: `defaultScope` (like `propagate` and `exclude`, legacy variants' INTERNAL_FIELDS)
@@ -355,9 +427,18 @@ fn a_variants_default_scope_is_not_an_extension() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| e["name"].as_str().or_else(|| e["extensionId"]["name"].as_str()).unwrap_or_default().to_string())
+        .map(|e| {
+            e["name"]
+                .as_str()
+                .or_else(|| e["extensionId"]["name"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect();
-    assert!(!names.iter().any(|n| n == "defaultScope"), "extensions: {names:?}");
+    assert!(
+        !names.iter().any(|n| n == "defaultScope"),
+        "extensions: {names:?}"
+    );
 }
 
 /// legacy's `linkAndRewire()` (`bit link --rewire`, the setup of "multiple scopes when the components are new"): bar1's
@@ -365,12 +446,19 @@ fn a_variants_default_scope_is_not_an_extension() {
 #[test]
 fn link_rewire_rewrites_relative_requires() {
     let h = two_scopes(false);
-    h.write("bar1/index.js", "const bar2 = require(\"../bar2\"); console.log(bar2);");
+    h.write(
+        "bar1/index.js",
+        "const bar2 = require(\"../bar2\"); console.log(bar2);",
+    );
     h.write("bar2/index.js", "console.log(\"v1\");");
     h.bit("add bar1");
     h.bit(&format!("add bar2 --scope {R2}"));
     h.bit("link --rewire");
-    assert!(h.read("bar1/index.js").contains(&format!("@{R2}/bar2")), "bar1 requires bar2's package: {}", h.read("bar1/index.js"));
+    assert!(
+        h.read("bar1/index.js").contains(&format!("@{R2}/bar2")),
+        "bar1 requires bar2's package: {}",
+        h.read("bar1/index.js")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -379,7 +467,10 @@ fn link_rewire_rewrites_relative_requires() {
 /// bar1 requires bar2 (scope R2, `add --scope`; the require as `link --rewire` writes it), both new, snapped on a lane and exported.
 fn new_components_of_two_scopes() -> Helper {
     let h = two_scopes(false);
-    h.write("bar1/index.js", &format!("const bar2 = require(\"@{R2}/bar2\"); console.log(bar2);"));
+    h.write(
+        "bar1/index.js",
+        &format!("const bar2 = require(\"@{R2}/bar2\"); console.log(bar2);"),
+    );
     h.write("bar2/index.js", "console.log(\"v1\");");
     h.bit("add bar1");
     h.bit(&format!("add bar2 --scope {R2}"));
@@ -397,7 +488,12 @@ fn exporting_new_components_of_two_scopes_keeps_their_scopes() {
     let h = new_components_of_two_scopes();
     assert_eq!(h.bitmap()["bar2"]["scope"], R2, ".bitmap: {}", h.bitmap());
     let lane = cat_lane(&h, "dev");
-    let bar2 = lane["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == "bar2").unwrap_or_else(|| panic!("bar2 not on the lane: {lane}"));
+    let bar2 = lane["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == "bar2")
+        .unwrap_or_else(|| panic!("bar2 not on the lane: {lane}"));
     assert_eq!(bar2["id"]["scope"], R2, "lane object: {lane}");
 }
 
@@ -458,9 +554,15 @@ fn exporting_a_lane_with_a_new_component_that_its_scope_already_has_fails() {
     h.bit("lane create dev");
     h.bit("snap");
     h.fails("export");
-    let idx: Value = serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap_or_else(|_| "{}".into())).unwrap();
+    let idx: Value = serde_json::from_str(
+        &fs::read_to_string(h.root.join(R).join("index.json")).unwrap_or_else(|_| "{}".into()),
+    )
+    .unwrap();
     let lanes = idx["lanes"].as_array().cloned().unwrap_or_default();
-    assert!(lanes.iter().all(|l| l["id"]["name"] != "dev"), "the lane isn't exported: {idx}");
+    assert!(
+        lanes.iter().all(|l| l["id"]["name"] != "dev"),
+        "the lane isn't exported: {idx}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -474,8 +576,17 @@ fn exporting_a_lane_with_a_component_of_a_missing_scope() {
     h.bit("lane create dev");
     h.bit("snap");
     sw(&h, "export");
-    let idx: Value = serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap()).unwrap();
-    assert!(idx["lanes"].as_array().into_iter().flatten().any(|l| l["id"]["name"] == "dev"), "the lane is on the remote: {idx}");
+    let idx: Value =
+        serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap())
+            .unwrap();
+    assert!(
+        idx["lanes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|l| l["id"]["name"] == "dev"),
+        "the lane is on the remote: {idx}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -514,7 +625,11 @@ fn history_in_two_scopes() -> History {
     let comp = cat_component(&h, &format!("{R2}/comp1"), None).unwrap();
     let first_tag = comp["versions"]["0.0.1"].as_str().unwrap().to_string();
     let remote_after_export = snapshot_scope(&h, R, "after-export");
-    History { h, first_tag, remote_after_export }
+    History {
+        h,
+        first_tag,
+        remote_after_export,
+    }
 }
 
 fn first_tag_on_lane_scope(h: &Helper) -> Option<Value> {
@@ -529,9 +644,20 @@ fn fetch_missing_history_action() {
     let h = &s.h;
     restore_scope(h, R, &s.remote_after_export);
     delete_object(h, R, &s.first_tag);
-    assert!(first_tag_on_lane_scope(h).is_none(), "0.0.1 is gone from the lane scope");
-    run_action(h, "FetchMissingHistory", R, &json!({ "ids": [format!("{R2}/comp1")] }));
-    assert!(first_tag_on_lane_scope(h).is_some(), "0.0.1 is back on the lane scope");
+    assert!(
+        first_tag_on_lane_scope(h).is_none(),
+        "0.0.1 is gone from the lane scope"
+    );
+    run_action(
+        h,
+        "FetchMissingHistory",
+        R,
+        &json!({ "ids": [format!("{R2}/comp1")] }),
+    );
+    assert!(
+        first_tag_on_lane_scope(h).is_some(),
+        "0.0.1 is back on the lane scope"
+    );
 }
 
 /// bit lane multiple scopes › multiple scopes - fetching missing history into the lane-scope › using the
@@ -545,11 +671,29 @@ fn fetch_version_history_action() {
     restore_scope(h, R, &s.remote_after_export);
     delete_object(h, R, &s.first_tag);
     delete_object(h, R, &vh_hash(&id));
-    assert!(first_tag_on_lane_scope(h).is_none(), "0.0.1 is gone from the lane scope");
-    assert_eq!(vh(h, &id, R)["versions"].as_array().map(|a| a.len()).unwrap_or(0), 0, "the VersionHistory is gone");
+    assert!(
+        first_tag_on_lane_scope(h).is_none(),
+        "0.0.1 is gone from the lane scope"
+    );
+    assert_eq!(
+        vh(h, &id, R)["versions"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "the VersionHistory is gone"
+    );
     run_action(h, "FetchVersionHistory", R, &json!({ "ids": [id.clone()] }));
-    assert!(vh(h, &id, R)["versions"].as_array().is_some_and(|a| !a.is_empty()), "the VersionHistory is back, with versions");
-    assert!(first_tag_on_lane_scope(h).is_none(), "the Version object isn't fetched");
+    assert!(
+        vh(h, &id, R)["versions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "the VersionHistory is back, with versions"
+    );
+    assert!(
+        first_tag_on_lane_scope(h).is_none(),
+        "the Version object isn't fetched"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------

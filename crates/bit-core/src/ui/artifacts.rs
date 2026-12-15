@@ -16,7 +16,11 @@ fn stored(ui: &Ui, c: &Comp) -> Option<(Repository, Version)> {
     let hash = c.model.as_ref()?.resolve(&c.version)?;
     let v = Version::load(&repo, &hash).ok()??;
     if c.modified && c.root_dir.is_some() {
-        let built: std::collections::BTreeMap<String, String> = v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+        let built: std::collections::BTreeMap<String, String> = v
+            .files()
+            .into_iter()
+            .map(|f| (f.relative_path, f.hash))
+            .collect();
         if built != c.hashes {
             return None;
         }
@@ -25,13 +29,23 @@ fn stored(ui: &Ui, c: &Comp) -> Option<(Repository, Version)> {
 }
 
 fn builder(v: &Version) -> Option<&Value> {
-    v.value["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder")).map(|e| &e["data"])
+    v.value["extensions"]
+        .as_array()?
+        .iter()
+        .find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder"))
+        .map(|e| &e["data"])
 }
 
 /// an artifact file's content, fetched from the component's scope when it isn't local
 fn artifact_file(repo: &Repository, scope: &str, hash: &str) -> Option<Vec<u8>> {
     if !repo.has(hash) && !scope.is_empty() {
-        let _ = crate::import::fetch_objects_into(repo, &crate::remote::Remote::new(), scope, None, &[hash.to_string()]);
+        let _ = crate::import::fetch_objects_into(
+            repo,
+            &crate::remote::Remote::new(),
+            scope,
+            None,
+            &[hash.to_string()],
+        );
     }
     repo.load(hash).ok()?.map(|o| o.body)
 }
@@ -39,25 +53,40 @@ fn artifact_file(repo: &Repository, scope: &str, hash: &str) -> Option<Vec<u8>> 
 /// The API schema Bit extracted when it built this version (`filterUnimplementedAndAddDefaults` applied)
 pub fn schema(ui: &Ui, c: &Comp) -> Option<Value> {
     let (repo, v) = stored(ui, c)?;
-    let art = builder(&v)?["artifacts"].as_array()?.iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractSchema")?;
-    let file = art["files"].as_array()?.iter().find(|f| f["relativePath"].as_str().is_some_and(|p| p.ends_with("schema.json")))?;
+    let art = builder(&v)?["artifacts"].as_array()?.iter().find(|a| {
+        a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractSchema"
+    })?;
+    let file = art["files"].as_array()?.iter().find(|f| {
+        f["relativePath"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("schema.json"))
+    })?;
     let body = artifact_file(&repo, &c.id.scope, file["file"].as_str()?)?;
     let mut schema: Value = serde_json::from_slice(&body).ok()?;
-    let unimplemented = |n: &Value| n["__schema"] == "UnImplementedSchema" || n["exportNode"]["__schema"] == "UnImplementedSchema";
+    let unimplemented = |n: &Value| {
+        n["__schema"] == "UnImplementedSchema"
+            || n["exportNode"]["__schema"] == "UnImplementedSchema"
+    };
     if let Some(e) = schema["module"]["exports"].as_array_mut() {
         e.retain(|n| !unimplemented(n));
     }
     if let Some(i) = schema["internals"].as_array_mut() {
         i.retain(|n| !unimplemented(n));
     }
-    let tagged_empty = schema["taggedModuleExports"].as_array().is_none_or(|a| a.is_empty());
+    let tagged_empty = schema["taggedModuleExports"]
+        .as_array()
+        .is_none_or(|a| a.is_empty());
     if tagged_empty {
         let react: Vec<Value> = schema["module"]["exports"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|n| {
-                let node = if n["exportNode"].is_object() { &n["exportNode"] } else { *n };
+                let node = if n["exportNode"].is_object() {
+                    &n["exportNode"]
+                } else {
+                    *n
+                };
                 node["__schema"] == "ReactSchema"
             })
             .cloned()
@@ -70,12 +99,19 @@ pub fn schema(ui: &Ui, c: &Comp) -> Option<Value> {
 /// The test results the build recorded (`testsResults`, durations as whole-millisecond strings, as Bit's are)
 pub fn tests(ui: &Ui, c: &Comp) -> Option<Value> {
     let (_, v) = stored(ui, c)?;
-    let data = builder(&v)?["aspectsData"].as_array()?.iter().find(|a| a["aspectId"] == "teambit.defender/tester")?;
+    let data = builder(&v)?["aspectsData"]
+        .as_array()?
+        .iter()
+        .find(|a| a["aspectId"] == "teambit.defender/tester")?;
     let mut tests = data["data"]["tests"].clone();
     if !tests.is_object() {
         return None;
     }
-    let ms = |d: &Value| d.as_f64().map(|n| Value::String(format!("{:.0}", n))).unwrap_or(Value::Null);
+    let ms = |d: &Value| {
+        d.as_f64()
+            .map(|n| Value::String(format!("{:.0}", n)))
+            .unwrap_or(Value::Null)
+    };
     if let Some(files) = tests["testFiles"].as_array_mut() {
         for f in files {
             f["duration"] = ms(&f["duration"]);
@@ -99,7 +135,16 @@ const EXTRACTOR: &str = include_str!("schema_host.js");
 /// bitx's own extraction (TypeScript's checker, in Bit's schema format) for a component without a built
 /// schema; cached per component until its files change
 pub fn extract(ui: &Ui, c: &Comp) -> Option<Value> {
-    let key = format!("{}@{}#{}", c.key(), c.version, crate::hash::sha1_hex(serde_json::to_string(&c.hashes).unwrap_or_default().as_bytes()));
+    let key = format!(
+        "{}@{}#{}",
+        c.key(),
+        c.version,
+        crate::hash::sha1_hex(
+            serde_json::to_string(&c.hashes)
+                .unwrap_or_default()
+                .as_bytes()
+        )
+    );
     if let Some(v) = ui.schemas.lock().unwrap().get(&key) {
         return Some(v.clone());
     }
@@ -118,7 +163,12 @@ pub fn extract(ui: &Ui, c: &Comp) -> Option<Value> {
 
 /// bitx's extraction of the component in `dir` (its main file, its id as `{scope, name, version}`), with the
 /// workspace's TypeScript: the UI's API reference, and the build pipeline's ExtractSchema task.
-pub fn extract_dir(ws_root: &std::path::Path, dir: &std::path::Path, main_file: &str, id: &Value) -> anyhow::Result<Value> {
+pub fn extract_dir(
+    ws_root: &std::path::Path,
+    dir: &std::path::Path,
+    main_file: &str,
+    id: &Value,
+) -> anyhow::Result<Value> {
     use anyhow::{anyhow, Context};
     let (node, script, ts) = extractor(ws_root)?;
     let out = crate::env_host::node_command(node)
@@ -132,17 +182,30 @@ pub fn extract_dir(ws_root: &std::path::Path, dir: &std::path::Path, main_file: 
         .output()
         .context("running the schema extractor")?;
     if !out.status.success() {
-        return Err(anyhow!("{}", extractor_error(&String::from_utf8_lossy(&out.stderr))));
+        return Err(anyhow!(
+            "{}",
+            extractor_error(&String::from_utf8_lossy(&out.stderr))
+        ));
     }
     serde_json::from_slice(&out.stdout).context("reading the extracted schema")
 }
 
 /// The extractor's node, its script (written once per process) and the workspace's TypeScript.
-fn extractor(ws_root: &std::path::Path) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+fn extractor(
+    ws_root: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     use anyhow::anyhow;
-    let ts = super::runtime::typescript(ws_root).ok_or_else(|| anyhow!("no TypeScript to extract the schema with"))?;
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to extract the schema"))?;
-    let script = std::env::temp_dir().join(format!("bitx-schema-{}-{}.cjs", std::process::id(), crate::hash::sha1_hex(EXTRACTOR.as_bytes()).get(..8).unwrap_or("")));
+    let ts = super::runtime::typescript(ws_root)
+        .ok_or_else(|| anyhow!("no TypeScript to extract the schema with"))?;
+    let node = crate::env_host::node_binary()
+        .ok_or_else(|| anyhow!("Node.js is needed to extract the schema"))?;
+    let script = std::env::temp_dir().join(format!(
+        "bitx-schema-{}-{}.cjs",
+        std::process::id(),
+        crate::hash::sha1_hex(EXTRACTOR.as_bytes())
+            .get(..8)
+            .unwrap_or("")
+    ));
     if !script.exists() {
         // written whole, then moved in place: extractions run in parallel (the build's ExtractSchema)
         let tmp = script.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
@@ -158,7 +221,12 @@ fn core_aspects_env() -> String {
 
 /// What an extraction's error output says: its `Error` line, else its last line.
 fn extractor_error(err: &str) -> String {
-    err.lines().find(|l| l.trim_start().starts_with("Error") || l.contains("Error:")).or_else(|| err.lines().rfind(|l| !l.trim().is_empty())).unwrap_or("the schema extractor failed").trim().to_string()
+    err.lines()
+        .find(|l| l.trim_start().starts_with("Error") || l.contains("Error:"))
+        .or_else(|| err.lines().rfind(|l| !l.trim().is_empty()))
+        .unwrap_or("the schema extractor failed")
+        .trim()
+        .to_string()
 }
 
 /// One extractor process for many components (the build's ExtractSchema): TypeScript loaded once, and the files
@@ -187,18 +255,39 @@ impl SchemaExtractor {
             .spawn()
             .context("running the schema extractor")?;
         let stdin = child.stdin.take().context("the schema extractor's input")?;
-        let stdout = std::io::BufReader::new(child.stdout.take().context("the schema extractor's output")?);
-        Ok(Self { child, stdin, stdout })
+        let stdout = std::io::BufReader::new(
+            child
+                .stdout
+                .take()
+                .context("the schema extractor's output")?,
+        );
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
     }
 
     /// As [`extract_dir`]. An error that stopped the process (it can take no more) is `Err` too: start another.
-    pub fn extract(&mut self, dir: &std::path::Path, main_file: &str, id: &Value) -> anyhow::Result<Value> {
+    pub fn extract(
+        &mut self,
+        dir: &std::path::Path,
+        main_file: &str,
+        id: &Value,
+    ) -> anyhow::Result<Value> {
         use anyhow::{anyhow, Context};
         use std::io::{BufRead, Write};
         let job = serde_json::json!({ "dir": dir, "mainFile": main_file, "id": id });
-        writeln!(self.stdin, "{job}").and_then(|()| self.stdin.flush()).context("the schema extractor stopped")?;
+        writeln!(self.stdin, "{job}")
+            .and_then(|()| self.stdin.flush())
+            .context("the schema extractor stopped")?;
         let mut line = String::new();
-        if self.stdout.read_line(&mut line).context("reading the extracted schema")? == 0 {
+        if self
+            .stdout
+            .read_line(&mut line)
+            .context("reading the extracted schema")?
+            == 0
+        {
             return Err(anyhow!("the schema extractor stopped"));
         }
         let mut r: Value = serde_json::from_str(&line).context("reading the extracted schema")?;
@@ -232,18 +321,40 @@ const LEGACY_EXTRACTOR: &str = include_str!("schema_extractor.cjs");
 /// `deps`: the component's component dependencies (`{"id", "packageName"}`), as legacy's dependency resolver lists
 /// them; the core aspects come without versions, as legacy's scope resolves them; `formatter`: the env's snippet formatter
 /// (`{"prettier", "options"}`, from the env host) or null.
-pub fn extract_component_schema(ws_root: &std::path::Path, dir: &std::path::Path, main_file: &str, files: &[String], id: &Value, deps: &[Value], formatter: &Value) -> anyhow::Result<String> {
+pub fn extract_component_schema(
+    ws_root: &std::path::Path,
+    dir: &std::path::Path,
+    main_file: &str,
+    files: &[String],
+    id: &Value,
+    deps: &[Value],
+    formatter: &Value,
+) -> anyhow::Result<String> {
     use anyhow::{anyhow, Context};
     let runtime = super::runtime::installed_bit_core();
     // the TypeScript Bit's TypeScript aspect resolves (its runtime is pnpm-laid-out: no top-level typescript)
     let ts = runtime
         .as_ref()
-        .and_then(|nm| crate::compile::resolve_package(&nm.join("@teambit/typescript"), "typescript"))
-        .or_else(|| runtime.as_ref().map(|nm| nm.join("typescript")).filter(|d| d.join("package.json").exists()))
+        .and_then(|nm| {
+            crate::compile::resolve_package(&nm.join("@teambit/typescript"), "typescript")
+        })
+        .or_else(|| {
+            runtime
+                .as_ref()
+                .map(|nm| nm.join("typescript"))
+                .filter(|d| d.join("package.json").exists())
+        })
         .or_else(|| super::runtime::typescript(ws_root))
         .ok_or_else(|| anyhow!("no TypeScript to extract the schema with"))?;
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to extract the schema"))?;
-    let script = std::env::temp_dir().join(format!("bitx-schema-extractor-{}-{}.cjs", std::process::id(), crate::hash::sha1_hex(LEGACY_EXTRACTOR.as_bytes()).get(..8).unwrap_or("")));
+    let node = crate::env_host::node_binary()
+        .ok_or_else(|| anyhow!("Node.js is needed to extract the schema"))?;
+    let script = std::env::temp_dir().join(format!(
+        "bitx-schema-extractor-{}-{}.cjs",
+        std::process::id(),
+        crate::hash::sha1_hex(LEGACY_EXTRACTOR.as_bytes())
+            .get(..8)
+            .unwrap_or("")
+    ));
     if !script.exists() {
         let tmp = script.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         std::fs::write(&tmp, LEGACY_EXTRACTOR)?;
@@ -252,7 +363,12 @@ pub fn extract_component_schema(ws_root: &std::path::Path, dir: &std::path::Path
     let core: Vec<Value> = crate::deps::core_aspects::CORE_ASPECT_IDS
         .iter()
         .map(|id| {
-            let pkg = format!("@teambit/{}", id.split_once('/').map(|(_, n)| n.replace('/', ".")).unwrap_or_default());
+            let pkg = format!(
+                "@teambit/{}",
+                id.split_once('/')
+                    .map(|(_, n)| n.replace('/', "."))
+                    .unwrap_or_default()
+            );
             // (no version: legacy's scope resolves a core aspect's id without one)
             let _ = (&runtime, &pkg);
             serde_json::json!({ "id": id, "version": Value::Null })
@@ -270,12 +386,22 @@ pub fn extract_component_schema(ws_root: &std::path::Path, dir: &std::path::Path
         .context("starting the schema extractor")?;
     {
         use std::io::Write;
-        child.stdin.take().expect("stdin").write_all(serde_json::to_string(&job)?.as_bytes())?;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(serde_json::to_string(&job)?.as_bytes())?;
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("{}", err.lines().find(|l| !l.trim().is_empty()).unwrap_or("the schema extractor failed").trim()));
+        return Err(anyhow!(
+            "{}",
+            err.lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("the schema extractor failed")
+                .trim()
+        ));
     }
     Ok(String::from_utf8(out.stdout)?)
 }

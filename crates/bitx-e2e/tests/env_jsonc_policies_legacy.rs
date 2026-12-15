@@ -103,7 +103,11 @@ fn with_extends(extends: &str, env_jsonc: Value) -> Value {
 
 /// `getAspectsDataFromId(id, aspect)`: the aspect's data in the Version object of `id@latest`.
 fn aspect_data_from_model(h: &Helper, id: &str, aspect: &str) -> Value {
-    let id = if id.contains('@') { id.to_string() } else { format!("{id}@latest") };
+    let id = if id.contains('@') {
+        id.to_string()
+    } else {
+        format!("{id}@latest")
+    };
     let comp = h.json(&format!("cat-component {id}"));
     comp["extensions"]
         .as_array()
@@ -115,7 +119,10 @@ fn aspect_data_from_model(h: &Helper, id: &str, aspect: &str) -> Value {
 }
 
 fn entry<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
-    list.as_array().into_iter().flatten().find(|e| e["name"] == name)
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == name)
 }
 
 fn includes(list: &Value, item: &str) -> bool {
@@ -242,7 +249,11 @@ fn setup_default(h: &Helper) {
     // component packages live: offline stand-ins from the case's registry instead (`common::standins`)
     h.serve_standins();
     add_ws_key(h, "teambit.preview/preview", json!({ "disabled": true }));
-    add_ws_key(h, "teambit.component/issues", json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }));
+    add_ws_key(
+        h,
+        "teambit.component/issues",
+        json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] }),
+    );
 }
 
 // ---------------------------------------------------------------- envs
@@ -303,17 +314,29 @@ fn generate_env_jsonc(h: &Helper, dir: &str, options: &Value) {
     if let Some(ext) = options.get("extends") {
         v["extends"] = ext.clone();
     }
-    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        &format!("{dir}/env.jsonc"),
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `env.setCustomNewEnv(undefined, undefined, envJsonc, runInstall, targetFolder, id)`: the `react-based-env` fixture
 /// (a `*.bit-env.ts` extending `@teambit/react.react-env`) in `folder`, tracked (as `id` when given), its env.jsonc,
 /// `teambit.envs/env` on its variant and as its env, linked, and - with `run_install` - `install
 /// @teambit/react.react-env@1.3.5` (pinned in the workspace policy first, as legacy does).
-fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: Option<&str>, id: Option<&str>) -> String {
+fn set_custom_new_env(
+    h: &Helper,
+    env_jsonc: &Value,
+    run_install: bool,
+    folder: Option<&str>,
+    id: Option<&str>,
+) -> String {
     let dir = folder.unwrap_or("react-based-env");
     let mut v = workspace_jsonc(h);
-    let deps = v[DR]["policy"]["dependencies"].as_object().cloned().unwrap_or_default();
+    let deps = v[DR]["policy"]["dependencies"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut deps = Value::Object(deps);
     deps["@teambit/react.react-env"] = json!("1.3.5");
     if !v[DR]["policy"].is_object() {
@@ -322,7 +345,10 @@ fn set_custom_new_env(h: &Helper, env_jsonc: &Value, run_install: bool, folder: 
     v[DR]["policy"]["dependencies"] = deps;
     write_workspace_jsonc(h, &v);
     h.write(&format!("{dir}/index.ts"), REACT_BASED_ENV_INDEX);
-    h.write(&format!("{dir}/my-react-env.bit-env.ts"), REACT_BASED_ENV_MAIN);
+    h.write(
+        &format!("{dir}/my-react-env.bit-env.ts"),
+        REACT_BASED_ENV_MAIN,
+    );
     match id {
         Some(id) => h.bit(&format!("add {dir} -i {id}")),
         None => h.bit(&format!("add {dir}")),
@@ -347,23 +373,39 @@ fn show(h: &Helper, id: &str) -> Value {
 /// `showComponentParsedHarmonyByTitle(id, title)`.
 fn show_fragment(h: &Helper, id: &str, title: &str) -> Value {
     let s = show(h, id);
-    s.as_array().into_iter().flatten().find(|f| f["title"] == title).map(|f| f["json"].clone()).unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
+    s.as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == title)
+        .map(|f| f["json"].clone())
+        .unwrap_or_else(|| panic!("no {title} in show {id}: {s}"))
 }
 
 /// `showAspectConfig(id, aspect)`.
 fn aspect_config(h: &Helper, id: &str, aspect: &str) -> Value {
     let conf = show_fragment(h, id, "configuration");
-    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned().unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
+    conf.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {aspect} in show {id}: {conf}"))
 }
 
 /// `showAspectConfig(id, dependency-resolver).data.dependencies`.
 fn dr_deps(h: &Helper, id: &str) -> Vec<Value> {
-    aspect_config(h, id, DR)["data"]["dependencies"].as_array().cloned().unwrap_or_default()
+    aspect_config(h, id, DR)["data"]["dependencies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn dr_dep(h: &Helper, id: &str, dep: &str) -> Value {
     let deps = dr_deps(h, id);
-    deps.iter().find(|d| d["id"] == dep).cloned().unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
+    deps.iter()
+        .find(|d| d["id"] == dep)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {dep} dependency of {id}: {deps:?}"))
 }
 
 /// `showComponentParsed(id)` (`bit show --json --legacy`, which bitx doesn't have): the legacy component's
@@ -373,15 +415,29 @@ fn legacy_packages(h: &Helper, id: &str, lifecycle: &str) -> serde_json::Map<Str
     dr_deps(h, id)
         .into_iter()
         .filter(|d| d["__type"] == "package" && d["lifecycle"] == lifecycle)
-        .map(|d| (d["id"].as_str().unwrap_or_default().to_string(), d["version"].clone()))
+        .map(|d| {
+            (
+                d["id"].as_str().unwrap_or_default().to_string(),
+                d["version"].clone(),
+            )
+        })
         .collect()
 }
 
 /// `resolveFrom(<ws>/<from>, [<pkg>/package.json]).version`: node's resolution from a workspace directory.
 fn resolved_version(h: &Helper, from: &str, pkg: &str) -> String {
     let script = format!("process.stdout.write(require(require.resolve('{pkg}/package.json', {{ paths: [process.argv[1]] }})).version)");
-    let out = std::process::Command::new("node").arg("-e").arg(script).arg(h.path(from)).output().unwrap();
-    assert!(out.status.success(), "{pkg} doesn't resolve from {from}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(h.path(from))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{pkg} doesn't resolve from {from}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -391,7 +447,10 @@ fn base_policies() -> Helper {
     let h = ws();
     h.bit("create react button -p button --env teambit.react/react");
     let src = h.read("button/button.tsx");
-    h.write("button/button.tsx", &format!("import isPositive from \"is-positive\";\n{src}"));
+    h.write(
+        "button/button.tsx",
+        &format!("import isPositive from \"is-positive\";\n{src}"),
+    );
     set_custom_new_env(&h, &json!({ "policy": env_policy() }), true, None, None);
     h.bit(&format!("env set button {R}/react-based-env"));
     h.bit("install");
@@ -436,7 +495,10 @@ fn base_hidden_dev_dep_is_not_shown() {
 }
 
 fn entry_by_id<'a>(list: &'a Value, id: &str) -> Option<&'a Value> {
-    list.as_array().into_iter().flatten().find(|e| e["id"] == id)
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == id)
 }
 
 /// env-jsonc base policies › affect component › devs effect › used deps › should save used dep as hidden in the deps
@@ -546,12 +608,33 @@ fn full(id: &str) -> String {
 fn extends_setup() -> Helper {
     let h = ws();
     set_custom_new_env(&h, &env_jsonc_level1(), false, Some(L1), Some(L1));
-    set_custom_new_env(&h, &with_extends(&format!("@{R}/{L1}"), env_jsonc_level2()), false, Some(L2), Some(L2));
-    set_custom_new_env(&h, &with_extends(&format!("@{R}/{L2}"), env_jsonc_level3()), false, Some(L3), Some(L3));
+    set_custom_new_env(
+        &h,
+        &with_extends(&format!("@{R}/{L1}"), env_jsonc_level2()),
+        false,
+        Some(L2),
+        Some(L2),
+    );
+    set_custom_new_env(
+        &h,
+        &with_extends(&format!("@{R}/{L2}"), env_jsonc_level3()),
+        false,
+        Some(L3),
+        Some(L3),
+    );
     h.bit("create react button -p button --env teambit.react/react");
     let src = h.read("button/button.tsx");
-    h.write("button/button.tsx", &format!("import \"react-dom\";\nimport React from \"react\";\n{src}"));
-    for f in ["my-file.preview.ts", "my-file.preview-level2.ts", "my-file.docs-level2.ts", "my-file.preview-level3.ts", "my-file.level3.ts"] {
+    h.write(
+        "button/button.tsx",
+        &format!("import \"react-dom\";\nimport React from \"react\";\n{src}"),
+    );
+    for f in [
+        "my-file.preview.ts",
+        "my-file.preview-level2.ts",
+        "my-file.docs-level2.ts",
+        "my-file.preview-level3.ts",
+        "my-file.level3.ts",
+    ] {
         h.write(&format!("button/{f}"), "");
     }
     h.bit(&format!("env set button {L3}"));
@@ -568,7 +651,10 @@ fn dev_files(h: &Helper) -> Value {
 fn extends_first_level_only_pattern() {
     let h = extends_setup();
     let df = dev_files(&h);
-    assert!(includes(&df["teambit.defender/tester"], "button.spec.tsx"), "{df}");
+    assert!(
+        includes(&df["teambit.defender/tester"], "button.spec.tsx"),
+        "{df}"
+    );
 }
 
 /// env-jsonc-extends › new envs › patterns merges › should respect patterns that exists only on second level env
@@ -576,7 +662,10 @@ fn extends_first_level_only_pattern() {
 fn extends_second_level_only_pattern() {
     let h = extends_setup();
     let df = dev_files(&h);
-    assert!(includes(&df["teambit.docs/docs"], "my-file.docs-level2.ts"), "{df}");
+    assert!(
+        includes(&df["teambit.docs/docs"], "my-file.docs-level2.ts"),
+        "{df}"
+    );
 }
 
 /// env-jsonc-extends › new envs › patterns merges › should respect (custom) patterns that exists only on third level
@@ -585,7 +674,10 @@ fn extends_second_level_only_pattern() {
 fn extends_third_level_custom_pattern() {
     let h = extends_setup();
     let df = dev_files(&h);
-    assert!(includes(&df[full(L3).as_str()], "my-file.level3.ts"), "{df}");
+    assert!(
+        includes(&df[full(L3).as_str()], "my-file.level3.ts"),
+        "{df}"
+    );
 }
 
 /// env-jsonc-extends › new envs › patterns merges › should not use patterns that defined by the second level and
@@ -594,7 +686,13 @@ fn extends_third_level_custom_pattern() {
 fn extends_overridden_second_level_pattern_is_dropped() {
     let h = extends_setup();
     let df = dev_files(&h);
-    assert!(!includes(&df["teambit.compositions/compositions"], "my-file.preview-level2.ts"), "{df}");
+    assert!(
+        !includes(
+            &df["teambit.compositions/compositions"],
+            "my-file.preview-level2.ts"
+        ),
+        "{df}"
+    );
 }
 
 /// env-jsonc-extends › new envs › patterns merges › should respect patterns that overriden by the third level
@@ -602,14 +700,23 @@ fn extends_overridden_second_level_pattern_is_dropped() {
 fn extends_third_level_override_pattern() {
     let h = extends_setup();
     let df = dev_files(&h);
-    assert!(includes(&df["teambit.compositions/compositions"], "my-file.preview-level3.ts"), "{df}");
+    assert!(
+        includes(
+            &df["teambit.compositions/compositions"],
+            "my-file.preview-level3.ts"
+        ),
+        "{df}"
+    );
 }
 
 /// env-jsonc-extends › new envs › policies merges › should respect peers that exists only on first level env
 #[test]
 fn extends_first_level_only_peer() {
     let h = extends_setup();
-    assert_eq!(pkgs(&h, "button", "peer")["react-dom"], "^17.0.0 || ^18.0.0");
+    assert_eq!(
+        pkgs(&h, "button", "peer")["react-dom"],
+        "^17.0.0 || ^18.0.0"
+    );
 }
 
 /// env-jsonc-extends › new envs › policies merges › should respect dev deps that exists only on first level env
@@ -684,8 +791,16 @@ fn tagged_first_level_stores_the_resolved_env_jsonc() {
 fn tagged_second_level_has_first_level_entries() {
     let h = tagged();
     let r = resolved_in_model(&h, &full(L2));
-    assert_eq!(entry(&r["policy"]["peers"], "react-dom").unwrap()["version"], "^18.0.0", "{r}");
-    assert_eq!(entry(&r["policy"]["runtime"], "is-string").unwrap()["version"], "1.0.7", "{r}");
+    assert_eq!(
+        entry(&r["policy"]["peers"], "react-dom").unwrap()["version"],
+        "^18.0.0",
+        "{r}"
+    );
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-string").unwrap()["version"],
+        "1.0.7",
+        "{r}"
+    );
     assert!(includes(&r["patterns"]["tests"], "**/*.spec.*"), "{r}");
 }
 
@@ -694,11 +809,28 @@ fn tagged_second_level_has_first_level_entries() {
 fn tagged_second_level_has_own_entries() {
     let h = tagged();
     let r = resolved_in_model(&h, &full(L2));
-    assert_eq!(entry(&r["policy"]["peers"], "react").unwrap()["version"], "^16.0.0", "{r}");
-    assert_eq!(entry(&r["policy"]["runtime"], "is-odd").unwrap()["version"], "3.0.1", "{r}");
-    assert!(includes(&r["patterns"]["compositions"], "**/*.preview-level2.*"), "{r}");
-    assert!(includes(&r["patterns"]["compositions"], "**/*.preview.*"), "{r}");
-    assert!(includes(&r["patterns"]["docs"], "**/*.docs-level2.*"), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["peers"], "react").unwrap()["version"],
+        "^16.0.0",
+        "{r}"
+    );
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-odd").unwrap()["version"],
+        "3.0.1",
+        "{r}"
+    );
+    assert!(
+        includes(&r["patterns"]["compositions"], "**/*.preview-level2.*"),
+        "{r}"
+    );
+    assert!(
+        includes(&r["patterns"]["compositions"], "**/*.preview.*"),
+        "{r}"
+    );
+    assert!(
+        includes(&r["patterns"]["docs"], "**/*.docs-level2.*"),
+        "{r}"
+    );
 }
 
 /// env-jsonc-extends › tagged envs › … › second level env › should not have extends in resolved manifest
@@ -715,7 +847,11 @@ fn tagged_second_level_has_no_extends() {
 fn tagged_third_level_has_first_level_entries() {
     let h = tagged();
     let r = resolved_in_model(&h, &full(L3));
-    assert_eq!(entry(&r["policy"]["peers"], "react-dom").unwrap()["version"], "^18.0.0", "{r}");
+    assert_eq!(
+        entry(&r["policy"]["peers"], "react-dom").unwrap()["version"],
+        "^18.0.0",
+        "{r}"
+    );
     assert!(includes(&r["patterns"]["tests"], "**/*.spec.*"), "{r}");
 }
 
@@ -724,8 +860,15 @@ fn tagged_third_level_has_first_level_entries() {
 fn tagged_third_level_has_second_level_entries() {
     let h = tagged();
     let r = resolved_in_model(&h, &full(L3));
-    assert_eq!(entry(&r["policy"]["peers"], "react").unwrap()["version"], "^16.0.0", "{r}");
-    assert!(includes(&r["patterns"]["docs"], "**/*.docs-level2.*"), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["peers"], "react").unwrap()["version"],
+        "^16.0.0",
+        "{r}"
+    );
+    assert!(
+        includes(&r["patterns"]["docs"], "**/*.docs-level2.*"),
+        "{r}"
+    );
 }
 
 /// env-jsonc-extends › tagged envs › … › third level env › should have entries resolved from self
@@ -733,9 +876,20 @@ fn tagged_third_level_has_second_level_entries() {
 fn tagged_third_level_has_own_entries() {
     let h = tagged();
     let r = resolved_in_model(&h, &full(L3));
-    assert!(entry(&r["policy"]["runtime"], "is-negative").is_none(), "{r}");
-    assert_eq!(entry(&r["policy"]["dev"], "is-negative").unwrap()["version"], "2.1.0", "{r}");
-    assert_eq!(entry(&r["policy"]["runtime"], "is-string").unwrap()["version"], "1.0.6", "{r}");
+    assert!(
+        entry(&r["policy"]["runtime"], "is-negative").is_none(),
+        "{r}"
+    );
+    assert_eq!(
+        entry(&r["policy"]["dev"], "is-negative").unwrap()["version"],
+        "2.1.0",
+        "{r}"
+    );
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-string").unwrap()["version"],
+        "1.0.6",
+        "{r}"
+    );
     let comps = &r["patterns"]["compositions"];
     assert!(includes(comps, "**/*.preview-level3.*"), "{r}");
     assert!(includes(comps, "**/*.preview.*"), "{r}");
@@ -773,7 +927,11 @@ fn changed_level2() -> Helper {
 fn changed_env_updates_the_resolved_env_jsonc_in_the_workspace() {
     let h = changed_level2();
     let r = aspect_config(&h, L2, ENVS)["data"]["resolvedEnvJsonc"].clone();
-    assert_eq!(entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()), Some(json!("3.0.0")), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()),
+        Some(json!("3.0.0")),
+        "{r}"
+    );
 }
 
 fn retagged_level2() -> Helper {
@@ -788,7 +946,11 @@ fn retagged_level2() -> Helper {
 fn retagged_env_has_the_updated_version_in_the_model() {
     let h = retagged_level2();
     let r = resolved_in_model(&h, &full(L2));
-    assert_eq!(entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()), Some(json!("3.0.0")), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()),
+        Some(json!("3.0.0")),
+        "{r}"
+    );
 }
 
 fn imported_level3() -> (Helper, Helper) {
@@ -806,7 +968,11 @@ fn imported_level3() -> (Helper, Helper) {
 fn imported_env_extends_the_old_version_of_level2() {
     let (_h, w) = imported_level3();
     let r = resolved_in_model(&w, &full(L3));
-    assert_eq!(entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()), Some(json!("3.0.1")), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()),
+        Some(json!("3.0.1")),
+        "{r}"
+    );
 }
 
 /// env-jsonc-extends › tagged envs › change tagged envs › re-tag modified env (only) › after import › when importing
@@ -817,7 +983,11 @@ fn importing_the_updated_level2_resolves_level3_from_it() {
     let (_h, w) = imported_level3();
     w.bit(&format!("import {R}/{L2}"));
     let r = aspect_config(&w, &full(L3), ENVS)["data"]["resolvedEnvJsonc"].clone();
-    assert_eq!(entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()), Some(json!("3.0.0")), "{r}");
+    assert_eq!(
+        entry(&r["policy"]["runtime"], "is-odd").map(|e| e["version"].clone()),
+        Some(json!("3.0.0")),
+        "{r}"
+    );
 }
 
 // ================================================================ bit update
@@ -840,9 +1010,15 @@ fn update_setup() -> Helper {
 fn update_writes_the_new_version_to_env_jsonc() {
     let h = update_setup();
     let path = "react-based-env/env.jsonc";
-    assert_eq!(read_jsonc(&h, path)["policy"]["runtime"][0]["version"], "1.0.5");
+    assert_eq!(
+        read_jsonc(&h, path)["policy"]["runtime"][0]["version"],
+        "1.0.5"
+    );
     h.bit("update is-string --yes");
-    assert_ne!(read_jsonc(&h, path)["policy"]["runtime"][0]["version"], "1.0.5");
+    assert_ne!(
+        read_jsonc(&h, path)["policy"]["runtime"][0]["version"],
+        "1.0.5"
+    );
 }
 
 /// bit update › should update supportedRange for peerDependencies when new version is outside existing range
@@ -859,7 +1035,10 @@ fn update_widens_the_peer_supported_range() {
     );
     h.bit("install");
     let path = format!("{env2}/env.jsonc");
-    assert_eq!(read_jsonc(&h, &path)["policy"]["peers"][0]["supportedRange"], "^16.8.0");
+    assert_eq!(
+        read_jsonc(&h, &path)["policy"]["peers"][0]["supportedRange"],
+        "^16.8.0"
+    );
     h.bit("update react --yes");
     let peer = read_jsonc(&h, &path)["policy"]["peers"][0].clone();
     let version = peer["version"].as_str().unwrap().to_string();
@@ -878,7 +1057,13 @@ fn types_peer() -> Helper {
     // @types/react in the workspace policy makes it auto-detected for the component (it uses react), so the env's
     // peer override applies to it
     add_policy(&h, json!({ "dependencies": { "@types/react": "18.0.25" } }));
-    set_custom_new_env(&h, &json!({ "policy": env_policy_with_types_peer() }), true, None, None);
+    set_custom_new_env(
+        &h,
+        &json!({ "policy": env_policy_with_types_peer() }),
+        true,
+        None,
+        None,
+    );
     h.bit(&format!("env set button {R}/react-based-env"));
     h.bit("install");
     h

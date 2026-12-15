@@ -51,7 +51,11 @@ pub fn get(account: &'static str) -> Option<String> {
 pub fn set(account: &'static str, value: &str) -> Result<()> {
     anyhow::ensure!(enabled(), "the OS credential store isn't used here");
     write(account, value)?;
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(account, Some(value.to_string()));
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(account, Some(value.to_string()));
     Ok(())
 }
 
@@ -61,7 +65,11 @@ pub fn delete(account: &'static str) -> Result<()> {
         return Ok(());
     }
     remove(account)?;
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(account, None);
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(account, None);
     Ok(())
 }
 

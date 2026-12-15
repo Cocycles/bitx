@@ -42,7 +42,12 @@ fn show_deps(h: &Helper, id: &str) -> Vec<Value> {
         .into_iter()
         .flatten()
         .find(|f| f["title"] == "configuration")
-        .and_then(|f| f["json"].as_array().and_then(|a| a.iter().find(|e| e["id"] == DR)).cloned())
+        .and_then(|f| {
+            f["json"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["id"] == DR))
+                .cloned()
+        })
         .unwrap_or_else(|| panic!("no {DR} config for {id}: {show}"))["data"]["dependencies"]
         .as_array()
         .cloned()
@@ -51,20 +56,33 @@ fn show_deps(h: &Helper, id: &str) -> Vec<Value> {
 
 /// The dependency-resolver extension of a Version object.
 fn cat_dr(comp: &Value) -> Value {
-    comp["extensions"].as_array().and_then(|a| a.iter().find(|e| e["name"] == DR)).cloned().unwrap_or_else(|| panic!("no {DR} extension: {comp}"))
+    comp["extensions"]
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["name"] == DR))
+        .cloned()
+        .unwrap_or_else(|| panic!("no {DR} extension: {comp}"))
 }
 
 fn comp2_entry(deps: &[Value]) -> Value {
-    deps.iter().find(|d| d["packageName"] == format!("@{R}/comp2")).cloned().unwrap_or(Value::Null)
+    deps.iter()
+        .find(|d| d["packageName"] == format!("@{R}/comp2"))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// The package.json of the component's build (legacy: its capsule's).
 fn built_package_json(h: &Helper, name: &str) -> Value {
-    serde_json::from_str(&fs::read_to_string(h.path(&format!("build/{name}/package.json"))).unwrap()).unwrap()
+    serde_json::from_str(
+        &fs::read_to_string(h.path(&format!("build/{name}/package.json"))).unwrap(),
+    )
+    .unwrap()
 }
 
 fn head(h: &Helper, name: &str) -> String {
-    cat(h, &format!("{R}/{name}"))["head"].as_str().unwrap_or_else(|| panic!("no head for {name}")).to_string()
+    cat(h, &format!("{R}/{name}"))["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {name}"))
+        .to_string()
 }
 
 fn build_ok(build: &Run) {
@@ -92,13 +110,28 @@ fn assert_snapped_comp2_peer(h: &Helper, range_prefix: &str, dr_range: &str, dr_
     let deps = show_deps(h, &format!("{R}/comp1"));
     let peer = comp2_entry(&deps);
     assert_eq!(peer["lifecycle"], "peer", "{deps:?}");
-    assert!(peer["id"].as_str().is_some_and(|s| s.starts_with(&format!("{R}/comp2"))), "{peer}");
-    assert!(peer["versionRange"].as_str().is_some_and(|s| s.starts_with(range_prefix)), "{peer}");
+    assert!(
+        peer["id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(&format!("{R}/comp2"))),
+        "{peer}"
+    );
+    assert!(
+        peer["versionRange"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(range_prefix)),
+        "{peer}"
+    );
     let first = &deps[0];
     assert_eq!(first["packageName"], format!("@{R}/comp2"), "{deps:?}");
     assert_eq!(first["lifecycle"], "peer", "{first}");
     if dr_prefix {
-        assert!(first["versionRange"].as_str().is_some_and(|s| s.starts_with(dr_range)), "{first}");
+        assert!(
+            first["versionRange"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(dr_range)),
+            "{first}"
+        );
     } else {
         assert_eq!(first["versionRange"], dr_range, "{first}");
     }
@@ -122,7 +155,11 @@ fn assert_always_peer_config(h: &Helper, range: &str) {
 
 fn assert_package_json_peer(h: &Helper, range: &str) {
     let pkg = built_package_json(h, "comp1");
-    assert_eq!(pkg["peerDependencies"], json!({format!("@{R}/comp2"): range}), "{pkg}");
+    assert_eq!(
+        pkg["peerDependencies"],
+        json!({format!("@{R}/comp2"): range}),
+        "{pkg}"
+    );
 }
 
 // ---------------------------------------------------------------- set-peer
@@ -198,7 +235,10 @@ fn set_peer_config_survives_deps_set() {
     h.bit("deps set comp2 is-odd@1.0.0");
     let bitmap = h.bitmap();
     assert_eq!(bitmap["comp2"]["config"][DR]["peer"], true, "{bitmap}");
-    assert_eq!(bitmap["comp2"]["config"][DR]["defaultPeerRange"], "0", "{bitmap}");
+    assert_eq!(
+        bitmap["comp2"]["config"][DR]["defaultPeerRange"], "0",
+        "{bitmap}"
+    );
 }
 
 /// … › unset-peer › should remove the always peer fields from the scope data.
@@ -322,7 +362,10 @@ fn unset_peer_existing() -> Helper {
 fn unset_existing_no_peer() {
     let h = unset_peer_existing();
     let deps = show_deps(&h, &format!("{R}/comp1"));
-    let peers: Vec<&Value> = deps.iter().filter(|d| d["__type"] == "component" && d["lifecycle"] == "peer").collect();
+    let peers: Vec<&Value> = deps
+        .iter()
+        .filter(|d| d["__type"] == "component" && d["lifecycle"] == "peer")
+        .collect();
     assert!(peers.is_empty(), "{peers:?}");
 }
 

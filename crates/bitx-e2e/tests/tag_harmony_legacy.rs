@@ -37,7 +37,10 @@ fn populate_with(h: &Helper, count: usize, additional: &str) {
 /// with failing tests: `bar/index.js` and a failing `bar/foo.spec.js`, tracked as `bar`.
 fn failing_tests_ws() -> Helper {
     let h = Helper::with_remote(R);
-    h.write("bar/index.js", "module.exports = function foo() { return 'got foo'; };");
+    h.write(
+        "bar/index.js",
+        "module.exports = function foo() { return 'got foo'; };",
+    );
     h.write(
         "bar/foo.spec.js",
         "describe('bar component', () => {\n  it('should fail', () => {\n    expect(true).toBe(false);\n  });\n});\n",
@@ -49,7 +52,8 @@ fn failing_tests_ws() -> Helper {
 fn has_version(h: &Helper, id: &str, version: &str) -> bool {
     let out = h.run(&format!("cat-component {id}"));
     out.ok && {
-        let v: Value = serde_json::from_str(&out.out[out.out.find('{').unwrap_or(0)..]).unwrap_or(Value::Null);
+        let v: Value =
+            serde_json::from_str(&out.out[out.out.find('{').unwrap_or(0)..]).unwrap_or(Value::Null);
         v["versions"].get(version).is_some()
     }
 }
@@ -63,8 +67,19 @@ fn build_data_is_not_saved_twice() {
     h.bit("export");
     h.bit("tag --unmodified --ver 0.0.2");
     let comp1 = h.json("cat-component comp1@latest");
-    let builder = comp1["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap();
-    let ids: Vec<String> = builder["data"]["pipeline"].as_array().unwrap().iter().map(|p| format!("{}:{}", p["taskId"], p["taskName"])).collect();
+    let builder = comp1["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "teambit.pipelines/builder")
+        .cloned()
+        .unwrap();
+    let ids: Vec<String> = builder["data"]["pipeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| format!("{}:{}", p["taskId"], p["taskName"]))
+        .collect();
     let mut uniq = ids.clone();
     uniq.sort();
     uniq.dedup();
@@ -80,8 +95,20 @@ fn auto_tagged_get_compiler_artifacts() {
     h.bit("export");
     h.bit("tag --unmodified --ver 0.0.2");
     let comp1 = h.json("cat-component comp1@latest");
-    let builder = comp1["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap();
-    let compiler = builder["data"]["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.compilation/compiler").cloned().unwrap();
+    let builder = comp1["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "teambit.pipelines/builder")
+        .cloned()
+        .unwrap();
+    let compiler = builder["data"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["task"]["id"] == "teambit.compilation/compiler")
+        .cloned()
+        .unwrap();
     assert!(!compiler["files"].as_array().unwrap().is_empty());
 }
 
@@ -90,7 +117,12 @@ fn auto_tagged_get_compiler_artifacts() {
 fn failing_tests_fail_the_tag() {
     let h = failing_tests_ws();
     let out = h.fails("tag --build");
-    assert!(out.contains("Failed task 1: \"teambit.defender/tester:JestTest\" of env \"teambit.harmony/node\""), "{out}");
+    assert!(
+        out.contains(
+            "Failed task 1: \"teambit.defender/tester:JestTest\" of env \"teambit.harmony/node\""
+        ),
+        "{out}"
+    );
     assert!(!has_version(&h, "bar", "0.0.1"));
 }
 

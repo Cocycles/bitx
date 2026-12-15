@@ -39,7 +39,10 @@ fn edit_dr(h: &Helper, f: impl FnOnce(&mut Value)) {
     let src = h.read("workspace.jsonc");
     let mut v: Value = serde_json::from_str(&strip_comments(&src)).unwrap();
     f(&mut v[DR]);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// workspace.jsonc without its comments (`//` lines and `/* */` blocks; none sit inside strings in bitx's template).
@@ -51,21 +54,31 @@ fn strip_comments(s: &str) -> String {
         rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
     }
     out.push_str(rest);
-    out.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+    out.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The real directory of the package linked at `node_modules/<name>`, then of each dependency down `chain` (siblings
 /// in its `.pnpm` node, as Node resolves them).
 fn package_dir(h: &Helper, chain: &[&str]) -> Option<PathBuf> {
-    let mut dir = h.path(&format!("node_modules/{}", chain[0])).canonicalize().ok()?;
+    let mut dir = h
+        .path(&format!("node_modules/{}", chain[0]))
+        .canonicalize()
+        .ok()?;
     for dep in &chain[1..] {
-        dir = node_modules_of(&dir, &chain_name(&dir)).join(dep).canonicalize().ok()?;
+        dir = node_modules_of(&dir, &chain_name(&dir))
+            .join(dep)
+            .canonicalize()
+            .ok()?;
     }
     Some(dir)
 }
 
 fn chain_name(dir: &Path) -> String {
-    let pj: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
     pj["name"].as_str().unwrap().to_string()
 }
 
@@ -81,7 +94,9 @@ fn node_modules_of(dir: &Path, name: &str) -> PathBuf {
 /// The version of `dep` the package at the end of `chain` gets (None: nothing linked next to it).
 fn sees(h: &Helper, chain: &[&str], dep: &str) -> Option<String> {
     let dir = package_dir(h, chain).unwrap_or_else(|| panic!("{chain:?} isn't installed"));
-    let pj = node_modules_of(&dir, &chain_name(&dir)).join(dep).join("package.json");
+    let pj = node_modules_of(&dir, &chain_name(&dir))
+        .join(dep)
+        .join("package.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(pj).ok()?).ok()?;
     v["version"].as_str().map(String::from)
 }
@@ -97,7 +112,10 @@ fn write_lock_entry(h: &Helper, id: &str, deps: Value) {
     let (head, body) = s.split_at(s.find('{').unwrap());
     let mut v: Value = serde_json::from_str(body).unwrap();
     v["packages"]["resolved"][id]["deps"] = deps;
-    h.write("bit.lock", &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()));
+    h.write(
+        "bit.lock",
+        &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()),
+    );
 }
 
 /// tsish (two versions) is an optional peer of parserish and of its estreeish; three hosts depend on parserish, two
@@ -111,10 +129,26 @@ fn optional_peer_ws() -> Helper {
             pkg("tsish", "1.0.0", json!({})),
             pkg("tsish", "2.0.0", json!({})),
             pkg("estreeish", "1.0.0", optional(json!({}))),
-            pkg("parserish", "1.0.0", optional(json!({ "estreeish": "1.0.0" }))),
-            pkg("host-a", "1.0.0", json!({ "dependencies": { "parserish": "1.0.0", "tsish": "1.0.0" } })),
-            pkg("host-b", "1.0.0", json!({ "dependencies": { "parserish": "1.0.0", "tsish": "2.0.0" } })),
-            pkg("host-c", "1.0.0", json!({ "dependencies": { "parserish": "1.0.0" } })),
+            pkg(
+                "parserish",
+                "1.0.0",
+                optional(json!({ "estreeish": "1.0.0" })),
+            ),
+            pkg(
+                "host-a",
+                "1.0.0",
+                json!({ "dependencies": { "parserish": "1.0.0", "tsish": "1.0.0" } }),
+            ),
+            pkg(
+                "host-b",
+                "1.0.0",
+                json!({ "dependencies": { "parserish": "1.0.0", "tsish": "2.0.0" } }),
+            ),
+            pkg(
+                "host-c",
+                "1.0.0",
+                json!({ "dependencies": { "parserish": "1.0.0" } }),
+            ),
         ],
     );
     h.bit("install host-a@1.0.0 host-b@1.0.0 host-c@1.0.0");
@@ -124,15 +158,33 @@ fn optional_peer_ws() -> Helper {
 #[test]
 fn an_optional_peer_comes_from_the_dependents_context() {
     let h = optional_peer_ws();
-    assert_eq!(sees(&h, &["host-a", "parserish"], "tsish").as_deref(), Some("1.0.0"));
-    assert_eq!(sees(&h, &["host-a", "parserish", "estreeish"], "tsish").as_deref(), Some("1.0.0"));
-    assert_eq!(sees(&h, &["host-b", "parserish"], "tsish").as_deref(), Some("2.0.0"));
-    assert_eq!(sees(&h, &["host-b", "parserish", "estreeish"], "tsish").as_deref(), Some("2.0.0"));
+    assert_eq!(
+        sees(&h, &["host-a", "parserish"], "tsish").as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["host-a", "parserish", "estreeish"], "tsish").as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["host-b", "parserish"], "tsish").as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["host-b", "parserish", "estreeish"], "tsish").as_deref(),
+        Some("2.0.0")
+    );
     // nothing above host-c's parser provides one: none linked
     assert_eq!(sees(&h, &["host-c", "parserish"], "tsish"), None);
-    assert_eq!(sees(&h, &["host-c", "parserish", "estreeish"], "tsish"), None);
+    assert_eq!(
+        sees(&h, &["host-c", "parserish", "estreeish"], "tsish"),
+        None
+    );
     // the lock records the package once, without the peer
-    assert_eq!(lock(&h)["resolved"]["parserish@1.0.0"]["deps"], json!(["estreeish@1.0.0"]));
+    assert_eq!(
+        lock(&h)["resolved"]["parserish@1.0.0"]["deps"],
+        json!(["estreeish@1.0.0"])
+    );
 }
 
 /// A component's own version of a package (its config pins one the root doesn't have) is installed in the component's
@@ -151,22 +203,40 @@ fn a_components_own_version_gets_its_peers_from_the_components_context() {
             pkg("tsish", "2.0.0", json!({})),
             pkg("parserish", "1.0.0", optional(json!({}))),
             pkg("parserish", "2.0.0", optional(json!({}))),
-            pkg("host-b", "1.0.0", json!({ "dependencies": { "parserish": "1.0.0", "tsish": "2.0.0" } })),
+            pkg(
+                "host-b",
+                "1.0.0",
+                json!({ "dependencies": { "parserish": "1.0.0", "tsish": "2.0.0" } }),
+            ),
         ],
     );
-    h.write("comp1/index.ts", "import 'parserish';\nimport 'tsish';\n\nexport const a = 1;\n");
+    h.write(
+        "comp1/index.ts",
+        "import 'parserish';\nimport 'tsish';\n\nexport const a = 1;\n",
+    );
     h.bit("add comp1");
     h.bit("install tsish@1.0.0 parserish@2.0.0 host-b@1.0.0");
     h.bit("deps set comp1 parserish@^1.0.0");
     h.bit("install");
     assert_eq!(sees(&h, &["parserish"], "tsish").as_deref(), Some("1.0.0"));
-    assert_eq!(sees(&h, &["host-b", "parserish"], "tsish").as_deref(), Some("2.0.0"));
+    assert_eq!(
+        sees(&h, &["host-b", "parserish"], "tsish").as_deref(),
+        Some("2.0.0")
+    );
     // the component's own parserish 1.0.0, in its dir, sees the root's tsish (the component's), not host-b's
-    let own = h.path("comp1/node_modules/parserish").canonicalize().expect("comp1's own parserish");
+    let own = h
+        .path("comp1/node_modules/parserish")
+        .canonicalize()
+        .expect("comp1's own parserish");
     assert_eq!(chain_name(&own), "parserish");
-    let pj: Value = serde_json::from_str(&std::fs::read_to_string(own.join("package.json")).unwrap()).unwrap();
+    let pj: Value =
+        serde_json::from_str(&std::fs::read_to_string(own.join("package.json")).unwrap()).unwrap();
     assert_eq!(pj["version"], "1.0.0");
-    let tsish: Value = serde_json::from_str(&std::fs::read_to_string(node_modules_of(&own, "parserish").join("tsish/package.json")).unwrap()).unwrap();
+    let tsish: Value = serde_json::from_str(
+        &std::fs::read_to_string(node_modules_of(&own, "parserish").join("tsish/package.json"))
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(tsish["version"], "1.0.0");
 }
 
@@ -174,12 +244,23 @@ fn a_components_own_version_gets_its_peers_from_the_components_context() {
 fn a_lock_with_merged_peer_variants_heals() {
     let h = optional_peer_ws();
     // what an older bitx left: a lock listing every tsish on the parser, and the link it made from that
-    write_lock_entry(&h, "parserish@1.0.0", json!(["estreeish@1.0.0", "tsish@1.0.0", "tsish@2.0.0"]));
+    write_lock_entry(
+        &h,
+        "parserish@1.0.0",
+        json!(["estreeish@1.0.0", "tsish@1.0.0", "tsish@2.0.0"]),
+    );
     let c_parser = package_dir(&h, &["host-c", "parserish"]).unwrap();
     let nm = node_modules_of(&c_parser, "parserish");
-    let tsish_2 = package_dir(&h, &["host-b", "parserish"]).map(|d| node_modules_of(&d, "parserish").join("tsish")).unwrap().canonicalize().unwrap();
+    let tsish_2 = package_dir(&h, &["host-b", "parserish"])
+        .map(|d| node_modules_of(&d, "parserish").join("tsish"))
+        .unwrap()
+        .canonicalize()
+        .unwrap();
     symlink(&tsish_2, nm.join("tsish")).unwrap();
-    assert_eq!(sees(&h, &["host-c", "parserish"], "tsish").as_deref(), Some("2.0.0"));
+    assert_eq!(
+        sees(&h, &["host-c", "parserish"], "tsish").as_deref(),
+        Some("2.0.0")
+    );
     // (and the record of the layout it planned: not this bitx's)
     h.remove("node_modules/.bitx-install.json");
 
@@ -187,8 +268,14 @@ fn a_lock_with_merged_peer_variants_heals() {
     let parser = &lock(&h)["resolved"]["parserish@1.0.0"];
     assert_eq!(parser["deps"], json!(["estreeish@1.0.0"]), "{parser}");
     assert_eq!(sees(&h, &["host-c", "parserish"], "tsish"), None);
-    assert_eq!(sees(&h, &["host-a", "parserish"], "tsish").as_deref(), Some("1.0.0"));
-    assert_eq!(sees(&h, &["host-b", "parserish"], "tsish").as_deref(), Some("2.0.0"));
+    assert_eq!(
+        sees(&h, &["host-a", "parserish"], "tsish").as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["host-b", "parserish"], "tsish").as_deref(),
+        Some("2.0.0")
+    );
 }
 
 /// A dependency bit.lock names but doesn't describe - no `resolved` entry of its own, what an older bitx wrote when it
@@ -203,23 +290,46 @@ fn a_locked_dependency_nothing_describes_gets_its_dependencies() {
         &[
             pkg("execish", "5.0.0", json!({})),
             pkg("execish", "10.0.0", json!({})),
-            pkg("linterish", "2.0.0", json!({ "dependencies": { "execish": "^5.0.0" } })),
-            pkg("envish", "1.0.0", json!({ "dependencies": { "linterish": "2.0.0" } })),
+            pkg(
+                "linterish",
+                "2.0.0",
+                json!({ "dependencies": { "execish": "^5.0.0" } }),
+            ),
+            pkg(
+                "envish",
+                "1.0.0",
+                json!({ "dependencies": { "linterish": "2.0.0" } }),
+            ),
         ],
     );
     h.bit("install envish@1.0.0 execish@10.0.0");
-    assert_eq!(sees(&h, &["envish", "linterish"], "execish").as_deref(), Some("5.0.0"));
+    assert_eq!(
+        sees(&h, &["envish", "linterish"], "execish").as_deref(),
+        Some("5.0.0")
+    );
     // the lock an older bitx left: envish names linterish, nothing describes it
     let s = h.read("bit.lock");
     let (head, body) = s.split_at(s.find('{').unwrap());
     let mut v: Value = serde_json::from_str(body).unwrap();
-    v["packages"]["resolved"].as_object_mut().unwrap().remove("linterish@2.0.0");
-    h.write("bit.lock", &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()));
+    v["packages"]["resolved"]
+        .as_object_mut()
+        .unwrap()
+        .remove("linterish@2.0.0");
+    h.write(
+        "bit.lock",
+        &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()),
+    );
     h.remove("node_modules");
 
     h.bit("install");
-    assert_eq!(sees(&h, &["envish", "linterish"], "execish").as_deref(), Some("5.0.0"));
-    assert_eq!(lock(&h)["resolved"]["linterish@2.0.0"]["deps"], json!(["execish@5.0.0"]));
+    assert_eq!(
+        sees(&h, &["envish", "linterish"], "execish").as_deref(),
+        Some("5.0.0")
+    );
+    assert_eq!(
+        lock(&h)["resolved"]["linterish@2.0.0"]["deps"],
+        json!(["execish@5.0.0"])
+    );
     // not a root: the root keeps the workspace's own version
     let root: Value = serde_json::from_str(&h.read("node_modules/execish/package.json")).unwrap();
     assert_eq!(root["version"], "10.0.0");
@@ -240,9 +350,21 @@ fn overridden_ws() -> Helper {
             pkg(types, "18.0.0", json!({})),
             pkg(types, "18.1.0", json!({})),
             pkg(types, "19.0.0", json!({})),
-            pkg("lib-a", "1.0.0", json!({ "dependencies": { types: "^17.0.0" } })),
-            pkg("lib-b", "1.0.0", json!({ "dependencies": { types: "^19.0.0" } })),
-            pkg("lib-c", "1.0.0", json!({ "peerDependencies": { types: ">=16" } })),
+            pkg(
+                "lib-a",
+                "1.0.0",
+                json!({ "dependencies": { types: "^17.0.0" } }),
+            ),
+            pkg(
+                "lib-b",
+                "1.0.0",
+                json!({ "dependencies": { types: "^19.0.0" } }),
+            ),
+            pkg(
+                "lib-c",
+                "1.0.0",
+                json!({ "peerDependencies": { types: ">=16" } }),
+            ),
         ],
     );
     h
@@ -260,7 +382,12 @@ fn types_versions_installed(h: &Helper) -> Vec<String> {
 }
 
 fn types_versions_locked(h: &Helper) -> Vec<String> {
-    let mut v: Vec<String> = lock(h)["resolved"].as_object().unwrap().keys().filter_map(|k| k.strip_prefix("@types/bitx-e2e-react@").map(String::from)).collect();
+    let mut v: Vec<String> = lock(h)["resolved"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter_map(|k| k.strip_prefix("@types/bitx-e2e-react@").map(String::from))
+        .collect();
     v.sort();
     v
 }
@@ -268,18 +395,35 @@ fn types_versions_locked(h: &Helper) -> Vec<String> {
 #[test]
 fn overrides_apply_to_every_dependency() {
     let h = overridden_ws();
-    edit_dr(&h, |dr| dr["overrides"] = json!({ "@types/bitx-e2e-react": "^18.0.0" }));
+    edit_dr(&h, |dr| {
+        dr["overrides"] = json!({ "@types/bitx-e2e-react": "^18.0.0" })
+    });
     h.bit("install lib-a@1.0.0 lib-b@1.0.0 lib-c@1.0.0");
     assert_eq!(types_versions_installed(&h), ["18.1.0"]);
     assert_eq!(types_versions_locked(&h), ["18.1.0"]);
-    assert_eq!(sees(&h, &["lib-a"], "@types/bitx-e2e-react").as_deref(), Some("18.1.0"));
-    assert_eq!(sees(&h, &["lib-b"], "@types/bitx-e2e-react").as_deref(), Some("18.1.0"));
-    assert_eq!(sees(&h, &["lib-c"], "@types/bitx-e2e-react").as_deref(), Some("18.1.0"));
+    assert_eq!(
+        sees(&h, &["lib-a"], "@types/bitx-e2e-react").as_deref(),
+        Some("18.1.0")
+    );
+    assert_eq!(
+        sees(&h, &["lib-b"], "@types/bitx-e2e-react").as_deref(),
+        Some("18.1.0")
+    );
+    assert_eq!(
+        sees(&h, &["lib-c"], "@types/bitx-e2e-react").as_deref(),
+        Some("18.1.0")
+    );
     // nothing declares the type package (an override isn't a dependency): legacy keeps @types out of the public hoist
     // (Bit's publicHoistPattern, pnpm.package-manager.ts), so it's in the hidden hoist only, at the override's version.
     // (This test asserted it at the root before: that was bitx's peer plan, not legacy's layout.)
-    assert!(std::fs::symlink_metadata(h.path("node_modules/@types/bitx-e2e-react")).is_err(), "an undeclared @types package isn't at the root");
-    let hoisted: Value = serde_json::from_str(&h.read("node_modules/.pnpm/node_modules/@types/bitx-e2e-react/package.json")).unwrap();
+    assert!(
+        std::fs::symlink_metadata(h.path("node_modules/@types/bitx-e2e-react")).is_err(),
+        "an undeclared @types package isn't at the root"
+    );
+    let hoisted: Value = serde_json::from_str(
+        &h.read("node_modules/.pnpm/node_modules/@types/bitx-e2e-react/package.json"),
+    )
+    .unwrap();
     assert_eq!(hoisted["version"], "18.1.0");
 }
 
@@ -291,21 +435,40 @@ fn only_declared_types_are_at_the_root() {
     let h = overridden_ws();
     h.bit("install lib-a@1.0.0 lib-c@1.0.0");
     assert!(std::fs::symlink_metadata(h.path("node_modules/@types/bitx-e2e-react")).is_err());
-    assert!(h.path("node_modules/.pnpm/node_modules/@types/bitx-e2e-react/package.json").exists(), "still found by the packages' undeclared lookups");
+    assert!(
+        h.path("node_modules/.pnpm/node_modules/@types/bitx-e2e-react/package.json")
+            .exists(),
+        "still found by the packages' undeclared lookups"
+    );
     // what an older bitx linked there (its peer plan put every @types package at the root) goes
-    let hoisted = std::fs::read_link(h.path("node_modules/.pnpm/node_modules/@types/bitx-e2e-react")).unwrap();
+    let hoisted =
+        std::fs::read_link(h.path("node_modules/.pnpm/node_modules/@types/bitx-e2e-react"))
+            .unwrap();
     // (relative on Unix; on Windows a junction, which holds the absolute path)
     let pnpm = h.path("node_modules/.pnpm");
-    let node = hoisted.strip_prefix("../..").or_else(|_| hoisted.strip_prefix(&pnpm)).expect("a link into a .pnpm node");
+    let node = hoisted
+        .strip_prefix("../..")
+        .or_else(|_| hoisted.strip_prefix(&pnpm))
+        .expect("a link into a .pnpm node");
     std::fs::create_dir_all(h.path("node_modules/@types")).unwrap();
-    symlink(Path::new("../.pnpm").join(node), h.path("node_modules/@types/bitx-e2e-react")).unwrap();
-    assert!(h.path("node_modules/@types/bitx-e2e-react/package.json").exists());
+    symlink(
+        Path::new("../.pnpm").join(node),
+        h.path("node_modules/@types/bitx-e2e-react"),
+    )
+    .unwrap();
+    assert!(h
+        .path("node_modules/@types/bitx-e2e-react/package.json")
+        .exists());
     std::fs::remove_file(h.path("node_modules/.bitx-install.json")).unwrap();
     h.bit("install");
-    assert!(std::fs::symlink_metadata(h.path("node_modules/@types/bitx-e2e-react")).is_err(), "an older install's root link is removed");
+    assert!(
+        std::fs::symlink_metadata(h.path("node_modules/@types/bitx-e2e-react")).is_err(),
+        "an older install's root link is removed"
+    );
     // declared by the workspace policy: the root's
     h.bit("install @types/bitx-e2e-react@18.0.0");
-    let root: Value = serde_json::from_str(&h.read("node_modules/@types/bitx-e2e-react/package.json")).unwrap();
+    let root: Value =
+        serde_json::from_str(&h.read("node_modules/@types/bitx-e2e-react/package.json")).unwrap();
     assert_eq!(root["version"], "18.0.0");
 }
 
@@ -313,13 +476,25 @@ fn only_declared_types_are_at_the_root() {
 fn an_override_added_later_resolves_the_lock_again() {
     let h = overridden_ws();
     h.bit("install lib-a@1.0.0 lib-b@1.0.0 lib-c@1.0.0");
-    assert!(types_versions_locked(&h).len() > 1, "{:?}", types_versions_locked(&h));
-    edit_dr(&h, |dr| dr["overrides"] = json!({ "@types/bitx-e2e-react": "^18.0.0" }));
+    assert!(
+        types_versions_locked(&h).len() > 1,
+        "{:?}",
+        types_versions_locked(&h)
+    );
+    edit_dr(&h, |dr| {
+        dr["overrides"] = json!({ "@types/bitx-e2e-react": "^18.0.0" })
+    });
     h.bit("install");
     assert_eq!(types_versions_locked(&h), ["18.1.0"]);
     assert_eq!(types_versions_installed(&h), ["18.1.0"]);
-    assert_eq!(sees(&h, &["lib-a"], "@types/bitx-e2e-react").as_deref(), Some("18.1.0"));
-    assert_eq!(sees(&h, &["lib-b"], "@types/bitx-e2e-react").as_deref(), Some("18.1.0"));
+    assert_eq!(
+        sees(&h, &["lib-a"], "@types/bitx-e2e-react").as_deref(),
+        Some("18.1.0")
+    );
+    assert_eq!(
+        sees(&h, &["lib-b"], "@types/bitx-e2e-react").as_deref(),
+        Some("18.1.0")
+    );
 }
 
 /// Bit's own harmony and legacy are never a package's own dependency (legacy's install overrides them to `-` in every
@@ -335,7 +510,11 @@ fn no_package_gets_its_own_harmony_or_legacy() {
             pkg("@teambit/harmony", "0.4.6", json!({})),
             pkg("@teambit/harmony", "0.4.12", json!({})),
             pkg("@teambit/legacy", "1.0.0", json!({})),
-            pkg("aspectish", "1.0.0", json!({ "dependencies": { "@teambit/harmony": "0.4.6", "@teambit/legacy": "1.0.0", "tsish": "1.0.0" } })),
+            pkg(
+                "aspectish",
+                "1.0.0",
+                json!({ "dependencies": { "@teambit/harmony": "0.4.6", "@teambit/legacy": "1.0.0", "tsish": "1.0.0" } }),
+            ),
             pkg("tsish", "1.0.0", json!({})),
         ],
     );
@@ -343,11 +522,23 @@ fn no_package_gets_its_own_harmony_or_legacy() {
     assert_eq!(sees(&h, &["aspectish"], "tsish").as_deref(), Some("1.0.0"));
     assert_eq!(sees(&h, &["aspectish"], "@teambit/harmony"), None);
     assert_eq!(sees(&h, &["aspectish"], "@teambit/legacy"), None);
-    let nodes: Vec<String> = std::fs::read_dir(h.path("node_modules/.pnpm")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    assert!(!nodes.iter().any(|n| n.starts_with("@teambit+harmony@") || n.starts_with("@teambit+legacy@")), "{nodes:?}");
+    let nodes: Vec<String> = std::fs::read_dir(h.path("node_modules/.pnpm"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n.starts_with("@teambit+harmony@") || n.starts_with("@teambit+legacy@")),
+        "{nodes:?}"
+    );
     // the policy pins harmony: that version, for the root and the packages
     h.bit("install @teambit/harmony@0.4.12");
-    assert_eq!(sees(&h, &["aspectish"], "@teambit/harmony").as_deref(), Some("0.4.12"));
+    assert_eq!(
+        sees(&h, &["aspectish"], "@teambit/harmony").as_deref(),
+        Some("0.4.12")
+    );
     assert_eq!(sees(&h, &["aspectish"], "@teambit/legacy"), None);
 }
 
@@ -361,7 +552,10 @@ fn snapshot(dir: &Path) -> Vec<String> {
             let rel = p.strip_prefix(dir).unwrap().display().to_string();
             let m = std::fs::symlink_metadata(&p).unwrap();
             if m.file_type().is_symlink() {
-                out.push(format!("{rel} -> {}", std::fs::read_link(&p).unwrap().display()));
+                out.push(format!(
+                    "{rel} -> {}",
+                    std::fs::read_link(&p).unwrap().display()
+                ));
             } else if m.is_dir() {
                 out.push(format!("{rel}/"));
                 stack.push(p);
@@ -380,7 +574,14 @@ fn snapshot(dir: &Path) -> Vec<String> {
 #[test]
 fn a_package_that_cant_be_fetched_changes_nothing() {
     let h = Helper::new();
-    registry(&h, &[pkg("lib-a", "1.0.0", json!({})), pkg("lib-b", "1.0.0", json!({})), pkg("lib-c", "1.0.0", json!({}))]);
+    registry(
+        &h,
+        &[
+            pkg("lib-a", "1.0.0", json!({})),
+            pkg("lib-b", "1.0.0", json!({})),
+            pkg("lib-c", "1.0.0", json!({})),
+        ],
+    );
     h.bit("install lib-a@1.0.0 lib-b@1.0.0");
     // lib-b's recorded integrity is one no tarball has (and the store doesn't): its download fails
     let s = h.read("bit.lock");
@@ -391,15 +592,26 @@ fn a_package_that_cant_be_fetched_changes_nothing() {
     if v["packages"]["integrity"].is_object() {
         v["packages"]["integrity"]["lib-b@1.0.0"] = json!(bogus);
     }
-    h.write("bit.lock", &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()));
+    h.write(
+        "bit.lock",
+        &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()),
+    );
     let lock_before = h.read("bit.lock");
     let before = snapshot(&h.path("node_modules"));
 
     let out = h.run("install lib-c@1.0.0");
     assert!(!out.ok, "the install fails: {}", out.out);
-    assert!(out.out.contains("install failed") && out.out.contains("lib-b@1.0.0"), "{}", out.out);
+    assert!(
+        out.out.contains("install failed") && out.out.contains("lib-b@1.0.0"),
+        "{}",
+        out.out
+    );
     assert_eq!(h.read("bit.lock"), lock_before, "bit.lock isn't written");
-    assert_eq!(snapshot(&h.path("node_modules")), before, "node_modules is as it was");
+    assert_eq!(
+        snapshot(&h.path("node_modules")),
+        before,
+        "node_modules is as it was"
+    );
 }
 
 /// A component's own declared version of a package - its env's, as bit-cloud's @types/node 12.20.4 - is the
@@ -412,13 +624,31 @@ fn a_components_env_version_of_a_workspace_peer_is_its_own() {
     let h = Helper::new();
     registry(
         &h,
-        &[pkg(TYPES, "1.0.0", json!({})), pkg(TYPES, "2.0.0", json!({})), pkg("testerish", "1.0.0", json!({ "peerDependencies": { TYPES: "*" } }))],
+        &[
+            pkg(TYPES, "1.0.0", json!({})),
+            pkg(TYPES, "2.0.0", json!({})),
+            pkg(
+                "testerish",
+                "1.0.0",
+                json!({ "peerDependencies": { TYPES: "*" } }),
+            ),
+        ],
     );
     // two envs, each with its version of the type package
     for (env, version) in [("old-env", "1.0.0"), ("new-env", "2.0.0")] {
-        h.write(&format!("{env}/{env}.bit-env.ts"), "export class TypedEnv {}\nexport default new TypedEnv();\n");
-        h.write(&format!("{env}/index.ts"), &format!("export {{ TypedEnv }} from './{env}.bit-env';\n"));
-        h.write(&format!("{env}/env.jsonc"), &json!({ "policy": { "dev": [{ "name": TYPES, "version": version, "force": true }] } }).to_string());
+        h.write(
+            &format!("{env}/{env}.bit-env.ts"),
+            "export class TypedEnv {}\nexport default new TypedEnv();\n",
+        );
+        h.write(
+            &format!("{env}/index.ts"),
+            &format!("export {{ TypedEnv }} from './{env}.bit-env';\n"),
+        );
+        h.write(
+            &format!("{env}/env.jsonc"),
+            &json!({ "policy": { "dev": [{ "name": TYPES, "version": version, "force": true }] } })
+                .to_string(),
+        );
         h.bit(&format!("add {env}"));
     }
     for c in ["comp1", "comp2", "comp3"] {
@@ -430,18 +660,48 @@ fn a_components_env_version_of_a_workspace_peer_is_its_own() {
     h.bit("envs set comp2 new-env");
     h.bit("envs set comp3 new-env");
     h.bit("install testerish@1.0.0");
-    let version = |p: &str| std::fs::read_to_string(h.path(&format!("{p}/package.json"))).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()?["version"].as_str().map(String::from));
-    assert_eq!(version("node_modules/@types/bitx-e2e-nodeish").as_deref(), Some("2.0.0"));
-    assert_eq!(sees(&h, &["testerish"], TYPES).as_deref(), Some("2.0.0"), "the package's peer: the workspace's");
-    assert_eq!(version("comp1/node_modules/@types/bitx-e2e-nodeish").as_deref(), Some("1.0.0"), "the component's own, from its env");
-    assert!(!h.path("comp2/node_modules/@types/bitx-e2e-nodeish").exists());
+    let version = |p: &str| {
+        std::fs::read_to_string(h.path(&format!("{p}/package.json")))
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<Value>(&s).ok()?["version"]
+                    .as_str()
+                    .map(String::from)
+            })
+    };
+    assert_eq!(
+        version("node_modules/@types/bitx-e2e-nodeish").as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["testerish"], TYPES).as_deref(),
+        Some("2.0.0"),
+        "the package's peer: the workspace's"
+    );
+    assert_eq!(
+        version("comp1/node_modules/@types/bitx-e2e-nodeish").as_deref(),
+        Some("1.0.0"),
+        "the component's own, from its env"
+    );
+    assert!(!h
+        .path("comp2/node_modules/@types/bitx-e2e-nodeish")
+        .exists());
 }
 
 /// `home/.npmrc`'s registry made one nothing answers at: offline.
 fn go_offline(h: &Helper) {
     let p = h.root.join("home/.npmrc");
     let src = std::fs::read_to_string(&p).unwrap();
-    let lines: Vec<String> = src.lines().map(|l| if l.starts_with("registry=") { "registry=http://127.0.0.1:9/".to_string() } else { l.to_string() }).collect();
+    let lines: Vec<String> = src
+        .lines()
+        .map(|l| {
+            if l.starts_with("registry=") {
+                "registry=http://127.0.0.1:9/".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
     std::fs::write(&p, lines.join("\n") + "\n").unwrap();
 }
 
@@ -452,12 +712,18 @@ fn drop_lock_entries(h: &Helper, ids: &[&str]) {
     let (head, body) = s.split_at(s.find('{').unwrap());
     let mut v: Value = serde_json::from_str(body).unwrap();
     for id in ids {
-        v["packages"]["resolved"].as_object_mut().unwrap().remove(*id);
+        v["packages"]["resolved"]
+            .as_object_mut()
+            .unwrap()
+            .remove(*id);
         if let Some(i) = v["packages"]["integrity"].as_object_mut() {
             i.remove(*id);
         }
     }
-    h.write("bit.lock", &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()));
+    h.write(
+        "bit.lock",
+        &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()),
+    );
 }
 
 /// Offline, a version bit.lock pins without describing it whose copy an earlier install laid out is used as it is,
@@ -466,14 +732,26 @@ fn drop_lock_entries(h: &Helper, ids: &[&str]) {
 #[test]
 fn offline_a_locked_version_already_installed_is_kept() {
     let h = Helper::new();
-    registry(&h, &[pkg("lib-a", "1.0.0", json!({})), pkg("lib-c", "1.0.0", json!({})), pkg("lib-b", "1.0.0", json!({ "dependencies": { "lib-c": "1.0.0" } }))]);
+    registry(
+        &h,
+        &[
+            pkg("lib-a", "1.0.0", json!({})),
+            pkg("lib-c", "1.0.0", json!({})),
+            pkg(
+                "lib-b",
+                "1.0.0",
+                json!({ "dependencies": { "lib-c": "1.0.0" } }),
+            ),
+        ],
+    );
     h.bit("install lib-a@1.0.0 lib-b@1.0.0");
     drop_lock_entries(&h, &["lib-a@1.0.0", "lib-b@1.0.0"]);
     h.remove("node_modules/.bitx-install.json");
     go_offline(&h);
     let out = h.run("install");
     assert!(out.ok, "{}", out.out);
-    let lib_a: Value = serde_json::from_str(&h.read("node_modules/lib-a/package.json")).expect("lib-a stays installed");
+    let lib_a: Value = serde_json::from_str(&h.read("node_modules/lib-a/package.json"))
+        .expect("lib-a stays installed");
     assert_eq!(lib_a["version"], "1.0.0");
     assert_eq!(sees(&h, &["lib-b"], "lib-c").as_deref(), Some("1.0.0"));
 }
@@ -483,7 +761,13 @@ fn offline_a_locked_version_already_installed_is_kept() {
 #[test]
 fn offline_a_package_that_cant_be_resolved_changes_nothing() {
     let h = Helper::new();
-    registry(&h, &[pkg("lib-a", "1.0.0", json!({})), pkg("lib-b", "1.0.0", json!({}))]);
+    registry(
+        &h,
+        &[
+            pkg("lib-a", "1.0.0", json!({})),
+            pkg("lib-b", "1.0.0", json!({})),
+        ],
+    );
     h.bit("install lib-a@1.0.0");
     // a root bit.lock pins with nothing describing it, not installed: the registry has to describe it
     h.bit("install lib-b@1.0.0");
@@ -495,9 +779,17 @@ fn offline_a_package_that_cant_be_resolved_changes_nothing() {
     let before = snapshot(&h.path("node_modules"));
     let out = h.run("install");
     assert!(!out.ok, "the install fails: {}", out.out);
-    assert!(out.out.contains("install failed") && out.out.contains("lib-b"), "{}", out.out);
+    assert!(
+        out.out.contains("install failed") && out.out.contains("lib-b"),
+        "{}",
+        out.out
+    );
     assert_eq!(h.read("bit.lock"), lock_before, "bit.lock isn't written");
-    assert_eq!(snapshot(&h.path("node_modules")), before, "node_modules is as it was");
+    assert_eq!(
+        snapshot(&h.path("node_modules")),
+        before,
+        "node_modules is as it was"
+    );
 }
 
 /// A registry package pinning a version of a package the workspace has as a component gets that version from the
@@ -510,26 +802,53 @@ fn a_dependencys_pinned_version_of_a_workspace_package_comes_from_the_registry()
     h.bit("add spinner");
     let name = component_package(&h, "spinner");
     let reg = h.npm_registry(&[]);
-    reg.publish(&h, &pkg(&name, "1.0.213", json!({})).file("index.js", "exports.version = '1.0.213';\n"));
-    reg.publish(&h, &pkg("playerish", "1.0.26", json!({ "dependencies": { name.as_str(): "1.0.213" } })));
+    reg.publish(
+        &h,
+        &pkg(&name, "1.0.213", json!({})).file("index.js", "exports.version = '1.0.213';\n"),
+    );
+    reg.publish(
+        &h,
+        &pkg(
+            "playerish",
+            "1.0.26",
+            json!({ "dependencies": { name.as_str(): "1.0.213" } }),
+        ),
+    );
     reg.route_all(&h);
     // (the component's scope too: a scope's packages come from its own registry)
     reg.route_scope(&h, name.split('/').next().unwrap());
     h.keep(reg);
     h.bit("install playerish@1.0.26");
-    assert_eq!(sees(&h, &["playerish"], &name).as_deref(), Some("1.0.213"), "the registry's version, not the workspace component");
+    assert_eq!(
+        sees(&h, &["playerish"], &name).as_deref(),
+        Some("1.0.213"),
+        "the registry's version, not the workspace component"
+    );
     // the workspace's own copy stays the component
-    let own = h.path(&format!("node_modules/{name}")).canonicalize().unwrap();
-    assert!(!own.to_string_lossy().contains(".pnpm"), "{}", own.display());
+    let own = h
+        .path(&format!("node_modules/{name}"))
+        .canonicalize()
+        .unwrap();
+    assert!(
+        !own.to_string_lossy().contains(".pnpm"),
+        "{}",
+        own.display()
+    );
     // and a lock recorded before (the dependency without its own record) heals on the next install
     let s = h.read("bit.lock");
     let (head, body) = s.split_at(s.find('{').unwrap());
     let mut v: Value = serde_json::from_str(body).unwrap();
-    v["packages"]["resolved"].as_object_mut().unwrap().remove(&format!("{name}@1.0.213"));
+    v["packages"]["resolved"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&format!("{name}@1.0.213"));
     if let Some(i) = v["packages"]["integrity"].as_object_mut() {
         i.remove(&format!("{name}@1.0.213"));
     }
-    h.write("bit.lock", &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()));
+    h.write(
+        "bit.lock",
+        &format!("{head}{}\n", serde_json::to_string_pretty(&v).unwrap()),
+    );
     h.remove("node_modules/.bitx-install.json");
     h.bit("install");
     assert_eq!(sees(&h, &["playerish"], &name).as_deref(), Some("1.0.213"));
@@ -539,7 +858,11 @@ fn a_dependencys_pinned_version_of_a_workspace_package_comes_from_the_registry()
 fn component_package(h: &Helper, name: &str) -> String {
     h.bit("install");
     let nm = h.path("node_modules");
-    let scope = std::fs::read_dir(&nm).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).find(|s| s.starts_with('@') && nm.join(s).join(name).join("package.json").exists());
+    let scope = std::fs::read_dir(&nm)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .find(|s| s.starts_with('@') && nm.join(s).join(name).join("package.json").exists());
     format!("{}/{name}", scope.expect("the component's package"))
 }
 
@@ -550,8 +873,12 @@ fn phantom_sees(h: &Helper, pkg: &str, dep: &str) -> Option<String> {
     // Node's lookup: `<dir>/node_modules/<dep>` for the package's dir and each one above it
     loop {
         if at.file_name().is_some_and(|n| n != "node_modules") {
-            if let Ok(s) = std::fs::read_to_string(at.join("node_modules").join(dep).join("package.json")) {
-                return serde_json::from_str::<Value>(&s).ok()?["version"].as_str().map(String::from);
+            if let Ok(s) =
+                std::fs::read_to_string(at.join("node_modules").join(dep).join("package.json"))
+            {
+                return serde_json::from_str::<Value>(&s).ok()?["version"]
+                    .as_str()
+                    .map(String::from);
             }
         }
         at = at.parent()?.to_path_buf();
@@ -571,25 +898,46 @@ fn the_hidden_hoist_leaves_out_what_the_root_links() {
             pkg(types, "1.0.0", json!({})),
             pkg(types, "2.0.0", json!({})),
             pkg("helperish", "1.0.0", json!({})),
-            pkg("lib-old", "1.0.0", json!({ "dependencies": { types: "1.0.0", "helperish": "1.0.0" } })),
+            pkg(
+                "lib-old",
+                "1.0.0",
+                json!({ "dependencies": { types: "1.0.0", "helperish": "1.0.0" } }),
+            ),
             pkg("lib-phantom", "1.0.0", json!({})),
         ],
     );
-    h.bit(&format!("install {types}@2.0.0 lib-old@1.0.0 lib-phantom@1.0.0"));
-    assert!(!h.path(&format!("node_modules/.pnpm/node_modules/{types}")).exists());
-    assert_eq!(phantom_sees(&h, "lib-phantom", types).as_deref(), Some("2.0.0"));
+    h.bit(&format!(
+        "install {types}@2.0.0 lib-old@1.0.0 lib-phantom@1.0.0"
+    ));
+    assert!(!h
+        .path(&format!("node_modules/.pnpm/node_modules/{types}"))
+        .exists());
+    assert_eq!(
+        phantom_sees(&h, "lib-phantom", types).as_deref(),
+        Some("2.0.0")
+    );
     // what the root doesn't link is hoisted still, and a declared dependency keeps its own version
     assert!(h.path("node_modules/.pnpm/node_modules/helperish").exists());
     assert_eq!(sees(&h, &["lib-old"], types).as_deref(), Some("1.0.0"));
     // a previous install's hoisted link (what an older bitx made) is removed
     let old = package_dir(&h, &["lib-old", types]).unwrap();
     std::fs::create_dir_all(h.path("node_modules/.pnpm/node_modules/@types")).unwrap();
-    symlink(&old, h.path(&format!("node_modules/.pnpm/node_modules/{types}"))).unwrap();
-    assert_eq!(phantom_sees(&h, "lib-phantom", types).as_deref(), Some("1.0.0"));
+    symlink(
+        &old,
+        h.path(&format!("node_modules/.pnpm/node_modules/{types}")),
+    )
+    .unwrap();
+    assert_eq!(
+        phantom_sees(&h, "lib-phantom", types).as_deref(),
+        Some("1.0.0")
+    );
     // (an install by that bitx: its layout isn't this one's, so node_modules is laid out again)
     std::fs::remove_file(h.path("node_modules/.bitx-install.json")).unwrap();
     h.bit("install");
-    assert_eq!(phantom_sees(&h, "lib-phantom", types).as_deref(), Some("2.0.0"));
+    assert_eq!(
+        phantom_sees(&h, "lib-phantom", types).as_deref(),
+        Some("2.0.0")
+    );
 }
 
 /// reactish 17 and 19; swipeish peer-depends on it with a range only 17 satisfies (react-swipeable's `^16.8.3 || ^17`),
@@ -602,11 +950,19 @@ fn out_of_range_peer_ws() -> Helper {
         &[
             pkg("reactish", "17.0.0", json!({})),
             pkg("reactish", "19.0.0", json!({})),
-            pkg("react-domish", "19.0.0", json!({ "peerDependencies": { "reactish": "^19.0.0" } })),
+            pkg(
+                "react-domish",
+                "19.0.0",
+                json!({ "peerDependencies": { "reactish": "^19.0.0" } }),
+            ),
             pkg("swipeish", "6.0.0", peer(json!({}))),
             pkg("brandish", "1.0.0", peer(json!({}))),
             pkg("themeish", "1.0.0", peer(json!({ "brandish": "1.0.0" }))),
-            pkg("legacy-lib", "1.0.0", json!({ "dependencies": { "reactish": "17.0.0", "swipeish": "6.0.0" } })),
+            pkg(
+                "legacy-lib",
+                "1.0.0",
+                json!({ "dependencies": { "reactish": "17.0.0", "swipeish": "6.0.0" } }),
+            ),
         ],
     );
     h.bit("install reactish@19.0.0 react-domish@19.0.0 swipeish@6.0.0 themeish@1.0.0 legacy-lib@1.0.0");
@@ -620,12 +976,27 @@ fn out_of_range_peer_ws() -> Helper {
 #[test]
 fn an_out_of_range_peer_comes_from_the_dependents_context() {
     let h = out_of_range_peer_ws();
-    assert_eq!(sees(&h, &["swipeish"], "reactish").as_deref(), Some("19.0.0"));
-    assert_eq!(sees(&h, &["themeish"], "reactish").as_deref(), Some("19.0.0"));
-    assert_eq!(sees(&h, &["themeish", "brandish"], "reactish").as_deref(), Some("19.0.0"));
-    assert_eq!(sees(&h, &["react-domish"], "reactish").as_deref(), Some("19.0.0"));
+    assert_eq!(
+        sees(&h, &["swipeish"], "reactish").as_deref(),
+        Some("19.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["themeish"], "reactish").as_deref(),
+        Some("19.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["themeish", "brandish"], "reactish").as_deref(),
+        Some("19.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["react-domish"], "reactish").as_deref(),
+        Some("19.0.0")
+    );
     // legacy-lib's own reactish is what its swipeish gets
-    assert_eq!(sees(&h, &["legacy-lib", "swipeish"], "reactish").as_deref(), Some("17.0.0"));
+    assert_eq!(
+        sees(&h, &["legacy-lib", "swipeish"], "reactish").as_deref(),
+        Some("17.0.0")
+    );
     let again = h.bit("install");
     assert!(again.contains("already up to date"), "{again}");
 }
@@ -639,12 +1010,21 @@ fn an_out_of_range_peer_variant_heals() {
     let old = package_dir(&h, &["legacy-lib", "swipeish", "reactish"]).unwrap();
     unlink(&link);
     symlink(&old, &link).unwrap();
-    assert_eq!(sees(&h, &["swipeish"], "reactish").as_deref(), Some("17.0.0"));
+    assert_eq!(
+        sees(&h, &["swipeish"], "reactish").as_deref(),
+        Some("17.0.0")
+    );
     h.remove("node_modules/.bitx-install.json");
 
     h.bit("install");
-    assert_eq!(sees(&h, &["swipeish"], "reactish").as_deref(), Some("19.0.0"));
-    assert_eq!(sees(&h, &["legacy-lib", "swipeish"], "reactish").as_deref(), Some("17.0.0"));
+    assert_eq!(
+        sees(&h, &["swipeish"], "reactish").as_deref(),
+        Some("19.0.0")
+    );
+    assert_eq!(
+        sees(&h, &["legacy-lib", "swipeish"], "reactish").as_deref(),
+        Some("17.0.0")
+    );
 }
 
 /// The workspace's version of a package an env gives its components (a dev tool: vitest 3.2.4) is what most components
@@ -657,26 +1037,74 @@ fn the_root_has_the_version_most_components_envs_give_them() {
     let h = Helper::new();
     // (old packages peering on toolish 1: their references outnumber the components)
     let plugins: Vec<String> = (1..=6).map(|i| format!("plugin-{i}")).collect();
-    let mut packages = vec![pkg("toolish", "1.0.0", json!({})), pkg("toolish", "2.0.0", json!({}))];
-    packages.extend(plugins.iter().map(|p| pkg(p, "1.0.0", json!({ "peerDependencies": { "toolish": "^1.0.0" } }))));
+    let mut packages = vec![
+        pkg("toolish", "1.0.0", json!({})),
+        pkg("toolish", "2.0.0", json!({})),
+    ];
+    packages.extend(plugins.iter().map(|p| {
+        pkg(
+            p,
+            "1.0.0",
+            json!({ "peerDependencies": { "toolish": "^1.0.0" } }),
+        )
+    }));
     registry(&h, &packages);
     let env = |name: &str, policy: Value| {
-        h.write(&format!("{name}/{name}.bit-env.ts"), "export class ToolEnv {}\nexport default new ToolEnv();\n");
-        h.write(&format!("{name}/index.ts"), &format!("export {{ ToolEnv }} from './{name}.bit-env';\n"));
-        h.write(&format!("{name}/env.jsonc"), &json!({ "policy": policy }).to_string());
+        h.write(
+            &format!("{name}/{name}.bit-env.ts"),
+            "export class ToolEnv {}\nexport default new ToolEnv();\n",
+        );
+        h.write(
+            &format!("{name}/index.ts"),
+            &format!("export {{ ToolEnv }} from './{name}.bit-env';\n"),
+        );
+        h.write(
+            &format!("{name}/env.jsonc"),
+            &json!({ "policy": policy }).to_string(),
+        );
         h.bit(&format!("add {name}"));
     };
-    env("new-env", json!({ "dev": [{ "name": "toolish", "version": "2.0.0", "force": true }] }));
-    env("old-env", json!({ "peers": [{ "name": "toolish", "version": "^1.0.0", "supportedRange": "^1.0.0" }] }));
-    for (c, e) in [("comp1", "new-env"), ("comp2", "new-env"), ("comp3", "new-env"), ("legacy", "old-env")] {
+    env(
+        "new-env",
+        json!({ "dev": [{ "name": "toolish", "version": "2.0.0", "force": true }] }),
+    );
+    env(
+        "old-env",
+        json!({ "peers": [{ "name": "toolish", "version": "^1.0.0", "supportedRange": "^1.0.0" }] }),
+    );
+    for (c, e) in [
+        ("comp1", "new-env"),
+        ("comp2", "new-env"),
+        ("comp3", "new-env"),
+        ("legacy", "old-env"),
+    ] {
         h.write(&format!("{c}/index.ts"), "export const a = 1;\n");
         h.bit(&format!("add {c}"));
         h.bit(&format!("envs set {c} {e}"));
     }
-    h.bit(&format!("deps set legacy {}", plugins.iter().map(|p| format!("{p}@1.0.0")).collect::<Vec<_>>().join(" ")));
+    h.bit(&format!(
+        "deps set legacy {}",
+        plugins
+            .iter()
+            .map(|p| format!("{p}@1.0.0"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
     h.bit("install");
-    let version = |p: &str| std::fs::read_to_string(h.path(&format!("{p}/package.json"))).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()?["version"].as_str().map(String::from));
-    assert_eq!(version("node_modules/toolish").as_deref(), Some("2.0.0"), "the version most components have");
+    let version = |p: &str| {
+        std::fs::read_to_string(h.path(&format!("{p}/package.json")))
+            .ok()
+            .and_then(|s| {
+                serde_json::from_str::<Value>(&s).ok()?["version"]
+                    .as_str()
+                    .map(String::from)
+            })
+    };
+    assert_eq!(
+        version("node_modules/toolish").as_deref(),
+        Some("2.0.0"),
+        "the version most components have"
+    );
 }
 
 /// A fresh checkout's first install (a CI runner: no node_modules) installs the components' env and only then reads
@@ -686,18 +1114,34 @@ fn the_root_has_the_version_most_components_envs_give_them() {
 fn a_fresh_checkouts_first_install_leaves_the_committed_lock_alone() {
     let h = Helper::new();
     let env_jsonc = json!({ "policy": { "peers": [{ "name": "peerish", "version": "1.0.0", "supportedRange": "^1.0.0" }] } }).to_string();
-    registry(&h, &[pkg("peerish", "1.0.0", json!({})), pkg("peerish", "2.0.0", json!({})), Package::new("@myorg/envs.peer-env", "1.0.0").file("env.jsonc", &env_jsonc)]);
+    registry(
+        &h,
+        &[
+            pkg("peerish", "1.0.0", json!({})),
+            pkg("peerish", "2.0.0", json!({})),
+            Package::new("@myorg/envs.peer-env", "1.0.0").file("env.jsonc", &env_jsonc),
+        ],
+    );
     h.write("comp1/index.ts", "export const a = 1;\n");
     h.bit("add comp1");
     h.bit("envs set comp1 myorg.envs/peer-env@1.0.0");
     h.bit("install");
     let lock = h.read("bit.lock");
-    assert!(lock.contains("\"peerish\": \"peerish@1.0.0\""), "the env's peer at the root: {lock}");
+    assert!(
+        lock.contains("\"peerish\": \"peerish@1.0.0\""),
+        "the env's peer at the root: {lock}"
+    );
     // the checkout CI gets: the committed files, no node_modules
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let out = h.bit("install");
     assert_eq!(h.read("bit.lock"), lock, "{out}");
     assert!(!out.contains("updated"), "bit.lock didn't change: {out}");
-    assert!(!out.contains("removed"), "a fresh install removes nothing: {out}");
-    assert!(h.path("node_modules/peerish/package.json").exists(), "{out}");
+    assert!(
+        !out.contains("removed"),
+        "a fresh install removes nothing: {out}"
+    );
+    assert!(
+        h.path("node_modules/peerish/package.json").exists(),
+        "{out}"
+    );
 }

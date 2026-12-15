@@ -59,7 +59,10 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 
 /// `catLane(lane, remotePath)`: the lane object in the remote scope.
 fn cat_remote_lane(h: &Helper, lane: &str) -> Value {
-    h.json(&format!("cat-lane {lane} --scope {}", h.root.join(R).display()))
+    h.json(&format!(
+        "cat-lane {lane} --scope {}",
+        h.root.join(R).display()
+    ))
 }
 
 /// `getHeadOfLane(lane, comp)`.
@@ -76,23 +79,45 @@ fn head_of(lane: &Value, comp: &str) -> String {
 
 /// `lane.updateDependents` (strings `scope/name@hash`); a missing field is empty.
 fn upd_deps(lane: &Value) -> Vec<String> {
-    lane["updateDependents"].as_array().into_iter().flatten().map(|s| s.as_str().unwrap_or_else(|| panic!("updateDependents entry not a string: {s}")).to_string()).collect()
+    lane["updateDependents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            s.as_str()
+                .unwrap_or_else(|| panic!("updateDependents entry not a string: {s}"))
+                .to_string()
+        })
+        .collect()
 }
 
 /// `lane.updateDependents[0].split('@')[1]`.
 fn first_upd_hash(lane: &Value) -> String {
     let u = upd_deps(lane);
-    let first = u.first().unwrap_or_else(|| panic!("no updateDependents on the lane: {lane}"));
-    first.split('@').nth(1).unwrap_or_else(|| panic!("no version in {first}")).to_string()
+    let first = u
+        .first()
+        .unwrap_or_else(|| panic!("no updateDependents on the lane: {lane}"));
+    first
+        .split('@')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no version in {first}"))
+        .to_string()
 }
 
 /// `laneHistoryParsed()`: `bit lane history --json`.
 fn lane_history(h: &Helper) -> Vec<Value> {
-    h.json("lane history").as_array().cloned().unwrap_or_else(|| panic!("lane history --json is not an array"))
+    h.json("lane history")
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("lane history --json is not an array"))
 }
 
 fn strs(v: &Value) -> Vec<String> {
-    v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect()
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
 }
 
 /// Rewrite the remote's Lane object `lane` (and its LaneHistory) so that `comp` moves from `components` to
@@ -134,8 +159,21 @@ assert done == 1, 'lane %s not found in %s' % (lane_name, scope)
 "#;
 
 fn seed_update_dependent(h: &Helper, lane: &str, comp: &str) {
-    let out = python().arg("-I").arg("-c").arg(SEED_PY).arg(h.root.join(R)).arg(lane).arg(comp).output().unwrap();
-    assert!(out.status.success(), "seeding updateDependents failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = python()
+        .arg("-I")
+        .arg("-c")
+        .arg(SEED_PY)
+        .arg(h.root.join(R))
+        .arg(lane)
+        .arg(comp)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "seeding updateDependents failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The common starting state (`buildBaseRemoteState`). `h` owns the case; the consumer is a fresh workspace with the
@@ -171,23 +209,42 @@ fn base() -> Base {
 
     let lane = cat_remote_lane(&h, "dev");
     assert_eq!(upd_deps(&lane).len(), 1, "seeded lane: {lane}");
-    assert!(lane["components"].as_array().unwrap().iter().all(|c| c["id"]["name"] != "comp2"), "seeded lane: {lane}");
+    assert!(
+        lane["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"]["name"] != "comp2"),
+        "seeded lane: {lane}"
+    );
     let comp2_initial = first_upd_hash(&lane);
 
     let c = h.another_workspace("ws-consumer", R);
     sw(&c, &format!("lane import {R}/dev -x"));
     c.bit(&format!("import {R}/comp3 -x"));
-    Base { h, c, comp3_head_initial, comp2_initial }
+    Base {
+        h,
+        c,
+        comp3_head_initial,
+        comp2_initial,
+    }
 }
 
 /// `.bitmap` has no comp2 entry (keyed by name, with or without its scope).
 fn no_comp2_in_bitmap(h: &Helper) -> bool {
-    h.bitmap().as_object().unwrap().keys().all(|k| k.rsplit('/').next() != Some("comp2"))
+    h.bitmap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|k| k.rsplit('/').next() != Some("comp2"))
 }
 
 /// Modify comp3 (`comp3-<v>`) and snap everything (`snapAllComponentsWithoutBuild`).
 fn modify_and_snap(c: &Helper, v: &str) {
-    c.write(&format!("{R}/comp3/index.js"), &format!("module.exports = () => 'comp3-{v}';"));
+    c.write(
+        &format!("{R}/comp3/index.js"),
+        &format!("module.exports = () => 'comp3-{v}';"),
+    );
     c.bit("snap");
 }
 
@@ -200,12 +257,26 @@ fn seed_produces_hidden_update_dependent() {
     let b = base();
     let lane = cat_remote_lane(&b.h, "dev");
     assert_eq!(head_of(&lane, "comp3"), b.comp3_head_initial);
-    let comp2 = b.h.json(&format!("cat-component {R}/comp2@{} --scope {}", b.comp2_initial, b.h.root.join(R).display()));
-    let dep = comp2["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["name"] == "comp3").cloned().unwrap_or_else(|| panic!("{comp2}"));
+    let comp2 = b.h.json(&format!(
+        "cat-component {R}/comp2@{} --scope {}",
+        b.comp2_initial,
+        b.h.root.join(R).display()
+    ));
+    let dep = comp2["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"]["name"] == "comp3")
+        .cloned()
+        .unwrap_or_else(|| panic!("{comp2}"));
     assert_eq!(dep["id"]["version"], b.comp3_head_initial.as_str());
     assert!(no_comp2_in_bitmap(&b.c), "comp2 in the consumer's .bitmap");
     let local = cat_lane(&b.c, "dev");
-    assert_eq!(upd_deps(&local), vec![format!("{R}/comp2@{}", b.comp2_initial)], "local lane: {local}");
+    assert_eq!(
+        upd_deps(&local),
+        vec![format!("{R}/comp2@{}", b.comp2_initial)],
+        "local lane: {local}"
+    );
 }
 
 // ---------------------------------------------------------------- scenario 7
@@ -222,9 +293,16 @@ fn scenario7() -> S7 {
     let lane = cat_lane(&b.c, "dev");
     let comp2_after_local_snap = first_upd_hash(&lane);
     let comp3_head_after_local_snap = head_of(&lane, "comp3");
-    assert_ne!(comp2_after_local_snap, b.comp2_initial, "the snap didn't cascade comp2: {lane}");
+    assert_ne!(
+        comp2_after_local_snap, b.comp2_initial,
+        "the snap didn't cascade comp2: {lane}"
+    );
     sw(&b.c, "lane fetch --all");
-    S7 { b, comp2_after_local_snap, comp3_head_after_local_snap }
+    S7 {
+        b,
+        comp2_after_local_snap,
+        comp3_head_after_local_snap,
+    }
 }
 
 /// updateDependents cascade › scenario 7: local cascade survives a `bit fetch --lanes` before export › local
@@ -250,8 +328,17 @@ fn s7_export_publishes_cascade() {
     assert_eq!(comp2, s.comp2_after_local_snap);
     assert_ne!(comp2, s.b.comp2_initial);
     let ud = upd_deps(&remote)[0].clone();
-    let v = s.b.h.json(&format!("cat-component {ud} --scope {}", s.b.h.root.join(R).display()));
-    let dep = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["name"] == "comp3").cloned().unwrap_or_else(|| panic!("{v}"));
+    let v = s.b.h.json(&format!(
+        "cat-component {ud} --scope {}",
+        s.b.h.root.join(R).display()
+    ));
+    let dep = v["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"]["name"] == "comp3")
+        .cloned()
+        .unwrap_or_else(|| panic!("{v}"));
     assert_eq!(dep["id"]["version"], s.comp3_head_after_local_snap.as_str());
 }
 
@@ -261,7 +348,11 @@ fn scenario8() -> (Base, Value) {
     let b = base();
     modify_and_snap(&b.c, "v2");
     let lane = cat_lane(&b.c, "dev");
-    assert_ne!(first_upd_hash(&lane), b.comp2_initial, "the snap didn't cascade comp2: {lane}");
+    assert_ne!(
+        first_upd_hash(&lane),
+        b.comp2_initial,
+        "the snap didn't cascade comp2: {lane}"
+    );
     b.c.bit("reset --silent");
     let after = cat_lane(&b.c, "dev");
     (b, after)
@@ -303,12 +394,23 @@ fn scenario9() -> S9 {
     let b = base();
     modify_and_snap(&b.c, "v2");
     let comp2_after_first = first_upd_hash(&cat_lane(&b.c, "dev"));
-    assert_ne!(comp2_after_first, b.comp2_initial, "the first snap didn't cascade comp2");
+    assert_ne!(
+        comp2_after_first, b.comp2_initial,
+        "the first snap didn't cascade comp2"
+    );
     modify_and_snap(&b.c, "v3");
-    assert_ne!(first_upd_hash(&cat_lane(&b.c, "dev")), comp2_after_first, "the second snap didn't cascade comp2");
+    assert_ne!(
+        first_upd_hash(&cat_lane(&b.c, "dev")),
+        comp2_after_first,
+        "the second snap didn't cascade comp2"
+    );
     b.c.bit("reset --head --silent");
     let lane_after_reset_head = cat_lane(&b.c, "dev");
-    S9 { b, comp2_after_first, lane_after_reset_head }
+    S9 {
+        b,
+        comp2_after_first,
+        lane_after_reset_head,
+    }
 }
 
 /// updateDependents cascade › scenario 9: bit reset --head rewinds only the last snap › lane.updateDependents should
@@ -329,20 +431,41 @@ fn s9_reset_head_keeps_first_cascade() {
 fn s9_status_after_reset_head() {
     let s = scenario9();
     let st = s.b.c.status();
-    assert_eq!(st["importPendingComponents"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{st}");
+    assert_eq!(
+        st["importPendingComponents"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0),
+        0,
+        "{st}"
+    );
     let staged: Vec<String> = st["stagedComponents"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|c| {
-            let id = c.as_str().map(String::from).unwrap_or_else(|| c["id"].as_str().unwrap().to_string());
-            id.rsplit('/').next().unwrap().split('@').next().unwrap().to_string()
+            let id = c
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| c["id"].as_str().unwrap().to_string());
+            id.rsplit('/')
+                .next()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_string()
         })
         .collect();
     assert!(!staged.contains(&"comp1".to_string()), "{st}");
     assert!(!staged.contains(&"comp2".to_string()), "{st}");
     let pending = strs(&st["pendingUpdateDependents"]);
-    assert!(pending.iter().any(|id| id.rsplit('/').next() == Some("comp2")), "comp2 must appear in pendingUpdateDependents: {st}");
+    assert!(
+        pending
+            .iter()
+            .any(|id| id.rsplit('/').next() == Some("comp2")),
+        "comp2 must appear in pendingUpdateDependents: {st}"
+    );
 }
 
 // ---------------------------------------------------------------- scenario 14
@@ -363,11 +486,21 @@ fn scenario14() -> S14 {
     let comp3_head_after = head_of(&cat_lane(&b.c, "dev"), "comp3");
     let comp2_head_after_cascade = first_upd_hash(&cat_remote_lane(&b.h, "dev"));
     let after = lane_history(&b.c);
-    S14 { b, before, after, comp3_head_after, comp2_head_after_cascade }
+    S14 {
+        b,
+        before,
+        after,
+        comp3_head_after,
+        comp2_head_after_cascade,
+    }
 }
 
 fn new_entries(s: &S14) -> Vec<Value> {
-    s.after.iter().filter(|e| !s.before.iter().any(|b| b["id"] == e["id"])).cloned().collect()
+    s.after
+        .iter()
+        .filter(|e| !s.before.iter().any(|b| b["id"] == e["id"]))
+        .cloned()
+        .collect()
 }
 
 /// updateDependents cascade › scenario 14: bit lane history on a lane with hidden updateDependents › runs cleanly;
@@ -380,8 +513,20 @@ fn s14_history_before_snap_records_seed() {
         assert!(e.get("id").is_some(), "{e}");
         assert!(e["components"].is_array(), "{e}");
     }
-    let seed: Vec<&Value> = s.before.iter().filter(|e| strs(&e["updateDependents"]).iter().any(|u| u.ends_with(&format!("@{}", s.b.comp2_initial)))).collect();
-    assert!(!seed.is_empty(), "expected at least one history entry with the seed comp2 hash: {:?}", s.before);
+    let seed: Vec<&Value> = s
+        .before
+        .iter()
+        .filter(|e| {
+            strs(&e["updateDependents"])
+                .iter()
+                .any(|u| u.ends_with(&format!("@{}", s.b.comp2_initial)))
+        })
+        .collect();
+    assert!(
+        !seed.is_empty(),
+        "expected at least one history entry with the seed comp2 hash: {:?}",
+        s.before
+    );
 }
 
 /// updateDependents cascade › scenario 14 › a workspace cascade snap appends a new history entry; the new history
@@ -389,11 +534,25 @@ fn s14_history_before_snap_records_seed() {
 #[test]
 fn s14_snap_appends_entry_with_comp3_head() {
     let s = scenario14();
-    assert!(s.after.len() > s.before.len(), "before {:?}\nafter {:?}", s.before, s.after);
+    assert!(
+        s.after.len() > s.before.len(),
+        "before {:?}\nafter {:?}",
+        s.before,
+        s.after
+    );
     let news = new_entries(&s);
     assert!(!news.is_empty());
-    let comp3: Vec<String> = news.iter().flat_map(|e| strs(&e["components"])).filter(|c| c.contains("/comp3@")).collect();
-    assert!(comp3.iter().any(|r| r.ends_with(&format!("@{}", s.comp3_head_after))), "{news:?}");
+    let comp3: Vec<String> = news
+        .iter()
+        .flat_map(|e| strs(&e["components"]))
+        .filter(|c| c.contains("/comp3@"))
+        .collect();
+    assert!(
+        comp3
+            .iter()
+            .any(|r| r.ends_with(&format!("@{}", s.comp3_head_after))),
+        "{news:?}"
+    );
 }
 
 /// updateDependents cascade › scenario 14 › the new history entry records the cascaded comp2 hash under
@@ -402,9 +561,21 @@ fn s14_snap_appends_entry_with_comp3_head() {
 fn s14_new_entry_records_cascaded_comp2() {
     let s = scenario14();
     let news = new_entries(&s);
-    let ud: Vec<String> = news.iter().flat_map(|e| strs(&e["updateDependents"])).filter(|c| c.contains("/comp2@")).collect();
-    assert!(ud.iter().any(|r| r.ends_with(&format!("@{}", s.comp2_head_after_cascade))), "{news:?}");
-    let in_components: Vec<String> = news.iter().flat_map(|e| strs(&e["components"])).filter(|c| c.contains("/comp2@")).collect();
+    let ud: Vec<String> = news
+        .iter()
+        .flat_map(|e| strs(&e["updateDependents"]))
+        .filter(|c| c.contains("/comp2@"))
+        .collect();
+    assert!(
+        ud.iter()
+            .any(|r| r.ends_with(&format!("@{}", s.comp2_head_after_cascade))),
+        "{news:?}"
+    );
+    let in_components: Vec<String> = news
+        .iter()
+        .flat_map(|e| strs(&e["components"]))
+        .filter(|c| c.contains("/comp2@"))
+        .collect();
     assert!(in_components.is_empty(), "{news:?}");
 }
 
@@ -415,15 +586,24 @@ fn scenario15() -> (Base, String) {
     let history = lane_history(&b.c);
     let entry = history
         .iter()
-        .find(|e| strs(&e["updateDependents"]).iter().any(|u| u.ends_with(&format!("@{}", b.comp2_initial))))
-        .unwrap_or_else(|| panic!("expected a history entry pointing at the pre-cascade comp2 hash: {history:?}"));
+        .find(|e| {
+            strs(&e["updateDependents"])
+                .iter()
+                .any(|u| u.ends_with(&format!("@{}", b.comp2_initial)))
+        })
+        .unwrap_or_else(|| {
+            panic!("expected a history entry pointing at the pre-cascade comp2 hash: {history:?}")
+        });
     let pre_cascade_id = entry["id"].as_str().unwrap().to_string();
     modify_and_snap(&b.c, "v2");
     let lane = cat_lane(&b.c, "dev");
     let comp3_after = head_of(&lane, "comp3");
     let comp2_after = first_upd_hash(&lane);
     assert_ne!(comp3_after, b.comp3_head_initial);
-    assert_ne!(comp2_after, b.comp2_initial, "the snap didn't cascade comp2: {lane}");
+    assert_ne!(
+        comp2_after, b.comp2_initial,
+        "the snap didn't cascade comp2: {lane}"
+    );
     sw(&b.c, &format!("lane checkout {pre_cascade_id} -x"));
     (b, comp2_after)
 }
@@ -437,6 +617,13 @@ fn s15_lane_checkout_leaves_update_dependents() {
     let local = cat_lane(&b.c, "dev");
     assert_eq!(upd_deps(&local).len(), 1);
     assert_eq!(first_upd_hash(&local), comp2_after);
-    assert!(local["components"].as_array().unwrap().iter().all(|c| c["id"]["name"] != "comp2"), "comp2 leaked into lane.components: {local}");
+    assert!(
+        local["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"]["name"] != "comp2"),
+        "comp2 leaked into lane.components: {local}"
+    );
     assert!(no_comp2_in_bitmap(&b.c), "comp2 in .bitmap");
 }

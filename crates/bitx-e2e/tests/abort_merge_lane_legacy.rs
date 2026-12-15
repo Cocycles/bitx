@@ -36,7 +36,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -67,7 +73,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -81,7 +92,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -104,7 +118,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -159,7 +176,11 @@ fn clean_merge_abort_reverts_the_lane_object() {
 #[test]
 fn clean_merge_abort_resets_the_source_code() {
     let c = clean_merge_aborted();
-    assert!(!c.h.read("comp1/index.js").contains("version2"), "{}", c.h.read("comp1/index.js"));
+    assert!(
+        !c.h.read("comp1/index.js").contains("version2"),
+        "{}",
+        c.h.read("comp1/index.js")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------

@@ -239,7 +239,9 @@ pub const CORE_ASPECT_IDS: &[&str] = &[
 ];
 
 pub fn is_core_aspect_id(id: &str) -> bool {
-    CORE_ASPECT_IDS.binary_search(&id.split('@').next().unwrap_or(id)).is_ok()
+    CORE_ASPECT_IDS
+        .binary_search(&id.split('@').next().unwrap_or(id))
+        .is_ok()
 }
 
 pub fn is_core_aspect_package(name: &str) -> bool {

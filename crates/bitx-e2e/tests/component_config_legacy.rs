@@ -73,7 +73,10 @@ fn add_to_variant(h: &Helper, variant: &str, key: &str, val: Value) {
         vs[variant] = json!({});
     }
     vs[variant][key] = val;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `componentJson.read(dir)`: `{}` when there is none.
@@ -86,7 +89,10 @@ fn component_json(h: &Helper, dir: &str) -> Value {
 }
 
 fn write_component_json(h: &Helper, dir: &str, v: &Value) {
-    h.write(&format!("{dir}/component.json"), &serde_json::to_string_pretty(v).unwrap());
+    h.write(
+        &format!("{dir}/component.json"),
+        &serde_json::to_string_pretty(v).unwrap(),
+    );
 }
 
 /// `componentJson.setExtension` / `setPropagate` on bar/component.json.
@@ -125,7 +131,13 @@ fn populate_extensions(h: &Helper, n: usize) {
 /// `__specific`, as (id, config).
 fn configured_extensions(h: &Helper, id: &str) -> Vec<(String, Value)> {
     let show = h.json(&format!("show {id}"));
-    let conf = show.as_array().into_iter().flatten().find(|f| f["title"] == "configuration").map(|f| f["json"].clone()).unwrap_or(Value::Null);
+    let conf = show
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == "configuration")
+        .map(|f| f["json"].clone())
+        .unwrap_or(Value::Null);
     conf.as_array()
         .into_iter()
         .flatten()
@@ -139,7 +151,8 @@ fn configured_extensions(h: &Helper, id: &str) -> Vec<(String, Value)> {
 }
 
 fn has_ext(exts: &[(String, Value)], name: &str, key: &str) -> bool {
-    exts.iter().any(|(id, c)| id == &format!("my-scope/{name}") && *c == json!({ "key": key }))
+    exts.iter()
+        .any(|(id, c)| id == &format!("my-scope/{name}") && *c == json!({ "key": key }))
 }
 
 // ---------- eject config: eject for new component ----------
@@ -166,7 +179,10 @@ fn eject_writes_the_config_at_the_component_dir() {
 #[test]
 fn ejected_config_has_the_component_id() {
     let h = ejected_new();
-    assert_eq!(component_json(&h, "bar")["componentId"], json!({ "scope": "my-scope", "name": "bar/foo" }));
+    assert_eq!(
+        component_json(&h, "bar")["componentId"],
+        json!({ "scope": "my-scope", "name": "bar/foo" })
+    );
 }
 
 #[test]
@@ -208,7 +224,12 @@ fn eject_over_an_existing_file_with_override() {
 fn eject_new_component_leaves_variant_extensions_out() {
     let h = bar_foo_ws();
     dummy_extension(&h);
-    add_to_variant(&h, "bar", "default-scope/dummy-extension", json!({ "key": "val" }));
+    add_to_variant(
+        &h,
+        "bar",
+        "default-scope/dummy-extension",
+        json!({ "key": "val" }),
+    );
     h.bit("eject-conf bar/foo");
     let exts = &component_json(&h, "bar")["extensions"];
     assert!(exts.as_object().is_some_and(|o| o.is_empty()), "{exts}");
@@ -228,7 +249,10 @@ fn eject_tagged_component_writes_model_extensions() {
     h.bit("tag");
     h.bit("eject-conf bar/foo");
     let cj = component_json(&h, "bar");
-    assert_eq!(cj["extensions"]["my-scope/dummy-extension@0.0.1"], config, "{cj}");
+    assert_eq!(
+        cj["extensions"]["my-scope/dummy-extension@0.0.1"], config,
+        "{cj}"
+    );
 }
 
 // ---------- propagation ----------
@@ -237,9 +261,24 @@ fn propagation() -> Helper {
     let h = Helper::new();
     populate_extensions(&h, 5);
     h.bar_foo();
-    add_to_variant(&h, "*", "my-scope/ext1", json!({ "key": "val-ws-defaults" }));
-    add_to_variant(&h, "*", "my-scope/ext2", json!({ "key": "val-ws-defaults" }));
-    add_to_variant(&h, "*", "my-scope/ext5", json!({ "key": "val-ws-defaults" }));
+    add_to_variant(
+        &h,
+        "*",
+        "my-scope/ext1",
+        json!({ "key": "val-ws-defaults" }),
+    );
+    add_to_variant(
+        &h,
+        "*",
+        "my-scope/ext2",
+        json!({ "key": "val-ws-defaults" }),
+    );
+    add_to_variant(
+        &h,
+        "*",
+        "my-scope/ext5",
+        json!({ "key": "val-ws-defaults" }),
+    );
     add_to_variant(&h, "extensions", "teambit.harmony/aspect", json!({}));
     add_to_variant(&h, "extensions", "propagate", json!(false));
     h.bit("install");
@@ -248,8 +287,12 @@ fn propagation() -> Helper {
     add_to_variant(&h, "bar", "my-scope/ext3", json!({ "key": "val-variant" }));
     add_to_variant(&h, "bar", "my-scope/ext4", json!({ "key": "val-variant" }));
     h.bit("eject-conf bar/foo");
-    set_component_json_key(&h, |v| v["extensions"]["my-scope/ext4"] = json!({ "key": "val-component-json" }));
-    set_component_json_key(&h, |v| v["extensions"]["my-scope/ext5"] = json!({ "key": "val-component-json" }));
+    set_component_json_key(&h, |v| {
+        v["extensions"]["my-scope/ext4"] = json!({ "key": "val-component-json" })
+    });
+    set_component_json_key(&h, |v| {
+        v["extensions"]["my-scope/ext5"] = json!({ "key": "val-component-json" })
+    });
     h
 }
 

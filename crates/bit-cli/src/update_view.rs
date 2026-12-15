@@ -1,8 +1,8 @@
 //! `bitx update`: the outdated dependencies, a picker for which to update (legacy's enquirer multiselect),
 //! the new ranges written, then an install.
 
-use std::io::{IsTerminal, Read, Write};
 use bit_core::program::BIT;
+use std::io::{IsTerminal, Read, Write};
 
 use anyhow::Result;
 use bit_core::update::{Bump, Outdated};
@@ -15,13 +15,26 @@ pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
     anyhow::ensure!(!ws.is_manifest_mode(), "{BIT} update works in a .bitmap workspace; in a manifest workspace, change the ranges in package.json and run {BIT} install");
     let st = Style::detect();
     // "a,b c" → a, b, c (legacy splitPatterns)
-    let patterns: Vec<String> = patterns.iter().flat_map(|p| p.split([',', ' '])).filter(|p| !p.is_empty()).map(String::from).collect();
+    let patterns: Vec<String> = patterns
+        .iter()
+        .flat_map(|p| p.split([',', ' ']))
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
     let prog = crate::progress_view::Progress::start("update");
     let found = bit_core::update::outdated(&ws, &patterns, bump);
     prog.finish();
     let found = found?;
     if found.is_empty() {
-        println!(" {} {}", st.green("✓"), if patterns.is_empty() { "no outdated dependencies found" } else { "no outdated dependencies match the patterns" });
+        println!(
+            " {} {}",
+            st.green("✓"),
+            if patterns.is_empty() {
+                "no outdated dependencies found"
+            } else {
+                "no outdated dependencies match the patterns"
+            }
+        );
         if bump == Bump::Semver {
             println!("   to find versions outside the current ranges, drop --semver");
         }
@@ -61,7 +74,17 @@ pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
     if applied.components > 0 {
         wrote.push(format!("the config of {} components", applied.components));
     }
-    println!(" {} updated {} {} ({})", st.green("✓"), picked.len(), if picked.len() == 1 { "dependency" } else { "dependencies" }, wrote.join(", "));
+    println!(
+        " {} updated {} {} ({})",
+        st.green("✓"),
+        picked.len(),
+        if picked.len() == 1 {
+            "dependency"
+        } else {
+            "dependencies"
+        },
+        wrote.join(", ")
+    );
     crate::remote_cmds::install(false, false, false, false, false, false)
 }
 
@@ -72,7 +95,13 @@ fn rows(found: &[Outdated], st: &Style) -> Vec<String> {
         "peerDependencies" => "(peer)",
         _ => "(runtime)",
     };
-    let cur = |o: &Outdated| if o.different_ranges { "*".to_string() } else { o.current.clone() };
+    let cur = |o: &Outdated| {
+        if o.different_ranges {
+            "*".to_string()
+        } else {
+            o.current.clone()
+        }
+    };
     let w_name = found.iter().map(|o| o.name.len()).max().unwrap_or(0);
     let w_kind = found.iter().map(|o| kind(o.field).len()).max().unwrap_or(0);
     let w_cur = found.iter().map(|o| cur(o).len()).max().unwrap_or(0);
@@ -81,14 +110,26 @@ fn rows(found: &[Outdated], st: &Style) -> Vec<String> {
         .iter()
         .map(|o| {
             let latest = format!("{:<w_new$}", o.latest);
-            let latest = if o.safe() { st.green(&latest) } else { st.red(&latest) };
+            let latest = if o.safe() {
+                st.green(&latest)
+            } else {
+                st.red(&latest)
+            };
             let why = match o.dependents.as_slice() {
                 [] => String::new(),
                 [one] => format!("  because of {one}"),
                 [one, other] => format!("  because of {one} and {other}"),
-                [one, rest @ ..] => format!("  because of {one} and {} other components", rest.len()),
+                [one, rest @ ..] => {
+                    format!("  because of {one} and {} other components", rest.len())
+                }
             };
-            format!("{:<w_name$} {} {:<w_cur$} ❯ {latest}{}", o.name, st.dim(&format!("{:<w_kind$}", kind(o.field))), cur(o), st.dim(&why))
+            format!(
+                "{:<w_name$} {} {:<w_cur$} ❯ {latest}{}",
+                o.name,
+                st.dim(&format!("{:<w_kind$}", kind(o.field))),
+                cur(o),
+                st.dim(&why)
+            )
         })
         .collect()
 }
@@ -159,20 +200,36 @@ enum Line {
 /// to cancel. None: cancelled.
 fn pick(found: &[Outdated], st: &Style) -> Result<Option<Vec<Outdated>>> {
     let rendered = rows(found, st);
-    let lines: Vec<Line> = groups(found).iter().flat_map(|(c, v)| std::iter::once(Line::Group(c.clone())).chain(v.iter().map(|i| Line::Item(*i)))).collect();
-    let items: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| matches!(l, Line::Item(_))).map(|(n, _)| n).collect();
+    let lines: Vec<Line> = groups(found)
+        .iter()
+        .flat_map(|(c, v)| {
+            std::iter::once(Line::Group(c.clone())).chain(v.iter().map(|i| Line::Item(*i)))
+        })
+        .collect();
+    let items: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l, Line::Item(_)))
+        .map(|(n, _)| n)
+        .collect();
     let mut selected = vec![false; found.len()];
     let mut cursor = 0usize; // into `items`
     let Some(_raw) = Raw::on() else {
         anyhow::bail!("can't read the terminal: run with --yes, or name the packages to update");
     };
-    let height = terminal_size::terminal_size().map(|(_, h)| h.0 as usize).unwrap_or(24).saturating_sub(7).max(5);
+    let height = terminal_size::terminal_size()
+        .map(|(_, h)| h.0 as usize)
+        .unwrap_or(24)
+        .saturating_sub(7)
+        .max(5);
     let mut out = std::io::stdout();
     let mut drawn = 0usize;
     let mut message = String::new();
     loop {
         let at = items[cursor];
-        let top = at.saturating_sub(height / 2).min(lines.len().saturating_sub(height));
+        let top = at
+            .saturating_sub(height / 2)
+            .min(lines.len().saturating_sub(height));
         let mut frame = String::new();
         if drawn > 0 {
             frame.push_str(&format!("\x1b[{drawn}A"));
@@ -184,20 +241,46 @@ fn pick(found: &[Outdated], st: &Style) -> Result<Option<Vec<Outdated>>> {
             frame.push_str("\r\n");
             n += 1;
         };
-        push(format!("{} Choose which packages to update ({} to select, {} to toggle all, {} to invert)", st.green("?"), st.cyan("<space>"), st.cyan("<a>"), st.cyan("<i>")), &mut frame);
-        push(format!("  {} - a semantically safe update   {} - a breaking change", st.green("Green"), st.red("Red")), &mut frame);
+        push(
+            format!(
+                "{} Choose which packages to update ({} to select, {} to toggle all, {} to invert)",
+                st.green("?"),
+                st.cyan("<space>"),
+                st.cyan("<a>"),
+                st.cyan("<i>")
+            ),
+            &mut frame,
+        );
+        push(
+            format!(
+                "  {} - a semantically safe update   {} - a breaking change",
+                st.green("Green"),
+                st.red("Red")
+            ),
+            &mut frame,
+        );
         for (ln, l) in lines.iter().enumerate().skip(top).take(height) {
             match l {
                 Line::Group(c) => push(format!("  {}", st.cyan(c)), &mut frame),
                 Line::Item(i) => {
                     let pointer = if ln == at { "❯" } else { " " };
-                    let mark = if selected[*i] { st.green("●") } else { "○".to_string() };
+                    let mark = if selected[*i] {
+                        st.green("●")
+                    } else {
+                        "○".to_string()
+                    };
                     push(format!("{pointer}   {mark} {}", rendered[*i]), &mut frame);
                 }
             }
         }
         let count = selected.iter().filter(|s| **s).count();
-        push(st.dim(&format!("\n  {count} of {} selected · enter to start updating · ctrl-c to cancel {message}", found.len())), &mut frame);
+        push(
+            st.dim(&format!(
+                "\n  {count} of {} selected · enter to start updating · ctrl-c to cancel {message}",
+                found.len()
+            )),
+            &mut frame,
+        );
         n += 1;
         out.write_all(frame.as_bytes())?;
         out.flush()?;
@@ -245,5 +328,12 @@ fn pick(found: &[Outdated], st: &Style) -> Result<Option<Vec<Outdated>>> {
         }
     }
     out.write_all(b"\r\n")?;
-    Ok(Some(found.iter().zip(&selected).filter(|(_, s)| **s).map(|(o, _)| o.clone()).collect()))
+    Ok(Some(
+        found
+            .iter()
+            .zip(&selected)
+            .filter(|(_, s)| **s)
+            .map(|(o, _)| o.clone())
+            .collect(),
+    ))
 }

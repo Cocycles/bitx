@@ -66,7 +66,10 @@ fn workspace_jsonc(h: &Helper) -> Value {
 fn edit_workspace_jsonc(h: &Helper, f: impl FnOnce(&mut Value)) {
     let mut v = workspace_jsonc(h);
     f(&mut v);
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `addExtensionToVariant(variant, ext, {})`.
@@ -94,7 +97,8 @@ fn setup() -> Helper {
 
 fn debug_load_json(h: &Helper) -> Value {
     let out = h.bit("debug-load comp1 --json");
-    serde_json::from_str(&out[out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("{e}\n{out}"))
 }
 
 /// human output › should print all four sections
@@ -102,7 +106,12 @@ fn debug_load_json(h: &Helper) -> Value {
 fn human_output_prints_all_four_sections() {
     let h = setup();
     let out = h.bit("debug-load comp1");
-    for s in ["load stages", "extension sources", "environment", "load issues"] {
+    for s in [
+        "load stages",
+        "extension sources",
+        "environment",
+        "load issues",
+    ] {
         assert!(out.contains(s), "{s}: {out}");
     }
 }
@@ -141,7 +150,13 @@ fn json_output_has_extension_sources_env_and_issues() {
     let h = setup();
     let v = debug_load_json(&h);
     assert!(v["extensionSources"].is_array(), "{v}");
-    assert!(v["envId"].as_str().unwrap_or_default().contains("teambit.react/react"), "{v}");
+    assert!(
+        v["envId"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("teambit.react/react"),
+        "{v}"
+    );
     assert_eq!(v["envOrigin"], "WorkspaceVariants", "{v}");
     assert!(v["issues"].is_array(), "{v}");
 }
@@ -151,5 +166,8 @@ fn json_output_has_extension_sources_env_and_issues() {
 fn unknown_component_id_fails_clearly() {
     let h = setup();
     let out = h.fails("debug-load no/such-component");
-    assert!(out.contains("unable to find \"no/such-component\" in the workspace"), "{out}");
+    assert!(
+        out.contains("unable to find \"no/such-component\" in the workspace"),
+        "{out}"
+    );
 }

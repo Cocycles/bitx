@@ -71,12 +71,18 @@ fn strip_jsonc(s: &str) -> String {
 fn add_workspace_key(h: &Helper, key: &str, val: Value) {
     let mut v: Value = serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap();
     v[key] = val;
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `fixtures.createAspect(name)` in a workspace whose default scope is `scope`.
 fn create_aspect(h: &Helper, scope: &str, name: &str) {
-    let pascal: String = name.split('-').map(|p| p[..1].to_uppercase() + &p[1..]).collect();
+    let pascal: String = name
+        .split('-')
+        .map(|p| p[..1].to_uppercase() + &p[1..])
+        .collect();
     let dir = format!("{}/{name}", scope.split('.').next_back().unwrap());
     h.write(
         &format!("{dir}/index.ts"),
@@ -98,8 +104,18 @@ fn component_json(h: &Helper, dir: &str) -> Value {
 /// `showAspectConfig(comp, aspect)`.
 fn aspect_config(h: &Helper, comp: &str, aspect: &str) -> Option<Value> {
     let show = h.json(&format!("show {comp}"));
-    let conf = show.as_array().into_iter().flatten().find(|f| f["title"] == "configuration").map(|f| f["json"].clone()).unwrap_or(Value::Null);
-    conf.as_array().into_iter().flatten().find(|e| e["id"] == aspect).cloned()
+    let conf = show
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["title"] == "configuration")
+        .map(|f| f["json"].clone())
+        .unwrap_or(Value::Null);
+    conf.as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["id"] == aspect)
+        .cloned()
 }
 
 /// `setAspect(pattern, id, config)`: `bit aspect set` with the config as one argument (the helper's command line
@@ -108,11 +124,21 @@ fn set_aspect(h: &Helper, pattern: &str, id: &str, config: &Value) {
     let out = std::process::Command::new(bin())
         .current_dir(&h.ws)
         .args(["aspect", "set", pattern, id, &config.to_string()])
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
         .env("CI", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "aspect set failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "aspect set failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 // ---------- run bit aspect set then generate component.json ----------
@@ -128,20 +154,28 @@ fn set_then_eject() -> Helper {
 #[test]
 fn aspect_set_then_eject_writes_it_to_component_json() {
     let h = set_then_eject();
-    assert!(component_json(&h, "comp1")["extensions"].get(FORKING).is_some());
+    assert!(component_json(&h, "comp1")["extensions"]
+        .get(FORKING)
+        .is_some());
 }
 
 #[test]
 fn eject_removes_the_config_from_bitmap() {
     let h = set_then_eject();
-    assert!(h.bitmap()["comp1"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp1"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 #[test]
 fn aspect_unset_removes_it_from_component_json() {
     let h = set_then_eject();
     h.bit(&format!("aspect unset comp1 {FORKING}"));
-    assert!(component_json(&h, "comp1")["extensions"].get(FORKING).is_none());
+    assert!(component_json(&h, "comp1")["extensions"]
+        .get(FORKING)
+        .is_none());
 }
 
 // ---------- aspect loading failures ----------
@@ -199,8 +233,14 @@ fn aspect_update() -> (Helper, Helper, String) {
     other.bit(&format!("import {REMOTE}/comp1"));
     // intermediate step: comp1 has my-aspect at its first version
     let show = other.bit("show comp1 --json");
-    assert!(show.contains(&format!("{REMOTE}/my-aspect@0.0.1")), "{show}");
-    assert!(!show.contains(&format!("{REMOTE}/my-aspect@0.0.2")), "{show}");
+    assert!(
+        show.contains(&format!("{REMOTE}/my-aspect@0.0.1")),
+        "{show}"
+    );
+    assert!(
+        !show.contains(&format!("{REMOTE}/my-aspect@0.0.2")),
+        "{show}"
+    );
 
     let out = other.bit(&format!("aspect update {REMOTE}/my-aspect"));
     (h, other, out)
@@ -216,16 +256,28 @@ fn aspect_update_reports_the_affected_components() {
 fn aspect_update_does_not_leave_the_old_version_in_bitmap() {
     let (_h, o, _out) = aspect_update();
     let cfg = &o.bitmap()["comp1"]["config"];
-    assert!(cfg.get(format!("{REMOTE}/my-aspect@0.0.1")).is_none(), "{cfg}");
-    assert!(cfg.get(format!("{REMOTE}/my-aspect@0.0.2")).is_some(), "{cfg}");
+    assert!(
+        cfg.get(format!("{REMOTE}/my-aspect@0.0.1")).is_none(),
+        "{cfg}"
+    );
+    assert!(
+        cfg.get(format!("{REMOTE}/my-aspect@0.0.2")).is_some(),
+        "{cfg}"
+    );
 }
 
 #[test]
 fn aspect_update_shows_the_new_aspect() {
     let (_h, o, _out) = aspect_update();
     let show = o.bit("show comp1 --json");
-    assert!(show.contains(&format!("{REMOTE}/my-aspect@0.0.2")), "{show}");
-    assert!(!show.contains(&format!("{REMOTE}/my-aspect@0.0.1")), "{show}");
+    assert!(
+        show.contains(&format!("{REMOTE}/my-aspect@0.0.2")),
+        "{show}"
+    );
+    assert!(
+        !show.contains(&format!("{REMOTE}/my-aspect@0.0.1")),
+        "{show}"
+    );
 }
 
 #[test]
@@ -248,12 +300,30 @@ fn tag_after_aspect_update_saves_only_the_new_aspect() {
         .into_iter()
         .flatten()
         .map(|e| &e["extensionId"])
-        .chain(cmp["flattenedDependencies"].as_array().into_iter().flatten())
+        .chain(
+            cmp["flattenedDependencies"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
         .filter(|i| i.is_object())
-        .map(|i| format!("{}/{}@{}", i["scope"].as_str().unwrap_or(""), i["name"].as_str().unwrap_or(""), i["version"].as_str().unwrap_or("")))
+        .map(|i| {
+            format!(
+                "{}/{}@{}",
+                i["scope"].as_str().unwrap_or(""),
+                i["name"].as_str().unwrap_or(""),
+                i["version"].as_str().unwrap_or("")
+            )
+        })
         .collect();
-    assert!(ids.contains(&format!("{REMOTE}/my-aspect@0.0.2")), "{ids:?}");
-    assert!(!ids.contains(&format!("{REMOTE}/my-aspect@0.0.1")), "{ids:?}");
+    assert!(
+        ids.contains(&format!("{REMOTE}/my-aspect@0.0.2")),
+        "{ids:?}"
+    );
+    assert!(
+        !ids.contains(&format!("{REMOTE}/my-aspect@0.0.1")),
+        "{ids:?}"
+    );
 }
 
 // ---------- bit aspect unset command ----------
@@ -287,10 +357,20 @@ fn tag_records_a_configured_aspect_as_an_extension_dependency() {
     h.populate_in(REMOTE, 1);
     h.bit(&format!("aspect set comp1 {REMOTE}/my-aspect"));
     h.bit("tag comp1");
-    let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {REMOTE}/comp1@latest"))).unwrap();
-    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").cloned().unwrap_or_else(|| panic!("{v}"));
+    let v: Value =
+        serde_json::from_str(&h.bit(&format!("cat-component {REMOTE}/comp1@latest"))).unwrap();
+    let dr = v["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "teambit.dependencies/dependency-resolver")
+        .cloned()
+        .unwrap_or_else(|| panic!("{v}"));
     let deps = dr["data"]["dependencies"].as_array().unwrap();
-    let aspect = deps.iter().find(|d| d["componentId"]["name"] == "my-aspect").unwrap_or_else(|| panic!("no extension dependency: {dr}"));
+    let aspect = deps
+        .iter()
+        .find(|d| d["componentId"]["name"] == "my-aspect")
+        .unwrap_or_else(|| panic!("no extension dependency: {dr}"));
     assert_eq!(
         *aspect,
         json!({

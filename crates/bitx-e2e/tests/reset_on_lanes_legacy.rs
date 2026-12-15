@@ -44,7 +44,10 @@ fn head_of_lane(h: &Helper, lane: &str, comp: &str) -> String {
 
 /// `populateComponents(1, false, suffix)`: comp1 returning `'comp1<suffix>'`.
 fn populate1(h: &Helper, suffix: &str) {
-    h.write("comp1/index.js", &format!("module.exports = () => 'comp1{suffix}';"));
+    h.write(
+        "comp1/index.js",
+        &format!("module.exports = () => 'comp1{suffix}';"),
+    );
     if h.bitmap().get("comp1").is_none() {
         h.bit("add comp1");
     }
@@ -53,7 +56,10 @@ fn populate1(h: &Helper, suffix: &str) {
 /// `status.stagedComponents[0].versions.length`.
 fn staged_versions(h: &Helper) -> usize {
     let s = h.status();
-    s["stagedComponents"][0]["versions"].as_array().map(|a| a.len()).unwrap_or_else(|| panic!("no staged component: {s}"))
+    s["stagedComponents"][0]["versions"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or_else(|| panic!("no staged component: {s}"))
 }
 
 // ---------------------------------------------------------------- snapping on a lane, switching to main, merging, reset
@@ -205,7 +211,9 @@ fn reset_component_new_to_lane_removes_it_from_lane() {
     h.bit("snap --unmodified");
     h.bit("reset comp1");
     let lane = h.json("lane show dev");
-    let comps = lane["components"].as_array().unwrap_or_else(|| panic!("{lane}"));
+    let comps = lane["components"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{lane}"));
     assert_eq!(comps.len(), 1, "{lane}");
     let id = comps[0]["id"].as_str().unwrap_or_else(|| panic!("{lane}"));
     assert!(id.contains("comp2"), "{lane}");

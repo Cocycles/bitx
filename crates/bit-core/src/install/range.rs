@@ -26,7 +26,12 @@ pub struct Range {
 }
 
 fn sv(major: u64, minor: u64, patch: u64, pre: &[&str]) -> Semver {
-    Semver { major, minor, patch, pre: pre.iter().map(|s| s.to_string()).collect() }
+    Semver {
+        major,
+        minor,
+        patch,
+        pre: pre.iter().map(|s| s.to_string()).collect(),
+    }
 }
 
 /// `1`, `1.2`, `1.2.3-beta`, with `x`/`X`/`*` wildcards: (major, minor, patch, pre), None = wildcard.
@@ -53,7 +58,13 @@ fn parse_partial(s: &str) -> Option<Partial> {
         return None;
     }
     // once a part is a wildcard the rest are too
-    let (minor, patch) = if major.is_none() { (None, None) } else if minor.is_none() { (None, None) } else { (minor, patch) };
+    let (minor, patch) = if major.is_none() {
+        (None, None)
+    } else if minor.is_none() {
+        (None, None)
+    } else {
+        (minor, patch)
+    };
     Some((major, minor, patch, pre))
 }
 
@@ -104,13 +115,22 @@ fn desugar(token: &str, out: &mut Vec<Comparator>) -> Option<()> {
         out.push(Comparator { op: Op::Lt, v: hi });
         return Some(());
     }
-    for (prefix, op) in [(">=", Op::Gte), ("<=", Op::Lte), (">", Op::Gt), ("<", Op::Lt), ("=", Op::Eq)] {
+    for (prefix, op) in [
+        (">=", Op::Gte),
+        ("<=", Op::Lte),
+        (">", Op::Gt),
+        ("<", Op::Lt),
+        ("=", Op::Eq),
+    ] {
         if let Some(rest) = t.strip_prefix(prefix) {
             let p = parse_partial(rest)?;
             if p.0.is_none() {
                 // `>=*` matches all, `<*` nothing
                 if matches!(op, Op::Lt | Op::Gt) {
-                    out.push(Comparator { op: Op::Lt, v: sv(0, 0, 0, &["0"]) });
+                    out.push(Comparator {
+                        op: Op::Lt,
+                        v: sv(0, 0, 0, &["0"]),
+                    });
                 }
                 return Some(());
             }
@@ -118,9 +138,15 @@ fn desugar(token: &str, out: &mut Vec<Comparator>) -> Option<()> {
             match op {
                 Op::Gte | Op::Lt => out.push(Comparator { op, v: lower(&p) }),
                 Op::Gt if full => out.push(Comparator { op, v: lower(&p) }),
-                Op::Gt => out.push(Comparator { op: Op::Gte, v: x_upper(&p)? }),
+                Op::Gt => out.push(Comparator {
+                    op: Op::Gte,
+                    v: x_upper(&p)?,
+                }),
                 Op::Lte if full => out.push(Comparator { op, v: lower(&p) }),
-                Op::Lte => out.push(Comparator { op: Op::Lt, v: x_upper(&p)? }),
+                Op::Lte => out.push(Comparator {
+                    op: Op::Lt,
+                    v: x_upper(&p)?,
+                }),
                 Op::Eq => return desugar(rest, out),
             }
             if op == Op::Lt && !full {
@@ -134,11 +160,17 @@ fn desugar(token: &str, out: &mut Vec<Comparator>) -> Option<()> {
     let p = parse_partial(t)?;
     match x_upper(&p) {
         Some(hi) => {
-            out.push(Comparator { op: Op::Gte, v: lower(&p) });
+            out.push(Comparator {
+                op: Op::Gte,
+                v: lower(&p),
+            });
             out.push(Comparator { op: Op::Lt, v: hi });
         }
         None if p.0.is_none() => {}
-        None => out.push(Comparator { op: Op::Eq, v: lower(&p) }),
+        None => out.push(Comparator {
+            op: Op::Eq,
+            v: lower(&p),
+        }),
     }
     Some(())
 }
@@ -151,11 +183,17 @@ impl Range {
             let mut set = Vec::new();
             if let Some((a, b)) = alt.split_once(" - ") {
                 let lo = parse_partial(a)?;
-                set.push(Comparator { op: Op::Gte, v: lower(&lo) });
+                set.push(Comparator {
+                    op: Op::Gte,
+                    v: lower(&lo),
+                });
                 let hi = parse_partial(b)?;
                 match x_upper(&hi) {
                     Some(u) => set.push(Comparator { op: Op::Lt, v: u }),
-                    None if hi.0.is_some() => set.push(Comparator { op: Op::Lte, v: lower(&hi) }),
+                    None if hi.0.is_some() => set.push(Comparator {
+                        op: Op::Lte,
+                        v: lower(&hi),
+                    }),
                     None => {}
                 }
             } else {
@@ -197,7 +235,10 @@ impl Range {
             if v.pre.is_empty() {
                 return true;
             }
-            set.iter().any(|c| !c.v.pre.is_empty() && (c.v.major, c.v.minor, c.v.patch) == (v.major, v.minor, v.patch))
+            set.iter().any(|c| {
+                !c.v.pre.is_empty()
+                    && (c.v.major, c.v.minor, c.v.patch) == (v.major, v.minor, v.patch)
+            })
         })
     }
 
@@ -228,7 +269,12 @@ impl Range {
                 for c in set {
                     let bound = match c.op {
                         Op::Gte | Op::Eq => c.v.clone(),
-                        Op::Gt => Semver::parse(&format!("{}.{}.{}", c.v.major, c.v.minor, c.v.patch + 1))?,
+                        Op::Gt => Semver::parse(&format!(
+                            "{}.{}.{}",
+                            c.v.major,
+                            c.v.minor,
+                            c.v.patch + 1
+                        ))?,
                         Op::Lt | Op::Lte => continue,
                     };
                     if bound > lo {
@@ -244,12 +290,23 @@ impl Range {
     /// alternative's interval inside one of the other's).
     pub fn subset_of(&self, other: &Range) -> bool {
         let others: Vec<Interval> = other.sets.iter().map(|s| interval(s)).collect();
-        self.sets.iter().map(|s| interval(s)).all(|mine| mine.is_empty() || others.iter().any(|o| o.contains(&mine)))
+        self.sets
+            .iter()
+            .map(|s| interval(s))
+            .all(|mine| mine.is_empty() || others.iter().any(|o| o.contains(&mine)))
     }
 
     /// The highest of `versions` the range allows.
-    pub fn max_satisfying<'a>(&self, versions: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-        versions.into_iter().filter_map(|s| Semver::parse(s).map(|v| (v, s))).filter(|(v, _)| self.satisfies(v)).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, s)| s)
+    pub fn max_satisfying<'a>(
+        &self,
+        versions: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        versions
+            .into_iter()
+            .filter_map(|s| Semver::parse(s).map(|v| (v, s)))
+            .filter(|(v, _)| self.satisfies(v))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, s)| s)
     }
 }
 
@@ -259,11 +316,19 @@ impl Range {
 /// `tailwindcss: ">=3.0.0 || insiders"` (a dist-tag) accept any version, never "not installed".
 pub fn peer_range(spec: &str) -> String {
     if spec.contains("||") {
-        return spec.split("||").map(|part| peer_range(part.trim())).collect::<Vec<_>>().join(" || ");
+        return spec
+            .split("||")
+            .map(|part| peer_range(part.trim()))
+            .collect::<Vec<_>>()
+            .join(" || ");
     }
     let spec = spec.trim();
     if let Some(rest) = spec.strip_prefix("workspace:") {
-        return if Range::parse(rest).is_some() && !rest.is_empty() && !matches!(rest, "^" | "~") { rest.to_string() } else { "*".to_string() };
+        return if Range::parse(rest).is_some() && !rest.is_empty() && !matches!(rest, "^" | "~") {
+            rest.to_string()
+        } else {
+            "*".to_string()
+        };
     }
     if strict_range(spec) {
         return spec.to_string();
@@ -285,7 +350,9 @@ pub fn peer_range(spec: &str) -> String {
 /// Whether `s` is a range node-semver accepts (strictly): this parser's ranges, minus the dist-tag `latest` it
 /// reads as `*` for an unversioned import.
 fn strict_range(s: &str) -> bool {
-    !s.split("||").any(|alt| alt.split_whitespace().any(|t| t == "latest")) && Range::parse(s).is_some()
+    !s.split("||")
+        .any(|alt| alt.split_whitespace().any(|t| t == "latest"))
+        && Range::parse(s).is_some()
 }
 
 /// A comparator set as bounds: (version, inclusive), None = unbounded.
@@ -297,8 +364,14 @@ struct Interval {
 fn interval(set: &[Comparator]) -> Interval {
     let mut out = Interval { lo: None, hi: None };
     // the tighter of two bounds (ties: the exclusive one)
-    let tighter_lo = |cur: &Option<(Semver, bool)>, v: &Semver, inc: bool| cur.as_ref().is_none_or(|(c, ci)| v > c || (v == c && *ci && !inc));
-    let tighter_hi = |cur: &Option<(Semver, bool)>, v: &Semver, inc: bool| cur.as_ref().is_none_or(|(c, ci)| v < c || (v == c && *ci && !inc));
+    let tighter_lo = |cur: &Option<(Semver, bool)>, v: &Semver, inc: bool| {
+        cur.as_ref()
+            .is_none_or(|(c, ci)| v > c || (v == c && *ci && !inc))
+    };
+    let tighter_hi = |cur: &Option<(Semver, bool)>, v: &Semver, inc: bool| {
+        cur.as_ref()
+            .is_none_or(|(c, ci)| v < c || (v == c && *ci && !inc))
+    };
     for c in set {
         let (lo, hi) = match c.op {
             Op::Gte => (Some(true), None),
@@ -345,23 +418,35 @@ mod tests {
     use super::*;
     #[test]
     fn subsets() {
-        let sub = |a: &str, b: &str| Range::parse(a).unwrap().subset_of(&Range::parse(b).unwrap());
+        let sub = |a: &str, b: &str| {
+            Range::parse(a)
+                .unwrap()
+                .subset_of(&Range::parse(b).unwrap())
+        };
         assert!(sub("^18.2.0", "^18.0.0") && sub("18.3.1", "^18.0.0") && sub("~18.3.0", ">=18"));
         assert!(!sub("^17.0.0", "^18.0.0") && !sub("*", "^18.0.0") && !sub(">=16", "^18.0.0"));
-        assert!(sub("^3.0.0", "^3") && sub("^1 || ^3", "^1 || ^3.0.0") && !sub("^1 || ^4", "^1 || ^3"));
+        assert!(
+            sub("^3.0.0", "^3") && sub("^1 || ^3", "^1 || ^3.0.0") && !sub("^1 || ^4", "^1 || ^3")
+        );
         assert!(sub("^18.0.0", "*"));
     }
 
     #[test]
     fn min_version() {
-        let m = |r: &str| Range::parse(r).and_then(|r| r.min_version()).map(|v| v.to_string());
+        let m = |r: &str| {
+            Range::parse(r)
+                .and_then(|r| r.min_version())
+                .map(|v| v.to_string())
+        };
         assert_eq!(m("~0.0.7").as_deref(), Some("0.0.7"));
         assert_eq!(m("^1.2.3").as_deref(), Some("1.2.3"));
         assert_eq!(m(">1.2.3").as_deref(), Some("1.2.4"));
         assert_eq!(m("1.x || >=2.5.0").as_deref(), Some("1.0.0"));
     }
     fn sat(r: &str, v: &str) -> bool {
-        Range::parse(r).unwrap_or_else(|| panic!("parse {r}")).satisfies(&Semver::parse(v).unwrap())
+        Range::parse(r)
+            .unwrap_or_else(|| panic!("parse {r}"))
+            .satisfies(&Semver::parse(v).unwrap())
     }
     #[test]
     fn npm_ranges() {
@@ -378,7 +463,12 @@ mod tests {
         assert!(sat("^1 || ^3", "3.1.0") && !sat("^1 || ^3", "2.0.0"));
         assert!(sat("^1.0.0-beta.1", "1.0.0-beta.2") && !sat("^1.0.0", "1.1.0-beta.1"));
         assert!(sat("1.2.3", "1.2.3") && !sat("1.2.3", "1.2.4"));
-        assert_eq!(Range::parse("^4.17.0").unwrap().max_satisfying(["4.16.0", "4.17.21", "5.0.0"]), Some("4.17.21"));
+        assert_eq!(
+            Range::parse("^4.17.0")
+                .unwrap()
+                .max_satisfying(["4.16.0", "4.17.21", "5.0.0"]),
+            Some("4.17.21")
+        );
     }
 
     #[test]
@@ -386,7 +476,10 @@ mod tests {
         assert_eq!(peer_range("^8.0.0"), "^8.0.0");
         assert_eq!(peer_range("<9 && ^8.0.0"), "*");
         assert_eq!(peer_range(">=3.0.0 || insiders"), ">=3.0.0 || *");
-        assert!(sat(&peer_range(">=3.0.0 || insiders"), "3.4.1") && sat(&peer_range("<9 && ^8.0.0"), "9.1.0"));
+        assert!(
+            sat(&peer_range(">=3.0.0 || insiders"), "3.4.1")
+                && sat(&peer_range("<9 && ^8.0.0"), "9.1.0")
+        );
         assert_eq!(peer_range("workspace:^1.2.0"), "^1.2.0");
         assert_eq!(peer_range("workspace:^"), "*");
         assert_eq!(peer_range("npm:bar@^5"), "^5");

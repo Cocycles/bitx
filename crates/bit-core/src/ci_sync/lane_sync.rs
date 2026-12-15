@@ -33,7 +33,12 @@ pub fn fingerprint(id_at_version: &[String]) -> String {
 }
 
 pub fn lane_head_fingerprint(comps: &LaneComps) -> String {
-    fingerprint(&comps.iter().map(|(id, h)| format!("{id}@{h}")).collect::<Vec<_>>())
+    fingerprint(
+        &comps
+            .iter()
+            .map(|(id, h)| format!("{id}@{h}"))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// What a branch's committed `.bitmap` says: the exported lane it points at, and `scope/name` → version.
@@ -46,18 +51,47 @@ pub struct BranchBitmap {
 pub fn parse_branch_bitmap(content: Option<&str>) -> Option<BranchBitmap> {
     let content = content.filter(|c| !c.trim().is_empty())?;
     let bm = BitMap::parse(content).ok()?;
-    let versions = bm.entries.iter().filter(|e| !e.version().is_empty()).map(|e| (e.id().to_string(), e.version().to_string())).collect();
+    let versions = bm
+        .entries
+        .iter()
+        .filter(|e| !e.version().is_empty())
+        .map(|e| (e.id().to_string(), e.version().to_string()))
+        .collect();
     let exported = bm.lane.as_ref().is_some_and(|l| l["exported"] != false);
-    let lane = if exported { bm.lane_id().filter(|l| !l.starts_with('/')) } else { None };
+    let lane = if exported {
+        bm.lane_id().filter(|l| !l.starts_with('/'))
+    } else {
+        None
+    };
     Some(BranchBitmap { lane, versions })
 }
 
 pub fn branch_state_fingerprint(state: &BranchBitmap, ids: &[String]) -> String {
-    fingerprint(&ids.iter().map(|id| format!("{id}@{}", state.versions.get(id).map(String::as_str).unwrap_or(ABSENT_ON_BRANCH))).collect::<Vec<_>>())
+    fingerprint(
+        &ids.iter()
+            .map(|id| {
+                format!(
+                    "{id}@{}",
+                    state
+                        .versions
+                        .get(id)
+                        .map(String::as_str)
+                        .unwrap_or(ABSENT_ON_BRANCH)
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 pub fn build_sync_commit_message(lane: &str, head: &str, adopted: bool) -> String {
-    let mut lines = vec![format!("chore(bit-sync): sync lane {lane} @ {}", &head[..9.min(head.len())]), String::new(), format!("{LANE_HEAD_TRAILER}: {head}")];
+    let mut lines = vec![
+        format!(
+            "chore(bit-sync): sync lane {lane} @ {}",
+            &head[..9.min(head.len())]
+        ),
+        String::new(),
+        format!("{LANE_HEAD_TRAILER}: {head}"),
+    ];
     if adopted {
         lines.push(format!("{ADOPTION_TRAILER}: true"));
     }
@@ -129,8 +163,22 @@ fn kept_because(k: KeepReason) -> &'static str {
 }
 
 impl<'a> LaneSyncExecutor<'a> {
-    pub fn new(root: &'a Path, git: &'a Git, cfg: &'a SyncConfig, default_branch: &'a str, default_scope: &'a str) -> Self {
-        Self { root, git, cfg, default_branch, default_scope, remote: Remote::new(), fetched: Cell::new(false) }
+    pub fn new(
+        root: &'a Path,
+        git: &'a Git,
+        cfg: &'a SyncConfig,
+        default_branch: &'a str,
+        default_scope: &'a str,
+    ) -> Self {
+        Self {
+            root,
+            git,
+            cfg,
+            default_branch,
+            default_scope,
+            remote: Remote::new(),
+            fetched: Cell::new(false),
+        }
     }
 
     fn fetch_once(&self) -> Result<()> {
@@ -146,13 +194,21 @@ impl<'a> LaneSyncExecutor<'a> {
     }
 
     fn file_at(&self, rev: &str, path: &str) -> Option<String> {
-        self.git.run(&["show", &format!("{rev}:./{path}")]).ok().filter(|o| o.ok).map(|o| o.stdout)
+        self.git
+            .run(&["show", &format!("{rev}:./{path}")])
+            .ok()
+            .filter(|o| o.ok)
+            .map(|o| o.stdout)
     }
 
     /// The lane a lane-mapped branch mirrors: its `.bitmap` pointer when that names a lane of this name.
     pub fn branch_lane_target(&self, branch: &str, lane: &str) -> LaneTarget {
         let _ = self.fetch_once();
-        let pointer = parse_branch_bitmap(self.file_at(&format!("origin/{branch}"), ".bitmap").as_deref()).and_then(|b| b.lane);
+        let pointer = parse_branch_bitmap(
+            self.file_at(&format!("origin/{branch}"), ".bitmap")
+                .as_deref(),
+        )
+        .and_then(|b| b.lane);
         match pointer.and_then(|p| super::config::parse_lane_target(&p, self.default_scope).ok()) {
             Some(t) if t.1 == lane => t,
             _ => (self.default_scope.to_string(), lane.to_string()),
@@ -162,7 +218,9 @@ impl<'a> LaneSyncExecutor<'a> {
     /// The lanes an `--all` run visits: the remote's lanes and the lane-mapped branches on origin.
     pub fn list_lanes_to_sync(&self) -> (Vec<LaneTarget>, Vec<String>) {
         if self.cfg.lanes.is_empty() {
-            warn("sync.lanes is empty — lane mirroring is disabled, reconciling the main scope only");
+            warn(
+                "sync.lanes is empty — lane mirroring is disabled, reconciling the main scope only",
+            );
             return (Vec::new(), Vec::new());
         }
         let mut errors = Vec::new();
@@ -179,7 +237,9 @@ impl<'a> LaneSyncExecutor<'a> {
                 if msg.contains("not found") {
                     warn(&format!("No lanes found on {scope} — reconciling lane-mapped branches and the main scope only"));
                 } else {
-                    errors.push(format!("{HALT} lanes -> could not list the lanes of {scope}: {msg}"));
+                    errors.push(format!(
+                        "{HALT} lanes -> could not list the lanes of {scope}: {msg}"
+                    ));
                 }
             }
         }
@@ -198,7 +258,10 @@ impl<'a> LaneSyncExecutor<'a> {
                 "{HALT} lanes -> could not list the branches of \"origin\", so a lane deleted on bit.cloud may have kept an orphan branch and an open PR: {e:#}"
             )),
         }
-        let mut lanes: Vec<LaneTarget> = targets.into_values().filter(|(_, n)| n != "main" && self.cfg.should_sync_lane(n)).collect();
+        let mut lanes: Vec<LaneTarget> = targets
+            .into_values()
+            .filter(|(_, n)| n != "main" && self.cfg.should_sync_lane(n))
+            .collect();
         lanes.sort_by(|a, b| a.1.cmp(&b.1));
         (lanes, errors)
     }
@@ -217,16 +280,33 @@ impl<'a> LaneSyncExecutor<'a> {
         };
         match self.reconcile(target, &lane_id, &branch, dry_run, explicit) {
             Ok(line) => line,
-            Err(e) => self.halt(&lane_id, lane_name, &branch, &format!("unexpected error: {e:#}"), dry_run),
+            Err(e) => self.halt(
+                &lane_id,
+                lane_name,
+                &branch,
+                &format!("unexpected error: {e:#}"),
+                dry_run,
+            ),
         }
     }
 
-    fn halt(&self, lane_id: &str, lane_name: &str, branch: &str, reason: &str, dry_run: bool) -> String {
-        warn(&format!("Cannot sync lane {lane_id} automatically: {reason}"));
+    fn halt(
+        &self,
+        lane_id: &str,
+        lane_name: &str,
+        branch: &str,
+        reason: &str,
+        dry_run: bool,
+    ) -> String {
+        warn(&format!(
+            "Cannot sync lane {lane_id} automatically: {reason}"
+        ));
         if dry_run {
             warn("Dry-run: the PR is not labelled or commented on");
         } else {
-            warn(&format!("No configured git host provider — skipping conflict label/comment for {branch}"));
+            warn(&format!(
+                "No configured git host provider — skipping conflict label/comment for {branch}"
+            ));
         }
         format!("{HALT} {lane_name} -> {reason}")
     }
@@ -235,22 +315,40 @@ impl<'a> LaneSyncExecutor<'a> {
     fn remote_lane(&self, target: &LaneTarget) -> Result<Option<LaneComps>> {
         let id = format!("{}/{}", target.0, target.1);
         match self.remote.list_lanes(&target.0, std::slice::from_ref(&id)) {
-            Ok(lanes) => Ok(lanes.into_iter().find(|(l, _)| l.name == target.1 && l.scope == target.0).map(|(_, c)| c)),
+            Ok(lanes) => Ok(lanes
+                .into_iter()
+                .find(|(l, _)| l.name == target.1 && l.scope == target.0)
+                .map(|(_, c)| c)),
             Err(e) if format!("{e:#}").contains("not found") => Ok(None),
             Err(e) => anyhow::bail!("Failed to read lane {id} from the remote: {e:#}"),
         }
     }
 
     fn own(&self, comps: &LaneComps) -> LaneComps {
-        comps.iter().filter(|(id, _)| id.scope == self.default_scope).cloned().collect()
+        comps
+            .iter()
+            .filter(|(id, _)| id.scope == self.default_scope)
+            .cloned()
+            .collect()
     }
 
-    fn reconcile(&self, target: &LaneTarget, lane_id: &str, branch: &str, dry_run: bool, explicit: bool) -> Result<String> {
+    fn reconcile(
+        &self,
+        target: &LaneTarget,
+        lane_id: &str,
+        branch: &str,
+        dry_run: bool,
+        explicit: bool,
+    ) -> Result<String> {
         let lane_name = target.1.as_str();
         self.fetch_once()?;
         let db = self.default_branch;
         if branch == db || branch == self.cfg.main_sync_branch {
-            let what = if branch == db { "the repository's default branch" } else { "the main sync branch maintained by this command" };
+            let what = if branch == db {
+                "the repository's default branch"
+            } else {
+                "the main sync branch maintained by this command"
+            };
             let reason = format!("lane {lane_id} maps to {branch}, which is {what}; the main scope is reconciled by \"bit ci sync --main\", never as a lane. Nothing was written");
             if explicit {
                 warn(&format!("Cannot sync lane {lane_id}: {reason}"));
@@ -262,17 +360,26 @@ impl<'a> LaneSyncExecutor<'a> {
         }
 
         let remote_lane = self.remote_lane(target)?;
-        let own = remote_lane.as_ref().map(|c| self.own(c)).unwrap_or_default();
+        let own = remote_lane
+            .as_ref()
+            .map(|c| self.own(c))
+            .unwrap_or_default();
         let lane_head = remote_lane.as_ref().map(|_| lane_head_fingerprint(&own));
         let branch_exists = self.git.remote_branch_exists(branch);
-        let state = if branch_exists { self.read_branch_sync_state(branch)? } else { BranchSyncState::default() };
+        let state = if branch_exists {
+            self.read_branch_sync_state(branch)?
+        } else {
+            BranchSyncState::default()
+        };
 
         let mirrored = state.bitmap.as_ref().and_then(|b| b.lane.clone());
         let claim = match (&mirrored, &state.state_commit) {
             (Some(_), Some(sc)) => self.assess_ownership(branch, sc),
             _ => Ownership::InheritedOrNone,
         };
-        let mirrored_live = (claim == Ownership::OwnLive).then(|| mirrored.clone()).flatten();
+        let mirrored_live = (claim == Ownership::OwnLive)
+            .then(|| mirrored.clone())
+            .flatten();
         if lane_head.is_some() {
             if let Some(m) = mirrored_live.as_ref().filter(|m| m.as_str() != lane_id) {
                 return Ok(self.halt(
@@ -285,9 +392,26 @@ impl<'a> LaneSyncExecutor<'a> {
             }
         }
 
-        let foreign: Vec<String> = remote_lane.as_ref().map(|c| c.iter().filter(|(id, _)| id.scope != self.default_scope).map(|(id, _)| id.to_string()).collect()).unwrap_or_default();
+        let foreign: Vec<String> = remote_lane
+            .as_ref()
+            .map(|c| {
+                c.iter()
+                    .filter(|(id, _)| id.scope != self.default_scope)
+                    .map(|(id, _)| id.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         if !foreign.is_empty() && own.is_empty() {
-            return Ok(self.cross_scope_outcome(lane_id, lane_name, branch, branch_exists, &foreign, mirrored_live.as_deref() == Some(lane_id), explicit, dry_run));
+            return Ok(self.cross_scope_outcome(
+                lane_id,
+                lane_name,
+                branch,
+                branch_exists,
+                &foreign,
+                mirrored_live.as_deref() == Some(lane_id),
+                explicit,
+                dry_run,
+            ));
         }
         if !foreign.is_empty() {
             warn(&format!(
@@ -300,17 +424,29 @@ impl<'a> LaneSyncExecutor<'a> {
         }
 
         let lane_is_gone = branch_exists && lane_head.is_none();
-        let ownership = if lane_is_gone && mirrored.as_deref() == Some(lane_id) { claim } else { Ownership::InheritedOrNone };
+        let ownership = if lane_is_gone && mirrored.as_deref() == Some(lane_id) {
+            claim
+        } else {
+            Ownership::InheritedOrNone
+        };
         let own_ids: Vec<String> = own.iter().map(|(id, _)| id.to_string()).collect();
         let last_synced = match (&remote_lane, &state.bitmap) {
-            (Some(_), Some(bm)) if mirrored.as_deref() == Some(lane_id) => Some(branch_state_fingerprint(bm, &own_ids)),
+            (Some(_), Some(bm)) if mirrored.as_deref() == Some(lane_id) => {
+                Some(branch_state_fingerprint(bm, &own_ids))
+            }
             _ => None,
         };
         let tip_is_sync = is_sync_authored_message(&state.tip_message);
-        let independent = ownership == Ownership::OwnLive && state.state_commit.as_ref().is_some_and(|sc| self.independent_history_below(sc));
+        let independent = ownership == Ownership::OwnLive
+            && state
+                .state_commit
+                .as_ref()
+                .is_some_and(|sc| self.independent_history_below(sc));
         let may_carry_work = state.has_dev_commits || state.state_commit_bundles_sources;
-        let names_different =
-            last_synced.is_none() && may_carry_work && mirrored.as_ref().is_some_and(|m| m != lane_id) && !self.branch_bitmap_unchanged_since_fork(branch);
+        let names_different = last_synced.is_none()
+            && may_carry_work
+            && mirrored.as_ref().is_some_and(|m| m != lane_id)
+            && !self.branch_bitmap_unchanged_since_fork(branch);
 
         let action = plan_lane_sync(&LaneSyncInput {
             lane_head: lane_head.clone(),
@@ -340,11 +476,34 @@ impl<'a> LaneSyncExecutor<'a> {
         }
         Ok(match action {
             LaneSyncAction::Noop(r) => format!("{lane_name} -> noop ({r})"),
-            LaneSyncAction::ImportLane => self.with_restore(|| self.import_lane(target, lane_id, branch, branch_exists, lane_head.as_deref().unwrap_or_default())),
-            LaneSyncAction::ExportBranch => self.with_restore(|| self.export_branch(target, lane_id, branch, remote_lane.as_ref())),
-            LaneSyncAction::MergeDiverged => self.with_restore(|| self.merge_diverged(target, lane_id, branch, remote_lane.as_ref())),
-            LaneSyncAction::AdoptBranch => self.with_restore(|| self.adopt_branch(target, lane_id, branch)),
-            LaneSyncAction::ClosePr { delete_branch, keep } => self.close_pr(lane_id, lane_name, branch, delete_branch, keep, state.tip_sha.as_deref()),
+            LaneSyncAction::ImportLane => self.with_restore(|| {
+                self.import_lane(
+                    target,
+                    lane_id,
+                    branch,
+                    branch_exists,
+                    lane_head.as_deref().unwrap_or_default(),
+                )
+            }),
+            LaneSyncAction::ExportBranch => self
+                .with_restore(|| self.export_branch(target, lane_id, branch, remote_lane.as_ref())),
+            LaneSyncAction::MergeDiverged => self.with_restore(|| {
+                self.merge_diverged(target, lane_id, branch, remote_lane.as_ref())
+            }),
+            LaneSyncAction::AdoptBranch => {
+                self.with_restore(|| self.adopt_branch(target, lane_id, branch))
+            }
+            LaneSyncAction::ClosePr {
+                delete_branch,
+                keep,
+            } => self.close_pr(
+                lane_id,
+                lane_name,
+                branch,
+                delete_branch,
+                keep,
+                state.tip_sha.as_deref(),
+            ),
             LaneSyncAction::Halt(r) => self.halt(lane_id, lane_name, branch, &r, false),
         })
     }
@@ -353,19 +512,35 @@ impl<'a> LaneSyncExecutor<'a> {
     fn with_restore(&self, f: impl FnOnce() -> Result<String>) -> String {
         let out = f();
         if let Err(e) = self.restore() {
-            warn(&format!("Could not restore the workspace after sync: {e:#}"));
+            warn(&format!(
+                "Could not restore the workspace after sync: {e:#}"
+            ));
         }
         out.unwrap_or_else(|e| format!("{HALT} {e:#}"))
     }
 
     fn restore(&self) -> Result<()> {
         let db = self.default_branch;
-        let start = if self.git.local_branch_exists(db) { None } else { Some(format!("origin/{db}")) };
+        let start = if self.git.local_branch_exists(db) {
+            None
+        } else {
+            Some(format!("origin/{db}"))
+        };
         self.git.checkout_pristine(db, start.as_deref())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cross_scope_outcome(&self, lane_id: &str, lane_name: &str, branch: &str, branch_exists: bool, foreign: &[String], mid_flight: bool, explicit: bool, dry_run: bool) -> String {
+    fn cross_scope_outcome(
+        &self,
+        lane_id: &str,
+        lane_name: &str,
+        branch: &str,
+        branch_exists: bool,
+        foreign: &[String],
+        mid_flight: bool,
+        explicit: bool,
+        dry_run: bool,
+    ) -> String {
         let ds = self.default_scope;
         let desc = cross_scope_description(foreign, ds);
         if mid_flight {
@@ -395,7 +570,17 @@ impl<'a> LaneSyncExecutor<'a> {
         let rev = format!("origin/{branch}");
         let tip_sha = self.git.rev(&rev);
         let tip_message = self.git.ok(&["log", &rev, "-n", "1", "--format=%B"])?;
-        let state_commit = Some(self.git.ok(&["log", &rev, "--first-parent", "-n", "1", "--format=%H", "--", ".bitmap"])?).filter(|s| !s.is_empty());
+        let state_commit = Some(self.git.ok(&[
+            "log",
+            &rev,
+            "--first-parent",
+            "-n",
+            "1",
+            "--format=%H",
+            "--",
+            ".bitmap",
+        ])?)
+        .filter(|s| !s.is_empty());
         let bitmap = parse_branch_bitmap(self.file_at(&rev, ".bitmap").as_deref());
         let range = match &state_commit {
             Some(sc) => format!("{sc}..{rev}"),
@@ -403,22 +588,61 @@ impl<'a> LaneSyncExecutor<'a> {
         };
         let count = self.git.run(&["rev-list", &range, "--count"])?.stdout;
         let has_dev_commits = count.trim().parse::<u64>().map(|n| n > 0).unwrap_or(true);
-        let bundles = !has_dev_commits && state_commit.is_some() && state_commit == tip_sha && self.sources_touched_since_previous_state(&rev);
-        Ok(BranchSyncState { state_commit, bitmap, has_dev_commits, state_commit_bundles_sources: bundles, tip_message, tip_sha })
+        let bundles = !has_dev_commits
+            && state_commit.is_some()
+            && state_commit == tip_sha
+            && self.sources_touched_since_previous_state(&rev);
+        Ok(BranchSyncState {
+            state_commit,
+            bitmap,
+            has_dev_commits,
+            state_commit_bundles_sources: bundles,
+            tip_message,
+            tip_sha,
+        })
     }
 
     fn sources_touched_since_previous_state(&self, rev: &str) -> bool {
-        let prev = self.git.run(&["log", rev, "--first-parent", "-n", "1", "--skip", "1", "--format=%H", "--", ".bitmap"]).map(|o| o.stdout.trim().to_string()).unwrap_or_default();
+        let prev = self
+            .git
+            .run(&[
+                "log",
+                rev,
+                "--first-parent",
+                "-n",
+                "1",
+                "--skip",
+                "1",
+                "--format=%H",
+                "--",
+                ".bitmap",
+            ])
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_default();
         let base = if prev.is_empty() {
-            self.git.run(&["merge-base", &format!("origin/{}", self.default_branch), rev]).map(|o| o.stdout.trim().to_string()).unwrap_or_default()
+            self.git
+                .run(&[
+                    "merge-base",
+                    &format!("origin/{}", self.default_branch),
+                    rev,
+                ])
+                .map(|o| o.stdout.trim().to_string())
+                .unwrap_or_default()
         } else {
             prev
         };
         if base.is_empty() {
             return true;
         }
-        match self.git.run(&["diff", "--name-only", &format!("{base}..{rev}")]) {
-            Ok(o) if o.ok => o.stdout.lines().map(str::trim).any(|n| !n.is_empty() && n != ".bitmap"),
+        match self
+            .git
+            .run(&["diff", "--name-only", &format!("{base}..{rev}")])
+        {
+            Ok(o) if o.ok => o
+                .stdout
+                .lines()
+                .map(str::trim)
+                .any(|n| !n.is_empty() && n != ".bitmap"),
             _ => true,
         }
     }
@@ -426,7 +650,10 @@ impl<'a> LaneSyncExecutor<'a> {
     fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
         let sha = self.git.ok(&["rev-parse", a])?;
         let base = self.git.ok(&["merge-base", a, b])?;
-        anyhow::ensure!(!sha.is_empty() && !base.is_empty(), "could not compare {a} against {b}");
+        anyhow::ensure!(
+            !sha.is_empty() && !base.is_empty(),
+            "could not compare {a} against {b}"
+        );
         Ok(sha == base)
     }
 
@@ -449,18 +676,41 @@ impl<'a> LaneSyncExecutor<'a> {
 
     /// The oldest commit unique to the branch isn't bit-authored: a human made the branch first.
     fn independent_history_below(&self, state_commit: &str) -> bool {
-        match self.git.run(&["log", &format!("origin/{}..{state_commit}", self.default_branch), "--first-parent", "--reverse", "--format=%B%x1e"]) {
+        match self.git.run(&[
+            "log",
+            &format!("origin/{}..{state_commit}", self.default_branch),
+            "--first-parent",
+            "--reverse",
+            "--format=%B%x1e",
+        ]) {
             Ok(o) if o.ok => {
-                let first = o.stdout.split('\x1e').map(str::trim).find(|m| !m.is_empty());
-                first.is_some_and(|m| !(is_sync_authored_message(m) && m.lines().any(|l| l.starts_with(&format!("{LANE_HEAD_TRAILER}: ")))))
+                let first = o
+                    .stdout
+                    .split('\x1e')
+                    .map(str::trim)
+                    .find(|m| !m.is_empty());
+                first.is_some_and(|m| {
+                    !(is_sync_authored_message(m)
+                        && m.lines()
+                            .any(|l| l.starts_with(&format!("{LANE_HEAD_TRAILER}: "))))
+                })
             }
             _ => true,
         }
     }
 
     fn branch_bitmap_unchanged_since_fork(&self, branch: &str) -> bool {
-        let Ok(base) = self.git.ok(&["merge-base", &format!("origin/{}", self.default_branch), &format!("origin/{branch}")]) else { return false };
-        match (self.git.rev(&format!("origin/{branch}:./.bitmap")), self.git.rev(&format!("{base}:./.bitmap"))) {
+        let Ok(base) = self.git.ok(&[
+            "merge-base",
+            &format!("origin/{}", self.default_branch),
+            &format!("origin/{branch}"),
+        ]) else {
+            return false;
+        };
+        match (
+            self.git.rev(&format!("origin/{branch}:./.bitmap")),
+            self.git.rev(&format!("{base}:./.bitmap")),
+        ) {
             (Some(a), Some(b)) => a == b,
             _ => false,
         }
@@ -469,16 +719,26 @@ impl<'a> LaneSyncExecutor<'a> {
     /// The workspace onto the lane: its files (`theirs`) or the branch's kept (`!theirs`).
     fn materialize_lane(&self, lane_id: &str, theirs: bool) -> Result<()> {
         let ws = self.ws()?;
-        let on_target = |ws: &Workspace| ws.bitmap().ok().and_then(|b| b.lane_id()).as_deref() == Some(lane_id);
+        let on_target =
+            |ws: &Workspace| ws.bitmap().ok().and_then(|b| b.lane_id()).as_deref() == Some(lane_id);
         if on_target(&ws) {
             warn(&format!("Workspace is already on {lane_id} — stepping off to main so the re-import actually runs"));
             self.switch("main", Strategy::ForceOurs)?;
         }
-        self.switch(lane_id, if theirs { Strategy::ForceTheirs } else { Strategy::ForceOurs })?;
+        self.switch(
+            lane_id,
+            if theirs {
+                Strategy::ForceTheirs
+            } else {
+                Strategy::ForceOurs
+            },
+        )?;
         let ws = self.ws()?;
         if !on_target(&ws) {
             let now = ws.bitmap()?.lane_id().unwrap_or_else(|| "main".into());
-            anyhow::bail!("switching to lane {lane_id} reported success but the workspace is on \"{now}\"");
+            anyhow::bail!(
+                "switching to lane {lane_id} reported success but the workspace is on \"{now}\""
+            );
         }
         Ok(())
     }
@@ -488,7 +748,16 @@ impl<'a> LaneSyncExecutor<'a> {
         crate::switch::switch(
             &ws,
             &self.remote,
-            &crate::switch::SwitchOptions { lane: lane.into(), skip_fetch: false, fetch: lane != "main", strategy, workspace_only: false, pattern: None, alias: None, scopes: Some(vec![self.default_scope.to_string()]) },
+            &crate::switch::SwitchOptions {
+                lane: lane.into(),
+                skip_fetch: false,
+                fetch: lane != "main",
+                strategy,
+                workspace_only: false,
+                pattern: None,
+                alias: None,
+                scopes: Some(vec![self.default_scope.to_string()]),
+            },
         )?;
         Ok(())
     }
@@ -497,7 +766,8 @@ impl<'a> LaneSyncExecutor<'a> {
     fn ensure_lane_object(&self, lane_id: &str) -> Result<()> {
         let ws = self.ws()?;
         let repo = crate::repo::Repository::open(&ws.scope_path)?;
-        let id = crate::heads::LaneId::parse(lane_id).ok_or_else(|| anyhow::anyhow!("{lane_id} is not a lane id"))?;
+        let id = crate::heads::LaneId::parse(lane_id)
+            .ok_or_else(|| anyhow::anyhow!("{lane_id} is not a lane id"))?;
         if crate::heads::Lane::load(&repo, &id)?.is_none() {
             let fetched = crate::import::fetch_lane(&repo, &self.remote, &id, true, true)?;
             crate::import::register_lane(&repo, &id, &fetched.hash, &fetched.components)?;
@@ -513,7 +783,13 @@ impl<'a> LaneSyncExecutor<'a> {
         Ok(!st.staged.is_empty()
             || !st.pending_update_dependents.is_empty()
             || !st.during_merge.is_empty()
-            || st.components.iter().any(|c| c.is_new || c.is_modified() || c.pending_delete || c.is_invalid() || c.import_pending))
+            || st.components.iter().any(|c| {
+                c.is_new
+                    || c.is_modified()
+                    || c.pending_delete
+                    || c.is_invalid()
+                    || c.import_pending
+            }))
     }
 
     /// Snap the workspace onto its lane and export.
@@ -536,18 +812,36 @@ impl<'a> LaneSyncExecutor<'a> {
     fn commit_all_and_push(&self, branch: &str, message: &str) -> Result<bool> {
         let base = self.git.rev(&format!("origin/{branch}"));
         self.git.add_all()?;
-        self.git.ok(&["commit", "-q", "--no-verify", "--allow-empty", "-m", message])?;
-        let push = self.git.run(&["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        self.git.ok(&[
+            "commit",
+            "-q",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            message,
+        ])?;
+        let push = self
+            .git
+            .run(&["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
         if push.ok {
             println!("Pushed {branch}");
             return Ok(false);
         }
-        let _ = self.git.run(&["fetch", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
+        let _ = self.git.run(&[
+            "fetch",
+            "origin",
+            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+        ]);
         let now = self.git.rev(&format!("origin/{branch}"));
         if now.is_none() || now == base {
-            anyhow::bail!("git push origin HEAD:refs/heads/{branch} failed: {}", push.stderr.trim());
+            anyhow::bail!(
+                "git push origin HEAD:refs/heads/{branch} failed: {}",
+                push.stderr.trim()
+            );
         }
-        let _ = self.git.run(&["reset", "--hard", &format!("origin/{branch}")]);
+        let _ = self
+            .git
+            .run(&["reset", "--hard", &format!("origin/{branch}")]);
         warn(&format!(
             "Push to {branch} was rejected and the branch has since moved — a concurrent run got there first; re-planning on the next sync. The rejection: {}",
             push.stderr.trim()
@@ -555,8 +849,16 @@ impl<'a> LaneSyncExecutor<'a> {
         Ok(true)
     }
 
-    fn record_lane_head(&self, target: &LaneTarget, lane_id: &str, branch: &str, adopted: bool) -> Result<Recorded> {
-        let Some(comps) = self.remote_lane(target)? else { return Ok(Recorded::Unreadable) };
+    fn record_lane_head(
+        &self,
+        target: &LaneTarget,
+        lane_id: &str,
+        branch: &str,
+        adopted: bool,
+    ) -> Result<Recorded> {
+        let Some(comps) = self.remote_lane(target)? else {
+            return Ok(Recorded::Unreadable);
+        };
         let head = lane_head_fingerprint(&self.own(&comps));
         if self.commit_all_and_push(branch, &build_sync_commit_message(lane_id, &head, adopted))? {
             return Ok(Recorded::Raced);
@@ -565,41 +867,92 @@ impl<'a> LaneSyncExecutor<'a> {
     }
 
     fn lane_moved(&self, target: &LaneTarget, before: Option<&LaneComps>) -> Result<bool> {
-        let Some(before) = before else { return Ok(false) };
+        let Some(before) = before else {
+            return Ok(false);
+        };
         let now = self.remote_lane(target)?;
-        Ok(now.map(|c| lane_head_fingerprint(&self.own(&c))) != Some(lane_head_fingerprint(&self.own(before))))
+        Ok(now.map(|c| lane_head_fingerprint(&self.own(&c)))
+            != Some(lane_head_fingerprint(&self.own(before))))
     }
 
-    fn import_lane(&self, target: &LaneTarget, lane_id: &str, branch: &str, branch_exists: bool, lane_head: &str) -> Result<String> {
+    fn import_lane(
+        &self,
+        target: &LaneTarget,
+        lane_id: &str,
+        branch: &str,
+        branch_exists: bool,
+        lane_head: &str,
+    ) -> Result<String> {
         let lane_name = &target.1;
         println!("Importing lane {lane_id} onto branch {branch}");
-        let start = if branch_exists { format!("origin/{branch}") } else { format!("origin/{}", self.default_branch) };
+        let start = if branch_exists {
+            format!("origin/{branch}")
+        } else {
+            format!("origin/{}", self.default_branch)
+        };
         self.git.checkout_pristine(branch, Some(&start))?;
         if let Err(e) = self.materialize_lane(lane_id, true) {
-            return Ok(self.halt(lane_id, lane_name, branch, &format!("failed to switch to lane {lane_id}: {e:#}"), false));
+            return Ok(self.halt(
+                lane_id,
+                lane_name,
+                branch,
+                &format!("failed to switch to lane {lane_id}: {e:#}"),
+                false,
+            ));
         }
-        if self.commit_all_and_push(branch, &build_sync_commit_message(lane_id, lane_head, false))? {
-            warn(&format!("No configured git host provider — skipping PR creation for {branch}"));
+        if self.commit_all_and_push(
+            branch,
+            &build_sync_commit_message(lane_id, lane_head, false),
+        )? {
+            warn(&format!(
+                "No configured git host provider — skipping PR creation for {branch}"
+            ));
             return Ok(format!("{lane_name} -> raced (branch push lost the race to a concurrent run; next run re-plans)"));
         }
-        warn(&format!("No configured git host provider — skipping PR creation for {branch}"));
-        Ok(format!("{lane_name} -> import-lane (pushed {branch} @ lane {})", short(lane_head)))
+        warn(&format!(
+            "No configured git host provider — skipping PR creation for {branch}"
+        ));
+        Ok(format!(
+            "{lane_name} -> import-lane (pushed {branch} @ lane {})",
+            short(lane_head)
+        ))
     }
 
     fn last_non_sync_commit_message(&self, branch: &str) -> String {
-        let log = self.git.run(&["log", &format!("origin/{branch}"), "--max-count=200", "--format=%B%x1e"]).map(|o| o.stdout).unwrap_or_default();
+        let log = self
+            .git
+            .run(&[
+                "log",
+                &format!("origin/{branch}"),
+                "--max-count=200",
+                "--format=%B%x1e",
+            ])
+            .map(|o| o.stdout)
+            .unwrap_or_default();
         log.split('\x1e')
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .find(|m| !m.contains(SYNC_COMMIT_MARKER))
             .and_then(|m| m.lines().next().map(String::from))
-            .unwrap_or_else(|| format!("chore: sync {branch} into the lane (from {})", self.default_branch))
+            .unwrap_or_else(|| {
+                format!(
+                    "chore: sync {branch} into the lane (from {})",
+                    self.default_branch
+                )
+            })
     }
 
-    fn export_branch(&self, target: &LaneTarget, lane_id: &str, branch: &str, before: Option<&LaneComps>) -> Result<String> {
+    fn export_branch(
+        &self,
+        target: &LaneTarget,
+        lane_id: &str,
+        branch: &str,
+        before: Option<&LaneComps>,
+    ) -> Result<String> {
         let lane_name = &target.1;
         println!("Exporting branch {branch} onto lane {lane_id}");
-        self.git.checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
+        self.git
+            .checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
         if let Err(e) = self.materialize_lane(lane_id, false) {
             return Ok(self.halt(lane_id, lane_name, branch, &format!("failed to check branch {branch} against lane {lane_id} before exporting: {e:#}"), false));
         }
@@ -626,9 +979,18 @@ impl<'a> LaneSyncExecutor<'a> {
     fn adopt_branch(&self, target: &LaneTarget, lane_id: &str, branch: &str) -> Result<String> {
         let lane_name = &target.1;
         warn(&format!("Adopting branch {branch}: lane {lane_id} exists, but the branch's committed .bitmap has no state for it (first contact)"));
-        self.git.checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
+        self.git
+            .checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
         if let Err(e) = self.materialize_lane(lane_id, false) {
-            return Ok(self.halt(lane_id, lane_name, branch, &format!("failed to check branch {branch} against lane {lane_id} for adoption: {e:#}"), false));
+            return Ok(self.halt(
+                lane_id,
+                lane_name,
+                branch,
+                &format!(
+                    "failed to check branch {branch} against lane {lane_id} for adoption: {e:#}"
+                ),
+                false,
+            ));
         }
         if self.has_unsynced_work()? {
             return Ok(self.halt(
@@ -649,7 +1011,11 @@ impl<'a> LaneSyncExecutor<'a> {
     }
 
     /// `checkout head` of the lane into the branch's tree; the conflicted components and their conflicted file count.
-    fn merge_lane_into_tree(&self, lane_id: &str, strategy: Strategy) -> Result<(Vec<String>, usize)> {
+    fn merge_lane_into_tree(
+        &self,
+        lane_id: &str,
+        strategy: Strategy,
+    ) -> Result<(Vec<String>, usize)> {
         let ws = self.ws()?;
         let current = ws.bitmap()?.lane_id();
         if current.as_deref() != Some(lane_id) {
@@ -661,13 +1027,32 @@ impl<'a> LaneSyncExecutor<'a> {
         self.ensure_lane_object(lane_id)?;
         let ws = self.ws()?;
         super::import_current_objects(&ws, &self.remote)?;
-        let label = if strategy == Strategy::Manual { "--manual".to_string() } else { format!("--auto-merge-resolve {}", if strategy == Strategy::Ours { "ours" } else { "theirs" }) };
-        println!("Merging lane {lane_id} into the branch's working tree (bit checkout head {label})");
+        let label = if strategy == Strategy::Manual {
+            "--manual".to_string()
+        } else {
+            format!(
+                "--auto-merge-resolve {}",
+                if strategy == Strategy::Ours {
+                    "ours"
+                } else {
+                    "theirs"
+                }
+            )
+        };
+        println!(
+            "Merging lane {lane_id} into the branch's working tree (bit checkout head {label})"
+        );
         let scopes = [self.default_scope.to_string()];
         let r = crate::checkout::checkout_in_scopes(
             &ws,
             &self.remote,
-            &crate::checkout::Options { to: crate::checkout::To::Head, patterns: Vec::new(), all: false, strategy, workspace_only: false },
+            &crate::checkout::Options {
+                to: crate::checkout::To::Head,
+                patterns: Vec::new(),
+                all: false,
+                strategy,
+                workspace_only: false,
+            },
             Some(&scopes),
         )?;
         let mut conflicts = Vec::new();
@@ -682,26 +1067,45 @@ impl<'a> LaneSyncExecutor<'a> {
         Ok((conflicts, files))
     }
 
-    fn merge_diverged(&self, target: &LaneTarget, lane_id: &str, branch: &str, before: Option<&LaneComps>) -> Result<String> {
+    fn merge_diverged(
+        &self,
+        target: &LaneTarget,
+        lane_id: &str,
+        branch: &str,
+        before: Option<&LaneComps>,
+    ) -> Result<String> {
         let lane_name = &target.1;
         warn(&format!("Diverged: lane {lane_id} and branch {branch} both moved since the last sync — attempting to converge"));
         let halt = |reason: String| self.halt(lane_id, lane_name, branch, &reason, false);
-        self.git.checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
+        self.git
+            .checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
         if self.lane_moved(target, before)? {
             return Ok(format!("{lane_name} -> noop (lane {lane_id} moved while this run was planning; the next run re-plans)"));
         }
         let (conflicts, files) = match self.merge_lane_into_tree(lane_id, Strategy::Manual) {
             Ok(r) => r,
-            Err(e) => return Ok(halt(format!("failed to merge lane {lane_id} into branch {branch}: {e:#}"))),
+            Err(e) => {
+                return Ok(halt(format!(
+                    "failed to merge lane {lane_id} into branch {branch}: {e:#}"
+                )))
+            }
         };
         let mut policy = String::new();
         if !conflicts.is_empty() {
-            self.git.checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
+            self.git
+                .checkout_pristine(branch, Some(&format!("origin/{branch}")))?;
             let on_conflict = self.cfg.on_conflict;
             if on_conflict == super::config::OnConflict::Halt {
-                return Ok(halt(format!("merge conflicts in: {}", cap(&conflicts, 20).join(", "))));
+                return Ok(halt(format!(
+                    "merge conflicts in: {}",
+                    cap(&conflicts, 20).join(", ")
+                )));
             }
-            let (strategy, name, label) = if on_conflict == super::config::OnConflict::GitWins { (Strategy::Ours, "ours", "git-wins") } else { (Strategy::Theirs, "theirs", "lane-wins") };
+            let (strategy, name, label) = if on_conflict == super::config::OnConflict::GitWins {
+                (Strategy::Ours, "ours", "git-wins")
+            } else {
+                (Strategy::Theirs, "theirs", "lane-wins")
+            };
             warn(&format!("Merge conflicts in {} — resolving by policy sync.onConflict \"{label}\" (bit merge strategy: {name})", cap(&conflicts, 20).join(", ")));
             match self.merge_lane_into_tree(lane_id, strategy) {
                 Err(e) => return Ok(halt(format!("failed to merge lane {lane_id} into branch {branch} under sync.onConflict \"{label}\": {e:#}"))),
@@ -712,9 +1116,13 @@ impl<'a> LaneSyncExecutor<'a> {
                 Ok(_) => {}
             }
             policy = format!("conflicts auto-resolved: {label} on {files} file(s); ");
-            println!("Resolved {files} conflicted file(s) by \"{label}\" — snapping the merged tree");
+            println!(
+                "Resolved {files} conflicted file(s) by \"{label}\" — snapping the merged tree"
+            );
         } else {
-            println!("Merged lane {lane_id} into {branch} with no conflicts — snapping the merged tree");
+            println!(
+                "Merged lane {lane_id} into {branch} with no conflicts — snapping the merged tree"
+            );
         }
         let exported = match self.snap_and_export(&format!("merge remote lane {lane_id} into {branch} {SYNC_COMMIT_MARKER}")) {
             Ok(e) => e,
@@ -733,12 +1141,24 @@ impl<'a> LaneSyncExecutor<'a> {
         })
     }
 
-    fn close_pr(&self, lane_id: &str, lane_name: &str, branch: &str, delete: bool, keep: Option<KeepReason>, expected_tip: Option<&str>) -> String {
+    fn close_pr(
+        &self,
+        lane_id: &str,
+        lane_name: &str,
+        branch: &str,
+        delete: bool,
+        keep: Option<KeepReason>,
+        expected_tip: Option<&str>,
+    ) -> String {
         let pr_clause = "no open PR";
         let mut keep = keep;
         let mut delete_at: Option<String> = None;
         if delete {
-            let _ = self.git.run(&["fetch", "origin", &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")]);
+            let _ = self.git.run(&[
+                "fetch",
+                "origin",
+                &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
+            ]);
             let current = self.git.rev(&format!("refs/remotes/origin/{branch}"));
             if current.is_some() && current.as_deref() == expected_tip {
                 delete_at = current;
@@ -751,7 +1171,9 @@ impl<'a> LaneSyncExecutor<'a> {
                 ));
             }
         }
-        warn(&format!("No configured git host provider — skipping PR close for {branch}"));
+        warn(&format!(
+            "No configured git host provider — skipping PR close for {branch}"
+        ));
         let Some(at) = delete_at else {
             let k = keep.unwrap_or(KeepReason::UnmergedCommits);
             return match k {
@@ -759,7 +1181,10 @@ impl<'a> LaneSyncExecutor<'a> {
                     warn(&format!("lane removed remotely, but {branch}'s tip is not a bit ci sync commit — a developer wrote the branch's current bit state, so it is not safe to assume the branch is only our mirror; keeping it"));
                     format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: its tip was not written by bit ci sync)")
                 }
-                KeepReason::TipAdvancedDuringRun | KeepReason::AdoptedBranch => format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: {})", kept_because(k)),
+                KeepReason::TipAdvancedDuringRun | KeepReason::AdoptedBranch => format!(
+                    "{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: {})",
+                    kept_because(k)
+                ),
                 KeepReason::UnmergedCommits => {
                     warn(&format!("lane removed remotely but branch carries unmerged commits; keeping branch {branch}"));
                     format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: it carries commits missing from the default branch)")
@@ -770,15 +1195,28 @@ impl<'a> LaneSyncExecutor<'a> {
         if branch == self.default_branch || branch == self.cfg.main_sync_branch {
             return format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: deleting it is never allowed)");
         }
-        let push = self.git.run(&["push", &format!("--force-with-lease=refs/heads/{branch}:{at}"), "origin", &format!(":refs/heads/{branch}")]);
+        let push = self.git.run(&[
+            "push",
+            &format!("--force-with-lease=refs/heads/{branch}:{at}"),
+            "origin",
+            &format!(":refs/heads/{branch}"),
+        ]);
         match push {
-            Ok(o) if o.ok => format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} deleted)"),
+            Ok(o) if o.ok => {
+                format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} deleted)")
+            }
             Ok(o) if super::git::is_stale_lease_rejection(&o.stderr) => {
                 warn(&format!("Not retiring branch {branch}: the remote refused the lease on {at} — it advanced between the re-read and the delete"));
-                format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: {})", kept_because(KeepReason::TipAdvancedDuringRun))
+                format!(
+                    "{lane_name} -> close-pr ({pr_clause}, branch {branch} kept: {})",
+                    kept_because(KeepReason::TipAdvancedDuringRun)
+                )
             }
             Ok(o) => {
-                warn(&format!("Could not delete remote branch {branch}: {}", o.stderr.trim()));
+                warn(&format!(
+                    "Could not delete remote branch {branch}: {}",
+                    o.stderr.trim()
+                ));
                 format!("{lane_name} -> close-pr ({pr_clause}, branch {branch} left in place)")
             }
             Err(e) => {
@@ -808,7 +1246,10 @@ pub(crate) fn cap(entries: &[String], max: usize) -> Vec<String> {
 }
 
 fn cross_scope_description(foreign: &[String], default_scope: &str) -> String {
-    let mut scopes: Vec<&str> = foreign.iter().map(|id| id.split('/').next().unwrap_or_default()).collect();
+    let mut scopes: Vec<&str> = foreign
+        .iter()
+        .map(|id| id.split('/').next().unwrap_or_default())
+        .collect();
     scopes.sort();
     scopes.dedup();
     format!("every component is from scope(s) {} (this repo maps scope {default_scope}); foreign components: {}", scopes.join(", "), cap(foreign, 5).join(", "))

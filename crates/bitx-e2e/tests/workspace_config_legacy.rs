@@ -82,7 +82,12 @@ fn drop_trailing_commas(s: &str) -> String {
             }
         } else if c == '"' {
             in_str = true;
-        } else if c == ',' && b[i + 1..].iter().find(|c| !c.is_whitespace()).is_some_and(|n| *n == ']' || *n == '}') {
+        } else if c == ','
+            && b[i + 1..]
+                .iter()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|n| *n == ']' || *n == '}')
+        {
             continue;
         }
         out.push(c);
@@ -93,31 +98,54 @@ fn drop_trailing_commas(s: &str) -> String {
 /// `workspaceJsonc.setPolicyToVariant(variant, policy)`.
 fn set_policy_to_variant(h: &Helper, variant: &str, policy: Value) {
     let s = drop_trailing_commas(&strip_jsonc(&h.read("workspace.jsonc")));
-    let mut ws: Value = serde_json::from_str(&s).unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
+    let mut ws: Value =
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("workspace.jsonc: {e}\n{s}"));
     ws["teambit.workspace/variants"][variant][DR] = json!({ "policy": policy });
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&ws).unwrap(),
+    );
 }
 
 fn fake_package(h: &Helper, name: &str, version: &str) {
-    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}", "main": "index.js"}}"#));
-    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &format!(r#"{{"name": "{name}", "version": "{version}", "main": "index.js"}}"#),
+    );
+    h.write(
+        &format!("node_modules/{name}/index.js"),
+        "module.exports = {};",
+    );
 }
 
 /// `showComponentParsed(id)`: `bit show <id> --json --legacy`.
 fn show_legacy(h: &Helper, id: &str) -> Value {
     let out = h.bit(&format!("show {id} --json --legacy"));
-    serde_json::from_str(&out[out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("show {id} --json --legacy: {e}\n{out}"))
+    serde_json::from_str(&out[out.find('{').unwrap_or(0)..])
+        .unwrap_or_else(|e| panic!("show {id} --json --legacy: {e}\n{out}"))
 }
 
 fn strings(v: &Value) -> Vec<String> {
-    v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_string))
+        .collect()
 }
 
 fn is_modified(h: &Helper, id: &str) -> bool {
-    h.status()["modifiedComponents"].as_array().into_iter().flatten().any(|c| {
-        let s = c.as_str().map(str::to_string).or_else(|| c["id"].as_str().map(str::to_string)).unwrap_or_default();
-        s == id || s.starts_with(&format!("{id}@"))
-    })
+    h.status()["modifiedComponents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            let s = c
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| c["id"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            s == id || s.starts_with(&format!("{id}@"))
+        })
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -129,9 +157,16 @@ fn ignoring_an_existing_package() -> Helper {
     let h = Helper::new();
     fake_package(&h, "existing-package", "1.0.0");
     fake_package(&h, "another-existing-package", "1.0.0");
-    h.write("bar/bar.js", "require('existing-package'); require('another-existing-package');");
+    h.write(
+        "bar/bar.js",
+        "require('existing-package'); require('another-existing-package');",
+    );
     h.bit("add bar");
-    set_policy_to_variant(&h, "bar", json!({ "dependencies": { "existing-package": "-" } }));
+    set_policy_to_variant(
+        &h,
+        "bar",
+        json!({ "dependencies": { "existing-package": "-" } }),
+    );
     h
 }
 
@@ -141,7 +176,11 @@ fn ignoring_an_existing_package() -> Helper {
 fn an_ignored_package_is_shown_as_manually_removed() {
     let h = ignoring_an_existing_package();
     let show = show_legacy(&h, "bar");
-    assert!(strings(&show["manuallyRemovedDependencies"]["dependencies"]).contains(&"existing-package".into()), "{show}");
+    assert!(
+        strings(&show["manuallyRemovedDependencies"]["dependencies"])
+            .contains(&"existing-package".into()),
+        "{show}"
+    );
 }
 
 /// ignoring an existing devDependency package (before): bar.spec.js requires both packages; the variant ignores
@@ -151,9 +190,16 @@ fn ignoring_an_existing_dev_package() -> Helper {
     fake_package(&h, "existing-package", "1.0.0");
     fake_package(&h, "another-existing-package", "1.0.0");
     h.write("bar/bar.js", "");
-    h.write("bar/bar.spec.js", "require('existing-package'); require('another-existing-package');");
+    h.write(
+        "bar/bar.spec.js",
+        "require('existing-package'); require('another-existing-package');",
+    );
     h.bit("add bar");
-    set_policy_to_variant(&h, "bar", json!({ "devDependencies": { "existing-package": "-" } }));
+    set_policy_to_variant(
+        &h,
+        "bar",
+        json!({ "devDependencies": { "existing-package": "-" } }),
+    );
     h
 }
 
@@ -163,7 +209,11 @@ fn ignoring_an_existing_dev_package() -> Helper {
 fn an_ignored_dev_package_is_shown_as_manually_removed() {
     let h = ignoring_an_existing_dev_package();
     let show = show_legacy(&h, "bar");
-    assert!(strings(&show["manuallyRemovedDependencies"]["devDependencies"]).contains(&"existing-package".into()), "{show}");
+    assert!(
+        strings(&show["manuallyRemovedDependencies"]["devDependencies"])
+            .contains(&"existing-package".into()),
+        "{show}"
+    );
 }
 
 /// overrides components › ignoring packages dependencies › ignoring an existing devDependency package › should not
@@ -173,7 +223,12 @@ fn an_ignored_dev_package_is_not_a_removed_runtime_dependency() {
     let h = ignoring_an_existing_dev_package();
     let show = show_legacy(&h, "bar");
     assert!(show["manuallyRemovedDependencies"].is_object(), "{show}");
-    assert!(show["manuallyRemovedDependencies"].get("dependencies").is_none(), "{show}");
+    assert!(
+        show["manuallyRemovedDependencies"]
+            .get("dependencies")
+            .is_none(),
+        "{show}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -185,14 +240,21 @@ fn imported_with_an_ignored_dependency() -> (Helper, Helper) {
     let h = Helper::with_remote(R);
     h.write("foo1/foo1.js", "");
     h.write("foo2/foo2.js", "");
-    h.write("bar/bar.js", &format!("require('@{R}/utils.foo.foo1'); require('@{R}/utils.foo.foo2'); "));
+    h.write(
+        "bar/bar.js",
+        &format!("require('@{R}/utils.foo.foo1'); require('@{R}/utils.foo.foo2'); "),
+    );
     h.bit("add foo1 -i utils/foo/foo1");
     h.bit("add foo2 -i utils/foo/foo2");
     h.bit("add bar");
     h.bit("link");
     h.bit("tag");
     h.bit("export");
-    set_policy_to_variant(&h, "bar", json!({ "dependencies": { format!("@{R}/utils.foo.foo2"): "-" } }));
+    set_policy_to_variant(
+        &h,
+        "bar",
+        json!({ "dependencies": { format!("@{R}/utils.foo.foo2"): "-" } }),
+    );
     h.bit("tag bar");
     h.bit("export");
     let b = h.another_workspace("ws2", R);
@@ -228,9 +290,18 @@ fn un_ignoring_on_the_imported_component_diffs_the_overrides() {
     let (_h, b) = imported_with_an_ignored_dependency();
     un_ignored(&b);
     let diff = b.json("diff bar");
-    let entry = diff.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.contains("bar"))).cloned().unwrap();
+    let entry = diff
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str().is_some_and(|i| i.contains("bar")))
+        .cloned()
+        .unwrap();
     assert_eq!(entry["hasDiff"], true, "{diff}");
-    assert!(entry.to_string().contains(&format!("@{R}/utils.foo.foo2")), "{diff}");
+    assert!(
+        entry.to_string().contains(&format!("@{R}/utils.foo.foo2")),
+        "{diff}"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -244,7 +315,11 @@ fn chai_moved_to_peers() -> Helper {
     fake_package(&h, "chai", "2.2.0");
     h.write("package.json", r#"{ "dependencies": { "chai": "2.2.0" } }"#);
     h.bit("add bar -i bar/foo");
-    set_policy_to_variant(&h, "bar", json!({ "dependencies": { "chai": "-" }, "peerDependencies": { "chai": "+" } }));
+    set_policy_to_variant(
+        &h,
+        "bar",
+        json!({ "dependencies": { "chai": "-" }, "peerDependencies": { "chai": "+" } }),
+    );
     h
 }
 
@@ -254,7 +329,10 @@ fn chai_moved_to_peers() -> Helper {
 fn a_moved_package_is_shown_as_removed_from_dependencies() {
     let h = chai_moved_to_peers();
     let show = show_legacy(&h, "bar/foo");
-    assert!(strings(&show["manuallyRemovedDependencies"]["dependencies"]).contains(&"chai".into()), "{show}");
+    assert!(
+        strings(&show["manuallyRemovedDependencies"]["dependencies"]).contains(&"chai".into()),
+        "{show}"
+    );
 }
 
 /// overrides components › manually adding dependencies › moving a package from dependencies to peerDependencies ›
@@ -263,7 +341,11 @@ fn a_moved_package_is_shown_as_removed_from_dependencies() {
 fn a_moved_package_is_shown_as_added_to_peers() {
     let h = chai_moved_to_peers();
     let show = show_legacy(&h, "bar/foo");
-    assert_eq!(show["manuallyAddedDependencies"]["peerDependencies"], json!(["chai@2.2.0"]), "{show}");
+    assert_eq!(
+        show["manuallyAddedDependencies"]["peerDependencies"],
+        json!(["chai@2.2.0"]),
+        "{show}"
+    );
 }
 
 /// overrides components › manually adding dependencies › adding a package with version that does not exist in
@@ -273,9 +355,17 @@ fn a_peer_with_a_version_is_shown_as_manually_added() {
     let h = Helper::new();
     h.write("bar/foo.js", "import chai from 'chai';");
     h.bit("add bar -i bar/foo");
-    set_policy_to_variant(&h, "bar", json!({ "peerDependencies": { "chai": "2.2.0" } }));
+    set_policy_to_variant(
+        &h,
+        "bar",
+        json!({ "peerDependencies": { "chai": "2.2.0" } }),
+    );
     let show = show_legacy(&h, "bar/foo");
-    assert_eq!(show["manuallyAddedDependencies"]["peerDependencies"], json!(["chai@2.2.0"]), "{show}");
+    assert_eq!(
+        show["manuallyAddedDependencies"]["peerDependencies"],
+        json!(["chai@2.2.0"]),
+        "{show}"
+    );
 }
 
 /// overrides components › manually adding dependencies › adding a package without version that does not exist in
@@ -287,6 +377,19 @@ fn a_plus_peer_that_is_not_installed_is_not_a_dependency() {
     h.bit("add bar -i bar/foo");
     set_policy_to_variant(&h, "bar", json!({ "peerDependencies": { "chai": "+" } }));
     let show = h.json("show bar/foo");
-    let deps = show.as_array().unwrap().iter().find(|f| f["title"] == "dependencies").map(|f| f["json"].clone()).unwrap_or(Value::Null);
-    assert!(!deps.as_array().into_iter().flatten().any(|d| d["id"] == "chai"), "{deps}");
+    let deps = show
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["title"] == "dependencies")
+        .map(|f| f["json"].clone())
+        .unwrap_or(Value::Null);
+    assert!(
+        !deps
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["id"] == "chai"),
+        "{deps}"
+    );
 }

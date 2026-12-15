@@ -35,7 +35,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -66,7 +72,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -80,7 +91,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -103,7 +117,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 struct MergePending {
@@ -121,7 +138,11 @@ fn checkout_head_with_merge_pending() -> MergePending {
     h.bit("snap");
     h.bit("export");
     let original = snapshot(&h, "original");
-    fs::OpenOptions::new().append(true).open(h.path("comp2/index.js")).and_then(|mut f| std::io::Write::write_all(&mut f, b"\n// remote-head-change")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(h.path("comp2/index.js"))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"\n// remote-head-change"))
+        .unwrap();
     h.bit("snap -u");
     let comp2_remote_head = head_of_lane(&h, "dev", "comp2");
     h.bit("export");
@@ -133,7 +154,11 @@ fn checkout_head_with_merge_pending() -> MergePending {
     settle();
     let out = h.fails("checkout head -x");
     assert!(out.contains("merge-pending"), "{out}");
-    MergePending { h, comp1_head, comp2_remote_head }
+    MergePending {
+        h,
+        comp1_head,
+        comp2_remote_head,
+    }
 }
 
 /// bit checkout command when on a lane › checkout head when some components are merge-pending › should leave the
@@ -141,7 +166,12 @@ fn checkout_head_with_merge_pending() -> MergePending {
 #[test]
 fn merge_pending_component_keeps_its_version() {
     let m = checkout_head_with_merge_pending();
-    assert_eq!(m.h.bitmap()["comp1"]["version"], m.comp1_head.as_str(), "{}", m.h.bitmap());
+    assert_eq!(
+        m.h.bitmap()["comp1"]["version"],
+        m.comp1_head.as_str(),
+        "{}",
+        m.h.bitmap()
+    );
 }
 
 /// bit checkout command when on a lane › checkout head when some components are merge-pending › should not update the
@@ -149,7 +179,12 @@ fn merge_pending_component_keeps_its_version() {
 #[test]
 fn non_merge_pending_component_is_not_updated() {
     let m = checkout_head_with_merge_pending();
-    assert_ne!(m.h.bitmap()["comp2"]["version"], m.comp2_remote_head.as_str(), "{}", m.h.bitmap());
+    assert_ne!(
+        m.h.bitmap()["comp2"]["version"],
+        m.comp2_remote_head.as_str(),
+        "{}",
+        m.h.bitmap()
+    );
 }
 
 /// bit checkout command when on a lane › checkout head when some components are merge-pending › should not write the
@@ -157,5 +192,9 @@ fn non_merge_pending_component_is_not_updated() {
 #[test]
 fn non_merge_pending_component_files_are_not_written() {
     let m = checkout_head_with_merge_pending();
-    assert!(!m.h.read("comp2/index.js").contains("remote-head-change"), "{}", m.h.read("comp2/index.js"));
+    assert!(
+        !m.h.read("comp2/index.js").contains("remote-head-change"),
+        "{}",
+        m.h.read("comp2/index.js")
+    );
 }

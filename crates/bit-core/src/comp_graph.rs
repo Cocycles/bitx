@@ -33,7 +33,11 @@ fn node_str(n: &Value) -> Option<String> {
         return Some(s.to_string());
     }
     let (scope, name) = (n["scope"].as_str().unwrap_or_default(), n["name"].as_str()?);
-    let id = if scope.is_empty() { name.to_string() } else { format!("{scope}/{name}") };
+    let id = if scope.is_empty() {
+        name.to_string()
+    } else {
+        format!("{scope}/{name}")
+    };
     Some(match n["version"].as_str() {
         Some(v) => format!("{id}@{v}"),
         None => id,
@@ -42,40 +46,77 @@ fn node_str(n: &Value) -> Option<String> {
 
 /// A snapped Version's flattened edges (`flattenedEdgesRef`, else inline `flattenedEdges`).
 /// The object is fetched from the component's scope when it isn't local (like legacy's import of the graph).
-pub(crate) fn flattened_edges(repo: &Repository, remote: &crate::remote::Remote, id: &ComponentId, v: &Version) -> Result<Vec<(String, String, String)>> {
+pub(crate) fn flattened_edges(
+    repo: &Repository,
+    remote: &crate::remote::Remote,
+    id: &ComponentId,
+    v: &Version,
+) -> Result<Vec<(String, String, String)>> {
     let raw: Value = match v.value["flattenedEdgesRef"].as_str() {
         Some(r) => {
             if !repo.has(r) && !id.scope.is_empty() {
-                let _ = crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[r.to_string()]);
+                let _ = crate::import::fetch_objects_into(
+                    repo,
+                    remote,
+                    &id.scope,
+                    None,
+                    &[r.to_string()],
+                );
             }
             match repo.load(r)? {
                 Some(o) => serde_json::from_slice(&o.body)?,
                 None => return Ok(vec![]),
             }
         }
-        None => v.value.get("flattenedEdges").cloned().unwrap_or(Value::Null),
+        None => v
+            .value
+            .get("flattenedEdges")
+            .cloned()
+            .unwrap_or(Value::Null),
     };
     Ok(raw
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|e| match e {
-            Value::Array(a) if a.len() == 3 => Some((node_str(&a[0])?, node_str(&a[1])?, a[2].as_str()?.to_string())),
-            _ => Some((node_str(&e["source"])?, node_str(&e["target"])?, e["type"].as_str()?.to_string())),
+            Value::Array(a) if a.len() == 3 => Some((
+                node_str(&a[0])?,
+                node_str(&a[1])?,
+                a[2].as_str()?.to_string(),
+            )),
+            _ => Some((
+                node_str(&e["source"])?,
+                node_str(&e["target"])?,
+                e["type"].as_str()?.to_string(),
+            )),
         })
         .collect())
 }
 
 /// Components' objects for the graph, fetched in batches: their Component objects (when not local), the
 /// versions' objects, and the versions' flattened edges.
-pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch: &[(ComponentId, String)]) {
-    let missing_models: Vec<ComponentId> = batch.iter().filter(|(i, _)| ModelComponent::load(repo, i).ok().flatten().is_none()).map(|(i, _)| i.clone()).collect();
+pub(crate) fn prefetch(
+    repo: &Repository,
+    remote: &crate::remote::Remote,
+    batch: &[(ComponentId, String)],
+) {
+    let missing_models: Vec<ComponentId> = batch
+        .iter()
+        .filter(|(i, _)| ModelComponent::load(repo, i).ok().flatten().is_none())
+        .map(|(i, _)| i.clone())
+        .collect();
     if !missing_models.is_empty() {
         fetch_models(repo, remote, &missing_models);
     }
     let hashes: Vec<(ComponentId, String)> = batch
         .iter()
-        .filter_map(|(i, v)| ModelComponent::load(repo, i).ok().flatten().and_then(|m| m.resolve(v)).map(|h| (i.clone(), h)))
+        .filter_map(|(i, v)| {
+            ModelComponent::load(repo, i)
+                .ok()
+                .flatten()
+                .and_then(|m| m.resolve(v))
+                .map(|h| (i.clone(), h))
+        })
         .filter(|(_, h)| !repo.has(h))
         .collect();
     if !hashes.is_empty() {
@@ -83,8 +124,18 @@ pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch:
     }
     let mut refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (i, v) in batch {
-        let Some(h) = ModelComponent::load(repo, i).ok().flatten().and_then(|m| m.resolve(v)) else { continue };
-        if let Some(r) = Version::load(repo, &h).ok().flatten().and_then(|ver| ver.value["flattenedEdgesRef"].as_str().map(String::from)) {
+        let Some(h) = ModelComponent::load(repo, i)
+            .ok()
+            .flatten()
+            .and_then(|m| m.resolve(v))
+        else {
+            continue;
+        };
+        if let Some(r) = Version::load(repo, &h)
+            .ok()
+            .flatten()
+            .and_then(|ver| ver.value["flattenedEdgesRef"].as_str().map(String::from))
+        {
             if !repo.has(&r) {
                 refs.entry(i.scope.clone()).or_default().push(r);
             }
@@ -93,10 +144,14 @@ pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch:
     // the scopes at once: one after another, an organization's 30 scopes took ~20s
     use rayon::prelude::*;
     let refs: Vec<(String, Vec<String>)> = refs.into_iter().collect();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(refs.len().clamp(1, 12)).build();
-    let fetch = || refs.par_iter().for_each(|(scope, rs)| {
-        let _ = crate::import::fetch_objects_into(repo, remote, scope, None, rs);
-    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(refs.len().clamp(1, 12))
+        .build();
+    let fetch = || {
+        refs.par_iter().for_each(|(scope, rs)| {
+            let _ = crate::import::fetch_objects_into(repo, remote, scope, None, rs);
+        })
+    };
     match pool {
         Ok(p) => p.install(fetch),
         Err(_) => fetch(),
@@ -112,7 +167,10 @@ fn fetch_models(repo: &Repository, remote: &crate::remote::Remote, ids: &[Compon
     }
     let mut by_scope: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for id in ids.iter().filter(|i| !i.scope.is_empty()) {
-        by_scope.entry(id.scope.as_str()).or_default().push(id.object_hash());
+        by_scope
+            .entry(id.scope.as_str())
+            .or_default()
+            .push(id.object_hash());
     }
     for (scope, hashes) in by_scope {
         let _ = crate::import::fetch_objects_into(repo, remote, scope, None, &hashes);
@@ -120,13 +178,22 @@ fn fetch_models(repo: &Repository, remote: &crate::remote::Remote, ids: &[Compon
 }
 
 /// A component's Version at `version` (empty: its head), imported first when it isn't local, like legacy.
-fn load_version(repo: &Repository, remote: &crate::remote::Remote, id: &ComponentId, version: &str) -> Result<Option<Version>> {
+fn load_version(
+    repo: &Repository,
+    remote: &crate::remote::Remote,
+    id: &ComponentId,
+    version: &str,
+) -> Result<Option<Version>> {
     let fetch = !id.scope.is_empty();
     if ModelComponent::load(repo, id)?.is_none() && fetch {
         fetch_models(repo, remote, std::slice::from_ref(id));
     }
-    let Some(m) = ModelComponent::load(repo, id)? else { return Ok(None) };
-    let Some(h) = m.resolve(version) else { return Ok(None) };
+    let Some(m) = ModelComponent::load(repo, id)? else {
+        return Ok(None);
+    };
+    let Some(h) = m.resolve(version) else {
+        return Ok(None);
+    };
     if Version::load(repo, &h)?.is_none() && fetch {
         let _ = crate::checkout::fetch_version(repo, remote, id, &h);
     }
@@ -137,7 +204,11 @@ fn load_version(repo: &Repository, remote: &crate::remote::Remote, id: &Componen
 /// `depsIdsGroupedByType` order: runtime (`prod`), `dev`, `peer`, then the component extensions (`ext`).
 pub(crate) fn version_deps(v: &Version) -> Vec<(String, &'static str)> {
     let mut direct: Vec<(String, &'static str)> = Vec::new();
-    for (field, kind) in [("dependencies", "prod"), ("devDependencies", "dev"), ("peerDependencies", "peer")] {
+    for (field, kind) in [
+        ("dependencies", "prod"),
+        ("devDependencies", "dev"),
+        ("peerDependencies", "peer"),
+    ] {
         for d in v.value[field].as_array().into_iter().flatten() {
             if let Some(t) = node_str(&d["id"]) {
                 direct.push((t, kind));
@@ -158,17 +229,36 @@ pub(crate) fn version_deps(v: &Version) -> Vec<(String, &'static str)> {
 /// A workspace component's current component dependencies (what its files import now, a workspace dependency at
 /// its workspace version) and its extension dependencies (`ext`: a non-core env, and the component aspects its last
 /// snap configured), as `(id, version, type)`.
-pub(crate) fn workspace_deps(repo: &Repository, remote: &crate::remote::Remote, st: &crate::status::ComponentStatus, ws_ids: &HashMap<ComponentId, String>, ver: &str) -> Result<Vec<(ComponentId, String, &'static str)>> {
+pub(crate) fn workspace_deps(
+    repo: &Repository,
+    remote: &crate::remote::Remote,
+    st: &crate::status::ComponentStatus,
+    ws_ids: &HashMap<ComponentId, String>,
+    ver: &str,
+) -> Result<Vec<(ComponentId, String, &'static str)>> {
     let mut out: Vec<(ComponentId, String, &'static str)> = Vec::new();
     for c in &st.issues.ordered.components {
-        let kind = if c.peer_range.is_some() { "peer" } else if c.dev { "dev" } else { "prod" };
-        let v = ws_ids.get(&c.id).cloned().unwrap_or_else(|| c.version.clone());
+        let kind = if c.peer_range.is_some() {
+            "peer"
+        } else if c.dev {
+            "dev"
+        } else {
+            "prod"
+        };
+        let v = ws_ids
+            .get(&c.id)
+            .cloned()
+            .unwrap_or_else(|| c.version.clone());
         out.push((c.id.clone(), v, kind));
     }
     // a crate's, a Python project's, a Java module's: from its manifest
     for (d, dev) in &st.manifest_deps {
         if !out.iter().any(|(i, _, _)| i == d) {
-            out.push((d.clone(), ws_ids.get(d).cloned().unwrap_or_default(), if *dev { "dev" } else { "prod" }));
+            out.push((
+                d.clone(),
+                ws_ids.get(d).cloned().unwrap_or_default(),
+                if *dev { "dev" } else { "prod" },
+            ));
         }
     }
     let mut exts: Vec<(ComponentId, String)> = Vec::new();
@@ -210,23 +300,54 @@ impl DepsGraph {
     }
 
     /// `pattern`'s graph. `from_scope`: the root's snapped graph only.
-    pub fn build(ws: &Workspace, remote: &crate::remote::Remote, pattern: &str, from_scope: bool) -> Result<Self> {
+    pub fn build(
+        ws: &Workspace,
+        remote: &crate::remote::Remote,
+        pattern: &str,
+        from_scope: bool,
+    ) -> Result<Self> {
         let repo = Repository::open(&ws.scope_path)?;
         let bitmap = ws.bitmap()?;
         let entry = crate::show::find_entry(ws, &bitmap.entries, pattern)
-            .or_else(|| bitmap.entries.iter().find(|e| crate::models::matches_pattern(&e.id(), pattern)))
+            .or_else(|| {
+                bitmap
+                    .entries
+                    .iter()
+                    .find(|e| crate::models::matches_pattern(&e.id(), pattern))
+            })
             .ok_or_else(|| anyhow!("no workspace component matches \"{pattern}\""))?;
-        let id_ver = |id: &ComponentId, v: &str| if v.is_empty() { id.to_string() } else { format!("{id}@{v}") };
+        let id_ver = |id: &ComponentId, v: &str| {
+            if v.is_empty() {
+                id.to_string()
+            } else {
+                format!("{id}@{v}")
+            }
+        };
         let root_id = entry.id();
-        let mut g = DepsGraph { root: id_ver(&root_id, entry.version()), nodes: BTreeSet::new(), edges: BTreeMap::new() };
+        let mut g = DepsGraph {
+            root: id_ver(&root_id, entry.version()),
+            nodes: BTreeSet::new(),
+            edges: BTreeMap::new(),
+        };
         if from_scope {
-            let v = load_version(&repo, remote, &root_id, entry.version())?.ok_or_else(|| anyhow!("{} has no snap to read its graph from (drop --scope)", g.root))?;
+            let v = load_version(&repo, remote, &root_id, entry.version())?.ok_or_else(|| {
+                anyhow!(
+                    "{} has no snap to read its graph from (drop --scope)",
+                    g.root
+                )
+            })?;
             for (s, t, k) in flattened_edges(&repo, remote, &root_id, &v)? {
                 g.add(&s, &t, &k);
             }
             return Ok(g);
         }
-        g.walk(ws, &repo, remote, vec![(root_id, entry.version().to_string())], false)?;
+        g.walk(
+            ws,
+            &repo,
+            remote,
+            vec![(root_id, entry.version().to_string())],
+            false,
+        )?;
         Ok(g)
     }
 
@@ -244,10 +365,23 @@ impl DepsGraph {
         Self::workspace_graph(ws, remote, true)
     }
 
-    fn workspace_graph(ws: &Workspace, remote: &crate::remote::Remote, local_only: bool) -> Result<Self> {
+    fn workspace_graph(
+        ws: &Workspace,
+        remote: &crate::remote::Remote,
+        local_only: bool,
+    ) -> Result<Self> {
         let repo = Repository::open(&ws.scope_path)?;
-        let seeds: Vec<(ComponentId, String)> = ws.bitmap()?.entries.iter().map(|e| (e.id(), e.version().to_string())).collect();
-        let mut g = DepsGraph { root: String::new(), nodes: BTreeSet::new(), edges: BTreeMap::new() };
+        let seeds: Vec<(ComponentId, String)> = ws
+            .bitmap()?
+            .entries
+            .iter()
+            .map(|e| (e.id(), e.version().to_string()))
+            .collect();
+        let mut g = DepsGraph {
+            root: String::new(),
+            nodes: BTreeSet::new(),
+            edges: BTreeMap::new(),
+        };
         g.walk(ws, &repo, remote, seeds, local_only)?;
         Ok(g)
     }
@@ -255,12 +389,29 @@ impl DepsGraph {
     /// Breadth-first from `seeds`: workspace components by their current dependencies, the rest by the graph their
     /// snap recorded (or, without one, their direct dependencies). Every visited component is a node. `local_only`:
     /// components outside the workspace aren't walked.
-    fn walk(&mut self, ws: &Workspace, repo: &Repository, remote: &crate::remote::Remote, seeds: Vec<(ComponentId, String)>, local_only: bool) -> Result<()> {
+    fn walk(
+        &mut self,
+        ws: &Workspace,
+        repo: &Repository,
+        remote: &crate::remote::Remote,
+        seeds: Vec<(ComponentId, String)>,
+        local_only: bool,
+    ) -> Result<()> {
         let g = self;
         let status = crate::status::status(ws)?;
         let bitmap = ws.bitmap()?;
-        let id_ver = |id: &ComponentId, v: &str| if v.is_empty() { id.to_string() } else { format!("{id}@{v}") };
-        let ws_ids: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.version().to_string())).collect();
+        let id_ver = |id: &ComponentId, v: &str| {
+            if v.is_empty() {
+                id.to_string()
+            } else {
+                format!("{id}@{v}")
+            }
+        };
+        let ws_ids: HashMap<ComponentId, String> = bitmap
+            .entries
+            .iter()
+            .map(|e| (e.id(), e.version().to_string()))
+            .collect();
         let mut queue: VecDeque<(ComponentId, String)> = VecDeque::from(seeds);
         let mut done: HashSet<String> = HashSet::new();
         let mut prefetched: HashSet<String> = HashSet::new();
@@ -273,13 +424,20 @@ impl DepsGraph {
             if !ws_ids.contains_key(&id) && !prefetched.contains(&key) {
                 let batch: Vec<(ComponentId, String)> = std::iter::once((id.clone(), ver.clone()))
                     .chain(queue.iter().cloned())
-                    .filter(|(i, v)| !ws_ids.contains_key(i) && !i.scope.is_empty() && !done.contains(&id_ver(i, v)) || (i == &id && v == &ver))
+                    .filter(|(i, v)| {
+                        !ws_ids.contains_key(i)
+                            && !i.scope.is_empty()
+                            && !done.contains(&id_ver(i, v))
+                            || (i == &id && v == &ver)
+                    })
                     .filter(|(i, v)| prefetched.insert(id_ver(i, v)))
                     .collect();
                 prefetch(repo, remote, &batch);
             }
             if ws_ids.contains_key(&id) {
-                let Some(st) = status.components.iter().find(|s| s.id == id) else { continue };
+                let Some(st) = status.components.iter().find(|s| s.id == id) else {
+                    continue;
+                };
                 g.nodes.insert(key.clone());
                 for (cid, v, kind) in workspace_deps(repo, remote, st, &ws_ids, &ver)? {
                     g.add(&key, &id_ver(&cid, &v), kind);
@@ -314,7 +472,12 @@ impl DepsGraph {
         while let Some((node, depth)) = queue.pop_front() {
             for (t, k) in self.edges.get(node).into_iter().flatten() {
                 if seen.insert(t.as_str()) {
-                    out.push(DepInfo { id: t.clone(), depth: depth + 1, parent: node.to_string(), kind: k.clone() });
+                    out.push(DepInfo {
+                        id: t.clone(),
+                        depth: depth + 1,
+                        parent: node.to_string(),
+                        kind: k.clone(),
+                    });
                     queue.push_back((t.as_str(), depth + 1));
                 }
             }

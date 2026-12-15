@@ -69,14 +69,25 @@ fn populate(h: &Helper, scope: &str, n: usize, suffix: &str) -> String {
         h.write(&format!("comp{i}/index.js"), &body);
     }
     for i in 1..=n {
-        if !h.bitmap().as_object().unwrap().contains_key(&format!("comp{i}")) {
+        if !h
+            .bitmap()
+            .as_object()
+            .unwrap()
+            .contains_key(&format!("comp{i}"))
+        {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
     h.bit("link");
     h.bit("compile");
-    (1..=n).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=n)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 /// `populateComponents(n, false, suffix)`: relative requires, no rewire.
@@ -91,22 +102,41 @@ fn populate_no_rewire(h: &Helper, n: usize, suffix: &str) {
         h.write(&format!("comp{i}/index.js"), &body);
     }
     for i in 1..=n {
-        if !h.bitmap().as_object().unwrap().contains_key(&format!("comp{i}")) {
+        if !h
+            .bitmap()
+            .as_object()
+            .unwrap()
+            .contains_key(&format!("comp{i}"))
+        {
             h.bit(&format!("add comp{i}"));
         }
     }
-    h.write("app.js", "const comp1 = require('./comp1');\nconsole.log(comp1())");
+    h.write(
+        "app.js",
+        "const comp1 = require('./comp1');\nconsole.log(comp1())",
+    );
     h.bit("compile");
 }
 
 fn node_app(h: &Helper) -> String {
-    let out = Command::new("node").arg("app.js").current_dir(&h.ws).output().unwrap();
-    assert!(out.status.success(), "node app.js: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("node")
+        .arg("app.js")
+        .current_dir(&h.ws)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node app.js: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn version(h: &Helper, name: &str) -> String {
-    h.bitmap()[name]["version"].as_str().unwrap_or_default().to_string()
+    h.bitmap()[name]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn status_len(h: &Helper, key: &str) -> usize {
@@ -116,14 +146,23 @@ fn status_len(h: &Helper, key: &str) -> usize {
 fn head(h: &Helper, id: &str) -> String {
     let out = h.bit(&format!("cat-component {id}"));
     let v: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
-    v["head"].as_str().unwrap_or_else(|| panic!("no head for {id}: {v}")).to_string()
+    v["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no head for {id}: {v}"))
+        .to_string()
 }
 
 /// `cloneWorkspace()`: a copy of the workspace directory (symlinks kept).
 fn snapshot(h: &Helper, name: &str) -> PathBuf {
     let dst = h.root.join(format!("snapshot-{name}"));
     let _ = fs::remove_dir_all(&dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(&h.ws).arg(&dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(&h.ws)
+        .arg(&dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a workspace");
     dst
 }
@@ -131,7 +170,13 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 /// `getClonedWorkspace(clone)`: the workspace directory replaced by the copy.
 fn restore(h: &Helper, snap: &PathBuf) {
     fs::remove_dir_all(&h.ws).unwrap();
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(snap).arg(&h.ws).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(snap)
+        .arg(&h.ws)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a snapshot");
 }
 
@@ -173,7 +218,12 @@ fn strip_jsonc(s: &str) -> String {
     let re: Vec<char> = out.chars().collect();
     let mut cleaned = String::new();
     for (i, c) in re.iter().enumerate() {
-        if *c == ',' && matches!(re[i + 1..].iter().find(|c| !c.is_whitespace()), Some('}') | Some(']')) {
+        if *c == ','
+            && matches!(
+                re[i + 1..].iter().find(|c| !c.is_whitespace()),
+                Some('}') | Some(']')
+            )
+        {
             continue;
         }
         cleaned.push(*c);
@@ -183,7 +233,8 @@ fn strip_jsonc(s: &str) -> String {
 
 fn read_ws_jsonc(h: &Helper) -> Value {
     let text = h.read("workspace.jsonc");
-    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
+    serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::from_str(&strip_jsonc(&text)).expect("workspace.jsonc"))
 }
 
 /// `workspaceJsonc.addPolicyToDependencyResolver({ dependencies: { name: ver } })`.
@@ -200,17 +251,27 @@ fn add_policy_dep(h: &Helper, name: &str, ver: &str) {
         dr["policy"]["dependencies"] = json!({});
     }
     dr["policy"]["dependencies"][name] = Value::String(ver.to_string());
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 fn policy_dep(h: &Helper, name: &str) -> Value {
-    read_ws_jsonc(h)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"][name].clone()
+    read_ws_jsonc(h)["teambit.dependencies/dependency-resolver"]["policy"]["dependencies"][name]
+        .clone()
 }
 
 /// `npm.addFakeNpmPackage(name, version)`.
 fn fake_npm_package(h: &Helper, name: &str, version: &str) {
-    h.write(&format!("node_modules/{name}/package.json"), &format!(r#"{{"name": "{name}", "version": "{version}"}}"#));
-    h.write(&format!("node_modules/{name}/index.js"), "module.exports = {};");
+    h.write(
+        &format!("node_modules/{name}/package.json"),
+        &format!(r#"{{"name": "{name}", "version": "{version}"}}"#),
+    );
+    h.write(
+        &format!("node_modules/{name}/index.js"),
+        "module.exports = {};",
+    );
 }
 
 // ---------------------------------------------------------------- for non existing component
@@ -396,7 +457,16 @@ fn multi_versions_checkout_bitmap_deps_unchanged() {
 fn multi_versions_checkout_main_modified() {
     let (h, _) = multi_versions_checked_out();
     let s = h.status();
-    let modified: Vec<String> = s["modifiedComponents"].as_array().into_iter().flatten().map(|c| c.as_str().map(str::to_string).unwrap_or_else(|| c["id"].as_str().unwrap_or_default().to_string())).collect();
+    let modified: Vec<String> = s["modifiedComponents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            c.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| c["id"].as_str().unwrap_or_default().to_string())
+        })
+        .collect();
     assert!(modified.iter().any(|m| m.contains("comp1")), "{s}");
 }
 
@@ -569,7 +639,11 @@ fn manual_strategy_component_modified() {
 fn manual_strategy_does_not_compile() {
     let (_, r) = conflicted_manual();
     assert!(!r.out.contains("compilation failed"), "{}", r.out);
-    assert!(!r.out.contains("Merge conflict marker encountered"), "{}", r.out);
+    assert!(
+        !r.out.contains("Merge conflict marker encountered"),
+        "{}",
+        r.out
+    );
 }
 
 /// … using manual strategy › should not run the package installation
@@ -865,15 +939,36 @@ fn older_version_without_files() -> (Helper, Helper) {
     b.bit(&format!("checkout head {R}/comp1"));
     let json = |line: &str| -> Value {
         let out = b.bit(line);
-        serde_json::from_str(&out[out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+        serde_json::from_str(&out[out.find('{').unwrap_or(0)..])
+            .unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
     };
     let comp = json(&format!("cat-component {R}/comp1"));
-    let old = json(&format!("cat-object {}", comp["versions"]["0.0.1"].as_str().unwrap()));
-    let new = json(&format!("cat-object {}", comp["versions"]["0.0.2"].as_str().unwrap()));
-    let hashes = |v: &Value| -> Vec<String> { v["files"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect() };
-    let objects = [".bit/objects", ".git/bit/objects"].iter().map(|d| b.path(d)).find(|d| d.is_dir()).expect("the local scope's objects");
+    let old = json(&format!(
+        "cat-object {}",
+        comp["versions"]["0.0.1"].as_str().unwrap()
+    ));
+    let new = json(&format!(
+        "cat-object {}",
+        comp["versions"]["0.0.2"].as_str().unwrap()
+    ));
+    let hashes = |v: &Value| -> Vec<String> {
+        v["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let objects = [".bit/objects", ".git/bit/objects"]
+        .iter()
+        .map(|d| b.path(d))
+        .find(|d| d.is_dir())
+        .expect("the local scope's objects");
     let mut removed = 0;
-    for f in hashes(&old).into_iter().filter(|f| !hashes(&new).contains(f)) {
+    for f in hashes(&old)
+        .into_iter()
+        .filter(|f| !hashes(&new).contains(f))
+    {
         fs::remove_file(objects.join(&f[..2]).join(&f[2..])).unwrap();
         removed += 1;
     }
@@ -882,7 +977,10 @@ fn older_version_without_files() -> (Helper, Helper) {
 }
 
 fn comp1_file(b: &Helper) -> String {
-    b.read(&format!("{}/index.js", b.bitmap()["comp1"]["rootDir"].as_str().unwrap()))
+    b.read(&format!(
+        "{}/index.js",
+        b.bitmap()["comp1"]["rootDir"].as_str().unwrap()
+    ))
 }
 
 /// (bitx) checkout to a version whose Version object is local but whose files aren't fetches them, as it does a
@@ -934,7 +1032,10 @@ fn checkout_head_merges_without_conflicts() {
     let h = modified_without_conflicts();
     h.bit("checkout head comp1 -x");
     let f = h.read("comp1/index.js");
-    assert!(f.contains("// first line modified\n\n// second line"), "{f}");
+    assert!(
+        f.contains("// first line modified\n\n// second line"),
+        "{f}"
+    );
 }
 
 /// modified component without conflicts › with --force-ours flag, should keep the file as is
@@ -965,7 +1066,10 @@ fn policy_case(ver: &str, flags: &str) -> (Helper, Run) {
     h.bit("tag");
     h.bit("export");
     let before = snapshot(&h, "before-checkout");
-    h.write("comp1/foo.js", "const get = require('lodash.get'); console.log(get);");
+    h.write(
+        "comp1/foo.js",
+        "const get = require('lodash.get'); console.log(get);",
+    );
     add_policy_dep(&h, "lodash.get", "^4.4.2");
     fake_npm_package(&h, "lodash.get", "4.4.2");
     h.bit("tag");
@@ -1041,8 +1145,15 @@ fn checkout_reset_reverts_component_json_changes() {
     h.bit("eject-conf comp1");
     let mut cj: Value = serde_json::from_str(&h.read("comp1/component.json")).unwrap();
     cj["extensions"]["teambit.pkg/pkg"] = json!({"name": "new-name"});
-    h.write("comp1/component.json", &serde_json::to_string_pretty(&cj).unwrap());
-    assert_eq!(status_len(&h, "modifiedComponents"), 1, "intermediate: modified");
+    h.write(
+        "comp1/component.json",
+        &serde_json::to_string_pretty(&cj).unwrap(),
+    );
+    assert_eq!(
+        status_len(&h, "modifiedComponents"),
+        1,
+        "intermediate: modified"
+    );
     h.bit("checkout reset -a -x");
     assert_eq!(status_len(&h, "modifiedComponents"), 0);
 }
@@ -1149,7 +1260,13 @@ fn include_new_from_scope_imports_them() {
 fn include_new_from_scope_lists_them() {
     let (_h, b) = include_new_from_scope();
     b.bit("checkout head --skip-dependency-installation --include-new-from-scope");
-    let names: Vec<String> = b.json("list").as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+    let names: Vec<String> = b
+        .json("list")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect();
     assert!(names.iter().any(|n| n.ends_with("/comp2")), "{names:?}");
     assert!(names.iter().any(|n| n.ends_with("/comp3")), "{names:?}");
 }
@@ -1159,7 +1276,11 @@ fn include_new_from_scope_lists_them() {
 fn include_new_from_scope_summary() {
     let (_h, b) = include_new_from_scope();
     b.bit("checkout head --skip-dependency-installation --include-new-from-scope");
-    assert!(b.bitmap().get("comp2").is_some() && b.bitmap().get("comp3").is_some(), "{}", b.bitmap());
+    assert!(
+        b.bitmap().get("comp2").is_some() && b.bitmap().get("comp3").is_some(),
+        "{}",
+        b.bitmap()
+    );
 }
 
 /// … using the flag with a non-head target › should throw an error
@@ -1167,7 +1288,12 @@ fn include_new_from_scope_summary() {
 fn include_new_from_scope_with_a_non_head_target_errors() {
     let (_h, b) = include_new_from_scope();
     let out = b.fails("checkout reset --include-new-from-scope");
-    assert!(out.contains("--include-new-from-scope is only relevant when running \"bit checkout head\""), "{out}");
+    assert!(
+        out.contains(
+            "--include-new-from-scope is only relevant when running \"bit checkout head\""
+        ),
+        "{out}"
+    );
 }
 
 // ---------------------------------------------------------------- config merge on checkout
@@ -1227,7 +1353,10 @@ fn env_conflict_theirs_uses_the_env_of_head() {
 fn env_conflict_manual_lists_the_config_conflict() {
     let h = env_changed_locally_and_in_head();
     let out = h.bit("checkout head comp1 -x --auto-merge-resolve manual");
-    assert!(out.contains("components with config-merge conflicts"), "{out}");
+    assert!(
+        out.contains("components with config-merge conflicts"),
+        "{out}"
+    );
 }
 
 /// … using manual strategy › should write the env conflict into the config-merge file

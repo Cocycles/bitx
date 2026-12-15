@@ -39,13 +39,19 @@ impl VerifyReport {
 
 pub fn verify_scope(repo: &Repository) -> Result<VerifyReport> {
     let hashes = repo.list_hashes()?;
-    let report = Mutex::new(VerifyReport { total: hashes.len(), ..Default::default() });
+    let report = Mutex::new(VerifyReport {
+        total: hashes.len(),
+        ..Default::default()
+    });
 
     hashes.par_iter().for_each(|hash| {
         let result = (|| -> Result<()> {
             let compressed = repo.read_compressed(hash)?.unwrap();
             let mut plain = Vec::new();
-            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&compressed[..]), &mut plain)?;
+            std::io::Read::read_to_end(
+                &mut flate2::read::ZlibDecoder::new(&compressed[..]),
+                &mut plain,
+            )?;
             let obj = RawObject::parse(&plain)?;
             let header_size = RawObject::header_size(&plain);
 
@@ -91,11 +97,21 @@ pub fn verify_scope(repo: &Repository) -> Result<VerifyReport> {
 /// (random ids) and types we don't check.
 pub(crate) fn content_hash(kind: ObjectType, v: &serde_json::Value) -> Option<String> {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let scoped = || if s("scope").is_empty() { s("name") } else { format!("{}/{}", s("scope"), s("name")) };
+    let scoped = || {
+        if s("scope").is_empty() {
+            s("name")
+        } else {
+            format!("{}/{}", s("scope"), s("name"))
+        }
+    };
     match kind {
         ObjectType::Component => Some(sha1_hex(scoped().as_bytes())),
-        ObjectType::VersionHistory => Some(sha1_hex(format!("{}:VersionHistory", scoped()).as_bytes())),
-        ObjectType::LaneHistory => Some(sha1_hex(format!("{}:LaneHistory", s("laneHash")).as_bytes())),
+        ObjectType::VersionHistory => {
+            Some(sha1_hex(format!("{}:VersionHistory", scoped()).as_bytes()))
+        }
+        ObjectType::LaneHistory => Some(sha1_hex(
+            format!("{}:LaneHistory", s("laneHash")).as_bytes(),
+        )),
         ObjectType::ScopeMeta | ObjectType::Symlink => Some(sha1_hex(s("name").as_bytes())),
         ObjectType::ExportMetadata => Some(sha1_hex(b"ExportMetadata")),
         _ => None,

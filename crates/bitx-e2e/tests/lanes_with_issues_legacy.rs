@@ -41,8 +41,14 @@ fn missing_main_head() -> Helper {
 fn lane_diff_reports_the_failed_component() {
     let h = missing_main_head();
     let out = h.bit("lane diff");
-    let tail = &out[out.to_lowercase().find("diff failed on").unwrap_or_else(|| panic!("no failed-diff section: {out}"))..];
-    assert!(tail.contains(&format!("{R}/comp2")), "comp2's diff is the one that failed: {out}");
+    let tail = &out[out
+        .to_lowercase()
+        .find("diff failed on")
+        .unwrap_or_else(|| panic!("no failed-diff section: {out}"))..];
+    assert!(
+        tail.contains(&format!("{R}/comp2")),
+        "comp2's diff is the one that failed: {out}"
+    );
 }
 
 /// … › bit diff main should not throw

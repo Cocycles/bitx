@@ -38,20 +38,38 @@ pub struct CommandRun {
 /// (a workspace component's link, or the installed version) with a built main runtime. `{id, dir, config}` each,
 /// in workspace.jsonc's order.
 fn configured(ws: &Workspace) -> Result<Vec<Value>> {
-    let Some(config) = ws.config()? else { return Ok(Vec::new()) };
-    let Some(root) = config.as_object() else { return Ok(Vec::new()) };
+    let Some(config) = ws.config()? else {
+        return Ok(Vec::new());
+    };
+    let Some(root) = config.as_object() else {
+        return Ok(Vec::new());
+    };
     let nm = ws.root.join("node_modules");
     let mut out = Vec::new();
     for (key, value) in root {
         // ids only (`scope/name[@version]`), Bit's own aspects ship inside Bit
-        if key.starts_with('$') || !key.contains('/') || crate::fs_version::is_core_aspect_id(key) || key.starts_with("teambit.") {
+        if key.starts_with('$')
+            || !key.contains('/')
+            || crate::fs_version::is_core_aspect_id(key)
+            || key.starts_with("teambit.")
+        {
             continue;
         }
         let (id, version) = ComponentId::parse_scoped(key);
         let pkg = crate::deps::detect::component_package_name(&id);
-        let dir = crate::compile::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default()).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
+        let dir =
+            crate::compile::find_package_version(&nm, &pkg, version.as_deref().unwrap_or_default())
+                .or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
         let Some(dir) = dir else { continue };
-        let has_runtime = std::fs::read_dir(dir.join("dist")).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".main.runtime.js"));
+        let has_runtime = std::fs::read_dir(dir.join("dist"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".main.runtime.js")
+            });
         if has_runtime {
             out.push(json!({ "id": key, "dir": dir, "config": if value.is_object() { value.clone() } else { json!({}) } }));
         }
@@ -66,7 +84,13 @@ pub fn load(ws: &Workspace, host: &EnvHost) -> Result<Option<Loaded>> {
         return Ok(None);
     }
     let r = host.call(json!({ "type": "load-aspects", "aspects": aspects }))?;
-    let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
+    let strings = |v: &Value| {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    };
     let commands = r["commands"]
         .as_array()
         .into_iter()
@@ -79,19 +103,34 @@ pub fn load(ws: &Workspace, host: &EnvHost) -> Result<Option<Loaded>> {
         })
         .filter(|c| !c.name.is_empty())
         .collect();
-    Ok(Some(Loaded { logs: strings(&r["logs"]), commands }))
+    Ok(Some(Loaded {
+        logs: strings(&r["logs"]),
+        commands,
+    }))
 }
 
 /// Runs `name`, when a configured aspect registered it, with `args` (positional arguments and flags as typed):
 /// None when none did. The aspects load first (what they print is in `logs`).
 pub fn run_command(ws: &Workspace, name: &str, args: &[String]) -> Result<Option<CommandRun>> {
     let host = EnvHost::new();
-    let Some(loaded) = load(ws, &host)? else { return Ok(None) };
+    let Some(loaded) = load(ws, &host)? else {
+        return Ok(None);
+    };
     if !loaded.commands.iter().any(|c| c.name == name) {
         return Ok(None);
     }
     let r = host.call(json!({ "type": "aspect-command", "name": name, "args": args }))?;
     let mut logs = loaded.logs;
-    logs.extend(r["logs"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)));
-    Ok(Some(CommandRun { logs, output: r["output"].as_str().unwrap_or_default().to_string(), code: r["code"].as_i64().unwrap_or(0) as i32 }))
+    logs.extend(
+        r["logs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from)),
+    );
+    Ok(Some(CommandRun {
+        logs,
+        output: r["output"].as_str().unwrap_or_default().to_string(),
+        code: r["code"].as_i64().unwrap_or(0) as i32,
+    }))
 }

@@ -4,8 +4,8 @@
 //! every component that uses them, transitively, that you can see) and from the workspace itself, so new
 //! and unexported components count too.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::platform::Canonical;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, Result};
 use serde::Serialize;
@@ -87,7 +87,10 @@ pub struct Impact {
 }
 
 /// Per seed, the other seeds that depend on it: the dependents `compute` leaves out of the impact.
-pub fn within(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, seeds: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
+pub fn within(
+    dependents: &BTreeMap<ComponentId, BTreeSet<String>>,
+    seeds: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, uses) in dependents {
         let id = id.to_string();
@@ -104,7 +107,10 @@ pub fn within(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, seeds: &BTre
 /// Of `within`'s users (per seed), those without a dependency of their own on the seed, in the workspace's dependency
 /// graph `deps` (component → its component dependencies): the dependency each reaches the seed through - the first hop
 /// of its shortest path. A user the graph has no path for (bit.cloud's alone) is left as it is.
-pub fn within_through(deps: &HashMap<String, Vec<String>>, within: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, BTreeMap<String, String>> {
+pub fn within_through(
+    deps: &HashMap<String, Vec<String>>,
+    within: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (seed, users) in within {
         for u in users {
@@ -114,16 +120,24 @@ pub fn within_through(deps: &HashMap<String, Vec<String>>, within: &BTreeMap<Str
             }
             // breadth-first from the user's own dependencies, each remembering the one it started from
             let mut seen: BTreeSet<&str> = BTreeSet::from([u.as_str()]);
-            let mut queue: std::collections::VecDeque<(&str, &str)> = own.iter().map(|d| (d.as_str(), d.as_str())).collect();
+            let mut queue: std::collections::VecDeque<(&str, &str)> =
+                own.iter().map(|d| (d.as_str(), d.as_str())).collect();
             while let Some((n, first)) = queue.pop_front() {
                 if !seen.insert(n) {
                     continue;
                 }
                 if deps.get(n).is_some_and(|d| d.contains(seed)) {
-                    out.entry(seed.clone()).or_default().insert(u.clone(), first.to_string());
+                    out.entry(seed.clone())
+                        .or_default()
+                        .insert(u.clone(), first.to_string());
                     break;
                 }
-                queue.extend(deps.get(n).into_iter().flatten().map(|d| (d.as_str(), first)));
+                queue.extend(
+                    deps.get(n)
+                        .into_iter()
+                        .flatten()
+                        .map(|d| (d.as_str(), first)),
+                );
             }
         }
     }
@@ -132,7 +146,19 @@ pub fn within_through(deps: &HashMap<String, Vec<String>>, within: &BTreeMap<Str
 
 /// The workspace's component graph as `within_through` reads it: each component's component dependencies, by id
 pub fn component_deps(st: &crate::status::StatusReport) -> HashMap<String, Vec<String>> {
-    st.components.iter().map(|c| (c.id.to_string(), c.fs_component_deps.iter().chain(c.pending_import_deps.iter()).map(|d| d.to_string()).collect())).collect()
+    st.components
+        .iter()
+        .map(|c| {
+            (
+                c.id.to_string(),
+                c.fs_component_deps
+                    .iter()
+                    .chain(c.pending_import_deps.iter())
+                    .map(|d| d.to_string())
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 fn owner(scope: &str) -> &str {
@@ -141,7 +167,17 @@ fn owner(scope: &str) -> &str {
 
 /// The partition of `computeLaneImpact`: dependents (each with the seeds it uses) outside the seeds,
 /// by the lane's scope, the rest of its organization, and other organizations.
-pub fn compute(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, lane_scope: &str, seeds: &BTreeSet<String>) -> (usize, Vec<String>, Vec<ImpactEntity>, Vec<ImpactEntity>, Vec<ChangeImpact>) {
+pub fn compute(
+    dependents: &BTreeMap<ComponentId, BTreeSet<String>>,
+    lane_scope: &str,
+    seeds: &BTreeSet<String>,
+) -> (
+    usize,
+    Vec<String>,
+    Vec<ImpactEntity>,
+    Vec<ImpactEntity>,
+    Vec<ChangeImpact>,
+) {
     let lane_owner = owner(lane_scope);
     let mut components = Vec::new();
     let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -156,9 +192,15 @@ pub fn compute(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, lane_scope:
         if id.scope == lane_scope {
             components.push(id.to_string());
         } else if owner(&id.scope) == lane_owner {
-            by_scope.entry(id.scope.clone()).or_default().push(id.to_string());
+            by_scope
+                .entry(id.scope.clone())
+                .or_default()
+                .push(id.to_string());
         } else {
-            by_owner.entry(owner(&id.scope).to_string()).or_default().push(id.to_string());
+            by_owner
+                .entry(owner(&id.scope).to_string())
+                .or_default()
+                .push(id.to_string());
         }
         for u in uses {
             if seeds.contains(u) {
@@ -166,7 +208,11 @@ pub fn compute(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, lane_scope:
             }
         }
     }
-    let entity = |(id, ids): (String, Vec<String>)| ImpactEntity { id, count: ids.len(), component_ids: ids };
+    let entity = |(id, ids): (String, Vec<String>)| ImpactEntity {
+        id,
+        count: ids.len(),
+        component_ids: ids,
+    };
     let mut scopes: Vec<ImpactEntity> = by_scope.into_iter().map(entity).collect();
     let mut accounts: Vec<ImpactEntity> = by_owner.into_iter().map(entity).collect();
     let mut changes: Vec<ChangeImpact> = by_change
@@ -174,24 +220,44 @@ pub fn compute(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, lane_scope:
         .map(|(c, ids)| ChangeImpact {
             component_id: c,
             count: ids.len(),
-            scope_count: ids.iter().map(|i| i.scope.as_str()).collect::<BTreeSet<_>>().len(),
+            scope_count: ids
+                .iter()
+                .map(|i| i.scope.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
             component_ids: ids.iter().map(|i| i.to_string()).collect(),
         })
         .collect();
     scopes.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
     accounts.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
-    changes.sort_by(|a, b| b.count.cmp(&a.count).then(a.component_id.cmp(&b.component_id)));
+    changes.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then(a.component_id.cmp(&b.component_id))
+    });
     (total, components, scopes, accounts, changes)
 }
 
 /// The components `bitx impact` starts from: the pattern's, else what you're changing (new, modified,
 /// snapped and not exported) and, on a lane, the lane's components.
-pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&str>) -> Result<(Vec<ComponentId>, Option<crate::heads::LaneId>)> {
+pub fn seeds(
+    ws: &Workspace,
+    st: &crate::status::StatusReport,
+    pattern: Option<&str>,
+) -> Result<(Vec<ComponentId>, Option<crate::heads::LaneId>)> {
     if let Some(p) = pattern {
-        return Ok((crate::defender::select(ws, Some(p), false)?, st.lane.clone()));
+        return Ok((
+            crate::defender::select(ws, Some(p), false)?,
+            st.lane.clone(),
+        ));
     }
     // (a deletion too: its dependents lose it)
-    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified() || c.pending_delete).map(|c| c.id.clone()).collect();
+    let mut out: BTreeSet<ComponentId> = st
+        .components
+        .iter()
+        .filter(|c| c.is_new || c.is_modified() || c.pending_delete)
+        .map(|c| c.id.clone())
+        .collect();
     out.extend(st.staged.iter().map(|s| s.id.clone()));
     if let Some(l) = &st.lane {
         let repo = crate::repo::Repository::open(&ws.scope_path)?;
@@ -203,12 +269,19 @@ pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&
 }
 
 /// Workspace dependents of each seed, transitively: dependent → the seeds it reaches.
-pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
+pub fn workspace_dependents(
+    st: &crate::status::StatusReport,
+    seeds: &[ComponentId],
+) -> BTreeMap<ComponentId, BTreeSet<String>> {
     // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
     let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     for c in &st.components {
         // (a component pending import has its files' dependencies aside: it isn't loaded, but its dependents count)
-        for d in c.fs_component_deps.iter().chain(c.pending_import_deps.iter()) {
+        for d in c
+            .fs_component_deps
+            .iter()
+            .chain(c.pending_import_deps.iter())
+        {
             users.entry(d.clone()).or_default().push(c.id.clone());
         }
     }
@@ -239,9 +312,16 @@ pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
     if let Some(t) = cfg.token() {
         req = crate::device::authorize(req, "POST", &url, &t);
     }
-    let v: Value = req.send_json(&json!({ "query": query, "variables": variables })).map_err(|e| anyhow!("bit.cloud: {e}"))?.body_mut().read_json()?;
+    let v: Value = req
+        .send_json(&json!({ "query": query, "variables": variables }))
+        .map_err(|e| anyhow!("bit.cloud: {e}"))?
+        .body_mut()
+        .read_json()?;
     if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
-        return Err(anyhow!("bit.cloud: {}", e["message"].as_str().unwrap_or("query failed")));
+        return Err(anyhow!(
+            "bit.cloud: {}",
+            e["message"].as_str().unwrap_or("query failed")
+        ));
     }
     Ok(v["data"].clone())
 }
@@ -260,8 +340,17 @@ fn remote_lane_impact(lane: &crate::heads::LaneId) -> Result<Option<Value>> {
 
 /// bit.cloud's dependents of `ids` (transitive, those you can see), without versions.
 fn remote_dependents(ids: &[String]) -> Result<Vec<String>> {
-    let d = symphony("query IMPACT($s: [String]!) { componentsImpact(seeders: $s) { totalComponents } }", json!({ "s": ids }))?;
-    Ok(d["componentsImpact"]["totalComponents"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|s| s.split('@').next().unwrap_or(s).to_string()).collect())
+    let d = symphony(
+        "query IMPACT($s: [String]!) { componentsImpact(seeders: $s) { totalComponents } }",
+        json!({ "s": ids }),
+    )?;
+    Ok(d["componentsImpact"]["totalComponents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str())
+        .map(|s| s.split('@').next().unwrap_or(s).to_string())
+        .collect())
 }
 
 const REMOTE_CONCURRENCY: usize = 24;
@@ -271,7 +360,11 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
     let (seed_ids, lane) = seeds(ws, &st, pattern)?;
     // on an exported lane, the lane's impact as bit.cloud shows it, in one query
     let exported_lane = match (offline, pattern, &lane) {
-        (false, None, Some(l)) => crate::repo::Repository::open(&ws.scope_path).ok().and_then(|r| crate::heads::Lane::load(&r, l).ok().flatten()).is_some_and(|x| !x.is_new).then_some(l),
+        (false, None, Some(l)) => crate::repo::Repository::open(&ws.scope_path)
+            .ok()
+            .and_then(|r| crate::heads::Lane::load(&r, l).ok().flatten())
+            .is_some_and(|x| !x.is_new)
+            .then_some(l),
         _ => None,
     };
     // the API changes of the modified ones since their own last versions (no git revision needed), worked out
@@ -298,27 +391,70 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
     });
     // (an API reading that failed is an error, never "no API changes")
     let (changes, types) = api.map_err(|p| {
-        let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "it panicked".into());
+        let why = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "it panicked".into());
         anyhow!("the API changes couldn't be read: {why}")
     })?;
     let mut impact = impact?;
-    impact.api_changes = changes.into_iter().filter(|(id, _)| seed_ids.contains(id)).map(|(id, c)| (id.to_string(), c)).collect();
+    impact.api_changes = changes
+        .into_iter()
+        .filter(|(id, _)| seed_ids.contains(id))
+        .map(|(id, c)| (id.to_string(), c))
+        .collect();
     impact.types = Some(types);
     Ok(impact)
 }
 
 /// bit.cloud's lane impact panel's answer (`laneImpact`) as an `Impact`
 fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) -> Impact {
-    let strs = |x: &Value| x.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
-    let entities = |x: &Value| x.as_array().into_iter().flatten().map(|e| ImpactEntity { id: e["id"].as_str().unwrap_or_default().to_string(), count: e["count"].as_u64().unwrap_or(0) as usize, component_ids: strs(&e["componentIds"]) }).collect::<Vec<_>>();
+    let strs = |x: &Value| {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    };
+    let entities = |x: &Value| {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| ImpactEntity {
+                id: e["id"].as_str().unwrap_or_default().to_string(),
+                count: e["count"].as_u64().unwrap_or(0) as usize,
+                component_ids: strs(&e["componentIds"]),
+            })
+            .collect::<Vec<_>>()
+    };
     Impact {
         seeds: seed_ids.iter().map(|i| i.to_string()).collect(),
         lane_scope: l.scope.clone(),
         total: v["total"].as_u64().unwrap_or(0) as usize,
-        components: v["components"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string())).collect(),
+        components: v["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                c["id"]
+                    .as_str()
+                    .map(|s| s.split('@').next().unwrap_or(s).to_string())
+            })
+            .collect(),
         scopes: entities(&v["scopes"]),
         accounts: entities(&v["accounts"]),
-        changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
+        changes: v["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| ChangeImpact {
+                component_id: c["componentId"].as_str().unwrap_or_default().to_string(),
+                count: c["count"].as_u64().unwrap_or(0) as usize,
+                scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize,
+                component_ids: strs(&c["componentIds"]),
+            })
+            .collect(),
         remote: true,
         public_only: crate::remote::GlobalConfig::load().token().is_none(),
         ..Default::default()
@@ -327,17 +463,30 @@ fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) ->
 
 /// Who uses `seed_ids`: the workspace's dependents and (unless offline) bit.cloud's, partitioned like bit.cloud's
 /// lane impact panel.
-pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
+pub fn impact_for(
+    ws: &Workspace,
+    st: &crate::status::StatusReport,
+    seed_ids: &[ComponentId],
+    lane: Option<&crate::heads::LaneId>,
+    offline: bool,
+) -> Result<Impact> {
     // "your scope": the lane's; on main the changed components' own scope (the one most of them are in) - the
     // workspace's default scope is only where new components go, and can be another organization's entirely
     let lane_scope = match lane {
         Some(l) => l.scope.clone(),
         None => {
             let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-            for s in seed_ids.iter().map(|i| i.scope.as_str()).filter(|s| !s.is_empty()) {
+            for s in seed_ids
+                .iter()
+                .map(|i| i.scope.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 *counts.entry(s).or_default() += 1;
             }
-            match counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))) {
+            match counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0)))
+            {
                 Some((s, _)) => s.to_string(),
                 None => ws.default_scope()?.unwrap_or_default(),
             }
@@ -347,12 +496,17 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
     let mut dependents = workspace_dependents(st, seed_ids);
     let mut remote_error = None;
     // exported seeds only: bit.cloud doesn't know the rest
-    let exported: Vec<String> = seed_ids.iter().filter(|i| !i.scope.is_empty()).map(|i| i.to_string()).collect();
+    let exported: Vec<String> = seed_ids
+        .iter()
+        .filter(|i| !i.scope.is_empty())
+        .map(|i| i.to_string())
+        .collect();
     if !offline && !exported.is_empty() {
         // one query per change (the per-change breakdown), a bounded number at a time: bit.cloud slows
         // down a burst of hundreds
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let results: std::sync::Mutex<Vec<(String, Result<Vec<String>>)>> = std::sync::Mutex::new(Vec::new());
+        let results: std::sync::Mutex<Vec<(String, Result<Vec<String>>)>> =
+            std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..REMOTE_CONCURRENCY.min(exported.len()) {
                 s.spawn(|| loop {
@@ -368,7 +522,10 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
             match r {
                 Ok(ids) => {
                     for d in ids {
-                        dependents.entry(ComponentId::parse(&d).0).or_default().insert(seed.clone());
+                        dependents
+                            .entry(ComponentId::parse(&d).0)
+                            .or_default()
+                            .insert(seed.clone());
                     }
                 }
                 Err(e) => {
@@ -377,22 +534,67 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
             }
         }
     }
-    let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
+    let (total, components, scopes, accounts, changes) =
+        compute(&dependents, &lane_scope, &seed_strs);
     let within = within(&dependents, &seed_strs);
     let within_through = within_through(&component_deps(st), &within);
     let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
-    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None })
+    Ok(Impact {
+        seeds: seed_strs.into_iter().collect(),
+        lane_scope,
+        total,
+        components,
+        scopes,
+        accounts,
+        changes,
+        remote: !offline,
+        remote_error,
+        public_only,
+        paths: BTreeMap::new(),
+        within,
+        within_through,
+        base: None,
+        api_changes: BTreeMap::new(),
+        types: None,
+        consumers: Vec::new(),
+        base_commit: None,
+    })
 }
 
 /// The merge-base of HEAD with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`,
 /// `master`): where the current branch left it. (commit, branch); None outside git or without such a branch.
 pub fn default_branch_base(root: &std::path::Path) -> Option<(String, String)> {
     let git = |args: &[&str]| -> Option<String> {
-        let o = std::process::Command::new("git").arg("-C").arg(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        o.status
+            .success()
+            .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
     };
-    let head_ref = git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-    let branch = head_ref.into_iter().chain(["origin/main", "main", "origin/master", "master"].map(String::from)).find(|b| git(&["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_some())?;
+    let head_ref = git(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ]);
+    let branch = head_ref
+        .into_iter()
+        .chain(["origin/main", "main", "origin/master", "master"].map(String::from))
+        .find(|b| {
+            git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{b}^{{commit}}"),
+            ])
+            .is_some()
+        })?;
     let commit = git(&["merge-base", "HEAD", &branch])?;
     Some((commit, branch))
 }
@@ -401,23 +603,54 @@ pub fn default_branch_base(root: &std::path::Path) -> Option<(String, String)> {
 /// changed file belongs to the component whose directory holds it.
 pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentId>> {
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().map_err(|e| anyhow!("git: {e}"))?;
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root)
+            .args(args)
+            .output()
+            .map_err(|e| anyhow!("git: {e}"))?;
         Ok(o)
     };
     // the repo's root may be above the workspace's: paths from git are made relative to the workspace
-    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
+    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout)
+        .trim()
+        .to_string();
     // (a path that can't be resolved is an error: an empty prefix would match no changed file - "nothing changed")
-    let ws_dir = std::path::Path::new(&ws.root).canonical().map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
-    let top_dir = std::path::Path::new(&top).canonical().map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
-    let prefix = ws_dir.strip_prefix(&top_dir).map(|p| p.to_string_lossy().replace('\\', "/")).map_err(|_| anyhow!("the workspace {} isn't inside its git repository {}", ws_dir.display(), top_dir.display()))?;
+    let ws_dir = std::path::Path::new(&ws.root)
+        .canonical()
+        .map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
+    let top_dir = std::path::Path::new(&top)
+        .canonical()
+        .map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
+    let prefix = ws_dir
+        .strip_prefix(&top_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| {
+            anyhow!(
+                "the workspace {} isn't inside its git repository {}",
+                ws_dir.display(),
+                top_dir.display()
+            )
+        })?;
     let mut changed: BTreeSet<String> = BTreeSet::new();
-    for args in [vec!["diff", "--name-only", "--no-renames", commit, "--"], vec!["ls-files", "--others", "--exclude-standard", "--full-name"]] {
+    for args in [
+        vec!["diff", "--name-only", "--no-renames", commit, "--"],
+        vec!["ls-files", "--others", "--exclude-standard", "--full-name"],
+    ] {
         let o = git(&args)?;
         if !o.status.success() {
-            return Err(anyhow!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()));
+            return Err(anyhow!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
         }
         for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let rel = if prefix.is_empty() { Some(line) } else { line.strip_prefix(&format!("{prefix}/")) };
+            let rel = if prefix.is_empty() {
+                Some(line)
+            } else {
+                line.strip_prefix(&format!("{prefix}/"))
+            };
             if let Some(r) = rel {
                 changed.insert(r.to_string());
             }
@@ -433,8 +666,17 @@ pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentI
             .iter()
             .filter(|e| !e.is_workspace_root())
             .filter(|e| e.is_package_root() || f.starts_with(&format!("{}/", e.root_dir())))
-            .max_by_key(|e| if e.is_package_root() { 0 } else { e.root_dir().len() });
-        let workspace_file = matches!(f.as_str(), "workspace.jsonc" | "bit.lock" | ".bitmap" | ".mcp.json");
+            .max_by_key(|e| {
+                if e.is_package_root() {
+                    0
+                } else {
+                    e.root_dir().len()
+                }
+            });
+        let workspace_file = matches!(
+            f.as_str(),
+            "workspace.jsonc" | "bit.lock" | ".bitmap" | ".mcp.json"
+        );
         if let Some(e) = owner.filter(|e| !(e.is_package_root() && workspace_file)) {
             seed_set.insert(e.id());
         }
@@ -456,26 +698,58 @@ pub struct BaseApiChanges {
     pub types: crate::api::TypesPass,
 }
 
-pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, typescript: bool) -> Result<BaseApiChanges> {
+pub fn api_changes_since(
+    ws: &Workspace,
+    base: &str,
+    pattern: Option<&str>,
+    typescript: bool,
+) -> Result<BaseApiChanges> {
     let git = |args: &[&str]| -> Result<std::process::Output> {
-        let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().map_err(|e| anyhow!("git: {e}"))?;
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root)
+            .args(args)
+            .output()
+            .map_err(|e| anyhow!("git: {e}"))?;
         Ok(o)
     };
-    let rev = git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])?;
+    let rev = git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{base}^{{commit}}"),
+    ])?;
     if !rev.status.success() {
         return Err(anyhow!("--base {base}: not a commit in this repository (a branch, tag or sha: git rev-parse {base})"));
     }
     let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
     // the repo's root may be above the workspace's: the base's tree is read from the workspace's directory in it
-    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
+    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout)
+        .trim()
+        .to_string();
     // (a path that can't be resolved is an error: an empty prefix would match no changed file - "nothing changed")
-    let ws_dir = std::path::Path::new(&ws.root).canonical().map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
-    let top_dir = std::path::Path::new(&top).canonical().map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
-    let prefix = ws_dir.strip_prefix(&top_dir).map(|p| p.to_string_lossy().replace('\\', "/")).map_err(|_| anyhow!("the workspace {} isn't inside its git repository {}", ws_dir.display(), top_dir.display()))?;
+    let ws_dir = std::path::Path::new(&ws.root)
+        .canonical()
+        .map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
+    let top_dir = std::path::Path::new(&top)
+        .canonical()
+        .map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
+    let prefix = ws_dir
+        .strip_prefix(&top_dir)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| {
+            anyhow!(
+                "the workspace {} isn't inside its git repository {}",
+                ws_dir.display(),
+                top_dir.display()
+            )
+        })?;
     let mut seed_set = changed_since(ws, &commit)?;
     let bitmap = ws.bitmap()?;
     if let Some(p) = pattern {
-        let wanted: BTreeSet<ComponentId> = crate::defender::select(ws, Some(p), false)?.into_iter().collect();
+        let wanted: BTreeSet<ComponentId> = crate::defender::select(ws, Some(p), false)?
+            .into_iter()
+            .collect();
         seed_set.retain(|id| wanted.contains(id));
     }
     let seed_ids: Vec<ComponentId> = seed_set.into_iter().collect();
@@ -484,38 +758,82 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     // under node_modules when the workspace is installed: the base's imports resolve like the workspace's, for
     // TypeScript to judge its types (this run's own directory)
     let modules = ws.root.join("node_modules");
-    let tmp = if modules.is_dir() { modules.join(".cache").join("bitx-base") } else { std::env::temp_dir() }.join(format!("bitx-impact-base-{}-{}", std::process::id(), &commit[..commit.len().min(12)]));
+    let tmp = if modules.is_dir() {
+        modules.join(".cache").join("bitx-base")
+    } else {
+        std::env::temp_dir()
+    }
+    .join(format!(
+        "bitx-impact-base-{}-{}",
+        std::process::id(),
+        &commit[..commit.len().min(12)]
+    ));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let tree = if prefix.is_empty() { commit.clone() } else { format!("{commit}:{prefix}") };
+    let tree = if prefix.is_empty() {
+        commit.clone()
+    } else {
+        format!("{commit}:{prefix}")
+    };
     // only what reading the changed components' APIs needs, not the whole repository (thousands of files a large repo
     // pays seconds to minutes for): nothing when no component changed; the changed components' folders when they're
     // crates, Python projects or Java modules (their APIs are read from their own sources); every component's folder and the root's own files when a
     // JavaScript package changed (TypeScript follows imports across packages); the whole tree for a package root
     if seed_ids.is_empty() {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Ok(BaseApiChanges { seeds: seed_ids, api_changes: BTreeMap::new(), types: Default::default() });
+        return Ok(BaseApiChanges {
+            seeds: seed_ids,
+            api_changes: BTreeMap::new(),
+            types: Default::default(),
+        });
     }
     let entry_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id);
     // (a crate's, a Python project's, a Java module's API is read from its own sources)
-    let own_toolchain = |dir: &str| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(dir)).is_some();
-    let js_seed = seed_ids.iter().filter_map(|id| entry_of(id)).any(|e| !own_toolchain(e.root_dir()));
-    let whole = bitmap.entries.iter().any(|e| e.is_package_root() || e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && js_seed);
+    let own_toolchain =
+        |dir: &str| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(dir)).is_some();
+    let js_seed = seed_ids
+        .iter()
+        .filter_map(|id| entry_of(id))
+        .any(|e| !own_toolchain(e.root_dir()));
+    let whole = bitmap.entries.iter().any(|e| {
+        e.is_package_root()
+            || e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && js_seed
+    });
     let mut pathspecs: Vec<String> = Vec::new();
     if !whole {
         let wanted: BTreeSet<String> = if js_seed {
-            bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR).collect()
+            bitmap
+                .entries
+                .iter()
+                .map(|e| e.root_dir().to_string())
+                .filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR)
+                .collect()
         } else {
-            seed_ids.iter().filter_map(|id| entry_of(id)).map(|e| e.root_dir().to_string()).collect()
+            seed_ids
+                .iter()
+                .filter_map(|id| entry_of(id))
+                .map(|e| e.root_dir().to_string())
+                .collect()
         };
         // (only the folders the base has: a component new since base has nothing to extract)
         let listed = git(&["ls-tree", "-r", "-d", "--name-only", &tree])?;
-        let at_base: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout).lines().map(String::from).collect();
+        let at_base: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
         pathspecs.extend(wanted.into_iter().filter(|d| at_base.contains(d)));
         if js_seed {
             let top = git(&["ls-tree", "--name-only", &tree])?;
-            let dirs: BTreeSet<&str> = at_base.iter().map(|d| d.split('/').next().unwrap_or(d)).collect();
-            pathspecs.extend(String::from_utf8_lossy(&top.stdout).lines().filter(|n| !dirs.contains(n)).map(String::from));
+            let dirs: BTreeSet<&str> = at_base
+                .iter()
+                .map(|d| d.split('/').next().unwrap_or(d))
+                .collect();
+            pathspecs.extend(
+                String::from_utf8_lossy(&top.stdout)
+                    .lines()
+                    .filter(|n| !dirs.contains(n))
+                    .map(String::from),
+            );
         }
     }
     // (every changed component new since base: nothing to extract)
@@ -529,7 +847,10 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         let archive = git(&args)?;
         if !archive.status.success() {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+            return Err(anyhow!(
+                "git archive {tree}: {}",
+                String::from_utf8_lossy(&archive.stderr).trim()
+            ));
         }
         tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp)
     } else {
@@ -539,31 +860,57 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(anyhow!("extracting {base}: {e}"));
     }
-    let before_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
+    let before_packages =
+        std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
     // the changed components as they were at base, as packages of the base tree (`<tree>/node_modules/<name>`): one
     // importing another resolves it there, not to the workspace's edited files
     for (name, dir) in &before_packages.dirs {
-        let Some(e) = bitmap.entries.iter().find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir) else { continue };
+        let Some(e) = bitmap
+            .entries
+            .iter()
+            .find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir)
+        else {
+            continue;
+        };
         let to = tmp.join("node_modules").join(name);
         if copy_tree(dir, &to).is_ok() {
             let pj = read_package_json(dir);
-            crate::api::before_package_json(&to, name, &crate::api::entry_file_at(dir, e.main_file(), &pj));
+            crate::api::before_package_json(
+                &to,
+                name,
+                &crate::api::entry_file_at(dir, e.main_file(), &pj),
+            );
         }
     }
-    let now_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
+    let now_packages =
+        std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
     let mut api_changes: BTreeMap<String, Vec<crate::api::ApiChange>> = BTreeMap::new();
     // the type changes syntax can't judge, for the workspace's TypeScript
     let mut typescript_items = Vec::new();
     // components whose API was read only in part (the extractor's budget ran out)
     let mut partial: BTreeMap<String, String> = BTreeMap::new();
     for id in &seed_ids {
-        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else {
+            continue;
+        };
         let (now_dir, before_dir) = (ws.root.join(e.root_dir()), tmp.join(e.root_dir()));
         // deleted since base (its directory gone): its whole API is removed
         if !now_dir.is_dir() {
             if before_dir.is_dir() {
-                let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
-                let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
+                let before = crate::api::package_api_in(
+                    &id.to_string(),
+                    &before_dir,
+                    &crate::api::entry_file_at(
+                        &before_dir,
+                        e.main_file(),
+                        &read_package_json(&before_dir),
+                    ),
+                    &before_packages,
+                );
+                let empty = crate::api::PackageApi {
+                    id: id.to_string(),
+                    ..Default::default()
+                };
                 let changes = crate::api::package_diff(&before, &empty);
                 if !changes.is_empty() {
                     api_changes.insert(id.to_string(), changes);
@@ -571,12 +918,26 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
             }
             continue;
         }
-        let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_package_json(&now_dir)), &now_packages);
+        let now = crate::api::package_api_in(
+            &id.to_string(),
+            &now_dir,
+            &crate::api::entry_file_at(&now_dir, e.main_file(), &read_package_json(&now_dir)),
+            &now_packages,
+        );
         if let Some(why) = crate::api::partial_reason(&now) {
             partial.insert(id.to_string(), why);
         }
         let changes = if before_dir.is_dir() {
-            let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
+            let before = crate::api::package_api_in(
+                &id.to_string(),
+                &before_dir,
+                &crate::api::entry_file_at(
+                    &before_dir,
+                    e.main_file(),
+                    &read_package_json(&before_dir),
+                ),
+                &before_packages,
+            );
             if let Some(why) = crate::api::partial_reason(&before) {
                 partial.entry(id.to_string()).or_insert(why);
             }
@@ -586,12 +947,24 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
             if crate::toolchain::Toolchain::of(&ws.root, &now_dir).is_none() {
                 let probes = crate::api::typescript_probes(&before, &now, &changes, true);
                 changes.extend(probes);
-                typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+                typescript_items.extend(crate::api::typescript_items(
+                    &ws.root,
+                    &tmp,
+                    &id.to_string(),
+                    &before,
+                    &before_dir,
+                    &now,
+                    &now_dir,
+                    &changes,
+                ));
             }
             changes
         } else {
             // new since base: its whole API is added
-            let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
+            let empty = crate::api::PackageApi {
+                id: id.to_string(),
+                ..Default::default()
+            };
             crate::api::package_diff(&empty, &now)
         };
         if !changes.is_empty() {
@@ -612,11 +985,24 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     }
     let _ = std::fs::remove_dir_all(&tmp);
     crate::api::debug_record("since", &(&api_changes, &types));
-    Ok(BaseApiChanges { seeds: seed_ids, api_changes, types })
+    Ok(BaseApiChanges {
+        seeds: seed_ids,
+        api_changes,
+        types,
+    })
 }
 
-pub fn impact_base(ws: &Workspace, base: &str, pattern: Option<&str>, offline: bool) -> Result<Impact> {
-    let BaseApiChanges { seeds: seed_ids, api_changes, types } = api_changes_since(ws, base, pattern, true)?;
+pub fn impact_base(
+    ws: &Workspace,
+    base: &str,
+    pattern: Option<&str>,
+    offline: bool,
+) -> Result<Impact> {
+    let BaseApiChanges {
+        seeds: seed_ids,
+        api_changes,
+        types,
+    } = api_changes_since(ws, base, pattern, true)?;
     let st = crate::status::status(ws)?;
     let mut impact = impact_for(ws, &st, &seed_ids, st.lane.as_ref(), offline)?;
     impact.base = Some(base.to_string());
@@ -638,14 +1024,21 @@ pub fn paths(ws: &Workspace, impact: &mut Impact) -> Result<()> {
     for e in impact.scopes.iter().chain(impact.accounts.iter()) {
         dependents.extend(e.component_ids.iter().map(|c| bare(c)));
     }
-    let batch: Vec<(ComponentId, String)> = dependents.iter().map(|d| (ComponentId::parse(d).0, String::new())).collect();
+    let batch: Vec<(ComponentId, String)> = dependents
+        .iter()
+        .map(|d| (ComponentId::parse(d).0, String::new()))
+        .collect();
     crate::comp_graph::prefetch(&repo, &remote, &batch);
     let found: Vec<(String, Vec<String>)> = dependents
         .par_iter()
         .filter_map(|d| {
             let id = ComponentId::parse(d).0;
-            let model = crate::models::ModelComponent::load(&repo, &id).ok().flatten()?;
-            let v = crate::models::Version::load(&repo, &model.resolve("")?).ok().flatten()?;
+            let model = crate::models::ModelComponent::load(&repo, &id)
+                .ok()
+                .flatten()?;
+            let v = crate::models::Version::load(&repo, &model.resolve("")?)
+                .ok()
+                .flatten()?;
             let edges = crate::comp_graph::flattened_edges(&repo, &remote, &id, &v).ok()?;
             let mut next: HashMap<String, Vec<String>> = HashMap::new();
             for (s, t, _) in &edges {
@@ -687,41 +1080,95 @@ mod tests {
     fn partitions_like_the_lane_impact_panel() {
         let mut deps: BTreeMap<ComponentId, BTreeSet<String>> = BTreeMap::new();
         let add = |d: &mut BTreeMap<ComponentId, BTreeSet<String>>, id: &str, uses: &[&str]| {
-            d.insert(ComponentId::parse(id).0, uses.iter().map(|s| s.to_string()).collect());
+            d.insert(
+                ComponentId::parse(id).0,
+                uses.iter().map(|s| s.to_string()).collect(),
+            );
         };
-        add(&mut deps, "acme.billing/invoice", &["acme.billing/checkout"]);
+        add(
+            &mut deps,
+            "acme.billing/invoice",
+            &["acme.billing/checkout"],
+        );
         add(&mut deps, "acme.store/cart", &["acme.billing/checkout"]);
-        add(&mut deps, "acme.store/page", &["acme.billing/checkout", "acme.billing/price"]);
+        add(
+            &mut deps,
+            "acme.store/page",
+            &["acme.billing/checkout", "acme.billing/price"],
+        );
         add(&mut deps, "other.org/app", &["acme.billing/price"]);
         add(&mut deps, "acme.billing/price", &["acme.billing/checkout"]); // a seed: not impact
-        let seeds: BTreeSet<String> = ["acme.billing/checkout", "acme.billing/price"].iter().map(|s| s.to_string()).collect();
+        let seeds: BTreeSet<String> = ["acme.billing/checkout", "acme.billing/price"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let (total, components, scopes, accounts, changes) = compute(&deps, "acme.billing", &seeds);
         assert_eq!(total, 4);
         assert_eq!(components, vec!["acme.billing/invoice"]);
         assert_eq!((scopes[0].id.as_str(), scopes[0].count), ("acme.store", 2));
         assert_eq!((accounts[0].id.as_str(), accounts[0].count), ("other", 1));
-        assert_eq!((changes[0].component_id.as_str(), changes[0].count, changes[0].scope_count), ("acme.billing/checkout", 3, 2));
-        assert_eq!((changes[1].component_id.as_str(), changes[1].count), ("acme.billing/price", 2));
+        assert_eq!(
+            (
+                changes[0].component_id.as_str(),
+                changes[0].count,
+                changes[0].scope_count
+            ),
+            ("acme.billing/checkout", 3, 2)
+        );
+        assert_eq!(
+            (changes[1].component_id.as_str(), changes[1].count),
+            ("acme.billing/price", 2)
+        );
         // the seed price uses the seed checkout: left out of the impact, kept as a dependent within the changes
-        assert_eq!(within(&deps, &seeds), BTreeMap::from([("acme.billing/checkout".to_string(), vec!["acme.billing/price".to_string()])]));
+        assert_eq!(
+            within(&deps, &seeds),
+            BTreeMap::from([(
+                "acme.billing/checkout".to_string(),
+                vec!["acme.billing/price".to_string()]
+            )])
+        );
     }
 
     /// web imports menu and money, menu imports dough: web uses money itself and dough only through menu
     #[test]
     fn a_change_reached_through_another_component_says_through_which() {
-        let deps: HashMap<String, Vec<String>> = [("web", vec!["menu", "money"]), ("menu", vec!["dough"]), ("oven", vec!["dough"]), ("billing", vec!["dough", "oven"])]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
-            .collect();
-        let within: BTreeMap<String, Vec<String>> = BTreeMap::from([("dough".to_string(), vec!["billing".to_string(), "oven".to_string(), "web".to_string()]), ("money".to_string(), vec!["web".to_string()]), ("oven".to_string(), vec!["billing".to_string(), "x".to_string()])]);
+        let deps: HashMap<String, Vec<String>> = [
+            ("web", vec!["menu", "money"]),
+            ("menu", vec!["dough"]),
+            ("oven", vec!["dough"]),
+            ("billing", vec!["dough", "oven"]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+        .collect();
+        let within: BTreeMap<String, Vec<String>> = BTreeMap::from([
+            (
+                "dough".to_string(),
+                vec!["billing".to_string(), "oven".to_string(), "web".to_string()],
+            ),
+            ("money".to_string(), vec!["web".to_string()]),
+            (
+                "oven".to_string(),
+                vec!["billing".to_string(), "x".to_string()],
+            ),
+        ]);
         let through = within_through(&deps, &within);
-        assert_eq!(through, BTreeMap::from([("dough".to_string(), BTreeMap::from([("web".to_string(), "menu".to_string())]))]));
+        assert_eq!(
+            through,
+            BTreeMap::from([(
+                "dough".to_string(),
+                BTreeMap::from([("web".to_string(), "menu".to_string())])
+            )])
+        );
     }
 }
 
 /// A package directory's package.json; `Null` when it has none or it doesn't parse (a BOM is fine)
 pub fn read_package_json(dir: &std::path::Path) -> Value {
-    std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null)
+    std::fs::read_to_string(dir.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// A package's published name: its package.json `name`, else a crate's, a Python project's, a Java module's
@@ -731,7 +1178,10 @@ pub fn package_name(dir: &std::path::Path) -> Option<String> {
 
 /// [`package_name`] with the package.json already read
 pub fn package_name_in(dir: &std::path::Path, package_json: &Value) -> Option<String> {
-    package_json["name"].as_str().map(String::from).or_else(|| crate::toolchain::Toolchain::of_dir(dir).and_then(|t| crate::core_envs::of(t).package_name(dir)))
+    package_json["name"].as_str().map(String::from).or_else(|| {
+        crate::toolchain::Toolchain::of_dir(dir)
+            .and_then(|t| crate::core_envs::of(t).package_name(dir))
+    })
 }
 
 /// The git tag a package's release is marked with, for its manifest version: `<package>@<version>` (changesets,
@@ -739,7 +1189,10 @@ pub fn package_name_in(dir: &std::path::Path, package_json: &Value) -> Option<St
 /// in a folder), `v<version>`, `<version>`.
 pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
     let name = package_name(&ws.root.join(dir));
-    let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
+    let leaf = std::path::Path::new(dir)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .filter(|l| l != ".");
     let mut candidates: Vec<String> = Vec::new();
     if let Some(n) = &name {
         candidates.push(format!("{n}@{version}"));
@@ -749,35 +1202,61 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
         candidates.push(format!("{l}@{version}"));
     }
     // (Go names a nested module's releases by its directory in the repository)
-    if let Some(p) = crate::go::tag_prefix(&ws.root.join(dir)).filter(|p| !p.is_empty() && crate::go::is_module(&ws.root.join(dir))) {
+    if let Some(p) = crate::go::tag_prefix(&ws.root.join(dir))
+        .filter(|p| !p.is_empty() && crate::go::is_module(&ws.root.join(dir)))
+    {
         candidates.push(format!("{p}v{version}"));
     }
     candidates.push(format!("v{version}"));
     candidates.push(version.to_string());
     candidates.into_iter().find(|t| {
-        std::process::Command::new("git").arg("-C").arg(&ws.root).args(["rev-parse", "--verify", "--quiet", &format!("refs/tags/{t}^{{commit}}")]).output().is_ok_and(|o| o.status.success())
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&ws.root)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/tags/{t}^{{commit}}"),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
     })
 }
 
 /// A package's first tag in manifest mode: its API changes since the release its manifest version names (the
 /// release's git tag), for `bitx tag` to bump from. Each id → (the tag compared with, its changes); the ids
 /// without a release tag aren't in it; those whose comparison failed have the error.
-pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> Result<BTreeMap<ComponentId, std::result::Result<(String, Vec<crate::api::ApiChange>), String>>> {
+pub fn first_tag_changes(
+    ws: &Workspace,
+    firsts: &[(ComponentId, String)],
+) -> Result<BTreeMap<ComponentId, std::result::Result<(String, Vec<crate::api::ApiChange>), String>>>
+{
     let bitmap = ws.bitmap()?;
     let mut by_tag: BTreeMap<String, Vec<ComponentId>> = BTreeMap::new();
     for (id, version) in firsts {
-        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else {
+            continue;
+        };
         if let Some(t) = release_tag(ws, e.root_dir(), version) {
             by_tag.entry(t).or_default().push(id.clone());
         }
     }
     let mut out = BTreeMap::new();
     for (tag, ids) in by_tag {
-        let pattern = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        let pattern = ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         match impact_base(ws, &tag, Some(&pattern), true) {
             Ok(i) => {
                 for id in ids {
-                    let changes = i.api_changes.get(&id.to_string()).cloned().unwrap_or_default();
+                    let changes = i
+                        .api_changes
+                        .get(&id.to_string())
+                        .cloned()
+                        .unwrap_or_default();
                     out.insert(id, Ok((tag.clone(), changes)));
                 }
             }
@@ -800,11 +1279,19 @@ pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> Re
 /// its tag compares the API with that version (what `impact` does against a base) and continues its history -
 /// instead of a first tag bumped as a patch, on a history of its own. A scope that doesn't have them, or can't be
 /// reached, leaves them as they were. Returns the ids imported.
-pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) -> Vec<ComponentId> {
+pub fn import_untagged_releases(
+    ws: &Workspace,
+    remote: &crate::remote::Remote,
+) -> Vec<ComponentId> {
     if !ws.is_manifest_mode() {
         return Vec::new();
     }
-    let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
+    let zero = crate::semver::Semver {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: vec![],
+    };
     // (unreadable: said - the tag that follows reads them again and fails with the reason)
     let bitmap = match ws.bitmap() {
         Ok(b) => b,
@@ -827,21 +1314,41 @@ pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) 
         .entries
         .iter()
         .filter(|e| e.is_new() && !e.is_workspace_root())
-        .filter(|e| crate::workspace::manifest_version::read(&ws.root, e.root_dir()).and_then(|v| crate::semver::Semver::parse(&v)).is_some_and(|v| v != zero))
+        .filter(|e| {
+            crate::workspace::manifest_version::read(&ws.root, e.root_dir())
+                .and_then(|v| crate::semver::Semver::parse(&v))
+                .is_some_and(|v| v != zero)
+        })
         // a release a git tag marks is compared with that tag (first_tag_changes)
-        .filter(|e| crate::workspace::manifest_version::read(&ws.root, e.root_dir()).is_some_and(|v| release_tag(ws, e.root_dir(), &v).is_none()))
+        .filter(|e| {
+            crate::workspace::manifest_version::read(&ws.root, e.root_dir())
+                .is_some_and(|v| release_tag(ws, e.root_dir(), &v).is_none())
+        })
         .map(|e| e.id())
-        .filter(|id| !id.scope.is_empty() && crate::models::ModelComponent::load(&repo, id).ok().flatten().is_none())
+        .filter(|id| {
+            !id.scope.is_empty()
+                && crate::models::ModelComponent::load(&repo, id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+        })
         .collect();
     if wanted.is_empty() {
         return Vec::new();
     }
-    let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+    let opts = crate::import::ImportOptions {
+        objects_only: true,
+        missing: Some(Default::default()),
+        ..Default::default()
+    };
     let ids: Vec<String> = wanted.iter().map(|i| i.to_string()).collect();
     match crate::import::import(ws, remote, &ids, &opts) {
         Ok(imported) => imported.into_iter().map(|i| i.id).collect(),
         Err(e) => {
-            crate::progress::log(&format!("tag: looking up the released versions of {}: {e:#}", ids.join(", ")));
+            crate::progress::log(&format!(
+                "tag: looking up the released versions of {}: {e:#}",
+                ids.join(", ")
+            ));
             eprintln!(" ⚠ couldn't look up the released versions of {} ({e:#}): their tags compare with their manifests' release tags, or are first tags", ids.join(", "));
             Vec::new()
         }
@@ -852,17 +1359,30 @@ pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) 
 /// workspace added: each new package with a manifest version, compared with that release's git tag. Returns
 /// the ones with no release tag to compare with (id, version, why the comparison failed when it did): their first
 /// tag can't be judged by its API.
-pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate::api::ApiChange>>) -> Result<Vec<(String, String, Option<String>)>> {
+pub fn add_first_tags(
+    ws: &Workspace,
+    api: &mut BTreeMap<ComponentId, Vec<crate::api::ApiChange>>,
+) -> Result<Vec<(String, String, Option<String>)>> {
     if !ws.is_manifest_mode() {
         return Ok(Vec::new());
     }
-    let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
+    let zero = crate::semver::Semver {
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre: vec![],
+    };
     let bitmap = ws.bitmap()?;
     let firsts: Vec<(ComponentId, String)> = bitmap
         .entries
         .iter()
         .filter(|e| e.is_new() && !e.is_workspace_root())
-        .filter_map(|e| Some((e.id(), crate::workspace::manifest_version::read(&ws.root, e.root_dir())?)))
+        .filter_map(|e| {
+            Some((
+                e.id(),
+                crate::workspace::manifest_version::read(&ws.root, e.root_dir())?,
+            ))
+        })
         .filter(|(_, v)| crate::semver::Semver::parse(v).is_some_and(|v| v != zero))
         .collect();
     let found = first_tag_changes(ws, &firsts)?;

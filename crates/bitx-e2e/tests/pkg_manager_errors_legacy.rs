@@ -28,7 +28,10 @@ fn after_export() -> Helper {
 }
 
 fn bitmap_version(h: &Helper) -> String {
-    h.bitmap()["comp1"]["version"].as_str().unwrap_or_default().to_string()
+    h.bitmap()["comp1"]["version"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// 'bit checkout' > 'should not throw, instead, should show the error in the output'
@@ -38,7 +41,11 @@ fn checkout_does_not_throw_and_shows_the_install_error() {
     let r = h.run("checkout 0.0.1 comp1");
     assert!(r.ok, "checkout threw:\n{}", r.out);
     assert_eq!(bitmap_version(&h), "0.0.1");
-    assert!(r.out.contains("404"), "the package manager's error isn't shown:\n{}", r.out);
+    assert!(
+        r.out.contains("404"),
+        "the package manager's error isn't shown:\n{}",
+        r.out
+    );
 }
 
 /// 'bit switch' > 'should not throw'
@@ -50,7 +57,11 @@ fn switch_does_not_throw_and_shows_the_install_error() {
     let r = h.run("switch main");
     assert!(r.ok, "switch threw:\n{}", r.out);
     assert_eq!(bitmap_version(&h), "0.0.2");
-    assert!(r.out.contains("404"), "the package manager's error isn't shown:\n{}", r.out);
+    assert!(
+        r.out.contains("404"),
+        "the package manager's error isn't shown:\n{}",
+        r.out
+    );
 }
 
 /// 'bit import' > 'should not throw'
@@ -60,6 +71,14 @@ fn import_does_not_throw_and_shows_the_install_error() {
     let h2 = h.another_workspace("ws2", R);
     let r = h2.run(&format!("import {R}/comp1"));
     assert!(r.ok, "import threw:\n{}", r.out);
-    assert!(h2.bitmap()["comp1"].is_object(), "comp1 isn't imported: {}", h2.bitmap());
-    assert!(r.out.contains("404"), "the package manager's error isn't shown:\n{}", r.out);
+    assert!(
+        h2.bitmap()["comp1"].is_object(),
+        "comp1 isn't imported: {}",
+        h2.bitmap()
+    );
+    assert!(
+        r.out.contains("404"),
+        "the package manager's error isn't shown:\n{}",
+        r.out
+    );
 }

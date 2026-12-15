@@ -8,8 +8,8 @@
 //! in the builder's aspectsData - so export ships the files and a scope serves the tarball as the package
 //! (`install::scope_registry`).
 
-use std::path::{Path, PathBuf};
 use crate::program::BIT;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
@@ -22,14 +22,19 @@ use crate::workspace::Workspace;
 
 /// The builder artifact holding a Version's package tarball: (task aspect, task name, artifact name), its file
 /// `package-tar/<scope>-<name>-<version>.tgz` (legacy's PackComponents task)
-pub const PACK_ARTIFACT: (&str, &str, &str) = ("teambit.pkg/pkg", "PackComponents", "package tar file");
+pub const PACK_ARTIFACT: (&str, &str, &str) =
+    ("teambit.pkg/pkg", "PackComponents", "package tar file");
 const BUILDER: &str = "teambit.pipelines/builder";
 const DR: &str = "teambit.dependencies/dependency-resolver";
 /// npm's fixed mtime for tarball entries (1985-10-26T08:15:00Z): the same files pack to the same bytes
 const TAR_MTIME: u64 = 499_162_500;
 const TYPES_SCRIPT: &str = include_str!("local_build_types.js");
 
-const COMPILER: (&str, &str, &str) = ("teambit.compilation/compiler", "TSCompiler", "compile components for artifact dist");
+const COMPILER: (&str, &str, &str) = (
+    "teambit.compilation/compiler",
+    "TSCompiler",
+    "compile components for artifact dist",
+);
 pub(crate) const PACK_DESCRIPTION: &str = "Packing components into a .tgz file";
 const TESTER: &str = "teambit.defender/tester";
 const PKG: &str = "teambit.pkg/pkg";
@@ -93,7 +98,15 @@ impl TaskRun {
     /// legacy's progress prefix: `[Pkg: PackComponents]` (the aspect's name, capitalized)
     pub fn label(&self) -> String {
         let name = self.aspect.rsplit('/').next().unwrap_or(&self.aspect);
-        let pretty: Vec<String> = name.split('-').map(|t| t.chars().next().map(|c| c.to_uppercase().chain(t.chars().skip(1)).collect()).unwrap_or_default()).collect();
+        let pretty: Vec<String> = name
+            .split('-')
+            .map(|t| {
+                t.chars()
+                    .next()
+                    .map(|c| c.to_uppercase().chain(t.chars().skip(1)).collect())
+                    .unwrap_or_default()
+            })
+            .collect();
         format!("[{}: {}]", pretty.join(" "), self.name)
     }
 
@@ -130,12 +143,30 @@ impl BuildReport {
             if failed.is_empty() {
                 continue;
             }
-            let env = t.env.as_deref().map(|e| format!(" of env \"{e}\"")).unwrap_or_default();
-            let errors: Vec<String> = failed.iter().map(|(id, errs)| format!("component: {id}\n{}", errs.join("\n"))).collect();
+            let env = t
+                .env
+                .as_deref()
+                .map(|e| format!(" of env \"{e}\""))
+                .unwrap_or_default();
+            let errors: Vec<String> = failed
+                .iter()
+                .map(|(id, errs)| format!("component: {id}\n{}", errs.join("\n")))
+                .collect();
             let n: usize = failed.iter().map(|(_, e)| e.len()).sum();
-            out.push(format!("Failed task {}: \"{}\"{env}\n{}\n\nFound {n} errors in {} components", out.len() + 1, t.id(), errors.join("\n\n"), failed.len()));
+            out.push(format!(
+                "Failed task {}: \"{}\"{env}\n{}\n\nFound {n} errors in {} components",
+                out.len() + 1,
+                t.id(),
+                errors.join("\n\n"),
+                failed.len()
+            ));
         }
-        (!out.is_empty()).then(|| format!("The following errors were found while running the build pipeline\n{}", out.join("\n\n")))
+        (!out.is_empty()).then(|| {
+            format!(
+                "The following errors were found while running the build pipeline\n{}",
+                out.join("\n\n")
+            )
+        })
     }
 }
 
@@ -146,7 +177,11 @@ pub fn condense_for_terminal(msg: &str) -> String {
     let mut folded = 0;
     let flush = |out: &mut Vec<String>, folded: &mut usize| {
         if *folded > 0 {
-            out.push(format!("      … {} frame{} in node_modules", folded, if *folded == 1 { "" } else { "s" }));
+            out.push(format!(
+                "      … {} frame{} in node_modules",
+                folded,
+                if *folded == 1 { "" } else { "s" }
+            ));
             *folded = 0;
         }
     };
@@ -170,12 +205,17 @@ pub fn condense_for_terminal(msg: &str) -> String {
 /// but for the spec line) shown once: the others as one line each under it.
 fn dedupe_test_failures(lines: &[String]) -> Vec<String> {
     let is_header = |l: &str| l.trim_start().starts_with("● ") && l.starts_with(' ');
-    let is_end = |l: &str| l.starts_with("component: ") || l.starts_with("Found ") || l.starts_with("Failed task ");
+    let is_end = |l: &str| {
+        l.starts_with("component: ") || l.starts_with("Found ") || l.starts_with("Failed task ")
+    };
     // the block's text without its header and the lines that differ per test (the spec frame, blank lines)
     let key = |body: &[String]| -> String {
         body.iter()
             .filter(|l| !l.trim().is_empty())
-            .filter(|l| !(l.trim_start().starts_with("at ") && (l.contains(".spec.") || l.contains(".test."))))
+            .filter(|l| {
+                !(l.trim_start().starts_with("at ")
+                    && (l.contains(".spec.") || l.contains(".test.")))
+            })
             .cloned()
             .collect::<Vec<_>>()
             .join("\n")
@@ -227,27 +267,56 @@ pub(crate) fn now() -> u64 {
 
 /// Builds the new versions (component, Version hash) of the workspace's components and stores their artifacts:
 /// legacy's pipeline (`opts.pipeline`), else bitx's compile (with the `.d.ts` declarations) and pack.
-pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOptions) -> Result<BuildReport> {
+pub fn build(
+    ws: &Workspace,
+    versions: &[(ComponentId, String)],
+    opts: &BuildOptions,
+) -> Result<BuildReport> {
     let t0 = Instant::now();
     let mut report = BuildReport::default();
     // a removal's version builds nothing (its buildStatus says skipped)
     let repo = Repository::open(&ws.scope_path)?;
-    let versions: Vec<(ComponentId, String)> =
-        versions.iter().filter(|(_, h)| Version::load(&repo, h).ok().flatten().is_some_and(|v| v.value["buildStatus"] != "skipped")).cloned().collect();
+    let versions: Vec<(ComponentId, String)> = versions
+        .iter()
+        .filter(|(_, h)| {
+            Version::load(&repo, h)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.value["buildStatus"] != "skipped")
+        })
+        .cloned()
+        .collect();
     if versions.is_empty() {
         return Ok(report);
     }
     // crates, Python projects, Java modules: built by their own toolchains (`build_core`), never through a JavaScript
     // env's pipeline - the rest as before
     let bitmap = ws.bitmap()?;
-    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let dir_of = |id: &ComponentId| {
+        bitmap
+            .entries
+            .iter()
+            .find(|e| e.id() == *id)
+            .map(|e| e.root_dir().to_string())
+    };
     let (core, versions): (Vec<(ComponentId, String)>, Vec<(ComponentId, String)>) =
-        versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+        versions.into_iter().partition(|(id, _)| {
+            dir_of(id)
+                .is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some())
+        });
     if !core.is_empty() {
-        let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        let items: Vec<(ComponentId, String, String)> = core
+            .iter()
+            .filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?)))
+            .collect();
         // (a pipeline skipping tests: every task but the tests)
         let only: Vec<String> = match &opts.pipeline {
-            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            Some(p) if p.skip_tests => [
+                "install", "fetch", "compile", "build", "wheel", "jar", "crate",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
             _ => Vec::new(),
         };
         let mut core_report = build_core(ws, &items, &only)?;
@@ -275,25 +344,39 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     };
     // 1. compile (JS): the workspace's compile, into each package's node_modules dist; then the declarations, for the
     // components their envs compile with TypeScript
-    crate::progress::phase(format!("building {} component{} (compile)", ids.len(), if ids.len() == 1 { "" } else { "s" }), 0);
+    crate::progress::phase(
+        format!(
+            "building {} component{} (compile)",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" }
+        ),
+        0,
+    );
     let start = now();
     let mut compile_errors: Vec<(ComponentId, String)> = Vec::new();
     if opts.env_compiler {
         compile_errors = env_compile(ws, &ids)?;
     } else {
-    let compiled = crate::compile::compile(ws, &ids, false)?;
-    for (id, why) in compiled.errors.iter().chain(&compiled.unsupported) {
-        compile_errors.push((id.clone(), format!("compile: {why}")));
-    }
-    crate::progress::phase("building (declarations)", 0);
-    let targets = crate::compile::typescript_targets(ws, &ids)?;
-    let targets: Vec<_> = targets.into_iter().filter(|(id, ..)| !compile_errors.iter().any(|(f, _)| f == id)).collect();
-    if !targets.is_empty() {
-        match declarations(ws, &targets) {
-            Ok(errors) => compile_errors.extend(errors),
-            Err(e) => compile_errors.extend(targets.iter().map(|(id, ..)| (id.clone(), format!("declarations: {e:#}")))),
+        let compiled = crate::compile::compile(ws, &ids, false)?;
+        for (id, why) in compiled.errors.iter().chain(&compiled.unsupported) {
+            compile_errors.push((id.clone(), format!("compile: {why}")));
         }
-    }
+        crate::progress::phase("building (declarations)", 0);
+        let targets = crate::compile::typescript_targets(ws, &ids)?;
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|(id, ..)| !compile_errors.iter().any(|(f, _)| f == id))
+            .collect();
+        if !targets.is_empty() {
+            match declarations(ws, &targets) {
+                Ok(errors) => compile_errors.extend(errors),
+                Err(e) => compile_errors.extend(
+                    targets
+                        .iter()
+                        .map(|(id, ..)| (id.clone(), format!("declarations: {e:#}"))),
+                ),
+            }
+        }
     }
     for (id, why) in &compile_errors {
         fail(&mut report, id, why.clone());
@@ -306,7 +389,19 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         env: None,
         start,
         end: now(),
-        components: versions.iter().map(|(id, _)| (id.clone(), compile_errors.iter().filter(|(f, _)| f == id).map(|(_, e)| e.clone()).collect())).collect(),
+        components: versions
+            .iter()
+            .map(|(id, _)| {
+                (
+                    id.clone(),
+                    compile_errors
+                        .iter()
+                        .filter(|(f, _)| f == id)
+                        .map(|(_, e)| e.clone())
+                        .collect(),
+                )
+            })
+            .collect(),
         skipped: None,
         native: true,
     });
@@ -315,13 +410,25 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     if opts.env_compiler {
         let linted: Vec<(ComponentId, String)> = versions
             .iter()
-            .filter_map(|(id, _)| opts.env_tasks.get(id).and_then(|t| t.iter().find(|t| t.starts_with("teambit.defender/linter:"))).map(|t| (id.clone(), t.clone())))
+            .filter_map(|(id, _)| {
+                opts.env_tasks
+                    .get(id)
+                    .and_then(|t| t.iter().find(|t| t.starts_with("teambit.defender/linter:")))
+                    .map(|t| (id.clone(), t.clone()))
+            })
             .collect();
         if !linted.is_empty() {
             crate::progress::phase("building (lint)", 0);
             let start = now();
             let ids: Vec<ComponentId> = linted.iter().map(|(id, _)| id.clone()).collect();
-            let r = crate::defender::run(ws, &crate::defender::Tool::Lint { fix: false, fix_types: None }, &ids)?;
+            let r = crate::defender::run(
+                ws,
+                &crate::defender::Tool::Lint {
+                    fix: false,
+                    fix_types: None,
+                },
+                &ids,
+            )?;
             // one task per linter task name (an env's EslintLint, OxlintLint)
             let mut names: Vec<String> = linted.iter().map(|(_, t)| t.clone()).collect();
             names.sort();
@@ -329,9 +436,16 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             for task in names {
                 let mut components = Vec::new();
                 for (id, _) in linted.iter().filter(|(_, t)| *t == task) {
-                    let errors: Vec<String> = if let Some(res) = r.results.iter().find(|c| c.id == id.to_string()) {
-                        if res.errors > 0 { vec![res.output.trim_end().to_string()] } else { Vec::new() }
-                    } else if let Some((_, _, why)) = r.unsupported.iter().find(|(c, _, _)| c == id) {
+                    let errors: Vec<String> = if let Some(res) =
+                        r.results.iter().find(|c| c.id == id.to_string())
+                    {
+                        if res.errors > 0 {
+                            vec![res.output.trim_end().to_string()]
+                        } else {
+                            Vec::new()
+                        }
+                    } else if let Some((_, _, why)) = r.unsupported.iter().find(|(c, _, _)| c == id)
+                    {
                         vec![format!("the env's linter can't run here: {why}")]
                     } else {
                         Vec::new()
@@ -341,8 +455,20 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     }
                     components.push((id.clone(), errors));
                 }
-                let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/linter", "EslintLint"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "linting components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                let (aspect, name) = task
+                    .split_once(':')
+                    .unwrap_or(("teambit.defender/linter", "EslintLint"));
+                report.tasks.push(TaskRun {
+                    aspect: aspect.into(),
+                    name: name.into(),
+                    description: "linting components".into(),
+                    env: None,
+                    start,
+                    end: now(),
+                    components,
+                    skipped: None,
+                    native: true,
+                });
             }
         }
     }
@@ -352,51 +478,89 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     if opts.env_compiler {
         let tested: Vec<(ComponentId, String)> = versions
             .iter()
-            .filter_map(|(id, _)| opts.env_tasks.get(id).and_then(|t| t.iter().find(|t| t.starts_with("teambit.defender/tester:"))).map(|t| (id.clone(), t.clone())))
+            .filter_map(|(id, _)| {
+                opts.env_tasks
+                    .get(id)
+                    .and_then(|t| t.iter().find(|t| t.starts_with("teambit.defender/tester:")))
+                    .map(|t| (id.clone(), t.clone()))
+            })
             .collect();
         if !tested.is_empty() {
             crate::progress::phase("building (test)", 0);
             let start = now();
             let ids: Vec<String> = tested.iter().map(|(id, _)| id.to_string()).collect();
             let groups = crate::test_runner::plan(ws, &ids, true)?;
-            let mut errors: std::collections::HashMap<ComponentId, Vec<String>> = std::collections::HashMap::new();
+            let mut errors: std::collections::HashMap<ComponentId, Vec<String>> =
+                std::collections::HashMap::new();
             for g in &groups {
                 if let crate::test_runner::Runner::Unsupported(why) = &g.runner {
                     for c in &g.components {
-                        errors.entry(c.id.clone()).or_default().push(g.cant_run(why));
+                        errors
+                            .entry(c.id.clone())
+                            .or_default()
+                            .push(g.cant_run(why));
                     }
                     continue;
                 }
-                let results_file = std::env::temp_dir().join(format!("bitx-sign-tests-{}.json", uuid::Uuid::new_v4().simple()));
+                let results_file = std::env::temp_dir().join(format!(
+                    "bitx-sign-tests-{}.json",
+                    uuid::Uuid::new_v4().simple()
+                ));
                 // Jest as legacy's TesterTask runs it in a build: on the compiled spec files, in the component as its
                 // capsule holds it (`.bitx-capsules/<scope_name>@<version>`, outside node_modules so the env's
                 // transforms apply) - an ESM spec importing `./x.composition.js` finds it there
-                let capsuled = matches!(g.runner, crate::test_runner::Runner::Jest { .. }).then(|| jest_in_capsules(ws, &repo, &versions, g)).transpose()?;
+                let capsuled = matches!(g.runner, crate::test_runner::Runner::Jest { .. })
+                    .then(|| jest_in_capsules(ws, &repo, &versions, g))
+                    .transpose()?;
                 let g = capsuled.as_ref().map(|(g, _)| g).unwrap_or(g);
                 // (the tester's output kept: shown with a failure, not streamed into the build's view)
-                let (passed, output) = crate::test_runner::run_captured(ws, g, Some(&results_file)).unwrap_or((false, String::new()));
-                let files: Vec<crate::test_runner::FileResult> = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                let (passed, output) = crate::test_runner::run_captured(ws, g, Some(&results_file))
+                    .unwrap_or((false, String::new()));
+                let files: Vec<crate::test_runner::FileResult> = std::fs::read(&results_file)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
                 let _ = std::fs::remove_file(&results_file);
                 for c in &g.components {
                     let root = ws.root.join(&c.root_dir);
-                    let mine: Vec<&crate::test_runner::FileResult> = files.iter().filter(|f| Path::new(&f.path).starts_with(&root)).collect();
+                    let mine: Vec<&crate::test_runner::FileResult> = files
+                        .iter()
+                        .filter(|f| Path::new(&f.path).starts_with(&root))
+                        .collect();
                     let mut errs: Vec<String> = Vec::new();
                     let sources = capsuled.as_ref().and_then(|(_, m)| m.get(&c.id));
                     for f in &mine {
-                        let rel = Path::new(&f.path).strip_prefix(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| f.path.clone());
+                        let rel = Path::new(&f.path)
+                            .strip_prefix(&root)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|_| f.path.clone());
                         // (a compiled spec reported as its source file)
                         let rel = sources.and_then(|m| m.get(&rel)).cloned().unwrap_or(rel);
                         if let Some(e) = &f.error {
                             errs.push(format!("{rel}: {}", e.lines().next().unwrap_or(e)));
                         }
                         for t in f.tests.iter().filter(|t| t.status == "failed") {
-                            errs.push(format!("{rel}: {} - {}", t.name, t.failure.as_deref().and_then(|x| x.lines().next()).unwrap_or("failed")));
+                            errs.push(format!(
+                                "{rel}: {} - {}",
+                                t.name,
+                                t.failure
+                                    .as_deref()
+                                    .and_then(|x| x.lines().next())
+                                    .unwrap_or("failed")
+                            ));
                         }
                     }
                     // a runner without per-file results: its exit code speaks for the whole group, its output says why
                     if errs.is_empty() && !passed && mine.is_empty() {
                         errs.push(format!("{}: tests failed", g.label));
-                        let tail: Vec<&str> = output.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+                        let tail: Vec<&str> = output
+                            .lines()
+                            .rev()
+                            .take(30)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
                         errs.extend(tail.into_iter().map(String::from));
                     }
                     if !errs.is_empty() {
@@ -416,44 +580,91 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     }
                     components.push((id.clone(), errs));
                 }
-                let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/tester", "JestTest"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "testing components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                let (aspect, name) = task
+                    .split_once(':')
+                    .unwrap_or(("teambit.defender/tester", "JestTest"));
+                report.tasks.push(TaskRun {
+                    aspect: aspect.into(),
+                    name: name.into(),
+                    description: "testing components".into(),
+                    env: None,
+                    start,
+                    end: now(),
+                    components,
+                    skipped: None,
+                    native: true,
+                });
             }
         }
     }
     // 1b. the schema (env-compiler builds: what legacy's ExtractSchema records), bitx's native extractor on each
     // component's own files - a schema that can't be extracted is a warning, as legacy's task reports it
-    let mut schemas: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
+    let mut schemas: std::collections::HashMap<ComponentId, Vec<u8>> =
+        std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (schema)", 0);
         let start = now();
         let repo_ref = &repo;
         let bitmap = ws.bitmap()?;
         let mut results = Vec::new();
-        let mut formatters: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        let mut formatters: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
         for (id, hash) in &versions {
             let warning = (|| -> Result<Vec<u8>> {
-                let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
-                let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't checked out"))?;
+                let v = Version::load(repo_ref, hash)?
+                    .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+                let entry = bitmap
+                    .entries
+                    .iter()
+                    .find(|e| e.id() == *id)
+                    .ok_or_else(|| anyhow!("{id} isn't checked out"))?;
                 let main = v.main_file().unwrap_or("index.ts").to_string();
                 let model = crate::models::ModelComponent::load(repo_ref, id)?;
-                let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.clone());
+                let version = model
+                    .as_ref()
+                    .and_then(|m| m.tag_of(hash))
+                    .unwrap_or_else(|| hash.clone());
                 // legacy's extractor, in the component as its capsule holds it (`.bitx-capsules/<scope_name>@<version>`:
                 // its files and dist - the paths the schema records are then legacy's but for the machine's prefix)
-                let linked = ws.root.join("node_modules").join(crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(id)));
-                let dir = ws.root.join(".bitx-capsules").join(format!("{}@{hash}", id.to_string().replace(['/', '\\'], "_")));
+                let linked = ws.root.join("node_modules").join(
+                    crate::install::recorded_package_name(&v)
+                        .unwrap_or_else(|| crate::deps::detect::component_package_name(id)),
+                );
+                let dir = ws.root.join(".bitx-capsules").join(format!(
+                    "{}@{hash}",
+                    id.to_string().replace(['/', '\\'], "_")
+                ));
                 let _ = std::fs::remove_dir_all(&dir);
                 crate::preview_build::copy_deref(&linked, &dir)?;
                 // the component's own files in the Version's order (legacy's component.filesystem.files: the extractor
                 // indexes identifiers file by file, so the order shows in the schema) - read before the capsule's
                 // tsconfig and types are written beside them
                 let on_disk = component_sources(ws, entry.root_dir())?;
-                let mut files: Vec<String> = v.files().into_iter().map(|f| f.relative_path).filter(|f| on_disk.contains(f)).collect();
-                files.extend(on_disk.into_iter().filter(|f| !files.contains(f)).collect::<Vec<_>>());
+                let mut files: Vec<String> = v
+                    .files()
+                    .into_iter()
+                    .map(|f| f.relative_path)
+                    .filter(|f| on_disk.contains(f))
+                    .collect();
+                files.extend(
+                    on_disk
+                        .into_iter()
+                        .filter(|f| !files.contains(f))
+                        .collect::<Vec<_>>(),
+                );
                 capsule_tsconfig(ws, id, &dir)?;
                 let deps = schema_deps(&v);
                 let formatter = snippet_formatter(ws, &v, &mut formatters);
-                Ok(crate::ui::artifacts::extract_component_schema(&ws.root, &dir, &main, &files, &json!({ "scope": id.scope, "name": id.name, "version": version }), &deps, &formatter)?.into_bytes())
+                Ok(crate::ui::artifacts::extract_component_schema(
+                    &ws.root,
+                    &dir,
+                    &main,
+                    &files,
+                    &json!({ "scope": id.scope, "name": id.name, "version": version }),
+                    &deps,
+                    &formatter,
+                )?
+                .into_bytes())
             })();
             match warning {
                 Ok(bytes) => {
@@ -468,10 +679,21 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             }
         }
         let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+        report.tasks.push(TaskRun {
+            aspect: aspect.into(),
+            name: name.into(),
+            description: "extract api schema for a set of components".into(),
+            env: None,
+            start,
+            end: now(),
+            components: results,
+            skipped: None,
+            native: true,
+        });
     }
     // 1c. the preview (env-compiler builds: legacy's GeneratePreview), the env's own bundler from its package
-    let mut previews: std::collections::HashMap<ComponentId, Vec<(String, Vec<u8>)>> = std::collections::HashMap::new();
+    let mut previews: std::collections::HashMap<ComponentId, Vec<(String, Vec<u8>)>> =
+        std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (preview)", 0);
         let start = now();
@@ -491,27 +713,70 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             }
         }
         // (only the components it built or failed: an env whose preview isn't native has no result)
-        let results: Vec<(ComponentId, Vec<String>)> = results.into_iter().filter(|(id, _)| built.contains_key(id)).collect();
+        let results: Vec<(ComponentId, Vec<String>)> = results
+            .into_iter()
+            .filter(|(id, _)| built.contains_key(id))
+            .collect();
         if !results.is_empty() {
-            report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+            report.tasks.push(TaskRun {
+                aspect: "teambit.preview/preview".into(),
+                name: "GeneratePreview".into(),
+                description: "Bundling components for preview".into(),
+                env: None,
+                start,
+                end: now(),
+                components: results,
+                skipped: None,
+                native: true,
+            });
         }
     }
     // 2. pack and store
     crate::progress::phase("building (pack)", 0);
     let (aspect, task, _) = PACK_ARTIFACT;
-    let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true };
+    let mut pack = TaskRun {
+        aspect: aspect.into(),
+        name: task.into(),
+        description: PACK_DESCRIPTION.into(),
+        env: None,
+        start: now(),
+        end: 0,
+        components: Vec::new(),
+        skipped: None,
+        native: true,
+    };
     for (id, hash) in &versions {
         if report.failed.iter().any(|(f, _)| f == id) {
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
             // with its errors and the artifacts of the tasks that ran - no package
             if opts.env_compiler {
-                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), true, false) {
+                if let Err(e) = pack_and_store(
+                    ws,
+                    &repo,
+                    id,
+                    hash,
+                    &report.tasks,
+                    schemas.get(id).map(Vec::as_slice),
+                    previews.get(id).map(Vec::as_slice),
+                    true,
+                    false,
+                ) {
                     crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
                 }
             }
             continue;
         }
-        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), opts.env_compiler, true) {
+        match pack_and_store(
+            ws,
+            &repo,
+            id,
+            hash,
+            &report.tasks,
+            schemas.get(id).map(Vec::as_slice),
+            previews.get(id).map(Vec::as_slice),
+            opts.env_compiler,
+            true,
+        ) {
             Ok(pkg) => {
                 report.built.push((id.clone(), pkg));
                 pack.components.push((id.clone(), Vec::new()));
@@ -531,13 +796,25 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
 /// Legacy's whole pipeline on the new versions (`build_pipeline`): their capsules from the versions' own files, the
 /// pipelines run, then each version that built gets its builder data. A failed task fails its components (`--loose`
 /// leaves the tester's and linter's out); a build pipeline that failed stops the snap/tag pipeline, so nothing built.
-fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions) -> Result<BuildReport> {
+fn full_pipeline(
+    ws: &Workspace,
+    repo: &Repository,
+    versions: &[(ComponentId, String)],
+    opts: &crate::build_pipeline::PipelineOptions,
+) -> Result<BuildReport> {
     let mut report = BuildReport::default();
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
     let capsules = version_capsules(ws, repo, versions, &root)?;
     crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
-    crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
+    crate::progress::phase(
+        format!(
+            "running the build pipeline on {} component{}",
+            capsules.len(),
+            if capsules.len() == 1 { "" } else { "s" }
+        ),
+        0,
+    );
     let run = crate::build_pipeline::run(ws, &capsules, &root, opts)?;
     report.tasks = run.tasks;
     for t in &report.tasks {
@@ -552,10 +829,17 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     }
     // legacy's tag fails as a whole: the snap/tag pipeline (the package) runs only after a build pipeline that passed
     if let Some(deploy) = opts.deploy.filter(|_| !run.deployed) {
-        let pipeline = if deploy == crate::build_pipeline::Deploy::Snap { "snap" } else { "tag" };
+        let pipeline = if deploy == crate::build_pipeline::Deploy::Snap {
+            "snap"
+        } else {
+            "tag"
+        };
         for (id, _) in versions {
             if !report.failed.iter().any(|(f, _)| f == id) {
-                report.failed.push((id.clone(), format!("the {pipeline} pipeline didn't run: the build pipeline failed")));
+                report.failed.push((
+                    id.clone(),
+                    format!("the {pipeline} pipeline didn't run: the build pipeline failed"),
+                ));
             }
         }
     }
@@ -564,12 +848,17 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
             continue;
         }
         let Some(b) = run.components.get(id) else {
-            report.failed.push((id.clone(), "the build pipeline reported nothing for it".into()));
+            report.failed.push((
+                id.clone(),
+                "the build pipeline reported nothing for it".into(),
+            ));
             continue;
         };
         match store_pipeline_build(repo, id, hash, b) {
             Ok(pkg) => report.built.push((id.clone(), pkg)),
-            Err(e) => report.failed.push((id.clone(), format!("storing its build: {e:#}"))),
+            Err(e) => report
+                .failed
+                .push((id.clone(), format!("storing its build: {e:#}"))),
         }
     }
     Ok(report)
@@ -577,29 +866,52 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
 
 /// The capsules of new versions: each version's files (from the scope, as legacy's isolator writes a component at
 /// a version) and the package.json it publishes.
-fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], root: &Path) -> Result<Vec<crate::build_pipeline::Capsule>> {
+fn version_capsules(
+    ws: &Workspace,
+    repo: &Repository,
+    versions: &[(ComponentId, String)],
+    root: &Path,
+) -> Result<Vec<crate::build_pipeline::Capsule>> {
     let ids: Vec<ComponentId> = versions.iter().map(|(id, _)| id.clone()).collect();
     let names = crate::build_pipeline::capsule_dir_names(&ids);
     let mut capsules = Vec::new();
     for (id, hash) in versions {
-        let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+        let v = Version::load(repo, hash)?
+            .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
         let model = crate::models::ModelComponent::load(repo, id)?;
-        let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
-        let name = crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(id));
+        let version = model
+            .as_ref()
+            .and_then(|m| m.tag_of(hash))
+            .unwrap_or_else(|| format!("0.0.0-{hash}"));
+        let name = crate::install::recorded_package_name(&v)
+            .unwrap_or_else(|| crate::deps::detect::component_package_name(id));
         let dir = root.join(&names[id]);
         std::fs::create_dir_all(&dir)?;
         for f in v.files() {
             if f.relative_path == "package.json" {
                 continue;
             }
-            let obj = repo.load(&f.hash)?.ok_or_else(|| anyhow!("file {} ({}) isn't in the local scope", f.relative_path, f.hash))?;
+            let obj = repo.load(&f.hash)?.ok_or_else(|| {
+                anyhow!(
+                    "file {} ({}) isn't in the local scope",
+                    f.relative_path,
+                    f.hash
+                )
+            })?;
             let p = dir.join(&f.relative_path);
             std::fs::create_dir_all(p.parent().unwrap_or(&dir))?;
             std::fs::write(&p, obj.body)?;
         }
         let pj = package_json(id, &name, &version, &v, &ws.root)?;
-        std::fs::write(dir.join("package.json"), format!("{}\n", crate::json::stringify_indent(&pj, 2)?))?;
-        capsules.push(crate::build_pipeline::Capsule { id: id.clone(), dir, package: name });
+        std::fs::write(
+            dir.join("package.json"),
+            format!("{}\n", crate::json::stringify_indent(&pj, 2)?),
+        )?;
+        capsules.push(crate::build_pipeline::Capsule {
+            id: id.clone(),
+            dir,
+            package: name,
+        });
     }
     Ok(capsules)
 }
@@ -607,13 +919,20 @@ fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId,
 /// Stores what the pipeline recorded for a version as legacy's tag does: the artifacts' files as objects, and the
 /// builder data replaced by the build's (pipeline report, artifacts, aspectsData - the pkg task's `pkgJson` among
 /// them - Bit's version); built. Returns the package's `name@version`.
-fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &crate::build_pipeline::ComponentBuild) -> Result<String> {
-    let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+fn store_pipeline_build(
+    repo: &Repository,
+    id: &ComponentId,
+    hash: &str,
+    b: &crate::build_pipeline::ComponentBuild,
+) -> Result<String> {
+    let mut v = Version::load(repo, hash)?
+        .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let mut artifacts = Vec::new();
     for a in &b.artifacts {
         let mut files = Vec::new();
         for rel in &a.files {
-            let bytes = std::fs::read(a.root.join(rel)).with_context(|| format!("reading the artifact file {rel}"))?;
+            let bytes = std::fs::read(a.root.join(rel))
+                .with_context(|| format!("reading the artifact file {rel}"))?;
             let obj = RawObject::source(bytes);
             files.push(json!({ "relativePath": rel, "file": obj.hash }));
             repo.write(&obj)?;
@@ -622,11 +941,17 @@ fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &cra
         object["files"] = Value::Array(files);
         artifacts.push(object);
     }
-    let mut data = json!({ "pipeline": b.pipeline, "artifacts": artifacts, "aspectsData": b.aspects_data });
+    let mut data =
+        json!({ "pipeline": b.pipeline, "artifacts": artifacts, "aspectsData": b.aspects_data });
     if let Some(bv) = &b.bit_version {
         data["bitVersion"] = json!(bv);
     }
-    let pkg_json = b.aspects_data.iter().find(|d| d["aspectId"] == PKG).map(|d| d["data"]["pkgJson"].clone()).filter(Value::is_object);
+    let pkg_json = b
+        .aspects_data
+        .iter()
+        .find(|d| d["aspectId"] == PKG)
+        .map(|d| d["data"]["pkgJson"].clone())
+        .filter(Value::is_object);
     if !v.value["extensions"].is_array() {
         v.value["extensions"] = json!([]);
     }
@@ -636,13 +961,26 @@ fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &cra
     if !exts.iter().any(|e| ext_id(e).as_deref() == Some(BUILDER)) {
         exts.push(json!({ "name": BUILDER, "config": {}, "data": {} }));
     }
-    for e in exts.iter_mut().filter(|e| ext_id(e).as_deref() == Some(BUILDER)) {
+    for e in exts
+        .iter_mut()
+        .filter(|e| ext_id(e).as_deref() == Some(BUILDER))
+    {
         e["data"] = data.clone();
     }
     v.value["buildStatus"] = json!("succeed");
-    repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
-    let name = pkg_json.as_ref().and_then(|p| p["name"].as_str().map(String::from)).or_else(|| crate::install::recorded_package_name(&v)).unwrap_or_else(|| crate::deps::detect::component_package_name(id));
-    let version = pkg_json.as_ref().and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_else(|| format!("0.0.0-{hash}"));
+    repo.write_compressed(
+        hash,
+        &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?,
+    )?;
+    let name = pkg_json
+        .as_ref()
+        .and_then(|p| p["name"].as_str().map(String::from))
+        .or_else(|| crate::install::recorded_package_name(&v))
+        .unwrap_or_else(|| crate::deps::detect::component_package_name(id));
+    let version = pkg_json
+        .as_ref()
+        .and_then(|p| p["version"].as_str().map(String::from))
+        .unwrap_or_else(|| format!("0.0.0-{hash}"));
     Ok(format!("{name}@{version}"))
 }
 
@@ -650,17 +988,27 @@ fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &cra
 /// `typescript` with its options - JS, declarations and maps as the env asks, type errors failing the component, as
 /// legacy's TypescriptCompiler. Another compiler fails its components: never bitx's native compile in its place.
 fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, String)>> {
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to compile with the env's TypeScript (none found on PATH)"))?;
+    let node = crate::env_host::node_binary().ok_or_else(|| {
+        anyhow!("Node.js is needed to compile with the env's TypeScript (none found on PATH)")
+    })?;
     let nm = ws.root.join("node_modules");
     let mut failed = Vec::new();
     // one run per env (its TypeScript version)
-    let mut by_env: std::collections::BTreeMap<(Option<PathBuf>, Option<(PathBuf, bool)>), Vec<Value>> = std::collections::BTreeMap::new();
+    let mut by_env: std::collections::BTreeMap<
+        (Option<PathBuf>, Option<(PathBuf, bool)>),
+        Vec<Value>,
+    > = std::collections::BTreeMap::new();
     for c in crate::compile::env_compilers(ws, ids)? {
         if let Some(label) = &c.other {
-            failed.push((c.id.clone(), format!("compile: its env's compiler ({label}) isn't run by this build yet")));
+            failed.push((
+                c.id.clone(),
+                format!("compile: its env's compiler ({label}) isn't run by this build yet"),
+            ));
             continue;
         }
-        let Some(options) = &c.typescript else { continue };
+        let Some(options) = &c.typescript else {
+            continue;
+        };
         if !crate::compile::is_component_link_dir(&nm, &c.package) {
             failed.push((c.id.clone(), format!("compile: node_modules/{} isn't this component's linked package ({BIT} link {})", c.package, c.id)));
             continue;
@@ -675,20 +1023,29 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
             .flatten()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().ends_with(".d.ts") && !sources.iter().any(|s| src.join(s) == *p))
+            .filter(|p| {
+                p.to_string_lossy().ends_with(".d.ts") && !sources.iter().any(|s| src.join(s) == *p)
+            })
             .map(|p| p.to_string_lossy().to_string())
             .collect();
         // what the compiler doesn't compile goes to dist as it is (legacy's TypescriptCompiler: shouldCopyNonSupportedFiles,
         // isFileSupported - .ts/.tsx but not .d.ts, .js/.jsx only when it compiles JS)
         let dist = nm.join(&c.package).join("dist");
-        for rel in sources.iter().filter(|f| !ts_compiles(f, options) && !f.split('/').any(|p| p == "node_modules")) {
+        for rel in sources
+            .iter()
+            .filter(|f| !ts_compiles(f, options) && !f.split('/').any(|p| p == "node_modules"))
+        {
             let to = dist.join(rel);
             if let Some(dir) = to.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             std::fs::copy(src.join(rel), &to).with_context(|| format!("copying {rel} to dist"))?;
         }
-        let mut files: Vec<String> = sources.into_iter().filter(|f| is_ts_input(f, options)).map(|f| src.join(f).to_string_lossy().to_string()).collect();
+        let mut files: Vec<String> = sources
+            .into_iter()
+            .filter(|f| is_ts_input(f, options))
+            .map(|f| src.join(f).to_string_lossy().to_string())
+            .collect();
         if files.is_empty() {
             continue;
         }
@@ -702,13 +1059,23 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
         // then the one Bit's TypeScript aspect ships
         // Bit's core react/node envs (their env dir is @teambit/react) hand the compiler the TypeScript @teambit/react
         // requires: 5.9 where the compiler package's own resolves 6.0, which rejects their moduleResolution
-        let env_typescript = env_dir.as_ref().is_some_and(|d| package_name_of(d).as_deref() == Some("@teambit/react"));
+        let env_typescript = env_dir
+            .as_ref()
+            .is_some_and(|d| package_name_of(d).as_deref() == Some("@teambit/react"));
         let mut dirs: Vec<PathBuf> = env_dir.into_iter().collect();
         dirs.push(ws.root.clone());
-        dirs.extend(crate::ui::runtime::installed_bit_core().and_then(|nm| nm.parent().map(Path::to_path_buf)));
+        dirs.extend(
+            crate::ui::runtime::installed_bit_core()
+                .and_then(|nm| nm.parent().map(Path::to_path_buf)),
+        );
         // (the TypeScript the env's compiler takes, as compile picks it: the env's own, else the compiler package's)
         let (ts_dir, ts_own) = ts.unzip();
-        let out = run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs, "emit": "all", "envTypescript": env_typescript, "tsDir": ts_dir, "tsOwn": ts_own }));
+        let out = run_node(
+            &node,
+            &script,
+            &ws.root,
+            &json!({ "dirs": dirs, "jobs": jobs, "emit": "all", "envTypescript": env_typescript, "tsDir": ts_dir, "tsOwn": ts_own }),
+        );
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -717,7 +1084,12 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
             }
         };
         for r in out["results"].as_array().into_iter().flatten() {
-            let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let errors: Vec<&str> = r["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             if !errors.is_empty() {
                 let (id, _) = ComponentId::parse(r["id"].as_str().unwrap_or_default());
                 failed.push((id, format!("compile: {}", errors.join("\n"))));
@@ -730,15 +1102,23 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
 
 /// Emits `.d.ts` files into each target's package dist with the env's TypeScript options. Returns the components
 /// whose declarations failed.
-fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, Option<(PathBuf, bool)>)]) -> Result<Vec<(ComponentId, String)>> {
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to emit declarations with TypeScript (none found on PATH)"))?;
+fn declarations(
+    ws: &Workspace,
+    targets: &[(ComponentId, String, String, Value, Option<(PathBuf, bool)>)],
+) -> Result<Vec<(ComponentId, String)>> {
+    let node = crate::env_host::node_binary().ok_or_else(|| {
+        anyhow!("Node.js is needed to emit declarations with TypeScript (none found on PATH)")
+    })?;
     // the workspace's TypeScript, else the one Bit's TypeScript aspect uses (Bit's runtime in ~/.bitx, when it's
     // there: the build installs nothing)
     let mut dirs = vec![ws.root.clone()];
-    dirs.extend(crate::ui::runtime::installed_bit_core().and_then(|nm| nm.parent().map(Path::to_path_buf)));
+    dirs.extend(
+        crate::ui::runtime::installed_bit_core().and_then(|nm| nm.parent().map(Path::to_path_buf)),
+    );
     let nm = ws.root.join("node_modules");
     // one run per TypeScript (each env's compiler's, as legacy emits with it)
-    let mut by_ts: std::collections::BTreeMap<Option<(PathBuf, bool)>, Vec<Value>> = std::collections::BTreeMap::new();
+    let mut by_ts: std::collections::BTreeMap<Option<(PathBuf, bool)>, Vec<Value>> =
+        std::collections::BTreeMap::new();
     let mut failed = Vec::new();
     for (id, root_dir, pkg, options, ts) in targets {
         // TypeScript writes files in place: into the component's own linked package only, never an installed one's
@@ -760,11 +1140,17 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
     if by_ts.is_empty() {
         return Ok(failed);
     }
-    let script = std::env::temp_dir().join(format!("bitx-local-build-types-{}.js", std::process::id()));
+    let script =
+        std::env::temp_dir().join(format!("bitx-local-build-types-{}.js", std::process::id()));
     std::fs::write(&script, TYPES_SCRIPT)?;
     for (ts, jobs) in by_ts {
         let (ts_dir, ts_own) = ts.unzip();
-        let out = match run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs, "tsDir": ts_dir, "tsOwn": ts_own })) {
+        let out = match run_node(
+            &node,
+            &script,
+            &ws.root,
+            &json!({ "dirs": dirs, "jobs": jobs, "tsDir": ts_dir, "tsOwn": ts_own }),
+        ) {
             Ok(o) => o,
             Err(e) => {
                 let _ = std::fs::remove_file(&script);
@@ -772,11 +1158,18 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
             }
         };
         for r in out["results"].as_array().into_iter().flatten() {
-            let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let errors: Vec<&str> = r["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             if errors.is_empty() {
                 continue;
             }
-            let Some((id, ..)) = targets.iter().find(|(id, ..)| r["id"] == id.to_string()) else { continue };
+            let Some((id, ..)) = targets.iter().find(|(id, ..)| r["id"] == id.to_string()) else {
+                continue;
+            };
             failed.push((id.clone(), format!("declarations: {}", errors.join("\n"))));
         }
     }
@@ -787,16 +1180,29 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
 fn run_node(node: &Path, script: &Path, cwd: &Path, input: &Value) -> Result<Value> {
     use std::io::Write;
     let mut cmd = crate::env_host::node_command(node);
-    cmd.arg(script).current_dir(cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.arg(script)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = crate::diag::proc::spawn(&mut cmd).context("starting node")?;
     let tracked = crate::diag::proc::track(&cmd, child.id());
-    child.stdin.take().expect("stdin").write_all(serde_json::to_string(input)?.as_bytes())?;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(serde_json::to_string(input)?.as_bytes())?;
     let out = child.wait_with_output()?;
     tracked.finish_output(&out.status, &out.stderr);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         // node prints the throwing source line first: the message is the `Error: …` line
-        let msg = err.lines().map(str::trim).find(|l| l.starts_with("Error")).or_else(|| err.lines().map(str::trim).rfind(|l| !l.is_empty())).unwrap_or("failed");
+        let msg = err
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("Error"))
+            .or_else(|| err.lines().map(str::trim).rfind(|l| !l.is_empty()))
+            .unwrap_or("failed");
         return Err(anyhow!("{msg}"));
     }
     serde_json::from_slice(&out.stdout).context("reading TypeScript's results")
@@ -806,21 +1212,45 @@ fn run_node(node: &Path, script: &Path, cwd: &Path, input: &Value) -> Result<Val
 fn component_sources(ws: &Workspace, root_dir: &str) -> Result<Vec<String>> {
     let bitmap = ws.bitmap()?;
     let ignore = crate::workspace::files::WorkspaceIgnore::new(&ws.root, false)?;
-    let nested: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d.starts_with(&format!("{root_dir}/"))).collect();
-    Ok(crate::workspace::files::component_files(&ignore, root_dir, &nested)?.into_iter().map(|f| f.relative_path).collect())
+    let nested: Vec<String> = bitmap
+        .entries
+        .iter()
+        .map(|e| e.root_dir().to_string())
+        .filter(|d| d.starts_with(&format!("{root_dir}/")))
+        .collect();
+    Ok(
+        crate::workspace::files::component_files(&ignore, root_dir, &nested)?
+            .into_iter()
+            .map(|f| f.relative_path)
+            .collect(),
+    )
 }
 
 /// The env's snippet formatter legacy's schema hands its extractor (the env's Prettier and options, from the env
 /// host), once per env; null when the env has none or can't be loaded.
-fn snippet_formatter(ws: &Workspace, v: &Version, cache: &mut std::collections::HashMap<String, Value>) -> Value {
+fn snippet_formatter(
+    ws: &Workspace,
+    v: &Version,
+    cache: &mut std::collections::HashMap<String, Value>,
+) -> Value {
     let env = v.env().unwrap_or_else(|| "teambit.harmony/node".into());
     if let Some(f) = cache.get(&env) {
         return f.clone();
     }
     let f = (|| -> Option<Value> {
-        let (env_id, ver) = env.rsplit_once('@').map(|(i, v)| (i.to_string(), v.to_string())).unwrap_or((env.clone(), String::new()));
+        let (env_id, ver) = env
+            .rsplit_once('@')
+            .map(|(i, v)| (i.to_string(), v.to_string()))
+            .unwrap_or((env.clone(), String::new()));
         let bitmap = ws.bitmap().ok()?;
-        let mut job = crate::defender::env_job_base(ws, &ws.root.join("node_modules"), &bitmap, &env_id, &ver).ok()?;
+        let mut job = crate::defender::env_job_base(
+            ws,
+            &ws.root.join("node_modules"),
+            &bitmap,
+            &env_id,
+            &ver,
+        )
+        .ok()?;
         job["type"] = "snippet-formatter".into();
         let r = crate::env_host::EnvHost::new().call(job).ok()?;
         r["formatter"].is_object().then(|| r["formatter"].clone())
@@ -839,8 +1269,17 @@ pub fn schema_deps(v: &Version) -> Vec<Value> {
         .into_iter()
         .flatten()
         .filter(|e| ext_id(e).as_deref() == Some(DR))
-        .flat_map(|e| e["data"]["dependencies"].as_array().cloned().unwrap_or_default())
-        .filter(|d| d["__type"] == "component" && d["packageName"].is_string() && d["componentId"].is_object())
+        .flat_map(|e| {
+            e["data"]["dependencies"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|d| {
+            d["__type"] == "component"
+                && d["packageName"].is_string()
+                && d["componentId"].is_object()
+        })
         .map(|d| json!({ "id": d["componentId"], "packageName": d["packageName"] }))
         .collect();
     if !dr.is_empty() {
@@ -864,59 +1303,130 @@ fn jest_in_capsules(
     repo: &Repository,
     versions: &[(ComponentId, String)],
     g: &crate::test_runner::Group,
-) -> Result<(crate::test_runner::Group, std::collections::HashMap<ComponentId, std::collections::HashMap<String, String>>)> {
+) -> Result<(
+    crate::test_runner::Group,
+    std::collections::HashMap<ComponentId, std::collections::HashMap<String, String>>,
+)> {
     let mut components = Vec::new();
     let mut sources = std::collections::HashMap::new();
     for c in &g.components {
-        let Some((_, hash)) = versions.iter().find(|(id, _)| *id == c.id) else { continue };
-        let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
-        let linked = ws.root.join("node_modules").join(crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(&c.id)));
-        let rel_dir = format!(".bitx-capsules/{}@{hash}", c.id.to_string().replace(['/', '\\'], "_"));
+        let Some((_, hash)) = versions.iter().find(|(id, _)| *id == c.id) else {
+            continue;
+        };
+        let v = Version::load(repo, hash)?
+            .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+        let linked = ws.root.join("node_modules").join(
+            crate::install::recorded_package_name(&v)
+                .unwrap_or_else(|| crate::deps::detect::component_package_name(&c.id)),
+        );
+        let rel_dir = format!(
+            ".bitx-capsules/{}@{hash}",
+            c.id.to_string().replace(['/', '\\'], "_")
+        );
         let dir = ws.root.join(&rel_dir);
         let _ = std::fs::remove_dir_all(&dir);
         crate::preview_build::copy_deref(&linked, &dir)?;
         let mut specs = Vec::new();
         let mut map = std::collections::HashMap::new();
         for spec in &c.specs {
-            let rel = spec.strip_prefix(&format!("{}/", c.root_dir)).unwrap_or(spec);
+            let rel = spec
+                .strip_prefix(&format!("{}/", c.root_dir))
+                .unwrap_or(spec);
             // TypescriptCompiler's output name (`x.spec.tsx` → `dist/x.spec.js`), else the file as it is
-            let compiled = Path::new("dist").join(rel).with_extension("js").to_string_lossy().replace('\\', "/");
-            let run = if dir.join(&compiled).is_file() { compiled } else { rel.to_string() };
+            let compiled = Path::new("dist")
+                .join(rel)
+                .with_extension("js")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let run = if dir.join(&compiled).is_file() {
+                compiled
+            } else {
+                rel.to_string()
+            };
             map.insert(run.clone(), rel.to_string());
             specs.push(format!("{rel_dir}/{run}"));
         }
         sources.insert(c.id.clone(), map);
-        components.push(crate::test_runner::TestComponent { id: c.id.clone(), root_dir: rel_dir, specs });
+        components.push(crate::test_runner::TestComponent {
+            id: c.id.clone(),
+            root_dir: rel_dir,
+            specs,
+        });
     }
-    Ok((crate::test_runner::Group { label: g.label.clone(), runner: g.runner.clone(), components }, sources))
+    Ok((
+        crate::test_runner::Group {
+            label: g.label.clone(),
+            runner: g.runner.clone(),
+            components,
+        },
+        sources,
+    ))
 }
 
 /// the `tsconfig.json` legacy's TypescriptCompiler writes into each capsule (the env's tsconfig, `composite` on) and
 /// the global types it writes into `types/` (the env's `types`, else its compiler package's `global-types`).
 /// Nothing for a component whose env doesn't compile with TypeScript.
 pub fn capsule_tsconfig(ws: &Workspace, id: &ComponentId, dir: &Path) -> Result<()> {
-    let Some(c) = crate::compile::env_compilers(ws, &[id.to_string()])?.into_iter().find(|c| c.id == *id) else { return Ok(()) };
-    let Some(options) = c.typescript else { return Ok(()) };
+    let Some(c) = crate::compile::env_compilers(ws, &[id.to_string()])?
+        .into_iter()
+        .find(|c| c.id == *id)
+    else {
+        return Ok(());
+    };
+    let Some(options) = c.typescript else {
+        return Ok(());
+    };
     let mut compiler_options = options.clone();
     if let Some(o) = compiler_options.as_object_mut() {
         o.insert("composite".into(), json!(true));
     }
     let tsconfig = json!({ "compilerOptions": compiler_options, "include": ["**/*", "**/*.json"], "exclude": ["artifacts", "public", "dist", "node_modules", "package.json", "**/*.cjs"] });
-    std::fs::write(dir.join("tsconfig.json"), serde_json::to_string_pretty(&tsconfig)?)?;
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        serde_json::to_string_pretty(&tsconfig)?,
+    )?;
     // the env's compiler package's global types (style and asset declarations); for the core envs and the ones built
     // on them (React's compiler: teambit.react/react, node, aspect, env, aspect-based envs) the React env's own
     // (`typescript/style.d.ts`, `asset.d.ts` in @teambit/react, what ReactEnv passes its TypescriptCompiler)
     // (an env's own `types`, handed to its compiler, first: cloud-react's `resolveTypes(__dirname, ['./types'])`)
-    let own = c.env_dir.as_ref().and_then(|env| crate::compile::env_compiler_types(env));
+    let own = c
+        .env_dir
+        .as_ref()
+        .and_then(|env| crate::compile::env_compiler_types(env));
     let types = own.unwrap_or_else(|| {
         // (a core env's dir is @teambit/react itself: ReactEnv passes its own typescript/*.d.ts)
-        let react_types = |env: &Path| Some(env.join("typescript")).filter(|d| d.join("style.d.ts").exists() && package_name_of(env).as_deref() == Some("@teambit/react"));
+        let react_types = |env: &Path| {
+            Some(env.join("typescript")).filter(|d| {
+                d.join("style.d.ts").exists()
+                    && package_name_of(env).as_deref() == Some("@teambit/react")
+            })
+        };
         let dir = c
             .env_dir
             .as_ref()
-            .and_then(|env| react_types(env).or_else(|| env_compiler_package(env).map(|d| d.join("global-types")).filter(|d| d.is_dir())))
-            .or_else(|| crate::ui::runtime::installed_bit_core().map(|nm| nm.join("@teambit/react/typescript")).filter(|d| d.join("style.d.ts").exists()));
-        let mut files: Vec<PathBuf> = dir.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with(".d.ts")).collect();
+            .and_then(|env| {
+                react_types(env).or_else(|| {
+                    env_compiler_package(env)
+                        .map(|d| d.join("global-types"))
+                        .filter(|d| d.is_dir())
+                })
+            })
+            .or_else(|| {
+                crate::ui::runtime::installed_bit_core()
+                    .map(|nm| nm.join("@teambit/react/typescript"))
+                    .filter(|d| d.join("style.d.ts").exists())
+            });
+        let mut files: Vec<PathBuf> = dir
+            .iter()
+            .flat_map(|d| {
+                std::fs::read_dir(d)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+            })
+            .filter(|p| p.to_string_lossy().ends_with(".d.ts"))
+            .collect();
         files.sort();
         files
     });
@@ -940,16 +1450,31 @@ fn package_name_of(dir: &Path) -> Option<String> {
 /// The TypeScript compiler package an env compiles with: resolved from the env, else from the envs it builds on (its own
 /// dependencies, two levels: an env extending another gets its compiler through it).
 fn env_compiler_package(env_dir: &Path) -> Option<PathBuf> {
-    const PKGS: [&str; 2] = ["@teambit/typescript.typescript-compiler", "@teambit/typescript"];
+    const PKGS: [&str; 2] = [
+        "@teambit/typescript.typescript-compiler",
+        "@teambit/typescript",
+    ];
     let mut level = vec![env_dir.to_path_buf()];
     for _ in 0..3 {
-        if let Some(found) = level.iter().find_map(|d| PKGS.iter().find_map(|p| crate::compile::resolve_package(d, p))) {
+        if let Some(found) = level.iter().find_map(|d| {
+            PKGS.iter()
+                .find_map(|p| crate::compile::resolve_package(d, p))
+        }) {
             return Some(found);
         }
         let mut next = Vec::new();
         for d in &level {
-            let manifest: Value = std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-            for name in manifest["dependencies"].as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| k.starts_with("@teambit/")) {
+            let manifest: Value = std::fs::read(d.join("package.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or(Value::Null);
+            for name in manifest["dependencies"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k)
+                .filter(|k| k.starts_with("@teambit/"))
+            {
                 if let Some(dep) = crate::compile::resolve_package(d, name) {
                     next.push(dep);
                 }
@@ -970,8 +1495,13 @@ fn ts_compiles(rel: &str, options: &Value) -> bool {
 
 /// Files TypeScript reads for the declarations: TS sources (and their own .d.ts), JS ones too with `allowJs`.
 fn is_ts_input(rel: &str, options: &Value) -> bool {
-    let ts = [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| rel.ends_with(e));
-    let js = options["allowJs"] == true && [".js", ".jsx", ".mjs", ".cjs"].iter().any(|e| rel.ends_with(e));
+    let ts = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|e| rel.ends_with(e));
+    let js = options["allowJs"] == true
+        && [".js", ".jsx", ".mjs", ".cjs"]
+            .iter()
+            .any(|e| rel.ends_with(e));
     (ts || js) && !rel.split('/').any(|p| p == "node_modules")
 }
 
@@ -999,7 +1529,8 @@ pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignor
     for line in npm_ignore(env).lines().filter(|l| !l.is_empty()) {
         let _ = b.add_line(None, line);
     }
-    b.build().unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+    b.build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
 /// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package; `--build` runs
@@ -1034,36 +1565,83 @@ pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPac
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
 #[allow(clippy::too_many_arguments)]
-fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, as_capsule: bool, pack_it: bool) -> Result<String> {
-    let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+fn pack_and_store(
+    ws: &Workspace,
+    repo: &Repository,
+    id: &ComponentId,
+    hash: &str,
+    tasks: &[TaskRun],
+    schema: Option<&[u8]>,
+    preview: Option<&[(String, Vec<u8>)]>,
+    as_capsule: bool,
+    pack_it: bool,
+) -> Result<String> {
+    let mut v = Version::load(repo, hash)?
+        .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let model = crate::models::ModelComponent::load(repo, id)?;
-    let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
-    let name = crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(id));
+    let version = model
+        .as_ref()
+        .and_then(|m| m.tag_of(hash))
+        .unwrap_or_else(|| format!("0.0.0-{hash}"));
+    let name = crate::install::recorded_package_name(&v)
+        .unwrap_or_else(|| crate::deps::detect::component_package_name(id));
     let dist_dir = ws.root.join("node_modules").join(&name).join("dist");
     let dist: Vec<(String, Vec<u8>)> = walk(&dist_dir)?
         .into_iter()
-        .map(|f| Ok((f.strip_prefix(&dist_dir)?.to_string_lossy().replace('\\', "/"), std::fs::read(&f)?)))
+        .map(|f| {
+            Ok((
+                f.strip_prefix(&dist_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                std::fs::read(&f)?,
+            ))
+        })
         .collect::<Result<_>>()?;
     let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
     // (the env's own `types`: what decides whether legacy's RemoveTypesProp runs)
-    let env_types = crate::snap::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| crate::env_aspects::env_package_types(&ws.root, &env, v.value["mainFile"].as_str().unwrap_or("index.ts")));
+    let env_types =
+        crate::snap::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| {
+            crate::env_aspects::env_package_types(
+                &ws.root,
+                &env,
+                v.value["mainFile"].as_str().unwrap_or("index.ts"),
+            )
+        });
     remove_types_prop(&mut pj, &env_types);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
             continue;
         }
-        let obj = repo.load(&f.hash)?.ok_or_else(|| anyhow!("file {} ({}) isn't in the local scope", f.relative_path, f.hash))?;
+        let obj = repo.load(&f.hash)?.ok_or_else(|| {
+            anyhow!(
+                "file {} ({}) isn't in the local scope",
+                f.relative_path,
+                f.hash
+            )
+        })?;
         entries.push((f.relative_path.clone(), obj.body));
     }
-    entries.extend(dist.iter().map(|(rel, b)| (format!("dist/{rel}"), b.clone())));
+    entries.extend(
+        dist.iter()
+            .map(|(rel, b)| (format!("dist/{rel}"), b.clone())),
+    );
     if as_capsule {
         // the package legacy packs from its capsule (sign): the global types its compiler wrote into types/, and
         // package.json as its pipeline leaves it - no workspace-only props (`types` is gone already: RemoveTypesProp),
         // written without a trailing newline
-        let entry = ws.bitmap()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+        let entry = ws
+            .bitmap()?
+            .entries
+            .iter()
+            .find(|e| e.id() == *id)
+            .map(|e| e.root_dir().to_string());
         if let Some(root) = entry {
-            for e in std::fs::read_dir(ws.root.join(&root).join("types")).into_iter().flatten().flatten() {
+            for e in std::fs::read_dir(ws.root.join(&root).join("types"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.ends_with(".d.ts") {
                     entries.push((format!("types/{name}"), std::fs::read(e.path())?));
@@ -1076,15 +1654,24 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
             o.shift_remove("exported");
             o.shift_remove("source");
         }
-        entries.push(("package.json".into(), crate::json::stringify_indent(&pj, 2)?.into_bytes()));
+        entries.push((
+            "package.json".into(),
+            crate::json::stringify_indent(&pj, 2)?.into_bytes(),
+        ));
     } else {
-        entries.push(("package.json".into(), format!("{}\n", crate::json::stringify_indent(&pj, 2)?).into_bytes()));
+        entries.push((
+            "package.json".into(),
+            format!("{}\n", crate::json::stringify_indent(&pj, 2)?).into_bytes(),
+        ));
     }
     let rules = npm_ignore_rules(v.env().as_deref());
     entries.retain(|(rel, _)| rel == "package.json" || !npm_ignored(&rules, rel));
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries.dedup_by(|a, b| a.0 == b.0);
-    let tar_name = format!("package-tar/{}-{version}.tgz", name.trim_start_matches('@').replace('/', "-"));
+    let tar_name = format!(
+        "package-tar/{}-{version}.tgz",
+        name.trim_start_matches('@').replace('/', "-")
+    );
     // the objects first, then the Version that references them (a failed build: no package)
     let tar_hash = if pack_it {
         let tar_obj = RawObject::source(tarball(&entries)?);
@@ -1099,7 +1686,10 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     let mut artifacts = Vec::new();
     for c in &compilers {
         let mut files = Vec::new();
-        for (rel, bytes) in dist.iter().filter(|(rel, _)| compilers.len() == 1 || c.declarations_only() == is_declaration(rel)) {
+        for (rel, bytes) in dist
+            .iter()
+            .filter(|(rel, _)| compilers.len() == 1 || c.declarations_only() == is_declaration(rel))
+        {
             let obj = RawObject::source(bytes.clone());
             files.push(json!({ "relativePath": format!("dist/{rel}"), "file": obj.hash }));
             repo.write(&obj)?;
@@ -1143,9 +1733,16 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     }
     // the package.json as the pkg task reports it: in the builder's aspectsData (Ripple's Versions have no pkgJson in
     // the pkg aspect's own data)
-    let aspects_data = if pack_it { vec![json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } })] } else { Vec::new() };
+    let aspects_data = if pack_it {
+        vec![json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } })]
+    } else {
+        Vec::new()
+    };
     set_build_data(&mut v, artifacts, pipeline, aspects_data);
-    repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
+    repo.write_compressed(
+        hash,
+        &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?,
+    )?;
     Ok(format!("{name}@{version}"))
 }
 
@@ -1164,14 +1761,24 @@ impl EnvCompiler {
 }
 
 fn is_declaration(rel: &str) -> bool {
-    [".d.ts", ".d.ts.map", ".d.mts", ".d.cts"].iter().any(|e| rel.ends_with(e))
+    [".d.ts", ".d.ts.map", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|e| rel.ends_with(e))
 }
 
 /// The compile tasks the env plans (its builder data's `plannedTasks`: the core envs', or the warmed env cache's),
 /// TypeScript's `dist` when it isn't known.
 fn env_compilers(ws: &Workspace, env: Option<&str>) -> Vec<EnvCompiler> {
-    let workspace_env = env.is_some_and(|e| ws.bitmap().is_ok_and(|b| b.entries.iter().any(|x| x.id().to_string() == e.split('@').next().unwrap_or(e))));
-    let planned = env.and_then(|e| crate::env_aspects::planned_tasks(&ws.root, e, workspace_env)).unwrap_or(Value::Null);
+    let workspace_env = env.is_some_and(|e| {
+        ws.bitmap().is_ok_and(|b| {
+            b.entries
+                .iter()
+                .any(|x| x.id().to_string() == e.split('@').next().unwrap_or(e))
+        })
+    });
+    let planned = env
+        .and_then(|e| crate::env_aspects::planned_tasks(&ws.root, e, workspace_env))
+        .unwrap_or(Value::Null);
     let compilers: Vec<EnvCompiler> = planned
         .as_array()
         .into_iter()
@@ -1179,25 +1786,42 @@ fn env_compilers(ws: &Workspace, env: Option<&str>) -> Vec<EnvCompiler> {
         .filter(|t| t["taskId"] == COMPILER.0)
         .filter_map(|t| {
             let task = t["taskName"].as_str()?.to_string();
-            let artifact = t["taskDescription"].as_str().and_then(|d| d.strip_prefix("compile components for artifact ")).unwrap_or("dist").to_string();
+            let artifact = t["taskDescription"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("compile components for artifact "))
+                .unwrap_or("dist")
+                .to_string();
             let generated_by = match task.as_str() {
                 "BabelCompiler" => "teambit.compilation/babel",
                 "MDXCompiler" => "teambit.mdx/mdx",
                 _ => "teambit.typescript/typescript",
             }
             .to_string();
-            Some(EnvCompiler { task, artifact, generated_by })
+            Some(EnvCompiler {
+                task,
+                artifact,
+                generated_by,
+            })
         })
         .collect();
     if compilers.is_empty() {
-        return vec![EnvCompiler { task: COMPILER.1.into(), artifact: "dist".into(), generated_by: "teambit.typescript/typescript".into() }];
+        return vec![EnvCompiler {
+            task: COMPILER.1.into(),
+            artifact: "dist".into(),
+            generated_by: "teambit.typescript/typescript".into(),
+        }];
     }
     compilers
 }
 
 /// Records the build in the Version: its builder artifacts, pipeline report and tasks' aspects data (replacing an
 /// earlier build's) and status.
-fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, aspects_data: Vec<Value>) {
+fn set_build_data(
+    v: &mut Version,
+    artifacts: Vec<Value>,
+    pipeline: Vec<Value>,
+    aspects_data: Vec<Value>,
+) {
     if !v.value["extensions"].is_array() {
         v.value["extensions"] = json!([]);
     }
@@ -1210,17 +1834,42 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
             e["data"] = json!({});
         }
         if ext_id(e).as_deref() == Some(BUILDER) {
-            let tasks: Vec<(String, String)> = artifacts.iter().map(|a| (a["task"]["id"].as_str().unwrap_or_default().to_string(), a["task"]["name"].as_str().unwrap_or_default().to_string())).collect();
-            let mut list: Vec<Value> = e["data"]["artifacts"].as_array().cloned().unwrap_or_default();
-            list.retain(|a| !tasks.iter().any(|(id, name)| a["task"]["id"] == id.as_str() && a["task"]["name"] == name.as_str()));
+            let tasks: Vec<(String, String)> = artifacts
+                .iter()
+                .map(|a| {
+                    (
+                        a["task"]["id"].as_str().unwrap_or_default().to_string(),
+                        a["task"]["name"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+            let mut list: Vec<Value> = e["data"]["artifacts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            list.retain(|a| {
+                !tasks.iter().any(|(id, name)| {
+                    a["task"]["id"] == id.as_str() && a["task"]["name"] == name.as_str()
+                })
+            });
             list.extend(artifacts.iter().cloned());
             e["data"]["artifacts"] = Value::Array(list);
-            let mut report: Vec<Value> = e["data"]["pipeline"].as_array().cloned().unwrap_or_default();
-            report.retain(|t| !pipeline.iter().any(|p| p["taskId"] == t["taskId"] && p["taskName"] == t["taskName"]));
+            let mut report: Vec<Value> = e["data"]["pipeline"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            report.retain(|t| {
+                !pipeline
+                    .iter()
+                    .any(|p| p["taskId"] == t["taskId"] && p["taskName"] == t["taskName"])
+            });
             report.extend(pipeline.iter().cloned());
             e["data"]["pipeline"] = Value::Array(report);
             if !aspects_data.is_empty() {
-                let mut list: Vec<Value> = e["data"]["aspectsData"].as_array().cloned().unwrap_or_default();
+                let mut list: Vec<Value> = e["data"]["aspectsData"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 list.retain(|a| !aspects_data.iter().any(|d| d["aspectId"] == a["aspectId"]));
                 list.extend(aspects_data.iter().cloned());
                 e["data"]["aspectsData"] = Value::Array(list);
@@ -1232,25 +1881,45 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
 
 /// Whether `env`'s missing-props warning is the first this process: once per env, not per component.
 fn warn_once(env: &str) -> bool {
-    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
-    WARNED.lock().unwrap().get_or_insert_with(Default::default).insert(env.to_string())
+    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    WARNED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(env.to_string())
 }
 
 /// The package.json a Version publishes: the workspace link's props, with the dependency-resolver's dependencies -
 /// packages, and component dependencies as their packages at their versions (a recorded range when there is one) -
 /// and peers as peers.
-pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: &Path) -> Result<Value> {
+pub(crate) fn package_json(
+    id: &ComponentId,
+    name: &str,
+    version: &str,
+    v: &Version,
+    ws_root: &Path,
+) -> Result<Value> {
     // a Version without the env's package.json props whose env can't give them (an env built in this same command,
     // one that failed to load): said, once per env - most envs set none, and refusing broke builds legacy runs; one
     // that does (`type: module`, `exports`) shows up as this build's own failure, under this warning
-    if !crate::env_aspects::records_package_json(&v.value) && crate::env_aspects::version_env_package_json(ws_root, &v.value).is_none() {
+    if !crate::env_aspects::records_package_json(&v.value)
+        && crate::env_aspects::version_env_package_json(ws_root, &v.value).is_none()
+    {
         let env = crate::snap::env_of(&v.value).unwrap_or_else(|| "its env".into());
-        if !crate::env_policy::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env) {
+        if !crate::env_policy::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env)
+        {
             eprintln!(" ⚠ {env}'s package.json props couldn't be read (see ~/.bitx/logs/bitx.log): {id} and the other components on it build without them (`type`, `exports`)");
         }
     }
     let mut pj = crate::install::version_package_json(id, name, version, v, Some(ws_root));
-    let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DR)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+    let dr = v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| ext_id(e).as_deref() == Some(DR))
+        .map(|e| e["data"].clone())
+        .unwrap_or(Value::Null);
     let (deps, dev, peers) = dependency_maps(v, &dr);
     if let Some(o) = pj.as_object_mut() {
         o.insert("dependencies".into(), deps);
@@ -1264,21 +1933,44 @@ pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Vers
 /// components by package name), else the Version's own package maps and component dependencies.
 pub(crate) fn dependency_maps(v: &Version, dr_data: &Value) -> (Value, Value, Value) {
     let (mut deps, mut dev, mut peers) = (Map::new(), Map::new(), Map::new());
-    let as_version = |raw: &str| if crate::hash::is_hash(raw) { format!("0.0.0-{raw}") } else { raw.to_string() };
+    let as_version = |raw: &str| {
+        if crate::hash::is_hash(raw) {
+            format!("0.0.0-{raw}")
+        } else {
+            raw.to_string()
+        }
+    };
     match dr_data["dependencies"].as_array() {
         Some(list) => {
             // packages first, then components (each in the list's order), as legacy's package.json has them
-            let (components, packages): (Vec<&Value>, Vec<&Value>) = list.iter().partition(|d| d["__type"] == "component");
+            let (components, packages): (Vec<&Value>, Vec<&Value>) =
+                list.iter().partition(|d| d["__type"] == "component");
             for d in packages.into_iter().chain(components) {
                 let is_component = d["__type"] == "component";
-                let Some(pkg) = (if is_component { d["packageName"].as_str() } else { d["id"].as_str() }) else { continue };
-                let raw = d["versionRange"].as_str().or_else(|| d["version"].as_str()).unwrap_or("*");
+                let Some(pkg) = (if is_component {
+                    d["packageName"].as_str()
+                } else {
+                    d["id"].as_str()
+                }) else {
+                    continue;
+                };
+                let raw = d["versionRange"]
+                    .as_str()
+                    .or_else(|| d["version"].as_str())
+                    .unwrap_or("*");
                 let target = match d["lifecycle"].as_str() {
                     Some("dev") => &mut dev,
                     Some("peer") => &mut peers,
                     _ => &mut deps,
                 };
-                target.insert(pkg.to_string(), json!(if is_component { as_version(raw) } else { raw.to_string() }));
+                target.insert(
+                    pkg.to_string(),
+                    json!(if is_component {
+                        as_version(raw)
+                    } else {
+                        raw.to_string()
+                    }),
+                );
             }
         }
         None => {
@@ -1291,25 +1983,59 @@ pub(crate) fn dependency_maps(v: &Version, dr_data: &Value) -> (Value, Value, Va
             }
             for (key, target) in [("dependencies", &mut deps), ("devDependencies", &mut dev)] {
                 for d in v.value[key].as_array().into_iter().flatten() {
-                    let (Some(scope), Some(name), Some(ver)) = (d["id"]["scope"].as_str(), d["id"]["name"].as_str(), d["id"]["version"].as_str()) else { continue };
-                    let pkg = d["packageName"].as_str().map(String::from).unwrap_or_else(|| crate::deps::detect::component_package_name(&ComponentId::new(scope, name)));
+                    let (Some(scope), Some(name), Some(ver)) = (
+                        d["id"]["scope"].as_str(),
+                        d["id"]["name"].as_str(),
+                        d["id"]["version"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let pkg = d["packageName"]
+                        .as_str()
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            crate::deps::detect::component_package_name(&ComponentId::new(
+                                scope, name,
+                            ))
+                        });
                     target.insert(pkg, json!(as_version(ver)));
                 }
             }
         }
     }
-    (Value::Object(deps), Value::Object(dev), Value::Object(peers))
+    (
+        Value::Object(deps),
+        Value::Object(dev),
+        Value::Object(peers),
+    )
 }
 
 /// The package tarball the build pipeline stored with a Version (its `PACK_ARTIFACT`), when the scope has its bytes.
 pub fn stored_tarball(repo: &Repository, v: &Version) -> Result<Option<Vec<u8>>> {
     let (aspect, task, _) = PACK_ARTIFACT;
-    let builder = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(BUILDER));
-    let Some(list) = builder.and_then(|b| b["data"]["artifacts"].as_array()) else { return Ok(None) };
-    let Some(a) = list.iter().find(|a| a["task"]["id"] == aspect && a["task"]["name"] == task) else { return Ok(None) };
-    let file = a["files"].as_array().into_iter().flatten().find(|f| f["relativePath"].as_str().is_some_and(|p| p.ends_with(".tgz")));
+    let builder = v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| ext_id(e).as_deref() == Some(BUILDER));
+    let Some(list) = builder.and_then(|b| b["data"]["artifacts"].as_array()) else {
+        return Ok(None);
+    };
+    let Some(a) = list
+        .iter()
+        .find(|a| a["task"]["id"] == aspect && a["task"]["name"] == task)
+    else {
+        return Ok(None);
+    };
+    let file = a["files"].as_array().into_iter().flatten().find(|f| {
+        f["relativePath"]
+            .as_str()
+            .is_some_and(|p| p.ends_with(".tgz"))
+    });
     // (an artifact stored outside the scope has no file hash)
-    let Some(hash) = file.and_then(|f| f["file"].as_str()) else { return Ok(None) };
+    let Some(hash) = file.and_then(|f| f["file"].as_str()) else {
+        return Ok(None);
+    };
     Ok(repo.load(hash)?.map(|o| o.body))
 }
 
@@ -1319,7 +2045,10 @@ pub fn tarball_manifest(tgz: &[u8]) -> Option<Value> {
     for entry in archive.entries().ok()? {
         let mut entry = entry.ok()?;
         let path = entry.path().ok()?.to_string_lossy().to_string();
-        if path.split_once('/').is_some_and(|(_, rest)| rest == "package.json") {
+        if path
+            .split_once('/')
+            .is_some_and(|(_, rest)| rest == "package.json")
+        {
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
             return serde_json::from_slice(&buf).ok();
@@ -1330,7 +2059,10 @@ pub fn tarball_manifest(tgz: &[u8]) -> Option<Value> {
 
 /// A gzipped tar of `package/<path>` entries, byte-for-byte the same for the same files.
 pub(crate) fn tarball(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
     for (rel, bytes) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
@@ -1346,7 +2078,9 @@ pub(crate) fn tarball(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
 
 fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(out) };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(out);
+    };
     for e in rd.flatten() {
         let p = e.path();
         if std::fs::metadata(&p)?.is_dir() {
@@ -1365,7 +2099,10 @@ mod tests {
 
     #[test]
     fn tarballs_are_deterministic() {
-        let entries = vec![("index.js".to_string(), b"module.exports = 1;".to_vec()), ("package.json".to_string(), b"{}".to_vec())];
+        let entries = vec![
+            ("index.js".to_string(), b"module.exports = 1;".to_vec()),
+            ("package.json".to_string(), b"{}".to_vec()),
+        ];
         let tgz = tarball(&entries).unwrap();
         assert_eq!(tgz, tarball(&entries).unwrap());
         assert_eq!(tarball_manifest(&tgz), Some(json!({})));
@@ -1380,7 +2117,10 @@ mod tests {
             remove_types_prop(&mut out, &env);
             out
         };
-        assert_eq!(after(Props(Some("{main}.ts".into())), &pj), json!({ "name": "a", "main": "dist/index.js", "type": "module" }));
+        assert_eq!(
+            after(Props(Some("{main}.ts".into())), &pj),
+            json!({ "name": "a", "main": "dist/index.js", "type": "module" })
+        );
         // an env with no props, or not known: removed
         assert!(after(NoProps, &pj).get("types").is_none());
         assert!(after(Unknown, &pj).get("types").is_none());
@@ -1398,19 +2138,42 @@ mod tests {
 
     #[test]
     fn npm_ignore_is_legacys() {
-        assert_eq!(npm_ignore(Some("teambit.harmony/node@1.0.0")), "\npackage-tar/\n.bit-capsule-ready\nartifacts/*");
+        assert_eq!(
+            npm_ignore(Some("teambit.harmony/node@1.0.0")),
+            "\npackage-tar/\n.bit-capsule-ready\nartifacts/*"
+        );
         let rules = npm_ignore_rules(Some("teambit.envs/env"));
-        assert!(npm_ignored(&rules, "index.ts") && npm_ignored(&rules, "artifacts/x/y.js") && npm_ignored(&rules, ".npmignore"));
+        assert!(
+            npm_ignored(&rules, "index.ts")
+                && npm_ignored(&rules, "artifacts/x/y.js")
+                && npm_ignored(&rules, ".npmignore")
+        );
         assert!(!npm_ignored(&rules, "dist/index.d.ts") && !npm_ignored(&rules, "src/a.ts"));
-        assert!(!npm_ignored(&npm_ignore_rules(Some("acme.envs/x")), "index.ts"));
+        assert!(!npm_ignored(
+            &npm_ignore_rules(Some("acme.envs/x")),
+            "index.ts"
+        ));
     }
 
     #[test]
     fn build_errors_name_the_failed_task_and_env_and_loose_leaves_tests_out() {
         let id = ComponentId::new("s", "bar");
-        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: Some("teambit.harmony/node".into()), start: 0, end: 5, components: vec![(id.clone(), errors)], skipped: None, native: false };
+        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun {
+            aspect: aspect.into(),
+            name: name.into(),
+            description: String::new(),
+            env: Some("teambit.harmony/node".into()),
+            start: 0,
+            end: 5,
+            components: vec![(id.clone(), errors)],
+            skipped: None,
+            native: false,
+        };
         let mut r = BuildReport::default();
-        r.tasks = vec![task(COMPILER.0, COMPILER.1, vec![]), task(TESTER, "JestTest", vec!["foo.spec.js ✕ should fail".into()])];
+        r.tasks = vec![
+            task(COMPILER.0, COMPILER.1, vec![]),
+            task(TESTER, "JestTest", vec!["foo.spec.js ✕ should fail".into()]),
+        ];
         let msg = r.error_message(false).unwrap();
         assert!(msg.contains("Failed task 1: \"teambit.defender/tester:JestTest\" of env \"teambit.harmony/node\""), "{msg}");
         assert!(msg.contains("Found 1 errors in 1 components"), "{msg}");
@@ -1419,9 +2182,21 @@ mod tests {
         assert_eq!(condensed, "TypeError: x\n\n      … 2 frames in node_modules\n    at Object.<anonymous> (comp/a.spec.tsx:4:1)");
         let jest = "component: s/c\n  ● one\n\n    TypeError: y\n\n      at C (c.tsx:1:1)\n      at Object.<anonymous> (c.spec.tsx:4:1)\n\n  ● two\n\n    TypeError: y\n\n      at C (c.tsx:1:1)\n      at Object.<anonymous> (c.spec.tsx:9:1)\n\n  ● three\n\n    TypeError: z\n\nFound 1 errors in 1 components";
         let d = condense_for_terminal(jest);
-        assert!(d.contains("  ● two  · the same error") && d.matches("TypeError: y").count() == 1 && d.contains("TypeError: z"), "{d}");
+        assert!(
+            d.contains("  ● two  · the same error")
+                && d.matches("TypeError: y").count() == 1
+                && d.contains("TypeError: z"),
+            "{d}"
+        );
         assert_eq!(r.tasks[1].label(), "[Tester: JestTest]");
-        assert_eq!(TaskRun { aspect: "teambit.pkg/pkg".into(), ..r.tasks[1].clone() }.label(), "[Pkg: JestTest]");
+        assert_eq!(
+            TaskRun {
+                aspect: "teambit.pkg/pkg".into(),
+                ..r.tasks[1].clone()
+            }
+            .label(),
+            "[Pkg: JestTest]"
+        );
     }
 }
 
@@ -1432,15 +2207,27 @@ mod tests {
 /// test files, the isolated build - each Version recording its pipeline report and its artifact (a wheel, a jar) as
 /// the builder records them. Grouped by env: one compile and one test run per env.
 /// `only`: run just these tasks (sign's `--tasks`: `test`, `python:test`), the others recorded as skipped; empty: all.
-pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only: &[String]) -> Result<BuildReport> {
+pub fn build_core(
+    ws: &Workspace,
+    items: &[(ComponentId, String, String)],
+    only: &[String],
+) -> Result<BuildReport> {
     let t0 = Instant::now();
     let mut report = BuildReport::default();
     let repo = Repository::open(&ws.scope_path)?;
     let out_root = ws.root.join(".bitx-core-build");
-    let mut groups: Vec<(&'static dyn crate::core_envs::CoreEnv, Vec<&(ComponentId, String, String)>)> = Vec::new();
+    let mut groups: Vec<(
+        &'static dyn crate::core_envs::CoreEnv,
+        Vec<&(ComponentId, String, String)>,
+    )> = Vec::new();
     for item in items {
-        let Some(env) = crate::core_envs::for_dir(&ws.root, &ws.root.join(&item.2)) else { continue };
-        match groups.iter_mut().find(|(e, _)| e.toolchain() == env.toolchain()) {
+        let Some(env) = crate::core_envs::for_dir(&ws.root, &ws.root.join(&item.2)) else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(e, _)| e.toolchain() == env.toolchain())
+        {
             Some((_, list)) => list.push(item),
             None => groups.push((env, vec![item])),
         }
@@ -1449,15 +2236,29 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     // different versions: each set that agrees gets its own environment and run)
     let graph_of = |hash: &str| -> Option<Value> {
         let v = Version::load(&repo, hash).ok()??;
-        let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+        let g = repo
+            .load(v.value["dependenciesGraphRef"].as_str()?)
+            .ok()??
+            .json_value()
+            .ok()?;
         (g["schemaVersion"] == "bitx/1").then_some(g)
     };
-    let run_dirs: std::collections::HashMap<String, String> = items.iter().map(|(id, _, d)| (id.to_string(), d.clone())).collect();
-    let mut split: Vec<(&'static dyn crate::core_envs::CoreEnv, Vec<&(ComponentId, String, String)>)> = Vec::new();
+    let run_dirs: std::collections::HashMap<String, String> = items
+        .iter()
+        .map(|(id, _, d)| (id.to_string(), d.clone()))
+        .collect();
+    let mut split: Vec<(
+        &'static dyn crate::core_envs::CoreEnv,
+        Vec<&(ComponentId, String, String)>,
+    )> = Vec::new();
     for (env, list) in groups {
-        let mut sets: Vec<(Vec<&(ComponentId, String, String)>, std::collections::HashSet<String>)> = Vec::new();
+        let mut sets: Vec<(
+            Vec<&(ComponentId, String, String)>,
+            std::collections::HashSet<String>,
+        )> = Vec::new();
         for item in list {
-            let needed = graph_of(&item.1).and_then(|g| env.needed_packages(std::slice::from_ref(&g), true));
+            let needed =
+                graph_of(&item.1).and_then(|g| env.needed_packages(std::slice::from_ref(&g), true));
             let Some(needed) = needed else {
                 match sets.first_mut() {
                     Some(s) => s.0.push(item),
@@ -1465,7 +2266,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 }
                 continue;
             };
-            match sets.iter_mut().find(|(_, have)| !crate::python::packages_conflict(have, &needed)) {
+            match sets
+                .iter_mut()
+                .find(|(_, have)| !crate::python::packages_conflict(have, &needed))
+            {
                 Some((items, have)) => {
                     items.push(item);
                     have.extend(needed);
@@ -1478,29 +2282,64 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     for (env, list) in split {
         let lang = env.toolchain().name();
         let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
-        let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
-        let task = |name: &str, start: u64, failed: &[(String, String)], skipped: Option<String>| TaskRun {
+        let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        let task = |name: &str,
+                    start: u64,
+                    failed: &[(String, String)],
+                    skipped: Option<String>| TaskRun {
             aspect: lang.to_string(),
             name: name.to_string(),
             description: format!("{} {name}", env.toolchain().language()),
             env: None,
             start,
             end: now(),
-            components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
+            components: list
+                .iter()
+                .map(|(id, _, d)| {
+                    (
+                        id.clone(),
+                        failed
+                            .iter()
+                            .filter(|(fd, _)| fd == d)
+                            .map(|(_, why)| why.clone())
+                            .collect(),
+                    )
+                })
+                .collect(),
             skipped,
             native: true,
         };
         let out = out_root.join(lang);
-        let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
+        let wants = |name: &str| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|t| t == name || *t == format!("{lang}:{name}"))
+        };
         let not_asked = "not among --tasks".to_string();
         let mut build_how: &str = "build";
         if env.toolchain() == crate::toolchain::Toolchain::Cargo {
             // crates: laid out from their versions (their recorded Cargo.toml, the workspace crates their graphs
             // name, a Cargo.lock from the graphs) and built there with cargo - nothing of the repository needed
             build_how = "crate";
-            let targets: Vec<(ComponentId, String)> = list.iter().map(|(id, h, _)| (id.clone(), h.clone())).collect();
-            let laid = crate::cargo::lay_out_from_versions(&repo, &targets, &out_root.join("cargo-workspace"));
-            let crate_of = |id: &ComponentId| laid.as_ref().ok().and_then(|l| l.targets.iter().find(|(c, _)| c == id).map(|(_, n)| n.clone()));
+            let targets: Vec<(ComponentId, String)> = list
+                .iter()
+                .map(|(id, h, _)| (id.clone(), h.clone()))
+                .collect();
+            let laid = crate::cargo::lay_out_from_versions(
+                &repo,
+                &targets,
+                &out_root.join("cargo-workspace"),
+            );
+            let crate_of = |id: &ComponentId| {
+                laid.as_ref().ok().and_then(|l| {
+                    l.targets
+                        .iter()
+                        .find(|(c, _)| c == id)
+                        .map(|(_, n)| n.clone())
+                })
+            };
             // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
             let run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
                 let start = now();
@@ -1533,37 +2372,77 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if let Ok(l) = &laid {
                 let extra = l.unrecorded();
                 if !extra.is_empty() {
-                    let why = format!("the build needs packages its version's graph didn't record: {}", extra.join(", "));
+                    let why = format!(
+                        "the build needs packages its version's graph didn't record: {}",
+                        extra.join(", ")
+                    );
                     if let Some(e) = errors.get_mut("install") {
                         e.extend(list.iter().map(|(_, _, d)| (d.clone(), why.clone())));
                     }
                 }
             }
-            run("build", &|k| vec!["build".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
-            run("test", &|k| vec!["test".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            run(
+                "build",
+                &|k| vec!["build".into(), "--locked".into(), "-p".into(), k.into()],
+                &mut report,
+                &mut errors,
+            );
+            run(
+                "test",
+                &|k| vec!["test".into(), "--locked".into(), "-p".into(), k.into()],
+                &mut report,
+                &mut errors,
+            );
             // (its package without a lockfile: packaging resolves one against crates.io, where a workspace crate it
             // depends on isn't - its exact dependencies are its version's graph)
             // (a crate depending on git crates with no version builds and tests, but isn't packaged: its step says why)
-            let unpackable: Vec<String> = laid.as_ref().ok().map(|l| l.targets.iter().filter_map(|(_, k)| l.unpackable(k)).collect()).unwrap_or_default();
+            let unpackable: Vec<String> = laid
+                .as_ref()
+                .ok()
+                .map(|l| {
+                    l.targets
+                        .iter()
+                        .filter_map(|(_, k)| l.unpackable(k))
+                        .collect()
+                })
+                .unwrap_or_default();
             if laid.is_ok() && !unpackable.is_empty() && unpackable.len() == list.len() {
                 let start = now();
-                report.tasks.push(task("crate", start, &[], Some(unpackable.join("; "))));
+                report
+                    .tasks
+                    .push(task("crate", start, &[], Some(unpackable.join("; "))));
                 errors.insert("build", Vec::new());
             } else {
-                run("crate", &|k| {
-                    if laid.as_ref().ok().and_then(|l| l.unpackable(k)).is_some() {
-                        // (one of several: packaging it would fail; `cargo --version` stands in, a no-op)
-                        return vec!["--version".into()];
-                    }
-                    vec!["package".into(), "--no-verify".into(), "--exclude-lockfile".into(), "--allow-dirty".into(), "-p".into(), k.into()]
-                }, &mut report, &mut errors);
+                run(
+                    "crate",
+                    &|k| {
+                        if laid.as_ref().ok().and_then(|l| l.unpackable(k)).is_some() {
+                            // (one of several: packaging it would fail; `cargo --version` stands in, a no-op)
+                            return vec!["--version".into()];
+                        }
+                        vec![
+                            "package".into(),
+                            "--no-verify".into(),
+                            "--exclude-lockfile".into(),
+                            "--allow-dirty".into(),
+                            "-p".into(),
+                            k.into(),
+                        ]
+                    },
+                    &mut report,
+                    &mut errors,
+                );
             }
             // each crate's package as its artifact
             if let Ok(l) = &laid {
                 for (id, krate) in &l.targets {
                     let dest = out.join(id.name.replace('/', "-"));
                     let _ = std::fs::create_dir_all(&dest);
-                    for e in std::fs::read_dir(l.dir.join("target/package")).into_iter().flatten().flatten() {
+                    for e in std::fs::read_dir(l.dir.join("target/package"))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                    {
                         let n = e.file_name().to_string_lossy().to_string();
                         if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
                             let _ = std::fs::copy(e.path(), dest.join(&n));
@@ -1575,74 +2454,150 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             // (the repository's ignore rules a build backend read above each project, from its version's graph: in the
             // project's own .gitignore, as they applied where it was built)
             for (_, hash, dir) in &list {
-                let Some(rules) = graph_of(hash).and_then(|g| g["manifests"][".gitignore"].as_str().map(String::from)) else { continue };
+                let Some(rules) = graph_of(hash)
+                    .and_then(|g| g["manifests"][".gitignore"].as_str().map(String::from))
+                else {
+                    continue;
+                };
                 let p = ws.root.join(dir).join(".gitignore");
                 let own = std::fs::read_to_string(&p).unwrap_or_default();
                 if !own.contains(rules.trim()) {
-                    let _ = std::fs::write(&p, if own.is_empty() { rules } else { format!("{}\n{rules}", own.trim_end()) });
+                    let _ = std::fs::write(
+                        &p,
+                        if own.is_empty() {
+                            rules
+                        } else {
+                            format!("{}\n{rules}", own.trim_end())
+                        },
+                    );
                 }
             }
             // install: exactly what each version's graph recorded, where the env can (else its regular install)
             let start = now();
             if wants("install") {
-                let install_failed = install_core(ws, &repo, env, &list, &run_dirs, &out_root, wants("test"));
-                report.tasks.push(task("install", start, &install_failed, None));
+                let install_failed =
+                    install_core(ws, &repo, env, &list, &run_dirs, &out_root, wants("test"));
+                report
+                    .tasks
+                    .push(task("install", start, &install_failed, None));
                 errors.insert("install", install_failed);
             } else {
-                report.tasks.push(task("install", start, &[], Some(not_asked.clone())));
+                report
+                    .tasks
+                    .push(task("install", start, &[], Some(not_asked.clone())));
             }
             // compile
             let start = now();
             if wants("compile") {
-                let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
-                report.tasks.push(task("compile", start, &compile_failed, None));
+                let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| {
+                    dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect()
+                });
+                report
+                    .tasks
+                    .push(task("compile", start, &compile_failed, None));
                 errors.insert("compile", compile_failed);
             } else {
-                report.tasks.push(task("compile", start, &[], Some(not_asked.clone())));
+                report
+                    .tasks
+                    .push(task("compile", start, &[], Some(not_asked.clone())));
             }
             // tests: the components with test files, in one run
             let start = now();
-            let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
-                let specs = test_files(env, &ws.root.join(d));
-                (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
-            }).collect();
+            let with_tests: Vec<(String, Vec<String>)> = list
+                .iter()
+                .filter_map(|(_, _, d)| {
+                    let specs = test_files(env, &ws.root.join(d));
+                    (!specs.is_empty()).then(|| {
+                        (
+                            d.clone(),
+                            specs.into_iter().map(|s| format!("{d}/{s}")).collect(),
+                        )
+                    })
+                })
+                .collect();
             let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
                 Vec::new()
             } else {
                 match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
                     Ok(true) => Vec::new(),
-                    Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
-                    Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
+                    Ok(false) => with_tests
+                        .iter()
+                        .map(|(d, _)| {
+                            (
+                                d.clone(),
+                                format!("{} failed (see its output above)", env.test_label(ws)),
+                            )
+                        })
+                        .collect(),
+                    Err(e) => with_tests
+                        .iter()
+                        .map(|(d, _)| (d.clone(), format!("{e:#}")))
+                        .collect(),
                 }
             };
-            let skipped = if !wants("test") { Some(not_asked.clone()) } else { with_tests.is_empty().then(|| "no test files".to_string()) };
-            report.tasks.push(task("test", start, &test_failed, skipped));
+            let skipped = if !wants("test") {
+                Some(not_asked.clone())
+            } else {
+                with_tests.is_empty().then(|| "no test files".to_string())
+            };
+            report
+                .tasks
+                .push(task("test", start, &test_failed, skipped));
             errors.insert("test", test_failed);
             // the isolated build: each component's artifact
             let start = now();
-            let named: Vec<(String, String)> = list.iter().map(|(id, _, d)| (d.clone(), id.name.replace('/', "-"))).collect();
+            let named: Vec<(String, String)> = list
+                .iter()
+                .map(|(id, _, d)| (d.clone(), id.name.replace('/', "-")))
+                .collect();
             let mut built: Vec<crate::core_envs::Built> = Vec::new();
             // (the artifact step: `wheel`, `jar`, `build`)
             let artifact_asked = ["build", "wheel", "jar"].iter().any(|n| wants(n));
             if !artifact_asked {
-                report.tasks.push(task("build", start, &[], Some(not_asked.clone())));
+                report
+                    .tasks
+                    .push(task("build", start, &[], Some(not_asked.clone())));
                 errors.insert("build", Vec::new());
             }
-            let build_failed: Vec<(String, String)> = if !artifact_asked { Vec::new() } else { match env.build(ws, &named, &out, &mut |b| built.push(b)) {
-                Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
-                Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
-            } };
+            let build_failed: Vec<(String, String)> = if !artifact_asked {
+                Vec::new()
+            } else {
+                match env.build(ws, &named, &out, &mut |b| built.push(b)) {
+                    Ok(()) => named
+                        .iter()
+                        .filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok))
+                        .map(|(d, _)| {
+                            (
+                                d.clone(),
+                                "its build failed (see its output above)".to_string(),
+                            )
+                        })
+                        .collect(),
+                    Err(e) => named
+                        .iter()
+                        .map(|(d, _)| (d.clone(), format!("{e:#}")))
+                        .collect(),
+                }
+            };
             if artifact_asked {
                 let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
-                report.tasks.push(task(build_how_other, start, &build_failed, None));
+                report
+                    .tasks
+                    .push(task(build_how_other, start, &build_failed, None));
                 errors.insert("build", build_failed);
                 build_how = build_how_other;
             }
         }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
-            let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
-            let failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
+            let mut v = Version::load(&repo, hash)?
+                .ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+            let failed_why: Vec<String> = errors
+                .values()
+                .flatten()
+                .filter(|(d, _)| d == dir)
+                .map(|(_, why)| why.clone())
+                .collect();
             let pipeline: Vec<Value> = report.tasks.iter().rev().take(4).rev().map(|t| {
                 let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
                 json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
@@ -1651,10 +2606,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let name = id.name.replace('/', "-");
             let art_dir = out.join(&name);
             let mut files = Vec::new();
-            for e in std::fs::read_dir(&art_dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
+            for e in std::fs::read_dir(&art_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_file())
+            {
                 let rel = e.file_name().to_string_lossy().to_string();
                 let obj = RawObject::source(std::fs::read(e.path())?);
-                files.push(json!({ "relativePath": format!("{build_how}/{rel}"), "file": obj.hash }));
+                files.push(
+                    json!({ "relativePath": format!("{build_how}/{rel}"), "file": obj.hash }),
+                );
                 repo.write(&obj)?;
             }
             // (a package file: a crate's isolated build is a check, not a package yet)
@@ -1666,9 +2628,15 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 v.value["buildStatus"] = json!("failed");
                 report.failed.push((id.clone(), failed_why.join("; ")));
             } else {
-                report.built.push((id.clone(), format!("{}@{}", id, v.value["version"].as_str().unwrap_or(hash))));
+                report.built.push((
+                    id.clone(),
+                    format!("{}@{}", id, v.value["version"].as_str().unwrap_or(hash)),
+                ));
             }
-            repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
+            repo.write_compressed(
+                hash,
+                &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?,
+            )?;
         }
     }
     let _ = std::fs::remove_dir_all(&out_root);
@@ -1683,17 +2651,36 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
 /// `with_dev`: the components' dev dependencies too (their tests run).
 /// `run`: every component of this build (id → its dir): one another group builds is installed from its folder too.
 #[allow(clippy::too_many_arguments)]
-fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core_envs::CoreEnv, list: &[&(ComponentId, String, String)], run: &std::collections::HashMap<String, String>, out_root: &Path, with_dev: bool) -> Vec<(String, String)> {
+fn install_core(
+    ws: &Workspace,
+    repo: &Repository,
+    env: &'static dyn crate::core_envs::CoreEnv,
+    list: &[&(ComponentId, String, String)],
+    run: &std::collections::HashMap<String, String>,
+    out_root: &Path,
+    with_dev: bool,
+) -> Vec<(String, String)> {
     let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
-    let fail_all = |why: String| dirs.iter().map(|d| (d.clone(), why.clone())).collect::<Vec<_>>();
+    let fail_all = |why: String| {
+        dirs.iter()
+            .map(|d| (d.clone(), why.clone()))
+            .collect::<Vec<_>>()
+    };
     let graph_of = |hash: &str| -> Option<Value> {
         let v = Version::load(repo, hash).ok()??;
-        let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+        let g = repo
+            .load(v.value["dependenciesGraphRef"].as_str()?)
+            .ok()??
+            .json_value()
+            .ok()?;
         (g["schemaVersion"] == "bitx/1").then_some(g)
     };
     let graphs: Vec<Option<Value>> = list.iter().map(|(_, h, _)| graph_of(h)).collect();
     let regular = || match env.install(ws, &dirs, true) {
-        Ok(crate::toolchain::Installed::Failed) => fail_all(format!("installing its dependencies failed ({})", env.install_command())),
+        Ok(crate::toolchain::Installed::Failed) => fail_all(format!(
+            "installing its dependencies failed ({})",
+            env.install_command()
+        )),
         Ok(_) => Vec::new(),
         Err(e) => fail_all(format!("{e:#}")),
     };
@@ -1702,7 +2689,8 @@ fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core
     }
     let graphs: Vec<Value> = graphs.into_iter().flatten().collect();
     // the workspace components the graphs depend on: this run's from their folders, the rest from their builds
-    let in_run: std::collections::HashMap<String, &String> = run.iter().map(|(id, d)| (id.clone(), d)).collect();
+    let in_run: std::collections::HashMap<String, &String> =
+        run.iter().map(|(id, d)| (id.clone(), d)).collect();
     // (only those the build needs here: through edges whose markers hold, dev ones when tests run)
     let needed = env.needed_packages(&graphs, with_dev);
     let mut local: Vec<String> = dirs.clone();
@@ -1710,7 +2698,9 @@ fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core
     let wheel_dir = out_root.join("dependencies");
     for g in &graphs {
         for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
-            let Some(component) = node["component"].as_str().filter(|_| pkg.contains('@')) else { continue };
+            let Some(component) = node["component"].as_str().filter(|_| pkg.contains('@')) else {
+                continue;
+            };
             if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
                 continue;
             }
@@ -1723,13 +2713,19 @@ fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core
             }
             match built_package(repo, id, version, &wheel_dir) {
                 Some(files) => wheels.extend(files),
-                None => return fail_all(format!("its dependency {component} has no build to install (sign it first)")),
+                None => {
+                    return fail_all(format!(
+                        "its dependency {component} has no build to install (sign it first)"
+                    ))
+                }
             }
         }
     }
     match env.install_from_graphs(ws, &graphs, &local, &wheels, with_dev) {
         None => regular(),
-        Some(Ok(crate::toolchain::Installed::Failed)) => fail_all("installing the dependencies its version recorded failed (see the output above)".into()),
+        Some(Ok(crate::toolchain::Installed::Failed)) => fail_all(
+            "installing the dependencies its version recorded failed (see the output above)".into(),
+        ),
         Some(Ok(_)) => Vec::new(),
         Some(Err(e)) => fail_all(format!("{e:#}")),
     }
@@ -1744,7 +2740,12 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
         .as_array()?
         .iter()
         .filter(|e| ext_id(e).as_deref() == Some(BUILDER))
-        .flat_map(|e| e["data"]["artifacts"].as_array().cloned().unwrap_or_default())
+        .flat_map(|e| {
+            e["data"]["artifacts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
         .find(|a| matches!(a["name"].as_str(), Some("wheel" | "jar")))?;
     let mut out = Vec::new();
     std::fs::create_dir_all(dir).ok()?;
@@ -1760,18 +2761,26 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
 
 /// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
 fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
-    let Some(patterns) = env.test_patterns() else { return Vec::new() };
+    let Some(patterns) = env.test_patterns() else {
+        return Vec::new();
+    };
     // (`test = false` in its manifest: its tests are the repository's own CI's)
     if env.tests_off(dir) {
         return Vec::new();
     }
-    let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+    let set =
+        crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter_map(|e| {
-            let rel = e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+            let rel = e
+                .path()
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
             (set.is_match(&rel) || env.is_test_file(&rel, e.path())).then_some(rel)
         })
         .collect();

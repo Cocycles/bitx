@@ -48,7 +48,14 @@ fn deprecation_config(h: &Helper, id: &str) -> Value {
         .into_iter()
         .flatten()
         .find(|s| s["title"] == "configuration")
-        .and_then(|s| s["json"].as_array().into_iter().flatten().find(|e| e["id"] == DEPRECATION).cloned())
+        .and_then(|s| {
+            s["json"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["id"] == DEPRECATION)
+                .cloned()
+        })
         .unwrap_or(Value::Null)
 }
 
@@ -70,7 +77,11 @@ fn section(h: &Helper, key: &str) -> Vec<String> {
         .as_array()
         .unwrap_or_else(|| panic!("status has no {key}: {s}"))
         .iter()
-        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string()))
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| e["id"].as_str().unwrap_or_default().to_string())
+        })
         .map(|id| id.split('@').next().unwrap().to_string())
         .collect()
 }
@@ -88,7 +99,14 @@ fn all_issues(h: &Helper) -> Vec<String> {
 }
 
 fn bitmap_names(h: &Helper) -> Vec<String> {
-    let mut v: Vec<String> = h.bitmap().as_object().unwrap().keys().filter(|k| !k.starts_with('$')).cloned().collect();
+    let mut v: Vec<String> = h
+        .bitmap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !k.starts_with('$'))
+        .cloned()
+        .collect();
     v.sort();
     v
 }
@@ -108,7 +126,10 @@ fn tagged_then_deprecated() -> Helper {
 fn deprecate_tagged_component_shows_deprecated_and_modified() {
     let h = tagged_then_deprecated();
     assert_eq!(deprecation_config(&h, "comp2")["config"]["deprecate"], true);
-    assert_eq!(section(&h, "modifiedComponents"), vec![format!("{R}/comp2")]);
+    assert_eq!(
+        section(&h, "modifiedComponents"),
+        vec![format!("{R}/comp2")]
+    );
 }
 
 /// deprecate tagged component › tagging the component › the component should not be modified; bit show should show
@@ -118,9 +139,17 @@ fn deprecate_tagged_component_shows_deprecated_and_modified() {
 fn deprecate_tagged_component_then_tag() {
     let h = tagged_then_deprecated();
     h.bit("tag");
-    assert!(section(&h, "modifiedComponents").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "modifiedComponents").is_empty(),
+        "{}",
+        h.status()
+    );
     assert_eq!(deprecation_config(&h, "comp2")["config"]["deprecate"], true);
-    assert!(h.bitmap()["comp2"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp2"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
     assert_eq!(h.listed(&format!("{R}/comp2"))["deprecated"], true);
 }
 
@@ -135,7 +164,11 @@ fn deprecated_tagged_exported() -> Helper {
 #[test]
 fn deprecate_tagged_component_then_export() {
     let h = deprecated_tagged_exported();
-    assert!(h.bitmap()["comp2"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp2"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// … exporting › importing a deprecated component › should indicate that the component is deprecated (as state: the
@@ -155,8 +188,16 @@ fn list_of_a_remote_deprecated_component() {
     let a = deprecated_tagged_exported();
     let b = a.another_workspace("ws2", R);
     let list = b.json(&format!("list {R}"));
-    let comp2 = list.as_array().into_iter().flatten().find(|c| c["id"] == format!("{R}/comp2")).cloned();
-    assert_eq!(comp2.unwrap_or_else(|| panic!("comp2 not listed: {list}"))["deprecated"], true);
+    let comp2 = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == format!("{R}/comp2"))
+        .cloned();
+    assert_eq!(
+        comp2.unwrap_or_else(|| panic!("comp2 not listed: {list}"))["deprecated"],
+        true
+    );
 }
 
 /// … exporting › importing all scope › should not include deprecated by default; importing all scope with
@@ -182,11 +223,19 @@ fn deprecate_and_undeprecate_by_pattern() {
     let h = tagged(3);
     h.bit("deprecate \"**\"");
     for id in ["comp1", "comp2", "comp3"] {
-        assert_eq!(deprecation_config(&h, id)["config"]["deprecate"], true, "{id}");
+        assert_eq!(
+            deprecation_config(&h, id)["config"]["deprecate"],
+            true,
+            "{id}"
+        );
     }
     h.bit("undeprecate \"**\"");
     for id in ["comp1", "comp2", "comp3"] {
-        assert_eq!(deprecation_config(&h, id)["config"]["deprecate"], false, "{id}");
+        assert_eq!(
+            deprecation_config(&h, id)["config"]["deprecate"],
+            false,
+            "{id}"
+        );
     }
 }
 
@@ -197,7 +246,11 @@ fn new_id_with_a_multi_match_pattern_fails() {
     let h = tagged(3);
     h.fails("deprecate \"**\" --new-id comp1");
     for id in ["comp1", "comp2", "comp3"] {
-        assert_ne!(deprecation_config(&h, id)["config"]["deprecate"], true, "{id}");
+        assert_ne!(
+            deprecation_config(&h, id)["config"]["deprecate"],
+            true,
+            "{id}"
+        );
     }
 }
 
@@ -207,7 +260,11 @@ fn new_id_with_a_multi_match_pattern_fails() {
 fn undeprecating_not_deprecated_components_changes_nothing() {
     let h = tagged(3);
     h.bit("undeprecate \"**\"");
-    assert!(section(&h, "modifiedComponents").is_empty(), "{}", h.status());
+    assert!(
+        section(&h, "modifiedComponents").is_empty(),
+        "{}",
+        h.status()
+    );
     for id in ["comp1", "comp2", "comp3"] {
         assert!(h.bitmap()[id].get("config").is_none(), "{}", h.bitmap());
     }
@@ -297,7 +354,12 @@ fn staged_range_deprecation_in_log() {
     h.bit("deprecate comp1 --range 0.0.1");
     let entry = |h: &Helper, tag: &str| -> Value {
         let log = h.json("log comp1");
-        log.as_array().into_iter().flatten().find(|l| l["tag"] == tag).cloned().unwrap_or_else(|| panic!("{tag}: {log}"))
+        log.as_array()
+            .into_iter()
+            .flatten()
+            .find(|l| l["tag"] == tag)
+            .cloned()
+            .unwrap_or_else(|| panic!("{tag}: {log}"))
     };
     assert_eq!(entry(&h, "0.0.1")["deprecated"], true);
     assert_eq!(entry(&h, "0.0.2")["deprecated"], false);
@@ -311,7 +373,11 @@ fn an_invalid_range_fails() {
     let h = tagged(1);
     let out = h.fails("deprecate comp1 --range \"not-a-range\"");
     assert!(out.to_lowercase().contains("invalid"), "{out}");
-    assert!(h.bitmap()["comp1"].get("config").is_none(), "{}", h.bitmap());
+    assert!(
+        h.bitmap()["comp1"].get("config").is_none(),
+        "{}",
+        h.bitmap()
+    );
 }
 
 /// deprecating with --range when it overlaps the current version › should show the component as deprecated; when the

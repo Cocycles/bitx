@@ -28,7 +28,9 @@ impl Obj for JsonObj {
     }
     fn field(&self, name: &str, _: &Args) -> Result<Out> {
         let v = self.v.get(name).cloned().unwrap_or(Value::Null);
-        let Some((_, ty)) = self.nested.iter().find(|(f, _)| *f == name) else { return Ok(Out::Json(v)) };
+        let Some((_, ty)) = self.nested.iter().find(|(f, _)| *f == name) else {
+            return Ok(Out::Json(v));
+        };
         Ok(wrap(ty, v))
     }
 }
@@ -53,21 +55,52 @@ impl Obj for Query {
     fn field(&self, name: &str, args: &Args) -> Result<Out> {
         let snap = self.ui.model.snapshot();
         Ok(match name {
-            "workspace" => Out::obj(WorkspaceObj { snap, ui: self.ui.clone() }),
-            "getHost" => Out::obj(Host { snap, ui: self.ui.clone() }),
-            "getTests" | "getDocs" | "getSchema" => return Host { snap, ui: self.ui.clone() }.field(name, args),
+            "workspace" => Out::obj(WorkspaceObj {
+                snap,
+                ui: self.ui.clone(),
+            }),
+            "getHost" => Out::obj(Host {
+                snap,
+                ui: self.ui.clone(),
+            }),
+            "getTests" | "getDocs" | "getSchema" => {
+                return Host {
+                    snap,
+                    ui: self.ui.clone(),
+                }
+                .field(name, args)
+            }
             "getCurrentUser" => wrap("CloudUser", self.ui.cloud.current_user()),
             "isLoggedIn" => (!self.ui.cloud.current_user().is_null()).into(),
             "loginUrl" => self.ui.cloud.login_url().into(),
             "getCloudScopes" => {
-                let ids: Vec<String> = args.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                let ids: Vec<String> = args
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 wrap("CloudScope", self.ui.cloud.scopes(&ids))
             }
             // { "@teambit/<name>": "<core aspect id>" }
             "coreAspects" => Out::Json(Value::Object(
                 crate::deps::core_aspects::CORE_ASPECT_IDS
                     .iter()
-                    .map(|id| (format!("@teambit/{}", id.split_once('/').map(|(_, n)| n).unwrap_or(id).replace('/', ".")), Value::String(id.to_string())))
+                    .map(|id| {
+                        (
+                            format!(
+                                "@teambit/{}",
+                                id.split_once('/')
+                                    .map(|(_, n)| n)
+                                    .unwrap_or(id)
+                                    .replace('/', ".")
+                            ),
+                            Value::String(id.to_string()),
+                        )
+                    })
                     .collect(),
             )),
             "lanes" => Out::obj(super::lanes::Lanes::new(self.ui.clone(), args)),
@@ -108,10 +141,26 @@ impl Obj for WorkspaceObj {
             "icon" => self.snap.icon.clone().into(),
             "components" => {
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize).unwrap_or(usize::MAX);
-                Out::List(self.snap.comps.iter().skip(offset).take(limit).map(|c| Out::obj(CompObj::new(c.clone(), self.ui.clone()))).collect())
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|l| l as usize)
+                    .unwrap_or(usize::MAX);
+                Out::List(
+                    self.snap
+                        .comps
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|c| Out::obj(CompObj::new(c.clone(), self.ui.clone())))
+                        .collect(),
+                )
             }
-            "getComponent" => match args.get("id").and_then(|v| v.as_str()).and_then(|id| self.snap.find(id)) {
+            "getComponent" => match args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| self.snap.find(id))
+            {
                 Some(c) => Out::obj(CompObj::new(c.clone(), self.ui.clone())),
                 None => Out::null(),
             },
@@ -134,7 +183,10 @@ impl Obj for Host {
         let comp = || id.and_then(|i| self.ui.model.component(&self.snap, i));
         Ok(match name {
             // Bit's quirk: the host's name, qualified by the request's extensionId/host variable
-            "id" => match super::gql::variable("extensionId").or_else(|| super::gql::variable("host")).and_then(|v| v.as_str().map(String::from)) {
+            "id" => match super::gql::variable("extensionId")
+                .or_else(|| super::gql::variable("host"))
+                .and_then(|v| v.as_str().map(String::from))
+            {
                 Some(ext) => format!("{}/{ext}", self.snap.name).into(),
                 None => self.snap.name.clone().into(),
             },
@@ -144,10 +196,29 @@ impl Obj for Host {
                 None => Out::null(),
             },
             "getMany" => {
-                let ids: Vec<String> = args.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                Out::List(ids.iter().filter_map(|i| self.ui.model.component(&self.snap, i)).map(|c| Out::obj(CompObj::new(c, self.ui.clone()))).collect())
+                let ids: Vec<String> = args
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Out::List(
+                    ids.iter()
+                        .filter_map(|i| self.ui.model.component(&self.snap, i))
+                        .map(|c| Out::obj(CompObj::new(c, self.ui.clone())))
+                        .collect(),
+                )
             }
-            "list" => Out::List(self.snap.comps.iter().map(|c| Out::obj(CompObj::new(c.clone(), self.ui.clone()))).collect()),
+            "list" => Out::List(
+                self.snap
+                    .comps
+                    .iter()
+                    .map(|c| Out::obj(CompObj::new(c.clone(), self.ui.clone())))
+                    .collect(),
+            ),
             "getDocs" => match comp() {
                 Some(c) => super::docs::docs(&c),
                 None => super::docs::empty(),
@@ -156,15 +227,36 @@ impl Obj for Host {
             // the answer Bit gives for a side without a schema
             "apiDiff" => api_diff_unavailable(),
             "apiDiffs" => {
-                let n = args.get("pairs").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let n = args
+                    .get("pairs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize).unwrap_or(usize::MAX);
-                Out::List((0..n).skip(offset).take(limit).map(|_| api_diff_unavailable()).collect())
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|l| l as usize)
+                    .unwrap_or(usize::MAX);
+                Out::List(
+                    (0..n)
+                        .skip(offset)
+                        .take(limit)
+                        .map(|_| api_diff_unavailable())
+                        .collect(),
+                )
             }
             "compareComponents" => {
-                let pairs = args.get("pairs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let pairs = args
+                    .get("pairs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let limit = args.get("limit").and_then(|v| v.as_u64()).map(|l| l as usize);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|l| l as usize);
                 super::compare::compare(&self.ui, &self.snap, &pairs, offset, limit)
             }
             // test results exist after a build (bitx runs tests in the terminal)
@@ -172,13 +264,23 @@ impl Obj for Host {
             "getTests" => match comp() {
                 Some(c) => {
                     let results = super::artifacts::tests(&self.ui, &c).unwrap_or_else(|| json!({ "testFiles": null, "success": null, "start": null, "coverage": null }));
-                    Out::obj(JsonObj { ty: "Tests", v: json!({ "loading": false, "testsResults": results }), nested: &[("testsResults", "TestsResults")] })
+                    Out::obj(JsonObj {
+                        ty: "Tests",
+                        v: json!({ "loading": false, "testsResults": results }),
+                        nested: &[("testsResults", "TestsResults")],
+                    })
                 }
                 None => Out::null(),
             },
             // the API reference needs the TypeScript schema extractor: the empty schema until then
             // the build's schema (Bit's own extraction), else bitx's from the files
-            "getSchema" => match comp().map(|c| (super::artifacts::schema(&self.ui, &c).or_else(|| super::artifacts::extract(&self.ui, &c)), c)) {
+            "getSchema" => match comp().map(|c| {
+                (
+                    super::artifacts::schema(&self.ui, &c)
+                        .or_else(|| super::artifacts::extract(&self.ui, &c)),
+                    c,
+                )
+            }) {
                 Some((Some(schema), _)) => Out::Json(schema),
                 Some((None, c)) => Out::Json(json!({
                     "__schema": "APISchema",
@@ -207,22 +309,40 @@ impl CompObj {
 
     /// the env with its version (`bitdev.react/react-env@bf88…`), as the envs aspect resolves it
     pub fn env_id(&self) -> Option<String> {
-        self.c.report.env.clone().or_else(|| self.c.data(ENVS)["id"].as_str().map(String::from))
+        self.c
+            .report
+            .env
+            .clone()
+            .or_else(|| self.c.data(ENVS)["id"].as_str().map(String::from))
     }
 }
 
 pub fn component_id(c: &Comp) -> Out {
-    let version = if c.version.is_empty() { Value::Null } else { Value::String(c.version.clone()) };
-    Out::obj(JsonObj { ty: "ComponentID", v: json!({ "name": c.id.name, "scope": c.id.scope, "version": version }), nested: &[] })
+    let version = if c.version.is_empty() {
+        Value::Null
+    } else {
+        Value::String(c.version.clone())
+    };
+    Out::obj(JsonObj {
+        ty: "ComponentID",
+        v: json!({ "name": c.id.name, "scope": c.id.scope, "version": version }),
+        nested: &[],
+    })
 }
 
 /// `react-ssr` → `React Ssr` (Bit's component displayName)
 pub fn display_name(name: &str) -> String {
     let last = name.rsplit('/').next().unwrap_or(name);
-    last.split('-').filter(|t| !t.is_empty()).map(|t| {
-        let mut c = t.chars();
-        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-    }).collect::<Vec<_>>().join(" ")
+    last.split('-')
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let mut c = t.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `AllLiveControlsDemo` → `All live controls demo` (humanize-string over decamelize)
@@ -233,16 +353,27 @@ pub fn humanize(id: &str) -> String {
         let prev = i.checked_sub(1).map(|j| chars[j]);
         let next = chars.get(i + 1).copied();
         let boundary = ch.is_uppercase()
-            && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit() || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase())));
+            && prev.is_some_and(|p| {
+                p.is_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+            });
         if boundary {
             out.push('_');
         }
         out.push(ch);
     }
-    let words: Vec<String> = out.to_lowercase().split(|c: char| c == '_' || c == '-' || c.is_whitespace()).filter(|w| !w.is_empty()).map(String::from).collect();
+    let words: Vec<String> = out
+        .to_lowercase()
+        .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
     let joined = words.join(" ");
     let mut c = joined.chars();
-    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
 }
 
 const DEFAULT_ICON: &str = "https://static.bit.dev/extensions-icons/default.svg";
@@ -260,32 +391,66 @@ impl Obj for CompObj {
             // tags include orphaned versions (tags kept from a removed history), as Bit's do
             "latest" => match &c.model {
                 Some(m) if m.head().is_some() => {
-                    let all: Vec<(String, String)> = m.tags().into_iter().chain(m.orphaned_tags()).collect();
-                    all.iter().filter_map(|(t, _)| crate::semver::Semver::parse(t).map(|s| (s, t.clone()))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, t)| t).or_else(|| m.head()).into()
+                    let all: Vec<(String, String)> =
+                        m.tags().into_iter().chain(m.orphaned_tags()).collect();
+                    all.iter()
+                        .filter_map(|(t, _)| {
+                            crate::semver::Semver::parse(t).map(|s| (s, t.clone()))
+                        })
+                        .max_by(|a, b| a.0.cmp(&b.0))
+                        .map(|(_, t)| t)
+                        .or_else(|| m.head())
+                        .into()
                 }
                 _ => Out::null(),
             },
             "tags" => {
-                let mut tags: Vec<(String, String)> = c.model.as_ref().map(|m| m.tags().into_iter().chain(m.orphaned_tags()).collect()).unwrap_or_default();
-                tags.sort_by(|a, b| match (crate::semver::Semver::parse(&a.0), crate::semver::Semver::parse(&b.0)) {
-                    (Some(x), Some(y)) => x.cmp(&y),
-                    _ => a.0.cmp(&b.0),
+                let mut tags: Vec<(String, String)> = c
+                    .model
+                    .as_ref()
+                    .map(|m| m.tags().into_iter().chain(m.orphaned_tags()).collect())
+                    .unwrap_or_default();
+                tags.sort_by(|a, b| {
+                    match (
+                        crate::semver::Semver::parse(&a.0),
+                        crate::semver::Semver::parse(&b.0),
+                    ) {
+                        (Some(x), Some(y)) => x.cmp(&y),
+                        _ => a.0.cmp(&b.0),
+                    }
                 });
-                wrap("Tag", Value::Array(tags.into_iter().map(|(v, h)| json!({ "version": v, "hash": h })).collect()))
+                wrap(
+                    "Tag",
+                    Value::Array(
+                        tags.into_iter()
+                            .map(|(v, h)| json!({ "version": v, "hash": h }))
+                            .collect(),
+                    ),
+                )
             }
             // the preview's bundle size, recorded by a build
             "size" => {
-                let size = c.data("teambit.pipelines/builder")["aspectsData"].as_array().and_then(|a| a.iter().find(|x| x["aspectId"] == PREVIEW)).map(|x| x["data"]["size"].clone()).unwrap_or(Value::Null);
+                let size = c.data("teambit.pipelines/builder")["aspectsData"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|x| x["aspectId"] == PREVIEW))
+                    .map(|x| x["data"]["size"].clone())
+                    .unwrap_or(Value::Null);
                 wrap("ComponentSize", size)
             }
             "issuesCount" => {
                 let st = self.ui.model.snapshot();
                 let n = st.status.get(&c.key()).map(|s| {
                     let i = &s.issues;
-                    [!i.missing_packages.is_empty(), !i.relative_to_components.is_empty(), i.self_reference, !i.import_non_main.is_empty(), s.main_file_missing]
-                        .iter()
-                        .filter(|b| **b)
-                        .count()
+                    [
+                        !i.missing_packages.is_empty(),
+                        !i.relative_to_components.is_empty(),
+                        i.self_reference,
+                        !i.import_non_main.is_empty(),
+                        s.main_file_missing,
+                    ]
+                    .iter()
+                    .filter(|b| **b)
+                    .count()
                 });
                 n.unwrap_or(0).into()
             }
@@ -295,10 +460,12 @@ impl Obj for CompObj {
                 let is_new = c.model.as_ref().and_then(|m| m.head()).is_none();
                 // the latest tag isn't the head (the lane's, on a lane)
                 let outdated = !is_new
-                    && c.model.as_ref().is_some_and(|m| match (m.latest_tag(), st.head_of(c)) {
-                        (Some((_, tag_hash)), Some(head)) => tag_hash != head,
-                        _ => false,
-                    });
+                    && c.model
+                        .as_ref()
+                        .is_some_and(|m| match (m.latest_tag(), st.head_of(c)) {
+                            (Some((_, tag_hash)), Some(head)) => tag_hash != head,
+                            _ => false,
+                        });
                 let v = json!({
                     "isNew": is_new,
                     "isDeleted": s.locally_removed,
@@ -308,15 +475,34 @@ impl Obj for CompObj {
                     "isOutdated": outdated,
                     "modifyInfo": { "hasModifiedFiles": !is_new && c.modified, "hasModifiedDependencies": s.auto_tag_pending },
                 });
-                Out::obj(JsonObj { ty: "ComponentStatus", v, nested: &[("modifyInfo", "ModifyInfo")] })
+                Out::obj(JsonObj {
+                    ty: "ComponentStatus",
+                    v,
+                    nested: &[("modifyInfo", "ModifyInfo")],
+                })
             }
             "packageName" => crate::deps::detect::component_package_name(&c.id).into(),
             "mainFile" => c.main_file.clone().into(),
             "buildStatus" => c.value["buildStatus"].as_str().unwrap_or("pending").into(),
-            "description" => c.data(DOCS)["doc"]["props"].as_array().and_then(|p| p.iter().find(|x| x["name"] == "description")).and_then(|x| x["value"].as_str()).unwrap_or_default().into(),
-            "labels" => c.data(DOCS)["doc"]["props"].as_array().and_then(|p| p.iter().find(|x| x["name"] == "labels")).map(|x| x["value"].clone()).unwrap_or(json!([])).into(),
+            "description" => c.data(DOCS)["doc"]["props"]
+                .as_array()
+                .and_then(|p| p.iter().find(|x| x["name"] == "description"))
+                .and_then(|x| x["value"].as_str())
+                .unwrap_or_default()
+                .into(),
+            "labels" => c.data(DOCS)["doc"]["props"]
+                .as_array()
+                .and_then(|p| p.iter().find(|x| x["name"] == "labels"))
+                .map(|x| x["value"].clone())
+                .unwrap_or(json!([]))
+                .into(),
             "aspects" => {
-                let include: Option<Vec<String>> = args.get("include").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                let include: Option<Vec<String>> =
+                    args.get("include").and_then(|v| v.as_array()).map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    });
                 let items = c.value["extensions"].as_array().into_iter().flatten().filter_map(|e| {
                     let id = crate::models::ext_id(e)?;
                     if include.as_ref().is_some_and(|inc| !inc.contains(&id)) {
@@ -338,17 +524,32 @@ impl Obj for CompObj {
                 let mut items: Vec<Out> = items.collect();
                 // aspects every component gets when it loads (not stored)
                 let snap = self.ui.model.snapshot();
-                let loaded: &[(&str, bool)] = &[("teambit.harmony/application", true), ("teambit.workspace/workspace-root", snap.root_components)];
+                let loaded: &[(&str, bool)] = &[
+                    ("teambit.harmony/application", true),
+                    ("teambit.workspace/workspace-root", snap.root_components),
+                ];
                 for (id, on) in loaded {
                     let present = c.extension(id).is_some();
-                    if *on && !present && include.as_ref().is_none_or(|inc| inc.iter().any(|i| i == id)) {
-                        items.push(Out::obj(JsonObj { ty: "Aspect", v: json!({ "id": id, "config": {}, "data": {}, "icon": DEFAULT_ICON }), nested: &[] }));
+                    if *on
+                        && !present
+                        && include
+                            .as_ref()
+                            .is_none_or(|inc| inc.iter().any(|i| i == id))
+                    {
+                        items.push(Out::obj(JsonObj {
+                            ty: "Aspect",
+                            v: json!({ "id": id, "config": {}, "data": {}, "icon": DEFAULT_ICON }),
+                            nested: &[],
+                        }));
                     }
                 }
                 Out::List(items)
             }
             "compositions" => {
-                let items = c.data(COMPOSITIONS)["compositions"].as_array().cloned().unwrap_or_default();
+                let items = c.data(COMPOSITIONS)["compositions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let items: Vec<Value> = items
                     .into_iter()
                     .map(|mut x| {
@@ -375,43 +576,99 @@ impl Obj for CompObj {
                     "onlyOverview": p["onlyOverview"].as_bool().unwrap_or(false),
                     "useNameParam": p["useNameParam"].as_bool().unwrap_or(false),
                 });
-                Out::obj(JsonObj { ty: "Preview", v, nested: &[] })
+                Out::obj(JsonObj {
+                    ty: "Preview",
+                    v,
+                    nested: &[],
+                })
             }
             "deprecation" => {
                 let d = c.config(DEPRECATION);
                 let v = json!({ "isDeprecate": d["deprecate"].as_bool().unwrap_or(false), "newId": d["newId"].clone(), "range": d["range"].clone() });
-                Out::obj(JsonObj { ty: "DeprecationInfo", v, nested: &[] })
+                Out::obj(JsonObj {
+                    ty: "DeprecationInfo",
+                    v,
+                    nested: &[],
+                })
             }
             // the env's running dev server (a versioned request never has one, as in Bit)
             "server" => {
-                let versioned = super::gql::variable("id").and_then(|v| v.as_str().map(|s| s.contains('@'))).unwrap_or(false);
-                let served = if versioned { None } else { self.env_id().and_then(|env| self.ui.dev_server_for(&env)) };
-                let v = match served {
-                    Some(main_env) => json!({ "id": format!("server-{main_env}"), "env": main_env, "url": self.ui.preview_url(&main_env), "host": null, "basePath": null }),
-                    None => json!({ "id": "no-server", "env": null, "url": null, "host": null, "basePath": null }),
+                let versioned = super::gql::variable("id")
+                    .and_then(|v| v.as_str().map(|s| s.contains('@')))
+                    .unwrap_or(false);
+                let served = if versioned {
+                    None
+                } else {
+                    self.env_id().and_then(|env| self.ui.dev_server_for(&env))
                 };
-                Out::obj(JsonObj { ty: "ComponentServer", v, nested: &[] })
+                let v = match served {
+                    Some(main_env) => {
+                        json!({ "id": format!("server-{main_env}"), "env": main_env, "url": self.ui.preview_url(&main_env), "host": null, "basePath": null })
+                    }
+                    None => {
+                        json!({ "id": "no-server", "env": null, "url": null, "host": null, "basePath": null })
+                    }
+                };
+                Out::obj(JsonObj {
+                    ty: "ComponentServer",
+                    v,
+                    nested: &[],
+                })
             }
             "env" => {
                 let d = c.data(ENVS);
-                Out::obj(JsonObj { ty: "ExtensionDescriptor", v: json!({ "id": self.env_id(), "icon": d["icon"], "name": d["name"], "type": d["type"] }), nested: &[] })
+                Out::obj(JsonObj {
+                    ty: "ExtensionDescriptor",
+                    v: json!({ "id": self.env_id(), "icon": d["icon"], "name": d["name"], "type": d["type"] }),
+                    nested: &[],
+                })
             }
-            "fs" => Out::Json(c.report.files.iter().map(|f| Value::String(f.clone())).collect()),
+            "fs" => Out::Json(
+                c.report
+                    .files
+                    .iter()
+                    .map(|f| Value::String(f.clone()))
+                    .collect(),
+            ),
             "getFile" => {
-                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 if path.split('/').any(|s| s == "..") {
                     return Ok(Out::null());
                 }
-                c.read_file(&self.ui.model.ws, path).map(|b| Value::String(String::from_utf8_lossy(&b).into_owned())).unwrap_or(Value::Null).into()
+                c.read_file(&self.ui.model.ws, path)
+                    .map(|b| Value::String(String::from_utf8_lossy(&b).into_owned()))
+                    .unwrap_or(Value::Null)
+                    .into()
             }
             "devFiles" => {
                 let mut seen = std::collections::BTreeSet::new();
-                let files: Vec<Value> = c.report.dev_files.iter().flat_map(|(_, fs)| fs.iter()).filter(|f| seen.insert(f.to_string())).map(|f| Value::String(f.clone())).collect();
+                let files: Vec<Value> = c
+                    .report
+                    .dev_files
+                    .iter()
+                    .flat_map(|(_, fs)| fs.iter())
+                    .filter(|f| seen.insert(f.to_string()))
+                    .map(|f| Value::String(f.clone()))
+                    .collect();
                 Out::Json(Value::Array(files))
             }
             "dependencies" => Out::List({
-                let mut deps: Vec<&Value> = c.report.dependencies.iter().filter(|d| d["hidden"] != true).collect();
-                let key = |d: &Value| d["packageName"].as_str().or(d["id"].as_str()).unwrap_or_default().to_lowercase();
+                let mut deps: Vec<&Value> = c
+                    .report
+                    .dependencies
+                    .iter()
+                    .filter(|d| d["hidden"] != true)
+                    .collect();
+                let key = |d: &Value| {
+                    d["packageName"]
+                        .as_str()
+                        .or(d["id"].as_str())
+                        .unwrap_or_default()
+                        .to_lowercase()
+                };
                 deps.sort_by_key(|d| key(d));
                 deps.into_iter()
                     .map(|d| {
@@ -425,10 +682,25 @@ impl Obj for CompObj {
                 let snap = self.ui.model.snapshot();
                 let start = match args.get("head").and_then(|v| v.as_str()) {
                     Some(h) => Some(h.to_string()),
-                    None if args.get("takeHeadFromComponent") == Some(&Value::Bool(true)) && !c.version.is_empty() => Some(c.version.clone()),
+                    None if args.get("takeHeadFromComponent") == Some(&Value::Bool(true))
+                        && !c.version.is_empty() =>
+                    {
+                        Some(c.version.clone())
+                    }
                     None => snap.head_of(c),
                 };
-                Out::List(logs(&self.ui, c, start, args).into_iter().map(|v| Out::obj(JsonObj { ty: "LogEntry", v, nested: &[] })).collect())
+                Out::List(
+                    logs(&self.ui, c, start, args)
+                        .into_iter()
+                        .map(|v| {
+                            Out::obj(JsonObj {
+                                ty: "LogEntry",
+                                v,
+                                nested: &[],
+                            })
+                        })
+                        .collect(),
+                )
             }
             // workspace components have no build pipeline
             "pipelineReport" => Out::List(vec![]),
@@ -451,17 +723,32 @@ impl Obj for SubscriptionRoot {
     }
     fn field(&self, name: &str, _: &Args) -> Result<Out> {
         if name == "componentRemoved" {
-            let (scope, cname) = self.component.split_once('/').unwrap_or(("", &self.component));
+            let (scope, cname) = self
+                .component
+                .split_once('/')
+                .unwrap_or(("", &self.component));
             let version = self.removed.clone().filter(|v| !v.is_empty());
-            let ids = json!({ "componentIds": [{ "scope": scope, "name": cname, "version": version }] });
-            return Ok(Out::obj(JsonObj { ty: "ComponentRemoved", v: ids, nested: &[("componentIds", "ComponentID")] }));
+            let ids =
+                json!({ "componentIds": [{ "scope": scope, "name": cname, "version": version }] });
+            return Ok(Out::obj(JsonObj {
+                ty: "ComponentRemoved",
+                v: ids,
+                nested: &[("componentIds", "ComponentID")],
+            }));
         }
         let snap = self.ui.model.snapshot();
         let comp = snap.find(&self.component).cloned();
         Ok(match (name, comp) {
             ("componentChanged" | "componentAdded", Some(c)) => {
                 let obj = CompObj::new(c, self.ui.clone());
-                Out::obj(Wrapper { ty: if name == "componentChanged" { "ComponentChanged" } else { "ComponentAdded" }, inner: Some(Box::new(obj)) })
+                Out::obj(Wrapper {
+                    ty: if name == "componentChanged" {
+                        "ComponentChanged"
+                    } else {
+                        "ComponentAdded"
+                    },
+                    inner: Some(Box::new(obj)),
+                })
             }
             _ => Out::null(),
         })
@@ -489,9 +776,15 @@ impl Obj for Wrapper {
 /// A component's history from `start` (a version or hash) through its parents: Bit's `logs` - oldest first by
 /// date, filtered to tags or snaps, newest first unless `sort: "asc"`, then paged
 fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
-    let (Some(m), Some(start)) = (c.model.as_ref(), start) else { return vec![] };
-    let Ok(repo) = crate::repo::Repository::open(&ui.model.ws.scope_path) else { return vec![] };
-    let Some(head) = m.resolve(&start).or(Some(start)) else { return vec![] };
+    let (Some(m), Some(start)) = (c.model.as_ref(), start) else {
+        return vec![];
+    };
+    let Ok(repo) = crate::repo::Repository::open(&ui.model.ws.scope_path) else {
+        return vec![];
+    };
+    let Some(head) = m.resolve(&start).or(Some(start)) else {
+        return vec![];
+    };
     let mut seen = std::collections::HashSet::new();
     let mut queue = std::collections::VecDeque::from([head]);
     let mut out = Vec::new();
@@ -504,7 +797,10 @@ fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
             Some(v) => {
                 queue.extend(v.parents());
                 let log = &v.value["log"];
-                let date = log["date"].as_str().map(String::from).or_else(|| log["date"].as_u64().map(|d| d.to_string()));
+                let date = log["date"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| log["date"].as_u64().map(|d| d.to_string()));
                 json!({
                     "id": h, "hash": h, "tag": tag, "parents": v.parents(),
                     "message": log["message"].as_str().unwrap_or_default(),
@@ -514,11 +810,18 @@ fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
                     "deprecated": null, "hidden": false, "onLane": false, "deleted": false,
                 })
             }
-            None => json!({ "id": h, "hash": h, "tag": tag, "message": "<no-data-available>", "username": "unknown", "email": "unknown", "date": null, "displayName": null, "deprecated": null }),
+            None => {
+                json!({ "id": h, "hash": h, "tag": tag, "message": "<no-data-available>", "username": "unknown", "email": "unknown", "date": null, "displayName": null, "deprecated": null })
+            }
         };
         out.push(entry);
     }
-    let date = |v: &Value| v["date"].as_str().and_then(|d| d.parse::<u64>().ok()).unwrap_or(0);
+    let date = |v: &Value| {
+        v["date"]
+            .as_str()
+            .and_then(|d| d.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
     out.sort_by_key(date);
     match args.get("type").and_then(|v| v.as_str()) {
         Some("tag") => out.retain(|e| !e["tag"].is_null()),
@@ -542,5 +845,12 @@ fn api_diff_unavailable() -> Out {
         "publicChanges": [], "internalChanges": [], "changes": [], "unresolvedExports": [],
         "added": 0, "removed": 0, "modified": 0, "breaking": 0, "nonBreaking": 0, "patch": 0,
     });
-    Out::obj(JsonObj { ty: "APIDiffResult", v, nested: &[("base", "SchemaSideAvailability"), ("compare", "SchemaSideAvailability")] })
+    Out::obj(JsonObj {
+        ty: "APIDiffResult",
+        v,
+        nested: &[
+            ("base", "SchemaSideAvailability"),
+            ("compare", "SchemaSideAvailability"),
+        ],
+    })
 }

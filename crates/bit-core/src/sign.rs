@@ -14,9 +14,9 @@
 //! What's kept: like legacy, the bare scope's Versions are left as they were unless `--save-locally` (or the
 //! pushed objects are the original scope's own, `--original-scope`): the signed Versions are what `--push` sends.
 
-use std::path::{Path, PathBuf};
-use crate::program::BIT;
 use crate::platform::Canonical;
+use crate::program::BIT;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -85,12 +85,20 @@ const SKIPPED: &str = "skipped";
 
 /// A bare scope (a scope directory, no workspace): `scope.json` and `objects`, no `workspace.jsonc`/`.bitmap`.
 pub fn is_bare_scope(dir: &Path) -> bool {
-    dir.join("scope.json").is_file() && dir.join("objects").is_dir() && !dir.join("workspace.jsonc").exists() && !dir.join(".bitmap").exists()
+    dir.join("scope.json").is_file()
+        && dir.join("objects").is_dir()
+        && !dir.join("workspace.jsonc").exists()
+        && !dir.join(".bitmap").exists()
 }
 
 /// Signs `ids` (`scope/name@version`; none: every component of the scope, as legacy) from the bare scope at
 /// `scope_dir`. None when there's nothing to sign.
-pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOptions) -> Result<Option<SignReport>> {
+pub fn sign(
+    scope_dir: &Path,
+    remote: &Remote,
+    ids: &[String],
+    opts: &SignOptions,
+) -> Result<Option<SignReport>> {
     if !is_bare_scope(scope_dir) {
         bail!("sign command is not available from a workspace, please create a new bare-scope and run it from there");
     }
@@ -101,7 +109,10 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
         bail!("no need to use --save-locally when pushing to the original scope, it is done automatically");
     }
     let lane = match opts.lane.as_deref() {
-        Some(l) => Some(crate::heads::LaneId::parse(l).ok_or_else(|| anyhow!("--lane expects <scope>/<lane-name>, got \"{l}\""))?),
+        Some(l) => Some(
+            crate::heads::LaneId::parse(l)
+                .ok_or_else(|| anyhow!("--lane expects <scope>/<lane-name>, got \"{l}\""))?,
+        ),
         None => None,
     };
 
@@ -125,7 +136,15 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
     Ok(result)
 }
 
-fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String], opts: &SignOptions, ws_dir: &Path, lane: Option<&crate::heads::LaneId>) -> Result<Option<SignReport>> {
+fn sign_in(
+    scope_dir: &Path,
+    repo: &Repository,
+    remote: &Remote,
+    ids: &[String],
+    opts: &SignOptions,
+    ws_dir: &Path,
+    lane: Option<&crate::heads::LaneId>,
+) -> Result<Option<SignReport>> {
     let ws = build_workspace(scope_dir, ws_dir)?;
     // 1. the seeders' objects, into the bare scope (the workspace's local scope)
     let mut phases: Vec<(String, u128, String)> = Vec::new();
@@ -134,18 +153,48 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // their hidden dependents reference - the snaps live in the lane's scope, not the components' own)
     let mut lane_heads: Vec<String> = Vec::new();
     if let (Some(lane), false) = (lane, opts.original_scope) {
-        crate::progress::phase(format!("importing the lane {lane} (the seeders of the sign)"), 0);
-        let fetched = crate::import::fetch_lane(repo, remote, lane, true, true).with_context(|| format!("importing the lane {lane}"))?;
-        lane_heads = fetched.components.iter().map(|(id, head)| format!("{id}@{head}")).collect();
+        crate::progress::phase(
+            format!("importing the lane {lane} (the seeders of the sign)"),
+            0,
+        );
+        let fetched = crate::import::fetch_lane(repo, remote, lane, true, true)
+            .with_context(|| format!("importing the lane {lane}"))?;
+        lane_heads = fetched
+            .components
+            .iter()
+            .map(|(id, head)| format!("{id}@{head}"))
+            .collect();
         // seeders the lane doesn't point at (earlier snaps of it): their objects from the lane's scope
-        let missing: Vec<String> = ids.iter().filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string())).filter(|h| crate::hash::is_hash(h) && !repo.has(h)).collect();
+        let missing: Vec<String> = ids
+            .iter()
+            .filter_map(|s| s.rsplit_once('@').map(|(_, h)| h.to_string()))
+            .filter(|h| crate::hash::is_hash(h) && !repo.has(h))
+            .collect();
         if !missing.is_empty() {
-            crate::import::fetch_objects_into(repo, remote, &lane.scope, Some(&lane.to_string()), &missing).context("importing the lane's components to sign")?;
+            crate::import::fetch_objects_into(
+                repo,
+                remote,
+                &lane.scope,
+                Some(&lane.to_string()),
+                &missing,
+            )
+            .context("importing the lane's components to sign")?;
         }
     } else if !opts.original_scope && !ids.is_empty() {
-        crate::progress::phase(format!("importing {} component{} (the seeders of the sign)", ids.len(), plural(ids.len())), 0);
-        let fetch = crate::import::ImportOptions { objects_only: true, ..Default::default() };
-        crate::import::import(&ws, remote, ids, &fetch).context("importing the components to sign")?;
+        crate::progress::phase(
+            format!(
+                "importing {} component{} (the seeders of the sign)",
+                ids.len(),
+                plural(ids.len())
+            ),
+            0,
+        );
+        let fetch = crate::import::ImportOptions {
+            objects_only: true,
+            ..Default::default()
+        };
+        crate::import::import(&ws, remote, ids, &fetch)
+            .context("importing the components to sign")?;
     }
     // 2. which to sign (on a lane without ids: its components, as the lane has them)
     let wanted: Vec<String> = if !ids.is_empty() {
@@ -153,20 +202,31 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     } else if lane.is_some() && !lane_heads.is_empty() {
         lane_heads.clone()
     } else {
-        repo.read_index()?.components.iter().filter(|c| !c.is_symlink).map(|c| c.id()).collect()
+        repo.read_index()?
+            .components
+            .iter()
+            .filter(|c| !c.is_symlink)
+            .map(|c| c.id())
+            .collect()
     };
     let mut report = SignReport::default();
     let mut versions: Vec<(ComponentId, String, String)> = Vec::new();
     for s in &wanted {
         let (id, ver) = ComponentId::parse(s);
-        let model = ModelComponent::load(repo, &id)?.ok_or_else(|| anyhow!("component {id} isn't in the scope"))?;
+        let model = ModelComponent::load(repo, &id)?
+            .ok_or_else(|| anyhow!("component {id} isn't in the scope"))?;
         // the stored component's id: a scope without a dot (`my-scope/comp`) parses as part of the name
         let id = model.id();
         let hash = match ver.as_deref() {
-            Some(v) => model.resolve(v).ok_or_else(|| anyhow!("version {v} of {id} isn't in the scope"))?,
-            None => model.head().ok_or_else(|| anyhow!("{id} has no versions"))?,
+            Some(v) => model
+                .resolve(v)
+                .ok_or_else(|| anyhow!("version {v} of {id} isn't in the scope"))?,
+            None => model
+                .head()
+                .ok_or_else(|| anyhow!("{id} has no versions"))?,
         };
-        let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow!("the Version {hash} of {id} isn't in the scope"))?;
+        let v = Version::load(repo, &hash)?
+            .ok_or_else(|| anyhow!("the Version {hash} of {id} isn't in the scope"))?;
         match v.value["buildStatus"].as_str() {
             Some(SKIPPED) => report.skipped.push(id),
             Some(SUCCEED) if !opts.rebuild => report.skipped.push(id),
@@ -177,19 +237,44 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         return Ok(Some(report).filter(|r| !r.skipped.is_empty()));
     }
     // 3. the build's workspace: the seeders checked out, their packages installed
-    crate::progress::phase(format!("checking out {} component{} to build", versions.len(), plural(versions.len())), 0);
-    let checkout: Vec<String> = versions.iter().map(|(id, v, _)| format!("{id}@{v}")).collect();
-    let write = crate::import::ImportOptions { override_local: true, ..Default::default() };
-    crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
+    crate::progress::phase(
+        format!(
+            "checking out {} component{} to build",
+            versions.len(),
+            plural(versions.len())
+        ),
+        0,
+    );
+    let checkout: Vec<String> = versions
+        .iter()
+        .map(|(id, v, _)| format!("{id}@{v}"))
+        .collect();
+    let write = crate::import::ImportOptions {
+        override_local: true,
+        ..Default::default()
+    };
+    crate::import::import(&ws, remote, &checkout, &write)
+        .context("checking out the components to build")?;
     // the workspace components a version's bitx graph builds with (a crate's path dependencies) that this run doesn't
     // sign: their versions' objects, so the isolated build can lay them out
     let mut graph_deps: Vec<String> = Vec::new();
     for (_, _, hash) in &versions {
-        let Some(g) = Version::load(repo, hash)?.and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from)).and_then(|r| repo.load(&r).ok().flatten()).and_then(|o| o.json_value().ok()) else { continue };
+        let Some(g) = Version::load(repo, hash)?
+            .and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from))
+            .and_then(|r| repo.load(&r).ok().flatten())
+            .and_then(|o| o.json_value().ok())
+        else {
+            continue;
+        };
         if g["schemaVersion"] != "bitx/1" {
             continue;
         }
-        for node in g["packages"].as_object().into_iter().flatten().map(|(_, n)| n) {
+        for node in g["packages"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(_, n)| n)
+        {
             if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
                 if !checkout.iter().any(|x| x == c) && !graph_deps.iter().any(|x| x == c) {
                     graph_deps.push(c.to_string());
@@ -198,10 +283,18 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         }
     }
     if !graph_deps.is_empty() {
-        let fetch = crate::import::ImportOptions { objects_only: true, ..Default::default() };
-        crate::import::import(&ws, remote, &graph_deps, &fetch).context("importing the components the versions build with")?;
+        let fetch = crate::import::ImportOptions {
+            objects_only: true,
+            ..Default::default()
+        };
+        crate::import::import(&ws, remote, &graph_deps, &fetch)
+            .context("importing the components the versions build with")?;
     }
-    phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
+    phases.push((
+        "import".into(),
+        t_import.elapsed().as_millis(),
+        format!("{} component{}", versions.len(), plural(versions.len())),
+    ));
     let t_install = std::time::Instant::now();
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
     // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name.
@@ -229,21 +322,52 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let installed = installed.context("installing the components' dependencies")?;
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
-        bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));
+        bail!(
+            "installing the components' dependencies failed:\n  {}",
+            installed.failures.join("\n  ")
+        );
     }
-    let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
-    phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
+    let thousands = |n: usize| {
+        n.to_string()
+            .as_bytes()
+            .rchunks(3)
+            .rev()
+            .map(|c| std::str::from_utf8(c).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    phases.push((
+        "install".into(),
+        t_install.elapsed().as_millis(),
+        format!(
+            "{} packages · {} from the cache",
+            thousands(installed.packages),
+            thousands(installed.packages_cached)
+        ),
+    ));
     // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
     // JavaScript pipeline
     let bitmap = ws.bitmap()?;
-    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let dir_of = |id: &ComponentId| {
+        bitmap
+            .entries
+            .iter()
+            .find(|e| e.id() == *id)
+            .map(|e| e.root_dir().to_string())
+    };
     let (core_versions, js_versions): (Vec<_>, Vec<_>) =
-        versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+        versions.iter().cloned().partition(|(id, _, _)| {
+            dir_of(id)
+                .is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some())
+        });
     // the components' whole pipelines: a task bitx doesn't run fails the sign before anything is built (a build that
     // skipped one is never recorded as one)
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     if !unsupported.is_empty() && !opts.partial {
-        let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
+        let lines: Vec<String> = unsupported
+            .iter()
+            .map(|(id, tasks)| format!("  {id}: {}", tasks.join(", ")))
+            .collect();
         bail!("{BIT} sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
     }
     // 4. the build, native: never Bit's runtime - each env's own compiler (its TypeScript and tsconfig) as a plain
@@ -251,19 +375,53 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // (`--tasks`: only those tasks, for components a core env builds - a crate, a Python project, a Java module;
     // a JavaScript pipeline doesn't take it yet)
     if !opts.tasks.is_empty() && !js_versions.is_empty() {
-        bail!("{BIT} sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
+        bail!(
+            "{BIT} sign --tasks isn't supported for JavaScript components yet: {}",
+            js_versions
+                .iter()
+                .map(|(id, _, _)| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
-    let originals: Vec<(String, Vec<u8>)> =
-        versions.iter().map(|(_, _, h)| Ok((h.clone(), repo.read_compressed(h)?.ok_or_else(|| anyhow!("the Version {h} vanished"))?))).collect::<Result<_>>()?;
+    let originals: Vec<(String, Vec<u8>)> = versions
+        .iter()
+        .map(|(_, _, h)| {
+            Ok((
+                h.clone(),
+                repo.read_compressed(h)?
+                    .ok_or_else(|| anyhow!("the Version {h} vanished"))?,
+            ))
+        })
+        .collect::<Result<_>>()?;
     for (_, _, hash) in &versions {
         clear_build_data(repo, hash)?;
     }
-    let pairs: Vec<(ComponentId, String)> = js_versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
+    let pairs: Vec<(ComponentId, String)> = js_versions
+        .iter()
+        .map(|(id, _, h)| (id.clone(), h.clone()))
+        .collect();
     let t_build = std::time::Instant::now();
-    let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().collect();
-    let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })? };
+    let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> =
+        pipelines.into_iter().collect();
+    let mut build = if pairs.is_empty() {
+        crate::local_build::BuildReport::default()
+    } else {
+        crate::local_build::build(
+            &ws,
+            &pairs,
+            &crate::local_build::BuildOptions {
+                pipeline: None,
+                env_compiler: true,
+                env_tasks,
+            },
+        )?
+    };
     if !core_versions.is_empty() {
-        let items: Vec<(ComponentId, String, String)> = core_versions.iter().filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        let items: Vec<(ComponentId, String, String)> = core_versions
+            .iter()
+            .filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?)))
+            .collect();
         let core = crate::local_build::build_core(&ws, &items, &opts.tasks)?;
         build.built.extend(core.built);
         build.failed.extend(core.failed);
@@ -274,15 +432,27 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     report.phases = phases;
     report.unsupported = unsupported.clone();
     for (id, _, hash) in &versions {
-        let env = Version::load(repo, hash)?.and_then(|v| v.env()).unwrap_or_else(|| "teambit.harmony/node".into());
+        let env = Version::load(repo, hash)?
+            .and_then(|v| v.env())
+            .unwrap_or_else(|| "teambit.harmony/node".into());
         report.envs.push((id.clone(), env));
     }
     // 5. the result on every Version: legacy decides the status for the whole run
-    let status = if build.failed.is_empty() && unsupported.is_empty() { SUCCEED } else { FAILED };
+    let status = if build.failed.is_empty() && unsupported.is_empty() {
+        SUCCEED
+    } else {
+        FAILED
+    };
     report.error = build.error_message(false);
     if !unsupported.is_empty() {
-        let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
-        let skipped = format!("--partial: these tasks were skipped (bitx doesn't run them natively yet):\n{}", lines.join("\n"));
+        let lines: Vec<String> = unsupported
+            .iter()
+            .map(|(id, tasks)| format!("  {id}: {}", tasks.join(", ")))
+            .collect();
+        let skipped = format!(
+            "--partial: these tasks were skipped (bitx doesn't run them natively yet):\n{}",
+            lines.join("\n")
+        );
         report.error = Some(match report.error.take() {
             Some(e) => format!("{e}\n\n{skipped}"),
             None => skipped,
@@ -302,15 +472,21 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     if opts.push && (opts.partial || !opts.tasks.is_empty()) {
         let flag = if opts.partial { "--partial" } else { "--tasks" };
         for (id, _) in &report.objects {
-            if matches!(crate::export::resolve_target_in(scope_dir, &id.scope)?, crate::export::Target::Hub) {
-                bail!("{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})");
+            if matches!(
+                crate::export::resolve_target_in(scope_dir, &id.scope)?,
+                crate::export::Target::Hub
+            ) {
+                bail!(
+                    "{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})"
+                );
             }
         }
     }
     if opts.push && !opts.original_scope {
         // (a lane's: to the lane's scope, where its snaps live, as legacy exports them)
         let lane_scope = lane.map(|l| l.scope.as_str());
-        crate::export::push_signed(scope_dir, remote, repo, &report.objects, lane_scope).context("pushing the signed versions")?;
+        crate::export::push_signed(scope_dir, remote, repo, &report.objects, lane_scope)
+            .context("pushing the signed versions")?;
     }
     // like legacy, the scope keeps its Versions as they were unless asked (the signed ones are in the report)
     if !(opts.save_locally || (opts.push && opts.original_scope)) {
@@ -327,35 +503,78 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
 /// package run natively.
 /// Also each component's env pipeline tasks (`aspect:name`), for the build to run the ones bitx runs natively.
 #[allow(clippy::type_complexity)]
-fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)]) -> Result<(Vec<(ComponentId, Vec<String>)>, Vec<(ComponentId, Vec<String>)>)> {
+fn unsupported_tasks(
+    ws: &Workspace,
+    repo: &Repository,
+    versions: &[(ComponentId, String, String)],
+) -> Result<(
+    Vec<(ComponentId, Vec<String>)>,
+    Vec<(ComponentId, Vec<String>)>,
+)> {
     const COMPILER: &str = "teambit.compilation/compiler";
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
     let host = crate::env_host::EnvHost::new();
-    let mut by_env: std::collections::HashMap<String, Result<(Vec<String>, bool), String>> = std::collections::HashMap::new();
+    let mut by_env: std::collections::HashMap<String, Result<(Vec<String>, bool), String>> =
+        std::collections::HashMap::new();
     let mut out = Vec::new();
     let mut pipelines: Vec<(ComponentId, Vec<String>)> = Vec::new();
     for (id, _, hash) in versions {
-        let version = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?;
+        let version =
+            Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?;
         // an app records its name on the Version (teambit.harmony/application): its build is the app type's
-        let is_app = version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.harmony/application") && e["data"]["appName"].is_string());
-        let env = version.env().unwrap_or_else(|| "teambit.harmony/node".into());
+        let is_app = version.value["extensions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                crate::models::ext_id(e).as_deref() == Some("teambit.harmony/application")
+                    && e["data"]["appName"].is_string()
+            });
+        let env = version
+            .env()
+            .unwrap_or_else(|| "teambit.harmony/node".into());
         let pipeline = by_env
             .entry(env.clone())
             .or_insert_with(|| {
-                let (env_id, ver) = env.rsplit_once('@').map(|(i, v)| (i.to_string(), v.to_string())).unwrap_or((env.clone(), String::new()));
-                let mut job = crate::defender::env_job_base(ws, &nm, &bitmap, &env_id, &ver).map_err(|why| format!("the env's build pipeline ({why})"))?;
+                let (env_id, ver) = env
+                    .rsplit_once('@')
+                    .map(|(i, v)| (i.to_string(), v.to_string()))
+                    .unwrap_or((env.clone(), String::new()));
+                let mut job = crate::defender::env_job_base(ws, &nm, &bitmap, &env_id, &ver)
+                    .map_err(|why| format!("the env's build pipeline ({why})"))?;
                 let preview_native = crate::preview_build::env_supported(&job);
                 job["type"] = "build-tasks".into();
                 let first = |e: &str| e.lines().next().unwrap_or(e).trim().to_string();
-                let r = host.call(job).map_err(|e| format!("the env's build pipeline can't be read ({})", first(&format!("{e:#}"))))?;
+                let r = host.call(job).map_err(|e| {
+                    format!(
+                        "the env's build pipeline can't be read ({})",
+                        first(&format!("{e:#}"))
+                    )
+                })?;
                 if let Some(e) = r["error"].as_str() {
-                    return Err(format!("the env's build pipeline can't be read ({})", first(e)));
+                    return Err(format!(
+                        "the env's build pipeline can't be read ({})",
+                        first(e)
+                    ));
                 }
                 let Some(tasks) = r["tasks"].as_array() else {
-                    return Err(format!("the env's build pipeline ({})", r["why"].as_str().unwrap_or("it can't be read")));
+                    return Err(format!(
+                        "the env's build pipeline ({})",
+                        r["why"].as_str().unwrap_or("it can't be read")
+                    ));
                 };
-                let names = tasks.iter().filter(|t| t["aspectId"] != COMPILER).map(|t| format!("{}:{}", t["aspectId"].as_str().unwrap_or("?"), t["name"].as_str().unwrap_or("?"))).collect();
+                let names = tasks
+                    .iter()
+                    .filter(|t| t["aspectId"] != COMPILER)
+                    .map(|t| {
+                        format!(
+                            "{}:{}",
+                            t["aspectId"].as_str().unwrap_or("?"),
+                            t["name"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect();
                 Ok((names, preview_native))
             })
             .clone();
@@ -365,7 +584,15 @@ fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
             Err(why) => missing.push(why),
             Ok((env_tasks, native)) => {
                 // the linter and the tester run natively (the env's own, without Bit's runtime)
-                missing.extend(env_tasks.iter().filter(|t| !t.starts_with("teambit.defender/linter:") && !t.starts_with("teambit.defender/tester:")).cloned());
+                missing.extend(
+                    env_tasks
+                        .iter()
+                        .filter(|t| {
+                            !t.starts_with("teambit.defender/linter:")
+                                && !t.starts_with("teambit.defender/tester:")
+                        })
+                        .cloned(),
+                );
                 pipelines.push((id.clone(), env_tasks));
                 preview_native = native;
             }
@@ -390,11 +617,17 @@ fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
 
 /// What legacy installs at its capsules' root for the envs the signed versions use: their env.jsonc `peers` at
 /// `version` and the env package's own dependencies (core envs shipped inside Bit: their built-in policy's peers).
-fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)]) -> Result<Vec<(String, String)>> {
+fn env_peers(
+    ws: &Workspace,
+    repo: &Repository,
+    versions: &[(ComponentId, String, String)],
+) -> Result<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen_envs = std::collections::BTreeSet::new();
     for (_, _, hash) in versions {
-        let Some(version) = Version::load(repo, hash)? else { continue };
+        let Some(version) = Version::load(repo, hash)? else {
+            continue;
+        };
         let Some(env) = version.env() else { continue };
         if !seen_envs.insert(env.clone()) {
             continue;
@@ -420,19 +653,31 @@ fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
         }
         let pkg = crate::deps::detect::component_package_name(&env_id);
         // (before the install: the store's copy of the env, fetched from the registry)
-        let Some(dir) = crate::install::package_dir_before_install(ws, &pkg, env_ver.as_deref().unwrap_or("")) else {
-            crate::progress::log(&format!("sign: the env {env} isn't readable before the install: its peers aren't installed"));
+        let Some(dir) =
+            crate::install::package_dir_before_install(ws, &pkg, env_ver.as_deref().unwrap_or(""))
+        else {
+            crate::progress::log(&format!(
+                "sign: the env {env} isn't readable before the install: its peers aren't installed"
+            ));
             continue;
         };
-        let dir_of = |name: &str, version: &str| crate::install::package_dir_before_install(ws, name, version);
+        let dir_of = |name: &str, version: &str| {
+            crate::install::package_dir_before_install(ws, name, version)
+        };
         if let Some(config) = crate::install::env_jsonc_from_store(&dir, &dir_of) {
             for e in config["policy"]["peers"].as_array().into_iter().flatten() {
-                add(e["name"].as_str().unwrap_or_default(), e["version"].as_str().unwrap_or_default());
+                add(
+                    e["name"].as_str().unwrap_or_default(),
+                    e["version"].as_str().unwrap_or_default(),
+                );
             }
         }
         // the env's own dependencies, at the capsules' root as legacy installs them (its tooling: @types/node, the
         // test runner, the bundler - what its tsconfig's `types` and its tasks reach from a capsule)
-        let manifest: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let manifest: Value = std::fs::read(dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
         for (name, spec) in manifest["dependencies"].as_object().into_iter().flatten() {
             add(name, spec.as_str().unwrap_or_default());
         }
@@ -442,11 +687,21 @@ fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
 
 /// The versions the seeders' dependency graphs pin a package name to: a root edge's neighbour first (what the
 /// component itself resolves), else a package the graphs have at one version only (an env root's peer, say).
-fn graph_pins(repo: &Repository, versions: &[(ComponentId, String, String)]) -> std::collections::HashMap<String, String> {
+fn graph_pins(
+    repo: &Repository,
+    versions: &[(ComponentId, String, String)],
+) -> std::collections::HashMap<String, String> {
     let mut direct: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut any: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
+    let mut any: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
     for (_, _, hash) in versions {
-        let Some(graph) = Version::load(repo, hash).ok().flatten().and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from)).and_then(|r| repo.load(&r).ok().flatten()).and_then(|o| o.json_value().ok()) else {
+        let Some(graph) = Version::load(repo, hash)
+            .ok()
+            .flatten()
+            .and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from))
+            .and_then(|r| repo.load(&r).ok().flatten())
+            .and_then(|o| o.json_value().ok())
+        else {
             continue;
         };
         for (key, p) in graph["packages"].as_object().into_iter().flatten() {
@@ -456,9 +711,17 @@ fn graph_pins(repo: &Repository, versions: &[(ComponentId, String, String)]) -> 
                 }
             }
         }
-        for e in graph["edges"].as_array().into_iter().flatten().filter(|e| e["id"] == ".") {
+        for e in graph["edges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["id"] == ".")
+        {
             for n in e["neighbours"].as_array().into_iter().flatten() {
-                if let (Some(name), Some((_, version))) = (n["name"].as_str(), n["id"].as_str().and_then(crate::install::parse_node_id)) {
+                if let (Some(name), Some((_, version))) = (
+                    n["name"].as_str(),
+                    n["id"].as_str().and_then(crate::install::parse_node_id),
+                ) {
                     direct.entry(name.to_string()).or_insert(version);
                 }
             }
@@ -466,7 +729,9 @@ fn graph_pins(repo: &Repository, versions: &[(ComponentId, String, String)]) -> 
     }
     for (name, vs) in any {
         if vs.len() == 1 {
-            direct.entry(name).or_insert_with(|| vs.into_iter().next().unwrap_or_default());
+            direct
+                .entry(name)
+                .or_insert_with(|| vs.into_iter().next().unwrap_or_default());
         }
     }
     direct
@@ -487,7 +752,9 @@ fn add_root_policy(ws: &Workspace, packages: &[(String, String)]) -> Result<()> 
     if !dr["policy"]["dependencies"].is_object() {
         dr["policy"]["dependencies"] = json!({});
     }
-    let deps = dr["policy"]["dependencies"].as_object_mut().expect("dependencies");
+    let deps = dr["policy"]["dependencies"]
+        .as_object_mut()
+        .expect("dependencies");
     for (name, version) in packages {
         deps.entry(name.clone()).or_insert_with(|| json!(version));
     }
@@ -498,19 +765,31 @@ fn add_root_policy(ws: &Workspace, packages: &[(String, String)]) -> Result<()> 
 /// The Version `hash` without the builder's data (artifacts, pipeline report, aspects data): what the sign builds
 /// replaces it.
 fn clear_build_data(repo: &Repository, hash: &str) -> Result<()> {
-    let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?.value;
+    let mut v = Version::load(repo, hash)?
+        .ok_or_else(|| anyhow!("the Version {hash} vanished"))?
+        .value;
     for e in v["extensions"].as_array_mut().into_iter().flatten() {
         if crate::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder") {
             e["data"] = json!({});
         }
     }
-    repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v)?.compress()?)
+    repo.write_compressed(
+        hash,
+        &RawObject::json(ObjectType::Version, hash.to_string(), &v)?.compress()?,
+    )
 }
 
 /// The Version `hash` as signed: its `buildStatus`, and the `modified` log entry legacy's enrichComp adds (`who`: none
 /// for a version made in the same run, which legacy saves without one).
-fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::lane::Identity>) -> Result<RawObject> {
-    let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?.value;
+fn signed_version(
+    repo: &Repository,
+    hash: &str,
+    status: &str,
+    who: Option<&crate::lane::Identity>,
+) -> Result<RawObject> {
+    let mut v = Version::load(repo, hash)?
+        .ok_or_else(|| anyhow!("the Version {hash} vanished"))?
+        .value;
     v["buildStatus"] = json!(status);
     let Some(who) = who else {
         return RawObject::json(ObjectType::Version, hash.to_string(), &v);
@@ -523,11 +802,17 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
         log.insert("email".into(), e.clone().into());
     }
     log.insert("date".into(), crate::lane::now_ms().into());
-    log.insert("message".into(), format!("sign. buildStatus: {status}").into());
+    log.insert(
+        "message".into(),
+        format!("sign. buildStatus: {status}").into(),
+    );
     if !v["modified"].is_array() {
         v["modified"] = json!([]);
     }
-    v["modified"].as_array_mut().expect("modified").push(Value::Object(log));
+    v["modified"]
+        .as_array_mut()
+        .expect("modified")
+        .push(Value::Object(log));
     RawObject::json(ObjectType::Version, hash.to_string(), &v)
 }
 
@@ -537,10 +822,18 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crat
 pub fn build_root(scope_dir: &Path) -> PathBuf {
     let cfg = crate::remote::GlobalConfig::load();
     let clean = |v: String| v.trim().trim_matches('\'').trim_matches('"').to_string();
-    match cfg.get("capsules_root_base_dir").map(clean).filter(|v| !v.is_empty()) {
+    match cfg
+        .get("capsules_root_base_dir")
+        .map(clean)
+        .filter(|v| !v.is_empty())
+    {
         Some(root) => {
             let root = PathBuf::from(root);
-            match cfg.get("capsules_build_components_base_dir").map(clean).filter(|v| !v.is_empty()) {
+            match cfg
+                .get("capsules_build_components_base_dir")
+                .map(clean)
+                .filter(|v| !v.is_empty())
+            {
                 Some(base) => root.join(base),
                 None => root,
             }
@@ -559,12 +852,20 @@ pub(crate) fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace>
     // (nothing new is created in it: its default scope is only there to make it a workspace)
     // (it takes every core env's components: a Python project or a Java module checked out here builds as one)
     let mut config = json!({ "teambit.workspace/workspace": { "name": "sign", "defaultScope": "bitx-sign", "languages": crate::toolchain::INIT_LANGUAGES } });
-    if let Some(dr) = scope_jsonc(scope_dir).and_then(|c| c.get("teambit.dependencies/dependency-resolver").cloned()) {
+    if let Some(dr) = scope_jsonc(scope_dir)
+        .and_then(|c| c.get("teambit.dependencies/dependency-resolver").cloned())
+    {
         config["teambit.dependencies/dependency-resolver"] = dr;
     }
-    std::fs::write(dir.join("workspace.jsonc"), serde_json::to_string_pretty(&config)?)?;
+    std::fs::write(
+        dir.join("workspace.jsonc"),
+        serde_json::to_string_pretty(&config)?,
+    )?;
     std::fs::write(dir.join(".bitmap"), "/* THIS IS A BIT-AUTO-GENERATED FILE. DO NOT EDIT. */\n\n{\n    \"$schema-version\": \"17.0.0\"\n}\n")?;
-    Ok(Workspace { root: dir.canonical()?, scope_path: scope_real })
+    Ok(Workspace {
+        root: dir.canonical()?,
+        scope_path: scope_real,
+    })
 }
 
 /// The bare scope's `scope.jsonc` (comments allowed), when it has one.
@@ -611,7 +912,15 @@ pub(crate) fn discard(dir: &Path) {
     #[cfg(unix)]
     {
         use std::process::{Command, Stdio};
-        if Command::new("rm").arg("-rf").arg(&trash).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
+        if Command::new("rm")
+            .arg("-rf")
+            .arg(&trash)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
             return;
         }
     }

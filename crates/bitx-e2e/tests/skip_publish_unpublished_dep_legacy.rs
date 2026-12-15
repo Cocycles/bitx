@@ -22,5 +22,10 @@ fn builds_the_unpublished_dependency_from_source() {
     h.bit("snap --skip-tasks PublishComponents -m s1");
     h.bit("export");
     h.bit("snap comp1 --unmodified -m snap-message");
-    assert_eq!(status_len(&h, "stagedComponents"), 1, "comp1 should have been snapped: {}", h.status());
+    assert_eq!(
+        status_len(&h, "stagedComponents"),
+        1,
+        "comp1 should have been snapped: {}",
+        h.status()
+    );
 }

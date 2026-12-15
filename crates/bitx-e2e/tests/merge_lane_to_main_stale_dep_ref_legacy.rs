@@ -71,7 +71,12 @@ fn head_of_lane(h: &Helper, lane: &str, comp: &str) -> String {
 /// The `.bitmap` key of the component named `name`.
 fn bitmap_key(h: &Helper, name: &str) -> String {
     let bm = h.bitmap();
-    bm.as_object().unwrap().keys().find(|k| k.rsplit('/').next() == Some(name)).cloned().unwrap_or_else(|| panic!("{name} not in .bitmap: {bm}"))
+    bm.as_object()
+        .unwrap()
+        .keys()
+        .find(|k| k.rsplit('/').next() == Some(name))
+        .cloned()
+        .unwrap_or_else(|| panic!("{name} not in .bitmap: {bm}"))
 }
 
 fn write_bitmap(h: &Helper, bm: &Value) {
@@ -93,17 +98,34 @@ fn snap_skip_auto_snap(h: &Helper, comp: &str, skipped: &str) {
 
 /// (setup sanity) the lane's comp1 still pins comp2@`snap_a` while comp2's head moved on.
 fn assert_stale_pin(h: &Helper, snap_a: &str) {
-    assert_ne!(head_of_lane(h, "dev", "comp2"), snap_a, "comp2 didn't advance");
+    assert_ne!(
+        head_of_lane(h, "dev", "comp2"),
+        snap_a,
+        "comp2 didn't advance"
+    );
     let c1 = head_of_lane(h, "dev", "comp1");
     let v = h.json(&format!("cat-component {}@{c1}", bitmap_id(h, "comp1")));
-    let dep = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["name"] == "comp2").cloned().unwrap_or_else(|| panic!("{v}"));
-    assert_eq!(dep["id"]["version"], snap_a, "comp1 doesn't pin comp2@snapA");
+    let dep = v["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"]["name"] == "comp2")
+        .cloned()
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        dep["id"]["version"], snap_a,
+        "comp1 doesn't pin comp2@snapA"
+    );
 }
 
 /// `scope/name` of the workspace component named `name`.
 fn bitmap_id(h: &Helper, name: &str) -> String {
     let e = h.bitmap()[bitmap_key(h, name)].clone();
-    format!("{}/{}", e["scope"].as_str().unwrap(), e["name"].as_str().unwrap())
+    format!(
+        "{}/{}",
+        e["scope"].as_str().unwrap(),
+        e["name"].as_str().unwrap()
+    )
 }
 
 /// `setupLaneWithStaleRef()`: a lean lane (in its own scope) where comp1 pins comp2@snapA while comp2 advanced to
@@ -180,9 +202,17 @@ fn cross_scope_pin_export_succeeds_and_snap_stays_on_lane_scope() {
     let s = cross_scope();
     sw(&s.h, "export");
     let another = s.h.root.join(ANOTHER);
-    s.h.fails(&format!("cat-object {} --scope {}", s.comp2_snap_a, another.display()));
+    s.h.fails(&format!(
+        "cat-object {} --scope {}",
+        s.comp2_snap_a,
+        another.display()
+    ));
     // (setup sanity, not in legacy) it's on the lane scope
-    s.h.bit(&format!("cat-object {} --scope {}", s.comp2_snap_a, s.h.root.join(LANE_SCOPE).display()));
+    s.h.bit(&format!(
+        "cat-object {} --scope {}",
+        s.comp2_snap_a,
+        s.h.root.join(LANE_SCOPE).display()
+    ));
 }
 
 /// A fresh workspace connected to the remote and the other remote, not the lane scope (consumers of the component
@@ -206,7 +236,11 @@ fn cross_scope_pin_fresh_import_and_status() {
     let w = fresh_consumer(&s);
     sw(&w, &format!("import {R}/comp1 -x"));
     let st = w.status();
-    assert_eq!(st["invalidComponents"].as_array().map(|a| a.len()), Some(0), "{st}");
+    assert_eq!(
+        st["invalidComponents"].as_array().map(|a| a.len()),
+        Some(0),
+        "{st}"
+    );
 }
 
 /// merge lane to main … › cross-scope pin › importing the dependent component later from a fresh workspace › bit
@@ -217,7 +251,10 @@ fn cross_scope_pin_import_with_dependencies() {
     let w = fresh_consumer(&s);
     sw(&w, &format!("import {R}/comp1 -x"));
     w.status();
-    sw(&w, &format!("import {R}/comp1 --dependencies --override -x"));
+    sw(
+        &w,
+        &format!("import {R}/comp1 --dependencies --override -x"),
+    );
 }
 
 /// merge lane to main … › cross-scope pin › importing the dependent component later from a fresh workspace ›
@@ -230,7 +267,11 @@ fn cross_scope_pin_explicit_import_of_pinned_version_soft_fails() {
     sw(&w, &format!("import {R}/comp1 -x"));
     let r = w.run(&format!("import {ANOTHER}/comp2@{} -x", s.comp2_snap_a));
     settle();
-    assert!(r.ok, "legacy's import reports the missing component without failing:\n{}", r.out);
+    assert!(
+        r.ok,
+        "legacy's import reports the missing component without failing:\n{}",
+        r.out
+    );
     w.fails(&format!("cat-object {}", s.comp2_snap_a));
 }
 
@@ -261,10 +302,16 @@ fn lane_scope_only_snap_not_local_before_merge() {
 fn lane_scope_only_merge_imports_snap_and_export_succeeds() {
     let (h, w, snap_a) = lane_scope_only();
     sw(&w, "switch main -x");
-    sw(&w, &format!("lane merge {LANE_SCOPE}/dev --ignore-config-changes -x"));
+    sw(
+        &w,
+        &format!("lane merge {LANE_SCOPE}/dev --ignore-config-changes -x"),
+    );
     w.bit(&format!("cat-object {snap_a}"));
     sw(&w, "export");
-    h.bit(&format!("cat-object {snap_a} --scope {}", h.root.join(R).display()));
+    h.bit(&format!(
+        "cat-object {snap_a} --scope {}",
+        h.root.join(R).display()
+    ));
 }
 
 // ---------------------------------------------------------------- pinned: the flag the setup works around

@@ -14,7 +14,8 @@ use common::Helper;
 
 const CONFIG: &str = "export interface Config { a: string }\n";
 const CONFIG_WIDENED: &str = "export interface Config { a: string | number }\n";
-const USER: &str = "import type { X } from '@my-scope/schema';\nexport function useX(x: X): X { return x; }\n";
+const USER: &str =
+    "import type { X } from '@my-scope/schema';\nexport function useX(x: X): X { return x; }\n";
 
 /// `dep`, `schema` and `user` at their first sources, tagged 2.0.0; then the second, tagged: with TypeScript linked
 /// in when there's one (else syntax's verdicts only, said loudly).
@@ -78,17 +79,49 @@ fn interface_and_const_both_orders_and_export_styles_changed_in_the_component() 
     ];
     for s in shapes {
         let s = s.replace("{{", "{").replace("}}", "}");
-        own(&format!("export interface Config {{ a: string }}\n{s}"), &format!("export interface Config {{ a: string | number }}\n{s}"));
+        own(
+            &format!("export interface Config {{ a: string }}\n{s}"),
+            &format!("export interface Config {{ a: string | number }}\n{s}"),
+        );
         // the interface changed too, and the const alone
-        own(&format!("export interface Config {{ a: string }}\n{s}"), &format!("export interface Config {{ a: string }}\n{}", s.replace("run(): void", "run(): void; stop(): void")));
-        own(&format!("export interface Config {{ a: string }}\n{s}"), &format!("export interface Config {{ a: string }}\n{}", s.replace("make(): Config", "make(a: string): Config")));
+        own(
+            &format!("export interface Config {{ a: string }}\n{s}"),
+            &format!(
+                "export interface Config {{ a: string }}\n{}",
+                s.replace("run(): void", "run(): void; stop(): void")
+            ),
+        );
+        own(
+            &format!("export interface Config {{ a: string }}\n{s}"),
+            &format!(
+                "export interface Config {{ a: string }}\n{}",
+                s.replace("make(): Config", "make(a: string): Config")
+            ),
+        );
         // removed: the const, the interface
-        let without_const: String = s.lines().filter(|l| !l.contains("const X")).map(|l| format!("{l}\n")).collect();
-        own(&format!("export interface Config {{ a: string }}\n{s}"), &format!("export interface Config {{ a: string }}\n{without_const}"));
-        let without_interface: String = s.lines().filter(|l| !l.contains("interface X")).map(|l| format!("{l}\n")).collect();
-        own(&format!("export interface Config {{ a: string }}\n{s}"), &format!("export interface Config {{ a: string }}\n{without_interface}"));
+        let without_const: String = s
+            .lines()
+            .filter(|l| !l.contains("const X"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        own(
+            &format!("export interface Config {{ a: string }}\n{s}"),
+            &format!("export interface Config {{ a: string }}\n{without_const}"),
+        );
+        let without_interface: String = s
+            .lines()
+            .filter(|l| !l.contains("interface X"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        own(
+            &format!("export interface Config {{ a: string }}\n{s}"),
+            &format!("export interface Config {{ a: string }}\n{without_interface}"),
+        );
     }
-    own("export interface X {}\nexport const X = 1;\n", "export const X = 1;\n");
+    own(
+        "export interface X {}\nexport const X = 1;\n",
+        "export const X = 1;\n",
+    );
     own("/** @internal */\nexport interface X { run(): void }\nexport const X: { make(a: string): X } = null as any;\n", "/** @internal */\nexport interface X { run(): void }\nexport const X: { make(a: number): X } = null as any;\n");
     own("/** @internal */\nexport interface X { run(): void }\nexport const X: { make(): X } = null as any;\n", "/** @internal */\nexport interface X { run(): void }\n");
     own("function makeX() { return { a: 1 }; }\nexport interface X { run(): void }\nexport const X = makeX();\n", "function makeX() { return { a: 'x' }; }\nexport interface X { run(): void; stop(): void }\nexport const X = makeX();\n");
@@ -96,39 +129,146 @@ fn interface_and_const_both_orders_and_export_styles_changed_in_the_component() 
 
 #[test]
 fn underscore_fields_of_a_type_the_class_returns() {
-    let class = |field: &str, cfg: &str| format!("{cfg}export declare class X {{\n  {field}\n  getConfig(): Config;\n  static create(c: Config): X;\n}}\n");
-    own(&class("_config: Config;", "export interface Config { a: string }\n"), &class("_config: Config | undefined;", "export interface Config { a: string | number }\n"));
-    own(&class("_config: Config;", "export interface Config { a: string }\n"), &class("_config: Config;", "export interface Config { a: string | number }\n"));
-    own(&class("_def: { config: Config };", "export interface Config { a: string }\n"), &class("_def: { config: Config; extra: 1 };", "export interface Config { a: string }\n"));
-    own(&class("protected _config: Config;", "export interface Config { a: string }\n"), &class("protected _config: Config | null;", "export interface Config { a: string; b: string }\n"));
+    let class = |field: &str, cfg: &str| {
+        format!("{cfg}export declare class X {{\n  {field}\n  getConfig(): Config;\n  static create(c: Config): X;\n}}\n")
+    };
+    own(
+        &class(
+            "_config: Config;",
+            "export interface Config { a: string }\n",
+        ),
+        &class(
+            "_config: Config | undefined;",
+            "export interface Config { a: string | number }\n",
+        ),
+    );
+    own(
+        &class(
+            "_config: Config;",
+            "export interface Config { a: string }\n",
+        ),
+        &class(
+            "_config: Config;",
+            "export interface Config { a: string | number }\n",
+        ),
+    );
+    own(
+        &class(
+            "_def: { config: Config };",
+            "export interface Config { a: string }\n",
+        ),
+        &class(
+            "_def: { config: Config; extra: 1 };",
+            "export interface Config { a: string }\n",
+        ),
+    );
+    own(
+        &class(
+            "protected _config: Config;",
+            "export interface Config { a: string }\n",
+        ),
+        &class(
+            "protected _config: Config | null;",
+            "export interface Config { a: string; b: string }\n",
+        ),
+    );
     // inherited from a base whose own text changed
-    let based = |field: &str, cfg: &str| format!("{cfg}export declare class Base {{\n  {field}\n}}\nexport declare class X extends Base {{\n  getConfig(): Config;\n}}\n");
-    own(&based("_config: Config;", "export interface Config { a: string }\n"), &based("_config: Config | undefined;", "export interface Config { a: string | number }\n"));
-    own(&based("_def: { c: Config };", "export interface Config { a: string }\n"), &based("_def: { c: Config; d: 1 };", "export interface Config { a: string }\n"));
+    let based = |field: &str, cfg: &str| {
+        format!("{cfg}export declare class Base {{\n  {field}\n}}\nexport declare class X extends Base {{\n  getConfig(): Config;\n}}\n")
+    };
+    own(
+        &based(
+            "_config: Config;",
+            "export interface Config { a: string }\n",
+        ),
+        &based(
+            "_config: Config | undefined;",
+            "export interface Config { a: string | number }\n",
+        ),
+    );
+    own(
+        &based(
+            "_def: { c: Config };",
+            "export interface Config { a: string }\n",
+        ),
+        &based(
+            "_def: { c: Config; d: 1 };",
+            "export interface Config { a: string }\n",
+        ),
+    );
     // an untyped field holding a function (its value is its signature; the class's text doesn't show it)
-    let valued = |value: &str, cfg: &str| format!("{cfg}export class X {{\n  _make = {value};\n  getConfig(): Config {{ return null as any; }}\n}}\n");
-    own(&valued("(c: Config): Config => c", "export interface Config { a: string }\n"), &valued("(c: Config, n?: number): Config => c", "export interface Config { a: string | number }\n"));
-    own(&valued("(c: Config): Config => c", "export interface Config { a: string }\n"), &valued("(c: Config, n?: number): Config => c", "export interface Config { a: string }\n"));
+    let valued = |value: &str, cfg: &str| {
+        format!("{cfg}export class X {{\n  _make = {value};\n  getConfig(): Config {{ return null as any; }}\n}}\n")
+    };
+    own(
+        &valued(
+            "(c: Config): Config => c",
+            "export interface Config { a: string }\n",
+        ),
+        &valued(
+            "(c: Config, n?: number): Config => c",
+            "export interface Config { a: string | number }\n",
+        ),
+    );
+    own(
+        &valued(
+            "(c: Config): Config => c",
+            "export interface Config { a: string }\n",
+        ),
+        &valued(
+            "(c: Config, n?: number): Config => c",
+            "export interface Config { a: string }\n",
+        ),
+    );
     let imp = "import type { Config } from '@my-scope/dep';\n";
-    through_dep(&format!("{imp}export declare class X {{\n  _config: Config;\n  getConfig(): Config;\n}}\n"));
+    through_dep(&format!(
+        "{imp}export declare class X {{\n  _config: Config;\n  getConfig(): Config;\n}}\n"
+    ));
 }
 
 #[test]
 fn overloads_static_instance_internal_constructors_functions() {
-    own("export class X {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n", "export class X {\n  foo(): void {}\n}\n");
-    own("export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n", "export declare class X {\n  foo(a: string): void;\n}\n");
+    own(
+        "export class X {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n",
+        "export class X {\n  foo(): void {}\n}\n",
+    );
+    own(
+        "export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n",
+        "export declare class X {\n  foo(a: string): void;\n}\n",
+    );
     own("export declare class X {\n  static foo(a: string): void;\n  static foo(a: number): void;\n}\n", "export declare class X {\n  static foo(a: string): void;\n}\n");
-    own("export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n", "export declare class X {\n  /** @internal */\n  foo(a: string): void;\n}\n");
-    own("export declare class X {\n  constructor(a: string);\n  constructor(a: number);\n}\n", "export declare class X {\n  constructor(a: string);\n}\n");
-    own("export declare class X {\n  foo(a: string): void;\n}\n", "export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n");
+    own(
+        "export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n",
+        "export declare class X {\n  /** @internal */\n  foo(a: string): void;\n}\n",
+    );
+    own(
+        "export declare class X {\n  constructor(a: string);\n  constructor(a: number);\n}\n",
+        "export declare class X {\n  constructor(a: string);\n}\n",
+    );
+    own(
+        "export declare class X {\n  foo(a: string): void;\n}\n",
+        "export declare class X {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n",
+    );
     own("export interface X { run(): void }\nexport function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: any): void {}\n", "export interface X { run(): void }\nexport function f(a: string): void;\nexport function f(a: any): void {}\n");
     own("export interface X {\n  on(e: 'a', cb: () => void): void;\n  on(e: 'b', cb: (n: number) => void): void;\n}\n", "export interface X {\n  on(e: 'a', cb: () => void): void;\n}\n");
 }
 
 #[test]
 fn error_subclasses() {
-    for member in ["message: string;", "name: string;", "stack?: string;", "cause?: unknown;", "get message() { return 'x'; }", "static message: string = 'x';", "readonly message: string;", "code: string;"] {
-        own(&format!("export class X extends Error {{\n  {member}\n}}\n"), "export class X extends Error {}\n");
+    for member in [
+        "message: string;",
+        "name: string;",
+        "stack?: string;",
+        "cause?: unknown;",
+        "get message() { return 'x'; }",
+        "static message: string = 'x';",
+        "readonly message: string;",
+        "code: string;",
+    ] {
+        own(
+            &format!("export class X extends Error {{\n  {member}\n}}\n"),
+            "export class X extends Error {}\n",
+        );
     }
     own("export class Base extends Error {}\nexport class X extends Base {\n  message: string;\n}\n", "export class Base extends Error {}\nexport class X extends Base {}\n");
 }
@@ -136,12 +276,18 @@ fn error_subclasses() {
 #[test]
 fn class_to_interface_and_const_and_back() {
     let class = "export class X {\n  constructor(a: string) {}\n  static make(): X { return null as any; }\n  static foo(): X { return null as any; }\n  foo(): void {}\n  run(): void {}\n}\n";
-    own(class, "export interface X { run(): void }\nexport const X: { foo(): X } = null as any;\n");
+    own(
+        class,
+        "export interface X { run(): void }\nexport const X: { foo(): X } = null as any;\n",
+    );
     own(class, "export interface X { run(): void; foo(): void }\nexport const X: Ctor<X> = null as any;\ntype Ctor<T> = { new (a: string): T; make(): T; foo(): T };\n");
     own(class, "export interface X { run(): void; foo(): void }\nexport const X: { new (a: string): X; make(): X; foo(): X } = null as any;\n");
     own(class, "export interface X { run(): void; foo(): void }\nexport function X(a: string): X { return null as any; }\n");
     own("export interface X { run(): void }\nexport const X: { create(): X; readonly version: string } = null as any;\n", "export class X {\n  static version = '1';\n  run(): void {}\n}\n");
-    own("export interface X { run(): void }\nexport const X = { OK: 200, GONE: 410 };\n", "export class X {\n  static OK = 200;\n  run(): void {}\n}\n");
+    own(
+        "export interface X { run(): void }\nexport const X = { OK: 200, GONE: 410 };\n",
+        "export class X {\n  static OK = 200;\n  run(): void {}\n}\n",
+    );
     // zod 3 → 4: a class becomes an interface extending a base interface, each with a const of its name
     own(
         "export class ZodType<Output = any, Def = any, Input = Output> {\n  constructor(def: Def) {}\n  optional(): this { return this; }\n}\nexport class X extends ZodType<string, StringDef, string> {\n  min(n: number): this { return this; }\n}\ninterface StringDef {}\n",
@@ -151,19 +297,40 @@ fn class_to_interface_and_const_and_back() {
 
 #[test]
 fn bases_type_arguments_and_variance() {
-    own("export interface Base<T> { get(): T }\nexport interface X extends Base<string> {}\n", "export interface Base<T> { get(): T }\nexport interface X extends Base<number> {}\n");
-    own("export interface X<T> { get(): T }\n", "export interface X<out T> { get(): T }\n");
-    own("export interface X<T> { get(): T }\n", "export interface X<T, U> { get(): T }\n");
-    own("export interface X<T, U = string> { get(): T }\n", "export interface X<T> { get(): T }\n");
-    own("export class Base { run(): void {} }\nexport class X { run(): void {} stop(): void {} }\n", "export class Base { run(): void {} }\nexport class X extends Base { stop(): void {} }\n");
-    own("export class Base { run(): void {} }\nexport class X extends Base { stop(): void {} }\n", "export class Base {}\nexport class X extends Base { stop(): void {} }\n");
+    own(
+        "export interface Base<T> { get(): T }\nexport interface X extends Base<string> {}\n",
+        "export interface Base<T> { get(): T }\nexport interface X extends Base<number> {}\n",
+    );
+    own(
+        "export interface X<T> { get(): T }\n",
+        "export interface X<out T> { get(): T }\n",
+    );
+    own(
+        "export interface X<T> { get(): T }\n",
+        "export interface X<T, U> { get(): T }\n",
+    );
+    own(
+        "export interface X<T, U = string> { get(): T }\n",
+        "export interface X<T> { get(): T }\n",
+    );
+    own(
+        "export class Base { run(): void {} }\nexport class X { run(): void {} stop(): void {} }\n",
+        "export class Base { run(): void {} }\nexport class X extends Base { stop(): void {} }\n",
+    );
+    own(
+        "export class Base { run(): void {} }\nexport class X extends Base { stop(): void {} }\n",
+        "export class Base {}\nexport class X extends Base { stop(): void {} }\n",
+    );
 }
 
 #[test]
 fn parameters_widened_narrowed_removed() {
     own("export interface X { run(): void }\nexport function f(a: string, b?: string): void {}\n", "export interface X { run(): void }\nexport function f(a: string, b?: string | number): void {}\n");
     own("export interface X { run(): void }\nexport function f(a: string, b?: string | number): void {}\n", "export interface X { run(): void }\nexport function f(a: string, b?: string): void {}\n");
-    own("export interface X { run(): void }\nexport function f(a: string, b?: number): void {}\n", "export interface X { run(): void }\nexport function f(a: string): void {}\n");
+    own(
+        "export interface X { run(): void }\nexport function f(a: string, b?: number): void {}\n",
+        "export interface X { run(): void }\nexport function f(a: string): void {}\n",
+    );
     own("export interface X { run(): void }\nexport function f(this: Window, a?: string): void {}\n", "export interface X { run(): void }\nexport function f(this: Window): void {}\n");
 }
 

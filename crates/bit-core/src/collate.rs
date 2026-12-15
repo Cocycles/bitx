@@ -36,8 +36,25 @@ mod tests {
     use super::*;
     #[test]
     fn matches_locale_compare() {
-        let mut v = vec!["s/accordion@6.0.5", "s/accordion-item@6.0.4", "s/alert@1", "s/alert-wrapper@1", "s/Beta@1", "s/beta@1"];
+        let mut v = vec![
+            "s/accordion@6.0.5",
+            "s/accordion-item@6.0.4",
+            "s/alert@1",
+            "s/alert-wrapper@1",
+            "s/Beta@1",
+            "s/beta@1",
+        ];
         v.sort_by(|a, b| locale_compare(a, b));
-        assert_eq!(v, vec!["s/accordion-item@6.0.4", "s/accordion@6.0.5", "s/alert-wrapper@1", "s/alert@1", "s/beta@1", "s/Beta@1"]);
+        assert_eq!(
+            v,
+            vec![
+                "s/accordion-item@6.0.4",
+                "s/accordion@6.0.5",
+                "s/alert-wrapper@1",
+                "s/alert@1",
+                "s/beta@1",
+                "s/Beta@1"
+            ]
+        );
     }
 }

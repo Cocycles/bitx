@@ -58,7 +58,11 @@ fn object_names(dir: &Path) -> Vec<String> {
     if let Ok(prefixes) = fs::read_dir(dir.join("objects")) {
         for p in prefixes.flatten() {
             for o in fs::read_dir(p.path()).into_iter().flatten().flatten() {
-                names.push(format!("{}/{}", p.file_name().to_string_lossy(), o.file_name().to_string_lossy()));
+                names.push(format!(
+                    "{}/{}",
+                    p.file_name().to_string_lossy(),
+                    o.file_name().to_string_lossy()
+                ));
             }
         }
     }
@@ -78,7 +82,10 @@ fn fresh(h: &Helper, name: &str) -> Helper {
 }
 
 fn local_version(h: &Helper, id: &str) -> String {
-    h.listed(id)["localVersion"].as_str().unwrap_or_default().to_string()
+    h.listed(id)["localVersion"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn staged(h: &Helper, id: &str) -> u64 {
@@ -86,7 +93,14 @@ fn staged(h: &Helper, id: &str) -> u64 {
 }
 
 fn bitmap_names(h: &Helper) -> Vec<String> {
-    let mut v: Vec<String> = h.bitmap().as_object().unwrap().keys().filter(|k| !k.starts_with('_') && *k != "$schema-version").cloned().collect();
+    let mut v: Vec<String> = h
+        .bitmap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| !k.starts_with('_') && *k != "$schema-version")
+        .cloned()
+        .collect();
     v.sort();
     v
 }
@@ -98,12 +112,19 @@ fn ids(list: &[&str]) -> Vec<String> {
 /// Whether `id@version` can be imported into a fresh workspace (the remote holds that version).
 fn remote_has_version(h: &Helper, ws: &str, id: &str, version: &str) -> bool {
     let other = fresh(h, ws);
-    other.run(&format!("import {R}/{id}@{version} -x")).ok && other.bitmap()[id]["version"] == version
+    other.run(&format!("import {R}/{id}@{version} -x")).ok
+        && other.bitmap()[id]["version"] == version
 }
 
 fn copy_dir(from: &Path, to: &Path) {
     let _ = fs::remove_dir_all(to);
-    let ok = std::process::Command::new(posix_tool("cp")).arg("-R").arg(from).arg(to).status().unwrap().success();
+    let ok = std::process::Command::new(posix_tool("cp"))
+        .arg("-R")
+        .arg(from)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -R {} {}", from.display(), to.display());
 }
 
@@ -179,7 +200,11 @@ fn export_to_a_scope_directory_missing_a_dependency_is_refused() {
     let r = h.run("export");
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains(&format!("the component dependency \"{R}/comp2@0.0.1\" required by \"{R}/comp1@0.0.2\" was not found")), "{}", r.out);
-    assert!(remote_components(&h, R).is_empty(), "nothing exported: {}", r.out);
+    assert!(
+        remote_components(&h, R).is_empty(),
+        "nothing exported: {}",
+        r.out
+    );
     // comp2 sent again: then comp1 goes too
     h.bit("export --all-versions");
     assert_eq!(remote_components(&h, R), ids(&["comp1", "comp2"]));
@@ -219,7 +244,14 @@ fn head_only_export_on_a_lane() {
     touch(&h, "bar/foo.js", "second");
     h.bit("snap --message second");
     h.bit("export --head-only");
-    assert!(h.status()["stagedComponents"].as_array().unwrap().is_empty(), "{}", h.status());
+    assert!(
+        h.status()["stagedComponents"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{}",
+        h.status()
+    );
     // the re-export of an exported lane is a no-op that succeeds
     h.bit("export --head-only");
 }
@@ -233,7 +265,10 @@ fn a_selected_staged_component_is_exported() {
     h.bit("tag bar/foo --message selected");
     h.bit("export bar/foo");
     assert_eq!(remote_components(&h, R), ids(&["bar/foo"]));
-    assert!(h.status()["stagedComponents"].as_array().unwrap().is_empty());
+    assert!(h.status()["stagedComponents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert_eq!(h.bitmap()["bar/foo"]["version"], "0.0.1");
     assert_eq!(h.bitmap()["bar/foo"]["scope"], R);
 }
@@ -270,7 +305,11 @@ fn a_mixed_staged_and_exported_selection() {
 fn a_selected_component_to_a_recreated_remote_exports_nothing() {
     let h = exported_to_a_recreated_remote();
     h.bit("export comp1");
-    assert!(remote_components(&h, R).is_empty(), "{}", remote_index(&h, R));
+    assert!(
+        remote_components(&h, R).is_empty(),
+        "{}",
+        remote_index(&h, R)
+    );
 }
 
 /// export comp1 comp2 (multiple_selected_components_match_node).
@@ -328,8 +367,14 @@ fn all_versions_reexports_the_full_history() {
     recreate_remote(&h, R);
     h.bit("export --all-versions");
     assert_eq!(remote_components(&h, R), ids(&["bar/foo"]));
-    assert!(remote_has_version(&h, "ws-v1", "bar/foo", "0.0.1"), "0.0.1 on the remote");
-    assert!(remote_has_version(&h, "ws-v2", "bar/foo", "0.0.2"), "0.0.2 on the remote");
+    assert!(
+        remote_has_version(&h, "ws-v1", "bar/foo", "0.0.1"),
+        "0.0.1 on the remote"
+    );
+    assert!(
+        remote_has_version(&h, "ws-v2", "bar/foo", "0.0.2"),
+        "0.0.2 on the remote"
+    );
 }
 
 /// A lane forked from an exported lane, exported (forked_lane_export_matches_node).
@@ -349,8 +394,14 @@ fn a_forked_lane_is_exported() {
     h.bit("snap --message child");
     h.bit("export");
     assert_eq!(remote_lanes(&h, R), ids(&["child", "parent"]));
-    assert!(h.path(&format!(".bit/refs/remotes/{R}/child")).exists(), "the remote ref of the lane is recorded");
-    assert!(h.status()["stagedComponents"].as_array().unwrap().is_empty());
+    assert!(
+        h.path(&format!(".bit/refs/remotes/{R}/child")).exists(),
+        "the remote ref of the lane is recorded"
+    );
+    assert!(h.status()["stagedComponents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 /// A lane forked into another scope, exported with --fork-lane-new-scope (cross_scope_forked_lane_export_matches_node).
@@ -417,7 +468,11 @@ fn all_versions_repeats_an_exported_lane() {
     let before = object_names(&remote_dir(&h, R));
     h.bit("export --all-versions");
     assert_eq!(remote_lanes(&h, R), ids(&["dev"]));
-    assert_eq!(object_names(&remote_dir(&h, R)), before, "nothing new on the remote");
+    assert_eq!(
+        object_names(&remote_dir(&h, R)),
+        before,
+        "nothing new on the remote"
+    );
 }
 
 /// A renamed lane exported with --all, and an ordinary export after a lane rename (all_exports_a_renamed_lane_like_node,
@@ -491,7 +546,10 @@ fn a_new_lane_component_is_exported() {
     h.bit("snap --message first");
     h.bit("export");
     assert_eq!(remote_lanes(&h, R), ids(&["dev"]));
-    assert!(h.status()["stagedComponents"].as_array().unwrap().is_empty());
+    assert!(h.status()["stagedComponents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     assert!(h.path(&format!(".bit/refs/remotes/{R}/dev")).exists());
 }
 
@@ -577,10 +635,10 @@ fn a_binary_file_keeps_its_bytes() {
     let h = Helper::with_remote(R);
     h.write("bar/foo.js", FOO_FIXTURE);
     let bytes: Vec<u8> = fs::read("/tmp/zk-pr/e2e/fixtures/png_fixture.png").unwrap_or_else(|_| {
-            let mut b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-            b.extend((0..4096u32).map(|i| (i * 7 % 256) as u8));
-            b
-        });
+        let mut b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        b.extend((0..4096u32).map(|i| (i * 7 % 256) as u8));
+        b
+    });
     fs::write(h.path("bar/png_fixture.png"), &bytes).unwrap();
     h.bit("add bar -m foo.js -i bar/foo");
     h.bit("tag");
@@ -588,8 +646,14 @@ fn a_binary_file_keeps_its_bytes() {
     assert_eq!(remote_components(&h, R), ids(&["bar/foo"]));
     let b = fresh(&h, "ws2");
     b.bit(&format!("import {R}/bar/foo -x"));
-    let root = b.bitmap()["bar/foo"]["rootDir"].as_str().unwrap().to_string();
-    assert_eq!(fs::read(b.path(&format!("{root}/png_fixture.png"))).unwrap(), bytes);
+    let root = b.bitmap()["bar/foo"]["rootDir"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        fs::read(b.path(&format!("{root}/png_fixture.png"))).unwrap(),
+        bytes
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -602,7 +666,10 @@ fn multiple_pending_versions_are_exported_at_once() {
     h.bit("export --verbose");
     assert_eq!(staged(&h, &format!("{R}/bar/foo")), 0);
     for v in ["0.0.1", "0.0.2", "0.0.3"] {
-        assert!(remote_has_version(&h, &format!("ws-{v}"), "bar/foo", v), "{v} on the remote");
+        assert!(
+            remote_has_version(&h, &format!("ws-{v}"), "bar/foo", v),
+            "{v} on the remote"
+        );
     }
 }
 
@@ -629,7 +696,11 @@ fn an_empty_json_export() {
 fn an_unmatched_pattern_exports_nothing() {
     let h = pending();
     let _ = h.run("export */missing*");
-    assert!(remote_components(&h, R).is_empty(), "{}", remote_index(&h, R));
+    assert!(
+        remote_components(&h, R).is_empty(),
+        "{}",
+        remote_index(&h, R)
+    );
     assert_eq!(staged(&h, &format!("{R}/bar/foo")), 3);
 }
 
@@ -670,10 +741,17 @@ fn a_deleted_component_export_removes_it_from_the_scope() {
     h.bit("export --verbose");
     let s = h.status();
     assert!(s["stagedComponents"].as_array().unwrap().is_empty(), "{s}");
-    assert!(s["locallySoftRemoved"].as_array().unwrap().is_empty(), "{s}");
+    assert!(
+        s["locallySoftRemoved"].as_array().unwrap().is_empty(),
+        "{s}"
+    );
     let b = fresh(&h, "ws2");
     b.bit(&format!("import {R}/** -x"));
-    assert_eq!(bitmap_names(&b), ids(&["comp1"]), "a deleted component isn't imported by a pattern");
+    assert_eq!(
+        bitmap_names(&b),
+        ids(&["comp1"]),
+        "a deleted component isn't imported by a pattern"
+    );
 }
 
 /// export --json of a removal (main_removal_json_retains_published_component_ids).
@@ -710,7 +788,8 @@ fn exported_dependency_packages_are_linked() {
     h.populate_in(R, 2);
     h.bit("tag --message dependencies");
     h.bit("export --verbose");
-    let m: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
+    let m: Value =
+        serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
     assert_eq!(m["name"], format!("@{R}/comp1"));
     assert_eq!(m["version"], "0.0.1", "{m}");
     assert_eq!(m["componentId"]["version"], "0.0.1", "{m}");
@@ -746,9 +825,15 @@ fn a_clean_imported_component_updates() {
     a.bit("export");
     b.bit(&format!("import {R}/bar/foo -x"));
     assert_eq!(b.bitmap()["bar/foo"]["version"], "0.0.2");
-    assert_eq!(b.read(&format!("{R}/bar/foo/foo.js")), "module.exports = () => 'second';");
+    assert_eq!(
+        b.read(&format!("{R}/bar/foo/foo.js")),
+        "module.exports = () => 'second';"
+    );
     let s = b.status();
-    assert!(s["modifiedComponents"].as_array().unwrap().is_empty(), "{s}");
+    assert!(
+        s["modifiedComponents"].as_array().unwrap().is_empty(),
+        "{s}"
+    );
 }
 
 /// A clean import of a version that added and deleted files (a_clean_import_updates_added_and_deleted_files_like_node):
@@ -771,8 +856,14 @@ fn a_clean_import_updates_added_and_deleted_files() {
     a.bit("export");
     b.bit(&format!("import {R}/bar/foo -x"));
     assert_eq!(b.bitmap()["bar/foo"]["version"], "0.0.2");
-    assert_eq!(b.read(&format!("{R}/bar/foo/foo.js")), "module.exports = () => 'second';");
-    assert_eq!(b.read(&format!("{R}/bar/foo/new.js")), "module.exports = 'new';");
+    assert_eq!(
+        b.read(&format!("{R}/bar/foo/foo.js")),
+        "module.exports = () => 'second';"
+    );
+    assert_eq!(
+        b.read(&format!("{R}/bar/foo/new.js")),
+        "module.exports = 'new';"
+    );
 }
 
 /// Re-importing a clean imported component (a_clean_reimport_is_up_to_date_like_node): success, .bitmap unchanged.
@@ -814,7 +905,12 @@ fn a_non_empty_directory_is_not_overwritten() {
     let (_a, b) = exported_simple();
     b.write(&format!("{SIMPLE_DIR}/my-file.js"), "console.log()");
     b.fails(&format!("import {R}/global/simple -x"));
-    assert!(b.path(&format!("{SIMPLE_DIR}/simple.js")).symlink_metadata().is_err(), "not written");
+    assert!(
+        b.path(&format!("{SIMPLE_DIR}/simple.js"))
+            .symlink_metadata()
+            .is_err(),
+        "not written"
+    );
     assert_eq!(b.read(&format!("{SIMPLE_DIR}/my-file.js")), "console.log()");
     assert!(b.bitmap().get("global/simple").is_none());
 }
@@ -833,7 +929,9 @@ fn a_file_at_the_directory_is_not_overwritten() {
 #[test]
 fn the_path_flag_sets_the_directory() {
     let (_a, b) = exported_simple();
-    b.bit(&format!("import {R}/global/simple -p my-custom-location -x"));
+    b.bit(&format!(
+        "import {R}/global/simple -p my-custom-location -x"
+    ));
     assert!(b.path("my-custom-location/simple.js").is_file());
     assert_eq!(b.bitmap()["global/simple"]["rootDir"], "my-custom-location");
     assert!(!b.path(SIMPLE_DIR).exists());
@@ -870,7 +968,10 @@ fn set_default_directory(h: &Helper, dir: &str) {
         Err(_) => serde_json::from_str(&strip_jsonc_comments(&text)).expect("workspace.jsonc"),
     };
     v["teambit.workspace/workspace"]["defaultDirectory"] = Value::String(dir.into());
-    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+    h.write(
+        "workspace.jsonc",
+        &serde_json::to_string_pretty(&v).unwrap(),
+    );
 }
 
 /// `//` and `/* */` comments out of JSONC (not inside strings).
@@ -935,7 +1036,10 @@ fn an_authored_component_keeps_its_bitmap_paths() {
     b.write(".bitmap", &bitmap);
     b.bit(&format!("import {R}/bar/foo -x"));
     assert_eq!(b.read("bar/foo.js"), FOO_FIXTURE);
-    assert!(!b.path(R).exists(), "nothing written to the default directory");
+    assert!(
+        !b.path(R).exists(),
+        "nothing written to the default directory"
+    );
     assert!(!b.path("foo.js").exists());
     assert_eq!(b.bitmap()["bar/foo"]["rootDir"], "bar");
     b.bit(&format!("import {R}/bar/foo -x"));
@@ -953,7 +1057,11 @@ fn an_authored_component_after_a_lost_scope_is_imported_and_linked() {
     b.write(".bitmap", &bitmap);
     b.bit(&format!("import {R}/bar/foo"));
     assert_eq!(b.read("bar/foo.js"), FOO_FIXTURE);
-    assert!(b.path(&format!("node_modules/@{R}/bar.foo/package.json")).exists(), "the component package is linked");
+    assert!(
+        b.path(&format!("node_modules/@{R}/bar.foo/package.json"))
+            .exists(),
+        "the component package is linked"
+    );
     assert_eq!(local_version(&b, &format!("{R}/bar/foo")), "0.0.1");
 }
 
@@ -963,7 +1071,10 @@ fn modified_bar_foo() -> (Helper, Helper) {
     a.bit("export");
     let b = fresh(&a, "ws2");
     b.bit(&format!("import {R}/bar/foo -x"));
-    b.write(&format!("{R}/bar/foo/foo.js"), "module.exports = function foo() { return 'got foo v2'; };");
+    b.write(
+        &format!("{R}/bar/foo/foo.js"),
+        "module.exports = function foo() { return 'got foo v2'; };",
+    );
     (a, b)
 }
 
@@ -974,7 +1085,10 @@ fn a_modified_component_is_not_overridden_by_import() {
     let (_a, b) = modified_bar_foo();
     let r = b.run(&format!("import {R}/bar/foo -x"));
     assert!(!r.ok, "legacy refuses: {}", r.out);
-    assert_eq!(b.read(&format!("{R}/bar/foo/foo.js")), "module.exports = function foo() { return 'got foo v2'; };");
+    assert_eq!(
+        b.read(&format!("{R}/bar/foo/foo.js")),
+        "module.exports = function foo() { return 'got foo v2'; };"
+    );
 }
 
 /// re-import a component after tagging the modification (a_tagged_modification_is_imported_again).
@@ -984,7 +1098,10 @@ fn a_tagged_modification_is_imported_again() {
     b.bit("tag");
     b.bit(&format!("import {R}/bar/foo -x"));
     assert_eq!(local_version(&b, &format!("{R}/bar/foo")), "0.0.2");
-    assert_eq!(b.read(&format!("{R}/bar/foo/foo.js")), "module.exports = function foo() { return 'got foo v2'; };");
+    assert_eq!(
+        b.read(&format!("{R}/bar/foo/foo.js")),
+        "module.exports = function foo() { return 'got foo v2'; };"
+    );
 }
 
 /// importing a component when it has a local tag › the local version and files kept; importing a specific version
@@ -1002,7 +1119,11 @@ fn a_local_tag_survives_an_import() {
     assert_eq!(local_version(&b, &format!("{R}/bar/foo")), "0.0.2");
     assert_eq!(b.bitmap()["bar/foo"]["version"], "0.0.2");
     assert_eq!(b.read("components/bar/foo/foo.js"), "v2");
-    assert_eq!(staged(&b, &format!("{R}/bar/foo")), 1, "the local tag is still staged");
+    assert_eq!(
+        staged(&b, &format!("{R}/bar/foo")),
+        1,
+        "the local tag is still staged"
+    );
     b.bit(&format!("import {R}/bar/foo@0.0.1 -x"));
 }
 
@@ -1030,7 +1151,10 @@ fn files_keep_their_relative_paths_with(main: &str) {
     let b = fresh(&a, "ws2");
     b.bit(&format!("import {R}/imprel/imprel -x"));
     for file in ["imprel.js", "imprel.spec.js", "utils/myUtil.js"] {
-        assert!(b.path(&format!("{R}/imprel/imprel/{file}")).is_file(), "{file}");
+        assert!(
+            b.path(&format!("{R}/imprel/imprel/{file}")).is_file(),
+            "{file}"
+        );
     }
 }
 
@@ -1051,7 +1175,10 @@ fn a_wildcard_imports_the_whole_scope() {
     b.bit(&format!("import {R}/* -x"));
     assert_eq!(bitmap_names(&b), ids(&["comp1", "comp2", "comp3"]));
     for n in 1..=3 {
-        assert!(b.path(&format!("{R}/comp{n}/index.js")).is_file(), "comp{n}");
+        assert!(
+            b.path(&format!("{R}/comp{n}/index.js")).is_file(),
+            "comp{n}"
+        );
         assert_eq!(local_version(&b, &format!("{R}/comp{n}")), "0.0.1");
     }
     let c = fresh(&a, "ws3");
@@ -1116,7 +1243,10 @@ fn objects_only_import_writes_nothing() {
     b.bit(&format!("import {R}/comp1 --objects"));
     assert!(bitmap_names(&b).is_empty());
     assert!(!b.path(R).exists());
-    assert!(!object_names(&b.path(".bit")).is_empty(), "objects fetched into the local scope");
+    assert!(
+        !object_names(&b.path(".bit")).is_empty(),
+        "objects fetched into the local scope"
+    );
 }
 
 /// One export to two remotes: each component goes to its own scope's remote.
@@ -1151,7 +1281,11 @@ fn a_wildcard_on_main_skips_lane_only_components() {
     b.bit("export");
     let c = fresh(&a, "ws3");
     c.bit(&format!("import {R}/** -x"));
-    assert!(bitmap_names(&c).contains(&"bar/foo".to_string()), "{}", c.bitmap());
+    assert!(
+        bitmap_names(&c).contains(&"bar/foo".to_string()),
+        "{}",
+        c.bitmap()
+    );
 }
 
 /// Importing by package name (`@remote-scope/comp2`) instead of the id.
@@ -1207,7 +1341,12 @@ fn a_wildcard_import_behind_the_remote_lane_leaves_the_workspace_alone() {
     if !r.ok {
         assert_eq!(b.read(".bitmap"), bitmap);
     }
-    assert_eq!(b.read("comp1/index.js"), file, "the local lane component's files aren't touched: {}", r.out);
+    assert_eq!(
+        b.read("comp1/index.js"),
+        file,
+        "the local lane component's files aren't touched: {}",
+        r.out
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1219,8 +1358,23 @@ fn status_outside_a_workspace_fails() {
     let h = Helper::with_remote(R);
     let outside = h.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
-    let out = std::process::Command::new(bin()).arg("status").current_dir(&outside).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = std::process::Command::new(bin())
+        .arg("status")
+        .current_dir(&outside)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 /// bit list without a remote outside a workspace fails (list_without_remote_flag_outside_workspace).
@@ -1229,6 +1383,21 @@ fn list_outside_a_workspace_fails() {
     let h = Helper::with_remote(R);
     let outside = h.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
-    let out = std::process::Command::new(bin()).arg("list").current_dir(&outside).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = std::process::Command::new(bin())
+        .arg("list")
+        .current_dir(&outside)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }

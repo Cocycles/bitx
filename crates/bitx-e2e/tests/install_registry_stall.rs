@@ -57,14 +57,32 @@ fn serve(mut client: TcpStream, asked: &AtomicUsize) {
 fn policy_with(h: &Helper, n: usize) {
     let p = h.path("workspace.jsonc");
     let text = std::fs::read_to_string(&p).unwrap();
-    let deps: Vec<String> = (1..=n).map(|i| format!("\"stalled-{i}\": \"1.0.0\"")).collect();
+    let deps: Vec<String> = (1..=n)
+        .map(|i| format!("\"stalled-{i}\": \"1.0.0\""))
+        .collect();
     assert!(text.contains("\"dependencies\": {}"), "{text}");
-    std::fs::write(&p, text.replacen("\"dependencies\": {}", &format!("\"dependencies\": {{ {} }}", deps.join(", ")), 1)).unwrap();
+    std::fs::write(
+        &p,
+        text.replacen(
+            "\"dependencies\": {}",
+            &format!("\"dependencies\": {{ {} }}", deps.join(", ")),
+            1,
+        ),
+    )
+    .unwrap();
 }
 
 fn install(h: &Helper, registry: &str) -> (Run, Duration) {
     let started = Instant::now();
-    let r = h.run_with("install", &[("BITX_NPM_REGISTRY_URL", registry), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_REGISTRY_RESPONSE_TIMEOUT", "1")]);
+    let r = h.run_with(
+        "install",
+        &[
+            ("BITX_NPM_REGISTRY_URL", registry),
+            ("BITX_BIT_CLOUD", "off"),
+            ("BITX_MIN_RELEASE_AGE", "0"),
+            ("BITX_REGISTRY_RESPONSE_TIMEOUT", "1"),
+        ],
+    );
     (r, started.elapsed())
 }
 
@@ -78,11 +96,19 @@ fn metadata_from_a_registry_that_never_answers_stops_being_asked() {
     let reg = Stalled::start();
     let (r, took) = install(&h, &reg.url);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("couldn't be fetched") && r.out.contains("connections are being cut"), "{}", r.out);
+    assert!(
+        r.out.contains("couldn't be fetched") && r.out.contains("connections are being cut"),
+        "{}",
+        r.out
+    );
     let asked = reg.asked.load(Ordering::SeqCst);
     // (asked for 20 s - HOST_CUT_OFF_FOR, so a proxy that resets the first connections isn't cut off - then no more:
     // about 350 requests at one second each, not all 800)
-    assert!(asked < 500, "{asked} metadata requests to a registry that answered none:\n{}", r.out);
+    assert!(
+        asked < 500,
+        "{asked} metadata requests to a registry that answered none:\n{}",
+        r.out
+    );
     assert!(took < Duration::from_secs(60), "{took:?}:\n{}", r.out);
 }
 
@@ -96,7 +122,10 @@ struct Overloaded {
 impl Overloaded {
     fn start(upstream: &str, from: usize, n: usize) -> Self {
         let rest = upstream.strip_prefix("http://").unwrap();
-        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let (host, path) = rest
+            .split_once('/')
+            .map(|(h, p)| (h.to_string(), format!("/{p}")))
+            .unwrap_or((rest.to_string(), String::new()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
         let asked = Arc::new(AtomicUsize::new(0));
@@ -126,14 +155,24 @@ fn overloaded_or_forwarded(mut client: TcpStream, upstream: &str, overloaded: bo
         }
     }
     if overloaded {
-        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let _ = client.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
         return;
     }
     let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
-    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+    let mut lines: Vec<&str> = text
+        .split("\r\n")
+        .filter(|l| !l.to_lowercase().starts_with("connection:"))
+        .collect();
     lines.push("Connection: close");
-    let Ok(mut up) = TcpStream::connect(upstream) else { return };
-    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+    let Ok(mut up) = TcpStream::connect(upstream) else {
+        return;
+    };
+    if up
+        .write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+        .is_err()
+    {
         return;
     }
     let mut answer = Vec::new();
@@ -149,14 +188,32 @@ fn published(h: &Helper, n: usize) -> NpmRegistry {
     }
     let p = h.path("workspace.jsonc");
     let text = std::fs::read_to_string(&p).unwrap();
-    let deps: Vec<String> = (1..=n).map(|i| format!("\"burst-{i}\": \"1.0.0\"")).collect();
-    std::fs::write(&p, text.replacen("\"dependencies\": {}", &format!("\"dependencies\": {{ {} }}", deps.join(", ")), 1)).unwrap();
+    let deps: Vec<String> = (1..=n)
+        .map(|i| format!("\"burst-{i}\": \"1.0.0\""))
+        .collect();
+    std::fs::write(
+        &p,
+        text.replacen(
+            "\"dependencies\": {}",
+            &format!("\"dependencies\": {{ {} }}", deps.join(", ")),
+            1,
+        ),
+    )
+    .unwrap();
     npm
 }
 
 fn install_through(h: &Helper, registry: &str) -> Run {
     let store = h.root.join("fresh-store").display().to_string();
-    h.run_with("install", &[("BITX_NPM_REGISTRY_URL", registry), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_STORE", &store)])
+    h.run_with(
+        "install",
+        &[
+            ("BITX_NPM_REGISTRY_URL", registry),
+            ("BITX_BIT_CLOUD", "off"),
+            ("BITX_MIN_RELEASE_AGE", "0"),
+            ("BITX_STORE", &store),
+        ],
+    )
 }
 
 /// A registry that answers its first 40 requests with 503 (overloaded as the install starts, more requests than the
@@ -169,7 +226,11 @@ fn a_registry_overloaded_as_the_install_starts_is_not_cut_off() {
     let front = Overloaded::start(&npm.url, 0, 40);
     let r = install_through(&h, &front.url);
     assert!(r.ok, "{}", r.out);
-    assert!(h.path("node_modules/burst-60/package.json").exists(), "{}", r.out);
+    assert!(
+        h.path("node_modules/burst-60/package.json").exists(),
+        "{}",
+        r.out
+    );
     assert!(front.asked.load(Ordering::SeqCst) > 40);
 }
 
@@ -184,7 +245,11 @@ fn a_registry_overloaded_mid_download_is_not_cut_off() {
     let r = install_through(&h, &front.url);
     assert!(r.ok, "{}", r.out);
     assert!(!r.out.contains("connections are being cut"), "{}", r.out);
-    assert!(h.path("node_modules/burst-1/package.json").exists(), "{}", r.out);
+    assert!(
+        h.path("node_modules/burst-1/package.json").exists(),
+        "{}",
+        r.out
+    );
 }
 
 /// A front for `upstream` that answers requests for `package` (its metadata or its tarball) with HTTP 409 Conflict
@@ -197,7 +262,10 @@ struct Conflicted {
 impl Conflicted {
     fn start(upstream: &str, package: &str, times: usize) -> Self {
         let rest = upstream.strip_prefix("http://").unwrap();
-        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let (host, path) = rest
+            .split_once('/')
+            .map(|(h, p)| (h.to_string(), format!("/{p}")))
+            .unwrap_or((rest.to_string(), String::new()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
         let conflicts = Arc::new(AtomicUsize::new(0));
@@ -215,18 +283,31 @@ impl Conflicted {
                             _ => return,
                         }
                     }
-                    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                    let line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
                     let target = line.split(' ').nth(1).unwrap_or_default();
-                    let asks = target.ends_with(&format!("/{package}")) || target.contains(&format!("/{package}/-/"));
+                    let asks = target.ends_with(&format!("/{package}"))
+                        || target.contains(&format!("/{package}/-/"));
                     if asks && counter.fetch_add(1, Ordering::SeqCst) < times {
                         let _ = client.write_all(b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                         return;
                     }
                     let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
-                    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+                    let mut lines: Vec<&str> = text
+                        .split("\r\n")
+                        .filter(|l| !l.to_lowercase().starts_with("connection:"))
+                        .collect();
                     lines.push("Connection: close");
-                    let Ok(mut up) = TcpStream::connect(&host) else { return };
-                    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+                    let Ok(mut up) = TcpStream::connect(&host) else {
+                        return;
+                    };
+                    if up
+                        .write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+                        .is_err()
+                    {
                         return;
                     }
                     let mut answer = Vec::new();
@@ -243,10 +324,22 @@ impl Conflicted {
 fn published_with_dependency(h: &Helper) -> NpmRegistry {
     let npm = h.extra_npm_registry("npm", &[]);
     npm.publish(h, &Package::new("conflict-dep", "1.0.0"));
-    npm.publish(h, &Package::new("conflict-top", "1.0.0").manifest(serde_json::json!({ "dependencies": { "conflict-dep": "^1.0.0" } })));
+    npm.publish(
+        h,
+        &Package::new("conflict-top", "1.0.0")
+            .manifest(serde_json::json!({ "dependencies": { "conflict-dep": "^1.0.0" } })),
+    );
     let p = h.path("workspace.jsonc");
     let text = std::fs::read_to_string(&p).unwrap();
-    std::fs::write(&p, text.replacen("\"dependencies\": {}", "\"dependencies\": { \"conflict-top\": \"1.0.0\" }", 1)).unwrap();
+    std::fs::write(
+        &p,
+        text.replacen(
+            "\"dependencies\": {}",
+            "\"dependencies\": { \"conflict-top\": \"1.0.0\" }",
+            1,
+        ),
+    )
+    .unwrap();
     npm
 }
 
@@ -260,12 +353,30 @@ fn a_registry_conflict_once_is_retried_and_the_lock_is_complete() {
     let front = Conflicted::start(&npm.url, "conflict-dep", 1);
     let r = install_through(&h, &front.url);
     assert!(r.ok, "{}", r.out);
-    assert!(front.conflicts.load(Ordering::SeqCst) >= 2, "the package was asked for again after the 409");
+    assert!(
+        front.conflicts.load(Ordering::SeqCst) >= 2,
+        "the package was asked for again after the 409"
+    );
     let lock = std::fs::read_to_string(h.path("bit.lock")).unwrap();
-    assert!(lock.contains("conflict-top@1.0.0") && lock.contains("conflict-dep@1.0.0"), "{lock}");
-    assert!(h.path("node_modules/conflict-top/package.json").exists(), "{}", r.out);
+    assert!(
+        lock.contains("conflict-top@1.0.0") && lock.contains("conflict-dep@1.0.0"),
+        "{lock}"
+    );
+    assert!(
+        h.path("node_modules/conflict-top/package.json").exists(),
+        "{}",
+        r.out
+    );
     let store = h.root.join("fresh-store").display().to_string();
-    let frozen = h.run_with("install --frozen", &[("BITX_NPM_REGISTRY_URL", &front.url), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_STORE", &store)]);
+    let frozen = h.run_with(
+        "install --frozen",
+        &[
+            ("BITX_NPM_REGISTRY_URL", &front.url),
+            ("BITX_BIT_CLOUD", "off"),
+            ("BITX_MIN_RELEASE_AGE", "0"),
+            ("BITX_STORE", &store),
+        ],
+    );
     assert!(frozen.ok, "{}", frozen.out);
 }
 
@@ -279,8 +390,17 @@ fn a_registry_conflict_that_persists_fails_the_install_without_a_partial_lock() 
     let front = Conflicted::start(&npm.url, "conflict-dep", usize::MAX);
     let r = install_through(&h, &front.url);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("conflict-dep") && r.out.contains("409"), "{}", r.out);
-    assert_eq!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock_before, "{}", r.out);
+    assert!(
+        r.out.contains("conflict-dep") && r.out.contains("409"),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.path("bit.lock")).ok(),
+        lock_before,
+        "{}",
+        r.out
+    );
 }
 
 /// A front for `upstream` that answers the first `times` requests for each path (a package's metadata, its tarball)
@@ -293,7 +413,10 @@ struct RateLimiting {
 impl RateLimiting {
     fn start(upstream: &str, times: usize) -> Self {
         let rest = upstream.strip_prefix("http://").unwrap();
-        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let (host, path) = rest
+            .split_once('/')
+            .map(|(h, p)| (h.to_string(), format!("/{p}")))
+            .unwrap_or((rest.to_string(), String::new()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}{path}", listener.local_addr().unwrap());
         let limited = Arc::new(AtomicUsize::new(0));
@@ -312,7 +435,11 @@ impl RateLimiting {
                             _ => return,
                         }
                     }
-                    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                    let line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
                     let target = line.split(' ').nth(1).unwrap_or_default().to_string();
                     let n = {
                         let mut seen = seen.lock().unwrap();
@@ -326,10 +453,18 @@ impl RateLimiting {
                         return;
                     }
                     let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
-                    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+                    let mut lines: Vec<&str> = text
+                        .split("\r\n")
+                        .filter(|l| !l.to_lowercase().starts_with("connection:"))
+                        .collect();
                     lines.push("Connection: close");
-                    let Ok(mut up) = TcpStream::connect(&host) else { return };
-                    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+                    let Ok(mut up) = TcpStream::connect(&host) else {
+                        return;
+                    };
+                    if up
+                        .write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes())
+                        .is_err()
+                    {
                         return;
                     }
                     let mut answer = Vec::new();
@@ -351,9 +486,18 @@ fn a_rate_limiting_registry_is_waited_out() {
     let front = RateLimiting::start(&npm.url, 4);
     let r = install_through(&h, &front.url);
     assert!(r.ok, "{}", r.out);
-    assert!(front.limited.load(Ordering::SeqCst) >= 80, "{} rate-limited answers", front.limited.load(Ordering::SeqCst));
+    assert!(
+        front.limited.load(Ordering::SeqCst) >= 80,
+        "{} rate-limited answers",
+        front.limited.load(Ordering::SeqCst)
+    );
     for i in 1..=20 {
-        assert!(h.path(&format!("node_modules/burst-{i}/package.json")).exists(), "burst-{i}:\n{}", r.out);
+        assert!(
+            h.path(&format!("node_modules/burst-{i}/package.json"))
+                .exists(),
+            "burst-{i}:\n{}",
+            r.out
+        );
     }
     let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains("is rate-limiting this install"), "{log}");

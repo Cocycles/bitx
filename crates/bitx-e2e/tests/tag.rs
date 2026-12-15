@@ -16,7 +16,10 @@ fn semver_workspace() -> Helper {
 }
 
 fn version(h: &Helper, id: &str) -> String {
-    h.listed(id)["localVersion"].as_str().unwrap_or_default().to_string()
+    h.listed(id)["localVersion"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[test]
@@ -24,7 +27,8 @@ fn an_invalid_main_file_is_not_tagged() {
     let h = Helper::new();
     h.bar_foo();
     let bitmap = h.read(".bitmap");
-    let mut v: serde_json::Value = serde_json::from_str(&bitmap[bitmap.find('{').unwrap()..]).unwrap();
+    let mut v: serde_json::Value =
+        serde_json::from_str(&bitmap[bitmap.find('{').unwrap()..]).unwrap();
     v["bar/foo"]["mainFile"] = "".into();
     h.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
     h.fails("tag bar/foo");
@@ -66,9 +70,15 @@ fn an_auto_tagged_dependent_is_validated() {
     h.bit("add comp1");
     h.bit("add comp2");
     h.bit("tag");
-    h.write("comp1/index.js", "const comp2 = require('../comp2');\nmodule.exports = () => 'comp1 and ' + comp2();");
+    h.write(
+        "comp1/index.js",
+        "const comp2 = require('../comp2');\nmodule.exports = () => 'comp1 and ' + comp2();",
+    );
     let out = h.fails("tag comp2 --unmodified");
-    assert!(out.to_lowercase().contains("relative"), "the issue is named: {out}");
+    assert!(
+        out.to_lowercase().contains("relative"),
+        "the issue is named: {out}"
+    );
     assert_eq!(version(&h, "my-scope/comp2"), "0.0.1");
 }
 
@@ -78,7 +88,10 @@ fn invalid_semver_is_rejected() {
     h.write("components/default/default.js", FOO_FIXTURE);
     h.bit("add components/default -i components/default");
     h.fails("tag components/default --ver invalidVersion");
-    assert_eq!(h.listed("my-scope/components/default")["localVersion"], "N/A");
+    assert_eq!(
+        h.listed("my-scope/components/default")["localVersion"],
+        "N/A"
+    );
 }
 
 #[test]
@@ -86,9 +99,18 @@ fn release_type_flags_bump_the_version() {
     let h = semver_workspace();
     h.write("components/default/default.js", FOO_FIXTURE);
     h.bit("add components/default -i components/default");
-    for (id, flag, want) in [("default", "", "0.0.1"), ("patch", "--patch", "0.0.2"), ("minor", "--minor", "0.1.0"), ("major", "--major", "1.0.0")] {
+    for (id, flag, want) in [
+        ("default", "", "0.0.1"),
+        ("patch", "--patch", "0.0.2"),
+        ("minor", "--minor", "0.1.0"),
+        ("major", "--major", "1.0.0"),
+    ] {
         h.bit(&format!("tag components/{id} --unmodified {flag}"));
-        assert_eq!(version(&h, &format!("my-scope/components/{id}")), want, "{id} {flag}");
+        assert_eq!(
+            version(&h, &format!("my-scope/components/{id}")),
+            want,
+            "{id} {flag}"
+        );
     }
 }
 
@@ -105,7 +127,10 @@ fn an_exact_version_tags_a_new_component() {
 fn a_dependent_gets_a_patch_bump() {
     let h = semver_workspace();
     h.write("components/dependency/dependency.js", FOO_FIXTURE);
-    h.write("components/dependent/dependent.js", "const foo = require('@my-scope/components.dependency');");
+    h.write(
+        "components/dependent/dependent.js",
+        "const foo = require('@my-scope/components.dependency');",
+    );
     h.bit("add components/dependency components/dependent -n components");
     h.bit("link");
     h.bit("tag");
@@ -129,11 +154,20 @@ fn an_empty_message_tags() {
 #[test]
 fn a_new_dependent_is_counted_once() {
     let h = Helper::new();
-    h.write("components/comp1/comp1.js", "module.exports = { test: true };");
+    h.write(
+        "components/comp1/comp1.js",
+        "module.exports = { test: true };",
+    );
     h.bit("add components/comp1 -i components/comp1");
     h.bit("tag");
-    h.write("components/comp1/comp1.js", "module.exports = { test: true, modified: true };");
-    h.write("components/comp2/comp2.js", "const comp1 = require('@my-scope/components.comp1');");
+    h.write(
+        "components/comp1/comp1.js",
+        "module.exports = { test: true, modified: true };",
+    );
+    h.write(
+        "components/comp2/comp2.js",
+        "const comp1 = require('@my-scope/components.comp1');",
+    );
     h.bit("add components/comp2 -i components/comp2");
     h.bit("link");
     h.bit("tag");

@@ -35,7 +35,9 @@ fn issue_types(h: &Helper) -> Vec<String> {
 #[ignore = "not ported yet (body stops at needs_registry): tags, exports and publishes the detector and envs as @ci packages (possible now: common::npm_registry, tag --build), then installs the env in a fresh workspace"]
 fn status_shows_lodash_as_missing() {
     let h = needs_registry();
-    assert!(issue_types(&h).iter().any(|t| t == "MissingPackagesDependenciesOnFs"));
+    assert!(issue_types(&h)
+        .iter()
+        .any(|t| t == "MissingPackagesDependenciesOnFs"));
 }
 
 /// when a dependency is imported in a file with custom extension and env is external › should add the missing
@@ -45,5 +47,7 @@ fn status_shows_lodash_as_missing() {
 fn install_add_missing_deps_adds_it() {
     let h = needs_registry();
     h.bit("install --add-missing-deps");
-    assert!(!issue_types(&h).iter().any(|t| t == "MissingPackagesDependenciesOnFs"));
+    assert!(!issue_types(&h)
+        .iter()
+        .any(|t| t == "MissingPackagesDependenciesOnFs"));
 }

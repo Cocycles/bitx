@@ -4,8 +4,8 @@
 //! type (compositions, overview) mapping the server's components to their compiled modules, and the preview
 //! runtime entry (the prebuilt bundle @teambit/preview ships).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::platform::Canonical;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -51,19 +51,30 @@ struct Plan {
 impl Plan {
     /// the group previewing `env`'s components: its own, else - an env not planned (yet) - the default preview
     fn group_for(&self, env: &str) -> Option<usize> {
-        self.by_env.get(env).copied().or_else(|| self.groups.iter().position(|g| g.default))
+        self.by_env
+            .get(env)
+            .copied()
+            .or_else(|| self.groups.iter().position(|g| g.default))
     }
 
     /// `/preview/<main env>/…` → its group
     fn group_of(&self, path: &str) -> Option<usize> {
-        let rest = path.strip_prefix("/preview/").or_else(|| path.strip_prefix("/_hmr/"))?;
-        self.groups.iter().position(|g| rest == g.main || rest.starts_with(&format!("{}/", g.main)))
+        let rest = path
+            .strip_prefix("/preview/")
+            .or_else(|| path.strip_prefix("/_hmr/"))?;
+        self.groups
+            .iter()
+            .position(|g| rest == g.main || rest.starts_with(&format!("{}/", g.main)))
     }
 
     /// a server as the terminal shows it
     fn display(&self, i: usize) -> String {
         let g = &self.groups[i];
-        if g.default { "default preview (core & aspect envs)".to_string() } else { super::console::short_env(&g.main) }
+        if g.default {
+            "default preview (core & aspect envs)".to_string()
+        } else {
+            super::console::short_env(&g.main)
+        }
     }
 }
 
@@ -140,12 +151,16 @@ impl Drop for Previews {
 /// busy one made creating a file take seconds)
 fn host_script(root: &Path) -> PathBuf {
     let dir = root.join("node_modules/.cache/bitx/preview");
-    let script = dir.join(format!("host-{}.cjs", &crate::hash::sha1_hex(SCRIPT.as_bytes())[..16]));
+    let script = dir.join(format!(
+        "host-{}.cjs",
+        &crate::hash::sha1_hex(SCRIPT.as_bytes())[..16]
+    ));
     if std::fs::read(&script).ok().as_deref() != Some(SCRIPT.as_bytes()) {
         let _ = std::fs::create_dir_all(&dir);
         if crate::platform::write_replacing(&script, SCRIPT.as_bytes()).is_err() {
             // (a workspace bitx can't write into: the temp dir)
-            let tmp = std::env::temp_dir().join(format!("bitx-preview-host-{}.cjs", std::process::id()));
+            let tmp =
+                std::env::temp_dir().join(format!("bitx-preview-host-{}.cjs", std::process::id()));
             let _ = std::fs::write(&tmp, SCRIPT);
             return tmp;
         }
@@ -167,7 +182,11 @@ fn pre_job(main: &str, dir: &Path, default: bool) -> Value {
 /// goes to start's log.
 fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<Child> {
     let log = root.join("node_modules/.cache/bitx/start.log");
-    let stderr = match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+    let stderr = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    {
         Ok(f) => Stdio::from(f),
         Err(_) => Stdio::null(),
     };
@@ -195,8 +214,14 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
 /// A dev server's job, as the first line on its stdin
 fn send_job(c: &mut Child, line: &str) -> Result<()> {
     use std::io::Write;
-    let stdin = c.stdin.as_mut().ok_or_else(|| anyhow!("the dev server has no stdin"))?;
-    stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).context("sending the dev server its job")
+    let stdin = c
+        .stdin
+        .as_mut()
+        .ok_or_else(|| anyhow!("the dev server has no stdin"))?;
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|_| stdin.flush())
+        .context("sending the dev server its job")
 }
 
 fn stop(c: &mut Child) {
@@ -218,7 +243,10 @@ static PREWARMED: Mutex<Option<Prewarm>> = Mutex::new(None);
 
 /// The compile cache's entries (package → content key: compile.rs's `CACHE`)
 fn compile_cache(root: &Path) -> Option<serde_json::Map<String, Value>> {
-    std::fs::read(root.join("node_modules").join(crate::compile::CACHE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned())
+    std::fs::read(root.join("node_modules").join(crate::compile::CACHE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
 }
 
 /// Start the dev server processes the last start in `root` warmed (see `PREWARMED`); `BITX_PREVIEW_PREWARM=0` doesn't.
@@ -227,8 +255,15 @@ pub fn prewarm(root: &Path) {
         return;
     }
     let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
-    let Some(list) = std::fs::read(warm_file(&real)).ok().and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok()) else { return };
-    let Some(node) = crate::env_host::node_binary() else { return };
+    let Some(list) = std::fs::read(warm_file(&real))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
+    else {
+        return;
+    };
+    let Some(node) = crate::env_host::node_binary() else {
+        return;
+    };
     let script = host_script(&real);
     // (read before any process starts: what changes after is what they may have loaded as it was)
     let compiled = compile_cache(&real);
@@ -247,25 +282,48 @@ pub fn prewarm(root: &Path) {
 
 /// An installed env's package: the workspace's link for a workspace env, else its version in node_modules/.pnpm.
 fn env_dir(root: &Path, snap: &Snapshot, env: &str) -> Option<PathBuf> {
-    let (id, version) = env.rsplit_once('@').filter(|(b, _)| !b.is_empty()).unwrap_or((env, ""));
+    let (id, version) = env
+        .rsplit_once('@')
+        .filter(|(b, _)| !b.is_empty())
+        .unwrap_or((env, ""));
     let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse(id).0);
     let linked = root.join("node_modules").join(&pkg);
     if snap.find(id).is_some() || version.is_empty() {
         return linked.join("package.json").exists().then_some(linked);
     }
-    let pkg_version = if crate::hash::is_hash(version) { format!("0.0.0-{version}") } else { version.to_string() };
+    let pkg_version = if crate::hash::is_hash(version) {
+        format!("0.0.0-{version}")
+    } else {
+        version.to_string()
+    };
     // the copy the current install uses (its graph): node_modules/.pnpm also keeps copies a running dev server
     // still needed when the install ran, with dependencies from an older resolution
-    let graph: Option<Value> = std::fs::read(root.join("node_modules").join(crate::install::GRAPH_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let graph: Option<Value> =
+        std::fs::read(root.join("node_modules").join(crate::install::GRAPH_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
     let node = format!("{pkg}@{pkg_version}");
-    let installed = graph.as_ref().and_then(|g| g["nodes"].as_object()).and_then(|nodes| {
-        nodes
-            .iter()
-            .filter(|(id, _)| *id == &node || id.starts_with(&format!("{node}(")))
-            .max_by_key(|(id, deps)| (deps.as_array().map(|a| a.len()).unwrap_or(0), std::cmp::Reverse(id.len())))
-            .map(|(id, _)| root.join("node_modules/.pnpm").join(crate::install::node_dir(id)).join("node_modules").join(&pkg))
-            .filter(|p| p.join("dist").is_dir())
-    });
+    let installed = graph
+        .as_ref()
+        .and_then(|g| g["nodes"].as_object())
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .filter(|(id, _)| *id == &node || id.starts_with(&format!("{node}(")))
+                .max_by_key(|(id, deps)| {
+                    (
+                        deps.as_array().map(|a| a.len()).unwrap_or(0),
+                        std::cmp::Reverse(id.len()),
+                    )
+                })
+                .map(|(id, _)| {
+                    root.join("node_modules/.pnpm")
+                        .join(crate::install::node_dir(id))
+                        .join("node_modules")
+                        .join(&pkg)
+                })
+                .filter(|p| p.join("dist").is_dir())
+        });
     if installed.is_some() {
         return installed;
     }
@@ -281,7 +339,10 @@ fn env_dir(root: &Path, snap: &Snapshot, env: &str) -> Option<PathBuf> {
         .filter(|p| p.join("dist").is_dir())
         .collect();
     found.sort();
-    found.into_iter().next().or_else(|| linked.join("package.json").exists().then_some(linked))
+    found
+        .into_iter()
+        .next()
+        .or_else(|| linked.join("package.json").exists().then_some(linked))
 }
 
 impl Previews {
@@ -291,7 +352,10 @@ impl Previews {
         let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
         let node = crate::env_host::node_binary();
         let script = host_script(&real);
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let previews = Previews {
             root: real,
             node,
@@ -326,7 +390,10 @@ impl Previews {
     /// server, and why.
     fn add(&self, snap: &Snapshot, order: &[String]) -> Vec<(String, String)> {
         let root = self.root.as_path();
-        let jobs: Vec<(String, PathBuf)> = order.iter().filter_map(|e| env_dir(root, snap, e).map(|d| (e.clone(), d))).collect();
+        let jobs: Vec<(String, PathBuf)> = order
+            .iter()
+            .filter_map(|e| env_dir(root, snap, e).map(|d| (e.clone(), d)))
+            .collect();
         // what an env answered last time, while nothing it answers from changed: Node loading each env's code
         // (its bundler, its plugins) is most of start's wait before the URL - seconds warm, tens of them cold
         let mut cache = ProbeCache::load(root);
@@ -339,10 +406,19 @@ impl Previews {
         }
         let dirs: HashMap<String, PathBuf> = jobs.into_iter().collect();
         if let Some(node) = &self.node {
-            let chunks: Vec<Vec<(String, PathBuf)>> = ask.chunks(ask.len().div_ceil(4).max(1)).map(|c| c.to_vec()).collect();
+            let chunks: Vec<Vec<(String, PathBuf)>> = ask
+                .chunks(ask.len().div_ceil(4).max(1))
+                .map(|c| c.to_vec())
+                .collect();
             let fresh: Vec<Value> = std::thread::scope(|s| {
-                let handles: Vec<_> = chunks.into_iter().map(|chunk| s.spawn(|| probe(node, &self.script, root, chunk))).collect();
-                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| s.spawn(|| probe(node, &self.script, root, chunk)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
             });
             for a in &fresh {
                 if let Some(dir) = a["id"].as_str().and_then(|id| dirs.get(id)) {
@@ -359,25 +435,42 @@ impl Previews {
                 if !err.starts_with("Error: no *.bit-env.js") && err != "no preview" {
                     super::console::get().detail(&format!("{id} has no preview server: {err}"));
                 }
-                why.insert(id.to_string(), err.lines().next().unwrap_or(err).to_string());
+                why.insert(
+                    id.to_string(),
+                    err.lines().next().unwrap_or(err).to_string(),
+                );
                 continue;
             }
-            let Some(key) = a["devEnvId"].as_str() else { continue };
-            infos.insert(id.to_string(), (key.to_string(), env_info(dirs[id].clone(), &a)));
+            let Some(key) = a["devEnvId"].as_str() else {
+                continue;
+            };
+            infos.insert(
+                id.to_string(),
+                (key.to_string(), env_info(dirs[id].clone(), &a)),
+            );
         }
         let has_default = self.plan.read().unwrap().groups.iter().any(|g| g.default);
-        let fallback: Vec<String> = order.iter().filter(|e| !infos.contains_key(*e)).cloned().collect();
+        let fallback: Vec<String> = order
+            .iter()
+            .filter(|e| !infos.contains_key(*e))
+            .cloned()
+            .collect();
         // the default preview, probed once: the rspack React preview with its own mounter and docs page
         let default = match (&self.node, fallback.is_empty() || has_default) {
             (Some(node), false) => super::runtime::default_preview(root).and_then(|pkg| {
-                let key = stamp(&pkg.join("package.json")).map(|s| format!("default|{}|{s}", pkg.display()));
-                let a = key.as_ref().and_then(|k| cache.entries.get(k).cloned()).or_else(|| {
-                    let a = probe_default(node, &self.script, root, &pkg).filter(|a| a["error"].is_null())?;
-                    if let Some(k) = key.clone() {
-                        cache.insert(k, a.clone());
-                    }
-                    Some(a)
-                })?;
+                let key = stamp(&pkg.join("package.json"))
+                    .map(|s| format!("default|{}|{s}", pkg.display()));
+                let a = key
+                    .as_ref()
+                    .and_then(|k| cache.entries.get(k).cloned())
+                    .or_else(|| {
+                        let a = probe_default(node, &self.script, root, &pkg)
+                            .filter(|a| a["error"].is_null())?;
+                        if let Some(k) = key.clone() {
+                            cache.insert(k, a.clone());
+                        }
+                        Some(a)
+                    })?;
                 Some(env_info(pkg, &a))
             }),
             _ => None,
@@ -386,11 +479,22 @@ impl Previews {
         let mut plan = self.plan.write().unwrap();
         // groups by dev env id, in the order their envs first appear
         for e in order {
-            let Some((key, info)) = infos.remove(e) else { continue };
-            let i = match plan.groups.iter().position(|g| g.key.as_deref() == Some(key.as_str())) {
+            let Some((key, info)) = infos.remove(e) else {
+                continue;
+            };
+            let i = match plan
+                .groups
+                .iter()
+                .position(|g| g.key.as_deref() == Some(key.as_str()))
+            {
                 Some(i) => i,
                 None => {
-                    plan.groups.push(Group { main: e.clone(), envs: vec![], default: false, key: Some(key) });
+                    plan.groups.push(Group {
+                        main: e.clone(),
+                        envs: vec![],
+                        default: false,
+                        key: Some(key),
+                    });
                     plan.groups.len() - 1
                 }
             };
@@ -404,12 +508,19 @@ impl Previews {
         let i = match (plan.groups.iter().position(|g| g.default), default) {
             (Some(i), _) => i,
             (None, Some(info)) => {
-                plan.groups.push(Group { main: fallback[0].clone(), envs: vec![], default: true, key: None });
+                plan.groups.push(Group {
+                    main: fallback[0].clone(),
+                    envs: vec![],
+                    default: true,
+                    key: None,
+                });
                 plan.envs.insert(fallback[0].clone(), info);
                 plan.groups.len() - 1
             }
             (None, None) => {
-                let reason = |e: &String| why.get(e).cloned().unwrap_or_else(|| "it runs on Bit's runtime only, and bitx's default preview isn't available".into());
+                let reason = |e: &String| {
+                    why.get(e).cloned().unwrap_or_else(|| "it runs on Bit's runtime only, and bitx's default preview isn't available".into())
+                };
                 return fallback.iter().map(|e| (e.clone(), reason(e))).collect();
             }
         };
@@ -442,9 +553,15 @@ impl Previews {
         let mut out = Planned::default();
         let root = self.root.as_path();
         // a core env is never installed: it previews with the default preview
-        let (installed, missing): (Vec<String>, Vec<String>) = envs.iter().cloned().partition(|e| crate::env_policy::is_core_env(e) || env_dir(root, snap, e).is_some());
+        let (installed, missing): (Vec<String>, Vec<String>) = envs
+            .iter()
+            .cloned()
+            .partition(|e| crate::env_policy::is_core_env(e) || env_dir(root, snap, e).is_some());
         let mut said = self.missing.lock().unwrap();
-        out.missing = missing.into_iter().filter(|e| said.insert(e.clone())).collect();
+        out.missing = missing
+            .into_iter()
+            .filter(|e| said.insert(e.clone()))
+            .collect();
         drop(said);
         if installed.is_empty() {
             return out;
@@ -452,7 +569,10 @@ impl Previews {
         // each env once, however many events ask for it while it's being planned
         let installed: Vec<String> = {
             let mut asked = self.asked.lock().unwrap();
-            installed.into_iter().filter(|e| asked.insert(e.clone())).collect()
+            installed
+                .into_iter()
+                .filter(|e| asked.insert(e.clone()))
+                .collect()
         };
         if installed.is_empty() {
             return out;
@@ -461,8 +581,13 @@ impl Previews {
         let before = self.server_count();
         out.failed = self.add(snap, &installed);
         let plan = self.plan.read().unwrap();
-        out.envs = installed.iter().filter_map(|e| plan.by_env.get(e).map(|i| (e.clone(), plan.display(*i)))).collect();
-        out.servers = (before..plan.groups.len()).map(|i| (i, plan.display(i))).collect();
+        out.envs = installed
+            .iter()
+            .filter_map(|e| plan.by_env.get(e).map(|i| (e.clone(), plan.display(*i))))
+            .collect();
+        out.servers = (before..plan.groups.len())
+            .map(|i| (i, plan.display(i)))
+            .collect();
         out
     }
 
@@ -478,12 +603,22 @@ impl Previews {
     /// the components server `i` previews
     pub fn components_of(&self, i: usize, snap: &Snapshot) -> usize {
         let plan = self.plan.read().unwrap();
-        snap.comps.iter().filter(|c| c.report.env.as_ref().is_some_and(|e| plan.groups[i].envs.contains(e))).count()
+        snap.comps
+            .iter()
+            .filter(|c| {
+                c.report
+                    .env
+                    .as_ref()
+                    .is_some_and(|e| plan.groups[i].envs.contains(e))
+            })
+            .count()
     }
 
     /// every server: (display name, components it previews)
     pub fn listing(&self, snap: &Snapshot) -> Vec<(usize, String, usize)> {
-        let mut out: Vec<(usize, String, usize)> = (0..self.server_count()).map(|i| (i, self.display(i), self.components_of(i, snap))).collect();
+        let mut out: Vec<(usize, String, usize)> = (0..self.server_count())
+            .map(|i| (i, self.display(i), self.components_of(i, snap)))
+            .collect();
         out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
         out
     }
@@ -530,7 +665,9 @@ impl Previews {
         const ALL_UNDER: usize = 4;
         const MAX_WARM: usize = 4;
         const COVERAGE: f64 = 0.8;
-        let mut order: Vec<(usize, usize)> = (0..self.server_count()).map(|i| (i, self.components_of(i, snap))).collect();
+        let mut order: Vec<(usize, usize)> = (0..self.server_count())
+            .map(|i| (i, self.components_of(i, snap)))
+            .collect();
         order.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         if order.len() <= ALL_UNDER {
             return order.into_iter().map(|(i, _)| i).collect();
@@ -553,7 +690,16 @@ impl Previews {
     pub fn claim_prewarmed(&self, warm: &[usize]) {
         let pres: Vec<(usize, Value)> = {
             let plan = self.plan.read().unwrap();
-            warm.iter().filter_map(|&i| plan.envs.get(&plan.groups[i].main).map(|e| (i, pre_job(&plan.groups[i].main, &e.dir, plan.groups[i].default)))).collect()
+            warm.iter()
+                .filter_map(|&i| {
+                    plan.envs.get(&plan.groups[i].main).map(|e| {
+                        (
+                            i,
+                            pre_job(&plan.groups[i].main, &e.dir, plan.groups[i].default),
+                        )
+                    })
+                })
+                .collect()
         };
         let (mut started, before) = match PREWARMED.lock().unwrap().take() {
             Some(p) => (p.procs, p.compiled),
@@ -581,7 +727,12 @@ impl Previews {
         }
         let list = Value::Array(pres.into_iter().map(|(_, p)| p).collect());
         let file = warm_file(&self.root);
-        if std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).as_ref() != Some(&list) {
+        if std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .as_ref()
+            != Some(&list)
+        {
             if let Some(d) = file.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
@@ -617,18 +768,28 @@ impl Previews {
             if let Some(e) = &st.failed {
                 return Err(anyhow!("{e}"));
             }
-            let left = deadline.checked_duration_since(std::time::Instant::now()).ok_or_else(|| anyhow!("the preview server didn't start in 3 minutes"))?;
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| anyhow!("the preview server didn't start in 3 minutes"))?;
             st = server.changed.wait_timeout(st, left).unwrap().0;
         }
     }
 
     fn start(&self, i: usize, snap: &Snapshot, server: &Arc<Server>) -> Result<()> {
-        let node = self.node.as_ref().ok_or_else(|| anyhow!("Node.js is needed for previews (none found on PATH)"))?;
+        let node = self
+            .node
+            .as_ref()
+            .ok_or_else(|| anyhow!("Node.js is needed for previews (none found on PATH)"))?;
         let (g, main, entry, display) = {
             let plan = self.plan.read().unwrap();
             let g = plan.groups[i].clone();
             let main = plan.envs[&g.main].clone();
-            (g, main, self.write_entries(&plan, i, snap)?, plan.display(i))
+            (
+                g,
+                main,
+                self.write_entries(&plan, i, snap)?,
+                plan.display(i),
+            )
         };
         // free on every interface the dev server may listen on (it binds `::`)
         let port = {
@@ -638,7 +799,11 @@ impl Previews {
                 .find(|p| !taken.contains(p) && super::server::port_free(*p))
                 .or_else(|| {
                     (0..20).find_map(|_| {
-                        let p = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?.local_addr().ok()?.port();
+                        let p = std::net::TcpListener::bind(("127.0.0.1", 0))
+                            .ok()?
+                            .local_addr()
+                            .ok()?
+                            .port();
                         (!taken.contains(&p) && super::server::port_free(p)).then_some(p)
                     })
                 })
@@ -662,11 +827,19 @@ impl Previews {
             "cacheName": cache_name(&g.main),
         });
         let console = super::console::get();
-        console.server(&display, super::console::State::Compiling(std::time::Instant::now()));
+        console.server(
+            &display,
+            super::console::State::Compiling(std::time::Instant::now()),
+        );
         let pre = pre_job(&g.main, &main.dir, g.default);
         // the process `prewarm` started for this server (its env loaded meanwhile), else a new one; then its job
         let spawn = {
-            let (node, script, root, pre) = (node.clone(), self.script.clone(), self.root.clone(), pre.clone());
+            let (node, script, root, pre) = (
+                node.clone(),
+                self.script.clone(),
+                self.root.clone(),
+                pre.clone(),
+            );
             move || spawn_server(&node, &script, &root, &pre)
         };
         let job_line = format!("{job}\n");
@@ -682,7 +855,14 @@ impl Previews {
             }
         };
         let prewarmed = self.prewarmed.lock().unwrap().remove(&i);
-        console.detail(&format!("[preview] {display}: {}", if prewarmed.is_some() { "the process started with bitx start takes its job" } else { "starting its process" }));
+        console.detail(&format!(
+            "[preview] {display}: {}",
+            if prewarmed.is_some() {
+                "the process started with bitx start takes its job"
+            } else {
+                "starting its process"
+            }
+        ));
         // a prewarmed process is told what was compiled since it started: it's stale if it loaded any of it
         let mut pre_job_value = job.clone();
         pre_job_value["recompiled"] = json!(*self.recompiled.lock().unwrap());
@@ -700,14 +880,22 @@ impl Previews {
         let mut out = child.stdout.take().unwrap();
         let mut pid = child.id();
         server.state.lock().unwrap().child = Some(child);
-        let (server, name, t0, root, main_env) = (server.clone(), display, std::time::Instant::now(), self.root.clone(), g.main.clone());
+        let (server, name, t0, root, main_env) = (
+            server.clone(),
+            display,
+            std::time::Instant::now(),
+            self.root.clone(),
+            g.main.clone(),
+        );
         std::thread::spawn(move || {
             let mut first = true;
             let mut retried = false;
             let mut stale: Option<String> = None;
             loop {
                 for line in BufReader::new(&mut out).lines().map_while(Result::ok) {
-                    let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                    let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
                     match ev["event"].as_str() {
                         Some("listening") => {
                             let mut st = server.state.lock().unwrap();
@@ -726,22 +914,61 @@ impl Previews {
                             if errors > 0 {
                                 // the line that says what to fix (a hint the host added: `→ file line N: …`), else the error's first
                                 // line that isn't the loader chain ("Module build failed (from …)")
-                                let what = ev["message"].as_str().map(|m| {
-                                    let lines: Vec<&str> = m.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                                    let pick = lines.iter().find(|l| l.starts_with('→')).map(|l| l.trim_start_matches('→').trim().to_string())
-                                        .or_else(|| lines.iter().find(|l| !l.contains("Module build failed")).map(|l| l.trim_start_matches(['×', '╰', '─', '▶', ' ']).to_string()))
-                                        .unwrap_or_else(|| lines.first().map(|l| l.to_string()).unwrap_or_default());
-                                    format!(": {pick}")
-                                }).unwrap_or_default();
-                                let log = console.log_path().map(|p| format!(" (log: {})", p.display())).unwrap_or_default();
-                                console.line(&format!(" {} {name}: {errors} compile error{}{what}{log}", console.yellow("⚠"), if errors == 1 { "" } else { "s" }));
+                                let what = ev["message"]
+                                    .as_str()
+                                    .map(|m| {
+                                        let lines: Vec<&str> = m
+                                            .lines()
+                                            .map(str::trim)
+                                            .filter(|l| !l.is_empty())
+                                            .collect();
+                                        let pick = lines
+                                            .iter()
+                                            .find(|l| l.starts_with('→'))
+                                            .map(|l| l.trim_start_matches('→').trim().to_string())
+                                            .or_else(|| {
+                                                lines
+                                                    .iter()
+                                                    .find(|l| !l.contains("Module build failed"))
+                                                    .map(|l| {
+                                                        l.trim_start_matches([
+                                                            '×', '╰', '─', '▶', ' ',
+                                                        ])
+                                                        .to_string()
+                                                    })
+                                            })
+                                            .unwrap_or_else(|| {
+                                                lines
+                                                    .first()
+                                                    .map(|l| l.to_string())
+                                                    .unwrap_or_default()
+                                            });
+                                        format!(": {pick}")
+                                    })
+                                    .unwrap_or_default();
+                                let log = console
+                                    .log_path()
+                                    .map(|p| format!(" (log: {})", p.display()))
+                                    .unwrap_or_default();
+                                console.line(&format!(
+                                    " {} {name}: {errors} compile error{}{what}{log}",
+                                    console.yellow("⚠"),
+                                    if errors == 1 { "" } else { "s" }
+                                ));
                             }
                         }
                         // (a prewarmed process that loaded code compiled since: a new one, below)
-                        Some("stale") => stale = Some(ev["file"].as_str().unwrap_or_default().to_string()),
+                        Some("stale") => {
+                            stale = Some(ev["file"].as_str().unwrap_or_default().to_string())
+                        }
                         Some("failed") => {
                             let err = ev["error"].as_str().unwrap_or("failed").to_string();
-                            super::console::get().server(&name, super::console::State::Failed(err.lines().next().unwrap_or("failed").to_string()));
+                            super::console::get().server(
+                                &name,
+                                super::console::State::Failed(
+                                    err.lines().next().unwrap_or("failed").to_string(),
+                                ),
+                            );
                             super::console::get().detail(&err);
                             let mut st = server.state.lock().unwrap();
                             st.failed = Some(err);
@@ -764,7 +991,11 @@ impl Previews {
                 // gone before its first build, without an error of its own: rspack aborting on its persistent cache - one
                 // left half-written by a dev server killed mid-save panics every start after ("should have connection").
                 // Started once more without it
-                if first && !retried && server.state.lock().unwrap().failed.is_none() && clear_build_cache(&root, &main_env) {
+                if first
+                    && !retried
+                    && server.state.lock().unwrap().failed.is_none()
+                    && clear_build_cache(&root, &main_env)
+                {
                     retried = true;
                     super::console::get().detail(&format!("{name} exited during its first build: started again without its build cache"));
                     if let Ok(mut c) = fresh() {
@@ -778,8 +1009,12 @@ impl Previews {
             }
             let mut st = server.state.lock().unwrap();
             if st.failed.is_none() {
-                let log = super::console::get().log_path().map(|p| format!(" (log: {})", p.display())).unwrap_or_default();
-                super::console::get().server(&name, super::console::State::Failed(format!("exited{log}")));
+                let log = super::console::get()
+                    .log_path()
+                    .map(|p| format!(" (log: {})", p.display()))
+                    .unwrap_or_default();
+                super::console::get()
+                    .server(&name, super::console::State::Failed(format!("exited{log}")));
                 if st.port.is_none() {
                     st.failed = Some("the preview server exited".into());
                 }
@@ -795,12 +1030,27 @@ impl Previews {
     /// on the next one.
     pub fn compiled(&self, ids: &[crate::models::ComponentId]) {
         // (no dev server running yet: nothing to tell)
-        if !self.servers.lock().unwrap().values().any(|s| s.state.lock().unwrap().child.is_some()) {
+        if !self
+            .servers
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.state.lock().unwrap().child.is_some())
+        {
             return;
         }
         let files: Vec<PathBuf> = ids
             .iter()
-            .flat_map(|id| crate::compile::walkdir_files(&self.root.join("node_modules").join(crate::deps::detect::component_package_name(id)).join("dist")).unwrap_or_default())
+            .flat_map(|id| {
+                crate::compile::walkdir_files(
+                    &self
+                        .root
+                        .join("node_modules")
+                        .join(crate::deps::detect::component_package_name(id))
+                        .join("dist"),
+                )
+                .unwrap_or_default()
+            })
             .collect();
         if files.is_empty() {
             return;
@@ -823,7 +1073,10 @@ impl Previews {
         let plan = self.plan.read().unwrap();
         for i in started {
             if let Err(e) = self.write_entries(&plan, i, snap) {
-                super::console::get().detail(&format!("rewriting {}'s preview entries: {e:#}", plan.groups[i].main));
+                super::console::get().detail(&format!(
+                    "rewriting {}'s preview entries: {e:#}",
+                    plan.groups[i].main
+                ));
             }
         }
     }
@@ -833,29 +1086,58 @@ impl Previews {
         let g = &plan.groups[i];
         // under .bit_roots: the one place in node_modules dev servers watch (rspack ignores the rest, webpack
         // treats .pnpm as immutable), so a rewritten link file - a component added, a new composition - rebuilds
-        let dir = self.root.join("node_modules/.bit_roots/.bitx-preview").join(&g.main);
+        let dir = self
+            .root
+            .join("node_modules/.bit_roots/.bitx-preview")
+            .join(&g.main);
         std::fs::create_dir_all(&dir)?;
         let preview_bundle = super::runtime::preview_bundle(&self.root)?;
         // the registry the link files register with (no @teambit/preview import)
         let registry = dir.join("bitx-preview-modules.js");
         write_if_changed(&registry, super::runtime::PREVIEW_MODULES_JS)?;
         // the server's components: its main env's first, then its other envs'
-        let in_group = |c: &&std::sync::Arc<Comp>, main: bool| c.report.env.as_ref().is_some_and(|e| plan.group_for(e) == Some(i) && ((*e == g.main) == main));
-        let comps: Vec<&Arc<Comp>> = snap.comps.iter().filter(|c| in_group(c, true)).chain(snap.comps.iter().filter(|c| in_group(c, false))).collect();
+        let in_group = |c: &&std::sync::Arc<Comp>, main: bool| {
+            c.report
+                .env
+                .as_ref()
+                .is_some_and(|e| plan.group_for(e) == Some(i) && ((*e == g.main) == main))
+        };
+        let comps: Vec<&Arc<Comp>> = snap
+            .comps
+            .iter()
+            .filter(|c| in_group(c, true))
+            .chain(snap.comps.iter().filter(|c| in_group(c, false)))
+            .collect();
         let mut entries = Vec::new();
         let previews = crate::previews::Matcher::at(&self.root);
         for (prefix, template) in [("compositions", "mounter"), ("overview", "docs")] {
             let files = |c: &Comp| -> Vec<String> {
                 let rels: Vec<&String> = match prefix {
                     "compositions" => c.hashes.keys().filter(|p| previews.is_preview(p)).collect(),
-                    _ => c.report.dev_files.iter().filter(|(a, _)| a == "teambit.docs/docs").flat_map(|(_, f)| f.iter()).collect(),
+                    _ => c
+                        .report
+                        .dev_files
+                        .iter()
+                        .filter(|(a, _)| a == "teambit.docs/docs")
+                        .flat_map(|(_, f)| f.iter())
+                        .collect(),
                 };
                 let pkg = crate::deps::detect::component_package_name(&c.id);
-                rels.into_iter().map(|r| preview_module(&self.root, &pkg, c.root_dir.as_deref(), r).to_string_lossy().into_owned()).collect()
+                rels.into_iter()
+                    .map(|r| {
+                        preview_module(&self.root, &pkg, c.root_dir.as_deref(), r)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
             };
             let tpl = |env: &str| -> Option<String> {
                 let e = plan.envs.get(env)?;
-                if template == "mounter" { e.mounter.clone() } else { e.docs_template.clone() }
+                if template == "mounter" {
+                    e.mounter.clone()
+                } else {
+                    e.docs_template.clone()
+                }
             };
             // templates: the main env's as the default, then every env's
             let mut modules: Vec<(String, String)> = Vec::new();
@@ -881,7 +1163,13 @@ impl Previews {
             entries.push(path.to_string_lossy().into_owned());
         }
         // the React the server's host dependencies resolve to: the default preview's project, else the env's package
-        let host = plan.envs.get(&g.main).and_then(|e| if g.default { host_root(&e.dir) } else { Some(e.dir.clone()) });
+        let host = plan.envs.get(&g.main).and_then(|e| {
+            if g.default {
+                host_root(&e.dir)
+            } else {
+                Some(e.dir.clone())
+            }
+        });
         let react = host.as_deref().and_then(react_major);
         entries.push(self.write_runtime_entry(&dir, &preview_bundle, react)?);
         Ok(entries)
@@ -891,13 +1179,23 @@ impl Previews {
     fn write_local_modules(&self, modules: &[(String, String)]) -> Result<PathBuf> {
         let dir = self.root.join("node_modules/@teambit/_local");
         std::fs::create_dir_all(&dir)?;
-        write_if_changed(&dir.join("package.json"), "{\"name\":\"@teambit/_local\"}\n")?;
+        write_if_changed(
+            &dir.join("package.json"),
+            "{\"name\":\"@teambit/_local\"}\n",
+        )?;
         write_if_changed(&dir.join("index.js"), "module.exports = {};\n")?;
         let mut src = String::new();
         for (key, tpl) in modules {
-            src.push_str(&format!("export * as {} from {};\n", module_var(key), serde_json::to_string(tpl)?));
+            src.push_str(&format!(
+                "export * as {} from {};\n",
+                module_var(key),
+                serde_json::to_string(tpl)?
+            ));
         }
-        let file = dir.join(format!("preview-modules-{}.mjs", &crate::hash::sha1_hex(src.as_bytes())[..16]));
+        let file = dir.join(format!(
+            "preview-modules-{}.mjs",
+            &crate::hash::sha1_hex(src.as_bytes())[..16]
+        ));
         write_if_changed(&file, &src)?;
         Ok(file)
     }
@@ -907,30 +1205,61 @@ impl Previews {
     /// react/jsx-runtime from the host, like react and react-dom (`external_jsx_runtime`).
     fn write_runtime_entry(&self, dir: &Path, bundle: &Path, react: Option<u64>) -> Result<String> {
         let pick = |sub: &str, ext: &str| -> Option<PathBuf> {
-            std::fs::read_dir(bundle.join(sub)).ok()?.flatten().map(|e| e.path()).find(|p| {
-                let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                n.starts_with("main.") && n.ends_with(ext)
-            })
+            std::fs::read_dir(bundle.join(sub))
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    let n = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    n.starts_with("main.") && n.ends_with(ext)
+                })
         };
-        let mut js = pick("js", ".cjs").or_else(|| pick("js", ".js")).ok_or_else(|| anyhow!("@teambit/preview has no prebuilt preview bundle"))?;
+        let mut js = pick("js", ".cjs")
+            .or_else(|| pick("js", ".js"))
+            .ok_or_else(|| anyhow!("@teambit/preview has no prebuilt preview bundle"))?;
         if react.is_some_and(|m| m < 19) {
-            let src = std::fs::read_to_string(&js).with_context(|| format!("reading {}", js.display()))?;
+            let src = std::fs::read_to_string(&js)
+                .with_context(|| format!("reading {}", js.display()))?;
             if let Some(patched) = external_jsx_runtime(&src) {
-                let copy = dir.join(format!("preview-runtime.{}.cjs", &crate::hash::sha1_hex(patched.as_bytes())[..16]));
+                let copy = dir.join(format!(
+                    "preview-runtime.{}.cjs",
+                    &crate::hash::sha1_hex(patched.as_bytes())[..16]
+                ));
                 write_if_changed(&copy, &patched)?;
                 js = copy;
             }
         }
         let ws = crate::workspace::Workspace::find(&self.root)?;
-        let mut config = ws.config()?.and_then(|c| c.as_object().cloned()).unwrap_or_default();
+        let mut config = ws
+            .config()?
+            .and_then(|c| c.as_object().cloned())
+            .unwrap_or_default();
         config.retain(|k, _| !k.starts_with('$'));
-        config.insert("teambit.harmony/bit".into(), Value::String("teambit.workspace/workspace".into()));
-        let mut src = format!("import {{ run }} from {};\n", serde_json::to_string(&js.to_string_lossy())?);
+        config.insert(
+            "teambit.harmony/bit".into(),
+            Value::String("teambit.workspace/workspace".into()),
+        );
+        let mut src = format!(
+            "import {{ run }} from {};\n",
+            serde_json::to_string(&js.to_string_lossy())?
+        );
         if let Some(css) = pick("css", ".css") {
-            src.push_str(&format!("import {};\n", serde_json::to_string(&css.to_string_lossy())?));
+            src.push_str(&format!(
+                "import {};\n",
+                serde_json::to_string(&css.to_string_lossy())?
+            ));
         }
-        src.push_str(&format!("run({});\n", serde_json::to_string(&Value::Object(config))?));
-        let path = dir.join(format!("preview.entry.{}.js", &crate::hash::sha1_hex(src.as_bytes())[..16]));
+        src.push_str(&format!(
+            "run({});\n",
+            serde_json::to_string(&Value::Object(config))?
+        ));
+        let path = dir.join(format!(
+            "preview.entry.{}.js",
+            &crate::hash::sha1_hex(src.as_bytes())[..16]
+        ));
         write_if_changed(&path, &src)?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -940,14 +1269,34 @@ fn probe(node: &Path, script: &Path, root: &Path, jobs: Vec<(String, PathBuf)>) 
     if jobs.is_empty() {
         return vec![];
     }
-    let job: Vec<Value> = jobs.iter().map(|(id, dir)| json!({ "id": id, "dir": dir })).collect();
-    let file = std::env::temp_dir().join(format!("bitx-preview-probe-{}-{}.json", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let job: Vec<Value> = jobs
+        .iter()
+        .map(|(id, dir)| json!({ "id": id, "dir": dir }))
+        .collect();
+    let file = std::env::temp_dir().join(format!(
+        "bitx-preview-probe-{}-{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     if std::fs::write(&file, serde_json::to_vec(&job).unwrap_or_default()).is_err() {
         return vec![];
     }
-    let out = crate::env_host::node_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output();
+    let out = crate::env_host::node_command(node)
+        .arg(script)
+        .arg("probe")
+        .arg(root)
+        .arg(&file)
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output();
     let _ = std::fs::remove_file(&file);
-    out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Probe answers kept across starts (node_modules/.cache/bitx/preview-probes.json), each under what it was
@@ -963,9 +1312,18 @@ struct ProbeCache {
 impl ProbeCache {
     fn load(root: &Path) -> ProbeCache {
         let nm = root.join("node_modules");
-        let script = crate::hash::sha1_hex(format!("{SCRIPT}
-{}", env!("CARGO_PKG_VERSION")).as_bytes());
-        let install = format!("{script}:{}", stamp(&nm.join(crate::install::GRAPH_FILE)).unwrap_or_default());
+        let script = crate::hash::sha1_hex(
+            format!(
+                "{SCRIPT}
+{}",
+                env!("CARGO_PKG_VERSION")
+            )
+            .as_bytes(),
+        );
+        let install = format!(
+            "{script}:{}",
+            stamp(&nm.join(crate::install::GRAPH_FILE)).unwrap_or_default()
+        );
         let file = nm.join(".cache/bitx/preview-probes.json");
         let entries = std::fs::read(&file)
             .ok()
@@ -973,13 +1331,26 @@ impl ProbeCache {
             .filter(|v| v["install"] == install.as_str())
             .and_then(|v| v["entries"].as_object().cloned())
             .unwrap_or_default();
-        ProbeCache { file, install, entries, changed: false }
+        ProbeCache {
+            file,
+            install,
+            entries,
+            changed: false,
+        }
     }
 
     /// `env` in `dir`, as its built env file is now (none: always asked - its error says why)
     fn key(env: &str, dir: &Path) -> Option<String> {
         let dist = dir.join("dist");
-        let file = std::fs::read_dir(&dist).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bit-env.js") || n.ends_with(".bit-env.cjs")))?;
+        let file = std::fs::read_dir(&dist)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".bit-env.js") || n.ends_with(".bit-env.cjs"))
+            })?;
         Some(format!("{env}|{}|{}", dir.display(), stamp(&file)?))
     }
 
@@ -989,7 +1360,12 @@ impl ProbeCache {
 
     /// an answer worth keeping: an env's preview, or its having none (a failure may pass: asked again)
     fn put(&mut self, answer: &Value, dir: &Path) {
-        let (Some(env), true) = (answer["id"].as_str(), answer["devEnvId"].is_string() || answer["error"] == "no preview") else { return };
+        let (Some(env), true) = (
+            answer["id"].as_str(),
+            answer["devEnvId"].is_string() || answer["error"] == "no preview",
+        ) else {
+            return;
+        };
         if let Some(k) = Self::key(env, dir) {
             self.insert(k, answer.clone());
         }
@@ -1007,7 +1383,9 @@ impl ProbeCache {
         if let Some(d) = self.file.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        if let Ok(bytes) = serde_json::to_vec(&json!({ "install": self.install, "entries": self.entries })) {
+        if let Ok(bytes) =
+            serde_json::to_vec(&json!({ "install": self.install, "entries": self.entries }))
+        {
             let _ = crate::platform::write_replacing(&self.file, &bytes);
         }
     }
@@ -1015,7 +1393,15 @@ impl ProbeCache {
 
 /// The name of `env`'s dev-server caches: the env id with what a directory name can't hold as `_`
 fn cache_name(env: &str) -> String {
-    env.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect()
+    env.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Remove the persistent caches of the dev server for `env` (preview_host.js's `persistentCache`:
@@ -1024,10 +1410,16 @@ fn clear_build_cache(root: &Path, env: &str) -> bool {
     let prefix = format!("{}-", cache_name(env));
     let mut removed = false;
     for bundler in ["rspack", "webpack"] {
-        for e in std::fs::read_dir(root.join("node_modules/.cache/bitx").join(bundler)).into_iter().flatten().flatten() {
+        for e in std::fs::read_dir(root.join("node_modules/.cache/bitx").join(bundler))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             // (`<name>-<n>` only: another env's name can start with this one's)
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.strip_prefix(&prefix).is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) {
+            if n.strip_prefix(&prefix)
+                .is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()))
+            {
                 removed |= std::fs::remove_dir_all(e.path()).is_ok();
             }
         }
@@ -1038,7 +1430,12 @@ fn clear_build_cache(root: &Path, env: &str) -> bool {
 /// a file's size and modification time, as a cache key's part
 fn stamp(p: &Path) -> Option<String> {
     let m = std::fs::metadata(p).ok()?;
-    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let t = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
     Some(format!("{}-{t}", m.len()))
 }
 
@@ -1053,11 +1450,28 @@ fn env_info(dir: PathBuf, answer: &Value) -> EnvInfo {
 }
 
 fn probe_default(node: &Path, script: &Path, root: &Path, pkg: &Path) -> Option<Value> {
-    let file = std::env::temp_dir().join(format!("bitx-preview-probe-default-{}.json", std::process::id()));
-    std::fs::write(&file, serde_json::to_vec(&json!([{ "id": "default", "dir": pkg, "isDefault": true }])).ok()?).ok()?;
-    let out = crate::env_host::node_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output().ok()?;
+    let file = std::env::temp_dir().join(format!(
+        "bitx-preview-probe-default-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&json!([{ "id": "default", "dir": pkg, "isDefault": true }])).ok()?,
+    )
+    .ok()?;
+    let out = crate::env_host::node_command(node)
+        .arg(script)
+        .arg("probe")
+        .arg(root)
+        .arg(&file)
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
     let _ = std::fs::remove_file(&file);
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| serde_json::from_str(l).ok())
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| serde_json::from_str(l).ok())
 }
 
 /// The module a link file imports for a component's preview or docs file `rel`: its compiled file in the package's
@@ -1073,9 +1487,15 @@ fn preview_module(root: &Path, pkg: &str, root_dir: Option<&str>, rel: &str) -> 
     let compiled = package.join("dist").join(dist_path(rel));
     let readme = rel == crate::previews::README_DOCS;
     if compiled.exists() {
-        return if readme { crate::previews::readme_docs_file(&compiled) } else { compiled };
+        return if readme {
+            crate::previews::readme_docs_file(&compiled)
+        } else {
+            compiled
+        };
     }
-    let source = root_dir.map(|d| root.join(d).join(rel)).filter(|s| s.exists());
+    let source = root_dir
+        .map(|d| root.join(d).join(rel))
+        .filter(|s| s.exists());
     if readme {
         // (the package's own dir is bitx's when it's a directory; a link to the component's dir is its sources)
         let own = package.join(rel);
@@ -1105,7 +1525,10 @@ fn dist_path(rel: &str) -> String {
 
 /// Bit's variable name for an env's template module (camelcase of the id)
 fn module_var(key: &str) -> String {
-    let flat = key.replacen('@', "", 1).replacen('.', "-", 1).replace('/', "-");
+    let flat = key
+        .replacen('@', "", 1)
+        .replacen('.', "-", 1)
+        .replace('/', "-");
     let mut out = String::new();
     let mut up = false;
     for ch in flat.chars() {
@@ -1132,9 +1555,19 @@ fn write_if_changed(path: &Path, src: &str) -> Result<()> {
 
 /// A link file (Bit's generate-link): every component of the server with its files of this preview type, the
 /// active one (the iframe's #id) imported on demand.
-fn link_file(prefix: &str, link_modules: &Path, local: &Path, modules: &[(String, String)], comps: &[&Arc<Comp>], files: &dyn Fn(&Comp) -> Vec<String>) -> String {
+fn link_file(
+    prefix: &str,
+    link_modules: &Path,
+    local: &Path,
+    modules: &[(String, String)],
+    comps: &[&Arc<Comp>],
+    files: &dyn Fn(&Comp) -> Vec<String>,
+) -> String {
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    let mut src = format!("import {{ linkModules }} from {};\n", q(&link_modules.to_string_lossy()));
+    let mut src = format!(
+        "import {{ linkModules }} from {};\n",
+        q(&link_modules.to_string_lossy())
+    );
     src.push_str(
         r#"
 function __bitActiveComponentId() {
@@ -1161,7 +1594,11 @@ async function __bitImport(componentId, load) {
 "#,
     );
     let vars: Vec<String> = modules.iter().map(|(k, _)| module_var(k)).collect();
-    src.push_str(&format!("import {{ {} }} from {};\n", vars.join(", "), q(&local.to_string_lossy())));
+    src.push_str(&format!(
+        "import {{ {} }} from {};\n",
+        vars.join(", "),
+        q(&local.to_string_lossy())
+    ));
     src.push_str("async function initializeModules() {\n");
     // one entry per component name; names shared across scopes resolve by the active id
     let mut by_name: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
@@ -1171,19 +1608,31 @@ async function __bitImport(componentId, load) {
         let list = files(c);
         for (j, f) in list.iter().enumerate() {
             let var = format!("file_{i}_{j}");
-            src.push_str(&format!("  const {var} = await __bitImport({}, () => import({}));\n", q(&id), q(f)));
+            src.push_str(&format!(
+                "  const {var} = await __bitImport({}, () => import({}));\n",
+                q(&id),
+                q(f)
+            ));
             names.push(var);
         }
         // no docs file: an empty one, so the docs page renders (and tells the UI it loaded: the overview then
         // shows the component's details below it) instead of waiting for docs that never come
         if list.is_empty() && prefix == "overview" {
             let var = format!("file_{i}_0");
-            src.push_str(&format!("  const {var} = {{ default: function NoDocs() {{ return null; }} }};\n"));
+            src.push_str(&format!(
+                "  const {var} = {{ default: function NoDocs() {{ return null; }} }};\n"
+            ));
             names.push(var);
         }
-        by_name.entry(c.id.name.clone()).or_default().push((id, names));
+        by_name
+            .entry(c.id.name.clone())
+            .or_default()
+            .push((id, names));
     }
-    src.push_str(&format!("  linkModules({}, {{\n    modulesMap: {{\n", q(prefix)));
+    src.push_str(&format!(
+        "  linkModules({}, {{\n    modulesMap: {{\n",
+        q(prefix)
+    ));
     for ((k, _), v) in modules.iter().zip(&vars) {
         src.push_str(&format!("      {}: {v},\n", q(k)));
     }
@@ -1215,28 +1664,56 @@ mod tests {
     /// in a copy there - never written into the component's sources.
     #[test]
     fn previews_the_env_left_untranspiled_come_from_their_source() {
-        let root = std::env::temp_dir().join(format!("bitx-preview-module-{}", uuid::Uuid::new_v4().simple()));
+        let root = std::env::temp_dir().join(format!(
+            "bitx-preview-module-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let write = |rel: &str, body: &str| {
             let p = root.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
         };
-        write("packages/money/src/money.preview.tsx", "export const A = () => <b />;");
-        write("node_modules/@s/money/dist/src/money.preview.tsx", "export const A = () => <b />;");
+        write(
+            "packages/money/src/money.preview.tsx",
+            "export const A = () => <b />;",
+        );
+        write(
+            "node_modules/@s/money/dist/src/money.preview.tsx",
+            "export const A = () => <b />;",
+        );
         write("packages/menu/src/menu.preview.tsx", "");
         write("node_modules/@s/menu/dist/src/menu.preview.js", "");
         write("apps/web/README.md", "# web\n\nThe site.\n");
         write("node_modules/@s/web/README.md", "# web\n\nThe site.\n");
-        let at = |pkg: &str, dir: &str, rel: &str| preview_module(&root, pkg, Some(dir), rel).strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        assert_eq!(at("@s/money", "packages/money", "src/money.preview.tsx"), "packages/money/src/money.preview.tsx");
-        assert_eq!(at("@s/menu", "packages/menu", "src/menu.preview.tsx"), "node_modules/@s/menu/dist/src/menu.preview.js");
-        assert_eq!(at("@s/web", "apps/web", "README.md"), "node_modules/@s/web/README.bitx-docs.md");
-        assert_eq!(std::fs::read_to_string(root.join("node_modules/@s/web/README.bitx-docs.md")).unwrap(), "The site.\n");
+        let at = |pkg: &str, dir: &str, rel: &str| {
+            preview_module(&root, pkg, Some(dir), rel)
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        assert_eq!(
+            at("@s/money", "packages/money", "src/money.preview.tsx"),
+            "packages/money/src/money.preview.tsx"
+        );
+        assert_eq!(
+            at("@s/menu", "packages/menu", "src/menu.preview.tsx"),
+            "node_modules/@s/menu/dist/src/menu.preview.js"
+        );
+        assert_eq!(
+            at("@s/web", "apps/web", "README.md"),
+            "node_modules/@s/web/README.bitx-docs.md"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("node_modules/@s/web/README.bitx-docs.md")).unwrap(),
+            "The site.\n"
+        );
         assert!(!root.join("apps/web/README.bitx-docs.md").exists());
         // a package that's a link to the component's dir: the source README as it is
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(root.join("apps/web"), root.join("node_modules/@s/site")).unwrap();
+            std::os::unix::fs::symlink(root.join("apps/web"), root.join("node_modules/@s/site"))
+                .unwrap();
             assert_eq!(at("@s/site", "apps/web", "README.md"), "apps/web/README.md");
             assert!(!root.join("apps/web/README.bitx-docs.md").exists());
         }
@@ -1245,11 +1722,21 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(dist_path("a/button.composition.tsx"), "a/button.composition.js");
+        assert_eq!(
+            dist_path("a/button.composition.tsx"),
+            "a/button.composition.js"
+        );
         assert_eq!(dist_path("button.docs.mdx"), "button.docs.mdx");
         let legacy = crate::previews::Matcher::new(&[crate::previews::LEGACY_PATTERN.to_string()]);
-        assert!(legacy.is_preview("button.composition.tsx") && legacy.is_preview("x/y.compositions.js") && !legacy.is_preview("button.composition.mdx"));
-        assert_eq!(module_var("bitdev.react/react-env@bf88"), "bitdevReactReactEnvbf88MainModule");
+        assert!(
+            legacy.is_preview("button.composition.tsx")
+                && legacy.is_preview("x/y.compositions.js")
+                && !legacy.is_preview("button.composition.mdx")
+        );
+        assert_eq!(
+            module_var("bitdev.react/react-env@bf88"),
+            "bitdevReactReactEnvbf88MainModule"
+        );
         assert_eq!(module_var("default"), "defaultMainModule");
     }
 
@@ -1263,15 +1750,25 @@ mod tests {
             r#"a},2790(__unused_rspack_module,exports1){"use strict";Object.assign(exports1,require("react/jsx-runtime"))},1684(module,__unused_rspack_exports,__webpack_require__){"use strict";module.exports=__webpack_require__(2790)}"#
         );
         // a bundle built with an older React (no transitional elements) is left as is
-        assert_eq!(external_jsx_runtime(r#"var REACT_ELEMENT_TYPE=60103;exports.jsxs=q"#), None);
+        assert_eq!(
+            external_jsx_runtime(r#"var REACT_ELEMENT_TYPE=60103;exports.jsxs=q"#),
+            None
+        );
     }
 
     #[test]
     fn react_major_resolves_like_node() {
-        let root = std::env::temp_dir().join(format!("bitx-react-major-{}", uuid::Uuid::new_v4().simple()));
+        let root = std::env::temp_dir().join(format!(
+            "bitx-react-major-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let react = |dir: &Path, version: &str| {
             std::fs::create_dir_all(dir.join("node_modules/react")).unwrap();
-            std::fs::write(dir.join("node_modules/react/package.json"), format!("{{\"version\":\"{version}\"}}")).unwrap();
+            std::fs::write(
+                dir.join("node_modules/react/package.json"),
+                format!("{{\"version\":\"{version}\"}}"),
+            )
+            .unwrap();
         };
         // a pnpm env package: its react is a sibling in the .pnpm entry, the workspace's one is further up
         let entry = root.join("node_modules/.pnpm/@my+env@1.0.0");
@@ -1300,10 +1797,15 @@ fn host_root(pkg: &Path) -> Option<PathBuf> {
 
 /// The major version of the React that `dir`'s code resolves (`react` from `dir` up, the way Node does)
 fn react_major(dir: &Path) -> Option<u64> {
-    dir.ancestors().filter(|d| d.file_name().is_none_or(|n| n != "node_modules")).find_map(|d| {
-        let pj: Value = serde_json::from_slice(&std::fs::read(d.join("node_modules/react/package.json")).ok()?).ok()?;
-        pj["version"].as_str()?.split('.').next()?.parse().ok()
-    })
+    dir.ancestors()
+        .filter(|d| d.file_name().is_none_or(|n| n != "node_modules"))
+        .find_map(|d| {
+            let pj: Value = serde_json::from_slice(
+                &std::fs::read(d.join("node_modules/react/package.json")).ok()?,
+            )
+            .ok()?;
+            pj["version"].as_str()?.split('.').next()?.parse().ok()
+        })
 }
 
 /// The prebuilt preview runtime with react/jsx-runtime taken from the host. @teambit/preview's bundle inlines
@@ -1313,15 +1815,21 @@ fn react_major(dir: &Path) -> Option<u64> {
 /// ("Objects are not valid as a React child"). The inlined module becomes the host's jsx-runtime, which
 /// resolves with the server's react. None: a bundle without React 19's inlined jsx-runtime.
 fn external_jsx_runtime(src: &str) -> Option<String> {
-    const START: &str = "\"use strict\";var REACT_ELEMENT_TYPE=Symbol.for(\"react.transitional.element\");";
+    const START: &str =
+        "\"use strict\";var REACT_ELEMENT_TYPE=Symbol.for(\"react.transitional.element\");";
     const END: &str = ".jsxs=jsxProd";
     let start = src.find(START)?;
     let end = start + src[start..].find(END)?;
     // the module's exports parameter: the identifier the jsxs export is set on
-    let exports_at = src[..end].rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))? + 1;
+    let exports_at =
+        src[..end].rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))? + 1;
     let exports = &src[exports_at..end];
     if exports.is_empty() {
         return None;
     }
-    Some(format!("{}\"use strict\";Object.assign({exports},require(\"react/jsx-runtime\")){}", &src[..start], &src[end + END.len()..]))
+    Some(format!(
+        "{}\"use strict\";Object.assign({exports},require(\"react/jsx-runtime\")){}",
+        &src[..start],
+        &src[end + END.len()..]
+    ))
 }

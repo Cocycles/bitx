@@ -39,24 +39,55 @@ fn shared_remote(group: &str) -> Helper {
     let dir = h.root.join(R);
     fs::remove_dir_all(&dir).unwrap();
     fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(bin()).current_dir(&dir).args(["init", "--bare", "--shared", group]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
-    assert!(out.status.success(), "init --bare --shared: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["init", "--bare", "--shared", group])
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init --bare --shared: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     h
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "by design: a shared scope's group is a Unix group (/etc/group, chown); Windows has none and bitx skips it there")]
+#[cfg_attr(
+    windows,
+    ignore = "by design: a shared scope's group is a Unix group (/etc/group, chown); Windows has none and bitx skips it there"
+)]
 fn export_to_a_shared_remote_with_an_unknown_group_fails() {
     let h = shared_remote("nonExistGroup");
     let out = h.fails("export");
-    assert!(out.contains("unable to resolve group id of \"nonExistGroup\""), "{out}");
+    assert!(
+        out.contains("unable to resolve group id of \"nonExistGroup\""),
+        "{out}"
+    );
 }
 
 #[test]
 fn export_to_a_shared_remote_of_the_current_group() {
-    let group = String::from_utf8(Command::new("id").arg("-gn").output().unwrap().stdout).unwrap().trim().to_string();
+    let group = String::from_utf8(Command::new("id").arg("-gn").output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
     let h = shared_remote(&group);
     h.bit("export");
-    let ids: Vec<String> = h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    let ids: Vec<String> = h
+        .json(&format!("list {R}"))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(ids, vec![format!("{R}/bar/foo")]);
 }

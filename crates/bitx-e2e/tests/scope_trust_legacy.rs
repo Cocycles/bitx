@@ -43,8 +43,27 @@ export default new EmptyEnv();
 
 /// `bit <args>` in `h`'s workspace with the marker variable set.
 fn run(h: &Helper, marker: &Path, args: &[&str]) -> Run {
-    let o = Command::new(bin()).current_dir(&h.ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env(MARKER_ENV_VAR, marker).output().unwrap();
-    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))), ok: o.status.success() }
+    let o = Command::new(bin())
+        .current_dir(&h.ws)
+        .args(args)
+        .env("HOME", h.root.join("home"))
+        .env("USERPROFILE", h.root.join("home"))
+        .env(
+            "LOCALAPPDATA",
+            h.root.join("home").join("AppData").join("Local"),
+        )
+        .env("CI", "1")
+        .env(MARKER_ENV_VAR, marker)
+        .output()
+        .unwrap();
+    Run {
+        out: strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )),
+        ok: o.status.success(),
+    }
 }
 
 fn ok(h: &Helper, marker: &Path, args: &[&str]) -> String {
@@ -66,7 +85,10 @@ fn add_key_val_to_workspace(h: &Helper, key: &str, val: &str) {
     let s = h.read("workspace.jsonc");
     let anchor = "\"teambit.workspace/workspace\": {";
     let at = s.find(anchor).expect("workspace aspect in workspace.jsonc") + anchor.len();
-    h.write("workspace.jsonc", &format!("{}\n    \"{key}\": {val},{}", &s[..at], &s[at..]));
+    h.write(
+        "workspace.jsonc",
+        &format!("{}\n    \"{key}\": {val},{}", &s[..at], &s[at..]),
+    );
 }
 
 /// `workspaceJsonc.addKeyValToWorkspace('defaultScope', v)`: the existing defaultScope replaced.
@@ -74,7 +96,10 @@ fn set_default_scope(h: &Helper, scope: &str) {
     let s = h.read("workspace.jsonc");
     let at = s.find("\"defaultScope\"").expect("defaultScope");
     let end = at + s[at..].find(',').unwrap();
-    h.write("workspace.jsonc", &format!("{}\"defaultScope\": \"{scope}\"{}", &s[..at], &s[end..]));
+    h.write(
+        "workspace.jsonc",
+        &format!("{}\"defaultScope\": \"{scope}\"{}", &s[..at], &s[end..]),
+    );
 }
 
 /// The publisher: the marker env and comp1 on it (comp1 in `comp_scope` when given), installed, compiled, tagged
@@ -88,7 +113,10 @@ fn publish(marker: &Path, comp_scope: Option<&str>) -> Helper {
         wire(&env_remote, COMP_REMOTE, &comp_remote);
     }
     h.write("empty-env/empty-env.bit-env.ts", ENV_WITH_MARKER_SOURCE);
-    h.write("empty-env/index.ts", "export { EmptyEnv } from './empty-env.bit-env';");
+    h.write(
+        "empty-env/index.ts",
+        "export { EmptyEnv } from './empty-env.bit-env';",
+    );
     ok(&h, marker, &["add", "empty-env"]);
     ok(&h, marker, &["env", "set", "empty-env", "teambit.envs/env"]);
     h.write("comp1/index.js", "module.exports = () => 'comp1';");
@@ -110,7 +138,11 @@ fn consume(comp_scope: Option<&str>, trusted: &str, id: &str) -> (Helper, Helper
     // one marker per call: the tests sharing a setup run at once, and one's clear mustn't delete the other's
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed);
-    let marker = std::env::temp_dir().join(format!("bit-scope-trust-marker-{}-{n}-{}.txt", std::process::id(), id.replace('/', "_")));
+    let marker = std::env::temp_dir().join(format!(
+        "bit-scope-trust-marker-{}-{n}-{}.txt",
+        std::process::id(),
+        id.replace('/', "_")
+    ));
     let _ = std::fs::remove_file(&marker);
     let h = publish(&marker, comp_scope);
     let w = h.another_workspace("consumer", "my-scope");
@@ -130,7 +162,11 @@ fn untrusted() -> (Helper, Helper, PathBuf, Run) {
 /// `workspace scope-trust gate: trusted env in a different scope than the consumer`: only the env's scope trusted,
 /// `import <compRemote>/comp1`.
 fn trusted_env_other_scope() -> (Helper, Helper, PathBuf, Run) {
-    consume(Some(COMP_REMOTE), &format!("[\"{R}\"]"), &format!("{COMP_REMOTE}/comp1"))
+    consume(
+        Some(COMP_REMOTE),
+        &format!("[\"{R}\"]"),
+        &format!("{COMP_REMOTE}/comp1"),
+    )
 }
 
 /// workspace scope-trust gate around aspect loading › does not load the env from a scope outside the trust list
@@ -138,7 +174,11 @@ fn trusted_env_other_scope() -> (Helper, Helper, PathBuf, Run) {
 #[ignore = "bitx missing: the workspace's trustedScopes gate (the untrusted env is installed from the file scope and loaded)"]
 fn an_untrusted_env_is_not_loaded() {
     let (_h, _w, marker, _r) = untrusted();
-    assert!(!marker.exists(), "env module loaded; marker at {}", marker.display());
+    assert!(
+        !marker.exists(),
+        "env module loaded; marker at {}",
+        marker.display()
+    );
     let _ = std::fs::remove_file(&marker);
 }
 
@@ -149,7 +189,13 @@ fn an_untrusted_env_is_not_loaded() {
 fn the_refusal_names_the_untrusted_scope() {
     let (_h, _w, marker, r) = untrusted();
     let _ = std::fs::remove_file(&marker);
-    assert!(r.out.to_lowercase().contains("isn't on the workspace's trusted list"), "{}", r.out);
+    assert!(
+        r.out
+            .to_lowercase()
+            .contains("isn't on the workspace's trusted list"),
+        "{}",
+        r.out
+    );
 }
 
 /// workspace scope-trust gate: trusted env in a different scope than the consumer › imports successfully (no error
@@ -159,8 +205,18 @@ fn imports_when_only_the_env_scope_is_trusted() {
     let (_h, w, marker, r) = trusted_env_other_scope();
     let _ = std::fs::remove_file(&marker);
     assert!(r.ok, "{}", r.out);
-    assert!(!r.out.to_lowercase().contains("isn't on the workspace's trusted list"), "{}", r.out);
-    assert!(w.bitmap().as_object().unwrap().keys().any(|k| k == "comp1"), "{}", w.read(".bitmap"));
+    assert!(
+        !r.out
+            .to_lowercase()
+            .contains("isn't on the workspace's trusted list"),
+        "{}",
+        r.out
+    );
+    assert!(
+        w.bitmap().as_object().unwrap().keys().any(|k| k == "comp1"),
+        "{}",
+        w.read(".bitmap")
+    );
 }
 
 /// workspace scope-trust gate: trusted env in a different scope than the consumer › loads the env from the trusted
@@ -170,5 +226,9 @@ fn loads_the_env_from_the_trusted_scope() {
     let (_h, _w, marker, _r) = trusted_env_other_scope();
     let loaded = marker.exists();
     let _ = std::fs::remove_file(&marker);
-    assert!(loaded, "env module did not load; expected marker at {}", marker.display());
+    assert!(
+        loaded,
+        "env module did not load; expected marker at {}",
+        marker.display()
+    );
 }

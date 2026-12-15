@@ -17,10 +17,20 @@ const AGENTS_TEMPLATE_GIT: &str = include_str!("../templates/agents-template-git
 
 /// Agent instructions files and directories: one of them there means the workspace already has instructions
 /// (legacy ALL_AGENT_FILES).
-const EXISTING_AGENT_FILES: [&str; 5] = ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".cursor/rules", ".github/copilot-instructions.md"];
+const EXISTING_AGENT_FILES: [&str; 5] = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".cursor/rules",
+    ".github/copilot-instructions.md",
+];
 
 /// `--agent <type>`'s targets (legacy AGENT_FILE_MAP); none: `AGENTS.md`.
-const AGENT_FILE_MAP: [(&str, &str); 3] = [("claude", "CLAUDE.md"), ("cursor", ".cursor/rules/bit.mdc"), ("copilot", ".github/copilot-instructions.md")];
+const AGENT_FILE_MAP: [(&str, &str); 3] = [
+    ("claude", "CLAUDE.md"),
+    ("cursor", ".cursor/rules/bit.mdc"),
+    ("copilot", ".github/copilot-instructions.md"),
+];
 
 /// An AI coding agent Bit Cloud MCP can be connected to (legacy CloudMcpEditor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,14 +44,26 @@ pub enum CloudEditor {
 
 impl CloudEditor {
     /// In legacy's prompt order.
-    pub const ALL: [CloudEditor; 5] = [Self::ClaudeCode, Self::Codex, Self::Cursor, Self::Windsurf, Self::Copilot];
+    pub const ALL: [CloudEditor; 5] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Cursor,
+        Self::Windsurf,
+        Self::Copilot,
+    ];
 
     /// The editor named (any case); legacy's error otherwise.
     pub fn parse(name: &str) -> Result<Self> {
-        Self::ALL.into_iter().find(|e| e.key() == name.to_ascii_lowercase()).ok_or_else(|| {
-            let supported: Vec<&str> = Self::ALL.iter().map(|e| e.key()).collect();
-            anyhow!("Editor \"{name}\" is not supported for Cloud MCP. Supported: {}", supported.join(", "))
-        })
+        Self::ALL
+            .into_iter()
+            .find(|e| e.key() == name.to_ascii_lowercase())
+            .ok_or_else(|| {
+                let supported: Vec<&str> = Self::ALL.iter().map(|e| e.key()).collect();
+                anyhow!(
+                    "Editor \"{name}\" is not supported for Cloud MCP. Supported: {}",
+                    supported.join(", ")
+                )
+            })
     }
 
     pub fn key(self) -> &'static str {
@@ -71,17 +93,25 @@ impl CloudEditor {
             Self::Cursor => dir.join(".cursor").join("mcp.json"),
             Self::Windsurf => dir.join(".windsurf").join("mcp.json"),
             Self::Copilot => dir.join(".vscode").join("mcp.json"),
-            Self::Codex => crate::platform::home_dir().join(".codex").join("config.toml"),
+            Self::Codex => crate::platform::home_dir()
+                .join(".codex")
+                .join("config.toml"),
         }
     }
 
     /// The JSON editors' server map key and bit-cloud entry (legacy CLOUD_JSON_RECIPES); Codex's is TOML.
     fn json_recipe(self) -> Option<(&'static str, Value)> {
         match self {
-            Self::ClaudeCode => Some(("mcpServers", json!({ "type": "http", "url": BIT_CLOUD_MCP_URL }))),
+            Self::ClaudeCode => Some((
+                "mcpServers",
+                json!({ "type": "http", "url": BIT_CLOUD_MCP_URL }),
+            )),
             Self::Cursor => Some(("mcpServers", json!({ "url": BIT_CLOUD_MCP_URL }))),
             Self::Windsurf => Some(("mcpServers", json!({ "serverUrl": BIT_CLOUD_MCP_URL }))),
-            Self::Copilot => Some(("servers", json!({ "type": "http", "url": BIT_CLOUD_MCP_URL }))),
+            Self::Copilot => Some((
+                "servers",
+                json!({ "type": "http", "url": BIT_CLOUD_MCP_URL }),
+            )),
             Self::Codex => None,
         }
     }
@@ -102,7 +132,10 @@ pub fn validate_agent(agent: Option<&str>) -> Result<()> {
     if let Some(a) = agent {
         if !AGENT_FILE_MAP.iter().any(|(k, _)| *k == a) {
             let supported: Vec<&str> = AGENT_FILE_MAP.iter().map(|(k, _)| *k).collect();
-            bail!("unknown --agent value \"{a}\". supported values: {}", supported.join(", "));
+            bail!(
+                "unknown --agent value \"{a}\". supported values: {}",
+                supported.join(", ")
+            );
         }
     }
     Ok(())
@@ -111,7 +144,11 @@ pub fn validate_agent(agent: Option<&str>) -> Result<()> {
 /// The agent instructions file (legacy writeAgentInstructions): `agent`'s file, else `AGENTS.md`. Not in a Git
 /// repository unless `skip_git_check` (Git repositories get theirs from init's interactive MCP step), and never when
 /// the workspace has any agent instructions already. The relative path written, None when skipped.
-pub fn write_agent_instructions(dir: &Path, agent: Option<&str>, skip_git_check: bool) -> Result<Option<String>> {
+pub fn write_agent_instructions(
+    dir: &Path,
+    agent: Option<&str>,
+    skip_git_check: bool,
+) -> Result<Option<String>> {
     validate_agent(agent)?;
     if !skip_git_check && dir.join(".git").exists() {
         return Ok(None);
@@ -119,9 +156,16 @@ pub fn write_agent_instructions(dir: &Path, agent: Option<&str>, skip_git_check:
     if EXISTING_AGENT_FILES.iter().any(|f| dir.join(f).exists()) {
         return Ok(None);
     }
-    let target = agent.and_then(|a| AGENT_FILE_MAP.iter().find(|(k, _)| *k == a)).map(|(_, f)| *f).unwrap_or("AGENTS.md");
+    let target = agent
+        .and_then(|a| AGENT_FILE_MAP.iter().find(|(k, _)| *k == a))
+        .map(|(_, f)| *f)
+        .unwrap_or("AGENTS.md");
     let body = agents_template(dir);
-    let content = if target == ".cursor/rules/bit.mdc" { format!("---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n{body}") } else { body.to_string() };
+    let content = if target == ".cursor/rules/bit.mdc" {
+        format!("---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n{body}")
+    } else {
+        body.to_string()
+    };
     write_file(&dir.join(target), &content)?;
     Ok(Some(target.to_string()))
 }
@@ -139,7 +183,12 @@ pub fn setup_cloud_mcp(editor: CloudEditor, dir: &Path) -> Result<PathBuf> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let updated = match editor.json_recipe() {
-        Some((servers_key, entry)) => Some(merge_json_config(existing.as_deref(), &path, servers_key, entry)?),
+        Some((servers_key, entry)) => Some(merge_json_config(
+            existing.as_deref(),
+            &path,
+            servers_key,
+            entry,
+        )?),
         None => build_codex_config_update(existing.as_deref().unwrap_or_default()),
     };
     if let Some(content) = updated {
@@ -178,15 +227,29 @@ pub fn create_mcp_agent_rules(editor: CloudEditor, dir: &Path) -> Result<Option<
 
 /// The JSON config with `servers_key.bit-cloud` set to `entry`, everything else kept (`JSON.stringify(cfg, null, 2)`,
 /// as legacy writes it).
-fn merge_json_config(existing: Option<&str>, path: &Path, servers_key: &str, entry: Value) -> Result<String> {
-    let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+fn merge_json_config(
+    existing: Option<&str>,
+    path: &Path,
+    servers_key: &str,
+    entry: Value,
+) -> Result<String> {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
     let mut cfg: Value = match existing {
         Some(s) => serde_json::from_str(s).map_err(|e| anyhow!("Failed to parse {file}: {e}"))?,
         None => json!({}),
     };
-    let obj = cfg.as_object_mut().ok_or_else(|| anyhow!("Failed to parse {file}: not a JSON object"))?;
-    let servers = obj.entry(servers_key).or_insert_with(|| Value::Object(Map::new()));
-    let servers = servers.as_object_mut().ok_or_else(|| anyhow!("{file}: \"{servers_key}\" isn't an object, left it as it is"))?;
+    let obj = cfg
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Failed to parse {file}: not a JSON object"))?;
+    let servers = obj
+        .entry(servers_key)
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("{file}: \"{servers_key}\" isn't an object, left it as it is"))?;
     servers.insert(BIT_CLOUD_SERVER_NAME.to_string(), entry);
     crate::json::stringify_indent(&cfg, 2)
 }
@@ -211,14 +274,20 @@ pub fn build_codex_config_update(existing: &str) -> Option<String> {
 
 /// Whether the line starts the bit-cloud MCP table (legacy's `^\[\s*mcp_servers\.(["']?)bit-cloud\1\s*\]`).
 fn is_codex_bit_cloud_header(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix('[') else { return false };
-    let Some(rest) = rest.trim_start().strip_prefix("mcp_servers.") else { return false };
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix("mcp_servers.") else {
+        return false;
+    };
     let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'');
     let rest = match quote {
         Some(q) => &rest[q.len_utf8()..],
         None => rest,
     };
-    let Some(rest) = rest.strip_prefix(BIT_CLOUD_SERVER_NAME) else { return false };
+    let Some(rest) = rest.strip_prefix(BIT_CLOUD_SERVER_NAME) else {
+        return false;
+    };
     let rest = match quote {
         Some(q) => match rest.strip_prefix(q) {
             Some(r) => r,
@@ -237,9 +306,19 @@ pub fn write_mcp_agent_rules(editor: CloudEditor, dir: &Path) -> Result<Option<S
     let body = agents_template(dir);
     let (rel, content) = match editor {
         CloudEditor::ClaudeCode => (".claude/rules/bit.md", body.to_string()),
-        CloudEditor::Cursor => (".cursor/rules/bit.rules.mdc", format!("---\ndescription: Bit MCP Agent Instructions\nalwaysApply: true\n---\n\n{body}")),
-        CloudEditor::Copilot => (".github/instructions/bit.instructions.md", format!("---\napplyTo: '**'\n---\n\n{body}")),
-        CloudEditor::Codex | CloudEditor::Windsurf => return write_agent_instructions(dir, None, true),
+        CloudEditor::Cursor => (
+            ".cursor/rules/bit.rules.mdc",
+            format!(
+                "---\ndescription: Bit MCP Agent Instructions\nalwaysApply: true\n---\n\n{body}"
+            ),
+        ),
+        CloudEditor::Copilot => (
+            ".github/instructions/bit.instructions.md",
+            format!("---\napplyTo: '**'\n---\n\n{body}"),
+        ),
+        CloudEditor::Codex | CloudEditor::Windsurf => {
+            return write_agent_instructions(dir, None, true)
+        }
     };
     write_file(&dir.join(rel), &content)?;
     Ok(Some(rel.to_string()))
@@ -277,18 +356,41 @@ mod tests {
         fs::create_dir_all(d.join(".claude/rules")).unwrap();
         fs::write(d.join(".claude/rules/bit.md"), "ours\n").unwrap();
         fs::write(d.join("CLAUDE.md"), "team rules\n").unwrap();
-        assert_eq!(create_cloud_mcp_config(CloudEditor::ClaudeCode, &d).unwrap(), None);
-        assert_eq!(create_mcp_agent_rules(CloudEditor::ClaudeCode, &d).unwrap(), None);
+        assert_eq!(
+            create_cloud_mcp_config(CloudEditor::ClaudeCode, &d).unwrap(),
+            None
+        );
+        assert_eq!(
+            create_mcp_agent_rules(CloudEditor::ClaudeCode, &d).unwrap(),
+            None
+        );
         assert_eq!(write_agent_instructions(&d, None, true).unwrap(), None);
         assert_eq!(fs::read_to_string(d.join(".mcp.json")).unwrap(), mcp);
-        assert_eq!(fs::read_to_string(d.join(".claude/rules/bit.md")).unwrap(), "ours\n");
-        assert_eq!(fs::read_to_string(d.join("CLAUDE.md")).unwrap(), "team rules\n");
+        assert_eq!(
+            fs::read_to_string(d.join(".claude/rules/bit.md")).unwrap(),
+            "ours\n"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("CLAUDE.md")).unwrap(),
+            "team rules\n"
+        );
         assert!(!d.join("AGENTS.md").exists());
         // missing: created
         let e = tmp("init-missing");
-        assert_eq!(create_cloud_mcp_config(CloudEditor::ClaudeCode, &e).unwrap(), Some(e.join(".mcp.json")));
-        assert_eq!(read_json(&e.join(".mcp.json"))["mcpServers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
-        assert_eq!(create_mcp_agent_rules(CloudEditor::ClaudeCode, &e).unwrap().as_deref(), Some(".claude/rules/bit.md"));
+        assert_eq!(
+            create_cloud_mcp_config(CloudEditor::ClaudeCode, &e).unwrap(),
+            Some(e.join(".mcp.json"))
+        );
+        assert_eq!(
+            read_json(&e.join(".mcp.json"))["mcpServers"]["bit-cloud"],
+            json!({ "type": "http", "url": URL })
+        );
+        assert_eq!(
+            create_mcp_agent_rules(CloudEditor::ClaudeCode, &e)
+                .unwrap()
+                .as_deref(),
+            Some(".claude/rules/bit.md")
+        );
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&e);
     }
@@ -308,7 +410,10 @@ mod tests {
 
     #[test]
     fn parse_rejects_unknown_and_ignores_case() {
-        assert!(CloudEditor::parse("emacs").unwrap_err().to_string().contains("not supported for Cloud MCP"));
+        assert!(CloudEditor::parse("emacs")
+            .unwrap_err()
+            .to_string()
+            .contains("not supported for Cloud MCP"));
         assert_eq!(CloudEditor::parse("Cursor").unwrap(), CloudEditor::Cursor);
     }
 
@@ -316,13 +421,25 @@ mod tests {
     fn json_editors_write_their_entries() {
         let d = tmp("json");
         setup_cloud_mcp(CloudEditor::ClaudeCode, &d).unwrap();
-        assert_eq!(read_json(&d.join(".mcp.json"))["mcpServers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
+        assert_eq!(
+            read_json(&d.join(".mcp.json"))["mcpServers"]["bit-cloud"],
+            json!({ "type": "http", "url": URL })
+        );
         setup_cloud_mcp(CloudEditor::Cursor, &d).unwrap();
-        assert_eq!(read_json(&d.join(".cursor/mcp.json"))["mcpServers"]["bit-cloud"], json!({ "url": URL }));
+        assert_eq!(
+            read_json(&d.join(".cursor/mcp.json"))["mcpServers"]["bit-cloud"],
+            json!({ "url": URL })
+        );
         setup_cloud_mcp(CloudEditor::Windsurf, &d).unwrap();
-        assert_eq!(read_json(&d.join(".windsurf/mcp.json"))["mcpServers"]["bit-cloud"], json!({ "serverUrl": URL }));
+        assert_eq!(
+            read_json(&d.join(".windsurf/mcp.json"))["mcpServers"]["bit-cloud"],
+            json!({ "serverUrl": URL })
+        );
         setup_cloud_mcp(CloudEditor::Copilot, &d).unwrap();
-        assert_eq!(read_json(&d.join(".vscode/mcp.json"))["servers"]["bit-cloud"], json!({ "type": "http", "url": URL }));
+        assert_eq!(
+            read_json(&d.join(".vscode/mcp.json"))["servers"]["bit-cloud"],
+            json!({ "type": "http", "url": URL })
+        );
         // JSON.stringify(cfg, null, 2): no trailing newline
         assert_eq!(fs::read_to_string(d.join(".mcp.json")).unwrap(), format!("{{\n  \"mcpServers\": {{\n    \"bit-cloud\": {{\n      \"type\": \"http\",\n      \"url\": \"{URL}\"\n    }}\n  }}\n}}"));
         fs::remove_dir_all(&d).unwrap();
@@ -332,15 +449,25 @@ mod tests {
     fn merging_keeps_other_servers() {
         let d = tmp("merge");
         fs::create_dir_all(d.join(".cursor")).unwrap();
-        fs::write(d.join(".cursor/mcp.json"), r#"{"mcpServers":{"other-server":{"url":"http://example.com"}},"x":1}"#).unwrap();
+        fs::write(
+            d.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"other-server":{"url":"http://example.com"}},"x":1}"#,
+        )
+        .unwrap();
         setup_cloud_mcp(CloudEditor::Cursor, &d).unwrap();
         let cfg = read_json(&d.join(".cursor/mcp.json"));
-        assert_eq!(cfg["mcpServers"]["other-server"], json!({ "url": "http://example.com" }));
+        assert_eq!(
+            cfg["mcpServers"]["other-server"],
+            json!({ "url": "http://example.com" })
+        );
         assert_eq!(cfg["mcpServers"]["bit-cloud"], json!({ "url": URL }));
         assert_eq!(cfg["x"], 1);
         // an unparsable config is an error, never overwritten
         fs::write(d.join(".mcp.json"), "{ nope").unwrap();
-        assert!(setup_cloud_mcp(CloudEditor::ClaudeCode, &d).unwrap_err().to_string().contains("Failed to parse .mcp.json"));
+        assert!(setup_cloud_mcp(CloudEditor::ClaudeCode, &d)
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to parse .mcp.json"));
         assert_eq!(fs::read_to_string(d.join(".mcp.json")).unwrap(), "{ nope");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -349,13 +476,27 @@ mod tests {
     fn codex_update() {
         let block = format!("[mcp_servers.bit-cloud]\nurl = \"{URL}\"\n");
         assert_eq!(build_codex_config_update("").unwrap(), block);
-        assert_eq!(build_codex_config_update("[other]\nfoo = \"bar\"\n").unwrap(), format!("[other]\nfoo = \"bar\"\n\n{block}"));
-        assert_eq!(build_codex_config_update("[other]\nfoo = \"bar\"").unwrap(), format!("[other]\nfoo = \"bar\"\n\n{block}"));
-        for existing in ["[mcp_servers.bit-cloud]\nurl = \"x\"\n", "[mcp_servers.\"bit-cloud\"]\n", "[mcp_servers.'bit-cloud']\n", "[ mcp_servers.bit-cloud ]\n", "[a]\n[mcp_servers.bit-cloud]"] {
+        assert_eq!(
+            build_codex_config_update("[other]\nfoo = \"bar\"\n").unwrap(),
+            format!("[other]\nfoo = \"bar\"\n\n{block}")
+        );
+        assert_eq!(
+            build_codex_config_update("[other]\nfoo = \"bar\"").unwrap(),
+            format!("[other]\nfoo = \"bar\"\n\n{block}")
+        );
+        for existing in [
+            "[mcp_servers.bit-cloud]\nurl = \"x\"\n",
+            "[mcp_servers.\"bit-cloud\"]\n",
+            "[mcp_servers.'bit-cloud']\n",
+            "[ mcp_servers.bit-cloud ]\n",
+            "[a]\n[mcp_servers.bit-cloud]",
+        ] {
             assert_eq!(build_codex_config_update(existing), None, "{existing}");
         }
         let commented = "# this references [mcp_servers.bit-cloud] in passing\n";
-        assert!(build_codex_config_update(commented).unwrap().contains(&format!("\n{block}")));
+        assert!(build_codex_config_update(commented)
+            .unwrap()
+            .contains(&format!("\n{block}")));
         assert!(build_codex_config_update("[mcp_servers.\"bit-cloud']\n").is_some());
         assert!(build_codex_config_update("[mcp_servers.bit-cloud-2]\n").is_some());
     }
@@ -363,17 +504,40 @@ mod tests {
     #[test]
     fn agent_instructions_follow_legacy() {
         let d = tmp("agent");
-        assert!(validate_agent(Some("vim")).unwrap_err().to_string().contains("unknown --agent value \"vim\". supported values: claude, cursor, copilot"));
-        assert_eq!(write_agent_instructions(&d, Some("cursor"), false).unwrap().as_deref(), Some(".cursor/rules/bit.mdc"));
-        assert!(fs::read_to_string(d.join(".cursor/rules/bit.mdc")).unwrap().starts_with("---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n"));
+        assert!(validate_agent(Some("vim"))
+            .unwrap_err()
+            .to_string()
+            .contains("unknown --agent value \"vim\". supported values: claude, cursor, copilot"));
+        assert_eq!(
+            write_agent_instructions(&d, Some("cursor"), false)
+                .unwrap()
+                .as_deref(),
+            Some(".cursor/rules/bit.mdc")
+        );
+        assert!(fs::read_to_string(d.join(".cursor/rules/bit.mdc"))
+            .unwrap()
+            .starts_with(
+                "---\ndescription: Bit workspace instructions\nalwaysApply: true\n---\n\n"
+            ));
         // one there: nothing more
         assert_eq!(write_agent_instructions(&d, None, false).unwrap(), None);
         fs::remove_dir_all(&d).unwrap();
         let d = tmp("agent-git");
         fs::create_dir_all(d.join(".git")).unwrap();
-        assert_eq!(write_agent_instructions(&d, Some("claude"), false).unwrap(), None);
-        assert_eq!(write_agent_instructions(&d, Some("claude"), true).unwrap().as_deref(), Some("CLAUDE.md"));
-        assert_eq!(fs::read_to_string(d.join("CLAUDE.md")).unwrap(), AGENTS_TEMPLATE_GIT);
+        assert_eq!(
+            write_agent_instructions(&d, Some("claude"), false).unwrap(),
+            None
+        );
+        assert_eq!(
+            write_agent_instructions(&d, Some("claude"), true)
+                .unwrap()
+                .as_deref(),
+            Some("CLAUDE.md")
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("CLAUDE.md")).unwrap(),
+            AGENTS_TEMPLATE_GIT
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -387,7 +551,9 @@ mod tests {
         assert_eq!(fs::read_to_string(d.join(".gitignore")).unwrap(), first);
         fs::write(d.join(".gitignore"), "dist\n").unwrap();
         update_gitignore(&d).unwrap();
-        assert!(fs::read_to_string(d.join(".gitignore")).unwrap().starts_with("dist\n\n# Bit\n"));
+        assert!(fs::read_to_string(d.join(".gitignore"))
+            .unwrap()
+            .starts_with("dist\n\n# Bit\n"));
         fs::remove_dir_all(&d).unwrap();
     }
 }

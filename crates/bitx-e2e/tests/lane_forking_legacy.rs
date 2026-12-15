@@ -34,7 +34,13 @@ fn sw(h: &Helper, line: &str) -> String {
 
 fn copy_dir(src: &Path, dst: &Path) {
     let _ = fs::remove_dir_all(dst);
-    let ok = Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success();
+    let ok = Command::new(posix_tool("cp"))
+        .arg("-a")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "cp -a {}", src.display());
 }
 
@@ -65,7 +71,12 @@ fn cat_lane(h: &Helper, lane: &str) -> Value {
 /// `getHeadOfLane(lane, name)`: the local lane object's head of the component `name`.
 fn head_of_lane(h: &Helper, lane: &str, name: &str) -> String {
     let l = cat_lane(h, lane);
-    l["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == name).unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
+    l["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"]["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not on lane {lane}: {l}"))["head"]
         .as_str()
         .unwrap()
         .to_string()
@@ -79,7 +90,10 @@ fn cat(h: &Helper, id: &str) -> Value {
 /// `getHead(id)`: the component's head in the local scope.
 fn head(h: &Helper, id: &str) -> String {
     let c = cat(h, id);
-    c["head"].as_str().unwrap_or_else(|| panic!("{id} has no head: {c}")).to_string()
+    c["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{id} has no head: {c}"))
+        .to_string()
 }
 
 /// `populateComponents(count, _, suffix)`: comp1 requires comp2 … requires compN (by package name, as legacy's
@@ -102,7 +116,10 @@ fn populate(h: &Helper, count: usize, suffix: &str) -> String {
         }
     }
     h.bit("link");
-    (1..=count).map(|i| format!("comp{i}{suffix}")).collect::<Vec<_>>().join(" and ")
+    (1..=count)
+        .map(|i| format!("comp{i}{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 const OTHER: &str = "another-remote";
@@ -134,7 +151,9 @@ fn forked_lane_in_another_scope_is_importable() {
     h.bit("lane create lane-a");
     h.bit("snap");
     h.bit("export");
-    h.bit(&format!("lane create lane-b --scope {OTHER} --fork-lane-new-scope"));
+    h.bit(&format!(
+        "lane create lane-b --scope {OTHER} --fork-lane-new-scope"
+    ));
     h.bit("snap comp1 -u");
     h.bit("export --fork-lane-new-scope");
     h.bit(&format!("import {OTHER}/lane-b"));
@@ -150,7 +169,9 @@ fn fork_after_original_squashed_to_main() -> Helper {
     h.bit("snap");
     h.bit("snap -u");
     h.bit("export");
-    h.bit(&format!("lane create lane-b --scope {OTHER} --fork-lane-new-scope"));
+    h.bit(&format!(
+        "lane create lane-b --scope {OTHER} --fork-lane-new-scope"
+    ));
     let lane_b = snapshot(&h, "lane-b");
     sw(&h, "switch lane-a -x");
     h.bit("snap -u");

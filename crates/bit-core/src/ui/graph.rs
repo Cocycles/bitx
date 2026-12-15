@@ -15,7 +15,10 @@ use super::Ui;
 pub fn graph(ui: &Arc<Ui>, snap: &Snapshot, args: &Args) -> Result<Out> {
     let runtime_only = args.get("filter").and_then(|v| v.as_str()) == Some("runtimeOnly");
     let seeds: Vec<String> = match args.get("ids").and_then(|v| v.as_array()) {
-        Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        Some(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
         None => snap.comps.iter().map(|c| c.key()).collect(),
     };
     let remote = crate::remote::Remote::new();
@@ -24,7 +27,10 @@ pub fn graph(ui: &Arc<Ui>, snap: &Snapshot, args: &Args) -> Result<Out> {
     let mut roots = Vec::new();
     for seed in &seeds {
         let pattern = seed.split('@').next().unwrap_or(seed);
-        let Ok(g) = crate::comp_graph::DepsGraph::build(&ui.model.ws, &remote, pattern, false) else { continue };
+        let Ok(g) = crate::comp_graph::DepsGraph::build(&ui.model.ws, &remote, pattern, false)
+        else {
+            continue;
+        };
         roots.push(g.root.clone());
         for (s, ts) in g.edges {
             edges.entry(s).or_default().extend(ts);
@@ -58,5 +64,12 @@ pub fn graph(ui: &Arc<Ui>, snap: &Snapshot, args: &Args) -> Result<Out> {
         "nodes": nodes.iter().map(|n| json!({ "id": n })).collect::<Vec<Value>>(),
         "edges": out_edges.iter().map(|(s, t)| json!({ "sourceId": s, "targetId": t, "dependencyLifecycleType": "PEER" })).collect::<Vec<Value>>(),
     });
-    Ok(Out::obj(JsonObj { ty: "ComponentGraph", v, nested: &[("nodes", "ComponentGraphNode"), ("edges", "ComponentGraphEdge")] }))
+    Ok(Out::obj(JsonObj {
+        ty: "ComponentGraph",
+        v,
+        nested: &[
+            ("nodes", "ComponentGraphNode"),
+            ("edges", "ComponentGraphEdge"),
+        ],
+    }))
 }

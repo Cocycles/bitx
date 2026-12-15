@@ -17,14 +17,24 @@ pub fn set_by_pattern(ws: &Workspace, pattern: &str, revert: bool) -> Result<Vec
     let ids = crate::deprecation::matching(ws, &bitmap.entries, pattern)?;
     let mut changed = Vec::new();
     for id in ids {
-        let entry = bitmap.entries.iter_mut().find(|e| e.id() == id).expect("matched entry");
+        let entry = bitmap
+            .entries
+            .iter_mut()
+            .find(|e| e.id() == id)
+            .expect("matched entry");
         // legacy BitMap.addComponentConfig: no change when it's already that
         let cfg = json!({ "internal": !revert });
         if entry.value["config"][ASPECT] == cfg {
             continue;
         }
-        let Some(obj) = entry.value.as_object_mut() else { continue };
-        if let Some(c) = obj.entry("config").or_insert_with(|| json!({})).as_object_mut() {
+        let Some(obj) = entry.value.as_object_mut() else {
+            continue;
+        };
+        if let Some(c) = obj
+            .entry("config")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
             c.insert(ASPECT.into(), cfg);
         }
         changed.push(id);
@@ -39,7 +49,12 @@ pub fn set_by_pattern(ws: &Workspace, pattern: &str, revert: bool) -> Result<Vec
 pub fn list(ws: &Workspace) -> Result<Vec<String>> {
     let bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path).ok();
-    Ok(bitmap.entries.iter().filter(|e| is_internal(repo.as_ref(), e)).map(|e| e.id_with_version()).collect())
+    Ok(bitmap
+        .entries
+        .iter()
+        .filter(|e| is_internal(repo.as_ref(), e))
+        .map(|e| e.id_with_version())
+        .collect())
 }
 
 /// Whether a workspace component is internal (legacy filter byInternal): its .bitmap config decides, else its head's
@@ -52,7 +67,18 @@ pub fn is_internal(repo: Option<&Repository>, entry: &BitMapEntry) -> bool {
 }
 
 fn head_is_internal(repo: &Repository, id: &ComponentId) -> bool {
-    let Some(m) = ModelComponent::load(repo, id).ok().flatten() else { return false };
-    let Some(v) = m.head().and_then(|h| Version::load(repo, &h).ok().flatten()) else { return false };
-    v.value["extensions"].as_array().into_iter().flatten().any(|e| ext_id(e).as_deref() == Some(ASPECT) && e["config"]["internal"] == true)
+    let Some(m) = ModelComponent::load(repo, id).ok().flatten() else {
+        return false;
+    };
+    let Some(v) = m
+        .head()
+        .and_then(|h| Version::load(repo, &h).ok().flatten())
+    else {
+        return false;
+    };
+    v.value["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|e| ext_id(e).as_deref() == Some(ASPECT) && e["config"]["internal"] == true)
 }

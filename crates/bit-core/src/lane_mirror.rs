@@ -46,7 +46,11 @@ impl Mirrored {
 
     fn from_value(v: &Value) -> Option<Self> {
         let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
-        Some(Mirrored { commit: s("commit")?, base: s("base"), branch: s("branch").unwrap_or_default() })
+        Some(Mirrored {
+            commit: s("commit")?,
+            base: s("base"),
+            branch: s("branch").unwrap_or_default(),
+        })
     }
 }
 
@@ -62,18 +66,35 @@ fn entry_date(e: &Value) -> u128 {
 /// The newest mark in a LaneHistory object's value: the mark of the lane's last mirrored update. Entries without
 /// one (a developer's snap on the lane, Ripple CI's dependents) don't hide it.
 pub fn newest_mark(history: &Value) -> Option<Mirrored> {
-    history["history"].as_object()?.values().filter(|e| e.get(FIELD).is_some()).max_by_key(|e| entry_date(e)).and_then(|e| Mirrored::from_value(&e[FIELD]))
+    history["history"]
+        .as_object()?
+        .values()
+        .filter(|e| e.get(FIELD).is_some())
+        .max_by_key(|e| entry_date(e))
+        .and_then(|e| Mirrored::from_value(&e[FIELD]))
 }
 
 /// Mark the newest entry of the local lane's LaneHistory (the entry the update's snap just wrote) as mirroring `m`.
 /// False when the lane has no history to mark.
 pub fn mark(repo: &Repository, lane: &LaneId, m: &Mirrored) -> Result<bool> {
-    let Some(l) = Lane::load(repo, lane)? else { return Ok(false) };
+    let Some(l) = Lane::load(repo, lane)? else {
+        return Ok(false);
+    };
     let hash = sha1_hex(format!("{}:LaneHistory", l.hash).as_bytes());
-    let Some(obj) = repo.load(&hash)? else { return Ok(false) };
+    let Some(obj) = repo.load(&hash)? else {
+        return Ok(false);
+    };
     let mut history = obj.json_value()?;
-    let Some(entries) = history["history"].as_object_mut() else { return Ok(false) };
-    let Some(key) = entries.iter().max_by_key(|(_, e)| entry_date(e)).map(|(k, _)| k.clone()) else { return Ok(false) };
+    let Some(entries) = history["history"].as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(key) = entries
+        .iter()
+        .max_by_key(|(_, e)| entry_date(e))
+        .map(|(k, _)| k.clone())
+    else {
+        return Ok(false);
+    };
     entries[&key][FIELD] = m.to_value();
     let mut txn = Transaction::new();
     txn.replace_object(RawObject::json(ObjectType::LaneHistory, hash, &history)?);
@@ -91,14 +112,27 @@ pub struct RemoteLane {
 /// The remote lane, by name, with its LaneHistory (`type: lane, includeLaneHistory`, as `bit lane history` asks for
 /// it); None when the remote has no such lane. Nothing is written locally.
 pub fn read_remote(remote: &crate::remote::Remote, lane: &LaneId) -> Result<Option<RemoteLane>> {
-    let objs = match remote.fetch(&lane.scope, &[lane.to_string()], json!({ "type": "lane", "includeLaneHistory": true })) {
+    let objs = match remote.fetch(
+        &lane.scope,
+        &[lane.to_string()],
+        json!({ "type": "lane", "includeLaneHistory": true }),
+    ) {
         Ok(o) => o,
         Err(e) if format!("{e:#}").contains("not found") => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(l) = objs.iter().find(|o| o.object.kind == ObjectType::Lane) else { return Ok(None) };
-    let mirrored = objs.iter().find(|o| o.object.kind == ObjectType::LaneHistory).and_then(|o| o.object.json_value().ok()).and_then(|h| newest_mark(&h));
-    Ok(Some(RemoteLane { hash: l.hash.clone(), mirrored }))
+    let Some(l) = objs.iter().find(|o| o.object.kind == ObjectType::Lane) else {
+        return Ok(None);
+    };
+    let mirrored = objs
+        .iter()
+        .find(|o| o.object.kind == ObjectType::LaneHistory)
+        .and_then(|o| o.object.json_value().ok())
+        .and_then(|h| newest_mark(&h));
+    Ok(Some(RemoteLane {
+        hash: l.hash.clone(),
+        mirrored,
+    }))
 }
 
 /// Why a lane is reset to the branch.
@@ -128,19 +162,33 @@ pub enum Decision {
 /// The lane's next step, from its last mark and the branch now. `is_ancestor(a, b)`: whether commit `a` is in
 /// `b`'s history (None: git can't tell); `released_between(a, b)`: whether the base released versions between its
 /// commits `a` and `b` (`.bitmap` changed: the lane's snaps take their parents from it; None: can't tell).
-pub fn decide(previous: Option<&Mirrored>, now: &Mirrored, is_ancestor: &dyn Fn(&str, &str) -> Option<bool>, released_between: &dyn Fn(&str, &str) -> Option<bool>) -> Decision {
-    let Some(prev) = previous else { return Decision::FastForward { unmarked: true } };
-    if prev.commit == now.commit && (prev.base == now.base || prev.base.is_none() || now.base.is_none()) {
+pub fn decide(
+    previous: Option<&Mirrored>,
+    now: &Mirrored,
+    is_ancestor: &dyn Fn(&str, &str) -> Option<bool>,
+    released_between: &dyn Fn(&str, &str) -> Option<bool>,
+) -> Decision {
+    let Some(prev) = previous else {
+        return Decision::FastForward { unmarked: true };
+    };
+    if prev.commit == now.commit
+        && (prev.base == now.base || prev.base.is_none() || now.base.is_none())
+    {
         return Decision::AlreadyMirrors;
     }
     // a lane whose commit can't be shown to be in the branch's history is reset: an exact mirror of the branch
     // either way, at the cost of the lane's snap history
     if prev.commit != now.commit && is_ancestor(&prev.commit, &now.commit) != Some(true) {
-        return Decision::Reset(ResetReason::Rewritten { previous: prev.commit.clone() });
+        return Decision::Reset(ResetReason::Rewritten {
+            previous: prev.commit.clone(),
+        });
     }
     if let (Some(from), Some(to)) = (&prev.base, &now.base) {
         if from != to && released_between(from, to) != Some(false) {
-            return Decision::Reset(ResetReason::BaseMoved { from: from.clone(), to: to.clone() });
+            return Decision::Reset(ResetReason::BaseMoved {
+                from: from.clone(),
+                to: to.clone(),
+            });
         }
     }
     Decision::FastForward { unmarked: false }
@@ -151,13 +199,20 @@ mod tests {
     use super::*;
 
     fn m(commit: &str, base: Option<&str>) -> Mirrored {
-        Mirrored { commit: commit.into(), base: base.map(String::from), branch: "fix/cart".into() }
+        Mirrored {
+            commit: commit.into(),
+            base: base.map(String::from),
+            branch: "fix/cart".into(),
+        }
     }
 
     // a linear history c1 → c2 → c3; r1 is a rewritten c2
     fn ancestor(a: &str, b: &str) -> Option<bool> {
         let order = ["c1", "c2", "c3"];
-        match (order.iter().position(|x| *x == a), order.iter().position(|x| *x == b)) {
+        match (
+            order.iter().position(|x| *x == a),
+            order.iter().position(|x| *x == b),
+        ) {
             (Some(i), Some(j)) => Some(i <= j),
             _ if a == "gone" => None,
             _ => Some(false),
@@ -168,18 +223,92 @@ mod tests {
     fn decisions() {
         let released = |_: &str, _: &str| Some(true);
         let not_released = |_: &str, _: &str| Some(false);
-        assert_eq!(decide(None, &m("c1", Some("b1")), &ancestor, &released), Decision::FastForward { unmarked: true });
-        assert_eq!(decide(Some(&m("c2", Some("b1"))), &m("c2", Some("b1")), &ancestor, &released), Decision::AlreadyMirrors);
-        assert_eq!(decide(Some(&m("c1", Some("b1"))), &m("c3", Some("b1")), &ancestor, &released), Decision::FastForward { unmarked: false });
+        assert_eq!(
+            decide(None, &m("c1", Some("b1")), &ancestor, &released),
+            Decision::FastForward { unmarked: true }
+        );
+        assert_eq!(
+            decide(
+                Some(&m("c2", Some("b1"))),
+                &m("c2", Some("b1")),
+                &ancestor,
+                &released
+            ),
+            Decision::AlreadyMirrors
+        );
+        assert_eq!(
+            decide(
+                Some(&m("c1", Some("b1"))),
+                &m("c3", Some("b1")),
+                &ancestor,
+                &released
+            ),
+            Decision::FastForward { unmarked: false }
+        );
         // force-pushed: c2 isn't in r1's history; a commit git doesn't know can't be shown to be
-        assert_eq!(decide(Some(&m("c2", Some("b1"))), &m("r1", Some("b1")), &ancestor, &released), Decision::Reset(ResetReason::Rewritten { previous: "c2".into() }));
-        assert_eq!(decide(Some(&m("gone", Some("b1"))), &m("c3", Some("b1")), &ancestor, &released), Decision::Reset(ResetReason::Rewritten { previous: "gone".into() }));
+        assert_eq!(
+            decide(
+                Some(&m("c2", Some("b1"))),
+                &m("r1", Some("b1")),
+                &ancestor,
+                &released
+            ),
+            Decision::Reset(ResetReason::Rewritten {
+                previous: "c2".into()
+            })
+        );
+        assert_eq!(
+            decide(
+                Some(&m("gone", Some("b1"))),
+                &m("c3", Some("b1")),
+                &ancestor,
+                &released
+            ),
+            Decision::Reset(ResetReason::Rewritten {
+                previous: "gone".into()
+            })
+        );
         // merged its base: reset when the base released versions in between, else on top
-        assert_eq!(decide(Some(&m("c1", Some("b1"))), &m("c3", Some("b2")), &ancestor, &released), Decision::Reset(ResetReason::BaseMoved { from: "b1".into(), to: "b2".into() }));
-        assert_eq!(decide(Some(&m("c1", Some("b1"))), &m("c3", Some("b2")), &ancestor, &not_released), Decision::FastForward { unmarked: false });
+        assert_eq!(
+            decide(
+                Some(&m("c1", Some("b1"))),
+                &m("c3", Some("b2")),
+                &ancestor,
+                &released
+            ),
+            Decision::Reset(ResetReason::BaseMoved {
+                from: "b1".into(),
+                to: "b2".into()
+            })
+        );
+        assert_eq!(
+            decide(
+                Some(&m("c1", Some("b1"))),
+                &m("c3", Some("b2")),
+                &ancestor,
+                &not_released
+            ),
+            Decision::FastForward { unmarked: false }
+        );
         // an unknown base on either side: the commit decides
-        assert_eq!(decide(Some(&m("c1", None)), &m("c3", Some("b2")), &ancestor, &released), Decision::FastForward { unmarked: false });
-        assert_eq!(decide(Some(&m("c3", None)), &m("c3", Some("b2")), &ancestor, &released), Decision::AlreadyMirrors);
+        assert_eq!(
+            decide(
+                Some(&m("c1", None)),
+                &m("c3", Some("b2")),
+                &ancestor,
+                &released
+            ),
+            Decision::FastForward { unmarked: false }
+        );
+        assert_eq!(
+            decide(
+                Some(&m("c3", None)),
+                &m("c3", Some("b2")),
+                &ancestor,
+                &released
+            ),
+            Decision::AlreadyMirrors
+        );
     }
 
     #[test]
@@ -190,7 +319,10 @@ mod tests {
             "c": { "log": { "date": "200" }, "components": [], "gitMirror": { "commit": "c2", "branch": "fix/cart" } },
         } });
         assert_eq!(newest_mark(&h), Some(m("c2", None)));
-        assert_eq!(newest_mark(&json!({ "history": { "a": { "log": { "date": "1" } } } })), None);
+        assert_eq!(
+            newest_mark(&json!({ "history": { "a": { "log": { "date": "1" } } } })),
+            None
+        );
         assert_eq!(newest_mark(&Value::Null), None);
     }
 }

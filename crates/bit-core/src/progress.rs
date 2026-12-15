@@ -15,7 +15,8 @@ static GENERATION: AtomicUsize = AtomicUsize::new(0);
 pub fn phase(name: impl Into<String>, total: usize) {
     let name = name.into();
     log(&name);
-    *LAST_PHASE.lock().unwrap_or_else(|p| p.into_inner()) = Some((name.clone(), std::time::Instant::now()));
+    *LAST_PHASE.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((name.clone(), std::time::Instant::now()));
     *PHASE.lock().unwrap() = Some(name);
     DONE.store(0, Ordering::Relaxed);
     TOTAL.store(total, Ordering::Relaxed);
@@ -88,12 +89,18 @@ pub fn mark(name: impl Into<String>) {
 
 /// The phase the command last entered ([`phase`] or [`mark`]) and how long ago.
 pub fn current_phase() -> Option<(String, std::time::Duration)> {
-    LAST_PHASE.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(n, t)| (n.clone(), t.elapsed()))
+    LAST_PHASE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|(n, t)| (n.clone(), t.elapsed()))
 }
 
 /// [`current_phase`]'s name without waiting for its lock (None when it's held): from a signal handler.
 pub(crate) fn try_current_phase(buf: &mut [u8]) -> usize {
-    let Ok(g) = LAST_PHASE.try_lock() else { return 0 };
+    let Ok(g) = LAST_PHASE.try_lock() else {
+        return 0;
+    };
     let Some((n, _)) = g.as_ref() else { return 0 };
     let n = n.as_bytes();
     let len = n.len().min(buf.len());
@@ -103,7 +110,11 @@ pub(crate) fn try_current_phase(buf: &mut [u8]) -> usize {
 
 /// Time since the command started (its first log line), zero before.
 pub fn elapsed() -> std::time::Duration {
-    LOG_START.lock().unwrap_or_else(|p| p.into_inner()).map(|t| t.elapsed()).unwrap_or_default()
+    LOG_START
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .map(|t| t.elapsed())
+        .unwrap_or_default()
 }
 
 /// The log file: `~/.bitx/logs/bitx.log`.
@@ -166,7 +177,10 @@ fn write_header(details: &[String]) {
     }
     rotate(&path, ROTATE_AT, ROTATED_KEPT);
     let args = crate::diag::redact::args(&std::env::args().skip(1).collect::<Vec<_>>());
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let pid = std::process::id();
     let mut text = format!("\n[{now}] bitx {} (pid {pid})\n", args.join(" "));
     for d in details {
@@ -264,7 +278,9 @@ pub fn log_file(line: &str) {
         return;
     }
     let (ms, first) = {
-        let mut start = LOG_START.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut start = LOG_START
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let first = start.is_none();
         let t = *start.get_or_insert_with(std::time::Instant::now);
         (t.elapsed().as_millis(), first)
@@ -284,14 +300,25 @@ pub fn child_log_env(line: &str) -> Vec<(&'static str, String)> {
     if cfg!(test) {
         return Vec::new();
     }
-    let Some(start) = *LOG_START.lock().unwrap() else { return Vec::new() };
-    let origin = std::time::SystemTime::now().checked_sub(start.elapsed()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis());
-    let Some(origin) = origin else { return Vec::new() };
+    let Some(start) = *LOG_START.lock().unwrap() else {
+        return Vec::new();
+    };
+    let origin = std::time::SystemTime::now()
+        .checked_sub(start.elapsed())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis());
+    let Some(origin) = origin else {
+        return Vec::new();
+    };
     let file = log_path();
     if !usable_log(&file) {
         return Vec::new();
     }
-    vec![("BITX_LOG_FILE", file.to_string_lossy().into_owned()), ("BITX_LOG_ORIGIN_MS", origin.to_string()), ("BITX_LOG_PID", std::process::id().to_string())]
+    vec![
+        ("BITX_LOG_FILE", file.to_string_lossy().into_owned()),
+        ("BITX_LOG_ORIGIN_MS", origin.to_string()),
+        ("BITX_LOG_PID", std::process::id().to_string()),
+    ]
 }
 
 static STEPS: Mutex<Vec<(String, Option<std::time::Duration>)>> = Mutex::new(Vec::new());
@@ -330,7 +357,12 @@ pub fn clear() {
 
 /// (phase, done, total, generation)
 pub fn snapshot() -> (Option<String>, usize, usize, usize) {
-    (PHASE.lock().unwrap().clone(), DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed), GENERATION.load(Ordering::Relaxed))
+    (
+        PHASE.lock().unwrap().clone(),
+        DONE.load(Ordering::Relaxed),
+        TOTAL.load(Ordering::Relaxed),
+        GENERATION.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]
@@ -348,15 +380,29 @@ mod tests {
         std::fs::write(&log, "small").unwrap();
         rotate(&log, 10, 2);
         assert_eq!(read("bitx.log").as_deref(), Some("small"));
-        for gen in ["first run, long enough", "second run, long enough", "third run, long enough"] {
+        for gen in [
+            "first run, long enough",
+            "second run, long enough",
+            "third run, long enough",
+        ] {
             std::fs::write(&log, gen).unwrap();
             rotate(&log, 10, 2);
             assert!(read("bitx.log").is_none(), "rotated away");
         }
         // bitx.log.1 the newest, .2 the one before; the oldest dropped, nothing left behind
-        assert_eq!(read("bitx.log.1").as_deref(), Some("third run, long enough"));
-        assert_eq!(read("bitx.log.2").as_deref(), Some("second run, long enough"));
-        let names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            read("bitx.log.1").as_deref(),
+            Some("third run, long enough")
+        );
+        assert_eq!(
+            read("bitx.log.2").as_deref(),
+            Some("second run, long enough")
+        );
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -365,7 +411,11 @@ mod tests {
     fn long_lines_are_cut_saying_how_much_was_left_out() {
         let s = "x".repeat(MAX_LINE + 10);
         let line = format_line(1, &s);
-        assert!(line.len() < MAX_LINE + 100 && line.trim_end().ends_with("…[10 bytes]"), "{}", &line[line.len() - 40..]);
+        assert!(
+            line.len() < MAX_LINE + 100 && line.trim_end().ends_with("…[10 bytes]"),
+            "{}",
+            &line[line.len() - 40..]
+        );
         assert_eq!(clip("héllo", 2), "h…[5 bytes]");
     }
 
@@ -390,6 +440,9 @@ mod tests {
     fn a_multi_line_message_keeps_its_prefix_on_each_line() {
         let s = format_line(42, "panic: boom\n   0: frame");
         let pid = std::process::id();
-        assert_eq!(s, format!("      42 ms [{pid}]  panic: boom\n      42 ms [{pid}]     0: frame\n"));
+        assert_eq!(
+            s,
+            format!("      42 ms [{pid}]  panic: boom\n      42 ms [{pid}]     0: frame\n")
+        );
     }
 }

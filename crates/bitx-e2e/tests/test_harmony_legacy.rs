@@ -16,7 +16,10 @@ use common::*;
 fn comp1_with_a_spec() -> Helper {
     let h = Helper::new();
     h.populate(1);
-    h.write("comp1/comp1.spec.ts", "it('should pass', () => { expect(true).toBeTruthy(); });\n");
+    h.write(
+        "comp1/comp1.spec.ts",
+        "it('should pass', () => { expect(true).toBeTruthy(); });\n",
+    );
     h
 }
 
@@ -29,7 +32,10 @@ fn junit_reports_an_empty_test_file() {
     h.fails("test --junit junit.xml");
     let junit = h.read("junit.xml");
     assert!(junit.contains("errors=\"1\""), "{junit}");
-    assert!(junit.contains("Your test suite must contain at least one test"), "{junit}");
+    assert!(
+        junit.contains("Your test suite must contain at least one test"),
+        "{junit}"
+    );
 }
 
 /// passing test-file paths instead of a component pattern › should throw a descriptive error when the file is not a
@@ -51,7 +57,11 @@ fn a_test_file_outside_every_component_is_an_error() {
     h.write("some-file.spec.ts", "");
     let r = h.run("test some-file.spec.ts");
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("does not belong to any component"), "{}", r.out);
+    assert!(
+        r.out.contains("does not belong to any component"),
+        "{}",
+        r.out
+    );
 }
 
 /// passing test-file paths instead of a component pattern › should throw when mixing test-file paths with component
@@ -61,5 +71,10 @@ fn mixing_test_files_and_patterns_is_an_error() {
     let h = comp1_with_a_spec();
     let r = h.run("test comp1 comp1/comp1.spec.ts");
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("unable to mix test-file paths with component patterns"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("unable to mix test-file paths with component patterns"),
+        "{}",
+        r.out
+    );
 }
