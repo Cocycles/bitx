@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
+  dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
+  component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
+  failed task, never a component of a compile task it runs.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

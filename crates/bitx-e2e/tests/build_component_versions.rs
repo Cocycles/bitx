@@ -137,11 +137,22 @@ export class StrictEnv {
 export default new StrictEnv();
 "#;
 
+/// `STRICT_ENV` reporting only the diagnostics in each component's own capsule, as typescript-compiler 5 (Bit
+/// 2.2.164's core envs) leaves one in another env's capsule to that component's env.
+fn own_diagnostics_env() -> String {
+    STRICT_ENV.replace("ts.getPreEmitDiagnostics(program).map(", "ts.getPreEmitDiagnostics(program).filter((d: any) => d.file && d.file.fileName.startsWith(c.path)).map(")
+}
+
 /// A workspace with the strict env, `lib` on teambit.harmony/node (its source `lib`) and `app` on the strict env
 /// importing it. The builder's queue has the strict env's compile task before node's.
 fn strict_app_on(lib: &str) -> Helper {
+    app_on_env(STRICT_ENV, lib)
+}
+
+/// `strict_app_on` with `env` as the strict env's source.
+fn app_on_env(env: &str, lib: &str) -> Helper {
     let h = Helper::new_with_scope(R);
-    h.write("strict-env/strict-env.bit-env.ts", STRICT_ENV);
+    h.write("strict-env/strict-env.bit-env.ts", env);
     h.write("strict-env/index.ts", "export { StrictEnv } from './strict-env.bit-env';\n");
     h.bit("add strict-env");
     h.bit("env set strict-env teambit.envs/env");
@@ -171,15 +182,37 @@ fn a_strict_dependent_checks_a_non_strict_dependency_through_its_declarations() 
     assert_eq!(pj["types"], "index.ts", "{pj}");
 }
 
-/// A dependency whose compile fails writes no declarations: its dependent isn't compiled (its source would be checked
-/// with the dependent's options), and fails saying so - the dependency's error is reported once, for it.
+const FAILING_LIB: &str = "export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n";
+
+/// A dependency on another env whose compile fails (a type error) doesn't stop its dependent's compile: legacy's
+/// builder skips tasks depending on a failed task, never a component of another env's compile task, and its capsule
+/// keeps `types: index.ts`. So the dependent compiles against the dependency's source - here a compiler reporting
+/// every diagnostic of its program, the dependency's error included, fails it with that error, as in legacy.
 #[test]
-fn a_dependent_of_a_dependency_whose_compile_failed_is_not_compiled() {
-    let h = strict_app_on("export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n");
+fn a_dependent_on_another_env_of_a_failed_dependency_compiles_against_its_source() {
+    let h = strict_app_on(FAILING_LIB);
     let out = h.run("build --dir build app lib");
     assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    // lib's error, from lib's compile and from app's, which read lib's index.ts
+    assert_eq!(out.out.matches("TS2322").count(), 2, "{}", out.out);
+    assert!(out.out.contains("lib/index.ts: TS2322"), "{}", out.out);
+    let pj: Value = serde_json::from_str(&h.read("build/lib/package.json")).unwrap();
+    assert_eq!(pj["types"], "index.ts", "{pj}");
+}
+
+/// The same with a compiler leaving a diagnostic in another component's capsule to that component's env (as
+/// typescript-compiler 5 does): the dependent compiles against the failed dependency's source and passes - only the
+/// dependency fails, as in legacy.
+#[test]
+fn a_dependent_on_another_env_of_a_failed_dependency_passes_when_its_compiler_leaves_the_error_to_it() {
+    let h = app_on_env(&own_diagnostics_env(), FAILING_LIB);
+    let out = h.run("build --dir build app lib");
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
     assert_eq!(out.out.matches("TS2322").count(), 1, "{}", out.out);
-    assert!(out.out.contains(&format!("not compiled: its dependency {R}/lib failed to compile")), "{}", out.out);
+    assert!(out.out.contains("[Compiler: StrictCompile] Completed successfully"), "{}", out.out);
+    assert!(h.path("build/app/dist/index.d.ts").exists(), "{}", out.out);
 }
 
 /// A strict dependent importing a registry package that re-exports a workspace aspect (the package pins a published

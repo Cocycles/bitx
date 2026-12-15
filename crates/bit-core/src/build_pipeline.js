@@ -342,7 +342,9 @@ function reachedThroughPackages(capsuleDirs, deps) {
  * hasn't written them (a cycle, an env emitting none) still resolves to the source at its root, as Ripple's package
  * (it has the sources) does. `types` the env sets itself (not `{main}.ts`) stay, as RemoveTypesTask keeps them.
  * The compile tasks run dependencies first (`compileInWaves`). Returns what puts the files back as they
- * were (before the snap/tag pipeline, whose RemoveTypesTask takes `types` out for the package).
+ * were (before the snap/tag pipeline, whose RemoveTypesTask takes `types` out for the package), with `showSource(dir)`
+ * putting one capsule's back before then: a dependency whose compile failed has no declarations to resolve to (or
+ * some of a failed compile's), and its dependent compiles against its source as in legacy's capsule.
  */
 function hideSourceTypes(capsules, envs) {
   const hidden = [];
@@ -385,26 +387,33 @@ function hideSourceTypes(capsules, envs) {
       fs.mkdirSync(path.join(capsule.path, path.dirname(String(pj.main))), { recursive: true });
     } catch {}
   }
-  return () => {
-    for (const { file, text, written } of hidden) {
-      // (a task that rewrote the file meanwhile keeps its changes: only `types` comes back)
-      let now;
-      try {
-        now = fs.readFileSync(file, 'utf8');
-      } catch {
-        continue;
-      }
-      if (now === written) {
-        fs.writeFileSync(file, text);
-        continue;
-      }
-      try {
-        const pj = JSON.parse(now);
-        if (pj.types === undefined) pj.types = JSON.parse(text).types;
-        fs.writeFileSync(file, JSON.stringify(pj, null, 2) + '\n');
-      } catch {}
+  const putBack = ({ file, text, written }) => {
+    // (a task that rewrote the file meanwhile keeps its changes: only `types` comes back)
+    let now;
+    try {
+      now = fs.readFileSync(file, 'utf8');
+    } catch {
+      return;
     }
+    if (now === written) {
+      fs.writeFileSync(file, text);
+      return;
+    }
+    try {
+      const pj = JSON.parse(now);
+      if (pj.types === undefined) pj.types = JSON.parse(text).types;
+      fs.writeFileSync(file, JSON.stringify(pj, null, 2) + '\n');
+    } catch {}
   };
+  const restore = () => {
+    for (const entry of hidden.splice(0)) putBack(entry);
+  };
+  restore.showSource = (dir) => {
+    const file = path.join(dir, 'package.json');
+    const at = hidden.findIndex((h) => h.file === file);
+    if (at >= 0) putBack(hidden.splice(at, 1)[0]);
+  };
+  return restore;
 }
 
 const COMPILER = 'teambit.compilation/compiler';
@@ -885,11 +894,16 @@ function debugCompileTaskData(stage, task, env, network, watch, result) {
  * components - and each task's results are merged back into one, as the builder records a task: its components'
  * results, its artifacts (none when it failed for any of them, as a failed task has none), its first start and last
  * end. A dependent then finds its dependencies' declarations (`hideSourceTypes`). A component depending on one whose
- * compile failed (which writes no declarations: its dependents would type-check its source) isn't compiled: it
- * fails, saying which dependency failed, as legacy's builder skips what depends on a failed task. Returns the merged
- * results by queue entry. An env compiled in one wave runs as it would have.
+ * compile failed is still compiled, against that dependency's source: its `types` is put back (`showSource`) before
+ * the dependent's wave, as legacy's capsule keeps it (`types: index.ts`). Legacy's builder skips whole tasks, never a
+ * component of a task it runs: a task declaring a dependency on a failed task (`BuildPipe.updateFailedDependencyTask`)
+ * is skipped, but every env's compile task runs, on all its components, and what a compiler makes of a failed
+ * dependency (TypeScript's diagnostics in another capsule are left to that capsule's component) is the result. So
+ * another env's dependent compiles and usually passes, and one in the dependency's own env is its compiler's to judge.
+ * Only a component reaching a failed one through an installed package that wrote no declarations isn't compiled.
+ * Returns the merged results by queue entry. An env compiled in one wave runs as it would have.
  */
-async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map()) {
+async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map(), showSource = () => {}) {
   const contexts = pipe.envsBuildContext;
   const envIds = [...new Set(run.map(({ env }) => env.id))].filter((e) => contexts[e]);
   const componentsOf = (envId) => contexts[envId].capsuleNetwork.seedersCapsules.map((c) => bare(c.component.id));
@@ -916,6 +930,17 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   };
   // components whose compile failed, or that weren't compiled for it: by id, the dependency that failed
   const broken = new Map();
+  // capsules whose source `types` is back (`showSource`): a failed dependency, and the failed ones its source imports
+  const shown = new Set();
+  const showFailed = (id) => {
+    for (const stack = [id]; stack.length; ) {
+      const d = stack.pop();
+      if (shown.has(d) || !broken.has(d)) continue;
+      shown.add(d);
+      if (capsuleDirs.has(d)) showSource(capsuleDirs.get(d));
+      stack.push(...(deps.get(d) || []));
+    }
+  };
   // why a component reaching a failed one through a package isn't compiled
   const reachedFailed = new Map();
   // each component's diagnostics its own compile reported so far, by id: another env's compile type-checking its
@@ -927,9 +952,9 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     const { capsuleNetwork, components } = context;
     const entries = run.filter(({ env }) => env.id === envId);
     for (const id of wave) {
-      const failedDep = waitsOn(id).find((d) => broken.has(d));
-      if (failedDep) broken.set(id, broken.get(failedDep));
-      const failedReached = !failedDep && (throughPackages.get(id) || []).find((d) => broken.has(d) && !hasDeclarations(d));
+      // (a failed dependency: compiled against its source, as legacy's capsule has it)
+      for (const d of waitsOn(id)) showFailed(d);
+      const failedReached = (throughPackages.get(id) || []).find((d) => broken.has(d) && !hasDeclarations(d));
       if (failedReached) {
         broken.set(id, broken.get(failedReached));
         reachedFailed.set(id, failedReached);
@@ -938,9 +963,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     const skipped = components.filter((c) => wave.includes(bare(c.id)) && broken.has(bare(c.id)));
     if (skipped.length) {
       const now = Date.now();
-      const why = (id) => reachedFailed.has(id)
-        ? `not compiled: it reaches ${reachedFailed.get(id)} through an installed package, and ${reachedFailed.get(id)} failed to compile, so there are no declarations to type-check it with`
-        : `not compiled: its dependency ${broken.get(id)} failed to compile, so there are no declarations to type-check it with`;
+      const why = (id) => `not compiled: it reaches ${reachedFailed.get(id)} through an installed package, and ${reachedFailed.get(id)} failed to compile, so there are no declarations to type-check it with`;
       const componentsResults = skipped.map((c) => ({ component: c, errors: [new Error(why(bare(c.id)))], startTime: now, endTime: now }));
       for (const entry of entries) results.get(entry).push({ task: entry.task, env: entry.env, componentsResults, artifacts: undefined, startTime: now, endTime: now });
     }
@@ -988,12 +1011,6 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           if (!reportedOn.has(id)) reportedOn.set(id, new Set());
           for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
         }
-      }
-      // (a component of this wave depending on one that failed in it: its compiler skipped it, or compiled the failed
-      // one's source with it - either way no declarations to build on)
-      for (const id of ids) {
-        const failedDep = !broken.has(id) && waitsOn(id).find((d) => broken.has(d));
-        if (failedDep) broken.set(id, broken.get(failedDep));
       }
     } finally {
       context.capsuleNetwork = capsuleNetwork;
@@ -1157,7 +1174,8 @@ async function run(job) {
         }
       };
       debugDiagnostics('compile run', { first: `${env.id}:${task.name}`, queue: queue.slice(at, end).map((e) => `${e.env.id}:${e.task.name}`) });
-      const merged = await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages);
+      const showSource = (dir) => restoreTypes.showSource && restoreTypes.showSource(dir);
+      const merged = await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages, showSource);
       for (const [entry, result] of merged) done.set(entry, result);
     }
     const result = done.get(queue[at]);
