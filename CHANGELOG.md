@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- An overload added to a function exported under a second name (`export { create as createProxy }`) is listed as one
+  overload added under both names. Under the second name it was two overloads added and one removed, the unchanged one
+  read as gone.
+- A type's call signatures (`type Resolver = { (input: I): O; <T>(input: I, opts?: T): R }`) are listed as its
+  overloads, under its name; construct and index signatures as `constructor` and `[index]`. All three were listed as
+  `Resolver.`, a member without a name.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

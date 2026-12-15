@@ -1793,7 +1793,10 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
             // `get value(): T` / `set value(v: S)`: the property, as an accessor pair
             TsTypeElement::TsGetterSignature(g) => member(key(&g.key), "getter", one_line(&code(el)), false),
             TsTypeElement::TsSetterSignature(st) => member(key(&st.key), "setter", one_line(&code(el)), false),
-            other => member(String::new(), "index", one_line(&code(other)), false),
+            // a call signature (`{ (input: I): O; … }`): the type's overloads, under its own name - as a function's are
+            TsTypeElement::TsCallSignatureDecl(_) => member(String::new(), "overload", one_line(&code(el)), false),
+            TsTypeElement::TsConstructSignatureDecl(_) => member("constructor".into(), "constructor", one_line(&code(el)), false),
+            TsTypeElement::TsIndexSignature(_) => member("[index]".into(), "index", one_line(&code(el)), false),
         })
         .zip(body.iter())
         .map(|(mut m, el)| {
@@ -3357,6 +3360,31 @@ mod tests {
         a.items
     }
 
+    /// trpc: `createTRPCClient` gained a first overload, its old signature kept - re-exported as
+    /// `createTRPCProxyClient` too. Both names list the one overload added, nothing removed.
+    #[test]
+    fn an_overload_added_to_a_function_reads_the_same_under_its_alias() {
+        let alias = "export { create as createProxy };\n";
+        let old = api(&[("index.ts", &format!("export function create(opts: {{ links: string[] }}): string {{ return ''; }}\n{alias}"))]);
+        let new = api(&[("index.ts", &format!("export function create(opts: {{ router: number }}): string;\nexport function create(opts: {{ links: string[] }}): string;\nexport function create(opts: any): string {{ return ''; }}\n{alias}"))]);
+        let mut rows: Vec<(String, String)> = diff(&old, &new).into_iter().map(|c| (c.name, c.change)).collect();
+        rows.sort();
+        assert_eq!(rows, [("create".to_string(), "added".to_string()), ("createProxy".into(), "added".into())], "{rows:?}");
+    }
+
+    /// trpc: `type SubscriptionResolver<…> = { (input, opts): Unsubscribable; <TOpts>(input, opts?): … }` - its call
+    /// signatures are its overloads, listed under its name (not `SubscriptionResolver.`, kind `index`); construct and
+    /// index signatures by what they are
+    #[test]
+    fn call_construct_and_index_signatures_are_named() {
+        let old = api(&[("index.ts", "export type Resolver = { (input: string): number; <T>(input: string, opts?: T): string };\nexport interface Ctor { new (a: string): object; [key: string]: unknown }\n")]);
+        let new = api(&[("index.ts", "export type Resolver = { (input: string, ctx: object): number; <T>(input: string, opts?: T): string };\nexport interface Ctor { new (a: number): object; [key: number]: unknown }\n")]);
+        let mut rows: Vec<(String, String, String)> = diff(&old, &new).into_iter().map(|c| (c.name, c.kind, c.change)).collect();
+        rows.sort();
+        let row = |n: &str, k: &str| (n.to_string(), k.to_string(), "changed".to_string());
+        assert_eq!(rows, [row("Ctor.[index]", "index"), row("Ctor.constructor", "constructor"), row("Resolver", "overload")], "{rows:?}");
+    }
+
     #[test]
     fn a_member_removed_from_a_declaration_the_package_does_not_export_changes_the_export_naming_it() {
         let read = |stack: &str| {
@@ -4741,7 +4769,9 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                 if !summary_is_members && canon(&o.summary) != canon(&n.summary) {
                     out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(n.summary.clone())));
                 }
-                let key = |m: &ApiMember| format!("{}{}", if m.is_static { "static " } else { "" }, m.name);
+                // (a function's overloads are its own, whatever name they were read under - its local one, the
+                // name it's exported as: `export { create as createProxy }`)
+                let key = |m: &ApiMember| if m.kind == "overload" { String::new() } else { format!("{}{}", if m.is_static { "static " } else { "" }, m.name) };
                 let public = |ms: &[ApiMember]| ms.iter().filter(|m| !m.internal).cloned().collect::<Vec<_>>();
                 // a function without overloads is one signature: going to two overloads adds one
                 let overloads = |i: &ApiItem| if i.kind == "function" && i.members.is_empty() { vec![ApiMember { name: i.name.clone(), kind: "overload".into(), signature: one_line(&i.summary), is_static: false, internal: false, ..Default::default() }] } else { i.members.clone() };
