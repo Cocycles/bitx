@@ -189,11 +189,9 @@ fn top_vote(votes: &BTreeMap<String, usize>) -> Option<(&String, &usize)> {
 }
 
 /// `name@version(peer@x)(…)` → (`name`, `version`)
-/// A package fetch failure that means the registry has no such package or version (HTTP 404) - not a failure to
-/// reach it, nor a tarball that doesn't match its recorded integrity (whose fallback lookups may 404 too: that one
-/// stays an error, `--accept-registry-integrity` decides it).
-fn is_not_found_failure(f: &str) -> bool {
-    f.contains("HTTP 404") && !f.contains("integrity")
+/// The `name@version` a package fetch failure (`name@version: why`) is about.
+fn failure_id(f: &str) -> &str {
+    f.split(": ").next().unwrap_or(f)
 }
 
 /// Drops the given `name@version`s from the plan: their nodes and the edges to them (a root vote for one links
@@ -2879,6 +2877,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .collect()
     });
     let mut meta_failures = Vec::new();
+    // the failures (by `name@version`) that are the registry saying the package isn't there: left out, not an error
+    let not_there: std::sync::Mutex<HashSet<String>> = Default::default();
     for (key, r) in resolved {
         match r {
             Ok(i) => {
@@ -2888,7 +2888,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 cached_integrity.insert(format!("{}@{}", key.0, key.1), i.clone());
                 versions.insert(key, i);
             }
-            Err(e) => meta_failures.push(format!("{}@{}: {e:#}", key.0, key.1)),
+            Err(e) => {
+                if registry::not_found(&e) {
+                    not_there.lock().unwrap().insert(format!("{}@{}", key.0, key.1));
+                }
+                meta_failures.push(format!("{}@{}: {e:#}", key.0, key.1))
+            }
         }
     }
     // bit.lock is written once every package is fetched (below): an install that can't fetch changes nothing
@@ -2976,7 +2981,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                             replaced.lock().unwrap().push(((name.clone(), ver.clone()), i));
                         }
                     }
-                    Err(e) => failed.lock().unwrap().push((format!("{name}@{ver}"), format!("{name}@{ver}: {e:#}"))),
+                    Err(e) => {
+                        if registry::not_found(&e) {
+                            not_there.lock().unwrap().insert(format!("{name}@{ver}"));
+                        }
+                        failed.lock().unwrap().push((format!("{name}@{ver}"), format!("{name}@{ver}: {e:#}")))
+                    }
                 }
                 if tick {
                     crate::progress::tick();
@@ -3024,9 +3034,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // stops the install with nothing changed
         // (a workspace's install only: bitx's own installs in ~/.bitx - Bit's runtime, the default preview - must be
         // complete, and fail as they were)
-        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| is_not_found_failure(f)) {
-            let gone: HashSet<(String, String)> =
-                meta_failures.iter().chain(download_failed.iter()).filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+        let not_there = not_there.into_inner().unwrap();
+        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| not_there.contains(failure_id(f))) {
+            let gone: HashSet<(String, String)> = meta_failures.iter().chain(download_failed.iter()).filter_map(|f| parse_node_id(failure_id(f))).collect();
             prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
             report.unresolved.extend(meta_failures.drain(..).chain(download_failed));
             fetch_failed = false;
@@ -7229,10 +7239,8 @@ mod tests {
         versions.insert(("@acme/private".into(), "2.0.0".into()), "sha512-a".into());
         versions.insert(("left-pad".into(), "1.3.0".into()), "sha512-b".into());
         let failure = "@acme/private@2.0.0: https://registry.npmjs.org/@acme/private/-/private-2.0.0.tgz responded with HTTP 404 Not Found";
-        assert!(is_not_found_failure(failure));
-        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed"));
-        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed (expected sha512 …) (from http://mirror); npm: https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz responded with HTTP 404 Not Found"));
-        let gone: HashSet<(String, String)> = [failure].iter().filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+        assert_eq!(failure_id(failure), "@acme/private@2.0.0");
+        let gone: HashSet<(String, String)> = [failure].iter().filter_map(|f| parse_node_id(failure_id(f))).collect();
         prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
         assert!(!nodes.contains("@acme/private@2.0.0") && nodes.contains("left-pad@1.3.0"));
         assert_eq!(edges["app-lib@1.0.0"].iter().cloned().collect::<Vec<_>>(), vec!["left-pad@1.3.0".to_string()]);
