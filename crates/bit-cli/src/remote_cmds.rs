@@ -2328,7 +2328,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
     if explicit && !r.failed.is_empty() {
         let msg = r.error_message(opts.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
         if opts.ignore_build_errors {
-            println!(" {} {}", st.yellow("⚠"), st.dim("--ignore-build-errors: the versions are kept, the failed ones without their build artifacts"));
+            println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: the versions are kept, the failed ones without their build artifacts{}", dependencies_failed_note(&r.dependencies_failed))));
             return Ok(!r.built.is_empty());
         }
         let ids: Vec<String> = snapped.iter().map(|s| s.id.to_string()).collect();
@@ -2982,6 +2982,17 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     Ok(())
 }
 
+/// The dependencies outside the build whose compile failed the build pipeline, named apart from the versions it
+/// failed: `` (the build failed on remote-scope/comp2, a dependency outside it, whose compile failed)``; nothing for none.
+pub(crate) fn dependencies_failed_note(deps: &[(bit_core::models::ComponentId, String)]) -> String {
+    if deps.is_empty() {
+        return String::new();
+    }
+    let ids: Vec<String> = deps.iter().map(|(id, _)| id.to_string()).collect();
+    let one = ids.len() == 1;
+    format!(" (the build failed on {}, {} outside it, whose compile failed)", ids.join(", "), if one { "a dependency" } else { "dependencies" })
+}
+
 fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
     if let Some(p) = path {
         std::fs::write(p, serde_json::to_string(&serde_json::json!({ "exitCode": code }))?)?;
@@ -3298,9 +3309,9 @@ fn build_pipeline_in(ws: &Workspace, out: &Path, ids: &[bit_core::models::Compon
     let build_root = bit_core::build_pipeline::prepare_root(ws)?;
     let root = &build_root.dir;
     let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, root)?;
-    bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
+    let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
     let started = Instant::now();
-    let run = bit_core::build_pipeline::run(ws, &capsules, root, opts);
+    let run = bit_core::build_pipeline::run(ws, &capsules, &compile_only, root, opts);
     // what built, even when a task failed (its output is what there is to look at)
     bit_core::build_pipeline::mirror_capsules(&capsules, out)?;
     Ok(bit_core::local_build::BuildReport { tasks: run?.tasks, ms: started.elapsed().as_millis(), ..Default::default() })
