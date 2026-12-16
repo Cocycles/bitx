@@ -8,6 +8,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
+  that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
+  workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
+  legacy's per-component install does, whatever their peer range (`~0.0.27` or `>=0.0.27`). Before, every dependency
+  got the root's version and the component's preview failed on a file only the old version ships. Packages that only
+  reach the theme through another package get the component's version too. In the hoisted layout those packages are
+  copied into the component's folder, next to its version. The first install after upgrading lays node_modules out
+  again (bit.lock doesn't change), so a workspace installed by an earlier version gets the fix without a dependency
+  change.
+- A first `bitx install` resolves a component's own pinned version that the other components' version doesn't
+  satisfy. Before, only the next install resolved it, and updated bit.lock.
+- A package variant built for a component's own peer versions no longer names one peer twice
+  (`jest@29.7.0_@types+node@12.20.4_@mdx-js+react@1.6.22_@types+node@12.20.4`).
 - A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
   against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
   company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
