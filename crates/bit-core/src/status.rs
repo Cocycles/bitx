@@ -794,8 +794,12 @@ fn component_env_not_loaded(ctx: &WorkspaceContext, env: Option<&str>, dir: &std
 }
 
 /// NonLoadedEnv approximation: the component's current env isn't a workspace component, isn't core,
-/// and isn't installed in node_modules.
+/// and isn't installed in node_modules - in a workspace that loads envs only from there (any other loads a missing env
+/// from its capsule: no issue in legacy).
 fn env_not_loaded(ctx: &WorkspaceContext, env: &str, comp_dir: &std::path::Path) -> Option<String> {
+    if !crate::install::roots::envs_load_only_from_roots(&ctx.workspace_config_aspect("teambit.workspace/workspace"), &ctx.workspace_config_aspect("teambit.dependencies/dependency-resolver")) {
+        return None;
+    }
     let bare = env.split('@').next().unwrap_or(env);
     let cid = ctx.parse_id(bare).0;
     if ctx.components.contains_key(&cid) || crate::env_policy::is_core_env(bare) || crate::fs_version::is_core_aspect_id(bare) {
