@@ -2328,7 +2328,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
     if explicit && !r.failed.is_empty() {
         let msg = r.error_message(opts.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
         if opts.ignore_build_errors {
-            println!(" {} {}", st.yellow("⚠"), st.dim("--ignore-build-errors: the versions are kept, the failed ones without their build artifacts"));
+            println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: the versions are kept, the failed ones without their build artifacts{}", dependencies_failed_note(&r.dependencies_failed))));
             return Ok(!r.built.is_empty());
         }
         let ids: Vec<String> = snapped.iter().map(|s| s.id.to_string()).collect();
@@ -2980,6 +2980,17 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     }
     println!("{}", blocks.join("\n\n"));
     Ok(())
+}
+
+/// The dependencies outside the build whose compile failed the build pipeline, named apart from the versions it
+/// failed: `` (the build failed on remote-scope/comp2, a dependency outside it, whose compile failed)``; nothing for none.
+pub(crate) fn dependencies_failed_note(deps: &[(bit_core::models::ComponentId, String)]) -> String {
+    if deps.is_empty() {
+        return String::new();
+    }
+    let ids: Vec<String> = deps.iter().map(|(id, _)| id.to_string()).collect();
+    let one = ids.len() == 1;
+    format!(" (the build failed on {}, {} outside it, whose compile failed)", ids.join(", "), if one { "a dependency" } else { "dependencies" })
 }
 
 fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {

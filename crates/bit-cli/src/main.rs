@@ -261,10 +261,22 @@ const LOG_LEVELS: [&str; 8] = ["fatal", "error", "warn", "info", "debug", "trace
 /// `--log` takes the next argument only when it is a log level, as legacy's logger reads it (`--log`, `--log error`,
 /// `--log=error`): `bitx build --log <id>` builds `<id>` with the log on. (Legacy's argument parser, given no type for
 /// the flag, takes any next word as its value: `bit build --log <id>` loses the id and builds the default selection.)
-/// The flag becomes `--log=<level>`, so clap never takes a component for it.
+/// The flag becomes `--log=<level>`, so clap never takes a component for it - in the global position (before the
+/// command) and in bitx's own commands only. A command bitx passes on keeps its arguments as given: an external one
+/// (`bitx git merge --log`), a group's catch-all (`bitx aspect <other> --log x`, an aspect's own command) and one taking
+/// its arguments verbatim.
 fn log_flag(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if !args.iter().any(|a| a == "--log") {
+        return args;
+    }
+    let root = commands::command();
     let mut out = Vec::with_capacity(args.len());
-    let mut it = args.into_iter().peekable();
+    let mut it = args.into_iter();
+    out.extend(it.next());
+    // the command reached so far (None: one bitx passes on), and whether a positional ended the walk down its tree
+    let mut at = Some(&root);
+    let mut walking = true;
+    let mut it = it.peekable();
     while let Some(a) = it.next() {
         // (after `--`, everything is an argument)
         if a == "--" {
@@ -272,17 +284,33 @@ fn log_flag(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
             out.extend(it);
             break;
         }
-        if a != "--log" {
+        // (the global flag taking a value: its value isn't a command)
+        if a == "--token" {
             out.push(a);
+            out.extend(it.next());
             continue;
         }
-        match it.peek().and_then(|n| n.to_str()).filter(|n| LOG_LEVELS.contains(n)) {
-            Some(level) => {
-                out.push(format!("--log={level}").into());
-                it.next();
+        if a == "--log" && at.is_some() {
+            match it.peek().and_then(|n| n.to_str()).filter(|n| LOG_LEVELS.contains(n)) {
+                Some(level) => {
+                    out.push(format!("--log={level}").into());
+                    it.next();
+                }
+                None => out.push("--log=info".into()),
             }
-            None => out.push("--log=info".into()),
+            continue;
         }
+        if let (true, Some(cmd), Some(word)) = (walking, at, a.to_str().filter(|w| !w.starts_with('-'))) {
+            match cmd.find_subcommand(word) {
+                // (one taking its arguments verbatim: passed on as they are)
+                Some(sub) => at = Some(sub).filter(|s| !s.get_arguments().any(|x| x.is_trailing_var_arg_set())),
+                // a group's command bitx doesn't have (its catch-all) or one outside bitx: passed on
+                None if cmd.has_subcommands() => at = None,
+                // the command's own positional: its arguments follow
+                None => walking = false,
+            }
+        }
+        out.push(a);
     }
     out
 }
@@ -316,8 +344,14 @@ mod tests {
         line.split(' ').map(Into::into).collect()
     }
 
-    fn parsed(line: &str) -> String {
-        super::log_flag(args(line)).iter().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ")
+    /// `f` on a thread with a stack the size of a release build's needs: bitx's command tree (clap's builder for
+    /// hundreds of commands) overflows a test thread's default stack in a debug build.
+    fn with_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(f).unwrap().join().unwrap()
+    }
+
+    fn parsed(line: &'static str) -> String {
+        with_stack(move || super::log_flag(args(line)).iter().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>().join(" "))
     }
 
     /// `--log` takes a log level only, as legacy's logger reads it: a component after it stays the command's.
@@ -328,19 +362,33 @@ mod tests {
         assert_eq!(parsed("bit build --log error comp1"), "bit build --log=error comp1");
         assert_eq!(parsed("bit test --log=debug comp1"), "bit test --log=debug comp1");
         assert_eq!(parsed("bit snap --log --build"), "bit snap --log=info --build");
+        assert_eq!(parsed("bit --log build comp1"), "bit --log=info build comp1");
+        assert_eq!(parsed("bit --token t0k build --log comp1"), "bit --token t0k build --log=info comp1");
+        assert_eq!(parsed("bit lane list --log x"), "bit lane list --log=info x");
         assert_eq!(parsed("bit run app -- --log x"), "bit run app -- --log x");
+    }
+
+    /// A command bitx passes on keeps its arguments as given: an external one (`bitx git …`), a group's catch-all (an
+    /// aspect's own command) - their `--log` and the value after it are theirs.
+    #[test]
+    fn a_command_passed_on_keeps_its_log() {
+        for line in ["bit git merge --log", "bit git rev-parse --sq-quote --log 5 foo", "bit aspect my-command --log 5 foo", "bit env update --log x", "bit lane other-cmd --log x"] {
+            assert_eq!(parsed(line), line);
+        }
     }
 
     /// The commands taking ids parse them past `--log`: `bitx build --log <id>` builds `<id>` only.
     #[test]
     fn a_component_after_log_is_the_commands() {
-        use clap::FromArgMatches;
-        for line in ["bit build --log comp1", "bit test --log comp1", "bit snap --log comp1 -m msg"] {
-            let m = crate::commands::command().try_get_matches_from(super::default_subcommands(args(line))).unwrap_or_else(|e| panic!("{line}: {e}"));
-            let (_, sub) = m.subcommand().unwrap();
-            let ids: Vec<String> = sub.ids().filter_map(|id| sub.try_get_many::<String>(id.as_str()).ok().flatten().map(|v| v.cloned().collect::<Vec<_>>())).flatten().collect();
-            assert!(ids.contains(&"comp1".to_string()), "{line}: {ids:?}");
-            assert!(crate::commands::Cli::from_arg_matches(&m).is_ok(), "{line}");
-        }
+        with_stack(|| {
+            use clap::FromArgMatches;
+            for line in ["bit build --log comp1", "bit test --log comp1", "bit snap --log comp1 -m msg"] {
+                let m = crate::commands::command().try_get_matches_from(super::default_subcommands(args(line))).unwrap_or_else(|e| panic!("{line}: {e}"));
+                let (_, sub) = m.subcommand().unwrap();
+                let ids: Vec<String> = sub.ids().filter_map(|id| sub.try_get_many::<String>(id.as_str()).ok().flatten().map(|v| v.cloned().collect::<Vec<_>>())).flatten().collect();
+                assert!(ids.contains(&"comp1".to_string()), "{line}: {ids:?}");
+                assert!(crate::commands::Cli::from_arg_matches(&m).is_ok(), "{line}");
+            }
+        });
     }
 }

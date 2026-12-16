@@ -966,6 +966,20 @@ function setAsideCompileOnly(result, network, state, opts = {}) {
   return changed ? { ...result, componentsResults: kept } : result;
 }
 
+/**
+ * A build's compile task's results with the failed compile of a compile-only dependency of the same env and task
+ * (`ran.dependencyFailures`, taken once) on them, before the builder judges the task: the task fails as legacy's
+ * compiler task fails on a dependency capsule of its env - one "has failed" line, the tasks after it skipped. Nothing
+ * while the dependencies themselves compile.
+ */
+function withDependencyFailures(result, task, env) {
+  if (!result || ran.compilingDependencies || !ran.dependencyFailures.length) return result;
+  const mine = ran.dependencyFailures.filter((f) => f.env.id === env.id && f.task.aspectId === task.aspectId && f.task.name === task.name);
+  if (!mine.length) return result;
+  ran.dependencyFailures = ran.dependencyFailures.filter((f) => !mine.includes(f));
+  return { ...result, componentsResults: [...(result.componentsResults || []), ...mine.flatMap((f) => f.rows)] };
+}
+
 /** `BITX_DEBUG_DIAGNOSTICS`: a compile task's capsules, the diagnostics its compiler reported and where each went. */
 function debugCompileTask(stage, task, env, network, watch, result) {
   if (!DEBUG_DIAGNOSTICS) return;
@@ -1043,6 +1057,8 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   };
   // components whose compile failed, or that weren't compiled for it: by id, the dependency that failed
   const broken = new Map();
+  // the queue entries a wave executed already
+  const executed = new Set();
   // why a component reaching a failed one through a package isn't compiled
   const reachedFailed = new Map();
   // each component's diagnostics its own compile reported so far, by id: another env's compile type-checking its
@@ -1097,8 +1113,11 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           const raw = await execute.call(this, buildContext);
           const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
           debugCompileTask('compiled', task, entry.env, network, watch, raw);
-          return setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran);
+          return withDependencyFailures(setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran), task, entry.env);
         };
+        // (an env's compile in a later wave is the same task: the builder's progress counts it once - not `(5/4)`)
+        if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+        executed.add(entry);
         try {
           await executeTask.call(pipe, task, entry.env);
         } finally {
@@ -1407,7 +1426,8 @@ async function run(job) {
       const entry = run.find((e) => e.env.id === f.env.id && e.task.aspectId === f.task.aspectId && e.task.name === f.task.name);
       const task = entry ? entry.task : f.task;
       const id = `${task.aspectId}:${task.name}`;
-      process.stderr.write(`BITX_LOG ✖ [dependency] env: ${f.env.id}, task "${id}" has failed\n`);
+      // (legacy's `[dependency]` mark: an env with no component of the build)
+      process.stderr.write(`BITX_LOG ✖ ${entry ? '' : '[dependency] '}env: ${f.env.id}, task "${id}" has failed\n`);
       if (entry && done.has(entry)) {
         const r = done.get(entry);
         done.set(entry, { ...r, componentsResults: [...(r.componentsResults || []), ...f.rows], artifacts: undefined });
