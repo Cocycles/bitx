@@ -173,6 +173,39 @@ fn a_company_registry_still_installs_the_preview_and_templates_from_bit_cloud() 
     assert!(log.contains(&format!("the core templates: from {cloud_url} (bit.cloud's registry), not from ")), "{log}");
 }
 
+/// The default preview and the core templates through a company registry that has their packages: when bit.cloud's
+/// registry can't serve them (its stand-in here has none), each installs again from the company registry; with
+/// `BITX_RUNTIME_REGISTRY=company` bit.cloud's registry isn't tried at all.
+#[test]
+fn the_preview_and_templates_fall_back_to_the_company_registry_or_stay_on_it() {
+    for company_only in [false, true] {
+        let (h, _company) = standin_case();
+        let rt = h.root.join("home/.bitx/runtime");
+        let cloud = h.extra_npm_registry("bit-cloud", &[]);
+        let cloud_url = cloud.url.trim_end_matches('/').to_string();
+        let mut env = vec![("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+        if company_only {
+            env.push(("BITX_RUNTIME_REGISTRY", "company"));
+        }
+        let r = install_runtime(&h, &outside(&h), &env);
+        assert_eq!(r["installed"], true, "{r:#}");
+        let preview = rt.join("default-preview-1.0.10-2");
+        assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+        let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
+        assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
+        for project in [&preview, &generators] {
+            let rc = fs::read_to_string(project.join(".npmrc")).unwrap_or_default();
+            assert!(!rc.contains(&cloud_url), "{}: {rc}", project.display());
+        }
+        let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+        for what in ["the default preview", "the core templates"] {
+            let tried = log.contains(&format!("{what}: from {cloud_url} (bit.cloud's registry), not from "));
+            let fell_back = log.contains(&format!("{what}: from {cloud_url} failed, installing it from "));
+            assert_eq!((tried, fell_back), (!company_only, !company_only), "{what}, company only: {company_only}\n{log}");
+        }
+    }
+}
+
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
 /// reported as updated, and current after (`BITX_RUNTIME_LOCK` names the stand-in release lockfile).
 #[test]
