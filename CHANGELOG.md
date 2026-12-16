@@ -47,6 +47,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
   way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
   link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
   with `bitx install` as the fix.
+- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
+  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
+  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files
+  couldn't run: no tests ran"). They used to be written as suites of 0 tests with no errors, so a CI reading the
+  JUnit file saw no failure. `bitx sign` and a native build show the tester's last 30 lines of output with those
+  errors.
+- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
+  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
+  as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried once the metadata
+  answered 404. A 400 from another registry, or for a package whose metadata bit.cloud serves, is retried and still
+  fails the install. A package pinned to a host that can't be reached is never replaced by or left out for the
+  registry's answer, and integrity checks are unchanged.
+- `bitx install` decides "not found" from the answer of the request that counts: a package pinned to a host that
+  answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
+  the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
+  install with that failure instead of being left out.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
