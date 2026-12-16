@@ -54,7 +54,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   before the plan reads the packages, and the install's own download each fetched a package again when an earlier
   step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A
   failure the registry answered, or a package already fetched, is now reused by the rest of the install. A download
-  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass.
+  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass, and a
+  404 whose metadata didn't answer is asked again by the next step. A server error (5xx, 429) after a fetch's own
+  retries now fails the install rather than being tried again by a later step.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

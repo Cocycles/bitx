@@ -596,6 +596,9 @@ impl FetchedTarballs {
     fn replay(&self, key: &str, store: &Store, accept_published: bool) -> Option<Result<(usize, Option<String>)>> {
         let f = self.0.lock().unwrap().get(key).cloned()?;
         match f.result {
+            // (a success that accepted the registry's integrity isn't one for a fetch that doesn't: that fetch fails
+            // as it would have, and `--accept-registry-integrity` decides it)
+            Ok((_, Some(_))) if !accept_published && f.accept_published => None,
             Ok((n, published)) => {
                 let stored = published.clone().unwrap_or_else(|| key.rsplit(' ').next().unwrap_or_default().to_string());
                 store.has(&stored).then_some(Ok((n, published)))
@@ -614,7 +617,7 @@ impl FetchedTarballs {
             Ok(v) => Ok(v.clone()),
             Err(e) => {
                 let msg = format!("{e:#}");
-                if connection_level(&msg) {
+                if connection_level(&msg) || e.chain().any(|c| c.is::<Unsettled>()) {
                     return;
                 }
                 Err((msg, e.chain().find_map(|c| c.downcast_ref::<Decided>()).map(|d| d.not_found)))
@@ -744,6 +747,19 @@ impl std::fmt::Display for Decided {
 }
 
 impl std::error::Error for Decided {}
+
+/// A fetch's failure that isn't settled for the install: the tarball's 404 when its metadata didn't answer. Reported
+/// as it is (the same text), but not kept for the install's later steps ([`FetchedTarballs`]).
+#[derive(Debug)]
+struct Unsettled(String);
+
+impl std::fmt::Display for Unsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsettled {}
 
 /// Whether a package's fetch failed with the registry saying it isn't there: what a [`Decided`] failure says, else the
 /// request's HTTP status 404 - not a mismatched integrity (whose fallback lookups may answer 404 too: that one stays an
@@ -1093,6 +1109,9 @@ impl Downloader {
                 Err(m) if private_on_bit_registry(&url, &format!("{e:#}"), &format!("{m:#}")) => {
                     Err(Decided::not_found(format!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)")))
                 }
+                // (the metadata didn't answer: the tarball's 404 leaves the package out of this step only - a later
+                // step asks again, and may find the tarball the metadata names)
+                Err(m) if !not_found(&m) => Err(anyhow::Error::new(Unsettled(format!("{e:#}")))),
                 _ => Err(e),
             },
             r => r,
@@ -1681,6 +1700,18 @@ mod retry_tests {
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::write(entry.join(".complete"), "").unwrap();
         assert_eq!(fetched.replay(&key("ok"), &store, false).unwrap().unwrap(), (10, None));
+        // a success that accepted the registry's integrity: replayed for a fetch that accepts it too, not for one that
+        // doesn't (that one fails, unless `--accept-registry-integrity`)
+        let published = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode([9u8; 64]));
+        let entry = store.path_for(&published).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".complete"), "").unwrap();
+        fetched.record(key("acc"), true, &Ok((10, Some(published.clone()))));
+        assert!(fetched.replay(&key("acc"), &store, true).is_some());
+        assert!(fetched.replay(&key("acc"), &store, false).is_none());
+        // a 404 whose metadata didn't answer: not kept, a later step asks again
+        fetched.record(key("u"), false, &Err(anyhow::Error::new(Unsettled(missing.into()))));
+        assert!(fetched.replay(&key("u"), &store, false).is_none());
         // shared by the install's passes: each `Registries` loaded under the guard gets the same record
         {
             let _install = install_fetches();
