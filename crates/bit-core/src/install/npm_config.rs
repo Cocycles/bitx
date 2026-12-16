@@ -137,6 +137,11 @@ impl Credential {
     }
 }
 
+/// The key bitx's own routing `.npmrc` sets (ui/runtime.rs `route_to_bit_cloud`: a runtime project installed from
+/// bit.cloud's registry over a company registry). npm and pnpm ignore it; here it keeps a user's unscoped credentials
+/// off bit.cloud's registry ([`NpmConfig::rescope_unscoped_credentials`]).
+pub const BIT_CLOUD_ROUTE_KEY: &str = "bitx-bit-cloud-route";
+
 const AUTH_KEYS: [&str; 4] = ["_authToken", "_auth", "username", "_password"];
 
 impl NpmConfig {
@@ -302,11 +307,14 @@ impl NpmConfig {
     }
 
     /// Unscoped credentials (`_authToken=…`, `_auth=…`, `username`/`_password`) belong to a registry: the one the same
-    /// source sets, else the default registry in effect (pnpm pins them so; npm 9+ refuses them) - unless that is
-    /// bit.cloud's registry, set by another source (the `.npmrc` bitx writes to install its own runtime projects from
-    /// it, over a company registry): bit.cloud's gets only credentials set for its host, and those stay unpinned.
+    /// source sets, else the default registry in effect (pnpm pins them so; npm 9+ refuses them) - unless that default
+    /// is bit.cloud's registry set by bitx's own routing `.npmrc` ([`BIT_CLOUD_ROUTE_KEY`]: Bit's runtime, the default
+    /// preview and the core templates installed from bit.cloud's registry over a company registry). Those were set
+    /// for the company registry, not for bit.cloud's: they stay unpinned, sent nowhere (and go to the company registry
+    /// when the install falls back to it, without the routing file).
     fn rescope_unscoped_credentials(&mut self) {
         let default = self.registry().map(|(r, _)| r).unwrap_or_else(super::registry::npm_registry);
+        let routed = self.layers.iter().find(|l| l.get("registry").is_some_and(is_url)).is_some_and(|l| l.get(BIT_CLOUD_ROUTE_KEY).is_some()) && super::registry::is_bit_cloud_registry(&default);
         for l in &mut self.layers {
             let unscoped: Vec<&str> = AUTH_KEYS.iter().copied().filter(|k| l.values.contains_key(*k)).collect();
             if unscoped.is_empty() {
@@ -314,7 +322,7 @@ impl NpmConfig {
             }
             let registry = match l.get("registry").filter(|r| is_url(r)) {
                 Some(r) => r.trim_end_matches('/').to_string(),
-                None if super::registry::is_bit_cloud_registry(&default) => continue,
+                None if routed => continue,
                 None => default.clone(),
             };
             let Some(nerf) = nerf_dart(&format!("{registry}/")) else { continue };
@@ -807,30 +815,31 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A company registry set in the global config, bit.cloud's set over it in the project's `.npmrc` (as bitx routes
-    /// its runtime projects): the user's unscoped token, beside no registry, is the company's - never bit.cloud's
+    /// A company registry set in the global config, bit.cloud's set over it by bitx's routing `.npmrc` in the
+    /// project: the user's unscoped token, beside no registry, is the company's - never bit.cloud's. bit.cloud's set
+    /// by the user's own files: the token goes there, as pnpm pins it.
     #[test]
-    fn unscoped_credentials_never_go_to_bit_clouds_registry_set_elsewhere() {
+    fn unscoped_credentials_never_go_to_bit_cloud_through_bitxs_route() {
         let root = scratch();
         let ws = root.join("ws");
         let bit = super::super::registry::BIT_REGISTRY;
         let art = "https://art.example.com/api/npm/npm";
         write(&root.join("global/npmrc"), &format!("registry={art}/\n"));
         write(&root.join("home/.npmrc"), "_authToken=company-secret\n");
-        write(&ws.join(".npmrc"), &format!("registry={bit}/\n"));
+        write(&ws.join(".npmrc"), &format!("{BIT_CLOUD_ROUTE_KEY}=true\nregistry={bit}/\n"));
         let env = [("NPM_CONFIG_GLOBALCONFIG", root.join("global/npmrc").display().to_string())];
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
         assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), None);
         assert_eq!(c.credential_for(&format!("{art}/x"), Some(art)), None);
-        // without the project's route: the company registry's, as before
+        // the user's own project .npmrc naming bit.cloud's registry: the token is pinned there, as before
+        write(&ws.join(".npmrc"), &format!("registry={bit}/\n"));
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), Some(Credential::Bearer("company-secret".into())));
+        // without a project .npmrc (the fallback): the company registry's
         std::fs::remove_file(ws.join(".npmrc")).unwrap();
         let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
         assert_eq!(c.credential_for(&format!("{art}/x"), Some(art)), Some(Credential::Bearer("company-secret".into())));
-        // beside bit.cloud's registry in its own file: set for it
-        write(&root.join("home/.npmrc"), &format!("registry={bit}/\n_authToken=bit-token\n"));
-        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
-        assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), Some(Credential::Bearer("bit-token".into())));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

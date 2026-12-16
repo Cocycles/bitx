@@ -425,7 +425,8 @@ fn runtime_from_bit_cloud() -> bool {
 /// `registry` setting may name a company registry.
 fn route_to_bit_cloud(dir: &Path) -> Result<bool> {
     let bit = crate::install::registry::bit_registry();
-    let mut rc = format!("registry={bit}/\n");
+    // (marked as bitx's route: a user's unscoped credentials, set for the company registry, aren't sent to it)
+    let mut rc = format!("{}=true\nregistry={bit}/\n", crate::install::npm_config::BIT_CLOUD_ROUTE_KEY);
     for scope in crate::install::registry::BIT_CLOUD_SCOPES {
         rc.push_str(&format!("{scope}:registry={bit}/\n"));
     }

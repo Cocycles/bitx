@@ -270,6 +270,27 @@ fn an_unscoped_token_never_goes_to_bit_cloud() {
     }
 }
 
+/// A workspace whose own `.npmrc` names bit.cloud's registry (its stand-in) as the default, an unscoped `_authToken` in
+/// the user's `.npmrc`: the user's files set bit.cloud's registry, so a workspace install sends the token there, as
+/// pnpm pins it - only bitx's own routing `.npmrc` keeps it off bit.cloud's.
+#[test]
+fn an_unscoped_token_goes_to_bit_cloud_when_the_users_files_name_it() {
+    let h = Helper::new();
+    let secret = "unscoped-user-token";
+    let (cloud_url, seen) = recording_empty_registry();
+    fs::write(h.ws.join(".npmrc"), format!("registry={cloud_url}/\n")).unwrap();
+    fs::write(h.root.join("home/.npmrc"), format!("_authToken={secret}\n")).unwrap();
+    h.write("comp1/index.ts", "import isOdd from 'is-odd';\nexport const comp1 = isOdd(1);\n");
+    h.bit("add comp1");
+    h.bit("env set comp1 teambit.harmony/empty-env");
+    let env = [("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    // (the stand-in has nothing: the install fails - what it sent is the point)
+    let r = h.run_with("install", &env);
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "bit.cloud's stand-in was never asked\n{}", r.out);
+    assert!(seen.iter().any(|a| a == &format!("Bearer {secret}")), "the token configured for bit.cloud's registry wasn't sent: {seen:?}\n{}", r.out);
+}
+
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
 /// reported as updated, and current after (`BITX_RUNTIME_LOCK` names the stand-in release lockfile).
 #[test]
