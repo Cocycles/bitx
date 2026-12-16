@@ -8,6 +8,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
+  that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
+  workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
+  legacy's per-component install does, whatever their peer range (`~0.0.27` or `>=0.0.27`). Before, every dependency
+  got the root's version and the component's preview failed on a file only the old version ships. Packages that only
+  reach the theme through another package get the component's version too. In the hoisted layout those packages are
+  copied into the component's folder, next to its version. The first install after upgrading lays node_modules out
+  again (bit.lock doesn't change), so a workspace installed by an earlier version gets the fix without a dependency
+  change.
+- A first `bitx install` resolves a component's own pinned version that the other components' version doesn't
+  satisfy. Before, only the next install resolved it, and updated bit.lock.
+- A package variant built for a component's own peer versions no longer names one peer twice
+  (`jest@29.7.0_@types+node@12.20.4_@mdx-js+react@1.6.22_@types+node@12.20.4`).
 - A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
   against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
   company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
@@ -57,6 +70,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass, and a
   404 whose metadata didn't answer is asked again by the next step. A server error (5xx, 429) after a fetch's own
   retries now fails the install rather than being tried again by a later step.
+- `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
+  dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
+  component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
+  failed task, never a component of a compile task it runs. A failed component reached through one that passed (its
+  declarations import it) is read from its source too.
+- A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
+  fails when its compile reports another env's component's error, as in legacy, even if that component's own
+  compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
+  its error is left out only on a dependent of its own env.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

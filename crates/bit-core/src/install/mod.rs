@@ -510,8 +510,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
-        // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp28\n");
+        // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
+        // own component dependency versions and the variants peering on them)
+        let mut h = String::from("fp29\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -1935,10 +1936,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the peer versions they pin that the workspace version doesn't satisfy: those stay (in that component's
     // node_modules), as pnpm installs a component importer's own dependency - packages' peers still converge. (An env's
     // @types/node 12.20.4 is the component's, though jest-tester's peer @types/node is 22.10.5 workspace-wide.)
+    // (its runtime and dev component dependencies outside the workspace are its pins too: an old theme at 0.0.29
+    // while the workspace has 2.x - pnpm links it in the component's importer)
     let explicit_pins: HashMap<(ComponentId, String), String> = status_report
         .components
         .iter()
-        .flat_map(|st| st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer" && !p.version.is_empty()).map(move |p| ((st.id.clone(), p.name.clone()), p.version.clone())))
+        .flat_map(|st| {
+            let comp_pins = own_component_pins(st, &ws_packages, &root_deps).map(move |(n, v)| ((st.id.clone(), n), v));
+            comp_pins.chain(st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer" && !p.version.is_empty()).map(move |p| ((st.id.clone(), p.name.clone()), p.version.clone())))
+        })
         .collect();
     let mut pinned_exceptions: HashMap<(ComponentId, String), String> = HashMap::new();
     for (cid, g) in &graphs {
@@ -2574,7 +2580,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // Without them, next 14 renders with its own React 18 and resolves React 19 inside: two Reacts in one build
     let mut own_ctx: HashMap<(String, String), String> = HashMap::new();
     let mut own_ctx_links: Vec<(ComponentId, String, String)> = Vec::new();
-    if !pnpm_mode && !hoisted::enabled(ws.config()?.as_ref()) {
+    // (hoisted: no virtual store to lay variants out in - the packages that peer on the component's version are copied
+    // into its folder instead, where Node finds its version from them; pnpm mode: pnpm resolves its importers' peers)
+    let hoisted_layout = hoisted::enabled(ws.config()?.as_ref());
+    if !pnpm_mode {
         let policy_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
         let peer_names: HashSet<&String> = recorded_peers.values().flatten().collect();
         let version_of = |id: &str| parse_node_id(peers::split_node_id(id).0).map(|(_, v)| v);
@@ -2598,10 +2607,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 .filter(|p| !p.version.is_empty() && p.lifecycle != "peer" && !ws_packages.contains_key(&p.name) && !bit_owns_root(&p.name, policy_harmony))
                 .filter_map(|p| range::Range::parse(&p.version).map(|r| (p.name.clone(), r)))
                 .collect();
+            // ...and its runtime and dev component dependencies outside the workspace, at their exact versions (an old
+            // theme at 0.0.29 beside the root's 2.x: the inputs peering on it get the component's)
+            let comp_pins: Vec<(String, range::Range)> = own_component_pins(st, &ws_packages, &root_deps)
+                .filter(|(n, _)| !bit_owns_root(n, policy_harmony) && !st.issues.ordered.packages.iter().any(|p| p.name == *n && p.lifecycle != "peer"))
+                .filter_map(|(n, v)| range::Range::parse(&v).map(|r| (n, r)))
+                .collect();
             let satisfies = |r: &range::Range, id: &str| version_of(id).and_then(|v| crate::semver::Semver::parse(&v)).is_some_and(|v| r.satisfies(&v));
             // its own peer versions: a peer it declares whose root version its range rejects - the newest it allows
             let mut own: BTreeMap<String, String> = BTreeMap::new();
-            for (name, r) in &declared {
+            for (name, r) in declared.iter().chain(&comp_pins) {
                 if !peer_names.contains(name) || root_node(name).is_none_or(|id| satisfies(r, &id)) {
                     continue;
                 }
@@ -2646,8 +2661,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 }
                 let mut id = peers::canonical_id(n, own_versions);
                 if id == n {
-                    // (only a dependency changed: the component's versions named, as pnpm names a transitive peer)
-                    id = format!("{n}{}", own_versions.iter().map(|(q, v)| format!("({q}@{v})")).collect::<String>());
+                    // (only a dependency changed: the component's versions it reaches named, as pnpm names a transitive
+                    // peer - its own peers and those its changed dependencies carry, not every version the component has)
+                    let reached: BTreeMap<String, String> = own_versions
+                        .iter()
+                        .filter(|(q, v)| {
+                            peers_of.is_some_and(|p| p.contains(*q)) || out.iter().filter(|t| !deps.contains(*t)).any(|t| peers::split_node_id(t).0 == format!("{q}@{v}") || t.contains(&format!("({q}@{v}")))
+                        })
+                        .map(|(q, v)| (q.clone(), v.clone()))
+                        .collect();
+                    id = with_peer_groups(n, if reached.is_empty() { own_versions } else { &reached });
                 }
                 if !nodes.contains(&id) {
                     new_nodes.entry(id.clone()).or_insert(out);
@@ -2655,12 +2678,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 memo.insert(n.to_string(), id.clone());
                 id
             }
+            // what's walked in its context: its packages, and the component dependencies that are its own versions or
+            // peer on one (legacy links those in its folder; one only reaching a peer further down stays the root's)
+            let walked: Vec<&(String, range::Range)> = declared
+                .iter()
+                .chain(comp_pins.iter().filter(|(name, r)| {
+                    own.contains_key(name)
+                        || by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)).any(|(_, n)| recorded_peers.get(peers::split_node_id(n).0).is_some_and(|p| p.iter().any(|q| own.contains_key(q))))
+                }))
+                .collect();
             let mut memo: HashMap<String, String> = HashMap::new();
-            for (name, r) in &declared {
+            let mut ctx_new_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (name, r) in walked {
                 let root = root_node(name);
                 for (_, n) in by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)) {
-                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut new_nodes);
-                    if v != *n {
+                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut ctx_new_nodes);
+                    if v != *n && !hoisted_layout {
                         own_ctx.insert((c.root_dir.to_string(), node_dir(n)), v.clone());
                         // the root's version, linked from the root: its variant goes in the component's folder
                         if root.as_deref() == Some(n.as_str()) {
@@ -2668,6 +2701,25 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         }
                     }
                 }
+            }
+            if hoisted_layout {
+                // each package whose context changed, copied into the component's folder as it is (one version per name:
+                // two in its tree can't both be there, so neither is)
+                let mut by_pkg: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                for (orig, now) in &memo {
+                    if orig != now {
+                        if let Some((name, _)) = parse_node_id(peers::split_node_id(orig).0).filter(|(n, _)| !own.contains_key(n)) {
+                            by_pkg.entry(name).or_default().entry(peers::split_node_id(orig).0.to_string()).or_insert_with(|| orig.clone());
+                        }
+                    }
+                }
+                for (name, versions) in by_pkg.into_iter().filter(|(_, v)| v.len() == 1) {
+                    if let Some((_, node)) = versions.into_iter().next() {
+                        own_ctx_links.push((c.id.clone(), name, node));
+                    }
+                }
+            } else {
+                new_nodes.extend(ctx_new_nodes);
             }
         }
         for (id, deps) in new_nodes {
@@ -2680,7 +2732,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins): node_modules is laid out again
-        let mut h = String::from("layout 14\n");
+        let mut h = String::from("layout 15\n");
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
             h.push_str(n);
@@ -6096,6 +6148,36 @@ fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> 
         .collect()
 }
 
+/// `id` with `peers` (name → version) appended to its peer groups, each name once: a group it already has for one of
+/// those names gives way (`jest@29.7.0(@types/node@12.20.4)` with @mdx-js/react and @types/node →
+/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names).
+fn with_peer_groups(id: &str, peers: &BTreeMap<String, String>) -> String {
+    let (base, groups) = peers::split_node_id(id);
+    let kept = groups.into_iter().filter(|g| parse_node_id(peers::split_node_id(g).0).is_none_or(|(n, _)| !peers.contains_key(&n))).map(String::from);
+    let mut out = base.to_string();
+    for g in kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))) {
+        out.push_str(&format!("({g})"));
+    }
+    out
+}
+
+/// A component's own dependencies on components outside the workspace (runtime and dev - a peer is the workspace's):
+/// (package name, the version as a package: a snap's is `0.0.0-<hash>`). As pinned as a package it declares at an exact
+/// version - the workspace policy's version aside, unless the component's config sets one.
+fn own_component_pins<'a>(
+    st: &'a crate::status::ComponentStatus,
+    ws_packages: &'a HashMap<String, &WsComponent>,
+    root_deps: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    st.issues
+        .ordered
+        .components
+        .iter()
+        .filter(|d| d.peer_range.is_none() && !d.version.is_empty() && !ws_packages.contains_key(&d.package_name))
+        .filter(|d| !root_deps.contains_key(&d.package_name) || st.issues.ordered.policy.iter().any(|p| p.name == d.package_name && p.source == "config"))
+        .map(|d| (d.package_name.clone(), if crate::hash::is_hash(&d.version) { format!("0.0.0-{}", d.version) } else { d.version.clone() }))
+}
+
 /// Each component's own declared package ranges (component, name, range as declared, parsed), for what the workspace policy doesn't
 /// decide (its range, unless the component's config pins one) - peers, workspace components and specs that aren't
 /// semver ranges (tags, urls, aliases) left out.
@@ -6108,12 +6190,23 @@ fn own_ranges(
     let ids: HashSet<&ComponentId> = comps.iter().map(|c| &c.id).collect();
     let mut out = Vec::new();
     for st in report.components.iter().filter(|st| ids.contains(&st.id)) {
+        let mut seen: HashSet<&str> = HashSet::new();
         for p in &st.issues.ordered.packages {
             if p.version.is_empty() || p.lifecycle == "peer" || ws_packages.contains_key(&p.name) || (root_deps.contains_key(&p.name) && p.source != "config") {
                 continue;
             }
             if let Some(r) = range::Range::parse(&p.version) {
+                seen.insert(p.name.as_str());
                 out.push((st.id.clone(), p.name.clone(), p.version.clone(), r));
+            }
+        }
+        // (its component dependencies outside the workspace: exact versions, as its packages' pins)
+        for (name, version) in own_component_pins(st, ws_packages, root_deps) {
+            if seen.contains(name.as_str()) {
+                continue;
+            }
+            if let Some(r) = range::Range::parse(&version) {
+                out.push((st.id.clone(), name, version, r));
             }
         }
     }
@@ -6265,6 +6358,20 @@ fn wanted_packages(
     // (a component depending on it decides its version; an env's peer or the policy overrides it after)
     for (name, range) in unprovided_peers {
         wanted.entry(name).or_insert(range);
+    }
+    // a first install (no root version yet): a component's own range the root's wanted one may not give it (its pin
+    // 0.0.29, the other components' 2.0.0) is resolved too, for its node_modules - else only the next install has it.
+    // (Not one the workspace policy declares: the policy's range is the root's, and a config pin beside it is resolved
+    // with it, in install_settled)
+    for (_, name, raw, r) in own_ranges(report, comps, ws_packages, root_deps) {
+        if root_votes.contains_key(&name) || root_deps.contains_key(&name) {
+            continue;
+        }
+        let Some(w) = wanted.get(&name) else { continue };
+        if *w == raw || crate::semver::Semver::parse(w).is_some_and(|v| r.satisfies(&v)) {
+            continue;
+        }
+        extras.insert((name, raw));
     }
     let own_extras: HashSet<(String, String)> = extras.iter().cloned().collect();
     let mut out: Vec<(String, String)> = wanted.into_iter().collect();
@@ -7283,6 +7390,16 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn with_peer_groups_names_each_peer_once() {
+        let own: BTreeMap<String, String> = [("@mdx-js/react", "1.6.22"), ("@types/node", "12.20.4")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        assert_eq!(super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (another version of one of them gives way too; other groups keep their place)
+        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(zod@3.0.0)(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        assert_eq!(super::with_peer_groups("jest@29.7.0", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        assert_eq!(node_dir(&super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own)), "jest@29.7.0_@mdx-js+react@1.6.22_@types+node@12.20.4");
+    }
+
     /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
     #[test]
     fn a_pending_components_env_packages_stay_and_the_rest_is_as_planned() {
