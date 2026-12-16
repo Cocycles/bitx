@@ -748,7 +748,7 @@ impl std::fmt::Display for Decided {
 
 impl std::error::Error for Decided {}
 
-/// A fetch's failure that isn't settled for the install: the tarball's 404 when its metadata didn't answer. Reported
+/// A fetch's failure that isn't settled for the install: the tarball's failure when its metadata didn't answer. Reported
 /// as it is (the same text), but not kept for the install's later steps ([`FetchedTarballs`]).
 #[derive(Debug)]
 struct Unsettled(String);
@@ -1109,8 +1109,8 @@ impl Downloader {
                 Err(m) if private_on_bit_registry(&url, &format!("{e:#}"), &format!("{m:#}")) => {
                     Err(Decided::not_found(format!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)")))
                 }
-                // (the metadata didn't answer: the tarball's 404 leaves the package out of this step only - a later
-                // step asks again, and may find the tarball the metadata names)
+                // (the metadata didn't answer: the tarball's failure - a 404 leaves the package out - holds for this
+                // step only; a later step asks again, and may find the tarball the metadata names)
                 Err(m) if !not_found(&m) => Err(anyhow::Error::new(Unsettled(format!("{e:#}")))),
                 _ => Err(e),
             },
