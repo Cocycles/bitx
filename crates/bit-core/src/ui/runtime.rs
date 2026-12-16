@@ -343,7 +343,35 @@ fn announce_line(title: &str) {
 /// Bit `ver`'s runtime installed into the project `dir` (a bitx project asking for `@teambit/bit` itself: its core
 /// aspects land at its root) from Bit's release lockfile when it can be ([`release_lock`]) - then recorded in it
 /// ([`RELEASE_LOCK_MARKER`]). The install's phases go to the live line under `title`.
+///
+/// When npm's configuration names a company registry, the runtime still comes from bit.cloud's registry - an `.npmrc`
+/// of the project's own routes it there ([`route_to_bit_cloud`]; the user's proxy, TLS and credentials still apply),
+/// so the release lockfile holds and nothing is resolved on the day (a company registry's stale copy of a package's
+/// metadata, a version it lacks, can't stop it). When that install fails (bit.cloud's registry blocked, a proxy that
+/// refuses it), it's made again from scratch from the company registry, as before. `BITX_RUNTIME_REGISTRY=company`
+/// keeps it on the company registry ([`runtime_from_bit_cloud`]).
 fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
+    let company = crate::install::registry::not_bit_cloud(dir).filter(|_| runtime_from_bit_cloud());
+    if let Some(company) = company {
+        if route_to_bit_cloud(dir)? {
+            let bit = crate::install::registry::bit_registry();
+            crate::progress::log(&format!("Bit's runtime: from {bit} (Bit's release lockfile), not from {company} (BITX_RUNTIME_REGISTRY=company keeps it there)"));
+            match install_bit_runtime_from(dir, ver, title) {
+                Ok(()) => return Ok(()),
+                // (one stopped at its limit isn't made again: it would wait as long again)
+                Err(e) if e.downcast_ref::<StepStopped>().is_some() => return Err(e),
+                Err(e) => {
+                    crate::progress::log(&format!("Bit's runtime: from {bit} failed, installing it from {company} instead: {e:#}"));
+                    start_over(dir)?;
+                }
+            }
+        }
+    }
+    install_bit_runtime_from(dir, ver, title)
+}
+
+/// [`install_bit_runtime`] from the registry npm's configuration (with the project's `.npmrc`) names.
+fn install_bit_runtime_from(dir: &Path, ver: &str, title: &str) -> Result<()> {
     let on_line = |line: &str| {
         // the install's phases ("· install: fetching packages"), on the live line
         if let Some(p) = line.trim().strip_prefix("· install: ") {
@@ -372,6 +400,43 @@ fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
         std::fs::write(dir.join(RELEASE_LOCK_MARKER), id)?;
     }
     Ok(())
+}
+
+/// Whether Bit's runtime comes from bit.cloud's registry when npm's configuration names a company registry: yes,
+/// unless `BITX_RUNTIME_REGISTRY=company` (a company that allows packages from its own registry only) or
+/// `BITX_BIT_CLOUD=off` (no bit.cloud - but a loopback stand-in for its registry, `BITX_BIT_REGISTRY_URL`, as anywhere).
+fn runtime_from_bit_cloud() -> bool {
+    crate::remote::cloud_url_allowed(&crate::install::registry::bit_registry()) && !std::env::var("BITX_RUNTIME_REGISTRY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("company"))
+}
+
+/// An `.npmrc` in the runtime project `dir` routing its packages - Bit's scopes and the rest - to bit.cloud's registry
+/// (which proxies npm's): npm's precedence puts it over the user's and the global one, so their registries give way and
+/// everything else they set (proxies, TLS, credentials) stays. False, with no file left, when it doesn't take: a
+/// registry the environment sets (`npm_config_registry`…) is over any `.npmrc` - an explicit choice, kept - and Bit's
+/// `registry` setting may name a company registry.
+fn route_to_bit_cloud(dir: &Path) -> Result<bool> {
+    let bit = crate::install::registry::bit_registry();
+    let mut rc = format!("registry={bit}/\n");
+    for scope in crate::install::registry::BIT_CLOUD_SCOPES {
+        rc.push_str(&format!("{scope}:registry={bit}/\n"));
+    }
+    let path = dir.join(".npmrc");
+    std::fs::write(&path, rc).with_context(|| format!("writing {}", path.display()))?;
+    if crate::install::registry::not_bit_cloud(dir).is_some() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The runtime project `dir` emptied for another install: what the failed one left moved aside and removed (as
+/// [`ensure_project`] does before each attempt), only [`INSTALLING_MARKER`] in it.
+fn start_over(dir: &Path) -> Result<()> {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let aside = dir.with_file_name(format!("{name}.old-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::rename(dir, &aside).with_context(|| format!("moving {} aside", dir.display()))?;
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(INSTALLING_MARKER), "")).with_context(|| format!("creating {}", dir.display()))
 }
 
 /// The lockfile of Bit's release bundle (`pnpm-lock.yaml` of the release legacy runs), gzipped, for the version it was
@@ -452,7 +517,8 @@ pub fn for_workspace(nm: &Path) -> Result<RuntimeStep> {
     if outdated() {
         let step = update_in_place()?;
         // (the workspace's links to the packages the update replaced point where they were: linked again - another
-        // workspace's are, by its next install or link)
+        // workspace's are, by its next install or link, or when it next loads Bit or its envs:
+        // [`crate::install::heal_runtime_links`])
         if matches!(step, RuntimeStep::Updated) {
             if let Some(rt) = own_bit_core() {
                 crate::install::link_missing_core_aspects(nm, &rt)?;

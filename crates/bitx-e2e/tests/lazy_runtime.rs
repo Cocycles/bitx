@@ -581,14 +581,15 @@ fn no_update_with_bit_cloud_off() {
     assert_eq!(runtime_snapshot(&project), before);
 }
 
-/// Through a company registry (npm's configuration names one that isn't bit.cloud's) Bit's release lockfile -
-/// bit.cloud's tarballs, other integrities than such a registry's copies - doesn't hold: an outdated runtime isn't
-/// updated from it (an update that failed on every install), and a first install resolves from that registry. A
-/// package of Bit's the registry lacks stops the runtime's install with one line - what's missing, and what the
-/// registry has to proxy - never the nested install's own output; the workspace's install still succeeds.
+/// Through a company registry (npm's configuration names one that isn't bit.cloud's) with the runtime kept on it
+/// (`BITX_RUNTIME_REGISTRY=company`), Bit's release lockfile - bit.cloud's tarballs, other integrities than such a
+/// registry's copies - doesn't hold: an outdated runtime isn't updated from it (an update that failed on every
+/// install), and a first install resolves from that registry. A package of Bit's the registry lacks stops the runtime's
+/// install with one line - what's missing, and what the registry has to proxy - never the nested install's own output;
+/// the workspace's install still succeeds.
 #[test]
 fn a_company_registry_never_installs_from_the_release_lockfile() {
-    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0")];
+    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_RUNTIME_REGISTRY", "company")];
 
     // installed before the release lockfile (no marker): left as it is
     let h = Helper::new();
@@ -627,6 +628,67 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     // (the whole story in the log)
     let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains("@teambit/component"), "{log}");
+}
+
+/// Through a company registry, Bit's runtime still comes from bit.cloud's registry (a loopback stand-in here:
+/// `BITX_BIT_REGISTRY_URL`), from the release lockfile, an `.npmrc` of its project's own routing it there: a company
+/// registry lacking a version of Bit's (a stale copy of its metadata) can't stop it. When bit.cloud's registry can't be
+/// reached, the runtime comes from the company registry, from scratch, as before.
+#[test]
+fn a_company_registry_still_installs_the_runtime_from_bit_cloud() {
+    let case = |cloud_url: Option<&str>, company_has_all: bool| -> (Helper, String, Run) {
+        let h = Helper::new();
+        without_runtime(&h);
+        // the company registry lacks @teambit/component (a stale copy), unless `company_has_all`
+        let company = h.npm_registry(&[]);
+        company.route_all(&h);
+        let bit = || Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } }));
+        company.publish(&h, &bit());
+        company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+        if company_has_all {
+            company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+        }
+        let cloud = h.extra_npm_registry("bit-cloud", &[]);
+        cloud.publish(&h, &bit());
+        cloud.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+        cloud.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+        let lock = h.root.join("release-pnpm-lock.yaml");
+        fs::write(&lock, standin_runtime_lock(&cloud, "1.0.0")).unwrap();
+        framework_workspace(&h);
+        let cloud_url = cloud_url.map(String::from).unwrap_or_else(|| cloud.url.trim_end_matches('/').to_string());
+        let lock = lock.to_string_lossy().into_owned();
+        let mut env = vec![("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_CLOUD", "off"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+        // (the release lockfile a stand-in's for bit.cloud's stand-in; with that unreachable, Bit's own, as anywhere -
+        // a stand-in's would hold on the company registry too: `BITX_RUNTIME_LOCK` is an explicit choice)
+        if !company_has_all {
+            env.push(("BITX_RUNTIME_LOCK", lock.as_str()));
+        }
+        let r = h.run_with("install", &env);
+        (h, cloud_url, r)
+    };
+
+    // from bit.cloud's registry: installed, from the release lockfile
+    let (h, cloud_url, r) = case(None, false);
+    assert!(r.ok && !r.out.contains("Bit's runtime couldn't"), "{}", r.out);
+    assert!(runtime_complete(&h), "{}", r.out);
+    let project = runtime_project(&h);
+    let rc = fs::read_to_string(project.join(".npmrc")).unwrap();
+    assert!(rc.contains(&format!("registry={cloud_url}/")) && rc.contains(&format!("@teambit:registry={cloud_url}/")), "{rc}");
+    assert!(project.join(".bitx-release-lock").exists());
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("Bit's runtime: from {cloud_url} (Bit's release lockfile), not from ")), "{log}");
+
+    // bit.cloud's registry unreachable: from the company registry, resolved there - no route, no release lockfile
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    drop(dead);
+    let (h, _, r) = case(Some(&dead_url), true);
+    assert!(r.ok && !r.out.contains("Bit's runtime couldn't"), "{}", r.out);
+    assert!(runtime_complete(&h), "{}", r.out);
+    let project = runtime_project(&h);
+    assert!(!project.join(".npmrc").exists() && !project.join(".bitx-release-lock").exists());
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("Bit's runtime: from {dead_url} failed, installing it from ")), "{log}");
 }
 
 /// bitx's own installs (Bit's runtime) take Bit's own packages (`@teambit`, `@bitdev`, `@bitdesign`) as a Bit release
@@ -690,4 +752,90 @@ fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
     let r = w.run_with("install", &[("BITX_BIT_CLOUD", "off"), ("BITX_NPM_REGISTRY_URL", wreg.url.as_str())]);
     assert!(r.out.contains("only versions published in the last 24 hours satisfy it"), "{}", r.out);
     assert!(!w.path("node_modules/fresh-dep/package.json").exists(), "{}", r.out);
+}
+
+/// The workspace's links into Bit's runtime (`node_modules/@teambit/<name>`, by link): (link, the target it names)
+fn runtime_links(h: &Helper) -> Vec<(PathBuf, PathBuf)> {
+    let mut out: Vec<(PathBuf, PathBuf)> = fs::read_dir(h.path("node_modules/@teambit"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| fs::read_link(e.path()).ok().map(|t| (e.path(), t)))
+        .filter(|(_, t)| t.to_string_lossy().contains("/.bitx/runtime/"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Every link an install of the workspace makes into a freshly installed Bit's runtime names a directory the runtime
+/// has. When the runtime's layout changes under the links - an in-place update to Bit's release lockfile names a core
+/// aspect's directory by its peers (`@teambit+compiler@1.0.0_react@19.0.0` where the install had
+/// `@teambit+compiler@1.0.0`), or the other way, or node_modules copied from another home - loading Bit or the envs
+/// (here a lint) re-points each at the runtime's own copy of that package, as an install links it, when it's the
+/// version the link named: never another copy (a variant built against other peers loads a second instance). A link
+/// into an earlier bitx runtime, or at a version the runtime doesn't have, stays, named with the fix.
+#[cfg(unix)]
+#[test]
+fn runtime_links_resolve_to_the_runtimes_own_directories() {
+    let h = Helper::new();
+    without_runtime(&h);
+    let reg = h.npm_registry(&[]);
+    reg.route_all(&h);
+    reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/compiler": "1.0.0", "@teambit/builder": "1.0.0" } })));
+    for name in ["@teambit/react", "@teambit/compiler", "@teambit/builder"] {
+        reg.publish(&h, &Package::new(name, "1.0.0"));
+    }
+    framework_workspace(&h);
+
+    // a fresh runtime, installed by the workspace's install: every link resolves
+    let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0")]);
+    assert!(r.ok && r.out.contains("· getting Bit's runtime (first time, ~1 GB)"), "{}", r.out);
+    let rt = runtime_project(&h).join("node_modules");
+    let links = runtime_links(&h);
+    for name in ["@teambit/bit", "@teambit/builder", "@teambit/compiler", "@teambit/react"] {
+        assert!(links.iter().any(|(l, _)| *l == h.path(&format!("node_modules/{name}"))), "{name} isn't linked into the runtime: {links:?}");
+    }
+    for (link, target) in &links {
+        assert!(target.join("package.json").is_file(), "{} names {}, which the runtime doesn't have", link.display(), target.display());
+    }
+
+    // the runtime re-laid out: the compiler's directory named by its peers (its root link following, as an update
+    // leaves it), and a second variant of the builder beside its own
+    let pnpm = rt.join(".pnpm");
+    fs::rename(pnpm.join("@teambit+compiler@1.0.0"), pnpm.join("@teambit+compiler@1.0.0_react@19.0.0")).unwrap();
+    unlink(&rt.join("@teambit/compiler"));
+    symlink("../.pnpm/@teambit+compiler@1.0.0_react@19.0.0/node_modules/@teambit/compiler", rt.join("@teambit/compiler")).unwrap();
+    // (a variant of the builder beside its own: never taken)
+    let builder_variant = pnpm.join("@teambit+builder@1.0.0_react@18.0.0/node_modules/@teambit/builder");
+    fs::create_dir_all(&builder_variant).unwrap();
+    fs::write(builder_variant.join("package.json"), json!({ "name": "@teambit/builder", "version": "1.0.0" }).to_string()).unwrap();
+    // the workspace's links: the compiler's at the directory that's gone, Bit's at a peer variant the runtime doesn't
+    // have, React's and the builder's (at its other variant) into another home's runtime
+    let home = fs::canonicalize(h.root.join("home")).unwrap().to_string_lossy().into_owned();
+    let repoint = |name: &str, from: &str, to: &str| {
+        let link = h.path(&format!("node_modules/{name}"));
+        let target = fs::read_link(&link).unwrap().to_string_lossy().replace(from, to);
+        unlink(&link);
+        symlink(&target, &link).unwrap();
+        assert!(!link.exists(), "{target} exists");
+    };
+    repoint("@teambit/bit", &format!("@teambit+bit@{BIT}/"), &format!("@teambit+bit@{BIT}_react@20.0.0/"));
+    repoint("@teambit/react", &home, "/nonexistent/another-home");
+    repoint("@teambit/builder", &home, "/nonexistent/another-home");
+    repoint("@teambit/builder", "@teambit+builder@1.0.0/", "@teambit+builder@1.0.0_react@18.0.0/");
+    assert!(!h.path("node_modules/@teambit/compiler").exists());
+    // two that stay: one into an earlier bitx runtime, one at a version the runtime doesn't have
+    let earlier = h.path("node_modules/@teambit/envs");
+    symlink(format!("{home}/.bitx/runtime/bit-2.2.100/node_modules/.pnpm/@teambit+envs@1.0.0/node_modules/@teambit/envs"), &earlier).unwrap();
+    let missing = h.path("node_modules/@teambit/component");
+    symlink(format!("{home}/.bitx/runtime/bit-{BIT}/node_modules/.pnpm/@teambit+component@9.9.9/node_modules/@teambit/component"), &missing).unwrap();
+
+    let r = h.run("lint");
+    for name in ["@teambit/bit", "@teambit/builder", "@teambit/compiler", "@teambit/react"] {
+        let link = h.path(&format!("node_modules/{name}"));
+        assert_eq!(fs::canonicalize(&link).ok(), Some(canonical(&rt.join(name))), "{}: {}", link.display(), r.out);
+    }
+    assert!(!earlier.exists() && !missing.exists());
+    assert!(r.out.contains("node_modules links @teambit/envs to an earlier bitx runtime (Bit 2.2.100): run `"), "{}", r.out);
+    assert!(r.out.contains("node_modules links @teambit/component to a version bitx's runtime doesn't have: run `"), "{}", r.out);
+    assert!(!r.out.contains("to a Bit install that isn't on this machine"), "{}", r.out);
 }

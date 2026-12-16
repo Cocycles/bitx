@@ -148,6 +148,7 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     }
     // Bit's framework: the workspace's own (BITX_RUNTIME=full installs it there), else bitx's runtime in ~/.bitx -
     // never a global bit
+    crate::install::heal_runtime_links(&ws.root);
     let mut bit_nm = ws.root.join("node_modules");
     if !bit_nm.join(crate::install::BIT_RUNTIME).join("package.json").exists() {
         bit_nm = crate::ui::runtime::bit_core().context("this app runs on Bit's framework")?;
