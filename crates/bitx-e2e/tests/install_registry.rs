@@ -292,8 +292,9 @@ fn a_bit_registry_400_for_a_private_package_leaves_it_out() {
     let store = h.root.join("fresh-store").display().to_string();
     let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &private.url)]);
     assert!(r.ok, "{}", r.out);
-    // (not retried: its metadata answered 404 - each fetch asks the tarball once, then the metadata)
-    assert!(private.asked("design.private-1.0.0.tgz"), "the tarball wasn't asked for: {:?}", private.heads());
+    // (asked once, not retried: its metadata answered 404 - and the install's later steps that want it reuse that
+    // answer, still a package not there for this install, rather than asking again or failing on its 400)
+    assert_eq!(private.times_asked("design.private-1.0.0.tgz"), 1, "{:?}", private.heads());
     assert!(!private.retried("design.private", "design.private-1.0.0.tgz"), "{:?}", private.heads());
     assert!(r.out.contains("@acme/design.private@1.0.0") && r.out.contains("HTTP 400"), "{}", r.out);
     assert!(r.out.contains("couldn't resolve"), "{}", r.out);
@@ -542,6 +543,12 @@ impl Front {
     fn asked(&self, part: &str) -> bool {
         let part = part.to_lowercase();
         self.heads().iter().any(|h| h.lines().next().is_some_and(|l| l.contains(&part)))
+    }
+
+    /// How many requests' lines have `part` (a path, lowercase).
+    fn times_asked(&self, part: &str) -> usize {
+        let part = part.to_lowercase();
+        self.heads().iter().filter(|h| h.lines().next().is_some_and(|l| l.contains(&part))).count()
     }
 
     /// Whether a request for `path` was retried: asked again with no request for its package (`package`, a path part)
