@@ -30,7 +30,30 @@ fn ws(lifecycle: &str, env_peer: bool) -> Helper {
 }
 
 fn ws_with(lifecycle: &str, env_peer: bool, peer_range: &str) -> Helper {
+    ws_opts(lifecycle, env_peer, peer_range, false)
+}
+
+/// workspace.jsonc's dependency-resolver set to the hoisted layout (`nodeLinker: hoisted`).
+fn hoisted(h: &Helper) {
+    let src = h.read("workspace.jsonc");
+    let mut out = String::new();
+    let mut rest = src.as_str();
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+    }
+    out.push_str(rest);
+    let plain: String = out.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let mut v: Value = serde_json::from_str(&plain).unwrap();
+    v["teambit.dependencies/dependency-resolver"]["nodeLinker"] = json!("hoisted");
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+}
+
+fn ws_opts(lifecycle: &str, env_peer: bool, peer_range: &str, hoisted_layout: bool) -> Helper {
     let h = Helper::new();
+    if hoisted_layout {
+        hoisted(&h);
+    }
     let reg = h.npm_registry(&[]);
     for p in [theme("0.0.29"), theme("2.0.0"), Package::new("inputish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: peer_range } }))] {
         reg.publish(&h, &p);
@@ -151,7 +174,32 @@ fn a_peer_component_dependency_pins_nothing() {
 /// folder (pnpm resolves a project's peers through its whole dependency tree).
 #[test]
 fn a_config_pin_reaches_direct_and_transitive_peers() {
+    config_pin_case(false);
+}
+
+/// The same in the hoisted layout: the packages peering on the component's version are copied into its folder, where
+/// Node finds its version from them.
+#[test]
+fn a_config_pin_reaches_direct_and_transitive_peers_hoisted() {
+    config_pin_case(true);
+}
+
+/// A dev component dependency's pin in the hoisted layout.
+#[test]
+fn a_dev_component_dependency_pins_its_version_hoisted() {
+    let h = ws_opts("dev", false, "~0.0.27", true);
+    assert_component_pins_its_theme(&h);
+    let lock = h.read("bit.lock");
+    h.bit("install");
+    assert_component_pins_its_theme(&h);
+    assert_eq!(h.read("bit.lock"), lock);
+}
+
+fn config_pin_case(hoisted_layout: bool) {
     let h = Helper::new();
+    if hoisted_layout {
+        hoisted(&h);
+    }
     let reg = h.npm_registry(&[]);
     for p in [
         theme("1.0.22"),
