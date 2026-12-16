@@ -280,14 +280,12 @@ fn copy_dir(from: &Path, to: &Path, top: bool) -> Result<()> {
 
 /// `<root>/node_modules`, what every capsule resolves its dependencies from (Node looks up the capsule's parent
 /// dirs), laid out as legacy's capsules root is: its own package store (`build_store`, a clone of the workspace's)
-/// and, at its top, what legacy's isolator installs there ([`root_packages`]): the components' dependencies, each at
-/// the version most of them want, and the workspace's peers - not the packages only the workspace's own policy
-/// puts at the workspace's root ("we don't want to use the policy defined in the workspace directly"). A link into
-/// the store when the package is in it, so every package's real path is under the root; else at the package (Bit's
-/// runtime, as legacy links Bit's own aspects) - except the capsules' own packages, which point at their capsules
-/// (legacy links capsules to each other). A stale or stub `@types/*` the workspace's root holds would otherwise be
-/// an implicit type library of every capsule's compile. Each capsule gets its component's own versions too
-/// ([`link_capsule_versions`]).
+/// and a link per package at its top ([`root_packages`]: the workspace's root, its `@types` packages as legacy's
+/// dedupe has them) - into that store when the package is in it, so every package's real path is under the root;
+/// else at the package (Bit's runtime, as legacy links Bit's own aspects; a package the build root fetched) - except
+/// the capsules' own packages, which point at their capsules (legacy links capsules to each other). A link into the
+/// store the install's plan doesn't have at the root (an older install's) is left out. Each capsule gets its
+/// component's own versions too ([`link_capsule_versions`]).
 pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule]) -> Result<()> {
     let started = std::time::Instant::now();
     let nm = root.join("node_modules");
@@ -684,10 +682,10 @@ struct Resolution {
     own_of: HashMap<String, Vec<(String, PathBuf)>>,
 }
 
-/// A workspace component's package dependencies as legacy's isolator writes its capsule's manifest
-/// (`resolveVersionsFromDependenciesOnly`: the versions it records, no policy): its packages, and its dependencies on
-/// components outside the workspace as their packages (an env's `@teambit/*` aspects, an exported component) - a
-/// peer component at its range. (name, range), the first of a name.
+/// A workspace component's package dependencies as legacy's isolator manifests its capsule for the install
+/// (`resolveVersionsFromDependenciesOnly`: the versions it records): its packages, its dependencies on components
+/// outside the workspace as their packages (an env's `@teambit/*` aspects, an exported component; a peer component
+/// at its range), and its env's peers. (name, range), the first of a name.
 fn component_deps(st: &crate::status::ComponentStatus, in_workspace: &dyn Fn(&ComponentId) -> bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut add = |name: &str, spec: String| {
@@ -705,6 +703,11 @@ fn component_deps(st: &crate::status::ComponentStatus, in_workspace: &dyn Fn(&Co
             None => crate::config_merge::snap_to_semver(&c.version),
         };
         add(&c.package_name, spec);
+    }
+    // its env's peers, each one, used or not: the root component manifest legacy installs a capsule as carries them
+    // (its pnpm lockfile's importers list them), and they're part of what its dedupe counts (`dedupePeerDependencies`)
+    for e in st.issues.ordered.policy.iter().filter(|e| e.lifecycle == "peer" && e.source.starts_with("env")) {
+        add(&e.name, e.version.clone());
     }
     out
 }
@@ -736,25 +739,20 @@ fn store_copies(ws_nm: &Path) -> HashMap<String, Vec<PathBuf>> {
     out
 }
 
-/// What legacy's isolator installs at the top of its capsules root (`installInCapsules`: the workspace policy's peers
-/// only - "we don't want to use the policy defined in the workspace directly" - and the build's components'
-/// dependencies, versions resolved from the dependencies only, deduped by `dedupeDependencies`), as the workspace's
-/// install has them:
-/// - each package a component of the build (its capsules and the workspace components they reach) depends on - an
-///   external component as its package -, at legacy's deduped range ([`crate::install::legacy_manifests::root_range`]:
-///   the intersection most components agree on, else the most common version): the workspace root's copy when it
-///   allows that range, else the newest copy the workspace's store has that does, else (an exact version the store
-///   lacks) the registry's package, fetched into `<root>/.bitx-packages`, else the root's copy as before;
-/// - the workspace's peers, the packages pnpm's public-hoist patterns lift (eslint and prettier plugins), what isn't
-///   in the workspace's store (Bit's runtime and its aspects, linked as the install links them) and the workspace's
-///   component links, as the workspace's root has them.
-///
-/// A package only the workspace's own policy puts at its root isn't there: a deprecated, empty `@types` stub pinned at
-/// the workspace's root would otherwise be an implicit type library of every capsule's compile (TS2688). Each
-/// workspace component then gets, in its own `node_modules`, a dependency the root's copy doesn't allow - its own link
-/// when that allows it, else the workspace root's, a store copy, or the registry's exact version - and its other own
-/// links that differ from the root's, as before. When the workspace's status can't be read: the workspace's root as it
-/// is, and the components' own links.
+/// The capsules root's top and each workspace component's own packages. The root is the workspace's root as its
+/// install has it - what the workspace compiles and tests with - but for an `@types` package, which every capsule's
+/// TypeScript compile takes as an implicit type library whether its component depends on it or not: there it's what
+/// legacy's isolator installs in its capsules root (`installInCapsules`: versions resolved from the dependencies only,
+/// deduped by `dedupeDependencies`) when the root's copy isn't in that range - legacy's range
+/// ([`crate::install::legacy_manifests::root_range`]: the intersection most of the build's components agree on, else
+/// the most common version) over the build's components (its capsules and the workspace components they reach,
+/// legacy's capsule list), a copy one of them resolves or the workspace's store has, else the registry's exact
+/// version fetched into `<root>/.bitx-packages`. The workspace's install keeps one version of each `@types` package
+/// for the whole workspace, so a deprecated, empty stub pinned at its root (TS2688 in every capsule) gives way to the
+/// version the components' envs give them. Each component then gets, in its own `node_modules`, its own links that
+/// differ from the root's (as the install laid them out) and, for an `@types` package it declares that the root's
+/// new copy doesn't allow, the copy the workspace resolves for it when that one does. When the workspace's status
+/// can't be read: the workspace's root as it is, and the own links.
 fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<String, PathBuf>, store: &crate::build_store::StoreMap, capsules: &[Capsule]) -> Resolution {
     let bitmap = ws.bitmap().ok();
     let owns = crate::install::bit_owns_checker(ws);
@@ -818,17 +816,9 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             }
         }
     }
-    let peers = workspace_peers(ws);
-    let mut out: HashMap<String, PathBuf> = HashMap::new();
-    let mut left_out = 0usize;
-    for (p, target) in ws_root {
-        let kept = store.locate(target).is_none() || peers.contains(p) || public_hoisted(p) || owns(p) || crate::compile::is_component_link_dir(ws_nm, p);
-        if kept {
-            out.insert(p.clone(), target.clone());
-        } else if !ranges.iter().any(|(n, _)| n == p) {
-            left_out += 1;
-        }
-    }
+    // the workspace's root as its install has it (what the workspace compiles and tests with; a package only its own
+    // policy puts there stays too - code that reaches a package it doesn't declare finds it, as in the workspace)
+    let mut out: HashMap<String, PathBuf> = ws_root.clone();
     let fetcher = std::cell::OnceCell::<Fetcher>::new();
     let fetched_dir = root.join(PACKAGES_DIR);
     let _ = std::fs::remove_dir_all(&fetched_dir);
@@ -871,18 +861,19 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             })
             .clone()
     };
-    for (p, specs) in &ranges {
-        if out.contains_key(p) || owns(p) {
-            continue;
-        }
+    // an `@types` package - an implicit type library of every capsule's compile, whether its component depends on it or
+    // not - at legacy's deduped range when the root's copy isn't in it (the workspace's one version of it, a stub
+    // pinned by the workspace's policy)
+    for (p, specs) in ranges.iter().filter(|(p, _)| p.starts_with("@types/")) {
+        let Some(at_ws) = ws_root.get(p) else { continue };
         let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
         let range = crate::install::legacy_manifests::root_range(&specs);
-        let resolved: Vec<&PathBuf> = ws_root.get(p).into_iter().chain(comps.iter().filter_map(|c| c.own.iter().find(|(n, _)| n == p).map(|(_, r)| r))).collect();
-        let chosen = copy_for(p, &range, &resolved, &mut version_of).or_else(|| resolved.first().map(|c| (*c).clone()));
-        if let Some(c) = chosen {
-            if ws_root.get(p).is_some_and(|r| *r != c) {
-                crate::progress::log(&format!("build root: {p} at {range} ({}), as the components' versions dedupe, not the workspace root's", c.display()));
-            }
+        if allows(&range, version_of(at_ws).as_deref()) {
+            continue;
+        }
+        let resolved: Vec<&PathBuf> = comps.iter().filter(|c| c.in_build).filter_map(|c| c.own.iter().find(|(n, _)| n == p).map(|(_, r)| r)).collect();
+        if let Some(c) = copy_for(p, &range, &resolved, &mut version_of) {
+            crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
             out.insert(p.clone(), c);
         }
     }
@@ -895,26 +886,27 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             if owns(name) {
                 continue;
             }
+            // (an `@types` package the root's copy doesn't allow: the component's own; any other is its own link, below)
             let at_root = out.get(name);
-            if at_root.is_some_and(|r| allows(spec, version_of(r).as_deref())) {
+            if !name.starts_with("@types/") || at_root.is_some_and(|r| allows(spec, version_of(r).as_deref())) {
                 continue;
             }
+            // (only what the workspace resolves for it - its own link, else the workspace root's copy - when that's in
+            // its range: those are the copies the workspace's other packages are bound to. Another version from the
+            // store or the registry would sit beside packages whose peers resolve the workspace's - `@types/react-dom`
+            // bound to the workspace's `@types/react` beside a capsule's own, two React type libraries in one compile)
             let own = c.own.iter().find(|(n, _)| n == name).map(|(_, r)| r);
-            let first: Vec<&PathBuf> = own.into_iter().chain(ws_root.get(name)).collect();
-            let got = copy_for(name, spec, &first, &mut version_of).or_else(|| first.first().map(|r| (*r).clone()));
+            let got = own.into_iter().chain(ws_root.get(name)).find(|r| allows(spec, version_of(r).as_deref())).cloned();
             if let Some(got) = got.filter(|g| Some(g) != at_root) {
                 mine.push((name.clone(), got));
             }
         }
         for (name, real) in &c.own {
-            if !mine.iter().any(|(n, _)| n == name) && !c.deps.iter().any(|(n, _)| n == name) && out.get(name) != Some(real) && !owns(name) {
+            if !mine.iter().any(|(n, _)| n == name) && out.get(name) != Some(real) && !owns(name) {
                 mine.push((name.clone(), real.clone()));
             }
         }
         own_of.insert(c.package.clone(), mine);
-    }
-    if left_out > 0 {
-        crate::progress::log(&format!("build root: {left_out} packages at the workspace's root that no component of the build depends on left out"));
     }
     Resolution { at_root: out, own_of }
 }
@@ -971,22 +963,6 @@ impl Fetcher {
         crate::build_store::copy_package(&from, at).map_err(|e| format!("{e:#}"))?;
         Ok(at.to_path_buf())
     }
-}
-
-/// The workspace policy's peers (workspace.jsonc's dependency-resolver `peerDependencies`, a root package.json's):
-/// what legacy's isolator puts in its capsules root's own manifest.
-fn workspace_peers(ws: &Workspace) -> std::collections::HashSet<String> {
-    let mut out: std::collections::HashSet<String> = crate::workspace::root_package_json_policy(&ws.root).1.into_keys().collect();
-    if let Ok(Some(cfg)) = ws.config() {
-        out.extend(cfg["teambit.dependencies/dependency-resolver"]["policy"]["peerDependencies"].as_object().into_iter().flatten().map(|(n, _)| n.clone()));
-    }
-    out
-}
-
-/// A package pnpm's public-hoist patterns, as Bit configures them, lift to the top of an install's root:
-/// `@eslint/plugin-*`, `*eslint-plugin*`, `@prettier/plugin-*`, `*prettier-plugin-*`.
-fn public_hoisted(name: &str) -> bool {
-    name.starts_with("@eslint/plugin-") || name.contains("eslint-plugin") || name.starts_with("@prettier/plugin-") || name.contains("prettier-plugin-")
 }
 
 /// The Bit package whose builder runs the pipeline: the workspace's (Bit's runtime linked into it for its envs and

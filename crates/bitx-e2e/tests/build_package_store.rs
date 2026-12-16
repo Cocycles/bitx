@@ -225,8 +225,8 @@ fn the_build_root_dedupes_the_components_ranges_as_legacy() {
 /// Components' dependencies on components outside the workspace are packages of the capsules root, as legacy's
 /// isolator installs them: a workspace env whose code imports an external env package (`@ci/envs.base`, a component's
 /// package: its package.json names its componentId) and a component importing an exported component it doesn't have
-/// in the workspace (`@ci/ui.button`). Leaving them out failed every capsule's TypeScript compile on TS2307. The
-/// versions' pipeline (`snap --build`, as CI's merge and sign build) lays out its capsules root the same way.
+/// in the workspace (`@ci/ui.button`). Without them every capsule's TypeScript compile fails on TS2307. The versions'
+/// pipeline (`snap --build`, as CI's merge builds) lays out its capsules root the same way.
 #[test]
 fn the_build_root_has_the_components_external_component_packages() {
     let h = Helper::new_with_scope(R);
