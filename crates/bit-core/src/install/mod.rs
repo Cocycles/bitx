@@ -189,11 +189,9 @@ fn top_vote(votes: &BTreeMap<String, usize>) -> Option<(&String, &usize)> {
 }
 
 /// `name@version(peer@x)(…)` → (`name`, `version`)
-/// A package fetch failure that means the registry has no such package or version (HTTP 404) - not a failure to
-/// reach it, nor a tarball that doesn't match its recorded integrity (whose fallback lookups may 404 too: that one
-/// stays an error, `--accept-registry-integrity` decides it).
-fn is_not_found_failure(f: &str) -> bool {
-    f.contains("HTTP 404") && !f.contains("integrity")
+/// The `name@version` a package fetch failure (`name@version: why`) is about.
+fn failure_id(f: &str) -> &str {
+    f.split(": ").next().unwrap_or(f)
 }
 
 /// Drops the given `name@version`s from the plan: their nodes and the edges to them (a root vote for one links
@@ -328,6 +326,8 @@ impl Settled {
 }
 
 fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
+    // (each package's tarball fetched once by the whole install - its passes and their steps - see `FetchedTarballs`)
+    let _fetches = registry::install_fetches();
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
@@ -510,8 +510,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
-        // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp28\n");
+        // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
+        // own component dependency versions and the variants peering on them)
+        let mut h = String::from("fp29\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -1937,10 +1938,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the peer versions they pin that the workspace version doesn't satisfy: those stay (in that component's
     // node_modules), as pnpm installs a component importer's own dependency - packages' peers still converge. (An env's
     // @types/node 12.20.4 is the component's, though jest-tester's peer @types/node is 22.10.5 workspace-wide.)
+    // (its runtime and dev component dependencies outside the workspace are its pins too: an old theme at 0.0.29
+    // while the workspace has 2.x - pnpm links it in the component's importer)
     let explicit_pins: HashMap<(ComponentId, String), String> = status_report
         .components
         .iter()
-        .flat_map(|st| st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer" && !p.version.is_empty()).map(move |p| ((st.id.clone(), p.name.clone()), p.version.clone())))
+        .flat_map(|st| {
+            let comp_pins = own_component_pins(st, &ws_packages, &root_deps).map(move |(n, v)| ((st.id.clone(), n), v));
+            comp_pins.chain(st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer" && !p.version.is_empty()).map(move |p| ((st.id.clone(), p.name.clone()), p.version.clone())))
+        })
         .collect();
     let mut pinned_exceptions: HashMap<(ComponentId, String), String> = HashMap::new();
     for (cid, g) in &graphs {
@@ -2576,7 +2582,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // Without them, next 14 renders with its own React 18 and resolves React 19 inside: two Reacts in one build
     let mut own_ctx: HashMap<(String, String), String> = HashMap::new();
     let mut own_ctx_links: Vec<(ComponentId, String, String)> = Vec::new();
-    if !pnpm_mode && !hoisted::enabled(ws.config()?.as_ref()) {
+    // (hoisted: no virtual store to lay variants out in - the packages that peer on the component's version are copied
+    // into its folder instead, where Node finds its version from them; pnpm mode: pnpm resolves its importers' peers)
+    let hoisted_layout = hoisted::enabled(ws.config()?.as_ref());
+    if !pnpm_mode {
         let policy_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
         let peer_names: HashSet<&String> = recorded_peers.values().flatten().collect();
         let version_of = |id: &str| parse_node_id(peers::split_node_id(id).0).map(|(_, v)| v);
@@ -2600,10 +2609,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 .filter(|p| !p.version.is_empty() && p.lifecycle != "peer" && !ws_packages.contains_key(&p.name) && !bit_owns_root(&p.name, policy_harmony))
                 .filter_map(|p| range::Range::parse(&p.version).map(|r| (p.name.clone(), r)))
                 .collect();
+            // ...and its runtime and dev component dependencies outside the workspace, at their exact versions (an old
+            // theme at 0.0.29 beside the root's 2.x: the inputs peering on it get the component's)
+            let comp_pins: Vec<(String, range::Range)> = own_component_pins(st, &ws_packages, &root_deps)
+                .filter(|(n, _)| !bit_owns_root(n, policy_harmony) && !st.issues.ordered.packages.iter().any(|p| p.name == *n && p.lifecycle != "peer"))
+                .filter_map(|(n, v)| range::Range::parse(&v).map(|r| (n, r)))
+                .collect();
             let satisfies = |r: &range::Range, id: &str| version_of(id).and_then(|v| crate::semver::Semver::parse(&v)).is_some_and(|v| r.satisfies(&v));
             // its own peer versions: a peer it declares whose root version its range rejects - the newest it allows
             let mut own: BTreeMap<String, String> = BTreeMap::new();
-            for (name, r) in &declared {
+            for (name, r) in declared.iter().chain(&comp_pins) {
                 if !peer_names.contains(name) || root_node(name).is_none_or(|id| satisfies(r, &id)) {
                     continue;
                 }
@@ -2648,8 +2663,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 }
                 let mut id = peers::canonical_id(n, own_versions);
                 if id == n {
-                    // (only a dependency changed: the component's versions named, as pnpm names a transitive peer)
-                    id = format!("{n}{}", own_versions.iter().map(|(q, v)| format!("({q}@{v})")).collect::<String>());
+                    // (only a dependency changed: the component's versions it reaches named, as pnpm names a transitive
+                    // peer - its own peers and those its changed dependencies carry, not every version the component has)
+                    let reached: BTreeMap<String, String> = own_versions
+                        .iter()
+                        .filter(|(q, v)| {
+                            peers_of.is_some_and(|p| p.contains(*q)) || out.iter().filter(|t| !deps.contains(*t)).any(|t| peers::split_node_id(t).0 == format!("{q}@{v}") || t.contains(&format!("({q}@{v}")))
+                        })
+                        .map(|(q, v)| (q.clone(), v.clone()))
+                        .collect();
+                    id = with_peer_groups(n, if reached.is_empty() { own_versions } else { &reached });
                 }
                 if !nodes.contains(&id) {
                     new_nodes.entry(id.clone()).or_insert(out);
@@ -2657,12 +2680,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 memo.insert(n.to_string(), id.clone());
                 id
             }
+            // what's walked in its context: its packages, and the component dependencies that are its own versions or
+            // peer on one (legacy links those in its folder; one only reaching a peer further down stays the root's)
+            let walked: Vec<&(String, range::Range)> = declared
+                .iter()
+                .chain(comp_pins.iter().filter(|(name, r)| {
+                    own.contains_key(name)
+                        || by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)).any(|(_, n)| recorded_peers.get(peers::split_node_id(n).0).is_some_and(|p| p.iter().any(|q| own.contains_key(q))))
+                }))
+                .collect();
             let mut memo: HashMap<String, String> = HashMap::new();
-            for (name, r) in &declared {
+            let mut ctx_new_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (name, r) in walked {
                 let root = root_node(name);
                 for (_, n) in by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)) {
-                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut new_nodes);
-                    if v != *n {
+                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut ctx_new_nodes);
+                    if v != *n && !hoisted_layout {
                         own_ctx.insert((c.root_dir.to_string(), node_dir(n)), v.clone());
                         // the root's version, linked from the root: its variant goes in the component's folder
                         if root.as_deref() == Some(n.as_str()) {
@@ -2670,6 +2703,25 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         }
                     }
                 }
+            }
+            if hoisted_layout {
+                // each package whose context changed, copied into the component's folder as it is (one version per name:
+                // two in its tree can't both be there, so neither is)
+                let mut by_pkg: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                for (orig, now) in &memo {
+                    if orig != now {
+                        if let Some((name, _)) = parse_node_id(peers::split_node_id(orig).0).filter(|(n, _)| !own.contains_key(n)) {
+                            by_pkg.entry(name).or_default().entry(peers::split_node_id(orig).0.to_string()).or_insert_with(|| orig.clone());
+                        }
+                    }
+                }
+                for (name, versions) in by_pkg.into_iter().filter(|(_, v)| v.len() == 1) {
+                    if let Some((_, node)) = versions.into_iter().next() {
+                        own_ctx_links.push((c.id.clone(), name, node));
+                    }
+                }
+            } else {
+                new_nodes.extend(ctx_new_nodes);
             }
         }
         for (id, deps) in new_nodes {
@@ -2682,7 +2734,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins): node_modules is laid out again
-        let mut h = String::from("layout 14\n");
+        let mut h = String::from("layout 15\n");
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
             h.push_str(n);
@@ -2881,6 +2933,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .collect()
     });
     let mut meta_failures = Vec::new();
+    // the failures (each failure's own message: a version's earlier failure is no answer for its later one) that are the
+    // registry saying the package isn't there: left out, not an error
+    let not_there: std::sync::Mutex<HashSet<String>> = Default::default();
     for (key, r) in resolved {
         match r {
             Ok(i) => {
@@ -2890,7 +2945,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 cached_integrity.insert(format!("{}@{}", key.0, key.1), i.clone());
                 versions.insert(key, i);
             }
-            Err(e) => meta_failures.push(format!("{}@{}: {e:#}", key.0, key.1)),
+            Err(e) => {
+                let failure = format!("{}@{}: {e:#}", key.0, key.1);
+                if registry::not_found(&e) {
+                    not_there.lock().unwrap().insert(failure.clone());
+                }
+                meta_failures.push(failure)
+            }
         }
     }
     // bit.lock is written once every package is fetched (below): an install that can't fetch changes nothing
@@ -2978,7 +3039,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                             replaced.lock().unwrap().push(((name.clone(), ver.clone()), i));
                         }
                     }
-                    Err(e) => failed.lock().unwrap().push((format!("{name}@{ver}"), format!("{name}@{ver}: {e:#}"))),
+                    Err(e) => {
+                        let failure = format!("{name}@{ver}: {e:#}");
+                        if registry::not_found(&e) {
+                            not_there.lock().unwrap().insert(failure.clone());
+                        }
+                        failed.lock().unwrap().push((format!("{name}@{ver}"), failure))
+                    }
                 }
                 if tick {
                     crate::progress::tick();
@@ -3026,9 +3093,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // stops the install with nothing changed
         // (a workspace's install only: bitx's own installs in ~/.bitx - Bit's runtime, the default preview - must be
         // complete, and fail as they were)
-        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| is_not_found_failure(f)) {
-            let gone: HashSet<(String, String)> =
-                meta_failures.iter().chain(download_failed.iter()).filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+        let not_there = not_there.into_inner().unwrap();
+        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| not_there.contains(f)) {
+            let gone: HashSet<(String, String)> = meta_failures.iter().chain(download_failed.iter()).filter_map(|f| parse_node_id(failure_id(f))).collect();
             prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
             report.unresolved.extend(meta_failures.drain(..).chain(download_failed));
             fetch_failed = false;
@@ -5845,6 +5912,120 @@ pub(crate) fn link_missing_core_aspects(nm: &Path, rt: &Path) -> Result<usize> {
     Ok(linked)
 }
 
+/// What [`relink_dangling_runtime_links`] did with the workspace's dangling links into bitx's runtimes
+#[derive(Debug, Default, PartialEq)]
+pub struct RuntimeRelink {
+    /// links re-pointed at the runtime's own copy
+    pub relinked: usize,
+    /// links into another bitx runtime than the one this bitx uses: its Bit version → the packages
+    pub other_runtime: BTreeMap<String, Vec<String>>,
+    /// links into this bitx's runtime with no copy of the package at that version there (or no runtime installed)
+    pub unresolved: Vec<String>,
+}
+
+/// The workspace's links to Bit's core aspects whose target in bitx's runtime is gone, re-pointed as an install links
+/// them ([`link_missing_core_aspects`]): at the runtime's own copy of the package (what its root links), when it's the
+/// version the link named. The runtime's layout changed under them - an in-place update to Bit's release lockfile
+/// names a package's directory by its peers (`@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0_…` where the earlier
+/// install had `@teambit+compiler@1.0.1258`), and another workspace's links are only relinked by its own next install
+/// - or node_modules came from another home whose runtime is laid out the other way. Never another copy than the
+/// root's: one built against other peers (`@teambit/legacy`, harmony) loads a second instance, and the next install
+/// takes it for a stale link. Links into another runtime version, or naming a version the runtime doesn't have, stay
+/// as they are (reported: `bitx install` relinks them).
+pub fn relink_dangling_runtime_links(root: &Path) -> RuntimeRelink {
+    let mut out = RuntimeRelink::default();
+    let Ok(rd) = fs::read_dir(root.join("node_modules").join("@teambit")) else { return out };
+    let mut dangling: Vec<(PathBuf, RuntimeLink)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fs::symlink_metadata(p).is_ok() && fs::metadata(p).is_err())
+        .filter_map(|p| fs::read_link(&p).ok().and_then(|t| parse_runtime_link(&t.to_string_lossy())).map(|l| (p, l)))
+        .collect();
+    if dangling.is_empty() {
+        return out;
+    }
+    dangling.sort_by(|a, b| a.0.cmp(&b.0));
+    let current = format!("bit-{}", bit_runtime_version());
+    let mut rt: Option<Option<PathBuf>> = None;
+    for (at, link) in dangling {
+        if link.project != current {
+            let bit = link.project.strip_prefix("bit-").unwrap_or(&link.project).to_string();
+            out.other_runtime.entry(bit).or_default().push(link.name);
+            continue;
+        }
+        let rt = rt.get_or_insert_with(crate::ui::runtime::bit_core_if_installed);
+        match rt.as_deref().and_then(|rt| runtime_root_copy(rt, &link)) {
+            Some(found) if crate::platform::link_dir_absolute(&found, &at).is_ok() => out.relinked += 1,
+            _ => out.unresolved.push(link.name),
+        }
+    }
+    if out.relinked > 0 {
+        crate::env_aspects::core_aspects_linked();
+    }
+    out
+}
+
+/// [`relink_dangling_runtime_links`] where loading Bit or the workspace's envs begins (a build, lint, test, start,
+/// compile, run, `env get`): once per workspace per process, silent but for the log line. None when it ran already.
+pub fn heal_runtime_links(root: &Path) -> Option<RuntimeRelink> {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if done.iter().any(|d| d == root) {
+            return None;
+        }
+        done.push(root.to_path_buf());
+    }
+    let r = relink_dangling_runtime_links(root);
+    if r.relinked > 0 {
+        crate::progress::log(&format!("Bit's runtime: {} core aspect links re-pointed at the runtime's own copies in {}", r.relinked, root.display()));
+    }
+    Some(r)
+}
+
+/// A link's target in a bitx runtime: `…/.bitx/runtime/<project>/node_modules/.pnpm/<dir>/node_modules/<name>` (the
+/// version from `<dir>`) or `…/node_modules/<name>` (the runtime's root link; no version), on whatever home and
+/// whichever separators (a Windows junction's `C:\…`).
+#[derive(Debug, PartialEq)]
+struct RuntimeLink {
+    /// `bit-<version>`
+    project: String,
+    name: String,
+    version: Option<String>,
+}
+
+fn parse_runtime_link(target: &str) -> Option<RuntimeLink> {
+    let parts: Vec<&str> = target.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let at = parts.windows(4).position(|w| w[0] == ".bitx" && w[1] == "runtime" && w[2].starts_with("bit-") && w[3] == "node_modules")?;
+    let project = parts[at + 2].to_string();
+    // a package name: `name` or `@scope/name`, and nothing after it
+    let name_of = |p: &[&str]| -> Option<String> {
+        match p {
+            [n] if !n.starts_with('@') && !n.starts_with('.') => Some(n.to_string()),
+            [scope, n] if scope.starts_with('@') => Some(format!("{scope}/{n}")),
+            _ => None,
+        }
+    };
+    let rest = &parts[at + 4..];
+    if rest.first() != Some(&".pnpm") {
+        return Some(RuntimeLink { project, name: name_of(rest)?, version: None });
+    }
+    if rest.len() < 4 || rest[2] != "node_modules" {
+        return None;
+    }
+    let (dir, name) = (rest[1], name_of(&rest[3..])?);
+    // `<name, / → +>@<version>`, then `_<peers>` when it has them
+    let version = dir.strip_prefix(&format!("{}@", node_dir(&name))).and_then(|v| v.split('_').next()).filter(|v| !v.is_empty())?.to_string();
+    Some(RuntimeLink { project, name, version: Some(version) })
+}
+
+/// The runtime `rt`'s own copy (what its root links) of the package `link` named, when it's that version
+fn runtime_root_copy(rt: &Path, link: &RuntimeLink) -> Option<PathBuf> {
+    let own = rt.join(&link.name).canonical().ok()?;
+    let version = fs::read(own.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))?;
+    link.version.as_ref().is_none_or(|v| *v == version).then_some(own)
+}
+
 /// The pinned runtime version (`BITX_BIT_RUNTIME` overrides).
 pub fn bit_runtime_version() -> String {
     std::env::var("BITX_BIT_RUNTIME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "2.2.164".to_string())
@@ -5969,6 +6150,36 @@ fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> 
         .collect()
 }
 
+/// `id` with `peers` (name → version) appended to its peer groups, each name once: a group it already has for one of
+/// those names gives way (`jest@29.7.0(@types/node@12.20.4)` with @mdx-js/react and @types/node →
+/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names).
+fn with_peer_groups(id: &str, peers: &BTreeMap<String, String>) -> String {
+    let (base, groups) = peers::split_node_id(id);
+    let kept = groups.into_iter().filter(|g| parse_node_id(peers::split_node_id(g).0).is_none_or(|(n, _)| !peers.contains_key(&n))).map(String::from);
+    let mut out = base.to_string();
+    for g in kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))) {
+        out.push_str(&format!("({g})"));
+    }
+    out
+}
+
+/// A component's own dependencies on components outside the workspace (runtime and dev - a peer is the workspace's):
+/// (package name, the version as a package: a snap's is `0.0.0-<hash>`). As pinned as a package it declares at an exact
+/// version - the workspace policy's version aside, unless the component's config sets one.
+fn own_component_pins<'a>(
+    st: &'a crate::status::ComponentStatus,
+    ws_packages: &'a HashMap<String, &WsComponent>,
+    root_deps: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    st.issues
+        .ordered
+        .components
+        .iter()
+        .filter(|d| d.peer_range.is_none() && !d.version.is_empty() && !ws_packages.contains_key(&d.package_name))
+        .filter(|d| !root_deps.contains_key(&d.package_name) || st.issues.ordered.policy.iter().any(|p| p.name == d.package_name && p.source == "config"))
+        .map(|d| (d.package_name.clone(), if crate::hash::is_hash(&d.version) { format!("0.0.0-{}", d.version) } else { d.version.clone() }))
+}
+
 /// Each component's own declared package ranges (component, name, range as declared, parsed), for what the workspace policy doesn't
 /// decide (its range, unless the component's config pins one) - peers, workspace components and specs that aren't
 /// semver ranges (tags, urls, aliases) left out.
@@ -5981,12 +6192,23 @@ fn own_ranges(
     let ids: HashSet<&ComponentId> = comps.iter().map(|c| &c.id).collect();
     let mut out = Vec::new();
     for st in report.components.iter().filter(|st| ids.contains(&st.id)) {
+        let mut seen: HashSet<&str> = HashSet::new();
         for p in &st.issues.ordered.packages {
             if p.version.is_empty() || p.lifecycle == "peer" || ws_packages.contains_key(&p.name) || (root_deps.contains_key(&p.name) && p.source != "config") {
                 continue;
             }
             if let Some(r) = range::Range::parse(&p.version) {
+                seen.insert(p.name.as_str());
                 out.push((st.id.clone(), p.name.clone(), p.version.clone(), r));
+            }
+        }
+        // (its component dependencies outside the workspace: exact versions, as its packages' pins)
+        for (name, version) in own_component_pins(st, ws_packages, root_deps) {
+            if seen.contains(name.as_str()) {
+                continue;
+            }
+            if let Some(r) = range::Range::parse(&version) {
+                out.push((st.id.clone(), name, version, r));
             }
         }
     }
@@ -6138,6 +6360,20 @@ fn wanted_packages(
     // (a component depending on it decides its version; an env's peer or the policy overrides it after)
     for (name, range) in unprovided_peers {
         wanted.entry(name).or_insert(range);
+    }
+    // a first install (no root version yet): a component's own range the root's wanted one may not give it (its pin
+    // 0.0.29, the other components' 2.0.0) is resolved too, for its node_modules - else only the next install has it.
+    // (Not one the workspace policy declares: the policy's range is the root's, and a config pin beside it is resolved
+    // with it, in install_settled)
+    for (_, name, raw, r) in own_ranges(report, comps, ws_packages, root_deps) {
+        if root_votes.contains_key(&name) || root_deps.contains_key(&name) {
+            continue;
+        }
+        let Some(w) = wanted.get(&name) else { continue };
+        if *w == raw || crate::semver::Semver::parse(w).is_some_and(|v| r.satisfies(&v)) {
+            continue;
+        }
+        extras.insert((name, raw));
     }
     let own_extras: HashSet<(String, String)> = extras.iter().cloned().collect();
     let mut out: Vec<(String, String)> = wanted.into_iter().collect();
@@ -7156,6 +7392,16 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn with_peer_groups_names_each_peer_once() {
+        let own: BTreeMap<String, String> = [("@mdx-js/react", "1.6.22"), ("@types/node", "12.20.4")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        assert_eq!(super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (another version of one of them gives way too; other groups keep their place)
+        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(zod@3.0.0)(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        assert_eq!(super::with_peer_groups("jest@29.7.0", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        assert_eq!(node_dir(&super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own)), "jest@29.7.0_@mdx-js+react@1.6.22_@types+node@12.20.4");
+    }
+
     /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
     #[test]
     fn a_pending_components_env_packages_stay_and_the_rest_is_as_planned() {
@@ -7231,10 +7477,8 @@ mod tests {
         versions.insert(("@acme/private".into(), "2.0.0".into()), "sha512-a".into());
         versions.insert(("left-pad".into(), "1.3.0".into()), "sha512-b".into());
         let failure = "@acme/private@2.0.0: https://registry.npmjs.org/@acme/private/-/private-2.0.0.tgz responded with HTTP 404 Not Found";
-        assert!(is_not_found_failure(failure));
-        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed"));
-        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed (expected sha512 …) (from http://mirror); npm: https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz responded with HTTP 404 Not Found"));
-        let gone: HashSet<(String, String)> = [failure].iter().filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+        assert_eq!(failure_id(failure), "@acme/private@2.0.0");
+        let gone: HashSet<(String, String)> = [failure].iter().filter_map(|f| parse_node_id(failure_id(f))).collect();
         prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
         assert!(!nodes.contains("@acme/private@2.0.0") && nodes.contains("left-pad@1.3.0"));
         assert_eq!(edges["app-lib@1.0.0"].iter().cloned().collect::<Vec<_>>(), vec!["left-pad@1.3.0".to_string()]);
@@ -7387,5 +7631,65 @@ mod tests {
         // an alias of another version is another dependency
         let mut e = json!({ "deps": ["string-width@5.1.2", "string-width@4.2.3"], "aliases": { "string-width@4.2.3": "string-width-cjs" } });
         assert!(!heal_lock_entry(&mut e, || panic!("no manifest needed")));
+    }
+
+    /// A link into a bitx runtime is read from its target on any home and with either separator: the runtime project,
+    /// the package (scoped or not) and the version its `.pnpm` directory names (before any `_<peers>` suffix); a
+    /// runtime root link has no version. Anything else isn't a runtime link.
+    #[test]
+    fn runtime_link_targets_are_parsed() {
+        use super::{parse_runtime_link, RuntimeLink};
+        let link = |project: &str, name: &str, version: Option<&str>| Some(RuntimeLink { project: project.into(), name: name.into(), version: version.map(String::from) });
+        let home = "/Users/x/.bitx/runtime/bit-2.2.164/node_modules";
+        assert_eq!(parse_runtime_link(&format!("{home}/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler")), link("bit-2.2.164", "@teambit/compiler", Some("1.0.1258")));
+        assert_eq!(
+            parse_runtime_link(&format!("{home}/.pnpm/@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0_@types+babel__core@7.20.5/node_modules/@teambit/compiler")),
+            link("bit-2.2.164", "@teambit/compiler", Some("1.0.1258"))
+        );
+        // (a hashed long name keeps its head: the version still leads it)
+        assert_eq!(
+            parse_runtime_link(&format!("{home}/.pnpm/@teambit+api-reference@1.0.1261_@teambit+legacy@2.1.0_@types+babel__core@7.20.5_@types+_74b7ef70e1da475e67515c0dfc2b4475/node_modules/@teambit/api-reference")),
+            link("bit-2.2.164", "@teambit/api-reference", Some("1.0.1261"))
+        );
+        assert_eq!(parse_runtime_link(&format!("{home}/.pnpm/chalk@4.1.2/node_modules/chalk")), link("bit-2.2.164", "chalk", Some("4.1.2")));
+        assert_eq!(parse_runtime_link(&format!("{home}/@teambit/compiler")), link("bit-2.2.164", "@teambit/compiler", None));
+        assert_eq!(
+            parse_runtime_link(r"\\?\C:\Users\x\.bitx\runtime\bit-2.2.150\node_modules\.pnpm\@teambit+react@1.0.900_react@19.0.0\node_modules\@teambit\react"),
+            link("bit-2.2.150", "@teambit/react", Some("1.0.900"))
+        );
+        assert_eq!(parse_runtime_link(r"C:\Users\x\.bitx\runtime\bit-2.2.164\node_modules\@teambit\bit"), link("bit-2.2.164", "@teambit/bit", None));
+        // not a runtime link, or not a package's directory
+        for t in [
+            "/Users/x/.bvm/versions/2.2.164/bit-2.2.164/node_modules/@teambit/compiler",
+            "/Users/x/.bitx/runtime/default-preview-1.0.10/node_modules/@teambit/react",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler/dist",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/lodash@4.17.21/node_modules/@teambit/compiler",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/@teambit",
+        ] {
+            assert_eq!(parse_runtime_link(t), None, "{t}");
+        }
+    }
+
+    /// The runtime's own copy (its root link's) is the one a dangling link goes to, only at the version it named.
+    #[test]
+    fn a_dangling_runtime_link_takes_the_runtimes_root_copy_at_its_version() {
+        use super::{parse_runtime_link, runtime_root_copy};
+        let rt = std::env::temp_dir().join(format!("bitx-rt-{}", uuid::Uuid::new_v4().simple())).join("bit-2.2.164/node_modules");
+        let own = rt.join(".pnpm/@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0/node_modules/@teambit/compiler");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("package.json"), r#"{"name":"@teambit/compiler","version":"1.0.1258"}"#).unwrap();
+        // another variant beside it: never taken
+        let other = rt.join(".pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("package.json"), r#"{"name":"@teambit/compiler","version":"1.0.1258"}"#).unwrap();
+        fs::create_dir_all(rt.join("@teambit")).unwrap();
+        crate::platform::link_dir_absolute(&own, &rt.join("@teambit/compiler")).unwrap();
+        let at = |t: &str| parse_runtime_link(t).unwrap();
+        let canonical = own.canonical().unwrap();
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler")), Some(canonical.clone()));
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/@teambit/compiler")), Some(canonical));
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1200/node_modules/@teambit/compiler")), None);
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+envs@1.0.1/node_modules/@teambit/envs")), None);
+        let _ = fs::remove_dir_all(rt.parent().unwrap().parent().unwrap());
     }
 }

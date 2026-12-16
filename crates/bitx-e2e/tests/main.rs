@@ -146,6 +146,7 @@ mod init_harmony_legacy;
 mod init_legacy;
 mod install_and_compile_legacy;
 mod install_aspects;
+mod install_component_dependency_peers;
 mod install_component_dependency_versions;
 mod install_core_aspects;
 mod install_declared_range;

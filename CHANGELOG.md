@@ -8,6 +8,97 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
+  that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
+  workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
+  legacy's per-component install does, whatever their peer range (`~0.0.27` or `>=0.0.27`). Before, every dependency
+  got the root's version and the component's preview failed on a file only the old version ships. Packages that only
+  reach the theme through another package get the component's version too. In the hoisted layout those packages are
+  copied into the component's folder, next to its version. The first install after upgrading lays node_modules out
+  again (bit.lock doesn't change), so a workspace installed by an earlier version gets the fix without a dependency
+  change.
+- A first `bitx install` resolves a component's own pinned version that the other components' version doesn't
+  satisfy. Before, only the next install resolved it, and updated bit.lock.
+- A package variant built for a component's own peer versions no longer names one peer twice
+  (`jest@29.7.0_@types+node@12.20.4_@mdx-js+react@1.6.22_@types+node@12.20.4`).
+- A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
+  against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
+  company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
+  removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
+  dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
+  such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
+  its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
+  tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
+  still used whenever it can be. Compiling these dependencies adds their compile time to the build: one compile run
+  before the build's own, once per env they use (a few seconds each; on a large workspace offline, 16 dependencies
+  over 4 envs took about a minute).
+- `bitx build --log <id>` (and the other bitx commands, such as `test` and `snap`) builds `<id>` with the log on.
+  `--log` takes the next argument only when it is a log level (`fatal`, `error`, `warn`, `info`, `debug`, `trace`,
+  `silly`, `profile`), as legacy's logger reads it, so a component named like a level is taken as the level, as in
+  legacy (`--log=info <id>` keeps it). Before, any next argument was taken as the level and the build ran on the
+  default selection, as legacy's own argument parser still does. Commands bitx passes on (`bitx git …`, an aspect's
+  own commands) keep their arguments as given.
+- A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
+  workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
+  Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
+  Bit's release lockfile names each package's directory by its peers, so another workspace's links kept the old names
+  until its next `bitx install`; node_modules copied from a home whose runtime has the other layout broke the same
+  way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
+  link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
+  with `bitx install` as the fix.
+- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
+  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
+  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files
+  couldn't run: no tests ran"). They used to be written as suites of 0 tests with no errors, so a CI reading the
+  JUnit file saw no failure. `bitx sign` and a native build show the tester's last 30 lines of output with those
+  errors.
+- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
+  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
+  as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried once the metadata
+  answered 404. A 400 from another registry, or for a package whose metadata bit.cloud serves, is retried and still
+  fails the install. A package pinned to a host that can't be reached is never replaced by or left out for the
+  registry's answer, and integrity checks are unchanged.
+- `bitx install` decides "not found" from the answer of the request that counts: a package pinned to a host that
+  answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
+  the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
+  install with that failure instead of being left out.
+- `bitx install` fetches each package's tarball once. Planning (reading which packages are aspects), the download
+  before the plan reads the packages, and the install's own download each fetched a package again when an earlier
+  step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A
+  failure the registry answered, or a package already fetched, is now reused by the rest of the install. A download
+  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass, and a
+  404 whose metadata didn't answer is asked again by the next step. A server error (5xx, 429) after a fetch's own
+  retries now fails the install rather than being tried again by a later step.
+- `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
+  dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
+  component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
+  failed task, never a component of a compile task it runs. A failed component reached through one that passed (its
+  declarations import it) is read from its source too.
+- A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
+  fails when its compile reports another env's component's error, as in legacy, even if that component's own
+  compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
+  its error is left out only on a dependent of its own env.
+
+## [0.1.0-beta.1] - 2026-12-15
+
+Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
+a company registry (it now comes from bit.cloud's registry), and package metadata that repeats a key.
+
+### Known issues
+
+- A partial build in the CI job (`bitx snap --build`, `bitx ci merge --build`, `bitx build <id>`) takes a dependency it
+  doesn't build from its published package. When that package can't be used (no registry access, a company registry
+  without credentials, or a dependency never exported), it falls back to the workspace copy, which has no type
+  declarations: a dependent whose types point at the dependency's `dist/*.d.ts` fails to type-check (TS2724). Legacy
+  compiles such a dependency with its env; bitx will in a later release.
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Fixed
+
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
   company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured
@@ -25,6 +116,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   beside it.
 - An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup
   failed)`), not that connections are being cut, and a name with no DNS record isn't retried.
+- Bit's runtime installs when npm's configuration names a company registry (an Artifactory): it comes from bit.cloud's
+  registry, from Bit's release lockfile, so a company registry's stale copy of a package (a version it doesn't list
+  yet) no longer stops it. When bit.cloud's registry can't be used from the network, it installs from the company
+  registry as before; `BITX_RUNTIME_REGISTRY=company` keeps it there.
+- An install reads a registry's package metadata that repeats a key (an Artifactory's copy can carry `modified` twice)
+  as npm and pnpm do, keeping the last value, instead of failing with "duplicate field".
 - `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
   build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
   binary it can run, and each platform's in CI, carries it.
@@ -36,6 +133,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   envs and tasks it counted, not only the time ("nothing to build" when nothing was).
 - A build's progress shows a status Bit's runtime repeats (`ensuring N capsule(s) …`, once per env) once, not a line
   each time without a terminal.
+- On Windows, a build error in CI (an annotation, the pull request's comment) names the file in the workspace
+  (`comp2/index.js(1,1)`), not its path in the build capsule (`C:\…\capsules\…\comp2\index.js`), and a failed mocha
+  test is annotated with its name and assertion rather than only "its output is in the log".
+- A new component with no env configured asks for its default env's packages (`@types/jest`, `@types/node`) as soon as
+  it's added: `bitx status` reports them missing and `bitx install` installs them. Before, they were only asked for
+  once the component was tagged, so a later snap could stop on packages nobody had installed.
 
 ## [0.1.0-beta.0] - 2026-12-14
 
@@ -1770,7 +1873,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...HEAD
+[0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
 [0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19
 [0.1.0-alpha.18]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...v0.1.0-alpha.18
