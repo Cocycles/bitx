@@ -1436,15 +1436,14 @@ fn bundle_errors_to_their_owner(tasks: &mut [TaskRun], capsules: &[Capsule]) {
 /// An error on a file of another component's capsule, filed under a component the task ran on: an env's compiler
 /// type-checks its components' dependencies too, and an older one files a dependency's error under whichever of its
 /// own components it was compiling (a dependency's type error shown on a component that doesn't even import it).
-/// It moves to the owner only when the owner has a row in the same task (still printed under the failing task); it's
-/// dropped only when the owner's own env already reports that exact error in this run (printed once); else it stays
-/// where the compile reported it - the owner's env may not check types at all, and a failed task always shows its
-/// error.
+/// It moves to the owner only when the owner has a row in the same task (still printed under the failing task); else
+/// it stays where the compile reported it, even when the owner's own env reports the same error: legacy's builder
+/// fails the row a compiler put it on (typescript-compiler 2.x pins every diagnostic of a run on its first project),
+/// the owner's env may not check types at all, and a failed task always shows its error. (A component of the task's
+/// own env always has a row in it; the build host leaves out the repeats its compile waves make, `compileInWaves`.)
 fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
     let owner = capsule_owner(capsules);
-    // what each task reports, as the host gave it: the "already reported by the owner's env" check reads these
-    let reported: Vec<Vec<(ComponentId, Vec<String>)>> = tasks.iter().map(|t| t.components.clone()).collect();
-    for (i, t) in tasks.iter_mut().enumerate() {
+    for t in tasks.iter_mut() {
         let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
         let mut moves: Vec<(ComponentId, String)> = Vec::new();
         for (id, errors) in t.components.iter_mut() {
@@ -1453,8 +1452,6 @@ fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
                 match owner(&e).filter(|o| o != id) {
                     // the owner's row in this task: printed there
                     Some(o) if rows.contains(&o) => moves.push((o, e)),
-                    // the owner's own env reports it already: printed once, there
-                    Some(o) if reported.iter().enumerate().any(|(j, r)| j != i && r.iter().any(|(rid, errs)| *rid == o && errs.contains(&e))) => {}
                     _ => keep.push(e),
                 }
             }
@@ -1662,10 +1659,11 @@ mod tests {
         let err = "/caps/utils.format-price/format-price.ts(13,9): error TS2322: Type 'string' is not assignable to type 'number'.".to_string();
         let own = "/caps/hooks.use-cart/use-cart.ts(1,1): error TS1: own".to_string();
         let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false };
-        // the owner's env reports it too: dropped from the other env's component
+        // the owner's env reports it too: it still fails the other env's component it was filed under, as legacy's
+        // builder fails it (typescript-compiler 2.x files it there)
         let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![err.clone()])])];
         reattribute_errors(&mut tasks, &capsules);
-        assert!(tasks[0].failed().next().is_none(), "{:?}", tasks[0].components);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]);
         assert_eq!(tasks[1].failed().count(), 1);
         // the owner has a row in the same task: moved there; the component's own errors stay
         let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()]), (id("acme.shop/utils/format-price"), vec![])])];
@@ -1917,9 +1915,10 @@ console.log(JSON.stringify([again, found === {linked:?}, none === undefined, ...
         assert_eq!(out, "[[0,1],[1]]");
     }
 
-    /// A diagnostic in another env's component's capsule that the dependent's compile reported (a TypeScript compile
-    /// type-checking the dependency's source through its package) stays on the dependent: the dependency's env may
-    /// not check types at all. Left out only when the dependency's own compile reported the same diagnostic.
+    /// A diagnostic in another component's capsule that the dependent's compile reported (a TypeScript compile
+    /// type-checking the dependency's source through its package) stays on the dependent. Left out only when that
+    /// component is of the dependent's own env (`ownEnv`: compiled in an earlier wave) and its own compile reported
+    /// the same diagnostic.
     #[test]
     fn another_envs_diagnostic_stays_on_the_dependent_unless_its_own_compile_reported_it() {
         let body = r#"
@@ -1932,10 +1931,15 @@ const opts = { realpath: () => undefined };
 const kept = attributeDiagnostics(result(), network, opts);
 const reported = attributeDiagnostics(result(), network, { ...opts, reportedOn: new Map([['s/lib', new Set([error])]]) });
 const other = attributeDiagnostics(result(), network, { ...opts, reportedOn: new Map([['s/lib', new Set(['another'])]]) });
-console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResults.map((row) => row.errors.length))));
+const reportedOn = new Map([['s/lib', new Set([error])]]);
+const otherEnv = attributeDiagnostics(result(), network, { ...opts, reportedOn, ownEnv: new Set(['s/app']) });
+const ownEnv = attributeDiagnostics(result(), network, { ...opts, reportedOn, ownEnv: new Set(['s/app', 's/lib']) });
+console.log(JSON.stringify([kept, reported, other, otherEnv, ownEnv].map((r) => r.componentsResults.map((row) => row.errors.length))));
 "#;
         let Some(out) = run_host_script("other-env", body) else { return };
-        assert_eq!(out, "[[1],[0],[1]]");
+        // (left out only for a component of the task's own env compiled in an earlier wave: another env's stays, as in
+        // legacy, whatever its own compile reported)
+        assert_eq!(out, "[[1],[0],[1],[1],[0]]");
     }
 
     /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't

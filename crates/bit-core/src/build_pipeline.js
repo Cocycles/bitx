@@ -798,10 +798,12 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
  * a comparable form (`capsuleOf`: a file TypeScript names through a junction, a short name or `/` separators on
  * Windows is still its capsule's). A diagnostic in a capsule that is one of the task's components goes to it; one in
  * a capsule that isn't (a dependency compiled as a referenced project, another env's component whose TypeScript
- * source this compile type-checks through its package) leaves this task's results only when that component's own
- * compile already reported it (`opts.reportedOn`: id -> its reported texts). Otherwise it is this compile's failure -
- * the other env's compiler may not type-check at all (one that copies or strips its sources): dropped, the builder
- * would have failed the task ("has failed", its dependents skipped) on results that show no error. A diagnostic that
+ * source this compile type-checks through its package) leaves this task's results only when that component is of
+ * this task's env (`opts.ownEnv`), compiled in an earlier wave, and its own compile already reported it
+ * (`opts.reportedOn`: id -> its reported texts): legacy compiles the env in one task, which reports it once. Another
+ * env's component's diagnostic on a row stays this compile's failure, as in legacy: only a compiler pinning
+ * diagnostics on a project of its own puts it there (typescript-compiler 2.x: every one on the first project built;
+ * compiler 5 leaves it to that component's env), and legacy's builder fails the row it is on. A diagnostic that
  * can't be placed (no capsule holds its file, or it isn't diagnostic text) is never dropped either: it stays on a row
  * the builder keeps - its own row when that is one of the task's components, else the task's first component.
  */
@@ -830,8 +832,9 @@ function attributeDiagnostics(result, network, opts = {}) {
       if (id && id !== from && rowOf.has(id)) {
         changed = true;
         byRow.get(rowOf.get(id)).errors.push(error);
-      } else if (id && id !== from && seeders.size && !seeders.has(id) && reportedOn(id).has(error)) {
-        // (another env's component whose own compile already reported it: once is enough)
+      } else if (id && id !== from && seeders.size && !seeders.has(id) && (!opts.ownEnv || opts.ownEnv.has(id)) && reportedOn(id).has(error)) {
+        // (a component of this env compiled in an earlier wave, whose compile already reported it: legacy compiles
+        // the env in one task, which reports it once)
         changed = true;
       } else if (seeders.size && from && !seeders.has(from) && id !== from) {
         // (on a row the builder drops - no capsule holds it, or its component has no row of its own: kept on the
@@ -930,14 +933,20 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   };
   // components whose compile failed, or that weren't compiled for it: by id, the dependency that failed
   const broken = new Map();
-  // capsules whose source `types` is back (`showSource`): a failed dependency, and the failed ones its source imports
+  // capsules whose source `types` is back (`showSource`): every failed component a compile reads, through any chain
+  // of dependencies - a passed one's declarations import a failed one too (one its tsconfig references, which waits
+  // on nothing), and legacy reads that one's source
   const shown = new Set();
-  const showFailed = (id) => {
-    for (const stack = [id]; stack.length; ) {
+  const showFailed = (ids) => {
+    const seen = new Set();
+    for (const stack = [...ids]; stack.length; ) {
       const d = stack.pop();
-      if (shown.has(d) || !broken.has(d)) continue;
-      shown.add(d);
-      if (capsuleDirs.has(d)) showSource(capsuleDirs.get(d));
+      if (seen.has(d)) continue;
+      seen.add(d);
+      if (broken.has(d) && !shown.has(d)) {
+        shown.add(d);
+        if (capsuleDirs.has(d)) showSource(capsuleDirs.get(d));
+      }
       stack.push(...(deps.get(d) || []));
     }
   };
@@ -951,9 +960,9 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     const context = contexts[envId];
     const { capsuleNetwork, components } = context;
     const entries = run.filter(({ env }) => env.id === envId);
+    // (a failed dependency: compiled against its source, as legacy's capsule has it)
+    showFailed(wave.flatMap((id) => deps.get(id) || []));
     for (const id of wave) {
-      // (a failed dependency: compiled against its source, as legacy's capsule has it)
-      for (const d of waitsOn(id)) showFailed(d);
       const failedReached = (throughPackages.get(id) || []).find((d) => broken.has(d) && !hasDeclarations(d));
       if (failedReached) {
         broken.set(id, broken.get(failedReached));
@@ -1001,7 +1010,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           if (ownExecute) task.execute = execute;
           else delete task.execute;
         }
-        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn });
+        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn, ownEnv: new Set(componentsOf(envId)) });
         debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
         results.get(entry).push(result);
         for (const r of result.componentsResults || []) {

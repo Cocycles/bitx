@@ -11,7 +11,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
   dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
   component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
-  failed task, never a component of a compile task it runs.
+  failed task, never a component of a compile task it runs. A failed component reached through one that passed (its
+  declarations import it) is read from its source too.
+- A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
+  fails when its compile reports another env's component's error, as in legacy, even if that component's own
+  compile reported the same error.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

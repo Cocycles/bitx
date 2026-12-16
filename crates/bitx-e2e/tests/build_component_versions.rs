@@ -215,6 +215,68 @@ fn a_dependent_on_another_env_of_a_failed_dependency_passes_when_its_compiler_le
     assert!(h.path("build/app/dist/index.d.ts").exists(), "{}", out.out);
 }
 
+/// A failed component read through one that passed: `lib` (a type error) and `mid` (re-exporting it) on an env that
+/// reports each component's own diagnostics, compiled together - `lib` fails, `mid` passes - and `app` on the strict
+/// env importing `mid`. `mid`'s declarations import `lib`, which legacy's capsule resolves to its source: `app`
+/// type-checks `lib`'s source and fails with its error, not with `lib`'s failed compile's declarations.
+#[test]
+fn a_failed_component_read_through_a_passed_one_is_read_from_its_source() {
+    let h = Helper::new_with_scope(R);
+    h.write("own-env/own-env.bit-env.ts", &own_diagnostics_env());
+    h.write("own-env/index.ts", "export { StrictEnv } from './own-env.bit-env';\n");
+    h.write("strict-env/strict-env.bit-env.ts", STRICT_ENV);
+    h.write("strict-env/index.ts", "export { StrictEnv } from './strict-env.bit-env';\n");
+    h.bit("add own-env");
+    h.bit("add strict-env");
+    h.bit("env set own-env teambit.envs/env");
+    h.bit("env set strict-env teambit.envs/env");
+    h.write("lib/index.ts", FAILING_LIB);
+    h.write("mid/index.ts", &format!("export {{ label }} from '@{R}/lib';\n"));
+    h.write("app/index.ts", &format!("import {{ label }} from '@{R}/mid';\n\nexport const title: string = label('x');\n"));
+    h.bit("add lib");
+    h.bit("add mid");
+    h.bit("add app");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set lib {R}/own-env"));
+    h.bit(&format!("env set mid {R}/own-env"));
+    h.bit(&format!("env set app {R}/strict-env"));
+    h.bit("install");
+    let out = h.run("build --dir build app mid lib");
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    let failure = &out.out[out.out.find("Failed task").unwrap_or_else(|| panic!("{}", out.out))..];
+    assert!(failure.contains(&format!("component: {R}/app")) && failure.contains("lib/index.ts: TS2322"), "{}", out.out);
+    assert!(!failure.contains(&format!("component: {R}/mid")), "{}", out.out);
+}
+
+/// A typescript-compiler 2.x dependent (every diagnostic of its run on the first project built: the dependent) of
+/// another env's failed dependency, read from its source: the dependency's error is on the dependent's row, and fails
+/// it as legacy's builder does - even though the dependency's own compile (typescript-compiler 5) reported the same
+/// text. Only a component of the dependent's own env, compiled in an earlier wave, has it left out.
+#[test]
+fn a_typescript_compiler_2_dependent_of_another_envs_failed_dependency_fails_with_its_error() {
+    let h = Helper::new_with_scope(R);
+    h.write("ts2-env/ts2-env.bit-env.ts", crate::build_ts_extension_imports::TS2_ENV);
+    h.write("ts2-env/index.ts", "export { Ts2Env } from './ts2-env.bit-env';\n");
+    h.bit("add ts2-env");
+    h.bit("env set ts2-env teambit.envs/env");
+    h.write("lib/index.ts", FAILING_LIB);
+    h.write("app/index.ts", &format!("import {{ label }} from '@{R}/lib';\n\nexport const title: string = label('x');\n"));
+    h.bit("add lib");
+    h.bit("add app");
+    h.bit("install");
+    h.bit("compile");
+    h.bit("env set lib teambit.harmony/node");
+    h.bit(&format!("env set app {R}/ts2-env"));
+    h.bit("install");
+    let out = h.run_with("build --dir build app lib", &[("BITX_DEBUG_DIAGNOSTICS", "1")]);
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    let failure = &out.out[out.out.find("Failed task").unwrap_or_else(|| panic!("{}", out.out))..];
+    assert!(failure.contains(&format!("component: {R}/app")) && failure.contains(&format!("component: {R}/lib")), "{}", out.out);
+}
+
 /// A strict dependent importing a registry package that re-exports a workspace aspect (the package pins a published
 /// version of it; the workspace's one copy of an aspect is its component), whose source has an error only strict mode
 /// reports: the aspect compiles first, as a dependency would, and the dependent's compile reads its declarations
