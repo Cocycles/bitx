@@ -174,6 +174,10 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
     if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
         cmd.arg("--max-old-space-size=8192");
     }
+    // (the workspace's links the runtime's layout left dangling: re-pointed before env code requires them)
+    if let Ok(ws) = std::env::current_dir().map_err(anyhow::Error::from).and_then(|d| crate::workspace::Workspace::find(&d)) {
+        crate::install::heal_runtime_links(&ws.root);
+    }
     // Bit's core aspects (`@teambit/compiler`...), always there for env code in legacy: the installed runtime's
     if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
