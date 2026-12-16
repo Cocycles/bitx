@@ -206,6 +206,70 @@ fn the_preview_and_templates_fall_back_to_the_company_registry_or_stay_on_it() {
     }
 }
 
+/// A loopback stand-in for bit.cloud's registry that has nothing (404 to every request) and records each request's
+/// `Authorization` header ("" without one)
+fn recording_empty_registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/npm", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut auth = String::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                if let Some((_, v)) = line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                    auth = v.trim().to_string();
+                }
+                line.clear();
+            }
+            record.lock().unwrap().push(auth);
+            let _ = (&stream).write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (url, seen)
+}
+
+/// An unscoped `_authToken` in the user's `.npmrc` (no `registry=` beside it: the company registry is set in the global
+/// config) is the company registry's: while Bit's runtime, the default preview and the core templates are routed to
+/// bit.cloud's registry it never goes there - and once each falls back to the company registry, which requires it,
+/// it's sent there.
+#[test]
+fn an_unscoped_token_never_goes_to_bit_cloud() {
+    let h = Helper::new();
+    let rt = h.root.join("home/.bitx/runtime");
+    for e in fs::read_dir(&rt).into_iter().flatten().flatten() {
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            unlink(&e.path());
+        }
+    }
+    let secret = "unscoped-company-secret";
+    let company = h.extra_npm_registry("company", &["--require-token", secret]);
+    company.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+    for (name, version) in OTHERS {
+        company.publish(&h, &Package::new(name, version));
+    }
+    fs::write(h.root.join("home/.npm-globalconfig"), format!("registry={}/\n", company.url)).unwrap();
+    fs::write(h.root.join("home/.npmrc"), format!("_authToken={secret}\n")).unwrap();
+    let (cloud_url, seen) = recording_empty_registry();
+    let env = [("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    let r = install_runtime(&h, &outside(&h), &env);
+    assert_eq!(r["installed"], true, "{r:#}");
+    assert!(rt.join(format!("bit-{BIT}/node_modules/@teambit/bit/package.json")).exists());
+    assert!(rt.join("default-preview-1.0.10-2/node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "bit.cloud's stand-in was never asked");
+    assert!(seen.iter().all(|a| !a.contains(secret)), "the company's token went to bit.cloud's registry: {seen:?}");
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    for what in ["Bit's runtime", "the default preview", "the core templates"] {
+        assert!(log.contains(&format!("{what}: from {cloud_url} failed, installing it from ")), "{what}\n{log}");
+    }
+}
+
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
 /// reported as updated, and current after (`BITX_RUNTIME_LOCK` names the stand-in release lockfile).
 #[test]
