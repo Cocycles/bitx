@@ -2877,7 +2877,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .collect()
     });
     let mut meta_failures = Vec::new();
-    // the failures (by `name@version`) that are the registry saying the package isn't there: left out, not an error
+    // the failures (each failure's own message: a version's earlier failure is no answer for its later one) that are the
+    // registry saying the package isn't there: left out, not an error
     let not_there: std::sync::Mutex<HashSet<String>> = Default::default();
     for (key, r) in resolved {
         match r {
@@ -2889,10 +2890,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 versions.insert(key, i);
             }
             Err(e) => {
+                let failure = format!("{}@{}: {e:#}", key.0, key.1);
                 if registry::not_found(&e) {
-                    not_there.lock().unwrap().insert(format!("{}@{}", key.0, key.1));
+                    not_there.lock().unwrap().insert(failure.clone());
                 }
-                meta_failures.push(format!("{}@{}: {e:#}", key.0, key.1))
+                meta_failures.push(failure)
             }
         }
     }
@@ -2982,10 +2984,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         }
                     }
                     Err(e) => {
+                        let failure = format!("{name}@{ver}: {e:#}");
                         if registry::not_found(&e) {
-                            not_there.lock().unwrap().insert(format!("{name}@{ver}"));
+                            not_there.lock().unwrap().insert(failure.clone());
                         }
-                        failed.lock().unwrap().push((format!("{name}@{ver}"), format!("{name}@{ver}: {e:#}")))
+                        failed.lock().unwrap().push((format!("{name}@{ver}"), failure))
                     }
                 }
                 if tick {
@@ -3035,7 +3038,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (a workspace's install only: bitx's own installs in ~/.bitx - Bit's runtime, the default preview - must be
         // complete, and fail as they were)
         let not_there = not_there.into_inner().unwrap();
-        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| not_there.contains(failure_id(f))) {
+        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| not_there.contains(f)) {
             let gone: HashSet<(String, String)> = meta_failures.iter().chain(download_failed.iter()).filter_map(|f| parse_node_id(failure_id(f))).collect();
             prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
             report.unresolved.extend(meta_failures.drain(..).chain(download_failed));

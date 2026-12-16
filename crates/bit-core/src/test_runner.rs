@@ -288,6 +288,7 @@ fn write_unreported(group: &Group, results: &Path, code: i32, ws_root: &Path) {
     let said = std::fs::read_to_string(crash_file(results)).ok().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     let why = match said {
         Some(m) => format!("the tester failed before it ran this spec file: {}", m.chars().take(4000).collect::<String>()),
+        None if code < 0 => format!("the tester was ended by a signal ({}) before it reported this spec file (its output is in the log)", -code),
         None => format!("the tester exited with code {code} before it reported this spec file (its output is in the log)"),
     };
     let files: Vec<Value> = group
@@ -299,7 +300,7 @@ fn write_unreported(group: &Group, results: &Path, code: i32, ws_root: &Path) {
     let _ = std::fs::write(results, Value::Array(files).to_string());
 }
 
-/// [`run`]'s tester: its exit code (-1 when a signal ended it), None for a group nothing ran for (a tester bitx can't
+/// [`run`]'s tester: its exit code (the signal's number negated when a signal ended it), None for a group nothing ran for (a tester bitx can't
 /// run) or whose runner says only whether it passed (a core env's).
 fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<Option<i32>> {
     crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
@@ -414,7 +415,11 @@ fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<O
         }
         Runner::Unsupported(_) => return Ok(None),
     };
-    Ok(Some(status.code().unwrap_or(-1)))
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    Ok(Some(status.code().unwrap_or_else(|| signal.map(|s| -s).unwrap_or(-1))))
 }
 
 thread_local! {
@@ -859,6 +864,11 @@ mod tests {
         write_unreported(&group, &results, 134, &dir);
         let read: Vec<FileResult> = serde_json::from_slice(&std::fs::read(&results).unwrap()).unwrap();
         assert!(read[0].error.as_deref().unwrap().contains("exited with code 134"), "{read:?}");
+        // ended by a signal (SIGKILL): said so, not as an exit code
+        let _ = std::fs::remove_file(&results);
+        write_unreported(&group, &results, -9, &dir);
+        let read: Vec<FileResult> = serde_json::from_slice(&std::fs::read(&results).unwrap()).unwrap();
+        assert!(read[0].error.as_deref().unwrap().contains("ended by a signal (9)"), "{read:?}");
         // a run that reported keeps its results
         std::fs::write(&results, "[]").unwrap();
         write_unreported(&group, &results, 1, &dir);

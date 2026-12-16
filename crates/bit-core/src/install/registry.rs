@@ -600,7 +600,7 @@ pub fn transient(err: &str) -> bool {
     if let Some(status) = err.split("HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()) {
         // (a 400 from a registry that isn't bit.cloud answering a token-less request: a proxy's hiccup as often as
         // not - retried, then it fails the install; see `definitive`)
-        return matches!(status, 408 | 409 | 425 | 429) || status >= 500 || (status == 400 && !definitive(err) && !bit_registry_tarball_400(err));
+        return matches!(status, 408 | 409 | 425 | 429) || status >= 500 || (status == 400 && !definitive(err));
     }
     let e = err.to_lowercase();
     ["timed out", "timeout", "no complete response", "connection", "broke off", "reset", "broken pipe", "unexpected eof", "dns", "lookup", "temporarily", "network", "io error", "io:", "os error", "tls"]
@@ -632,37 +632,61 @@ pub fn definitive(err: &str) -> bool {
     }
 }
 
-/// A registry's answer that a package isn't there for this install, though not a 404 for the request itself (bit.cloud's
-/// 400 for the tarball of a private package the token can't read, its metadata answered 404): the install leaves it out
-/// and lists it, as it does a 404 ([`not_found`]).
+/// A package fetch's failure whose not-found question was settled where it was put together, from the status of the
+/// request that decides it - not from the first status its text quotes. The registry's answer that the package isn't
+/// there though not a 404 for the request itself (bit.cloud's 400 for the tarball of a private package the token can't
+/// read, its metadata answered 404; the registry standing in for a pinned host answering 404 or 410); or a failure
+/// joining several requests' answers, decided by the one that counts (the alternate tarball's, not the first URL's 404).
 #[derive(Debug)]
-pub struct NotFound(pub String);
+pub struct Decided {
+    message: String,
+    not_found: bool,
+}
 
-impl std::fmt::Display for NotFound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl Decided {
+    /// The registry's answer that the package isn't there: left out of the install and listed ([`not_found`]).
+    pub fn not_found(message: String) -> anyhow::Error {
+        anyhow::Error::new(Decided { message, not_found: true })
+    }
+
+    /// A failure that isn't the package not being there, whatever statuses its text quotes: it fails the install.
+    pub fn failure(message: String) -> anyhow::Error {
+        anyhow::Error::new(Decided { message, not_found: false })
     }
 }
 
-impl std::error::Error for NotFound {}
+impl std::fmt::Display for Decided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
-/// Whether a package's fetch failed with the registry saying it isn't there: a [`NotFound`] answer, or the request's
-/// HTTP status 404 - not a mismatched integrity (whose fallback lookups may answer 404 too: that one stays an error,
-/// `--accept-registry-integrity` decides it), nor another status, nor no answer.
+impl std::error::Error for Decided {}
+
+/// Whether a package's fetch failed with the registry saying it isn't there: what a [`Decided`] failure says, else the
+/// request's HTTP status 404 - not a mismatched integrity (whose fallback lookups may answer 404 too: that one stays an
+/// error, `--accept-registry-integrity` decides it), nor another status, nor no answer.
 pub fn not_found(e: &anyhow::Error) -> bool {
-    if e.chain().any(|c| c.downcast_ref::<NotFound>().is_some()) {
-        return true;
+    if let Some(d) = e.chain().find_map(|c| c.downcast_ref::<Decided>()) {
+        return d.not_found;
     }
     let msg = format!("{e:#}");
     !msg.contains("integrity check failed") && http_status(&msg) == Some(404)
 }
 
-/// Whether a request's failure is bit.cloud's registry answering HTTP 400 for a tarball: the same answer every time
-/// (a private package the token can't read), so it isn't retried - [`private_on_bit_registry`] then reads its metadata.
+/// Whether a request's failure is bit.cloud's registry answering HTTP 400 for a tarball - a private package the token
+/// can't read when its metadata answers 404 too (`Downloader::get_bytes` asks before it retries one).
 fn bit_registry_tarball_400(err: &str) -> bool {
     let Some((head, _)) = err.split_once(" responded with HTTP ") else { return false };
     let url = head.rsplit(char::is_whitespace).next().unwrap_or(head);
     http_status(err) == Some(400) && on_bit_registry(url) && url.contains("/-/")
+}
+
+/// The packument URL of a tarball on `registry` (`{registry}/@scope/name/-/name-1.0.0.tgz` → `{registry}/@scope%2Fname`).
+fn packument_of_tarball(registry: &str, url: &str) -> Option<String> {
+    let rest = url.strip_prefix(registry.trim_end_matches('/'))?.strip_prefix('/')?;
+    let (name, _) = rest.split_once("/-/")?;
+    (!name.is_empty()).then(|| format!("{}/{}", registry.trim_end_matches('/'), name.replacen('/', "%2F", 1)))
 }
 
 /// Whether a tarball's failure (`err`, for `url`) is bit.cloud's registry saying the package is private and not for
@@ -720,7 +744,13 @@ fn hint_once(e: anyhow::Error) -> anyhow::Error {
     if msg.matches(hint.as_str()).count() < 2 {
         return e;
     }
-    anyhow!("{}{hint}", msg.replace(hint.as_str(), ""))
+    let message = format!("{}{hint}", msg.replace(hint.as_str(), ""));
+    // (what a [`Decided`] failure settled stays settled)
+    match e.chain().find_map(|c| c.downcast_ref::<Decided>()) {
+        Some(d) if d.not_found => Decided::not_found(message),
+        Some(_) => Decided::failure(message),
+        None => anyhow!(message),
+    }
 }
 
 /// One message for an install whose failures are (nearly) all connections to one host that failed below HTTP - a
@@ -956,7 +986,12 @@ impl Downloader {
             Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.packument_tarball(regs, &registry, name, version) {
                 Ok(Some(alt)) if alt != url => {
                     regs.remember_tarball(name, version, &alt);
-                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
+                    // (not found or not by the alternate's own answer: the first URL's 404 says nothing once the
+                    // packument names another - a 5xx from the alternate fails the install with its error)
+                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| {
+                        let message = format!("{e:#}; {alt}: {t:#}");
+                        if not_found(&t) { Decided::not_found(message) } else { Decided::failure(message) }
+                    });
                     if r.is_ok() {
                         regs.moved.lock().unwrap().insert(format!("{name}@{version}"));
                     }
@@ -967,7 +1002,7 @@ impl Downloader {
                 // listed, like any version the registry doesn't have. Only there: another registry's 400, or a 400
                 // for a package whose metadata it serves, is no answer about the package and still fails the install
                 Err(m) if private_on_bit_registry(&url, &format!("{e:#}"), &format!("{m:#}")) => {
-                    Err(anyhow::Error::new(NotFound(format!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)"))))
+                    Err(Decided::not_found(format!("{e:#}; its metadata: {m:#} (bit.cloud's registry answers so for a private package this token can't read)")))
                 }
                 _ => Err(e),
             },
@@ -1044,13 +1079,15 @@ impl Downloader {
                 Err(anyhow!("{e:#} (the configured registry {registry} doesn't serve {name}@{version} either: it answered {status})"))
             }
             Err(t) if below_http => Err(anyhow!("{e:#}; {alt}: {t:#}")),
-            // the pinned host answered 404/410, and so did the registry: not found on either - left out as such, with
-            // a word on the credentials an Artifactory-style registry answers 404 without
-            Err(t) if matches!(http_status(&format!("{t:#}")), Some(404 | 410)) => {
+            // the pinned host answered 404/410, and so did the registry: not found on either - left out as such (by the
+            // registry's own status: the pinned host's 410 first in the text is no reason to fail), with a word on the
+            // credentials an Artifactory-style registry answers 404 without. Only the recorded integrity was accepted
+            // from the registry: a private package is never replaced by another under its name
+            Err(t) if !format!("{t:#}").contains("integrity check failed") && matches!(http_status(&format!("{t:#}")), Some(404 | 410)) => {
                 let host = super::npm_config::host_of(pinned).unwrap_or_default();
-                Err(anyhow!(
+                Err(Decided::not_found(format!(
                     "{e:#}; {alt}: {t:#} (an Artifactory-style registry answers 404 to a request it isn't authorised for: this may be missing credentials for {host})"
-                ))
+                )))
             }
             // the pinned host answered 404/410 and the registry failed otherwise (5xx after its retries, a refused
             // token): the registry's failure, without the pinned host's status - not a package the registries "couldn't
@@ -1059,6 +1096,15 @@ impl Downloader {
                 let status = http_status(&format!("{e:#}")).map(|s| s.to_string()).unwrap_or_default();
                 Err(anyhow!("{t:#} (the registry stood in for {pinned}, which its host no longer serves: it answered {status})"))
             }
+        }
+    }
+
+    /// Whether the packument of the tarball at `url` (on `registry`) answers HTTP 404.
+    fn packument_404(&self, regs: &Registries, registry: &str, url: &str) -> bool {
+        let Some(packument) = packument_of_tarball(registry, url).or_else(|| packument_of_tarball(&bit_registry(), url)) else { return false };
+        match self.get_json_deadline(regs, registry, &packument, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8") {
+            Err(m) => http_status(&format!("{m:#}")) == Some(404),
+            Ok(_) => false,
         }
     }
 
@@ -1144,7 +1190,14 @@ impl Downloader {
                         regs.note_answered(&url);
                     }
                     // (a 404, a refused token: the same answer next time)
-                    if !transient(&format!("{e:#}")) {
+                    let msg = format!("{e:#}");
+                    if !transient(&msg) {
+                        return Err(e);
+                    }
+                    // bit.cloud's 400 for a tarball whose metadata it answers 404: a private package the token can't
+                    // read, the same answer every time - not retried. A 400 for a package whose metadata it serves (or
+                    // that fails otherwise) gets the retries any 400 does
+                    if attempt == 1 && bit_registry_tarball_400(&msg) && self.packument_404(regs, &registry, &url) {
                         return Err(e);
                     }
                     last = Some(e);
@@ -1553,19 +1606,37 @@ mod retry_tests {
         assert!(!private_on_bit_registry(&bit, &tgz_400, &format!("{}/@acme%2Futils responded with HTTP 503 Service Unavailable", bit_registry())));
         assert!(!private_on_bit_registry(&bit, &tgz_400, "timeout: global"));
         assert!(!private_on_bit_registry(&bit, &format!("{bit} responded with HTTP 500 Internal Server Error"), &meta_404));
-        // bit.cloud's 400 for its tarball isn't retried (the same answer every time); another registry's is
-        assert!(!transient(&tgz_400));
+        // a 400 is retried as any is - bit.cloud's tarball 400 is held back only once its packument answered 404
+        // (`get_bytes` asks it): the packument's URL is the tarball's package on the same registry
+        assert!(transient(&tgz_400) && bit_registry_tarball_400(&tgz_400));
         assert!(transient("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request"));
-        assert!(transient(&format!("{}/@acme%2Futils responded with HTTP 400 Bad Request", bit_registry())), "not a tarball");
+        assert!(!bit_registry_tarball_400("https://registry.example.com/@acme/utils/-/utils-1.0.0.tgz responded with HTTP 400 Bad Request"));
+        assert!(!bit_registry_tarball_400(&format!("{}/@acme%2Futils responded with HTTP 400 Bad Request", bit_registry())), "not a tarball");
+        assert_eq!(packument_of_tarball(&bit_registry(), &bit).as_deref(), Some(format!("{}/@acme%2Futils", bit_registry()).as_str()));
+        assert_eq!(packument_of_tarball("https://r/npm/", "https://r/npm/left-pad/-/left-pad-1.3.0.tgz").as_deref(), Some("https://r/npm/left-pad"));
+        assert_eq!(packument_of_tarball("https://r/npm", "https://other/npm/left-pad/-/left-pad-1.3.0.tgz"), None);
     }
 
-    /// Left out as not found: the registry's 404 for the request, or a [`NotFound`] answer - decided by the status and
-    /// the answer's kind, not by a "404" anywhere in the text.
+    /// Left out as not found: the registry's 404 for the request, or what a [`Decided`] failure settled - decided by the
+    /// status of the request that counts, not by a "404" anywhere in the text.
     #[test]
     fn not_found_is_the_status_or_the_answer() {
         assert!(not_found(&anyhow!("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found")));
-        assert!(not_found(&anyhow::Error::new(NotFound("https://r/x/-/x-1.0.0.tgz responded with HTTP 400 Bad Request; its metadata: …".into()))));
-        assert!(not_found(&anyhow::Error::new(NotFound("x".into())).context("fetching x@1.0.0")));
+        assert!(not_found(&Decided::not_found("https://r/x/-/x-1.0.0.tgz responded with HTTP 400 Bad Request; its metadata: …".into())));
+        assert!(not_found(&Decided::not_found("x".into()).context("fetching x@1.0.0")));
+        // the registry standing in for a pin that answered 410, itself answering 404: not found (the 410 comes first)
+        assert!(not_found(&Decided::not_found("https://pinned/x-1.0.0.tgz responded with HTTP 410 Gone; https://r/x/-/x-1.0.0.tgz: https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found".into())));
+        // the first URL's 404, then the packument's alternate failing with a 5xx: the alternate's failure, not "not found"
+        assert!(!not_found(&Decided::failure("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/x.tgz: https://cdn/x.tgz responded with HTTP 503 Service Unavailable".into())));
+        // what was settled survives `hint_once` joining the hint
+        let hint = not_logged_in_hint();
+        for settled in [true, false] {
+            // (each message's first status says the opposite of what was settled)
+            let m = if settled { format!("a responded with HTTP 400; {hint}; b responded with HTTP 404; {hint}") } else { format!("a responded with HTTP 404; {hint}; b responded with HTTP 503; {hint}") };
+            let e = hint_once(if settled { Decided::not_found(m) } else { Decided::failure(m) });
+            assert_eq!(format!("{e:#}").matches(hint.as_str()).count(), 1);
+            assert_eq!(not_found(&e), settled);
+        }
         for e in [
             "https://r/x/-/x-1.0.0.tgz responded with HTTP 400 Bad Request; not 404",
             "https://r/x/-/x-1.0.0.tgz responded with HTTP 503 Service Unavailable (the registry stood in for a pin; it answered 404)",

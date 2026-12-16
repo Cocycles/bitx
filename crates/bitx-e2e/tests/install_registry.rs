@@ -292,7 +292,9 @@ fn a_bit_registry_400_for_a_private_package_leaves_it_out() {
     let store = h.root.join("fresh-store").display().to_string();
     let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &private.url)]);
     assert!(r.ok, "{}", r.out);
+    // (not retried: its metadata answered 404 - each fetch asks the tarball once, then the metadata)
     assert!(private.asked("design.private-1.0.0.tgz"), "the tarball wasn't asked for: {:?}", private.heads());
+    assert!(!private.retried("design.private", "design.private-1.0.0.tgz"), "{:?}", private.heads());
     assert!(r.out.contains("@acme/design.private@1.0.0") && r.out.contains("HTTP 400"), "{}", r.out);
     assert!(r.out.contains("couldn't resolve"), "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
@@ -305,6 +307,8 @@ fn a_bit_registry_400_for_a_private_package_leaves_it_out() {
     let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &odd.url)]);
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains("HTTP 400"), "{}", r.out);
+    // (its metadata served: the 400 gets a 400's retries)
+    assert!(odd.retried("design.private", "design.private-1.0.0.tgz"), "the 400 wasn't retried: {:?}", odd.heads());
 }
 
 /// `bitx doctor` names Bit's registry as the default and that it gets the bit.cloud token (never the token itself).
@@ -538,6 +542,14 @@ impl Front {
     fn asked(&self, part: &str) -> bool {
         let part = part.to_lowercase();
         self.heads().iter().any(|h| h.lines().next().is_some_and(|l| l.contains(&part)))
+    }
+
+    /// Whether a request for `path` was retried: asked again with no request for its package (`package`, a path part)
+    /// in between - its packument looked up, say.
+    fn retried(&self, package: &str, path: &str) -> bool {
+        let (package, path) = (package.to_lowercase(), path.to_lowercase());
+        let lines: Vec<String> = self.heads().iter().filter_map(|h| h.lines().next().map(str::to_string)).filter(|l| l.contains(&package)).collect();
+        lines.windows(2).any(|w| w[0].contains(&path) && w[1].contains(&path))
     }
 }
 
