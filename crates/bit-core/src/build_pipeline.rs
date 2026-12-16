@@ -84,9 +84,6 @@ pub struct PipelineRun {
     pub components: HashMap<ComponentId, ComponentBuild>,
     /// whether the snap/tag pipeline ran (it doesn't after a failed build pipeline)
     pub deployed: bool,
-    /// the compile errors of dependencies outside the build, compiled only for their declarations ([`run`]): notes,
-    /// never the build's failures - (component, its errors)
-    pub notes: Vec<(String, Vec<String>)>,
 }
 
 /// Where a workspace's capsules go, one dir per workspace: where legacy keeps its own (~/Library/Caches on macOS and
@@ -1021,7 +1018,8 @@ fn is_native(aspect: &str, name: &str) -> bool {
 /// `compile_only`: the workspace components outside the build the root holds as workspace copies
 /// ([`link_root_node_modules`]). Those the capsules reach are compiled first, each with its own env's compiler, as
 /// legacy's compiler task compiles its dependency capsules: their declarations exist before a dependent compiles.
-/// Nothing else runs on them, and they're no part of the build's results: a compile error of theirs is a note.
+/// Nothing else runs on them. A compile of theirs that fails fails the build's compile task, as legacy's does: their
+/// rows are in the tasks then, attributed to them; they're never among the components the build records.
 pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root: &Path, opts: &PipelineOptions) -> Result<PipelineRun> {
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to run the build pipeline (none found on PATH)"))?;
     // Bit's builder loads the workspace as legacy does, from a .bitmap on disk: a manifest-mode workspace has its
@@ -1070,42 +1068,15 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root:
         let _ = t.join();
     }
     let _ = std::fs::remove_file(&script);
-    if let Ok(run) = &result {
-        print_notes(&run.notes);
-    }
     result
-}
-
-/// The compile errors of the dependencies compiled only for their declarations, after the build's output: legacy
-/// prints a dependency capsule's compile, and bitx doesn't fail the build on it - the dependency isn't built here,
-/// its dependents compiled against what it emitted (or its source).
-fn print_notes(notes: &[(String, Vec<String>)]) {
-    if notes.is_empty() {
-        return;
-    }
-    crate::progress::clear();
-    let mut out = String::new();
-    for (id, errors) in notes {
-        out.push_str(&format!("note: {id} is outside this build and was compiled only for its declarations; its compile failed, and its dependents compiled against what it has:\n"));
-        for e in errors.iter().take(20) {
-            for l in e.lines() {
-                out.push_str(&format!("  {l}\n"));
-            }
-        }
-        if errors.len() > 20 {
-            out.push_str(&format!("  … and {} more (build it to see all of them)\n", errors.len() - 20));
-        }
-    }
-    eprint!("{out}");
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(output_log()) {
-        let _ = f.write_all(out.as_bytes());
-    }
 }
 
 /// The host's conversation: the job, its questions answered, its result read.
 #[allow(clippy::too_many_arguments)]
 fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: &[Capsule], compile_only: &[Capsule], root: &Path, opts: &PipelineOptions, activity: &Watch, cache: &mut crate::task_cache::BuildCache) -> Result<PipelineRun> {
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the build pipeline host has no stdin"))?;
+    // (the tasks' rows: the build's components', and a compile-only dependency's when its compile failed)
+    let all: Vec<Capsule> = capsules.iter().chain(compile_only).cloned().collect();
     let stdout = read_lines(child.stdout.take().ok_or_else(|| anyhow!("the build pipeline host has no stdout"))?);
     let idle = idle_timeout();
     let mut cpu = CpuLiveness::new(Some(child.id()), idle);
@@ -1159,11 +1130,11 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
                 let answer = cache.handle(&msg);
                 send(&mut stdin, &answer)?;
             }
-            Some("result") => return Ok(read_result(&msg, capsules)),
+            Some("result") => return Ok(read_result(&msg, capsules, &all)),
             Some("error") => {
                 let task = msg["threw"]["name"].as_str().map(|name| (format!("{}:{name}", msg["threw"]["aspectId"].as_str().unwrap_or_default()), msg["threw"]["env"].as_str().map(String::from)));
                 let error = msg["error"].as_str().unwrap_or("failed").lines().take(12).collect::<Vec<_>>().join("\n");
-                return Err(PipelineThrew { tasks: read_tasks(&msg, capsules), task, error }.into());
+                return Err(PipelineThrew { tasks: read_tasks(&msg, &all), task, error }.into());
             }
             other => return Err(anyhow!("unexpected message from the build pipeline host: {other:?}")),
         }
@@ -1575,9 +1546,10 @@ fn error_text(e: &Value) -> String {
     }
 }
 
-fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
+/// `capsules`: the build's (what it records a build of); `all`: theirs and the compile-only dependencies' (rows of tasks).
+fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRun {
     let id_of = |s: &str| capsules.iter().find(|c| c.id.to_string() == s).map(|c| c.id.clone());
-    let tasks = read_tasks(msg, capsules);
+    let tasks = read_tasks(msg, all);
     let mut components = HashMap::new();
     for (key, c) in msg["components"].as_object().into_iter().flatten() {
         let Some(id) = id_of(key) else { continue };
@@ -1605,13 +1577,7 @@ fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
             },
         );
     }
-    let notes = msg["notes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| Some((n["id"].as_str()?.to_string(), n["errors"].as_array().into_iter().flatten().map(error_text).collect())))
-        .collect();
-    PipelineRun { tasks, components, deployed: msg["deployed"] == true, notes }
+    PipelineRun { tasks, components, deployed: msg["deployed"] == true }
 }
 
 #[cfg(test)]
@@ -1778,7 +1744,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "errorText", "noteCompileOnly", "notedCompileOnly", "setAsideCompileOnly"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "errorText", "recordCompileOnlyError", "recordedCompileOnlyError", "setAsideCompileOnly"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\nconst NO_MESSAGE = 'no message';\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -2003,31 +1969,33 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         assert_eq!(out, "[[1],[0],[1]]");
     }
 
-    /// A dependency compiled only for its declarations, rebuilt by the build's compile (a project reference): its row's
-    /// errors are notes, never the task's failure - but one in the task's own component's file goes to that component.
-    /// Its error on the dependent's row is left out when its own compile noted it already, else it's the dependent's.
-    /// A diagnostic in its files that no row has, and that its compile noted, isn't printed again.
+    /// A dependency compiled only for its declarations, rebuilt by the build's compile (a project reference), is reported
+    /// once: an error its own compile recorded (the build has it from that compile) leaves its row and the dependent's;
+    /// one it didn't report stays on its row, as legacy's compile task has its row; one in the task's own component's file
+    /// goes to that component. A diagnostic in its files that no row has, and that its compile recorded, isn't printed
+    /// again.
     #[test]
-    fn a_compile_only_dependencys_errors_are_notes_not_the_builds() {
+    fn a_compile_only_dependencys_errors_are_reported_once() {
         let body = r#"
 const cap = (id) => ({ path: `/caps/${id}`, component: comp(`s/${id}`) });
 const [lib, app] = [cap('lib'), cap('app')];
 const network = { graphCapsules: [lib, app], seedersCapsules: [app] };
 const libError = "/caps/lib/index.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.";
+const libNew = "/caps/lib/index.ts(4,1): error TS2304: Cannot find name 'y'.";
 const appError = "/caps/app/index.ts(3,1): error TS2304: Cannot find name 'x'.";
 const otherLib = "/caps/lib/other.ts(2,1): error TS2551: Property 'b' does not exist.";
-const state = () => ({ compileOnly: new Set(['s/lib']), notes: new Map([['s/lib', [libError]]]), compilingDependencies: false });
+const state = () => ({ compileOnly: new Set(['s/lib']), dependencyErrors: new Map([['s/lib', [libError]]]), compilingDependencies: false });
 const opts = { realpath: () => undefined };
-const st = state();
-const r = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError, appError] }, { component: app.component, errors: [libError, otherLib] }] }, network, st, opts);
+const r = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError, appError, libNew] }, { component: app.component, errors: [libError, otherLib] }] }, network, state(), opts);
 const rows = r.componentsResults.map((row) => [bare(row.component.id), row.errors.length]);
+const clean = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError] }, { component: app.component, errors: [] }] }, network, state(), opts).componentsResults.length;
 const unchanged = setAsideCompileOnly({ componentsResults: [{ component: lib.component, errors: [libError] }] }, network, { ...state(), compilingDependencies: true }, opts).componentsResults.length;
 const printed = [];
 placeReportedDiagnostics({ componentsResults: [{ component: app.component, errors: [] }] }, network, [{ text: libError, fileName: '/caps/lib/index.ts' }, { text: otherLib, fileName: '/caps/lib/other.ts' }], { ...opts, compileOnly: state(), print: (t) => printed.push(t) });
-console.log(JSON.stringify({ rows, notes: st.notes.get('s/lib').length, unchanged, printed: printed.length }));
+console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length }));
 "#;
         let Some(out) = run_host_script("compile-only", body) else { return };
-        assert_eq!(out, r#"{"rows":[["s/app",2]],"notes":1,"unchanged":1,"printed":1}"#);
+        assert_eq!(out, r#"{"rows":[["s/app",2],["s/lib",1]],"clean":1,"unchanged":1,"printed":1}"#);
     }
 
     /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't

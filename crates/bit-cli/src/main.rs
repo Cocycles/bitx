@@ -180,7 +180,7 @@ fn command_name() -> Option<String> {
     while i < args.len() {
         let a = &args[i];
         // (the global flags that take a value)
-        if a == "--token" || a == "--log" && args.get(i + 1).is_some_and(|v| matches!(v.as_str(), "debug" | "trace" | "info" | "warn" | "error" | "silly")) {
+        if a == "--token" || a == "--log" && args.get(i + 1).is_some_and(|v| LOG_LEVELS.contains(&v.as_str())) {
             i += 2;
             continue;
         }
@@ -245,6 +245,7 @@ fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
     if args.len() == 2 && args[1] == "-v" {
         args[1] = "--version".into();
     }
+    args = log_flag(args);
     if args.get(1).is_some_and(|a| a == "lane") {
         let next = args.get(2).and_then(|a| a.to_str());
         if next.is_none() || next.is_some_and(|a| a.starts_with('-') && !matches!(a, "-h" | "--help")) {
@@ -252,6 +253,38 @@ fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
         }
     }
     args
+}
+
+/// Legacy's log levels: what `--log <level>` takes (legacy's logger, getLevelFromArgv), and `profile`.
+const LOG_LEVELS: [&str; 8] = ["fatal", "error", "warn", "info", "debug", "trace", "silly", "profile"];
+
+/// `--log` takes the next argument only when it is a log level, as legacy's logger reads it (`--log`, `--log error`,
+/// `--log=error`): `bitx build --log <id>` builds `<id>` with the log on. (Legacy's argument parser, given no type for
+/// the flag, takes any next word as its value: `bit build --log <id>` loses the id and builds the default selection.)
+/// The flag becomes `--log=<level>`, so clap never takes a component for it.
+fn log_flag(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.into_iter().peekable();
+    while let Some(a) = it.next() {
+        // (after `--`, everything is an argument)
+        if a == "--" {
+            out.push(a);
+            out.extend(it);
+            break;
+        }
+        if a != "--log" {
+            out.push(a);
+            continue;
+        }
+        match it.peek().and_then(|n| n.to_str()).filter(|n| LOG_LEVELS.contains(n)) {
+            Some(level) => {
+                out.push(format!("--log={level}").into());
+                it.next();
+            }
+            None => out.push("--log=info".into()),
+        }
+    }
+    out
 }
 
 /// Windows: every inheritable handle of a process goes to each child it starts (Rust spawns with handle inheritance
@@ -273,6 +306,41 @@ fn no_inherited_std_handles() {
             if !h.is_null() && h as isize != -1 {
                 SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn args(line: &str) -> Vec<std::ffi::OsString> {
+        line.split(' ').map(Into::into).collect()
+    }
+
+    fn parsed(line: &str) -> String {
+        super::log_flag(args(line)).iter().map(|a| a.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// `--log` takes a log level only, as legacy's logger reads it: a component after it stays the command's.
+    #[test]
+    fn log_takes_only_a_level() {
+        assert_eq!(parsed("bit build --log comp1"), "bit build --log=info comp1");
+        assert_eq!(parsed("bit build comp1 --log"), "bit build comp1 --log=info");
+        assert_eq!(parsed("bit build --log error comp1"), "bit build --log=error comp1");
+        assert_eq!(parsed("bit test --log=debug comp1"), "bit test --log=debug comp1");
+        assert_eq!(parsed("bit snap --log --build"), "bit snap --log=info --build");
+        assert_eq!(parsed("bit run app -- --log x"), "bit run app -- --log x");
+    }
+
+    /// The commands taking ids parse them past `--log`: `bitx build --log <id>` builds `<id>` only.
+    #[test]
+    fn a_component_after_log_is_the_commands() {
+        use clap::FromArgMatches;
+        for line in ["bit build --log comp1", "bit test --log comp1", "bit snap --log comp1 -m msg"] {
+            let m = crate::commands::command().try_get_matches_from(super::default_subcommands(args(line))).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let (_, sub) = m.subcommand().unwrap();
+            let ids: Vec<String> = sub.ids().filter_map(|id| sub.try_get_many::<String>(id.as_str()).ok().flatten().map(|v| v.cloned().collect::<Vec<_>>())).flatten().collect();
+            assert!(ids.contains(&"comp1".to_string()), "{line}: {ids:?}");
+            assert!(crate::commands::Cli::from_arg_matches(&m).is_ok(), "{line}");
         }
     }
 }

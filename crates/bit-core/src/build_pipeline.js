@@ -97,8 +97,9 @@ const bare = (id) => id.toStringWithoutVersion();
 // pipes the builder ran, which tasks bitx ran natively, and the task that threw - reported with the error. And each
 // task the builder judged failed (its "has failed" line, the skips after it), by env: `taskRow` makes sure its
 // results say so. And the dependencies outside the build compiled only for their declarations (`compileOnly`, by bare
-// id; `compilingDependencies` while their compile runs), with their compile errors: notes, never the build's (`notes`)
-const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map(), compileOnly: new Set(), compilingDependencies: false, notes: new Map() };
+// id; `compilingDependencies` while their compile runs), their compile errors by id (`dependencyErrors`), and the
+// compile tasks of theirs that failed (`dependencyFailures`: each task's env and rows), failed in the build as legacy's
+const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map(), compileOnly: new Set(), compilingDependencies: false, dependencyErrors: new Map(), dependencyFailures: [] };
 
 /** `run` (the builder's executeTask of `task` for `env`), recording whether the builder judged the task failed */
 async function judged(pipe, task, env, run) {
@@ -750,7 +751,7 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
     const id = capsule && capsule.id;
     if ((id && !rowOf.has(id) && !seeders.has(id)) || (!capsule && file)) {
       // (a compile-only dependency's error its own compile reported: a note already - `opts.compileOnly`)
-      if (notedCompileOnly(opts.compileOnly, id, d.text)) continue;
+      if (recordedCompileOnlyError(opts.compileOnly, id, d.text)) continue;
       print(`✖ ${d.text.replace(/\s+$/, '')}\n`);
       continue;
     }
@@ -843,19 +844,19 @@ function attributeDiagnostics(result, network, opts = {}) {
 }
 
 /**
- * A compile error of a dependency compiled only for its declarations, kept as a note in `state` (`ran`: its
- * `compileOnly` ids and their `notes`).
+ * A compile error of a dependency compiled only for its declarations, recorded in `state` (`ran`: its `compileOnly`
+ * ids and their `dependencyErrors`).
  */
-function noteCompileOnly(state, id, error) {
+function recordCompileOnlyError(state, id, error) {
   const text = errorText(error);
-  if (!state.notes.has(id)) state.notes.set(id, []);
-  const errors = state.notes.get(id);
+  if (!state.dependencyErrors.has(id)) state.dependencyErrors.set(id, []);
+  const errors = state.dependencyErrors.get(id);
   if (!errors.includes(text)) errors.push(text);
 }
 
-/** Whether `text` is a compile error `state` already notes for the compile-only dependency `id`. */
-function notedCompileOnly(state, id, text) {
-  return !!(state && id && state.compileOnly.has(id) && (state.notes.get(id) || []).includes(errorText(text)));
+/** Whether `text` is a compile error `state` already recorded for the compile-only dependency `id`. */
+function recordedCompileOnlyError(state, id, text) {
+  return !!(state && id && state.compileOnly.has(id) && (state.dependencyErrors.get(id) || []).includes(errorText(text)));
 }
 
 /**
@@ -915,12 +916,13 @@ async function withTheirEnvs(workspace, envs, components, expected) {
 }
 
 /**
- * A compile task's results with nothing on a dependency compiled only for its declarations (`state.compileOnly`, a graph
- * capsule of the build's compile: TypeScript's project references build it again when its own compile failed). An
- * error on its row is its own compile's: a note (`noteCompileOnly`), the builder never judging the task on it - but
- * one in a file of the task's own component (a compiler pinning every diagnostic on the first project it built) goes
- * to that component. An error in its files on one of the task's components is left out only when its own compile
- * reported it already (a note), as `attributeDiagnostics` treats another env's component: else it's the dependent's.
+ * A compile task's results with a dependency compiled only for its declarations (`state.compileOnly`, a graph capsule
+ * of the build's compile: TypeScript's project references build it again when its own compile failed) reported once:
+ * an error its own compile recorded is the build's already (`failDependencies` puts that compile's failure in the
+ * build), so it's left out here - from its row and from a dependent's, as `attributeDiagnostics` treats another env's
+ * component. One its compile didn't report stays on its row (legacy's compile task has its row too); one in a file of
+ * the task's own component (a compiler pinning every diagnostic on the first project it built) goes to that component.
+ * Its row without errors is left out: it isn't one of the build's components.
  */
 function setAsideCompileOnly(result, network, state, opts = {}) {
   if (!result || !state.compileOnly.size || state.compilingDependencies) return result;
@@ -936,18 +938,19 @@ function setAsideCompileOnly(result, network, state, opts = {}) {
   let changed = false;
   const kept = rows.filter((r) => !isCompileOnly(r)).map((r) => {
     const errors = (r.errors || []).filter((e) => {
-      const noted = notedCompileOnly(state, owner(e), e);
-      if (noted) changed = true;
-      return !noted;
+      const recorded = recordedCompileOnlyError(state, owner(e), e);
+      if (recorded) changed = true;
+      return !recorded;
     });
     return errors.length === (r.errors || []).length ? r : { ...r, errors };
   });
   for (const r of rows.filter(isCompileOnly)) {
     changed = true;
+    const own = [];
     for (const e of r.errors || []) {
       const id = owner(e);
       if (!id || !seeders.has(id)) {
-        noteCompileOnly(state, bare(r.component.id), e);
+        if (!recordedCompileOnlyError(state, bare(r.component.id), e)) own.push(e);
         continue;
       }
       let row = kept.find((k) => k.component && bare(k.component.id) === id);
@@ -958,6 +961,7 @@ function setAsideCompileOnly(result, network, state, opts = {}) {
       const at = kept.indexOf(row);
       kept[at] = { ...row, errors: [...(row.errors || []), e] };
     }
+    if (own.length) kept.push({ ...r, errors: own });
   }
   return changed ? { ...result, componentsResults: kept } : result;
 }
@@ -1267,6 +1271,8 @@ async function run(job) {
   };
   const origExecuteTask = BuildPipe.prototype.executeTask;
   const compiled = new WeakMap();
+  // a compile entry → the dependencies' failed compile tasks recorded after its result (`failDependencies`)
+  const extraResults = new Map();
   BuildPipe.prototype.executeTask = async function (task, env) {
     // (the compile-only dependencies: their compile, nothing else - an older builder without the tasks filter)
     if (ran.compilingDependencies && task.aspectId !== COMPILER) return undefined;
@@ -1308,9 +1314,12 @@ async function run(job) {
         ? await compileInWaves(pipe, queue.slice(at, end), compileOnlyDeps, execute, Network)
         : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages);
       for (const [entry, result] of merged) done.set(entry, result);
+      // (the compile-only dependencies' failed compiles: the build's, from its first compile on)
+      if (!ran.compilingDependencies) extraResults.set(queue[at], failDependencies(pipe, queue.slice(at, end), done));
     }
     const result = done.get(queue[at]);
     if (result) pipe.taskResults.push(result);
+    for (const r of extraResults.get(queue[at]) || []) pipe.taskResults.push(r);
   }
 
   function noExtractor(component) {
@@ -1354,37 +1363,62 @@ async function run(job) {
    * The compile-only dependencies compiled, each with its own env's compiler, dependencies first (`compileInWaves`):
    * Bit's builder on them with only the compile tasks (an env used by none of the build's components loaded for its
    * compiler alone). Legacy's compiler task compiles its dependency capsules in the build, among its own; here it's a
-   * run of its own, and its results aren't the build's: a component's compile error (or a compile that couldn't run)
-   * is a note, its dependents compiling against what it has. The runtime's record of the run (`ran`) is the build's
-   * again after it.
+   * run of its own before the build, whose failures the build's compile then reports (`failDependencies`). A failed
+   * one's dependents compile against its source (its `types` put back), as against legacy's capsule of it. A compile
+   * that throws ends the build, as in legacy. The runtime's record of the run (`ran`) is the build's again after it.
    */
   async function compileDependencies(restoreTypesOf) {
-    const saved = { pipes: ran.pipes.length, failed: new Map([...ran.failed].map(([t, envIds]) => [t, new Set(envIds)])), threw: ran.threw };
+    const saved = { pipes: ran.pipes.length, failed: new Map([...ran.failed].map(([t, envIds]) => [t, new Set(envIds)])) };
     const n = compileOnly.length;
     process.stderr.write(`BITX_STATUS compiling ${n} ${n === 1 ? 'dependency' : 'dependencies'} outside the build for ${n === 1 ? 'its' : 'their'} declarations\n`);
     ran.compilingDependencies = true;
     let results;
     try {
       results = await builder.build(compileOnly, { seedersOnly: true }, { tasks: [COMPILER], skipTests: true }, { ignoreIssues: '*' });
-    } catch (e) {
-      for (const c of compileOnly) noteCompileOnly(ran, bare(c.id), `its compile couldn't run: ${errorText(e)}`);
     } finally {
       ran.compilingDependencies = false;
       ran.pipes.length = saved.pipes;
       ran.failed = saved.failed;
-      ran.threw = saved.threw;
     }
     for (const t of (results && results.tasksResults) || []) {
-      for (const r of t.componentsResults || []) {
-        if (!r.component || !r.errors || !r.errors.length) continue;
-        for (const e of r.errors) noteCompileOnly(ran, bare(r.component.id), e);
-      }
+      const rows = (t.componentsResults || []).filter((r) => r.component && r.errors && r.errors.length);
+      if (!rows.length) continue;
+      for (const r of rows) for (const e of r.errors) recordCompileOnlyError(ran, bare(r.component.id), e);
+      ran.dependencyFailures.push({ task: t.task, env: t.env, rows: rows.map((r) => ({ ...r, errors: r.errors.map(errorText) })), startTime: t.startTime, endTime: t.endTime });
     }
-    for (const id of ran.notes.keys()) {
+    for (const id of ran.dependencyErrors.keys()) {
       const restore = restoreTypesOf.get(id);
       restoreTypesOf.delete(id);
       if (restore) restore();
     }
+  }
+
+  /**
+   * The compile-only dependencies' failed compiles, failed in the build's run of compile tasks (`run`: its queue
+   * entries; `done`: their merged results), as legacy's compiler task fails on a dependency capsule's error: on the
+   * build's compile task of the dependency's env, when the build has one (its row added), else as that env's own
+   * compile task (legacy's `[dependency]` env). Either way the builder has the task failed: the tasks depending on the
+   * compiler are skipped, and the build fails.
+   */
+  function failDependencies(pipe, run, done) {
+    const failures = ran.dependencyFailures.splice(0);
+    const extra = [];
+    for (const f of failures) {
+      const entry = run.find((e) => e.env.id === f.env.id && e.task.aspectId === f.task.aspectId && e.task.name === f.task.name);
+      const task = entry ? entry.task : f.task;
+      const id = `${task.aspectId}:${task.name}`;
+      process.stderr.write(`BITX_LOG ✖ [dependency] env: ${f.env.id}, task "${id}" has failed\n`);
+      if (entry && done.has(entry)) {
+        const r = done.get(entry);
+        done.set(entry, { ...r, componentsResults: [...(r.componentsResults || []), ...f.rows], artifacts: undefined });
+      } else {
+        extra.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      }
+      if (!(pipe.failedTasks || []).includes(task)) (pipe.failedTasks = pipe.failedTasks || []).push(task);
+      if (!ran.failed.has(task)) ran.failed.set(task, new Set());
+      ran.failed.get(task).add(f.env.id);
+    }
+    return extra;
   }
 
   // legacy's tagListener: the build pipeline, then (when it passed, `--loose` leaving tests and lint out) the
@@ -1406,6 +1440,12 @@ async function run(job) {
   try {
     if (compileOnly.length) await compileDependencies(restoreCompileOnlyTypes);
     buildResults = await builder.build(components, { seedersOnly: true }, builderOptions, { ignoreIssues: '*', deployPipeline: job.deploy || undefined });
+    // (a build running no compile task - `--tasks` leaving it out - still fails on a dependency's failed compile)
+    for (const f of ran.dependencyFailures.splice(0)) {
+      buildResults.tasksResults.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      if (!ran.failed.has(f.task)) ran.failed.set(f.task, new Set());
+      ran.failed.get(f.task).add(f.env.id);
+    }
   } finally {
     restoreTypes();
     for (const restore of restoreCompileOnlyTypes.values()) restore();
@@ -1445,8 +1485,7 @@ async function run(job) {
       artifacts,
     };
   }
-  const notes = [...ran.notes].map(([id, errors]) => ({ id, errors }));
-  return { type: 'result', tasks: allTasksResults.map(taskRow), components: out, deployed, notes };
+  return { type: 'result', tasks: allTasksResults.map(taskRow), components: out, deployed };
 }
 
 // the task cache (bitx's crate::task_cache): the preview bundles and the env's linter keep their results between

@@ -253,16 +253,34 @@ fn an_unexported_dependency_outside_the_build_is_compiled_for_its_declarations()
     assert!(full.ok && full.out.contains("✓ 2 components ·") && !full.out.contains("[dependency]"), "{}", full.out);
 }
 
-/// The dependency's own compile fails: legacy compiles it as a dependency capsule and prints its errors. Here it isn't
-/// one of the build's components: its errors are a note, not the build's failure, and comp1 compiles against what
-/// the dependency has (what its compile emitted, or its source).
+/// The dependency's own compile fails: as legacy's compiler task on its dependency capsule, the build's compile task
+/// fails with the error on the dependency, the tasks after it are skipped and the build fails. comp1 is still compiled
+/// (against what the dependency has), and the dependency's tests never run.
 #[test]
-fn a_dependency_outside_the_build_that_fails_to_compile_is_a_note() {
+fn a_dependency_outside_the_build_that_fails_to_compile_fails_the_build() {
     let h = Helper::with_remote(R);
     let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n");
     let out = h.run("build comp1");
-    assert!(out.ok, "{}", out.out);
-    assert!(out.out.contains("note: remote-scope/comp2 is outside this build") && out.out.contains("TS2322"), "{}", out.out);
-    assert!(out.out.contains("✓ 1 component ·") && !out.out.contains("TS2305") && !out.out.contains("TS2724"), "{}", out.out);
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains("TS2322") && out.out.contains("remote-scope/comp2"), "{}", out.out);
+    assert!(out.out.contains("[dependency] ✖ env: teambit.harmony/node, task \"teambit.compilation/compiler:TSCompiler\" has failed"), "{}", out.out);
+    assert!(out.out.contains("has skipped due to \"teambit.compilation/compiler:TSCompiler\" failure"), "{}", out.out);
+    assert!(!out.out.contains("TS2724") && !out.out.contains("TS2305"), "{}", out.out);
     assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+}
+
+/// `--log` takes a log level only, as legacy's logger reads it: `bitx build --log comp1` builds comp1 alone, with the
+/// log on (legacy's argument parser takes comp1 for the level and builds the default selection).
+#[test]
+fn build_log_before_an_id_builds_only_that_id() {
+    let h = Helper::new_with_scope(R);
+    h.write("comp1/index.ts", "export const one = 1;\n");
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("install");
+    let out = h.run("build --log comp1 --tasks teambit.compilation/compiler");
+    assert!(out.ok && out.out.contains("build ·  1 component,") && out.out.contains("started a new command"), "{}", out.out);
+    let level = h.run("build --log error comp2 --tasks teambit.compilation/compiler");
+    assert!(level.ok && level.out.contains("build ·  1 component,"), "{}", level.out);
 }

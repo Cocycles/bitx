@@ -14,9 +14,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
   dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
   such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
-  Only the compile runs on it: no tests, lint, preview or packing, and it isn't counted, packed or snapped with the
-  build. If its compile fails, the errors print as a note, not a build failure, and its dependents compile against
-  whatever it has. The published package is still used whenever it can be.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
+  its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
+  tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
+  still used whenever it can be.
+- `bitx build --log <id>` (and `test`, `snap`) builds `<id>` with the log on. `--log` takes the next argument only
+  when it is a log level (`--log error`), as legacy's logger reads it. Before, the id was taken as the level and the
+  build ran on the default selection, as legacy's own argument parser still does.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
