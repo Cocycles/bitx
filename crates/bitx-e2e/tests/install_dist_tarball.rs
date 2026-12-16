@@ -676,3 +676,35 @@ fn the_registry_standing_in_fails_with_its_own_failure() {
     assert!(r.out.contains(&format!("couldn't reach {pinned_host}")) && r.out.contains("refused the request in its place (it answered 401"), "{}", r.out);
     assert!(!r.out.contains("connections are being cut"), "{}", r.out);
 }
+
+/// Each package's tarball is fetched once per install: the planning that reads the packages, the download before the
+/// plan reads them and the install's own download share what came - a package fetched (or failed) isn't asked again.
+/// A fresh machine installing from bit.lock asks a normal package's tarball once; one the registry no longer has (404,
+/// left out as not found, the rest installed) is asked once too, not once per step.
+#[test]
+fn each_tarball_is_fetched_once_per_install() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let (s, _) = standard_install(&h, &reg);
+    let gets = |path: &str, from: usize| reg.heads()[from..].iter().filter(|x| x.starts_with(&format!("get {path} "))).count();
+    // a fresh machine: both fetched, each once
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert_eq!(gets(&s.a_path, before), 1, "{:?}", reg.heads());
+    assert_eq!(gets(&s.b_path, before), 1, "{:?}", reg.heads());
+
+    // the registry no longer has @acme/dt-b: left out as not found, its tarball asked once
+    reg.route("/npm/@acme/dt-b", Answer::NotFound);
+    reg.route(&s.b_path, Answer::NotFound);
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && !installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains("couldn't resolve") && r.out.contains("@acme/dt-b@1.0.0"), "{}", r.out);
+    assert_eq!(gets(&s.a_path, before), 1, "{:?}", reg.heads());
+    assert_eq!(gets(&s.b_path, before), 1, "{:?}", reg.heads());
+}

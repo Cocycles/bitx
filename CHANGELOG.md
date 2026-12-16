@@ -16,6 +16,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
   link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
   with `bitx install` as the fix.
+- `bitx install` fetches each package's tarball once. Planning (reading which packages are aspects), the download
+  before the plan reads the packages, and the install's own download each fetched a package again when an earlier
+  step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A
+  failure the registry answered, or a package already fetched, is now reused by the rest of the install. A download
+  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

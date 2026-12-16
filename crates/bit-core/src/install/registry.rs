@@ -105,6 +105,9 @@ pub struct Registries {
     /// `name@version` → the tarball pin bit.lock (or a dependency graph) recorded that this install replaced with the
     /// registry's, and why: reported, so a dropped pin is reviewed in bit.lock's diff, never silent
     pins_dropped: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// each package's tarball fetch this install made (see `Downloader::fetch_into_store`): shared by the install's
+    /// passes, so a package is fetched once - not again by the next step that wants it
+    fetched: FetchedTarballs,
     /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
     /// remedies
     bitx_tool: bool,
@@ -207,6 +210,7 @@ impl Registries {
             moved: Default::default(),
             stood_in: Default::default(),
             pins_dropped: Default::default(),
+            fetched: current_install_fetches(),
             bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
@@ -569,6 +573,79 @@ pub fn stalled_after(in_flight: usize) -> u32 {
 /// How long a host that answered earlier must have answered nothing before it can be cut off.
 pub const HOST_STALLED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// What an install's tarball fetches came to, by `name@version integrity`: the aspects' planning, the planned
+/// packages' download before the plan reads them and the install's own download each want a package, and a package
+/// another step fetched (or failed to) isn't fetched again - a private package the registry answers 404 for was asked
+/// three times, each with its retries. A failure below HTTP isn't kept (no answer this time: the install's slower
+/// pass tries those again), nor a success whose package left the store.
+#[derive(Clone, Default)]
+pub struct FetchedTarballs(std::sync::Arc<std::sync::Mutex<HashMap<String, Fetched>>>);
+
+#[derive(Clone)]
+struct Fetched {
+    /// fetched accepting the registry's published integrity (`--accept-registry-integrity`)
+    accept_published: bool,
+    result: std::result::Result<(usize, Option<String>), String>,
+}
+
+impl FetchedTarballs {
+    /// The fetch of `key` this install already made, as it came - unless it can come out otherwise now: a success whose
+    /// package is gone from the store, or an integrity failure without accepting the registry's integrity, asked now
+    /// accepting it.
+    fn replay(&self, key: &str, store: &Store, accept_published: bool) -> Option<Result<(usize, Option<String>)>> {
+        let f = self.0.lock().unwrap().get(key).cloned()?;
+        match f.result {
+            Ok((n, published)) => {
+                let stored = published.clone().unwrap_or_else(|| key.rsplit(' ').next().unwrap_or_default().to_string());
+                store.has(&stored).then_some(Ok((n, published)))
+            }
+            Err(e) if accept_published && !f.accept_published && e.contains("integrity check failed") => None,
+            Err(e) => Some(Err(anyhow!(e))),
+        }
+    }
+
+    fn record(&self, key: String, accept_published: bool, r: &Result<(usize, Option<String>)>) {
+        let result = match r {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if connection_level(&msg) {
+                    return;
+                }
+                Err(msg)
+            }
+        };
+        self.0.lock().unwrap().insert(key, Fetched { accept_published, result });
+    }
+}
+
+thread_local! {
+    /// The fetches of the install running on this thread (see [`install_fetches`]).
+    static INSTALL_FETCHES: std::cell::RefCell<Option<FetchedTarballs>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One install's tarball fetches, shared by every `Registries` loaded on this thread until the guard drops: an install's
+/// passes each load their own.
+pub fn install_fetches() -> InstallFetchesGuard {
+    let previous = INSTALL_FETCHES.with(|c| c.borrow().clone());
+    INSTALL_FETCHES.with(|c| *c.borrow_mut() = Some(previous.clone().unwrap_or_default()));
+    InstallFetchesGuard(previous)
+}
+
+/// Ends what [`install_fetches`] began (an install inside another's keeps the outer one's).
+pub struct InstallFetchesGuard(Option<FetchedTarballs>);
+
+impl Drop for InstallFetchesGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        INSTALL_FETCHES.with(|c| *c.borrow_mut() = previous);
+    }
+}
+
+fn current_install_fetches() -> FetchedTarballs {
+    INSTALL_FETCHES.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
 /// Whether a request's failure happened below HTTP: no connection, a connection cut or refused, no answer in time,
 /// a TLS handshake that failed - what a network that blocks a host gives (not a status the registry answered with,
 /// nor an integrity mismatch).
@@ -827,11 +904,18 @@ impl Downloader {
         integrity: &str,
         accept_published: bool,
     ) -> Result<(usize, Option<String>)> {
-        // a tarball's URL, a git repository's commit (see `remote`)
-        if super::remote::is_remote_version(version) {
-            return self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"));
+        let key = format!("{name}@{version} {integrity}");
+        if let Some(r) = regs.fetched.replay(&key, store, accept_published) {
+            return r;
         }
-        self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
+        // a tarball's URL, a git repository's commit (see `remote`)
+        let r = if super::remote::is_remote_version(version) {
+            self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"))
+        } else {
+            self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
+        };
+        regs.fetched.record(key, accept_published, &r);
+        r
     }
 
     /// [`Self::fetch_into_store`]'s download, each fallback registry's failure joined to the first's.
@@ -1450,6 +1534,43 @@ mod slim_tests {
 mod retry_tests {
     use super::*;
 
+    /// An install's fetches, kept for its later steps: a failure answered over HTTP comes back as it was, a failure below
+    /// HTTP isn't kept (the slower pass tries again), an integrity failure is tried again when the registry's integrity
+    /// is accepted now, and a success only while its package is in the store.
+    #[test]
+    fn an_install_fetches_each_tarball_once() {
+        let dir = std::env::temp_dir().join(format!("bitx-fetched-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store { root: dir.clone() };
+        let integrity = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode([7u8; 64]));
+        let key = |n: &str| format!("{n}@1.0.0 {integrity}");
+        let fetched = FetchedTarballs::default();
+        let not_found = "https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found";
+        fetched.record(key("x"), false, &Err(anyhow!(not_found)));
+        let again = fetched.replay(&key("x"), &store, false).expect("kept").unwrap_err();
+        assert_eq!(format!("{again:#}"), not_found);
+        assert!(fetched.replay(&key("x"), &store, true).is_some(), "a 404 doesn't depend on accepting the integrity");
+        fetched.record(key("cut"), false, &Err(anyhow!("https://r/cut/-/cut-1.0.0.tgz: io: Connection reset by peer")));
+        assert!(fetched.replay(&key("cut"), &store, false).is_none());
+        fetched.record(key("mirror"), false, &Err(anyhow!("integrity check failed (expected sha512-…)")));
+        assert!(fetched.replay(&key("mirror"), &store, false).is_some());
+        assert!(fetched.replay(&key("mirror"), &store, true).is_none());
+        // a success: replayed while the store has the package
+        fetched.record(key("ok"), false, &Ok((10, None)));
+        assert!(fetched.replay(&key("ok"), &store, false).is_none(), "not in the store");
+        let entry = store.path_for(&integrity).unwrap();
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(".complete"), "").unwrap();
+        assert_eq!(fetched.replay(&key("ok"), &store, false).unwrap().unwrap(), (10, None));
+        // shared by the install's passes: each `Registries` loaded under the guard gets the same record
+        {
+            let _install = install_fetches();
+            current_install_fetches().record(key("y"), false, &Err(anyhow!(not_found)));
+            assert!(current_install_fetches().replay(&key("y"), &store, false).is_some());
+        }
+        assert!(current_install_fetches().replay(&key("y"), &store, false).is_none(), "the install ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What a registry request is tried again for: no answer, a cut-off download, a rate limit, a server error - not
     /// a 404 or a refused token.
     #[test]
@@ -1577,6 +1698,7 @@ mod retry_tests {
             moved: Default::default(),
             stood_in: Default::default(),
             pins_dropped: Default::default(),
+            fetched: Default::default(),
             bitx_tool: false,
         };
         (regs, dir)
