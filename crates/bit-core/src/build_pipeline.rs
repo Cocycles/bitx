@@ -894,6 +894,7 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         .flatten()
         .and_then(|cfg| cfg["teambit.dependencies/dependency-resolver"]["policy"]["peerDependencies"].as_object().map(|o| o.keys().cloned().collect()))
         .unwrap_or_default();
+    let mut swaps: Vec<(String, String, PathBuf)> = Vec::new();
     for (p, specs) in ranges.iter().filter(|(p, _)| p.starts_with("@types/")) {
         let Some(at_ws) = ws_root.get(p) else { continue };
         if peer_policy.contains(p) {
@@ -906,15 +907,26 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         }
         let resolved: Vec<&PathBuf> = comps.iter().filter(|c| c.in_build).filter_map(|c| c.own.iter().find(|(n, _)| n == p).map(|(_, r)| r)).collect();
         if let Some(c) = copy_for(p, &range, &resolved, &mut version_of) {
-            // (not while another root `@types` package is bound to the workspace's copy - `@types/react-dom` peering
-            // on `@types/react`: both copies would load as implicit type libraries of every capsule)
-            if let Some(q) = bound_to_other(&out, p, &c) {
-                crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to it), though the build's components' versions dedupe to {range}"));
-                continue;
-            }
-            crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
-            out.insert(p.clone(), c);
+            swaps.push((p.clone(), range, c));
         }
+    }
+    // (decided together: a swap stays only while every root `@types` package agrees with it - none bound to another
+    // copy of it, and its copy bound to no other copy of one at the root (`@types/react-dom` peering on `@types/react`:
+    // two copies would load as implicit type libraries of every capsule). Dropping one can unsettle another: again
+    // until none is dropped)
+    loop {
+        let mut root = out.clone();
+        root.extend(swaps.iter().map(|(p, _, c)| (p.clone(), c.clone())));
+        let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c).is_some()) else {
+            out = root;
+            break;
+        };
+        let (p, range, c) = swaps.remove(i);
+        let q = disagrees(&root, &p, &c).unwrap_or_default();
+        crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to another copy), though the build's components' versions dedupe to {range}"));
+    }
+    for (p, range, c) in &swaps {
+        crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
     }
     // each component's own: a dependency the root's copy doesn't allow, and its other own links that differ from the
     // root's (as before)
@@ -950,19 +962,21 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     Resolution { at_root: out, own_of }
 }
 
-/// Another root `@types` package (of `root`) whose install binds it to a copy of `p` other than `copy`: its sibling
-/// `p` in the store dir it's installed in.
-fn bound_to_other(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<String> {
-    let copy = std::fs::canonicalize(copy).ok();
+/// A root `@types` package (of `root`, `p` at `copy` in it) that disagrees with `copy`: one whose install binds it to
+/// another copy of `p`, or one `copy`'s install binds to a copy other than the root's - their sibling in the store dir
+/// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`).
+fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<String> {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let sibling = |of: &Path, name: &str| real(of).and_then(|r| Some(r.parent()?.parent()?.join(name))).and_then(|s| real(&s));
+    let at = real(copy);
     let mut names: Vec<&String> = root.keys().filter(|q| q.starts_with("@types/") && q.as_str() != p).collect();
     names.sort();
-    names.into_iter().find_map(|q| {
-        let real = std::fs::canonicalize(&root[q]).ok()?;
-        // (`.pnpm/<id>/node_modules/@types/<q>`: its dependencies are the `node_modules` siblings)
-        let sibling = real.parent()?.parent()?.join(p);
-        let bound = std::fs::canonicalize(&sibling).ok()?;
-        (Some(&bound) != copy.as_ref()).then(|| q.clone())
-    })
+    names.into_iter().find(|q| {
+        let q_at = &root[q.as_str()];
+        let binds_p = sibling(q_at, p).is_some_and(|b| Some(&b) != at.as_ref());
+        let binds_q = sibling(copy, q).is_some_and(|b| Some(b) != real(q_at));
+        binds_p || binds_q
+    }).cloned()
 }
 
 /// A package the build root fetched (`dir`) given its dependencies in its own `node_modules`: for each, the newest
@@ -1927,7 +1941,7 @@ mod tests {
     /// A root `@types` package bound to the workspace's copy of another keeps that one from being swapped.
     #[cfg(unix)]
     #[test]
-    fn a_bound_types_package_keeps_the_root_copy() {
+    fn a_types_package_bound_to_another_copy_keeps_the_root_copy() {
         use std::collections::HashMap;
         use std::path::PathBuf;
         let dir = std::env::temp_dir().join(format!("bitx-bound-{}", uuid::Uuid::new_v4().simple()));
@@ -1944,9 +1958,18 @@ mod tests {
         let node = pkg("@types+node@20.0.0", "@types/node");
         let root: HashMap<String, PathBuf> =
             [("@types/react", &react18), ("@types/react-dom", &dom), ("@types/node", &node)].into_iter().map(|(n, p)| (n.to_string(), p.clone())).collect();
-        assert_eq!(super::bound_to_other(&root, "@types/react", &react19).as_deref(), Some("@types/react-dom"));
-        assert_eq!(super::bound_to_other(&root, "@types/react", &react18), None, "bound to the same copy");
-        assert_eq!(super::bound_to_other(&root, "@types/node", &node), None, "nothing binds it");
+        assert_eq!(super::disagrees(&root, "@types/react", &react19).as_deref(), Some("@types/react-dom"));
+        assert_eq!(super::disagrees(&root, "@types/react", &react18), None, "bound to the same copy");
+        assert_eq!(super::disagrees(&root, "@types/node", &node), None, "nothing binds it");
+        // the other way: a copy bound to another copy of a package that stays at the root
+        let dom19 = pkg("@types+react-dom@19.0.0", "@types/react-dom");
+        std::os::unix::fs::symlink(&react19, dom19.parent().unwrap().join("react")).unwrap();
+        assert_eq!(super::disagrees(&root, "@types/react-dom", &dom19).as_deref(), Some("@types/react"));
+        let mut both = root.clone();
+        both.insert("@types/react".into(), react19.clone());
+        assert_eq!(super::disagrees(&both, "@types/react-dom", &dom19), None, "both swapped: consistent");
+        both.insert("@types/react-dom".into(), dom19.clone());
+        assert_eq!(super::disagrees(&both, "@types/react", &react19), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
