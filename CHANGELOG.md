@@ -8,11 +8,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
+  workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
+  Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
+  Bit's release lockfile names each package's directory by its peers, so another workspace's links kept the old names
+  until its next `bitx install`; node_modules copied from a home whose runtime has the other layout broke the same
+  way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
+  link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
+  with `bitx install` as the fix.
 - `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
   throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
-  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files couldn't run: no tests ran").
-  They used to be written as suites of 0 tests with no errors, so a CI reading the JUnit file saw no failure. `bitx
-  sign` and a native build show the tester's last 30 lines of output with those errors.
+  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files
+  couldn't run: no tests ran"). They used to be written as suites of 0 tests with no errors, so a CI reading the
+  JUnit file saw no failure. `bitx sign` and a native build show the tester's last 30 lines of output with those
+  errors.
 - `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
   404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
   as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried once the metadata

@@ -5856,6 +5856,120 @@ pub(crate) fn link_missing_core_aspects(nm: &Path, rt: &Path) -> Result<usize> {
     Ok(linked)
 }
 
+/// What [`relink_dangling_runtime_links`] did with the workspace's dangling links into bitx's runtimes
+#[derive(Debug, Default, PartialEq)]
+pub struct RuntimeRelink {
+    /// links re-pointed at the runtime's own copy
+    pub relinked: usize,
+    /// links into another bitx runtime than the one this bitx uses: its Bit version → the packages
+    pub other_runtime: BTreeMap<String, Vec<String>>,
+    /// links into this bitx's runtime with no copy of the package at that version there (or no runtime installed)
+    pub unresolved: Vec<String>,
+}
+
+/// The workspace's links to Bit's core aspects whose target in bitx's runtime is gone, re-pointed as an install links
+/// them ([`link_missing_core_aspects`]): at the runtime's own copy of the package (what its root links), when it's the
+/// version the link named. The runtime's layout changed under them - an in-place update to Bit's release lockfile
+/// names a package's directory by its peers (`@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0_…` where the earlier
+/// install had `@teambit+compiler@1.0.1258`), and another workspace's links are only relinked by its own next install
+/// - or node_modules came from another home whose runtime is laid out the other way. Never another copy than the
+/// root's: one built against other peers (`@teambit/legacy`, harmony) loads a second instance, and the next install
+/// takes it for a stale link. Links into another runtime version, or naming a version the runtime doesn't have, stay
+/// as they are (reported: `bitx install` relinks them).
+pub fn relink_dangling_runtime_links(root: &Path) -> RuntimeRelink {
+    let mut out = RuntimeRelink::default();
+    let Ok(rd) = fs::read_dir(root.join("node_modules").join("@teambit")) else { return out };
+    let mut dangling: Vec<(PathBuf, RuntimeLink)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fs::symlink_metadata(p).is_ok() && fs::metadata(p).is_err())
+        .filter_map(|p| fs::read_link(&p).ok().and_then(|t| parse_runtime_link(&t.to_string_lossy())).map(|l| (p, l)))
+        .collect();
+    if dangling.is_empty() {
+        return out;
+    }
+    dangling.sort_by(|a, b| a.0.cmp(&b.0));
+    let current = format!("bit-{}", bit_runtime_version());
+    let mut rt: Option<Option<PathBuf>> = None;
+    for (at, link) in dangling {
+        if link.project != current {
+            let bit = link.project.strip_prefix("bit-").unwrap_or(&link.project).to_string();
+            out.other_runtime.entry(bit).or_default().push(link.name);
+            continue;
+        }
+        let rt = rt.get_or_insert_with(crate::ui::runtime::bit_core_if_installed);
+        match rt.as_deref().and_then(|rt| runtime_root_copy(rt, &link)) {
+            Some(found) if crate::platform::link_dir_absolute(&found, &at).is_ok() => out.relinked += 1,
+            _ => out.unresolved.push(link.name),
+        }
+    }
+    if out.relinked > 0 {
+        crate::env_aspects::core_aspects_linked();
+    }
+    out
+}
+
+/// [`relink_dangling_runtime_links`] where loading Bit or the workspace's envs begins (a build, lint, test, start,
+/// compile, run, `env get`): once per workspace per process, silent but for the log line. None when it ran already.
+pub fn heal_runtime_links(root: &Path) -> Option<RuntimeRelink> {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        if done.iter().any(|d| d == root) {
+            return None;
+        }
+        done.push(root.to_path_buf());
+    }
+    let r = relink_dangling_runtime_links(root);
+    if r.relinked > 0 {
+        crate::progress::log(&format!("Bit's runtime: {} core aspect links re-pointed at the runtime's own copies in {}", r.relinked, root.display()));
+    }
+    Some(r)
+}
+
+/// A link's target in a bitx runtime: `…/.bitx/runtime/<project>/node_modules/.pnpm/<dir>/node_modules/<name>` (the
+/// version from `<dir>`) or `…/node_modules/<name>` (the runtime's root link; no version), on whatever home and
+/// whichever separators (a Windows junction's `C:\…`).
+#[derive(Debug, PartialEq)]
+struct RuntimeLink {
+    /// `bit-<version>`
+    project: String,
+    name: String,
+    version: Option<String>,
+}
+
+fn parse_runtime_link(target: &str) -> Option<RuntimeLink> {
+    let parts: Vec<&str> = target.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let at = parts.windows(4).position(|w| w[0] == ".bitx" && w[1] == "runtime" && w[2].starts_with("bit-") && w[3] == "node_modules")?;
+    let project = parts[at + 2].to_string();
+    // a package name: `name` or `@scope/name`, and nothing after it
+    let name_of = |p: &[&str]| -> Option<String> {
+        match p {
+            [n] if !n.starts_with('@') && !n.starts_with('.') => Some(n.to_string()),
+            [scope, n] if scope.starts_with('@') => Some(format!("{scope}/{n}")),
+            _ => None,
+        }
+    };
+    let rest = &parts[at + 4..];
+    if rest.first() != Some(&".pnpm") {
+        return Some(RuntimeLink { project, name: name_of(rest)?, version: None });
+    }
+    if rest.len() < 4 || rest[2] != "node_modules" {
+        return None;
+    }
+    let (dir, name) = (rest[1], name_of(&rest[3..])?);
+    // `<name, / → +>@<version>`, then `_<peers>` when it has them
+    let version = dir.strip_prefix(&format!("{}@", node_dir(&name))).and_then(|v| v.split('_').next()).filter(|v| !v.is_empty())?.to_string();
+    Some(RuntimeLink { project, name, version: Some(version) })
+}
+
+/// The runtime `rt`'s own copy (what its root links) of the package `link` named, when it's that version
+fn runtime_root_copy(rt: &Path, link: &RuntimeLink) -> Option<PathBuf> {
+    let own = rt.join(&link.name).canonical().ok()?;
+    let version = fs::read(own.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))?;
+    link.version.as_ref().is_none_or(|v| *v == version).then_some(own)
+}
+
 /// The pinned runtime version (`BITX_BIT_RUNTIME` overrides).
 pub fn bit_runtime_version() -> String {
     std::env::var("BITX_BIT_RUNTIME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "2.2.164".to_string())
@@ -7396,5 +7510,65 @@ mod tests {
         // an alias of another version is another dependency
         let mut e = json!({ "deps": ["string-width@5.1.2", "string-width@4.2.3"], "aliases": { "string-width@4.2.3": "string-width-cjs" } });
         assert!(!heal_lock_entry(&mut e, || panic!("no manifest needed")));
+    }
+
+    /// A link into a bitx runtime is read from its target on any home and with either separator: the runtime project,
+    /// the package (scoped or not) and the version its `.pnpm` directory names (before any `_<peers>` suffix); a
+    /// runtime root link has no version. Anything else isn't a runtime link.
+    #[test]
+    fn runtime_link_targets_are_parsed() {
+        use super::{parse_runtime_link, RuntimeLink};
+        let link = |project: &str, name: &str, version: Option<&str>| Some(RuntimeLink { project: project.into(), name: name.into(), version: version.map(String::from) });
+        let home = "/Users/x/.bitx/runtime/bit-2.2.164/node_modules";
+        assert_eq!(parse_runtime_link(&format!("{home}/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler")), link("bit-2.2.164", "@teambit/compiler", Some("1.0.1258")));
+        assert_eq!(
+            parse_runtime_link(&format!("{home}/.pnpm/@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0_@types+babel__core@7.20.5/node_modules/@teambit/compiler")),
+            link("bit-2.2.164", "@teambit/compiler", Some("1.0.1258"))
+        );
+        // (a hashed long name keeps its head: the version still leads it)
+        assert_eq!(
+            parse_runtime_link(&format!("{home}/.pnpm/@teambit+api-reference@1.0.1261_@teambit+legacy@2.1.0_@types+babel__core@7.20.5_@types+_74b7ef70e1da475e67515c0dfc2b4475/node_modules/@teambit/api-reference")),
+            link("bit-2.2.164", "@teambit/api-reference", Some("1.0.1261"))
+        );
+        assert_eq!(parse_runtime_link(&format!("{home}/.pnpm/chalk@4.1.2/node_modules/chalk")), link("bit-2.2.164", "chalk", Some("4.1.2")));
+        assert_eq!(parse_runtime_link(&format!("{home}/@teambit/compiler")), link("bit-2.2.164", "@teambit/compiler", None));
+        assert_eq!(
+            parse_runtime_link(r"\\?\C:\Users\x\.bitx\runtime\bit-2.2.150\node_modules\.pnpm\@teambit+react@1.0.900_react@19.0.0\node_modules\@teambit\react"),
+            link("bit-2.2.150", "@teambit/react", Some("1.0.900"))
+        );
+        assert_eq!(parse_runtime_link(r"C:\Users\x\.bitx\runtime\bit-2.2.164\node_modules\@teambit\bit"), link("bit-2.2.164", "@teambit/bit", None));
+        // not a runtime link, or not a package's directory
+        for t in [
+            "/Users/x/.bvm/versions/2.2.164/bit-2.2.164/node_modules/@teambit/compiler",
+            "/Users/x/.bitx/runtime/default-preview-1.0.10/node_modules/@teambit/react",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler/dist",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/lodash@4.17.21/node_modules/@teambit/compiler",
+            "/Users/x/.bitx/runtime/bit-2.2.164/node_modules/@teambit",
+        ] {
+            assert_eq!(parse_runtime_link(t), None, "{t}");
+        }
+    }
+
+    /// The runtime's own copy (its root link's) is the one a dangling link goes to, only at the version it named.
+    #[test]
+    fn a_dangling_runtime_link_takes_the_runtimes_root_copy_at_its_version() {
+        use super::{parse_runtime_link, runtime_root_copy};
+        let rt = std::env::temp_dir().join(format!("bitx-rt-{}", uuid::Uuid::new_v4().simple())).join("bit-2.2.164/node_modules");
+        let own = rt.join(".pnpm/@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0/node_modules/@teambit/compiler");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("package.json"), r#"{"name":"@teambit/compiler","version":"1.0.1258"}"#).unwrap();
+        // another variant beside it: never taken
+        let other = rt.join(".pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("package.json"), r#"{"name":"@teambit/compiler","version":"1.0.1258"}"#).unwrap();
+        fs::create_dir_all(rt.join("@teambit")).unwrap();
+        crate::platform::link_dir_absolute(&own, &rt.join("@teambit/compiler")).unwrap();
+        let at = |t: &str| parse_runtime_link(t).unwrap();
+        let canonical = own.canonical().unwrap();
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1258/node_modules/@teambit/compiler")), Some(canonical.clone()));
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/@teambit/compiler")), Some(canonical));
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+compiler@1.0.1200/node_modules/@teambit/compiler")), None);
+        assert_eq!(runtime_root_copy(&rt, &at("/a/.bitx/runtime/bit-2.2.164/node_modules/.pnpm/@teambit+envs@1.0.1/node_modules/@teambit/envs")), None);
+        let _ = fs::remove_dir_all(rt.parent().unwrap().parent().unwrap());
     }
 }
