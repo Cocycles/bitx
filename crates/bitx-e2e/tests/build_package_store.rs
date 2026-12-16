@@ -201,3 +201,105 @@ fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
     assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
     assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
 }
+
+/// comp2, never exported, with a type-only export comp1 uses and a test that leaves a marker when it runs. Its
+/// workspace copy as an env pointing `types` at its dist leaves it: declarations from the workspace compile that lack
+/// the type-only export, which a dependent reading that copy misses (TS2724). Returns the marker's path.
+fn an_unexported_dependency_with_dist_types(h: &Helper, shape: &str, env: Option<&str>) -> std::path::PathBuf {
+    let marker = h.root.join("comp2-tests-ran");
+    h.write("comp2/src/shape.ts", shape);
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
+    h.write(
+        "comp2/src/shape.spec.ts",
+        &format!("import {{ writeFileSync }} from 'fs';\n\nit('runs only when comp2 is built', () => {{\n  writeFileSync({:?}, 'ran');\n}});\n", marker.to_string_lossy()),
+    );
+    h.bit("add comp2 --main src/index.ts");
+    set_bitmap_config(h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
+    if let Some(env) = env {
+        h.bit(&format!("env set comp2 {env}"));
+    }
+    h.write("comp1/index.ts", "import type { Shape } from '@remote-scope/comp2';\nimport { SHAPES } from '@remote-scope/comp2';\n\nexport const first: Shape = SHAPES[0];\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    let link = "node_modules/@remote-scope/comp2";
+    let mut pj: Value = serde_json::from_str(&fs::read_to_string(h.path(&format!("{link}/package.json"))).unwrap()).unwrap();
+    pj["types"] = json!("dist/src/index.d.ts");
+    h.write(&format!("{link}/package.json"), &serde_json::to_string_pretty(&pj).unwrap());
+    h.write(&format!("{link}/dist/src/index.d.ts"), "export { SHAPES } from './shape';\n");
+    h.write(&format!("{link}/dist/src/shape.d.ts"), "export declare const SHAPES: readonly string[];\n");
+    marker
+}
+
+/// A dependency outside a partial build that has no published package (never exported; the same for a registry the
+/// build can't reach) is compiled with its own env's compiler before the build's compile, as legacy's compiler task
+/// compiles its dependency capsules: its declarations exist when comp1 type-checks against them (before, its
+/// workspace copy had none: TS2305 on the type-only export). Only its compile runs - not its tests, nor any other
+/// task - and it isn't one of the build's components.
+#[test]
+fn an_unexported_dependency_outside_the_build_is_compiled_for_its_declarations() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n", None);
+    let out = h.run("build comp1");
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS2724"), "{}", out.out);
+    assert!(out.out.contains("✓ 1 component ·"), "{}", out.out);
+    assert!(!out.out.contains("note:"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+    // (its compile, as legacy's `[dependency]` task, and nothing else)
+    let dependency: Vec<&str> = out.out.lines().filter(|l| l.starts_with("[dependency]") && l.contains("] ") && l.contains(": ")).collect();
+    assert!(dependency.iter().any(|l| l.contains("Compiler")), "{}", out.out);
+    assert!(!dependency.iter().any(|l| ["Tester", "Linter", "Preview", "Pkg", "Schema"].iter().any(|t| l.contains(&format!("[{t}")))), "{}", out.out);
+    // its declarations written in the build root's copy, never into the workspace's
+    assert!(!fs::read_to_string(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts")).unwrap().contains("Shape"));
+    // a full build is the same as ever: both components built, nothing compiled on the side
+    let full = h.run("build");
+    assert!(full.ok && full.out.contains("✓ 2 components ·") && !full.out.contains("[dependency]"), "{}", full.out);
+}
+
+/// The dependency's own compile fails: as legacy's compiler task on its dependency capsule, the build's compile task
+/// fails with the error on the dependency, the tasks after it are skipped and the build fails. comp1 is still compiled
+/// (against what the dependency has), and the dependency's tests never run.
+#[test]
+fn a_dependency_outside_the_build_that_fails_to_compile_fails_the_build() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n", None);
+    let out = h.run("build comp1");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains("TS2322") && out.out.contains("remote-scope/comp2"), "{}", out.out);
+    // (one failure line, as legacy's: the build's compile task of comp2's env failed - no `[dependency]` mark, no success)
+    assert!(out.out.contains("env: teambit.harmony/node, task \"teambit.compilation/compiler:TSCompiler\" has failed"), "{}", out.out);
+    assert!(!out.out.contains("✖ [dependency]") && !out.out.contains("[Compiler: TSCompiler] Completed successfully"), "{}", out.out);
+    assert!(out.out.contains("has skipped due to \"teambit.compilation/compiler:TSCompiler\" failure"), "{}", out.out);
+    assert!(!out.out.contains("TS2724") && !out.out.contains("TS2305"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+}
+
+/// `--log` takes a log level only, as legacy's logger reads it: `bitx build --log comp1` builds comp1 alone, with the
+/// log on (legacy's argument parser takes comp1 for the level and builds the default selection).
+#[test]
+fn build_log_before_an_id_builds_only_that_id() {
+    let h = Helper::new_with_scope(R);
+    h.write("comp1/index.ts", "export const one = 1;\n");
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("install");
+    let out = h.run("build --log comp1 --tasks teambit.compilation/compiler");
+    assert!(out.ok && out.out.contains("build ·  1 component,") && out.out.contains("started a new command"), "{}", out.out);
+    let level = h.run("build --log error comp2 --tasks teambit.compilation/compiler");
+    assert!(level.ok && level.out.contains("build ·  1 component,"), "{}", level.out);
+}
+
+/// The dependency's env has no component in the build (legacy's `[dependency]` env): its failed compile is that env's
+/// compile task in the build, marked `[dependency]`, and the build fails as legacy's does - the tasks after it skipped.
+#[test]
+fn a_dependency_of_another_env_that_fails_to_compile_fails_the_build() {
+    let h = Helper::with_remote(R);
+    let marker = an_unexported_dependency_with_dist_types(&h, "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n\nexport const size: number = 'large';\n", Some("teambit.harmony/aspect"));
+    let out = h.run("build comp1");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains("TS2322") && out.out.contains("remote-scope/comp2"), "{}", out.out);
+    assert!(out.out.contains("✖ [dependency] env: teambit.harmony/aspect, task \"teambit.compilation/compiler:"), "{}", out.out);
+    assert!(out.out.contains("has skipped due to \"teambit.compilation/compiler:"), "{}", out.out);
+    assert!(!marker.exists(), "comp2's tests ran:\n{}", out.out);
+}

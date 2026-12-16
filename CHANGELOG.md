@@ -8,6 +8,32 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
+  against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
+  company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
+  removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
+  dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
+  such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
+  its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
+  tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
+  still used whenever it can be. Compiling these dependencies adds their compile time to the build: one compile run
+  before the build's own, once per env they use (a few seconds each; on a large workspace offline, 16 dependencies
+  over 4 envs took about a minute).
+- `bitx build --log <id>` (and the other bitx commands, such as `test` and `snap`) builds `<id>` with the log on.
+  `--log` takes the next argument only when it is a log level (`fatal`, `error`, `warn`, `info`, `debug`, `trace`,
+  `silly`, `profile`), as legacy's logger reads it, so a component named like a level is taken as the level, as in
+  legacy (`--log=info <id>` keeps it). Before, any next argument was taken as the level and the build ran on the
+  default selection, as legacy's own argument parser still does. Commands bitx passes on (`bitx git …`, an aspect's
+  own commands) keep their arguments as given.
+- A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
+  workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
+  Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
+  Bit's release lockfile names each package's directory by its peers, so another workspace's links kept the old names
+  until its next `bitx install`; node_modules copied from a home whose runtime has the other layout broke the same
+  way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
+  link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
+  with `bitx install` as the fix.
 - `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
   dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
   component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
@@ -15,7 +41,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   declarations import it) is read from its source too.
 - A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
   fails when its compile reports another env's component's error, as in legacy, even if that component's own
-  compile reported the same error.
+  compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
+  its error is left out only on a dependent of its own env.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

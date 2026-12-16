@@ -115,6 +115,9 @@ pub struct BuildReport {
     pub failed: Vec<(ComponentId, String)>,
     /// (component, a failure `--loose` let through)
     pub warnings: Vec<(ComponentId, String)>,
+    /// (a dependency outside the build, why its compile failed): the build pipeline compiled it for its declarations
+    /// and failed on it, as legacy's does - never one of the versions built
+    pub dependencies_failed: Vec<(ComponentId, String)>,
     /// the tasks in the order they ran
     pub tasks: Vec<TaskRun>,
     pub ms: u128,
@@ -536,17 +539,32 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
     let capsules = version_capsules(ws, repo, versions, &root)?;
-    crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
+    let compile_only = crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
-    let run = crate::build_pipeline::run(ws, &capsules, &root, opts)?;
+    let run = crate::build_pipeline::run(ws, &capsules, &compile_only, &root, opts)?;
     report.tasks = run.tasks;
     for t in &report.tasks {
         for (id, errs) in t.failed() {
             let why = format!("{}: {}", t.id(), errs.join("\n"));
+            // (a dependency outside the build whose compile failed: the build's failure, not a version of its own)
+            if !versions.iter().any(|(v, _)| v == id) {
+                if !report.dependencies_failed.iter().any(|(f, _)| f == id) {
+                    report.dependencies_failed.push((id.clone(), why));
+                }
+                continue;
+            }
             if opts.loose && t.is_loose_task() {
                 report.warnings.push((id.clone(), why));
             } else if !report.failed.iter().any(|(f, _)| f == id) {
                 report.failed.push((id.clone(), why));
+            }
+        }
+    }
+    // a dependency's failed compile fails the build pipeline, as legacy's: none of the versions built
+    if let Some((dep, _)) = report.dependencies_failed.first() {
+        for (id, _) in versions {
+            if !report.failed.iter().any(|(f, _)| f == id) {
+                report.failed.push((id.clone(), format!("the build pipeline failed: the compile of {dep}, a dependency outside the build, failed")));
             }
         }
     }

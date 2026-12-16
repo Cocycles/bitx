@@ -28,6 +28,7 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     let bitmap = ws.bitmap()?;
     let Some(entry) = crate::show::find_entry(ws, &bitmap.entries, pattern) else { bail!("component for env {pattern} was not found") };
     // Bit's framework: the workspace's own, else bitx's runtime in ~/.bitx (as `bitx run` loads it)
+    crate::install::heal_runtime_links(&ws.root);
     let mut bit_nm = ws.root.join("node_modules");
     if !bit_nm.join(crate::install::BIT_RUNTIME).join("package.json").exists() {
         bit_nm = crate::ui::runtime::bit_core().context("the env's services are Bit's own aspects")?;
