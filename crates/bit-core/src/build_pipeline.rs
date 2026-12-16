@@ -678,7 +678,11 @@ fn link_own_versions(package: &str, nm: &Path, v: &OwnVersions) -> Result<()> {
     for (name, real) in v.own_of.get(package).into_iter().flatten() {
         match v.store.locate(real) {
             Some(copy) => crate::platform::link_dir(&copy, &nm.join(name))?,
-            None if real.exists() => crate::platform::link_dir_absolute(real, &nm.join(name))?,
+            // (a package the build root fetched: the only own link outside the store a capsule gets - a workspace
+            // component's or Bit's runtime's resolves through the root, a built component's to its capsule)
+            None if real.exists() && real.components().any(|c| c.as_os_str() == PACKAGES_DIR) => {
+                crate::platform::link_dir_absolute(real, &nm.join(name))?
+            }
             None => {}
         }
     }
@@ -883,8 +887,18 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     // an `@types` package - an implicit type library of every capsule's compile, whether its component depends on it or
     // not - at legacy's deduped range when the root's copy isn't in it (the workspace's one version of it, a stub
     // pinned by the workspace's policy)
+    // (not a package the workspace's peer policy pins: legacy keeps that version at the capsules root)
+    let peer_policy: std::collections::HashSet<String> = ws
+        .config()
+        .ok()
+        .flatten()
+        .and_then(|cfg| cfg["teambit.dependencies/dependency-resolver"]["policy"]["peerDependencies"].as_object().map(|o| o.keys().cloned().collect()))
+        .unwrap_or_default();
     for (p, specs) in ranges.iter().filter(|(p, _)| p.starts_with("@types/")) {
         let Some(at_ws) = ws_root.get(p) else { continue };
+        if peer_policy.contains(p) {
+            continue;
+        }
         let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
         let range = crate::install::legacy_manifests::root_range(&specs);
         if allows(&range, version_of(at_ws).as_deref()) {
@@ -892,6 +906,12 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         }
         let resolved: Vec<&PathBuf> = comps.iter().filter(|c| c.in_build).filter_map(|c| c.own.iter().find(|(n, _)| n == p).map(|(_, r)| r)).collect();
         if let Some(c) = copy_for(p, &range, &resolved, &mut version_of) {
+            // (not while another root `@types` package is bound to the workspace's copy - `@types/react-dom` peering
+            // on `@types/react`: both copies would load as implicit type libraries of every capsule)
+            if let Some(q) = bound_to_other(&out, p, &c) {
+                crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to it), though the build's components' versions dedupe to {range}"));
+                continue;
+            }
             crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
             out.insert(p.clone(), c);
         }
@@ -928,6 +948,21 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         own_of.insert(c.package.clone(), mine);
     }
     Resolution { at_root: out, own_of }
+}
+
+/// Another root `@types` package (of `root`) whose install binds it to a copy of `p` other than `copy`: its sibling
+/// `p` in the store dir it's installed in.
+fn bound_to_other(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<String> {
+    let copy = std::fs::canonicalize(copy).ok();
+    let mut names: Vec<&String> = root.keys().filter(|q| q.starts_with("@types/") && q.as_str() != p).collect();
+    names.sort();
+    names.into_iter().find_map(|q| {
+        let real = std::fs::canonicalize(&root[q]).ok()?;
+        // (`.pnpm/<id>/node_modules/@types/<q>`: its dependencies are the `node_modules` siblings)
+        let sibling = real.parent()?.parent()?.join(p);
+        let bound = std::fs::canonicalize(&sibling).ok()?;
+        (Some(&bound) != copy.as_ref()).then(|| q.clone())
+    })
 }
 
 /// A package the build root fetched (`dir`) given its dependencies in its own `node_modules`: for each, the newest
@@ -1889,6 +1924,32 @@ fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRu
 
 #[cfg(test)]
 mod tests {
+    /// A root `@types` package bound to the workspace's copy of another keeps that one from being swapped.
+    #[cfg(unix)]
+    #[test]
+    fn a_bound_types_package_keeps_the_root_copy() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        let dir = std::env::temp_dir().join(format!("bitx-bound-{}", uuid::Uuid::new_v4().simple()));
+        let pnpm = dir.join(".pnpm");
+        let pkg = |id: &str, name: &str| -> PathBuf {
+            let d = pnpm.join(id).join("node_modules").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let react18 = pkg("@types+react@18.3.0", "@types/react");
+        let react19 = pkg("@types+react@19.0.0", "@types/react");
+        let dom = pkg("@types+react-dom@18.3.0", "@types/react-dom");
+        std::os::unix::fs::symlink(&react18, dom.parent().unwrap().join("react")).unwrap();
+        let node = pkg("@types+node@20.0.0", "@types/node");
+        let root: HashMap<String, PathBuf> =
+            [("@types/react", &react18), ("@types/react-dom", &dom), ("@types/node", &node)].into_iter().map(|(n, p)| (n.to_string(), p.clone())).collect();
+        assert_eq!(super::bound_to_other(&root, "@types/react", &react19).as_deref(), Some("@types/react-dom"));
+        assert_eq!(super::bound_to_other(&root, "@types/react", &react18), None, "bound to the same copy");
+        assert_eq!(super::bound_to_other(&root, "@types/node", &node), None, "nothing binds it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A status the host repeats (the isolator's, once per env) is a phase once; a new text is a phase again.
     #[test]
     fn a_repeated_status_is_announced_once() {
