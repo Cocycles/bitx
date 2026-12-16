@@ -326,6 +326,8 @@ impl Settled {
 }
 
 fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
+    // (each package's tarball fetched once by the whole install - its passes and their steps - see `FetchedTarballs`)
+    let _fetches = registry::install_fetches();
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)

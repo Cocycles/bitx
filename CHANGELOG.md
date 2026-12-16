@@ -63,6 +63,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
   the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
   install with that failure instead of being left out.
+- `bitx install` fetches each package's tarball once. Planning (reading which packages are aspects), the download
+  before the plan reads the packages, and the install's own download each fetched a package again when an earlier
+  step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A
+  failure the registry answered, or a package already fetched, is now reused by the rest of the install. A download
+  that got no answer (a connection cut or refused, a timeout) is still tried again by the install's slower pass, and a
+  404 whose metadata didn't answer is asked again by the next step. A server error (5xx, 429) after a fetch's own
+  retries now fails the install rather than being tried again by a later step.
 - `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
   dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
   component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
