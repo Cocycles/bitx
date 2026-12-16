@@ -79,6 +79,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   fails when its compile reports another env's component's error, as in legacy, even if that component's own
   compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
   its error is left out only on a dependent of its own env.
+- `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
+  holds each `@types` package at the version legacy's isolator installs there - the range most of the build's
+  components agree on - when the workspace root's copy isn't in it. The workspace's install keeps one version of
+  each `@types` package for the whole workspace, so a deprecated, empty stub pinned at the workspace's root was an
+  implicit type library of every capsule's TypeScript compile: components that don't depend on it failed with TS2688
+  and the pipeline stopped before any env compiled. The build now takes the components' version from the workspace's
+  store, else the registry (offline, without it in bitx's store, the workspace's version as before); a capsule whose
+  declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
+  workspace's root has them.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

@@ -665,6 +665,13 @@ mod tests {
         // (ranges and a version they allow: their intersection, the version)
         assert_eq!(root_range(&["^1.0.0", "^1.0.0", "^1.0.0", "1.2.0"]), "1.2.0");
         assert_eq!(root_range(&["^7.0.0"]), "^7.0.0");
+        // exact versions outvoted by ranges agreeing on another: 6.0.0 ×3 and ^6.0.0 against 5.9.5, ^5.9.5 ×2 and
+        // ~5.9.5 - four each, and the 5.9.5 intersection outcounts the most common version (6.0.0, three)
+        let mix = ["6.0.0", "6.0.0", "6.0.0", "^6.0.0", "5.9.5", "^5.9.5", "^5.9.5", "~5.9.5"];
+        assert_eq!(root_range(&mix), "5.9.5");
+        let mut reversed = mix;
+        reversed.reverse();
+        assert_eq!(root_range(&reversed), "5.9.5");
     }
 
     #[test]
