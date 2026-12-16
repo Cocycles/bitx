@@ -682,6 +682,7 @@ fn link_own_versions(ws: &Workspace, package: &str, root_dir: Option<&str>, nm: 
 /// only for a Bit running from the repository's sources) - a pipeline on the repository's compiled sources would be
 /// another Bit, and one that a single broken component of the build stops from loading.
 fn bit_package(ws: &Workspace) -> Result<PathBuf> {
+    crate::install::heal_runtime_links(&ws.root);
     let nm = ws.root.join("node_modules");
     let local = nm.join(crate::install::BIT_RUNTIME);
     if local.join("dist").join("load-bit.js").exists() && !crate::compile::is_component_link_dir(&nm, crate::install::BIT_RUNTIME) {

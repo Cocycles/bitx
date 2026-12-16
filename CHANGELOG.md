@@ -17,10 +17,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
   its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
   tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
-  still used whenever it can be.
-- `bitx build --log <id>` (and `test`, `snap`) builds `<id>` with the log on. `--log` takes the next argument only
-  when it is a log level (`--log error`), as legacy's logger reads it. Before, the id was taken as the level and the
-  build ran on the default selection, as legacy's own argument parser still does.
+  still used whenever it can be. Compiling these dependencies adds their compile time to the build: one compile run
+  before the build's own, once per env they use (a few seconds each; on a large workspace offline, 16 dependencies
+  over 4 envs took about a minute).
+- `bitx build --log <id>` (and the other bitx commands, such as `test` and `snap`) builds `<id>` with the log on.
+  `--log` takes the next argument only when it is a log level (`fatal`, `error`, `warn`, `info`, `debug`, `trace`,
+  `silly`, `profile`), as legacy's logger reads it, so a component named like a level is taken as the level, as in
+  legacy (`--log=info <id>` keeps it). Before, any next argument was taken as the level and the build ran on the
+  default selection, as legacy's own argument parser still does. Commands bitx passes on (`bitx git …`, an aspect's
+  own commands) keep their arguments as given.
+- A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
+  workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
+  Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
+  Bit's release lockfile names each package's directory by its peers, so another workspace's links kept the old names
+  until its next `bitx install`; node_modules copied from a home whose runtime has the other layout broke the same
+  way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
+  link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
+  with `bitx install` as the fix.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
