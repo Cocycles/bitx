@@ -96,8 +96,10 @@ const bare = (id) => id.toStringWithoutVersion();
 // what ran before a task threw (legacy's builder rethrows it: the pipeline stops, and its results are lost): the
 // pipes the builder ran, which tasks bitx ran natively, and the task that threw - reported with the error. And each
 // task the builder judged failed (its "has failed" line, the skips after it), by env: `taskRow` makes sure its
-// results say so
-const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map() };
+// results say so. And the dependencies outside the build compiled only for their declarations (`compileOnly`, by bare
+// id; `compilingDependencies` while their compile runs), their compile errors by id (`dependencyErrors`), and the
+// compile tasks of theirs that failed (`dependencyFailures`: each task's env and rows), failed in the build as legacy's
+const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map(), compileOnly: new Set(), compilingDependencies: false, dependencyErrors: new Map(), dependencyFailures: [] };
 
 /** `run` (the builder's executeTask of `task` for `env`), recording whether the builder judged the task failed */
 async function judged(pipe, task, env, run) {
@@ -748,6 +750,8 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
     const capsule = capsuleOf(file, capsules, opts);
     const id = capsule && capsule.id;
     if ((id && !rowOf.has(id) && !seeders.has(id)) || (!capsule && file)) {
+      // (a compile-only dependency's error its own compile reported: a note already - `opts.compileOnly`)
+      if (recordedCompileOnlyError(opts.compileOnly, id, d.text)) continue;
       print(`✖ ${d.text.replace(/\s+$/, '')}\n`);
       continue;
     }
@@ -839,6 +843,143 @@ function attributeDiagnostics(result, network, opts = {}) {
   return { ...result, componentsResults: moved.map(({ row, errors }) => ({ ...row, errors })) };
 }
 
+/**
+ * A compile error of a dependency compiled only for its declarations, recorded in `state` (`ran`: its `compileOnly`
+ * ids and their `dependencyErrors`).
+ */
+function recordCompileOnlyError(state, id, error) {
+  const text = errorText(error);
+  if (!state.dependencyErrors.has(id)) state.dependencyErrors.set(id, []);
+  const errors = state.dependencyErrors.get(id);
+  if (!errors.includes(text)) errors.push(text);
+}
+
+/** Whether `text` is a compile error `state` already recorded for the compile-only dependency `id`. */
+function recordedCompileOnlyError(state, id, text) {
+  return !!(state && id && state.compileOnly.has(id) && (state.dependencyErrors.get(id) || []).includes(errorText(text)));
+}
+
+/**
+ * The workspace components outside the build that the build reaches - its components' component dependencies (runtime,
+ * dev and peer, as legacy's isolator graph has them), and theirs - among `candidates` (bare id → dir: the ones the
+ * build root holds as workspace copies, not published packages). A published package's dependencies are never
+ * candidates (bitx keeps that set dependency-closed). Loaded from the workspace, dependencies first.
+ */
+async function reachedCompileOnly(workspace, depResolver, from, candidates) {
+  const found = new Map();
+  for (let frontier = from; frontier.length; ) {
+    const next = new Set();
+    for (const c of frontier) {
+      for (const d of depResolver.getDependencies(c).toTypeArray('component')) {
+        const id = bare(d.componentId);
+        if (Object.prototype.hasOwnProperty.call(candidates, id) && !found.has(id)) next.add(id);
+      }
+    }
+    if (!next.size) break;
+    let loaded = [];
+    try {
+      loaded = await workspace.getMany(await workspace.resolveMultipleComponentIds([...next]));
+    } catch (e) {
+      process.stderr.write(`bitx: couldn't load the dependencies outside the build (${[...next].join(', ')}) to compile them: ${errorText(e)}\n`);
+    }
+    frontier = loaded.filter((c) => !found.has(bare(c.id)));
+    for (const c of frontier) found.set(bare(c.id), c);
+  }
+  return [...found.values()];
+}
+
+/**
+ * The compile-only components, each with its own env loaded (`expected`: bare id → `<env>@<version>`, as bitx resolves
+ * it). One the build reached as an aspect first (an env component a build component imports) was loaded without its
+ * env's aspect - Bit's default env in its place, which can't compile it: that env is loaded, and the component again.
+ */
+async function withTheirEnvs(workspace, envs, components, expected) {
+  const noVersion = (id) => String(id).split('@')[0];
+  const envOf = (c) => {
+    try {
+      return noVersion(envs.getEnvId(c));
+    } catch {
+      return undefined;
+    }
+  };
+  const wrong = components.filter((c) => expected && expected[bare(c.id)] && envOf(c) !== noVersion(expected[bare(c.id)]));
+  if (!wrong.length) return components;
+  try {
+    await workspace.loadAspects([...new Set(wrong.map((c) => expected[bare(c.id)]))], false, 'the dependencies outside the build');
+    workspace.clearComponentsCache(wrong.map((c) => c.id));
+    const again = new Map((await workspace.getMany(wrong.map((c) => c.id))).map((c) => [bare(c.id), c]));
+    return components.map((c) => again.get(bare(c.id)) || c);
+  } catch (e) {
+    process.stderr.write(`bitx: couldn't load the envs of the dependencies outside the build: ${errorText(e)}\n`);
+    return components;
+  }
+}
+
+/**
+ * A compile task's results with a dependency compiled only for its declarations (`state.compileOnly`, a graph capsule
+ * of the build's compile: TypeScript's project references build it again when its own compile failed) reported once:
+ * an error its own compile recorded is the build's already (`failDependencies` puts that compile's failure in the
+ * build), so it's left out here - from its row and from a dependent's, as `attributeDiagnostics` treats another env's
+ * component. One its compile didn't report stays on its row (legacy's compile task has its row too); one in a file of
+ * the task's own component (a compiler pinning every diagnostic on the first project it built) goes to that component.
+ * Its row without errors is left out: it isn't one of the build's components.
+ */
+function setAsideCompileOnly(result, network, state, opts = {}) {
+  if (!result || !state.compileOnly.size || state.compilingDependencies) return result;
+  const rows = result.componentsResults || [];
+  const isCompileOnly = (r) => r.component && state.compileOnly.has(bare(r.component.id));
+  const capsules = [...((network && network.graphCapsules) || [])].map((c) => ({ dir: c.path, id: bare(c.component.id), component: c.component }));
+  const seeders = new Set([...((network && network.seedersCapsules) || [])].map((c) => bare(c.component.id)));
+  const owner = (error) => {
+    if (typeof error !== 'string') return undefined;
+    const capsule = capsuleOf(fileOfDiagnostic(error), capsules, opts);
+    return capsule && capsule.id;
+  };
+  let changed = false;
+  const kept = rows.filter((r) => !isCompileOnly(r)).map((r) => {
+    const errors = (r.errors || []).filter((e) => {
+      const recorded = recordedCompileOnlyError(state, owner(e), e);
+      if (recorded) changed = true;
+      return !recorded;
+    });
+    return errors.length === (r.errors || []).length ? r : { ...r, errors };
+  });
+  for (const r of rows.filter(isCompileOnly)) {
+    changed = true;
+    const own = [];
+    for (const e of r.errors || []) {
+      const id = owner(e);
+      if (!id || !seeders.has(id)) {
+        if (!recordedCompileOnlyError(state, bare(r.component.id), e)) own.push(e);
+        continue;
+      }
+      let row = kept.find((k) => k.component && bare(k.component.id) === id);
+      if (!row) {
+        row = { component: capsules.find((c) => c.id === id).component, errors: [], startTime: r.startTime, endTime: r.endTime };
+        kept.push(row);
+      }
+      const at = kept.indexOf(row);
+      kept[at] = { ...row, errors: [...(row.errors || []), e] };
+    }
+    if (own.length) kept.push({ ...r, errors: own });
+  }
+  return changed ? { ...result, componentsResults: kept } : result;
+}
+
+/**
+ * A build's compile task's results with the failed compile of a compile-only dependency of the same env and task
+ * (`ran.dependencyFailures`, taken once) on them, before the builder judges the task: the task fails as legacy's
+ * compiler task fails on a dependency capsule of its env - one "has failed" line, the tasks after it skipped. Nothing
+ * while the dependencies themselves compile.
+ */
+function withDependencyFailures(result, task, env) {
+  if (!result || ran.compilingDependencies || !ran.dependencyFailures.length) return result;
+  const mine = ran.dependencyFailures.filter((f) => f.env.id === env.id && f.task.aspectId === task.aspectId && f.task.name === task.name);
+  if (!mine.length) return result;
+  ran.dependencyFailures = ran.dependencyFailures.filter((f) => !mine.includes(f));
+  return { ...result, componentsResults: [...(result.componentsResults || []), ...mine.flatMap((f) => f.rows)] };
+}
+
 /** `BITX_DEBUG_DIAGNOSTICS`: a compile task's capsules, the diagnostics its compiler reported and where each went. */
 function debugCompileTask(stage, task, env, network, watch, result) {
   if (!DEBUG_DIAGNOSTICS) return;
@@ -916,6 +1057,8 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   };
   // components whose compile failed, or that weren't compiled for it: by id, the dependency that failed
   const broken = new Map();
+  // the queue entries a wave executed already
+  const executed = new Set();
   // why a component reaching a failed one through a package isn't compiled
   const reachedFailed = new Map();
   // each component's diagnostics its own compile reported so far, by id: another env's compile type-checking its
@@ -970,8 +1113,11 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           const raw = await execute.call(this, buildContext);
           const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
           debugCompileTask('compiled', task, entry.env, network, watch, raw);
-          return placeReportedDiagnostics(raw, network, watch && watch.reported);
+          return withDependencyFailures(setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran), task, entry.env);
         };
+        // (an env's compile in a later wave is the same task: the builder's progress counts it once - not `(5/4)`)
+        if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+        executed.add(entry);
         try {
           await executeTask.call(pipe, task, entry.env);
         } finally {
@@ -1041,7 +1187,9 @@ async function run(job) {
     // for bitx's build-output log; bitx shows only the builder's own of them (build_pipeline.rs `builder_line`)
     const persist = (symbol) => (text) => {
       const t = typeof text === 'string' ? text : text && typeof text.text === 'string' ? text.text : '';
-      if (t.trim()) process.stderr.write(`BITX_LOG ${symbol}${t.replace(/\r?\n/g, ' ')}\n`);
+      // (the compile of the dependencies outside the build: its lines in the output, as legacy's `[dependency]` tasks,
+      // but not the build's own - bitx shows only those)
+      if (t.trim()) process.stderr.write(`${ran.compilingDependencies ? '[dependency] ' : 'BITX_LOG '}${symbol}${t.replace(/\r?\n/g, ' ')}\n`);
       return loader;
     };
     loader.succeed = persist('✔ ');
@@ -1068,7 +1216,8 @@ async function run(job) {
   const loaded = await workspace.getMany(ids);
   // dependencies first: the envs (their first-seen order) and each env's capsules follow it - a TypeScript compile
   // without project references (an env whose capsules have a cycle) builds them in this order
-  const deps = buildDependencies(harmony.get('teambit.dependencies/dependency-resolver'), loaded);
+  const depResolver = harmony.get('teambit.dependencies/dependency-resolver');
+  const deps = buildDependencies(depResolver, loaded);
   const throughPackages = reachedThroughPackages(job.capsules, deps);
   const byId = new Map(loaded.map((c) => [bare(c.id), c]));
   const components = dependenciesFirst([...byId.keys()], (id) => deps.get(id) || []).flat().map((id) => byId.get(id));
@@ -1078,18 +1227,37 @@ async function run(job) {
     const container = new FsContainer(dir);
     return new Capsule(container, container.fs, new Console(), new State(), c);
   });
-  warnUnloadedEnvs(envs, components, job.envs);
+  // the workspace components outside the build that the build reaches as workspace copies (bitx's root has no
+  // published package for them): legacy's isolator keeps them capsules of the build's graph, and its compiler task
+  // compiles them with their own envs - so they're compiled, only that, before the build (`compileDependencies`)
+  const compileOnly = job.compileOnly && Object.keys(job.compileOnly).length ? await withTheirEnvs(workspace, envs, await reachedCompileOnly(workspace, depResolver, loaded, job.compileOnly), job.envs) : [];
+  const compileOnlyDeps = buildDependencies(depResolver, compileOnly);
+  const compileOnlyById = new Map(compileOnly.map((c) => [bare(c.id), c]));
+  const compileOnlyCapsules = dependenciesFirst([...compileOnlyById.keys()], (id) => compileOnlyDeps.get(id) || []).flat().map((id) => {
+    const container = new FsContainer(job.compileOnly[id]);
+    return new Capsule(container, container.fs, new Console(), new State(), compileOnlyById.get(id));
+  });
+  for (const c of compileOnlyCapsules) ran.compileOnly.add(bare(c.component.id));
+  warnUnloadedEnvs(envs, [...components, ...compileOnly], job.envs);
   linkMissingDependencies(harmony, components, job, bitDir);
-  // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared. An
-  // isolation of none of them is Bit's own (an env or aspect loaded from the scope's aspect capsules while the
-  // pipeline runs, like an env that isn't in the workspace): the isolator's
+  if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
+  // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared (its graph
+  // with the compile-only ones). An isolation of none of them is Bit's own (an env or aspect loaded from the scope's
+  // aspect capsules while the pipeline runs, like an env that isn't in the workspace): the isolator's
   const isolate = isolator.isolateComponents.bind(isolator);
   isolator.isolateComponents = async (seeders, ...rest) => {
-    const graph = CapsuleList.fromArray(capsules);
+    const graph = CapsuleList.fromArray([...capsules, ...compileOnlyCapsules]);
     const found = seeders.filter((s) => graph.getCapsuleIgnoreVersion(s));
     if (!found.length) return isolate(seeders, ...rest);
     return new Network(graph, found.map((s) => graph.getCapsuleIgnoreVersion(s).component.id), job.capsulesRootDir);
   };
+
+  // the builder creates an env for every component of the graph: the compile-only ones' while they compile, the
+  // build's otherwise - a compile-only component is never one of the build's (no task of the build runs on it)
+  if (compileOnly.length) {
+    const createEnvironment = envs.createEnvironment.bind(envs);
+    envs.createEnvironment = (list, ...rest) => createEnvironment((list || []).filter((c) => ran.compileOnly.has(bare(c.id)) === ran.compilingDependencies), ...rest);
+  }
 
   // per task of the queue: native (bitx runs it) or the task's own code
   const planned = ran.planned;
@@ -1122,7 +1290,11 @@ async function run(job) {
   };
   const origExecuteTask = BuildPipe.prototype.executeTask;
   const compiled = new WeakMap();
+  // a compile entry → the dependencies' failed compile tasks recorded after its result (`failDependencies`)
+  const extraResults = new Map();
   BuildPipe.prototype.executeTask = async function (task, env) {
+    // (the compile-only dependencies: their compile, nothing else - an older builder without the tasks filter)
+    if (ran.compilingDependencies && task.aspectId !== COMPILER) return undefined;
     try {
       if (task.aspectId === COMPILER) {
         watchDiagnostics(task.compilerInstance);
@@ -1157,11 +1329,16 @@ async function run(job) {
         }
       };
       debugDiagnostics('compile run', { first: `${env.id}:${task.name}`, queue: queue.slice(at, end).map((e) => `${e.env.id}:${e.task.name}`) });
-      const merged = await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages);
+      const merged = ran.compilingDependencies
+        ? await compileInWaves(pipe, queue.slice(at, end), compileOnlyDeps, execute, Network)
+        : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages);
       for (const [entry, result] of merged) done.set(entry, result);
+      // (the compile-only dependencies' failed compiles: the build's, from its first compile on)
+      if (!ran.compilingDependencies) extraResults.set(queue[at], failDependencies(pipe, queue.slice(at, end), done));
     }
     const result = done.get(queue[at]);
     if (result) pipe.taskResults.push(result);
+    for (const r of extraResults.get(queue[at]) || []) pipe.taskResults.push(r);
   }
 
   function noExtractor(component) {
@@ -1201,6 +1378,69 @@ async function run(job) {
     };
   }
 
+  /**
+   * The compile-only dependencies compiled, each with its own env's compiler, dependencies first (`compileInWaves`):
+   * Bit's builder on them with only the compile tasks (an env used by none of the build's components loaded for its
+   * compiler alone). Legacy's compiler task compiles its dependency capsules in the build, among its own; here it's a
+   * run of its own before the build, whose failures the build's compile then reports (`failDependencies`). A failed
+   * one's dependents compile against its source (its `types` put back), as against legacy's capsule of it. A compile
+   * that throws ends the build, as in legacy. The runtime's record of the run (`ran`) is the build's again after it.
+   */
+  async function compileDependencies(restoreTypesOf) {
+    const saved = { pipes: ran.pipes.length, failed: new Map([...ran.failed].map(([t, envIds]) => [t, new Set(envIds)])) };
+    const n = compileOnly.length;
+    process.stderr.write(`BITX_STATUS compiling ${n} ${n === 1 ? 'dependency' : 'dependencies'} outside the build for ${n === 1 ? 'its' : 'their'} declarations\n`);
+    ran.compilingDependencies = true;
+    let results;
+    try {
+      results = await builder.build(compileOnly, { seedersOnly: true }, { tasks: [COMPILER], skipTests: true }, { ignoreIssues: '*' });
+    } finally {
+      ran.compilingDependencies = false;
+      ran.pipes.length = saved.pipes;
+      ran.failed = saved.failed;
+    }
+    for (const t of (results && results.tasksResults) || []) {
+      const rows = (t.componentsResults || []).filter((r) => r.component && r.errors && r.errors.length);
+      if (!rows.length) continue;
+      for (const r of rows) for (const e of r.errors) recordCompileOnlyError(ran, bare(r.component.id), e);
+      ran.dependencyFailures.push({ task: t.task, env: t.env, rows: rows.map((r) => ({ ...r, errors: r.errors.map(errorText) })), startTime: t.startTime, endTime: t.endTime });
+    }
+    for (const id of ran.dependencyErrors.keys()) {
+      const restore = restoreTypesOf.get(id);
+      restoreTypesOf.delete(id);
+      if (restore) restore();
+    }
+  }
+
+  /**
+   * The compile-only dependencies' failed compiles, failed in the build's run of compile tasks (`run`: its queue
+   * entries; `done`: their merged results), as legacy's compiler task fails on a dependency capsule's error: on the
+   * build's compile task of the dependency's env, when the build has one (its row added), else as that env's own
+   * compile task (legacy's `[dependency]` env). Either way the builder has the task failed: the tasks depending on the
+   * compiler are skipped, and the build fails.
+   */
+  function failDependencies(pipe, run, done) {
+    const failures = ran.dependencyFailures.splice(0);
+    const extra = [];
+    for (const f of failures) {
+      const entry = run.find((e) => e.env.id === f.env.id && e.task.aspectId === f.task.aspectId && e.task.name === f.task.name);
+      const task = entry ? entry.task : f.task;
+      const id = `${task.aspectId}:${task.name}`;
+      // (legacy's `[dependency]` mark: an env with no component of the build)
+      process.stderr.write(`BITX_LOG ✖ ${entry ? '' : '[dependency] '}env: ${f.env.id}, task "${id}" has failed\n`);
+      if (entry && done.has(entry)) {
+        const r = done.get(entry);
+        done.set(entry, { ...r, componentsResults: [...(r.componentsResults || []), ...f.rows], artifacts: undefined });
+      } else {
+        extra.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      }
+      if (!(pipe.failedTasks || []).includes(task)) (pipe.failedTasks = pipe.failedTasks || []).push(task);
+      if (!ran.failed.has(task)) ran.failed.set(task, new Set());
+      ran.failed.get(task).add(f.env.id);
+    }
+    return extra;
+  }
+
   // legacy's tagListener: the build pipeline, then (when it passed, `--loose` leaving tests and lint out) the
   // snap or tag pipeline with the build's results
   const builderOptions = { skipTests: !!job.skipTests, skipTasks: job.skipTasks || [], tasks: job.tasks && job.tasks.length ? job.tasks : undefined, loose: !!job.loose };
@@ -1213,11 +1453,22 @@ async function run(job) {
   const aspectLoader = harmony.get('teambit.harmony/aspect-loader');
   const authorsCoreAspects = components.some((c) => aspectLoader.isCoreAspect(bare(c.id)));
   const restoreTypes = authorsCoreAspects ? () => {} : hideSourceTypes(capsules, envs);
+  // (each compile-only dependency's on its own: one whose compile failed is put back right after it, its dependents
+  // compiling against its source, as legacy's capsule of it has `types` at its source)
+  const restoreCompileOnlyTypes = new Map(authorsCoreAspects ? [] : compileOnlyCapsules.map((c) => [bare(c.component.id), hideSourceTypes([c], envs)]));
   let buildResults;
   try {
+    if (compileOnly.length) await compileDependencies(restoreCompileOnlyTypes);
     buildResults = await builder.build(components, { seedersOnly: true }, builderOptions, { ignoreIssues: '*', deployPipeline: job.deploy || undefined });
+    // (a build running no compile task - `--tasks` leaving it out - still fails on a dependency's failed compile)
+    for (const f of ran.dependencyFailures.splice(0)) {
+      buildResults.tasksResults.push({ task: f.task, env: f.env, componentsResults: f.rows, artifacts: undefined, startTime: f.startTime, endTime: f.endTime });
+      if (!ran.failed.has(f.task)) ran.failed.set(f.task, new Set());
+      ran.failed.get(f.task).add(f.env.id);
+    }
   } finally {
     restoreTypes();
+    for (const restore of restoreCompileOnlyTypes.values()) restore();
   }
   allTasksResults.push(...buildResults.tasksResults);
   let deployed = false;
