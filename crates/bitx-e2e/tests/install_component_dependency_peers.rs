@@ -55,7 +55,14 @@ fn ws_opts(lifecycle: &str, env_peer: bool, peer_range: &str, hoisted_layout: bo
         hoisted(&h);
     }
     let reg = h.npm_registry(&[]);
-    for p in [theme("0.0.29"), theme("2.0.0"), Package::new("inputish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: peer_range } }))] {
+    // (with the default env's type packages: else every install resolves them again, and none is ever up to date)
+    for p in [
+        theme("0.0.29"),
+        theme("2.0.0"),
+        Package::new("inputish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: peer_range } })),
+        Package::new("@types/jest", "26.0.20"),
+        Package::new("@types/node", "22.10.5"),
+    ] {
         reg.publish(&h, &p);
     }
     reg.route_all(&h);
@@ -239,4 +246,34 @@ fn config_pin_case(hoisted_layout: bool) {
     h.bit("install");
     check(&h);
     assert_eq!(h.read("bit.lock"), lock);
+}
+
+/// A workspace an earlier bitx installed (its install state recorded with the rule version before this fix, `fp28`, and
+/// node_modules laid out without the component's own version) is planned and laid out again by the next install, not
+/// "already up to date": the component gets its own version then. bit.lock doesn't change.
+#[test]
+fn an_install_by_an_earlier_rule_version_is_laid_out_again() {
+    let h = ws("dev", false);
+    assert_component_pins_its_theme(&h);
+    let lock = h.read("bit.lock");
+    // the inputs this version fingerprints; the same with the earlier rule version
+    let r = h.run_with("install", &[("BITX_INSTALL_FP", "1")]);
+    assert!(r.ok && r.out.contains("already up to date"), "nothing changed:\n{}", r.out);
+    let inputs = h.read("node_modules/.bitx-install-fp.txt");
+    let (first, rest) = inputs.split_once('\n').unwrap();
+    assert!(first.starts_with("fp") && first != "fp28", "the fingerprint's rule version: {first}");
+    let old = format!("fp28\n{rest}");
+    let state_path = "node_modules/.bitx-install.json";
+    let mut state: Value = serde_json::from_str(&h.read(state_path)).unwrap();
+    state["fingerprint"] = json!(sha1_smol::Sha1::from(old.as_bytes()).digest().to_string());
+    h.write(state_path, &state.to_string());
+    let _ = std::fs::remove_file(h.path("node_modules/.bitx-install-fp.txt"));
+    // the earlier layout: no own versions in the component's folder
+    std::fs::remove_dir_all(h.path("comp1/node_modules")).unwrap();
+    let out = h.bit("install");
+    assert!(!out.contains("already up to date"), "an earlier rule version's install is planned again:\n{out}");
+    assert_component_pins_its_theme(&h);
+    assert_eq!(h.read("bit.lock"), lock, "bit.lock doesn't change");
+    // ...and the next one is up to date again
+    assert!(h.bit("install").contains("already up to date"));
 }

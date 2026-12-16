@@ -510,8 +510,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
-        // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp28\n");
+        // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
+        // own component dependency versions and the variants peering on them)
+        let mut h = String::from("fp29\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -2731,7 +2732,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins): node_modules is laid out again
-        let mut h = String::from("layout 14\n");
+        let mut h = String::from("layout 15\n");
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
             h.push_str(n);

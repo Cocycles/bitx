@@ -14,7 +14,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   legacy's per-component install does, whatever their peer range (`~0.0.27` or `>=0.0.27`). Before, every dependency
   got the root's version and the component's preview failed on a file only the old version ships. Packages that only
   reach the theme through another package get the component's version too. In the hoisted layout those packages are
-  copied into the component's folder, next to its version.
+  copied into the component's folder, next to its version. The first install after upgrading lays node_modules out
+  again (bit.lock doesn't change), so a workspace installed by an earlier version gets the fix without a dependency
+  change.
 - A first `bitx install` resolves a component's own pinned version that the other components' version doesn't
   satisfy. Before, only the next install resolved it, and updated bit.lock.
 - A package variant built for a component's own peer versions no longer names one peer twice
