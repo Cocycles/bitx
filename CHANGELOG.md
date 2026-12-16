@@ -50,6 +50,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
   the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
   install with that failure instead of being left out.
+- `bitx build` compiles a component whose dependency failed to compile, rather than failing it with "not compiled: its
+  dependency … failed to compile". It compiles against the dependency's source, as legacy's capsule has it, so a
+  component on another env usually passes where it failed before. Legacy skips only build tasks that depend on a
+  failed task, never a component of a compile task it runs. A failed component reached through one that passed (its
+  declarations import it) is read from its source too.
+- A component on a compiler that puts every diagnostic on the first project it builds (typescript-compiler 2.x)
+  fails when its compile reports another env's component's error, as in legacy, even if that component's own
+  compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
+  its error is left out only on a dependent of its own env.
 - `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
   holds each `@types` package at the version legacy's isolator installs there - the range most of the build's
   components agree on - when the workspace root's copy isn't in it. The workspace's install keeps one version of
