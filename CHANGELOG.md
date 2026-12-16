@@ -6,6 +6,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx build`, `bitx lint` and `bitx test` re-point a workspace's links to Bit's core aspects when the directory they
+  name is gone from Bit's runtime, instead of warning that they point to a Bit install that isn't on this machine and
+  leaving envs that need those aspects unable to load. Updating the runtime to Bit's release lockfile names each
+  package's directory by its peers, so another workspace's links kept the old names until that workspace's next
+  `bitx install`. node_modules copied from a home whose runtime has the other layout broke the same way. Each link now
+  goes to the runtime's directory for the same package and version: the same peer variant when the runtime has it,
+  otherwise the runtime's own copy.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through

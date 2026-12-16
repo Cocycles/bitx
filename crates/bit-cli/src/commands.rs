@@ -3949,8 +3949,14 @@ fn verify_scope(path: PathBuf) -> Result<()> {
 /// Before a build, lint or test: the workspace's links to Bit's core aspects that point into a Bit install this
 /// machine doesn't have (another tool's, or node_modules from another machine) - its envs would fail to load with
 /// "Cannot find package '@teambit/…'" - named, with the fix: `bitx install` replaces them with links into bitx's runtime.
+/// Links into bitx's runtime whose directory its layout no longer has (an in-place update, node_modules from another
+/// home) are re-pointed at the runtime's own copy first.
 fn warn_dangling_global_bit_links() -> anyhow::Result<()> {
     let Ok(ws) = std::env::current_dir().and_then(|d| bit_core::workspace::Workspace::find(&d).map_err(std::io::Error::other)) else { return Ok(()) };
+    let relinked = bit_core::install::relink_dangling_runtime_links(&ws.root);
+    if relinked > 0 {
+        bit_core::progress::log(&format!("Bit's runtime: {relinked} core aspect links re-pointed at the runtime's directories"));
+    }
     let gone = bit_core::env_host::dangling_global_bit_links(&ws.root);
     if let Some(first) = gone.first() {
         let more = if gone.len() > 1 { format!(" and {} more", gone.len() - 1) } else { String::new() };

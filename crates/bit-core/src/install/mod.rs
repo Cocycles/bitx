@@ -5843,6 +5843,72 @@ pub(crate) fn link_missing_core_aspects(nm: &Path, rt: &Path) -> Result<usize> {
     Ok(linked)
 }
 
+/// The workspace's links to Bit's core aspects whose target in Bit's runtime is gone, re-pointed at the runtime's own
+/// directories: the runtime's layout changed under them (an in-place update to Bit's release lockfile names each
+/// package's directory by its peers - `@teambit+compiler@1.0.1258_@teambit+legacy@2.1.0_…` where the earlier install
+/// had `@teambit+compiler@1.0.1258` - and another workspace's links are only relinked by its own next install), or
+/// node_modules came from another home whose runtime is laid out the other way. Each goes to the same package at the
+/// same version in the installed runtime ([`runtime_package_dir`]); one with no such package stays as it is. Only for
+/// the runtime version this bitx uses, and only when it's installed. Returns the links re-pointed.
+pub fn relink_dangling_runtime_links(root: &Path) -> usize {
+    let nm = root.join("node_modules");
+    let Ok(rd) = fs::read_dir(nm.join("@teambit")) else { return 0 };
+    let dangling: Vec<(PathBuf, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fs::symlink_metadata(p).is_ok() && fs::metadata(p).is_err())
+        .filter_map(|p| fs::read_link(&p).ok().map(|t| (p, t)))
+        .collect();
+    if dangling.is_empty() {
+        return 0;
+    }
+    let Some(rt) = crate::ui::runtime::bit_core_if_installed() else { return 0 };
+    let project = rt.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut relinked = 0;
+    for (at, target) in dangling {
+        let Some(found) = runtime_package_dir(&rt, &project, &target) else { continue };
+        let found = found.canonical().unwrap_or(found);
+        if crate::platform::link_dir_absolute(&found, &at).is_ok() {
+            relinked += 1;
+        }
+    }
+    if relinked > 0 {
+        crate::env_aspects::core_aspects_linked();
+    }
+    relinked
+}
+
+/// Where the package a link into Bit's runtime named (`target`: `…/.bitx/runtime/<project>/node_modules/.pnpm/<dir>/
+/// node_modules/<name>`, on whatever home) is in the installed runtime `rt` (the `<project>`'s node_modules): that
+/// directory when the runtime has it (the same peer variant), else the runtime's own copy of the package at that
+/// version - the one its root links, what an install links - else any of its directories of that version, the plain
+/// one first. None for a link into another runtime version, or a package the runtime doesn't have at that version.
+fn runtime_package_dir(rt: &Path, project: &str, target: &Path) -> Option<PathBuf> {
+    let parts: Vec<String> = target.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let at = parts.windows(4).position(|w| w[0] == ".bitx" && w[1] == "runtime" && w[2] == project && w[3] == "node_modules")?;
+    // .pnpm/<dir>/node_modules/<@scope>/<name>
+    let rest = &parts[at + 4..];
+    if rest.len() < 4 || rest[0] != ".pnpm" || rest[2] != "node_modules" {
+        return None;
+    }
+    let (dir, name) = (&rest[1], rest[3..].join("/"));
+    let exact = rt.join(".pnpm").join(dir).join("node_modules").join(&name);
+    if exact.join("package.json").is_file() {
+        return Some(exact);
+    }
+    // the version, from the directory's name: `<name, / → +>@<version>`, then `_<peers>`
+    let version = dir.strip_prefix(&format!("{}@", node_dir(&name))).and_then(|v| v.split('_').next()).filter(|v| !v.is_empty()).map(String::from)?;
+    let version_of = |p: &Path| fs::read(p.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from));
+    if let Some(own) = rt.join(&name).canonical().ok().filter(|p| version_of(p).as_deref() == Some(version.as_str())) {
+        return Some(own);
+    }
+    let plain = node_dir(&format!("{name}@{version}"));
+    let variant = format!("{plain}_");
+    let mut dirs: Vec<String> = fs::read_dir(rt.join(".pnpm")).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|d| *d == plain || d.starts_with(&variant)).collect();
+    dirs.sort_by_key(|d| (*d != plain, d.clone()));
+    dirs.into_iter().map(|d| rt.join(".pnpm").join(d).join("node_modules").join(&name)).find(|p| version_of(p).as_deref() == Some(version.as_str()))
+}
+
 /// The pinned runtime version (`BITX_BIT_RUNTIME` overrides).
 pub fn bit_runtime_version() -> String {
     std::env::var("BITX_BIT_RUNTIME").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "2.2.164".to_string())
