@@ -2,7 +2,9 @@
 //! doesn't have - is the component's, though other packages peer on that component's package: the component's
 //! node_modules links its version, and its dependencies peering on it get the variant built against it (pnpm resolves a
 //! component importer's peers from its own dependencies first, as legacy installs it). The root keeps the workspace's
-//! version. A peer component dependency pins nothing: it's the workspace's.
+//! version - whether the dependency's peer range rejects the root's version or also accepts it (`>=0.0.27`), as pnpm
+//! resolves a project's peers from its own dependencies either way - and no peer conflict is reported for it. A peer
+//! component dependency pins nothing: it's the workspace's.
 //!
 //! (An old design-system theme the inputs peer on, `~0.0.27`, in a workspace whose root has the theme's 2.x: the
 //! inputs on 2.x miss a file only the old theme ships, and the component's preview failed.)
@@ -20,13 +22,17 @@ fn theme(version: &str) -> Package {
     Package::new(THEME, version).manifest(json!({ "componentId": { "scope": "acme.design", "name": "theme", "version": version } }))
 }
 
-/// theme 0.0.29 and 2.0.0 (a component's package); inputish peers on the old theme. comp2 and comp3 depend on theme
+/// theme 0.0.29 and 2.0.0 (a component's package); inputish peers on the theme at `peer_range`. comp2 and comp3 depend on theme
 /// 2.0.0 (the root's) - with `env_peer`, as their env's peer, which makes the theme one workspace-wide peer - and comp1
 /// on inputish and, as `lifecycle` (`runtime`, `dev` or `peer`), on theme 0.0.29.
 fn ws(lifecycle: &str, env_peer: bool) -> Helper {
+    ws_with(lifecycle, env_peer, "~0.0.27")
+}
+
+fn ws_with(lifecycle: &str, env_peer: bool, peer_range: &str) -> Helper {
     let h = Helper::new();
     let reg = h.npm_registry(&[]);
-    for p in [theme("0.0.29"), theme("2.0.0"), Package::new("inputish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: "~0.0.27" } }))] {
+    for p in [theme("0.0.29"), theme("2.0.0"), Package::new("inputish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: peer_range } }))] {
         reg.publish(&h, &p);
     }
     reg.route_all(&h);
@@ -111,15 +117,26 @@ fn a_runtime_component_dependency_pins_its_version_for_the_components_dependenci
     assert_component_pins_its_theme(&h);
 }
 
-/// The theme a workspace-wide peer (an env's): the component's own version all the same.
+/// The theme a workspace-wide peer (an env's): the component's own version all the same, and not a peer conflict - the
+/// component has its version, the env its own.
 #[test]
 fn a_component_dependency_pins_a_workspace_peer_for_the_components_dependencies() {
     let h = ws("dev", true);
     assert_component_pins_its_theme(&h);
     let lock = h.read("bit.lock");
-    h.bit("install");
+    let out = h.bit("install");
+    assert!(!out.contains("peer conflict"), "no peer conflict for the component's own version:\n{out}");
     assert_component_pins_its_theme(&h);
     assert_eq!(h.read("bit.lock"), lock);
+}
+
+/// A dependency whose peer range also accepts the root's version (`>=0.0.27`): in the component's folder it's the
+/// variant on the component's theme all the same (pnpm's per-project peers), and the root's stays on the root's.
+#[test]
+fn a_loose_peer_follows_the_components_own_version() {
+    let h = ws_with("dev", false, ">=0.0.27");
+    assert_component_pins_its_theme(&h);
+    assert_eq!(inputs_theme(&h, "comp2").as_deref(), Some("2.0.0"), "the root's inputish on the root's theme");
 }
 
 #[test]
@@ -127,4 +144,51 @@ fn a_peer_component_dependency_pins_nothing() {
     let h = ws("peer", false);
     assert_eq!(own_theme(&h, "comp1"), None, "a peer is the workspace's");
     assert_eq!(version_at(&h.path(&format!("node_modules/{THEME}"))).as_deref(), Some("2.0.0"));
+}
+
+/// A component's own config pin of the theme (1.0.22, the root's 2.0.0): its dependency peering on `^1.0.21` - directly,
+/// and through another package that doesn't peer on the theme itself - is the variant on the component's version, in its
+/// folder (pnpm resolves a project's peers through its whole dependency tree).
+#[test]
+fn a_config_pin_reaches_direct_and_transitive_peers() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&[]);
+    for p in [
+        theme("1.0.22"),
+        theme("2.0.0"),
+        Package::new("dividerish", "1.0.0").manifest(json!({ "peerDependencies": { THEME: "^1.0.21" } })),
+        Package::new("cardish", "1.0.0").manifest(json!({ "dependencies": { "dividerish": "1.0.0" } })),
+    ] {
+        reg.publish(&h, &p);
+    }
+    reg.route_all(&h);
+    h.keep(reg);
+    h.write("comp1/index.ts", &format!("import 'dividerish';\nimport 'cardish';\nimport '{THEME}';\n\nexport const a = 1;\n"));
+    for c in ["comp2", "comp3"] {
+        h.write(&format!("{c}/index.ts"), &format!("import '{THEME}';\nimport 'cardish';\n\nexport const b = 1;\n"));
+    }
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit(&format!("deps set comp2 {THEME}@2.0.0 cardish@1.0.0"));
+    h.bit(&format!("deps set comp3 {THEME}@2.0.0 cardish@1.0.0"));
+    h.bit(&format!("deps set comp1 dividerish@1.0.0 cardish@1.0.0 {THEME}@1.0.22"));
+    h.bit("install");
+    let check = |h: &Helper| {
+        assert_eq!(version_at(&h.path(&format!("node_modules/{THEME}"))).as_deref(), Some("2.0.0"), "the root keeps the workspace's theme");
+        assert_eq!(own_theme(h, "comp1").as_deref(), Some("1.0.22"), "comp1's own theme");
+        let divider = resolved(h, "comp1", "dividerish");
+        assert_eq!(version_at(&divider.parent().unwrap().join(THEME)).as_deref(), Some("1.0.22"), "comp1's dividerish on comp1's theme");
+        let card = resolved(h, "comp1", "cardish");
+        let card_divider = card.parent().unwrap().join("dividerish").canonicalize().expect("cardish's dividerish");
+        assert_eq!(version_at(&card_divider.parent().unwrap().join(THEME)).as_deref(), Some("1.0.22"), "comp1's cardish's dividerish on comp1's theme");
+        let root_card = h.path("node_modules/cardish").canonicalize().unwrap();
+        let root_divider = root_card.parent().unwrap().join("dividerish").canonicalize().unwrap();
+        assert_eq!(version_at(&root_divider.parent().unwrap().join(THEME)).as_deref(), Some("2.0.0"), "the root's cardish keeps the root's theme");
+    };
+    check(&h);
+    let lock = h.read("bit.lock");
+    h.bit("install");
+    check(&h);
+    assert_eq!(h.read("bit.lock"), lock);
 }

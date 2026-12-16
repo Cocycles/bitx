@@ -42,18 +42,6 @@ pub struct Starts<'a> {
     pub envs: &'a HashSet<String>,
     /// other nodes something outside the graph links to (components' own copies): the root's context
     pub extra: Vec<String>,
-    /// components with their own versions of packages others peer on: each its own importer
-    pub contexts: Vec<Context>,
-}
-
-/// A component importer whose own versions of some packages aren't the root's (pnpm resolves its dependencies' peers
-/// from its own dependencies first, then the root's).
-pub struct Context {
-    pub key: String,
-    /// name → the component's own node
-    pub own: BTreeMap<String, String>,
-    /// the root's nodes of the component's other dependencies: what each is in this context
-    pub starts: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -62,8 +50,6 @@ pub struct Resolved {
     pub edges: BTreeMap<String, BTreeSet<String>>,
     /// a start node's id → the id it has now (only those that changed)
     pub renamed: HashMap<String, String>,
-    /// (context key, start node) → the node it is in that context
-    pub contexts: HashMap<(String, String), String>,
 }
 
 /// A node in a context: the original node and what its missing peer names resolve to (another virtual node, or none).
@@ -117,26 +103,7 @@ pub fn resolve(g: &Graph, starts: &Starts) -> Resolved {
         let v = if is_env(id) { p.visit(id, &policy_scope) } else { p.visit(id, &root_scope) };
         start_of.insert(id.clone(), v);
     }
-    // components' own importers: the root's packages, with the component's own versions instead
-    let mut in_context: Vec<((String, String), usize)> = Vec::new();
-    for c in &starts.contexts {
-        let mut scope = root_scope.clone();
-        for (name, id) in &c.own {
-            let v = p.visit(id, &root_scope);
-            if p.wanted.contains(name) {
-                scope.insert(name.clone(), v);
-            }
-        }
-        let children: Vec<(String, String)> = c.starts.iter().map(|id| (Pass::name(split_node_id(id).0), id.clone())).collect();
-        let mut out: BTreeMap<String, usize> = BTreeMap::new();
-        p.visit_siblings(&children, &mut scope, &mut out);
-        for (link, id) in &children {
-            if let Some(v) = out.get(link) {
-                in_context.push(((c.key.clone(), id.clone()), *v));
-            }
-        }
-    }
-    p.emit(&start_of, &in_context)
+    p.emit(&start_of)
 }
 
 impl Pass<'_> {
@@ -243,10 +210,10 @@ impl Pass<'_> {
 
     /// The graph the starts reach, each virtual node under an id: the original's when it's the only context of that
     /// node, else the base id with the peers this context resolved.
-    fn emit(&self, start_of: &BTreeMap<String, usize>, in_context: &[((String, String), usize)]) -> Resolved {
+    fn emit(&self, start_of: &BTreeMap<String, usize>) -> Resolved {
         let mut reach: Vec<usize> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
-        let mut queue: VecDeque<usize> = start_of.values().chain(in_context.iter().map(|(_, v)| v)).copied().collect();
+        let mut queue: VecDeque<usize> = start_of.values().copied().collect();
         while let Some(v) = queue.pop_front() {
             if seen.insert(v) {
                 reach.push(v);
@@ -278,9 +245,6 @@ impl Pass<'_> {
             if id_of[v] != *orig {
                 out.renamed.insert(orig.clone(), id_of[v].clone());
             }
-        }
-        for (key, v) in in_context {
-            out.contexts.insert(key.clone(), id_of[v].clone());
         }
         out
     }
@@ -378,7 +342,7 @@ mod tests {
         let g = Graph { edges, optional: &optional, required: &required, link_name: &link, fixed: &fixed };
         let root: BTreeMap<String, String> = root.iter().map(|(n, id)| (n.to_string(), id.to_string())).collect();
         let envs: HashSet<String> = envs.iter().map(|s| s.to_string()).collect();
-        resolve(&g, &Starts { root: &root, policy: &BTreeSet::new(), envs: &envs, extra: vec![], contexts: vec![] })
+        resolve(&g, &Starts { root: &root, policy: &BTreeSet::new(), envs: &envs, extra: vec![] })
     }
 
     #[test]
