@@ -1456,7 +1456,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
         return Ok(());
     }
     if b.ignore_build_errors {
-        println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: exporting anyway, {failed} component(s) without their build artifacts")));
+        println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: exporting anyway, {failed} component(s) without their build artifacts{}", crate::remote_cmds::dependencies_failed_note(&sum.local_build.as_ref().map(|l| &l.report).map(|r| r.dependencies_failed.clone()).unwrap_or_default()))));
         return Ok(());
     }
     bail!("{}\n\n{}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::show_output_log())

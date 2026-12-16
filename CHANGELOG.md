@@ -8,6 +8,24 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A partial build (`bitx build <id>`, `bitx snap --build`, `bitx ci merge --build`, `bitx ci pr --build`) now type-checks
+  against a dependency it doesn't build even when it can't use that dependency's published package: offline, with a
+  company registry it has no credentials for, or for a dependency that is new, modified or never exported. This
+  removes beta.1's first known issue. The build used the workspace copy, which has no type declarations, so a
+  dependent whose types point at the dependency's `dist/*.d.ts` failed with TS2724 or TS2305. Now the build compiles
+  such a dependency first, with its own env's compiler, as legacy's compiler task compiles its dependency capsules.
+  Only the compile runs on it: no tests, lint, preview or packing, and it isn't packed or snapped with the build. If
+  its compile fails, the build fails as legacy's does: the compile task fails with the error on that dependency, the
+  tasks after it are skipped, and its dependents are still compiled, against its source. The published package is
+  still used whenever it can be. Compiling these dependencies adds their compile time to the build: one compile run
+  before the build's own, once per env they use (a few seconds each; on a large workspace offline, 16 dependencies
+  over 4 envs took about a minute).
+- `bitx build --log <id>` (and the other bitx commands, such as `test` and `snap`) builds `<id>` with the log on.
+  `--log` takes the next argument only when it is a log level (`fatal`, `error`, `warn`, `info`, `debug`, `trace`,
+  `silly`, `profile`), as legacy's logger reads it, so a component named like a level is taken as the level, as in
+  legacy (`--log=info <id>` keeps it). Before, any next argument was taken as the level and the build ran on the
+  default selection, as legacy's own argument parser still does. Commands bitx passes on (`bitx git …`, an aspect's
+  own commands) keep their arguments as given.
 - A workspace's links to Bit's core aspects whose directory is gone from Bit's runtime are re-pointed when Bit or the
   workspace's envs load (build, lint, test, start, compile, run, `env get`), instead of a warning that they point to a
   Bit install that isn't on this machine and envs that need those aspects failing to load. Updating the runtime to
@@ -16,6 +34,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
   way. Each link goes to the runtime's own copy of the package, as `bitx install` links it, when it's the version the
   link named. Links into an earlier bitx runtime, or at a version the runtime doesn't have, are now named as such,
   with `bitx install` as the fix.
+- `bitx test --junit` reports a tester run that fails before it reports any spec file (an env's Jest config that
+  throws, a Babel version check, a crash). Each of the run's spec files is now an error test case carrying the
+  runner's error, or its exit code (or the signal that ended it), and the summary line counts them ("12 spec files
+  couldn't run: no tests ran"). They used to be written as suites of 0 tests with no errors, so a CI reading the
+  JUnit file saw no failure. `bitx sign` and a native build show the tester's last 30 lines of output with those
+  errors.
+- `bitx install` no longer fails on a package that bit.cloud's registry answers HTTP 400 for when its metadata answers
+  404: that's how bit.cloud answers for a private package the token can't read. The package is left out and listed
+  as not found, as a 404 for its tarball would be, and the rest installs; the 400 isn't retried once the metadata
+  answered 404. A 400 from another registry, or for a package whose metadata bit.cloud serves, is retried and still
+  fails the install. A package pinned to a host that can't be reached is never replaced by or left out for the
+  registry's answer, and integrity checks are unchanged.
+- `bitx install` decides "not found" from the answer of the request that counts: a package pinned to a host that
+  answers 410, which the registry answers 404 for, is left out as not found instead of failing the install; a tarball
+  the registry answers 404 for whose metadata names another URL that fails (a 5xx after its retries) fails the
+  install with that failure instead of being left out.
 - `bitx install` fetches each package's tarball once. Planning (reading which packages are aspects), the download
   before the plan reads the packages, and the install's own download each fetched a package again when an earlier
   step had failed for it: a package the registry no longer has was asked for three times, each with its retries. A

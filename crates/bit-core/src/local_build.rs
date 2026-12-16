@@ -115,6 +115,9 @@ pub struct BuildReport {
     pub failed: Vec<(ComponentId, String)>,
     /// (component, a failure `--loose` let through)
     pub warnings: Vec<(ComponentId, String)>,
+    /// (a dependency outside the build, why its compile failed): the build pipeline compiled it for its declarations
+    /// and failed on it, as legacy's does - never one of the versions built
+    pub dependencies_failed: Vec<(ComponentId, String)>,
     /// the tasks in the order they ran
     pub tasks: Vec<TaskRun>,
     pub ms: u128,
@@ -393,11 +396,15 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                             errs.push(format!("{rel}: {} - {}", t.name, t.failure.as_deref().and_then(|x| x.lines().next()).unwrap_or("failed")));
                         }
                     }
-                    // a runner without per-file results: its exit code speaks for the whole group, its output says why
-                    if errs.is_empty() && !passed && mine.is_empty() {
-                        errs.push(format!("{}: tests failed", g.label));
-                        let tail: Vec<&str> = output.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
-                        errs.extend(tail.into_iter().map(String::from));
+                    // a runner without per-file results: its exit code speaks for the whole group, its output says why;
+                    // so does a run that failed before it reported any file (its files' errors are bitx's, the run's
+                    // message at best - none for a Vitest crash, a signal, an out-of-memory kill): the output's tail too
+                    let unreported = !mine.is_empty() && mine.iter().all(|f| f.unreported);
+                    if !passed && ((errs.is_empty() && mine.is_empty()) || unreported) {
+                        if errs.is_empty() {
+                            errs.push(format!("{}: tests failed", g.label));
+                        }
+                        errs.extend(output_tail(&output));
                     }
                     if !errs.is_empty() {
                         errors.insert(c.id.clone(), errs);
@@ -536,17 +543,32 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
     let capsules = version_capsules(ws, repo, versions, &root)?;
-    crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
+    let compile_only = crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
-    let run = crate::build_pipeline::run(ws, &capsules, &root, opts)?;
+    let run = crate::build_pipeline::run(ws, &capsules, &compile_only, &root, opts)?;
     report.tasks = run.tasks;
     for t in &report.tasks {
         for (id, errs) in t.failed() {
             let why = format!("{}: {}", t.id(), errs.join("\n"));
+            // (a dependency outside the build whose compile failed: the build's failure, not a version of its own)
+            if !versions.iter().any(|(v, _)| v == id) {
+                if !report.dependencies_failed.iter().any(|(f, _)| f == id) {
+                    report.dependencies_failed.push((id.clone(), why));
+                }
+                continue;
+            }
             if opts.loose && t.is_loose_task() {
                 report.warnings.push((id.clone(), why));
             } else if !report.failed.iter().any(|(f, _)| f == id) {
                 report.failed.push((id.clone(), why));
+            }
+        }
+    }
+    // a dependency's failed compile fails the build pipeline, as legacy's: none of the versions built
+    if let Some((dep, _)) = report.dependencies_failed.first() {
+        for (id, _) in versions {
+            if !report.failed.iter().any(|(f, _)| f == id) {
+                report.failed.push((id.clone(), format!("the build pipeline failed: the compile of {dep}, a dependency outside the build, failed")));
             }
         }
     }
@@ -1359,9 +1381,27 @@ fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The last lines of a tester's output (what a failure that reported no file shows with it).
+fn output_tail(output: &str) -> Vec<String> {
+    const TAIL: usize = 30;
+    let lines: Vec<&str> = output.lines().collect();
+    lines[lines.len().saturating_sub(TAIL)..].iter().map(|l| l.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed run's output tail: its last 30 lines, all of a shorter one.
+    #[test]
+    fn a_failed_runs_output_tail_is_its_last_lines() {
+        let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let tail = output_tail(&long);
+        assert_eq!(tail.len(), 30);
+        assert_eq!((tail[0].as_str(), tail[29].as_str()), ("line 21", "line 50"));
+        assert_eq!(output_tail("Killed: 9\n"), vec!["Killed: 9".to_string()]);
+        assert!(output_tail("").is_empty());
+    }
 
     #[test]
     fn tarballs_are_deterministic() {
