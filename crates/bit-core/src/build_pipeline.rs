@@ -917,12 +917,12 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     loop {
         let mut root = out.clone();
         root.extend(swaps.iter().map(|(p, _, c)| (p.clone(), c.clone())));
-        let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c).is_some()) else {
+        let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c, &|r| store.locate(r)).is_some()) else {
             out = root;
             break;
         };
         let (p, range, c) = swaps.remove(i);
-        let q = disagrees(&root, &p, &c).unwrap_or_default();
+        let q = disagrees(&root, &p, &c, &|r| store.locate(r)).unwrap_or_default();
         crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to another copy), though the build's components' versions dedupe to {range}"));
     }
     for (p, range, c) in &swaps {
@@ -965,9 +965,20 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
 /// A root `@types` package (of `root`, `p` at `copy` in it) that disagrees with `copy`: one whose install binds it to
 /// another copy of `p`, or one `copy`'s install binds to a copy other than the root's - their sibling in the store dir
 /// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`), or for a package the build root fetched, its own
-/// `node_modules` ([`link_fetched_deps`]).
-fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<String> {
+/// `node_modules` ([`link_fetched_deps`]), linked to the build store's copies: a path is the same package as its build
+/// store copy (`locate`, [`crate::build_store::StoreMap::locate`]).
+fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn Fn(&Path) -> Option<PathBuf>) -> Option<String> {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
+    // (a package's real path and its build store copy's)
+    let ids = |path: &Path| -> Vec<PathBuf> {
+        let r = real(path);
+        let copy = r.as_deref().and_then(locate).and_then(|c| real(&c));
+        r.into_iter().chain(copy).collect()
+    };
+    let same = |a: &Path, b: &Path| -> bool {
+        let b = ids(b);
+        ids(a).iter().any(|x| b.contains(x))
+    };
     let sibling = |of: &Path, name: &str| {
         let r = real(of)?;
         if r.components().any(|c| c.as_os_str() == PACKAGES_DIR) {
@@ -975,13 +986,12 @@ fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<St
         }
         real(&r.parent()?.parent()?.join(name))
     };
-    let at = real(copy);
     let mut names: Vec<&String> = root.keys().filter(|q| q.starts_with("@types/") && q.as_str() != p).collect();
     names.sort();
     names.into_iter().find(|q| {
         let q_at = &root[q.as_str()];
-        let binds_p = sibling(q_at, p).is_some_and(|b| Some(&b) != at.as_ref());
-        let binds_q = sibling(copy, q).is_some_and(|b| Some(b) != real(q_at));
+        let binds_p = sibling(q_at, p).is_some_and(|b| !same(&b, copy));
+        let binds_q = sibling(copy, q).is_some_and(|b| !same(&b, q_at));
         binds_p || binds_q
     }).cloned()
 }
@@ -1965,24 +1975,37 @@ mod tests {
         let node = pkg("@types+node@20.0.0", "@types/node");
         let root: HashMap<String, PathBuf> =
             [("@types/react", &react18), ("@types/react-dom", &dom), ("@types/node", &node)].into_iter().map(|(n, p)| (n.to_string(), p.clone())).collect();
-        assert_eq!(super::disagrees(&root, "@types/react", &react19).as_deref(), Some("@types/react-dom"));
-        assert_eq!(super::disagrees(&root, "@types/react", &react18), None, "bound to the same copy");
-        assert_eq!(super::disagrees(&root, "@types/node", &node), None, "nothing binds it");
+        let plain = |root: &HashMap<String, PathBuf>, p: &str, c: &std::path::Path| super::disagrees(root, p, c, &|_| None);
+        assert_eq!(plain(&root, "@types/react", &react19).as_deref(), Some("@types/react-dom"));
+        assert_eq!(plain(&root, "@types/react", &react18), None, "bound to the same copy");
+        assert_eq!(plain(&root, "@types/node", &node), None, "nothing binds it");
         // the other way: a copy bound to another copy of a package that stays at the root
         let dom19 = pkg("@types+react-dom@19.0.0", "@types/react-dom");
         std::os::unix::fs::symlink(&react19, dom19.parent().unwrap().join("react")).unwrap();
-        assert_eq!(super::disagrees(&root, "@types/react-dom", &dom19).as_deref(), Some("@types/react"));
+        assert_eq!(plain(&root, "@types/react-dom", &dom19).as_deref(), Some("@types/react"));
         let mut both = root.clone();
         both.insert("@types/react".into(), react19.clone());
-        assert_eq!(super::disagrees(&both, "@types/react-dom", &dom19), None, "both swapped: consistent");
+        assert_eq!(plain(&both, "@types/react-dom", &dom19), None, "both swapped: consistent");
         both.insert("@types/react-dom".into(), dom19.clone());
-        assert_eq!(super::disagrees(&both, "@types/react", &react19), None);
-        // a copy the build root fetched: bound through its own node_modules
+        assert_eq!(plain(&both, "@types/react", &react19), None);
+        // a copy the build root fetched: bound through its own node_modules, to the build store's copies (a clone of the
+        // workspace's store: the same packages by another path)
+        let clone = dir.join("build-store");
+        let react19_copy = clone.join("@types+react@19.0.0/node_modules/@types/react");
+        std::fs::create_dir_all(&react19_copy).unwrap();
+        let (ws_store, clone_dir) = (std::fs::canonicalize(&pnpm).unwrap(), clone.clone());
+        let locate = move |r: &std::path::Path| r.strip_prefix(&ws_store).ok().map(|rest| clone_dir.join(rest));
         let fetched = dir.join(super::PACKAGES_DIR).join("@types/react-dom@19.0.0");
         std::fs::create_dir_all(fetched.join("node_modules/@types")).unwrap();
-        std::os::unix::fs::symlink(&react19, fetched.join("node_modules/@types/react")).unwrap();
-        assert_eq!(super::disagrees(&root, "@types/react-dom", &fetched).as_deref(), Some("@types/react"));
-        assert_eq!(super::disagrees(&both, "@types/react-dom", &fetched), None);
+        std::os::unix::fs::symlink(&react19_copy, fetched.join("node_modules/@types/react")).unwrap();
+        let disagrees_t = |root: &HashMap<String, PathBuf>, p: &str, c: &std::path::Path| super::disagrees(root, p, c, &locate);
+        assert_eq!(disagrees_t(&root, "@types/react-dom", &fetched).as_deref(), Some("@types/react"));
+        assert_eq!(disagrees_t(&both, "@types/react-dom", &fetched), None, "bound to the build store's copy of the root's");
+        // and the other way: a root package that's a fetched copy, bound to the build store's copy of the one swapped in
+        let mut fetched_root = both.clone();
+        fetched_root.insert("@types/react-dom".into(), fetched.clone());
+        assert_eq!(disagrees_t(&fetched_root, "@types/react", &react19), None);
+        assert_eq!(disagrees_t(&fetched_root, "@types/react", &react18).as_deref(), Some("@types/react-dom"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
