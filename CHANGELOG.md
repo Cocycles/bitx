@@ -9,15 +9,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 ### Fixed
 
 - `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
-  no longer takes the packages the workspace's own policy puts at the workspace's root. It now holds what legacy's
-  isolator installs there: the dependencies of the build's components (packages, and components outside the
-  workspace as their packages), each at the range legacy's dedupe gives it, and the workspace's peers. Where the
-  workspace's install keeps another version (one version of each `@types` package for the whole workspace), the
-  build takes a copy the workspace's store has, else the registry's package (offline, without it in bitx's store,
-  the workspace's version as before), and a capsule gets its own declared version where the root's doesn't allow it.
-  A deprecated, empty `@types` stub pinned at the workspace's root was an implicit type library of every capsule's
-  TypeScript compile, so components that don't depend on it failed with TS2688 and the pipeline stopped before any
-  env compiled.
+  holds each `@types` package at the version legacy's isolator installs there - the range most of the build's
+  components agree on - when the workspace root's copy isn't in it. The workspace's install keeps one version of
+  each `@types` package for the whole workspace, so a deprecated, empty stub pinned at the workspace's root was an
+  implicit type library of every capsule's TypeScript compile: components that don't depend on it failed with TS2688
+  and the pipeline stopped before any env compiled. The build now takes the components' version from the workspace's
+  store, else the registry (offline, without it in bitx's store, the workspace's version as before); a capsule whose
+  declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
+  workspace's root has them.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
