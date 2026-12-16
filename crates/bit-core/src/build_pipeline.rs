@@ -964,10 +964,17 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
 
 /// A root `@types` package (of `root`, `p` at `copy` in it) that disagrees with `copy`: one whose install binds it to
 /// another copy of `p`, or one `copy`'s install binds to a copy other than the root's - their sibling in the store dir
-/// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`).
+/// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`), or for a package the build root fetched, its own
+/// `node_modules` ([`link_fetched_deps`]).
 fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path) -> Option<String> {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
-    let sibling = |of: &Path, name: &str| real(of).and_then(|r| Some(r.parent()?.parent()?.join(name))).and_then(|s| real(&s));
+    let sibling = |of: &Path, name: &str| {
+        let r = real(of)?;
+        if r.components().any(|c| c.as_os_str() == PACKAGES_DIR) {
+            return real(&r.join("node_modules").join(name));
+        }
+        real(&r.parent()?.parent()?.join(name))
+    };
     let at = real(copy);
     let mut names: Vec<&String> = root.keys().filter(|q| q.starts_with("@types/") && q.as_str() != p).collect();
     names.sort();
@@ -1970,6 +1977,12 @@ mod tests {
         assert_eq!(super::disagrees(&both, "@types/react-dom", &dom19), None, "both swapped: consistent");
         both.insert("@types/react-dom".into(), dom19.clone());
         assert_eq!(super::disagrees(&both, "@types/react", &react19), None);
+        // a copy the build root fetched: bound through its own node_modules
+        let fetched = dir.join(super::PACKAGES_DIR).join("@types/react-dom@19.0.0");
+        std::fs::create_dir_all(fetched.join("node_modules/@types")).unwrap();
+        std::os::unix::fs::symlink(&react19, fetched.join("node_modules/@types/react")).unwrap();
+        assert_eq!(super::disagrees(&root, "@types/react-dom", &fetched).as_deref(), Some("@types/react"));
+        assert_eq!(super::disagrees(&both, "@types/react-dom", &fetched), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
