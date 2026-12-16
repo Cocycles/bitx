@@ -558,7 +558,7 @@ fn published_package(regs: &crate::install::registry::Registries, dl: &crate::in
         down.lock().unwrap_or_else(|e| e.into_inner()).insert(host.clone());
     };
     let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-    let meta = match dl.get_json_within(regs, &registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8", PUBLISHED_LOOKUP) {
+    let meta = match dl.packument_with_version(regs, &registry, &url, version, PUBLISHED_LOOKUP) {
         Ok(m) => m,
         Err(e) => {
             let e = format!("{e:#}");

@@ -108,6 +108,9 @@ pub struct Registries {
     /// each package's tarball fetch this install made (see `Downloader::fetch_into_store`): shared by the install's
     /// passes, so a package is fetched once - not again by the next step that wants it
     fetched: FetchedTarballs,
+    /// each packument this install fetched, by URL and accept header (see [`Packuments`]): shared by its resolve
+    /// passes, the metadata a trimmed copy has to be read whole again for, and the integrity and tarball lookups
+    packuments: Packuments,
     /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
     /// remedies
     bitx_tool: bool,
@@ -211,6 +214,7 @@ impl Registries {
             stood_in: Default::default(),
             pins_dropped: Default::default(),
             fetched: current_install_fetches(),
+            packuments: current_install_packuments(),
             bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
@@ -243,6 +247,11 @@ impl Registries {
         let mut s: Vec<String> = self.scoped.keys().cloned().collect();
         s.sort();
         s
+    }
+
+    /// The packuments this install fetched ([`Packuments`]).
+    pub fn packuments(&self) -> &Packuments {
+        &self.packuments
     }
 
     /// npm's configuration as read for this install.
@@ -630,28 +639,183 @@ impl FetchedTarballs {
 thread_local! {
     /// The fetches of the install running on this thread (see [`install_fetches`]).
     static INSTALL_FETCHES: std::cell::RefCell<Option<FetchedTarballs>> = const { std::cell::RefCell::new(None) };
+    /// The packuments of the install running on this thread (see [`install_fetches`]).
+    static INSTALL_PACKUMENTS: std::cell::RefCell<Option<Packuments>> = const { std::cell::RefCell::new(None) };
 }
 
-/// One install's tarball fetches, shared by every `Registries` loaded on this thread until the guard drops: an install's
-/// passes each load their own.
+/// One install's tarball fetches and packuments, shared by every `Registries` loaded on this thread until the guard
+/// drops: an install's passes each load their own.
 pub fn install_fetches() -> InstallFetchesGuard {
     let previous = INSTALL_FETCHES.with(|c| c.borrow().clone());
     INSTALL_FETCHES.with(|c| *c.borrow_mut() = Some(previous.clone().unwrap_or_default()));
-    InstallFetchesGuard(previous)
+    let previous_packuments = INSTALL_PACKUMENTS.with(|c| c.borrow().clone());
+    INSTALL_PACKUMENTS.with(|c| *c.borrow_mut() = Some(previous_packuments.clone().unwrap_or_default()));
+    InstallFetchesGuard(previous, previous_packuments)
 }
 
 /// Ends what [`install_fetches`] began (an install inside another's keeps the outer one's).
-pub struct InstallFetchesGuard(Option<FetchedTarballs>);
+pub struct InstallFetchesGuard(Option<FetchedTarballs>, Option<Packuments>);
 
 impl Drop for InstallFetchesGuard {
     fn drop(&mut self) {
         let previous = self.0.take();
         INSTALL_FETCHES.with(|c| *c.borrow_mut() = previous);
+        let previous = self.1.take();
+        INSTALL_PACKUMENTS.with(|c| *c.borrow_mut() = previous);
     }
 }
 
 fn current_install_fetches() -> FetchedTarballs {
     INSTALL_FETCHES.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
+fn current_install_packuments() -> Packuments {
+    INSTALL_PACKUMENTS.with(|c| c.borrow().clone()).unwrap_or_default()
+}
+
+/// The packuments an install fetched, by URL and accept header: each comes from the registry once per install - not
+/// again by its next resolve pass, nor when metadata trimmed to the versions one level asked for has to be read whole
+/// for a later range (ansi-styles ^4, then ^3), nor by the integrity and tarball lookups. A request for one being
+/// fetched waits for it (single flight).
+///
+/// The documents (the slim form an install reads: `SlimPackument`) are kept on disk, not in memory - one file each in
+/// a directory of the install's own under the system's temp directory, removed when the install ends: whole documents
+/// held for thousands of packages took a cold install to 9.6 GB, and each resolve pass keeps only its trimmed copy.
+/// A failure is kept only when it's the registry's answer for good ([`definitive`]: not found, not allowed); no answer,
+/// a rate limit or a server error is asked again by the next lookup, as [`FetchedTarballs`] does.
+#[derive(Clone, Default)]
+pub struct Packuments(std::sync::Arc<PackumentsInner>);
+
+#[derive(Default)]
+struct PackumentsInner {
+    entries: std::sync::Mutex<HashMap<String, Packument>>,
+    done: std::sync::Condvar,
+    /// the directory the documents are written to (made on first use)
+    dir: std::sync::OnceLock<Option<PathBuf>>,
+    written: std::sync::atomic::AtomicUsize,
+}
+
+enum Packument {
+    /// being fetched: wait for it
+    InFlight,
+    /// the slim document, as JSON
+    OnDisk(PathBuf),
+    /// the registry's answer for good: the error's text
+    Failed(String),
+}
+
+impl Drop for PackumentsInner {
+    fn drop(&mut self) {
+        if let Some(Some(dir)) = self.dir.get() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Takes a key's in-flight mark away if its fetch never recorded an outcome (a panic): the waiters fetch themselves.
+struct InFlight<'a>(&'a PackumentsInner, &'a str, bool);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if !self.2 {
+            let mut m = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(m.get(self.1), Some(Packument::InFlight)) {
+                m.remove(self.1);
+            }
+            self.0.done.notify_all();
+        }
+    }
+}
+
+impl Packuments {
+    /// The packument `key` (URL and accept header) as this install fetched it, else `fetch`ed now and kept; and whether
+    /// it was kept already.
+    pub fn get_or_fetch(&self, key: &str, fetch: impl FnOnce() -> Result<serde_json::Value>) -> (Result<serde_json::Value>, bool) {
+        let inner = &*self.0;
+        {
+            let mut m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match m.get(key) {
+                    Some(Packument::InFlight) => m = inner.done.wait(m).unwrap_or_else(|e| e.into_inner()),
+                    Some(Packument::Failed(e)) => return (Err(anyhow!("{e}")), true),
+                    Some(Packument::OnDisk(path)) => {
+                        let path = path.clone();
+                        drop(m);
+                        match read_packument(&path) {
+                            Ok(v) => return (Ok(v), true),
+                            // (its file gone - a temp directory cleaned under the install: fetched again)
+                            Err(_) => {
+                                m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+                                if matches!(m.get(key), Some(Packument::OnDisk(p)) if *p == path) {
+                                    m.remove(key);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        m.insert(key.to_string(), Packument::InFlight);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut flight = InFlight(inner, key, false);
+        let r = fetch();
+        let kept = match &r {
+            Ok(v) => self.write(v).map(Packument::OnDisk),
+            Err(e) => Some(format!("{e:#}")).filter(|m| definitive(m)).map(Packument::Failed),
+        };
+        let mut m = inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match kept {
+            Some(p) => m.insert(key.to_string(), p),
+            None => m.remove(key),
+        };
+        flight.2 = true;
+        drop(m);
+        inner.done.notify_all();
+        (r, false)
+    }
+
+    /// Forget `key`: the next lookup fetches it again (a document kept from before a version was published).
+    pub fn forget(&self, key: &str) {
+        let mut m = self.0.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Packument::OnDisk(p)) = m.get(key) {
+            let _ = fs::remove_file(p);
+        }
+        if !matches!(m.get(key), Some(Packument::InFlight)) {
+            m.remove(key);
+        }
+    }
+
+    /// `doc` written to the install's directory (None: it couldn't be - not kept then)
+    fn write(&self, doc: &serde_json::Value) -> Option<PathBuf> {
+        let inner = &*self.0;
+        let dir = inner
+            .dir
+            .get_or_init(|| {
+                let d = std::env::temp_dir().join(format!("bitx-packuments-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+                fs::create_dir_all(&d).ok().map(|_| d)
+            })
+            .as_ref()?;
+        let path = dir.join(format!("{}.json", inner.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let file = fs::File::create(&path).ok()?;
+        let mut w = std::io::BufWriter::new(file);
+        if serde_json::to_writer(&mut w, doc).is_err() || std::io::Write::flush(&mut w).is_err() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
+    }
+
+    /// How many packuments are kept (tests)
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.entries.lock().unwrap().values().filter(|p| !matches!(p, Packument::InFlight)).count()
+    }
+}
+
+fn read_packument(path: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_reader(std::io::BufReader::new(fs::File::open(path)?))?)
 }
 
 /// Whether a request's failure happened below HTTP: no connection, a connection cut or refused, no answer in time,
@@ -1210,7 +1374,7 @@ impl Downloader {
     /// Whether the packument of the tarball at `url` (on `registry`) answers HTTP 404.
     fn packument_404(&self, regs: &Registries, registry: &str, url: &str) -> bool {
         let Some(packument) = packument_of_tarball(registry, url).or_else(|| packument_of_tarball(&bit_registry(), url)) else { return false };
-        match self.get_json_deadline(regs, registry, &packument, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8") {
+        match self.packument_within(regs, registry, &packument, ABBREVIATED_METADATA, Duration::from_secs(120)) {
             Err(m) => http_status(&format!("{m:#}")) == Some(404),
             Ok(_) => false,
         }
@@ -1224,7 +1388,7 @@ impl Downloader {
     /// [`Downloader::dist_tarball`], or why the packument didn't come.
     fn packument_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Result<Option<String>> {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8")?;
+        let v = self.packument_with_version(regs, registry, &url, version, Duration::from_secs(120))?;
         Ok(v["versions"][version]["dist"]["tarball"].as_str().and_then(|t| resolve_url(t, registry)))
     }
 
@@ -1349,6 +1513,26 @@ impl Downloader {
         self.fetch_within(regs, registry, url, accept, limit, true)
     }
 
+    /// A packument (`url`, asked with `accept`) as this install fetched it ([`Packuments`]), else one request for it
+    /// of at most `limit`: the slim document an install reads (`get_packument_within`).
+    pub fn packument_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration) -> Result<serde_json::Value> {
+        regs.packuments().get_or_fetch(&format!("{url} {accept}"), || self.get_packument_within(regs, registry, url, accept, limit)).0
+    }
+
+    /// [`Downloader::packument_within`] (abbreviated) for a lookup of `version`: a document kept from before the version
+    /// was published (a component's package published during the install) is fetched again once when it lacks it.
+    pub fn packument_with_version(&self, regs: &Registries, registry: &str, url: &str, version: &str, limit: Duration) -> Result<serde_json::Value> {
+        let key = format!("{url} {ABBREVIATED_METADATA}");
+        let (r, kept) = regs.packuments().get_or_fetch(&key, || self.get_packument_within(regs, registry, url, ABBREVIATED_METADATA, limit));
+        match r {
+            Ok(v) if kept && v["versions"][version].is_null() => {
+                regs.packuments().forget(&key);
+                regs.packuments().get_or_fetch(&key, || self.get_packument_within(regs, registry, url, ABBREVIATED_METADATA, limit)).0
+            }
+            r => r,
+        }
+    }
+
     fn fetch_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration, slim: bool) -> Result<serde_json::Value> {
         let agent = self.agent(url).clone();
         let auth = regs.auth_header(url, registry);
@@ -1429,7 +1613,7 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
+        let v = self.packument_with_version(regs, &registry, &url, version, Duration::from_secs(120)).with_context(|| format!("fetching metadata of {name}"))?;
         let dist = &v["versions"][version]["dist"];
         if let Some(t) = dist["tarball"].as_str() {
             regs.remember_tarball(name, version, t);
@@ -1722,6 +1906,111 @@ mod retry_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An install's packuments: each fetched once, kept on disk (removed when the install's last `Registries` goes),
+    /// the registry's answers for good kept, no answer asked again; shared by the `Registries` loaded under the guard.
+    #[test]
+    fn packuments_are_fetched_once_per_install() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = Packuments::default();
+        let asked = AtomicUsize::new(0);
+        let doc = serde_json::json!({ "name": "ansi-styles", "versions": { "3.2.1": {}, "4.3.0": {}, "5.2.0": {} } });
+        let fetch = || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(doc.clone())
+        };
+        let (first, kept) = memo.get_or_fetch("https://r/ansi-styles a", fetch);
+        assert!(!kept);
+        assert_eq!(first.unwrap(), doc);
+        // the whole document again, from the install's file: no second request
+        let (again, kept) = memo.get_or_fetch("https://r/ansi-styles a", fetch);
+        assert!(kept);
+        assert_eq!(again.unwrap(), doc);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // another accept header is another document
+        memo.get_or_fetch("https://r/ansi-styles b", fetch).0.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let dir = memo.0.dir.get().cloned().flatten().expect("written to disk");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        // a 404 is the registry's answer: kept, its text as it was
+        let not_found = || -> Result<serde_json::Value> {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow!("https://r/missing responded with HTTP 404 Not Found"))
+        };
+        let before = asked.load(Ordering::SeqCst);
+        let (e, _) = memo.get_or_fetch("https://r/missing a", not_found);
+        let (again, kept) = memo.get_or_fetch("https://r/missing a", not_found);
+        assert!(kept && definitive(&format!("{:#}", again.unwrap_err())));
+        assert_eq!(http_status(&format!("{:#}", e.unwrap_err())), Some(404));
+        assert_eq!(asked.load(Ordering::SeqCst), before + 1);
+        // no answer, a rate limit, a server error: asked again
+        for err in ["https://r/x: io: Connection refused", "https://r/x responded with HTTP 429", "https://r/x responded with HTTP 503", "https://r/x: no complete response within 120 s"] {
+            let n = AtomicUsize::new(0);
+            let failing = || -> Result<serde_json::Value> {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("{err}"))
+            };
+            let key = format!("{err} a");
+            assert!(memo.get_or_fetch(&key, failing).0.is_err());
+            assert!(!memo.get_or_fetch(&key, failing).1, "{err}");
+            assert_eq!(n.load(Ordering::SeqCst), 2, "{err}");
+        }
+        // forgotten: fetched again
+        memo.forget("https://r/ansi-styles a");
+        assert!(!memo.get_or_fetch("https://r/ansi-styles a", fetch).1);
+        assert_eq!(memo.len(), 3);
+
+        // shared by every `Registries` loaded under the install's guard, and its files gone once they all are
+        let dir = {
+            let _install = install_fetches();
+            let a = current_install_packuments();
+            a.get_or_fetch("https://r/shared a", fetch).0.unwrap();
+            assert!(current_install_packuments().get_or_fetch("https://r/shared a", || bail!("asked again")).1);
+            a.0.dir.get().cloned().flatten().unwrap()
+        };
+        assert!(!current_install_packuments().get_or_fetch("https://r/shared a", fetch).1, "the install ended");
+        assert!(!dir.exists(), "{} stays", dir.display());
+        let kept_dir = memo.0.dir.get().cloned().flatten().unwrap();
+        drop(memo);
+        assert!(!kept_dir.exists(), "{} stays", kept_dir.display());
+    }
+
+    /// Requests for a packument being fetched wait for it (single flight): one request however many ask at once - and
+    /// when it fails with no answer, each asks again itself.
+    #[test]
+    fn packuments_are_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let memo = Packuments::default();
+        let asked = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let (r, _) = memo.get_or_fetch("https://r/react a", || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        Ok(serde_json::json!({ "versions": { "18.0.0": {} } }))
+                    });
+                    assert!(r.unwrap()["versions"]["18.0.0"].is_object());
+                });
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let failed = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let (r, _) = memo.get_or_fetch("https://r/down a", || {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        Err(anyhow!("https://r/down: io: Connection refused"))
+                    });
+                    assert!(r.is_err());
+                });
+            }
+        });
+        assert_eq!(failed.load(Ordering::SeqCst), 4);
+    }
+
     /// What a registry request is tried again for: no answer, a cut-off download, a rate limit, a server error - not
     /// a 404 or a refused token.
     #[test]
@@ -1903,6 +2192,7 @@ mod retry_tests {
             stood_in: Default::default(),
             pins_dropped: Default::default(),
             fetched: Default::default(),
+            packuments: Default::default(),
             bitx_tool: false,
         };
         (regs, dir)

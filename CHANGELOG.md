@@ -8,6 +8,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` fetches each package's registry metadata once per install. Before, a package asked for in ranges
+  that the first one's versions didn't cover (ansi-styles ^4, then ^3) was fetched again, and each resolve pass and
+  integrity lookup fetched its own copy. The metadata is kept in a temporary directory while the install runs, so
+  memory use doesn't grow, and a registry failure that may pass (no answer, a rate limit, a server error) is still
+  asked again.
 - `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
   that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
   workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
