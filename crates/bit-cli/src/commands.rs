@@ -3950,17 +3950,28 @@ fn verify_scope(path: PathBuf) -> Result<()> {
 /// machine doesn't have (another tool's, or node_modules from another machine) - its envs would fail to load with
 /// "Cannot find package '@teambit/…'" - named, with the fix: `bitx install` replaces them with links into bitx's runtime.
 /// Links into bitx's runtime whose directory its layout no longer has (an in-place update, node_modules from another
-/// home) are re-pointed at the runtime's own copy first.
+/// home) are re-pointed at the runtime's own copy first; links into another bitx runtime (an earlier Bit's), or at a
+/// version the runtime doesn't have, are named as that.
 fn warn_dangling_global_bit_links() -> anyhow::Result<()> {
     let Ok(ws) = std::env::current_dir().and_then(|d| bit_core::workspace::Workspace::find(&d).map_err(std::io::Error::other)) else { return Ok(()) };
-    let relinked = bit_core::install::relink_dangling_runtime_links(&ws.root);
-    if relinked > 0 {
-        bit_core::progress::log(&format!("Bit's runtime: {relinked} core aspect links re-pointed at the runtime's directories"));
+    let named = |names: &[String]| -> String {
+        let more = if names.len() > 1 { format!(" and {} more", names.len() - 1) } else { String::new() };
+        format!("{}{more}", names[0])
+    };
+    let relink = bit_core::install::heal_runtime_links(&ws.root).unwrap_or_default();
+    let current = bit_core::semver::Semver::parse(&bit_core::install::bit_runtime_version());
+    for (bit, names) in &relink.other_runtime {
+        let earlier = bit_core::semver::Semver::parse(bit).zip(current.clone()).is_some_and(|(v, c)| v < c);
+        let which = if earlier { "an earlier" } else { "another" };
+        eprintln!("⚠ node_modules links {} to {which} bitx runtime (Bit {bit}): run `{BIT} install` to link them from this one's", named(names));
     }
-    let gone = bit_core::env_host::dangling_global_bit_links(&ws.root);
-    if let Some(first) = gone.first() {
-        let more = if gone.len() > 1 { format!(" and {} more", gone.len() - 1) } else { String::new() };
-        eprintln!("⚠ node_modules links {first}{more} to a Bit install that isn't on this machine: run `{BIT} install` to link them from bitx's runtime");
+    if !relink.unresolved.is_empty() {
+        eprintln!("⚠ node_modules links {} to a version bitx's runtime doesn't have: run `{BIT} install` to link them again", named(&relink.unresolved));
+    }
+    let reported: std::collections::HashSet<&String> = relink.other_runtime.values().flatten().chain(&relink.unresolved).collect();
+    let gone: Vec<String> = bit_core::env_host::dangling_global_bit_links(&ws.root).into_iter().filter(|n| !reported.contains(n)).collect();
+    if !gone.is_empty() {
+        eprintln!("⚠ node_modules links {} to a Bit install that isn't on this machine: run `{BIT} install` to link them from bitx's runtime", named(&gone));
     }
     Ok(())
 }

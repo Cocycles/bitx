@@ -517,8 +517,8 @@ pub fn for_workspace(nm: &Path) -> Result<RuntimeStep> {
     if outdated() {
         let step = update_in_place()?;
         // (the workspace's links to the packages the update replaced point where they were: linked again - another
-        // workspace's are, by its next install or link, or before its next build, lint or test:
-        // [`crate::install::relink_dangling_runtime_links`])
+        // workspace's are, by its next install or link, or when it next loads Bit or its envs:
+        // [`crate::install::heal_runtime_links`])
         if matches!(step, RuntimeStep::Updated) {
             if let Some(rt) = own_bit_core() {
                 crate::install::link_missing_core_aspects(nm, &rt)?;

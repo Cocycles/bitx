@@ -415,6 +415,8 @@ fn runtime_for_env_data(env: &str) -> Option<std::path::PathBuf> {
 /// `may_install` (a snap or tag: what it records about its envs comes from their answer through Bit, as with the
 /// runtime there) - never for an install or a link.
 fn workspace_bit(root: &Path, may_install: bool) -> Option<std::path::PathBuf> {
+    // (links the runtime's layout left dangling: re-pointed first)
+    crate::install::heal_runtime_links(root);
     let loadable = |bit: &Path| bit.join("dist").join("load-bit.js").exists();
     let nm = root.join("node_modules");
     if let Some(bit) = nm.join(crate::install::BIT_RUNTIME).canonical().ok().filter(|b| loadable(b)) {

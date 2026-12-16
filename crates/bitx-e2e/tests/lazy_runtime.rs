@@ -769,9 +769,10 @@ fn runtime_links(h: &Helper) -> Vec<(PathBuf, PathBuf)> {
 /// Every link an install of the workspace makes into a freshly installed Bit's runtime names a directory the runtime
 /// has. When the runtime's layout changes under the links - an in-place update to Bit's release lockfile names a core
 /// aspect's directory by its peers (`@teambit+compiler@1.0.0_react@19.0.0` where the install had
-/// `@teambit+compiler@1.0.0`), or the other way, or node_modules copied from another home - a build, lint or test
-/// re-points each at the runtime's directory for that package and version (the same peer variant when it's there,
-/// else the runtime's own copy) instead of leaving the envs unable to load them (`Cannot find package`).
+/// `@teambit+compiler@1.0.0`), or the other way, or node_modules copied from another home - loading Bit or the envs
+/// (here a lint) re-points each at the runtime's own copy of that package, as an install links it, when it's the
+/// version the link named: never another copy (a variant built against other peers loads a second instance). A link
+/// into an earlier bitx runtime, or at a version the runtime doesn't have, stays, named with the fix.
 #[cfg(unix)]
 #[test]
 fn runtime_links_resolve_to_the_runtimes_own_directories() {
@@ -803,6 +804,7 @@ fn runtime_links_resolve_to_the_runtimes_own_directories() {
     fs::rename(pnpm.join("@teambit+compiler@1.0.0"), pnpm.join("@teambit+compiler@1.0.0_react@19.0.0")).unwrap();
     unlink(&rt.join("@teambit/compiler"));
     symlink("../.pnpm/@teambit+compiler@1.0.0_react@19.0.0/node_modules/@teambit/compiler", rt.join("@teambit/compiler")).unwrap();
+    // (a variant of the builder beside its own: never taken)
     let builder_variant = pnpm.join("@teambit+builder@1.0.0_react@18.0.0/node_modules/@teambit/builder");
     fs::create_dir_all(&builder_variant).unwrap();
     fs::write(builder_variant.join("package.json"), json!({ "name": "@teambit/builder", "version": "1.0.0" }).to_string()).unwrap();
@@ -821,12 +823,19 @@ fn runtime_links_resolve_to_the_runtimes_own_directories() {
     repoint("@teambit/builder", &home, "/nonexistent/another-home");
     repoint("@teambit/builder", "@teambit+builder@1.0.0/", "@teambit+builder@1.0.0_react@18.0.0/");
     assert!(!h.path("node_modules/@teambit/compiler").exists());
+    // two that stay: one into an earlier bitx runtime, one at a version the runtime doesn't have
+    let earlier = h.path("node_modules/@teambit/envs");
+    symlink(format!("{home}/.bitx/runtime/bit-2.2.100/node_modules/.pnpm/@teambit+envs@1.0.0/node_modules/@teambit/envs"), &earlier).unwrap();
+    let missing = h.path("node_modules/@teambit/component");
+    symlink(format!("{home}/.bitx/runtime/bit-{BIT}/node_modules/.pnpm/@teambit+component@9.9.9/node_modules/@teambit/component"), &missing).unwrap();
 
     let r = h.run("lint");
-    assert!(!r.out.contains("to a Bit install that isn't on this machine"), "{}", r.out);
-    for (link, _) in runtime_links(&h) {
-        let name = link.strip_prefix(h.path("node_modules")).unwrap().to_path_buf();
-        let want = if name == Path::new("@teambit/builder") { canonical(&builder_variant) } else { canonical(&rt.join(&name)) };
-        assert_eq!(fs::canonicalize(&link).ok(), Some(want), "{}: {}", link.display(), r.out);
+    for name in ["@teambit/bit", "@teambit/builder", "@teambit/compiler", "@teambit/react"] {
+        let link = h.path(&format!("node_modules/{name}"));
+        assert_eq!(fs::canonicalize(&link).ok(), Some(canonical(&rt.join(name))), "{}: {}", link.display(), r.out);
     }
+    assert!(!earlier.exists() && !missing.exists());
+    assert!(r.out.contains("node_modules links @teambit/envs to an earlier bitx runtime (Bit 2.2.100): run `"), "{}", r.out);
+    assert!(r.out.contains("node_modules links @teambit/component to a version bitx's runtime doesn't have: run `"), "{}", r.out);
+    assert!(!r.out.contains("to a Bit install that isn't on this machine"), "{}", r.out);
 }
