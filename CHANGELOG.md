@@ -89,6 +89,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
   workspace's root has them.
 
+### Changed
+
+- Internal: the end-to-end suite reaches bit.cloud's and npm's registries through a local caching proxy, so each URL
+  is fetched once per run (once per CI shard) instead of once per test.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 Fixes found since beta.0, among them two that stopped a first install inside a company network: Bit's runtime through
