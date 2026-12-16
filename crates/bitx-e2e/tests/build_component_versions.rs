@@ -137,11 +137,22 @@ export class StrictEnv {
 export default new StrictEnv();
 "#;
 
+/// `STRICT_ENV` reporting only the diagnostics in each component's own capsule, as typescript-compiler 5 (Bit
+/// 2.2.164's core envs) leaves one in another env's capsule to that component's env.
+fn own_diagnostics_env() -> String {
+    STRICT_ENV.replace("ts.getPreEmitDiagnostics(program).map(", "ts.getPreEmitDiagnostics(program).filter((d: any) => d.file && d.file.fileName.startsWith(c.path)).map(")
+}
+
 /// A workspace with the strict env, `lib` on teambit.harmony/node (its source `lib`) and `app` on the strict env
 /// importing it. The builder's queue has the strict env's compile task before node's.
 fn strict_app_on(lib: &str) -> Helper {
+    app_on_env(STRICT_ENV, lib)
+}
+
+/// `strict_app_on` with `env` as the strict env's source.
+fn app_on_env(env: &str, lib: &str) -> Helper {
     let h = Helper::new_with_scope(R);
-    h.write("strict-env/strict-env.bit-env.ts", STRICT_ENV);
+    h.write("strict-env/strict-env.bit-env.ts", env);
     h.write("strict-env/index.ts", "export { StrictEnv } from './strict-env.bit-env';\n");
     h.bit("add strict-env");
     h.bit("env set strict-env teambit.envs/env");
@@ -171,15 +182,99 @@ fn a_strict_dependent_checks_a_non_strict_dependency_through_its_declarations() 
     assert_eq!(pj["types"], "index.ts", "{pj}");
 }
 
-/// A dependency whose compile fails writes no declarations: its dependent isn't compiled (its source would be checked
-/// with the dependent's options), and fails saying so - the dependency's error is reported once, for it.
+const FAILING_LIB: &str = "export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n";
+
+/// A dependency on another env whose compile fails (a type error) doesn't stop its dependent's compile: legacy's
+/// builder skips tasks depending on a failed task, never a component of another env's compile task, and its capsule
+/// keeps `types: index.ts`. So the dependent compiles against the dependency's source - here a compiler reporting
+/// every diagnostic of its program, the dependency's error included, fails it with that error, as in legacy.
 #[test]
-fn a_dependent_of_a_dependency_whose_compile_failed_is_not_compiled() {
-    let h = strict_app_on("export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n");
+fn a_dependent_on_another_env_of_a_failed_dependency_compiles_against_its_source() {
+    let h = strict_app_on(FAILING_LIB);
     let out = h.run("build --dir build app lib");
     assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    // lib's error, from lib's compile and from app's, which read lib's index.ts
+    assert_eq!(out.out.matches("TS2322").count(), 2, "{}", out.out);
+    assert!(out.out.contains("lib/index.ts: TS2322"), "{}", out.out);
+    let pj: Value = serde_json::from_str(&h.read("build/lib/package.json")).unwrap();
+    assert_eq!(pj["types"], "index.ts", "{pj}");
+}
+
+/// The same with a compiler leaving a diagnostic in another component's capsule to that component's env (as
+/// typescript-compiler 5 does): the dependent compiles against the failed dependency's source and passes - only the
+/// dependency fails, as in legacy.
+#[test]
+fn a_dependent_on_another_env_of_a_failed_dependency_passes_when_its_compiler_leaves_the_error_to_it() {
+    let h = app_on_env(&own_diagnostics_env(), FAILING_LIB);
+    let out = h.run("build --dir build app lib");
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
     assert_eq!(out.out.matches("TS2322").count(), 1, "{}", out.out);
-    assert!(out.out.contains(&format!("not compiled: its dependency {R}/lib failed to compile")), "{}", out.out);
+    assert!(out.out.contains("[Compiler: StrictCompile] Completed successfully"), "{}", out.out);
+    assert!(h.path("build/app/dist/index.d.ts").exists(), "{}", out.out);
+}
+
+/// A failed component read through one that passed: `lib` (a type error) and `mid` (re-exporting it) on an env that
+/// reports each component's own diagnostics, compiled together - `lib` fails, `mid` passes - and `app` on the strict
+/// env importing `mid`. `mid`'s declarations import `lib`, which legacy's capsule resolves to its source: `app`
+/// type-checks `lib`'s source and fails with its error, not with `lib`'s failed compile's declarations.
+#[test]
+fn a_failed_component_read_through_a_passed_one_is_read_from_its_source() {
+    let h = Helper::new_with_scope(R);
+    h.write("own-env/own-env.bit-env.ts", &own_diagnostics_env());
+    h.write("own-env/index.ts", "export { StrictEnv } from './own-env.bit-env';\n");
+    h.write("strict-env/strict-env.bit-env.ts", STRICT_ENV);
+    h.write("strict-env/index.ts", "export { StrictEnv } from './strict-env.bit-env';\n");
+    h.bit("add own-env");
+    h.bit("add strict-env");
+    h.bit("env set own-env teambit.envs/env");
+    h.bit("env set strict-env teambit.envs/env");
+    h.write("lib/index.ts", FAILING_LIB);
+    h.write("mid/index.ts", &format!("export {{ label }} from '@{R}/lib';\n"));
+    h.write("app/index.ts", &format!("import {{ label }} from '@{R}/mid';\n\nexport const title: string = label('x');\n"));
+    h.bit("add lib");
+    h.bit("add mid");
+    h.bit("add app");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set lib {R}/own-env"));
+    h.bit(&format!("env set mid {R}/own-env"));
+    h.bit(&format!("env set app {R}/strict-env"));
+    h.bit("install");
+    let out = h.run("build --dir build app mid lib");
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    let failure = &out.out[out.out.find("Failed task").unwrap_or_else(|| panic!("{}", out.out))..];
+    assert!(failure.contains(&format!("component: {R}/app")) && failure.contains("lib/index.ts: TS2322"), "{}", out.out);
+    assert!(!failure.contains(&format!("component: {R}/mid")), "{}", out.out);
+}
+
+/// A typescript-compiler 2.x dependent (every diagnostic of its run on the first project built: the dependent) of
+/// another env's failed dependency, read from its source: the dependency's error is on the dependent's row, and fails
+/// it as legacy's builder does - even though the dependency's own compile (typescript-compiler 5) reported the same
+/// text. Only a component of the dependent's own env, compiled in an earlier wave, has it left out.
+#[test]
+fn a_typescript_compiler_2_dependent_of_another_envs_failed_dependency_fails_with_its_error() {
+    let h = Helper::new_with_scope(R);
+    h.write("ts2-env/ts2-env.bit-env.ts", crate::build_ts_extension_imports::TS2_ENV);
+    h.write("ts2-env/index.ts", "export { Ts2Env } from './ts2-env.bit-env';\n");
+    h.bit("add ts2-env");
+    h.bit("env set ts2-env teambit.envs/env");
+    h.write("lib/index.ts", FAILING_LIB);
+    h.write("app/index.ts", &format!("import {{ label }} from '@{R}/lib';\n\nexport const title: string = label('x');\n"));
+    h.bit("add lib");
+    h.bit("add app");
+    h.bit("install");
+    h.bit("compile");
+    h.bit("env set lib teambit.harmony/node");
+    h.bit(&format!("env set app {R}/ts2-env"));
+    h.bit("install");
+    let out = h.run_with("build --dir build app lib", &[("BITX_DEBUG_DIAGNOSTICS", "1")]);
+    assert!(!out.ok, "{}", out.out);
+    assert!(!out.out.contains("not compiled"), "{}", out.out);
+    let failure = &out.out[out.out.find("Failed task").unwrap_or_else(|| panic!("{}", out.out))..];
+    assert!(failure.contains(&format!("component: {R}/app")) && failure.contains(&format!("component: {R}/lib")), "{}", out.out);
 }
 
 /// A strict dependent importing a registry package that re-exports a workspace aspect (the package pins a published
