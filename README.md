@@ -15,7 +15,7 @@ already there.
 
 Works alongside Git and your existing tools. No migration, no account needed.
 
-> **Alpha.** Commands and output may change between releases.
+> **Beta.** Commands and output may still change between releases.
 
 ## Quick start
 
