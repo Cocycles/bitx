@@ -114,7 +114,7 @@ fn own_default_preview() -> Result<PathBuf> {
     let mut pkgs = vec![format!("{}@{}", DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1)];
     pkgs.extend(DEFAULT_PREVIEW_HOST.iter().map(|s| s.to_string()));
     let announce = || console.line(&format!(" {} the default preview (once, into ~/.bitx)", console.dim("installing")));
-    ensure_project(&project, "the default preview", &default_preview_ready, &announce, &|tmp| install_project(tmp, "the default preview", &pkgs), &|_| Ok(()))
+    ensure_project(&project, "the default preview", &default_preview_ready, &announce, &|tmp| from_bit_cloud_first(tmp, "the default preview", "bit.cloud's registry", &|dir| install_project(dir, "the default preview", &pkgs)), &|_| Ok(()))
 }
 
 /// The project with the core templates and starters (`bitx templates`, `create`, `new`), installed once
@@ -123,7 +123,7 @@ pub fn generators() -> Result<PathBuf> {
     let project = runtime_dir().join(generators_project());
     let pkgs: Vec<String> = GENERATORS.iter().map(|s| s.to_string()).collect();
     let announce = || crate::progress::phase("installing the core templates (once, into ~/.bitx)", 0);
-    ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| install_project(tmp, "the core templates", &pkgs), &|_| Ok(()))
+    ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| from_bit_cloud_first(tmp, "the core templates", "bit.cloud's registry", &|dir| install_project(dir, "the core templates", &pkgs)), &|_| Ok(()))
 }
 
 /// An env that isn't in a workspace, for its starters (`bitx new <starter> --env <env-id>`, which legacy imports into
@@ -344,30 +344,45 @@ fn announce_line(title: &str) {
 /// aspects land at its root) from Bit's release lockfile when it can be ([`release_lock`]) - then recorded in it
 /// ([`RELEASE_LOCK_MARKER`]). The install's phases go to the live line under `title`.
 ///
-/// When npm's configuration names a company registry, the runtime still comes from bit.cloud's registry - an `.npmrc`
-/// of the project's own routes it there ([`route_to_bit_cloud`]; the user's proxy, TLS and credentials still apply),
-/// so the release lockfile holds and nothing is resolved on the day (a company registry's stale copy of a package's
-/// metadata, a version it lacks, can't stop it). When that install fails (bit.cloud's registry blocked, a proxy that
-/// refuses it), it's made again from scratch from the company registry, as before. `BITX_RUNTIME_REGISTRY=company`
-/// keeps it on the company registry ([`runtime_from_bit_cloud`]).
+/// When npm's configuration names a company registry, the runtime still comes from bit.cloud's registry
+/// ([`from_bit_cloud_first`]; the user's proxy, TLS and credentials still apply), so the release lockfile holds and
+/// nothing is resolved on the day (a company registry's stale copy of a package's metadata, a version it lacks, can't
+/// stop it); the company registry when that fails.
 fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
+    from_bit_cloud_first(dir, "Bit's runtime", "Bit's release lockfile", &|dir| install_bit_runtime_from(dir, ver, title))
+}
+
+/// `install` of the runtime project `dir` (`what`: "Bit's runtime", "the default preview"…) from bit.cloud's registry
+/// when npm's configuration names a company registry - Bit's own packages, served as Bit publishes them, and npm's
+/// through bit.cloud's proxy of it, never a company registry's stale or altered copy - an `.npmrc` of the project's own
+/// routing it there ([`route_to_bit_cloud`]); when that fails (bit.cloud's registry blocked, a proxy that refuses
+/// it), `install` again from scratch from the company registry. `BITX_RUNTIME_REGISTRY=company` keeps every one on
+/// the company registry ([`runtime_from_bit_cloud`]). Not for a user's own packages (a generator env): a company
+/// registry may be the only one that has them.
+fn from_bit_cloud_first(dir: &Path, what: &str, how: &str, install: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     let company = crate::install::registry::not_bit_cloud(dir).filter(|_| runtime_from_bit_cloud());
     if let Some(company) = company {
-        if route_to_bit_cloud(dir)? {
+        // (a routing file that can't be written: the company registry, as when bit.cloud's install fails)
+        let routed = route_to_bit_cloud(dir).unwrap_or_else(|e| {
+            crate::progress::log(&format!("{what}: couldn't route it to bit.cloud's registry, installing it from {company}: {e:#}"));
+            let _ = std::fs::remove_file(dir.join(".npmrc"));
+            false
+        });
+        if routed {
             let bit = crate::install::registry::bit_registry();
-            crate::progress::log(&format!("Bit's runtime: from {bit} (Bit's release lockfile), not from {company} (BITX_RUNTIME_REGISTRY=company keeps it there)"));
-            match install_bit_runtime_from(dir, ver, title) {
+            crate::progress::log(&format!("{what}: from {bit} ({how}), not from {company} (BITX_RUNTIME_REGISTRY=company keeps it there)"));
+            match install(dir) {
                 Ok(()) => return Ok(()),
                 // (one stopped at its limit isn't made again: it would wait as long again)
                 Err(e) if e.downcast_ref::<StepStopped>().is_some() => return Err(e),
                 Err(e) => {
-                    crate::progress::log(&format!("Bit's runtime: from {bit} failed, installing it from {company} instead: {e:#}"));
+                    crate::progress::log(&format!("{what}: from {bit} failed, installing it from {company} instead: {e:#}"));
                     start_over(dir)?;
                 }
             }
         }
     }
-    install_bit_runtime_from(dir, ver, title)
+    install(dir)
 }
 
 /// [`install_bit_runtime`] from the registry npm's configuration (with the project's `.npmrc`) names.
@@ -416,7 +431,8 @@ fn runtime_from_bit_cloud() -> bool {
 /// `registry` setting may name a company registry.
 fn route_to_bit_cloud(dir: &Path) -> Result<bool> {
     let bit = crate::install::registry::bit_registry();
-    let mut rc = format!("registry={bit}/\n");
+    // (marked as bitx's route: a user's unscoped credentials, set for the company registry, aren't sent to it)
+    let mut rc = format!("{}=true\nregistry={bit}/\n", crate::install::npm_config::BIT_CLOUD_ROUTE_KEY);
     for scope in crate::install::registry::BIT_CLOUD_SCOPES {
         rc.push_str(&format!("{scope}:registry={bit}/\n"));
     }
