@@ -91,13 +91,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Through a company registry, the default preview (`bitx start`, builds' previews) and the core templates (`bitx create`,
   `bitx templates`) come from bit.cloud's registry too, as Bit's runtime does since beta.1, so a company registry's
   stale copy of their packages no longer stops them; the company registry when bit.cloud's can't be used.
-  `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`) still installs from
-  the configured registry, which may be the only one with it.
+  Their npm dependencies then come through bit.cloud's proxy of npm, not the company registry (and whatever
+  scanning it does): `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`)
+  still installs from the configured registry, which may be the only one with it.
 - An unscoped credential in an `.npmrc` (`_authToken=…`, `_auth=…`, `username`/`_password` with no `//host/` prefix),
   in a file that sets no `registry=`, is no longer sent to bit.cloud's registry while Bit's runtime, the default
-  preview or the core templates install from it over a company registry (since beta.1 for the runtime). It stays the
-  company registry's, and goes there when they fall back to it; bit.cloud's registry gets only credentials set for
-  its host.
+  preview or the core templates install from it (or from a self-hosted Bit's registry) over a company registry
+  (since beta.1 for the runtime). It stays the company registry's, and goes there when they fall back to it; the
+  routed registry gets only credentials set for its host.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

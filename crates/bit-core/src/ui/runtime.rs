@@ -362,7 +362,13 @@ fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
 fn from_bit_cloud_first(dir: &Path, what: &str, how: &str, install: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     let company = crate::install::registry::not_bit_cloud(dir).filter(|_| runtime_from_bit_cloud());
     if let Some(company) = company {
-        if route_to_bit_cloud(dir)? {
+        // (a routing file that can't be written: the company registry, as when bit.cloud's install fails)
+        let routed = route_to_bit_cloud(dir).unwrap_or_else(|e| {
+            crate::progress::log(&format!("{what}: couldn't route it to bit.cloud's registry, installing it from {company}: {e:#}"));
+            let _ = std::fs::remove_file(dir.join(".npmrc"));
+            false
+        });
+        if routed {
             let bit = crate::install::registry::bit_registry();
             crate::progress::log(&format!("{what}: from {bit} ({how}), not from {company} (BITX_RUNTIME_REGISTRY=company keeps it there)"));
             match install(dir) {

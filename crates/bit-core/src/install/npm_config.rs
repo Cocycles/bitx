@@ -308,13 +308,14 @@ impl NpmConfig {
 
     /// Unscoped credentials (`_authToken=…`, `_auth=…`, `username`/`_password`) belong to a registry: the one the same
     /// source sets, else the default registry in effect (pnpm pins them so; npm 9+ refuses them) - unless that default
-    /// is bit.cloud's registry set by bitx's own routing `.npmrc` ([`BIT_CLOUD_ROUTE_KEY`]: Bit's runtime, the default
-    /// preview and the core templates installed from bit.cloud's registry over a company registry). Those were set
-    /// for the company registry, not for bit.cloud's: they stay unpinned, sent nowhere (and go to the company registry
-    /// when the install falls back to it, without the routing file).
+    /// is set by bitx's own routing `.npmrc` ([`BIT_CLOUD_ROUTE_KEY`]: Bit's runtime, the default preview and the core
+    /// templates installed from bit.cloud's registry - or a self-hosted Bit's - over a company registry). Those were
+    /// set for the company registry, not for the routed one: they stay unpinned, sent nowhere (and go to the company
+    /// registry when the install falls back to it, without the routing file). The marker alone decides: whatever
+    /// registry the route names, an unscoped credential never follows it.
     fn rescope_unscoped_credentials(&mut self) {
         let default = self.registry().map(|(r, _)| r).unwrap_or_else(super::registry::npm_registry);
-        let routed = self.layers.iter().find(|l| l.get("registry").is_some_and(is_url)).is_some_and(|l| l.get(BIT_CLOUD_ROUTE_KEY).is_some()) && super::registry::is_bit_cloud_registry(&default);
+        let routed = self.layers.iter().find(|l| l.get("registry").is_some_and(is_url)).is_some_and(|l| l.get(BIT_CLOUD_ROUTE_KEY).is_some());
         for l in &mut self.layers {
             let unscoped: Vec<&str> = AUTH_KEYS.iter().copied().filter(|k| l.values.contains_key(*k)).collect();
             if unscoped.is_empty() {
@@ -832,6 +833,11 @@ mod tests {
         let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
         assert_eq!(c.credential_for(&format!("{bit}/x"), Some(bit)), None);
         assert_eq!(c.credential_for(&format!("{art}/x"), Some(art)), None);
+        // a route to a self-hosted Bit's registry: the same (the marker decides, not the host)
+        let own = "https://node-registry.bit.example.com";
+        write(&ws.join(".npmrc"), &format!("{BIT_CLOUD_ROUTE_KEY}=true\nregistry={own}/\n"));
+        let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
+        assert_eq!(c.credential_for(&format!("{own}/x"), Some(own)), None);
         // the user's own project .npmrc naming bit.cloud's registry: the token is pinned there, as before
         write(&ws.join(".npmrc"), &format!("registry={bit}/\n"));
         let c = NpmConfig::from_inputs(&ws, &inputs(&root, &env));
