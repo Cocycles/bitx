@@ -8,6 +8,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
+  with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
+  skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
+  the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
+  preview) fails, and a build failing on its tests only (a tester's, or a package's own test script) says which tests
+  failed. The tests the build pipeline doesn't run still run after the build, the build failed or not: Python, Java
+  and Rust components, and a package built by its own build script without a test script (its env's tests). A
+  package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
+  and its tests run once, by the script.
 - `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
   dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
   `@prettier/plugin-*`, `*prettier-plugin-*`; every package with pnpm's `shamefullyHoist`, read where Bit reads it:
