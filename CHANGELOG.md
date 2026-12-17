@@ -25,6 +25,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
   root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
   packages outside `@teambit` are left alone.
+- `bitx ci merge` keeps the `.bitmap` config of components created on a lane. When the workspace was on a lane, the
+  merge turns the lane's components into new components on main, and it rebuilt their `.bitmap` entries without
+  their config: an env or dependency set after the lane's last snap (`bitx env set`, `bitx deps set`) was lost, and
+  the component was tagged on main with the lane snap's config instead, its env falling back to
+  `teambit.harmony/node`, with no error.
 
 ## [0.1.0-beta.2] - 2026-12-17
 
