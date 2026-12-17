@@ -1392,15 +1392,32 @@ pub fn verify() -> Result<()> {
     let st = Style::detect();
     let started = Instant::now();
     verify_status(&st, false)?;
-    // legacy's build pipeline: each component built on its own, and its tests
+    // legacy's build pipeline, its tester task in it (as legacy's `ci verify` builds): a failed task skips the rest
+    // once a task depending on it comes up - the tester, on the compile - and the tests' results are reported even
+    // when a task after them (the preview) fails
     section(&st, "🔨 Build Process");
-    // (its tests run in the next section, every component's)
     // (each component built on its own, as CI and Ripple build it: crates, Python projects and Java modules laid out
     // together in one isolated workspace reusing what the repository compiled; JS components in their capsules)
-    crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
-    section(&st, "🧪 Tests");
-    // every component's tests, like legacy's pipeline (not only the changed ones)
-    if !crate::remote_cmds::run_tests(&[], true, None, &Default::default())? {
+    let built = crate::remote_cmds::build(&[], None, true, None, None, false, false);
+    // (a build failing on its tests only: what failed, for the pull request's comment and the job summary)
+    let built = match built {
+        Err(_) if crate::remote_cmds::build_failed_on_tests_only() => Err(anyhow!("{}", crate::remote_cmds::last_test_failure().unwrap_or_else(|| "tests failed: their output is in the log above".into()))),
+        r => r,
+    };
+    // the tests the build doesn't run - the core envs' (pytest, cargo test, Maven / Gradle test), a package's own
+    // test script - every component's, the build failed or not
+    // (an error of theirs after a failed build: the build's is the one to report)
+    let tested = (|| -> Result<bool> {
+        let ws = ws()?;
+        let rest = crate::remote_cmds::tests_outside_build(&ws)?;
+        Ok(rest.is_empty() || {
+            section(&st, "🧪 Tests");
+            crate::remote_cmds::run_test_groups(&ws, &rest, None, &Default::default())?
+        })
+    })();
+    built?;
+    let tested = tested?;
+    if !tested {
         // what failed, for the pull request's comment and the job summary (they don't show the tests' output)
         bail!("{}", crate::remote_cmds::last_test_failure().unwrap_or_else(|| "tests failed: their output is in the log above".into()));
     }

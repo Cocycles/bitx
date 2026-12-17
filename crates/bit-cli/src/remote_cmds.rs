@@ -1958,7 +1958,6 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, 
 pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<bool> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
-    let started = Instant::now();
     let groups = env_filter(bit_core::test_runner::plan(&ws, args, unmodified)?, opts.env.as_deref());
     if groups.is_empty() {
         if args.is_empty() && !unmodified {
@@ -1968,6 +1967,43 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         }
         return Ok(true);
     }
+    run_test_groups(&ws, &groups, junit, opts)
+}
+
+/// The tests `bitx build` doesn't run, of every component (`ci verify`'s, after its build): the core envs' (pytest,
+/// cargo test, Maven / Gradle test - their builds don't test), a package's own test script where no build script of
+/// its runs it, and a package the build leaves out (manifest mode: not published, no build script). The rest are
+/// the build pipeline's tester task's.
+pub fn tests_outside_build(ws: &Workspace) -> Result<Vec<bit_core::test_runner::Group>> {
+    let manifest = ws.is_manifest_mode();
+    let outside = |g: &bit_core::test_runner::Group, c: &bit_core::test_runner::TestComponent| {
+        let dir = ws.root.join(&c.root_dir);
+        if bit_core::core_envs::for_dir(&ws.root, &dir).is_some() {
+            return true;
+        }
+        // (manifest mode: a package's own build script runs, then its test script - as the build runs it)
+        if manifest && bit_core::package_script::script(&dir, "build").is_some() {
+            return false;
+        }
+        if matches!(g.runner, bit_core::test_runner::Runner::Script(_)) {
+            return true;
+        }
+        manifest && std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|pj| !bit_core::workspace::manifest::publishes(&pj))
+    };
+    let mut groups = bit_core::test_runner::plan(ws, &[], true)?;
+    for g in &mut groups {
+        let keep: Vec<bool> = g.components.iter().map(|c| outside(g, c)).collect();
+        let mut keep = keep.into_iter();
+        g.components.retain(|_| keep.next().unwrap_or(false));
+    }
+    groups.retain(|g| !g.components.is_empty());
+    Ok(groups)
+}
+
+/// The planned test groups run, their results printed: whether every group passed.
+pub fn run_test_groups(ws: &Workspace, groups: &[bit_core::test_runner::Group], junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<bool> {
+    let st = Style::detect();
+    let started = Instant::now();
     let mut results: Vec<(String, usize, Option<bool>, String)> = Vec::new();
     // per spec file results, for --junit: each run writes its own file, read back after it
     let mut file_results: Vec<bit_core::test_runner::FileResult> = Vec::new();
@@ -1982,7 +2018,7 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
     // in CI: each runner's output in a group, its failed tests annotated (from the tester's results)
     let ci = bit_core::ci_format::format().is_some();
     let mut failures: Vec<bit_core::ci_format::Annotation> = Vec::new();
-    for g in &groups {
+    for g in groups {
         let n = g.components.len();
         let specs: usize = g.components.iter().map(|c| c.specs.len()).sum();
         if ci && !matches!(g.runner, bit_core::test_runner::Runner::Unsupported(_)) {
@@ -2029,7 +2065,7 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
     }
     bit_core::ci_format::end_group();
     if let Some(path) = junit {
-        std::fs::write(path, bit_core::test_runner::junit_xml(&groups, &file_results, &ws.root))?;
+        std::fs::write(path, bit_core::test_runner::junit_xml(groups, &file_results, &ws.root))?;
     }
     println!();
     let mut failed = false;
@@ -2087,6 +2123,35 @@ static LAST_TEST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::n
 /// the runners that failed.
 pub fn last_test_failure() -> Option<String> {
     LAST_TEST_FAILURE.lock().ok().and_then(|l| l.clone())
+}
+
+/// Whether the last `build`'s pipeline failed on its tester tasks only (their failure said in `last_test_failure`).
+static BUILD_FAILED_ON_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn build_failed_on_tests_only() -> bool {
+    BUILD_FAILED_ON_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A build pipeline's failed tester tasks (not `--loose`'s): their failed tests said as `run_tests` says them, in
+/// `last_test_failure`, and whether nothing else failed.
+fn record_pipeline_tests(ws: &Workspace, tasks: &[bit_core::local_build::TaskRun], loose: bool) {
+    let failing = |t: &&bit_core::local_build::TaskRun| t.skipped.is_none() && t.failed().next().is_some() && !(loose && t.is_loose_task());
+    let testers: Vec<bit_core::local_build::TaskRun> = tasks.iter().filter(failing).filter(|t| t.is_tester()).cloned().collect();
+    BUILD_FAILED_ON_TESTS.store(!testers.is_empty() && !tasks.iter().filter(failing).any(|t| !t.is_tester()), std::sync::atomic::Ordering::Relaxed);
+    if testers.is_empty() {
+        return;
+    }
+    let mut labels: Vec<String> = testers.iter().map(|t| t.env.clone().unwrap_or_else(|| t.label())).collect();
+    labels.dedup();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let failures = bit_core::ci_format::build_annotations(ws, &testers, false);
+    // (no failed test read from the tester's output: the build's own error, which has that output, says it better)
+    if !failures.iter().any(|a| a.title.starts_with("Test failed · ") || a.file.is_some()) {
+        BUILD_FAILED_ON_TESTS.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Ok(mut last) = LAST_TEST_FAILURE.lock() {
+        *last = Some(tests_failed_message(&labels, &failures));
+    }
 }
 
 /// How many failed tests a failure message lists, and how many lines of each one's error.
@@ -3001,6 +3066,7 @@ fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
 }
 
 pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Option<&str>, skip_tasks: Option<&str>, skip_tests: bool, loose: bool) -> Result<()> {
+    BUILD_FAILED_ON_TESTS.store(false, std::sync::atomic::Ordering::Relaxed);
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     bit_core::progress::mark("build: selecting the components");
@@ -3181,6 +3247,11 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!(" {}", st.dim(&bit_core::build_pipeline::show_output_log()));
         }
         let report = report?;
+        record_pipeline_tests(&ws, &report.tasks, loose);
+        // (a core env's build or a package's own script that failed beside it: not a failure of the tests only)
+        if failed > 0 {
+            BUILD_FAILED_ON_TESTS.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let compact = !bit_core::build_pipeline::full_build_output();
         if !compact {
             print_build_tasks(&st, &report.tasks, loose);

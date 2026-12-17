@@ -101,6 +101,11 @@ impl TaskRun {
         self.components.iter().filter(|(_, e)| !e.is_empty())
     }
 
+    /// The tester's task (an env's Jest, Vitest, Mocha …).
+    pub fn is_tester(&self) -> bool {
+        self.aspect == TESTER
+    }
+
     /// The tester's (and linter's) failures are what `--loose` lets through.
     pub fn is_loose_task(&self) -> bool {
         self.aspect == TESTER || self.aspect == "teambit.defender/linter"

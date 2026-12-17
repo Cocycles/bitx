@@ -6,6 +6,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
+  with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
+  skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
+  the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
+  preview) fails, and a build failing on its tests only says which tests failed. The tests the build pipeline doesn't
+  run (Python, Java and Rust components, a package's own test script) still run after the build, the build
+  failed or not.
+
 ## [0.1.0-beta.2] - 2026-12-17
 
 Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
