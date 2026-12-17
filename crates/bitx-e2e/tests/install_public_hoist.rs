@@ -60,7 +60,9 @@ fn lint_plugins_are_hoisted_to_the_root() {
     assert_eq!(version_at(&h, "node_modules/eslint-plugin-bxa").as_deref(), Some("1.0.0"));
 
     // a hoisted link removed is laid out again
-    std::fs::remove_file(h.path("node_modules/eslint-plugin-bxa")).unwrap();
+    // (a junction on Windows: removed as a directory link)
+    unlink(&h.path("node_modules/eslint-plugin-bxa"));
+    assert!(std::fs::symlink_metadata(h.path("node_modules/eslint-plugin-bxa")).is_err());
     let again = h.bit("install");
     assert!(!again.contains("already up to date"), "{again}");
     assert_eq!(version_at(&h, "node_modules/eslint-plugin-bxa").as_deref(), Some("1.0.0"));
