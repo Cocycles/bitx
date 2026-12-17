@@ -91,6 +91,7 @@ function errorText(e) {
   } else if (e !== undefined && e !== null) text = String(e);
   return text && text.trim() ? text : NO_MESSAGE;
 }
+const TESTER = 'teambit.defender/tester';
 const bare = (id) => id.toStringWithoutVersion();
 
 // what ran before a task threw (legacy's builder rethrows it: the pipeline stops, and its results are lost): the
@@ -1332,12 +1333,34 @@ async function run(job) {
         return await executeCompileTask(this, task, env);
       }
       if (job.taskCache) withTaskCache(task, { deps, throughPackages });
+      if (task.aspectId === TESTER) return await withoutScriptTested(this, env, () => judged(this, task, env, () => origExecuteTask.call(this, task, env)));
       return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
       if (!ran.threw) ran.threw = { aspectId: task.aspectId, name: task.name, env: env.id };
       throw e;
     }
   };
+
+  // the components whose package's own test script runs instead (`job.scriptTested`, bare ids - bitx's rule, as
+  // `bitx test` runs them): the tester task tests the env's other components, on a network without them
+  const scriptTested = new Set(job.scriptTested || []);
+  async function withoutScriptTested(pipe, env, run) {
+    const context = pipe.envsBuildContext[env.id];
+    const network = context && context.capsuleNetwork;
+    if (!scriptTested.size || !network || !network.seedersCapsules.some((c) => scriptTested.has(bare(c.component.id)))) return run();
+    const keep = (id) => !scriptTested.has(bare(id));
+    const filtered = new Network(network.graphCapsules, network.seedersCapsules.filter((c) => keep(c.component.id)).map((c) => c.component.id), network.capsulesRootDir);
+    filtered._originalSeeders = network.getOriginalSeeders().filter(keep);
+    const components = context.components;
+    context.capsuleNetwork = filtered;
+    context.components = components && components.filter((c) => keep(c.id));
+    try {
+      return await run();
+    } finally {
+      context.capsuleNetwork = network;
+      context.components = components;
+    }
+  }
 
   // a compile task: the first of its run of compile tasks runs them all in waves (`compileInWaves`); each records its
   // merged results when the builder reaches it

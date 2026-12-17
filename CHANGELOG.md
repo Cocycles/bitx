@@ -12,9 +12,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
   skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
   the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
-  preview) fails, and a build failing on its tests only says which tests failed. The tests the build pipeline doesn't
-  run (Python, Java and Rust components, a package's own test script) still run after the build, the build
-  failed or not.
+  preview) fails, and a build failing on its tests only (a tester's, or a package's own test script) says which tests
+  failed. The tests the build pipeline doesn't run still run after the build, the build failed or not: Python, Java
+  and Rust components, and a package built by its own build script without a test script (its env's tests). A
+  package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
+  and its tests run once, by the script.
 
 ## [0.1.0-beta.2] - 2026-12-17
 

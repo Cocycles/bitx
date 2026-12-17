@@ -1398,28 +1398,35 @@ pub fn verify() -> Result<()> {
     section(&st, "🔨 Build Process");
     // (each component built on its own, as CI and Ripple build it: crates, Python projects and Java modules laid out
     // together in one isolated workspace reusing what the repository compiled; JS components in their capsules)
-    let built = crate::remote_cmds::build(&[], None, true, None, None, false, false);
+    // the tests the build doesn't run, planned first - the core envs' (pytest, cargo test, Maven / Gradle test), a
+    // package's own test script (which wins over the env's tester, as in `bitx test`: the tester task leaves its
+    // component out) - then run after the build, every component's, the build failed or not
+    let planned = ws().and_then(|ws| crate::remote_cmds::tests_outside_build(&ws).map(|groups| (ws, groups)));
+    let script_tested: Vec<String> = planned
+        .as_ref()
+        .map(|(_, groups)| groups.iter().filter(|g| matches!(g.runner, bit_core::test_runner::Runner::Script(_))).flat_map(|g| g.components.iter().map(|c| c.id.to_string())).collect())
+        .unwrap_or_default();
+    let built = crate::remote_cmds::build_with(&[], None, true, None, None, false, false, &script_tested);
     // (a build failing on its tests only: what failed, for the pull request's comment and the job summary)
     let built = match built {
         Err(_) if crate::remote_cmds::build_failed_on_tests_only() => Err(anyhow!("{}", crate::remote_cmds::last_test_failure().unwrap_or_else(|| "tests failed: their output is in the log above".into()))),
         r => r,
     };
-    // the tests the build doesn't run - the core envs' (pytest, cargo test, Maven / Gradle test), a package's own
-    // test script - every component's, the build failed or not
     // (an error of theirs after a failed build: the build's is the one to report)
-    let tested = (|| -> Result<bool> {
-        let ws = ws()?;
-        let rest = crate::remote_cmds::tests_outside_build(&ws)?;
+    let tested = planned.and_then(|(ws, rest)| {
         Ok(rest.is_empty() || {
             section(&st, "🧪 Tests");
             crate::remote_cmds::run_test_groups(&ws, &rest, None, &Default::default())?
         })
-    })();
-    built?;
-    let tested = tested?;
-    if !tested {
-        // what failed, for the pull request's comment and the job summary (they don't show the tests' output)
-        bail!("{}", crate::remote_cmds::last_test_failure().unwrap_or_else(|| "tests failed: their output is in the log above".into()));
+    });
+    // what failed, for the pull request's comment and the job summary (they don't show the tests' output)
+    let tests_failed = || crate::remote_cmds::last_test_failure().unwrap_or_else(|| "tests failed: their output is in the log above".into());
+    match (built, tested) {
+        (Err(e), Ok(false)) => bail!("{e:#}\n\n{}", tests_failed()),
+        (Err(e), _) => return Err(e),
+        (Ok(()), Err(e)) => return Err(e),
+        (Ok(()), Ok(false)) => bail!("{}", tests_failed()),
+        (Ok(()), Ok(true)) => {}
     }
     println!("\n {} {}  {}", st.green("✓"), st.bold("verified"), st.dim(&crate::progress_view::duration(started.elapsed())));
     Ok(())
@@ -1462,7 +1469,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
     }
     sum.phase("build");
     section(st, "🔨 Building in this CI job (--build)");
-    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose };
+    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new() };
     let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, env_tasks: Default::default() };
     let r = crate::remote_cmds::run_local_build(&ws()?, st, versions, &opts, !b.ignore_build_errors)?;
     let failed = r.failed.len();
