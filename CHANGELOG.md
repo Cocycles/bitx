@@ -32,6 +32,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   without declaring it no longer fails to load it ("Failed to load plugin"). Packages the root links itself keep their
   versions; for a plugin in several versions, the version is the one pnpm's hoisting walk reaches first. bit.lock
   doesn't change; the first install after upgrading lays out node_modules again.
+- `bitx ci merge` keeps the `.bitmap` config of components created on a lane. When the workspace was on a lane, the
+  merge turns the lane's components into new components on main, and it rebuilt their `.bitmap` entries without
+  their config: an env or dependency set after the lane's last snap (`bitx env set`, `bitx deps set`) was lost, and
+  the component was tagged on main with the lane snap's config instead, its env falling back to
+  `teambit.harmony/node`, with no error.
 
 ## [0.1.0-beta.2] - 2026-12-17
 
