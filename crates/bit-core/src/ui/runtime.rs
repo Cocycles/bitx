@@ -586,6 +586,7 @@ pub fn update_in_place() -> Result<RuntimeStep> {
     // never deleted, until the update succeeded (put back on any failure); one harmony checked again after
     let set_aside = set_aside_for_update(&project);
     let _ = std::fs::remove_file(project.join("node_modules").join(SINGLE_HARMONY_MARKER));
+    let _ = std::fs::remove_file(project.join("node_modules").join(SINGLE_COPIES_MARKER));
     let made = set_aside
         .and_then(|()| install_bit_runtime(&project, &ver, &title))
         .and_then(|()| single_harmony(&project).context("Bit's runtime: one @teambit/harmony"))
@@ -799,8 +800,10 @@ const SINGLE_HARMONY_MARKER: &str = ".bitx-single-harmony";
 /// `SlotRegistry` and `Aspect` classes ("Types have separate declarations of a private property"). The override
 /// goes into the runtime's workspace.jsonc for its future installs; packages an existing install linked to another
 /// copy are relinked to Bit's (each link replaced whole: a running build may be reading the runtime).
+/// Each other `@teambit` package gets one copy per version too ([`single_teambit_copies`]).
 fn single_harmony(project: &Path) -> Result<()> {
     let nm = project.join("node_modules");
+    single_teambit_copies(&nm)?;
     let own = nm.join("@teambit/harmony");
     let version = std::fs::read(own.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|p| p["version"].as_str().map(String::from));
     let Some(version) = version else { return Ok(()) };
@@ -833,6 +836,63 @@ fn single_harmony(project: &Path) -> Result<()> {
         relink_dir(&target, &parent, &link)?;
     }
     std::fs::write(marker, &version)?;
+    Ok(())
+}
+
+/// Written in Bit's runtime once each `@teambit` package in it has one copy per version ([`single_teambit_copies`]):
+/// the revision of that rule, checked once.
+const SINGLE_COPIES_MARKER: &str = ".bitx-single-teambit-copies";
+const SINGLE_COPIES_REV: &str = "1";
+
+/// One copy of each `@teambit` package version in Bit's runtime (`nm`, its node_modules): the one its root links.
+/// Bit's release lockfile names a package's directory by its peers, and pnpm's peer cycles among the core aspects
+/// (install → importer → component-writer → install…) give one version several directories
+/// (`@teambit+generator@1.0.1259_…react@19.3.0`, `…_868f132a…`) that Bit's own packages link a mix of. Node loads
+/// each as its own module, so one process holds several `Aspect` objects for one id: a Harmony built from an
+/// app's aspect list (bit.cloud's `createHarmonyApp`) takes a dependency's from one copy while Bit's manifests
+/// attached its runtime to another's - the dependency has no runtime there, and its dependent's provider gets
+/// `null` (`Cannot read properties of null (reading 'registerOnComponentCreate')`). The directories differ only by
+/// the name the peers gave them (their dependencies are the same versions), so every link to another copy of
+/// the root's version is relinked to the root's. Another version is left alone; so is anything outside `@teambit`
+/// (webpack's, Apollo's variants do resolve other dependencies).
+fn single_teambit_copies(nm: &Path) -> Result<()> {
+    let marker = nm.join(SINGLE_COPIES_MARKER);
+    if std::fs::read_to_string(&marker).is_ok_and(|v| v == SINGLE_COPIES_REV) {
+        return Ok(());
+    }
+    let version_of = |dir: &Path| std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|p| p["version"].as_str().map(String::from));
+    // the root's copy of each package: name → (its directory, version)
+    let mut own: std::collections::HashMap<String, (PathBuf, String)> = std::collections::HashMap::new();
+    for e in std::fs::read_dir(nm.join("@teambit")).into_iter().flatten().flatten() {
+        let Ok(dir) = crate::platform::canonicalize(e.path()) else { continue };
+        if let Some(v) = version_of(&dir) {
+            own.insert(e.file_name().to_string_lossy().into_owned(), (dir, v));
+        }
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    // each package's own links, and the hidden hoist's
+    let pnpm = nm.join(".pnpm");
+    let mut scopes: Vec<PathBuf> = vec![pnpm.join("node_modules/@teambit")];
+    scopes.extend(std::fs::read_dir(&pnpm).into_iter().flatten().flatten().map(|e| e.path().join("node_modules/@teambit")));
+    for scope in scopes {
+        for e in std::fs::read_dir(&scope).into_iter().flatten().flatten() {
+            let Some((target, version)) = own.get(e.file_name().to_string_lossy().as_ref()) else { continue };
+            let link = e.path();
+            // (a package's own directory, in its own node, is the package itself)
+            if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
+            let Ok(current) = crate::platform::canonicalize(&link) else { continue };
+            if current == *target || version_of(&current).as_ref() != Some(version) {
+                continue;
+            }
+            let parent = crate::platform::canonicalize(&scope).unwrap_or_else(|_| scope.clone());
+            relink_dir(target, &parent, &link)?;
+        }
+    }
+    std::fs::write(marker, SINGLE_COPIES_REV)?;
     Ok(())
 }
 
@@ -1719,6 +1779,44 @@ mod tests {
         symlink("../../../@teambit+harmony@0.4.6/node_modules/@teambit/harmony", menu.join("harmony")).unwrap();
         single_harmony(&project).unwrap();
         assert_eq!(version(&menu.join("harmony")), "0.4.6");
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
+    /// Bit's release lockfile in place: one `@teambit/generator` version in two directories named by their peers,
+    /// Bit's root linking one and a peer cycle's `install` the other. Every link to the root's version goes to the
+    /// root's copy; another version, and a package's own directory, stay.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_has_one_copy_of_each_teambit_version() {
+        use std::os::unix::fs::symlink;
+        let project = std::env::temp_dir().join(format!("bitx-runtime-copies-{}", uuid::Uuid::new_v4().simple()));
+        let nm = project.join("node_modules");
+        let pnpm = nm.join(".pnpm");
+        let package = |dir: &str, name: &str, v: &str| {
+            let d = pnpm.join(dir).join("node_modules/@teambit").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{"name":"@teambit/{name}","version":"{v}"}}"#)).unwrap();
+        };
+        package("@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_react@19.3.0", "generator", "1.0.1259");
+        package("@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_868f132a", "generator", "1.0.1259");
+        package("@teambit+generator@1.0.1200", "generator", "1.0.1200");
+        package("@teambit+install@1.0.1258_7018579e", "install", "1.0.1258");
+        package("@teambit+old@1.0.0", "old", "1.0.0");
+        std::fs::create_dir_all(nm.join("@teambit")).unwrap();
+        symlink("../.pnpm/@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_react@19.3.0/node_modules/@teambit/generator", nm.join("@teambit/generator")).unwrap();
+        let cycle = pnpm.join("@teambit+install@1.0.1258_7018579e/node_modules/@teambit");
+        symlink("../../../@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_868f132a/node_modules/@teambit/generator", cycle.join("generator")).unwrap();
+        let old = pnpm.join("@teambit+old@1.0.0/node_modules/@teambit");
+        symlink("../../../@teambit+generator@1.0.1200/node_modules/@teambit/generator", old.join("generator")).unwrap();
+
+        single_teambit_copies(&nm).unwrap();
+        let root = crate::platform::canonicalize(nm.join("@teambit/generator")).unwrap();
+        assert_eq!(crate::platform::canonicalize(cycle.join("generator")).unwrap(), root);
+        assert!(std::fs::read_link(cycle.join("generator")).unwrap().is_relative());
+        let kept = crate::platform::canonicalize(old.join("generator")).unwrap();
+        assert!(kept.to_string_lossy().contains("@teambit+generator@1.0.1200"), "another version stays");
+        assert!(!std::fs::symlink_metadata(pnpm.join("@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_868f132a/node_modules/@teambit/generator")).unwrap().file_type().is_symlink(), "a package directory is never replaced");
+        assert_eq!(std::fs::read_to_string(nm.join(SINGLE_COPIES_MARKER)).unwrap(), SINGLE_COPIES_REV);
         std::fs::remove_dir_all(&project).unwrap();
     }
 }
