@@ -388,6 +388,32 @@ fn install_force_heals_a_lock_entry_missing_a_dependency() {
     assert!(env.parent().unwrap().parent().unwrap().join("@acme/compiler/package.json").exists(), "{}", env.display());
 }
 
+/// A package asked for in several ranges at different depths (ansi-styles ^4 by the workspace, ^3 and ^5 by its
+/// dependencies): its packument comes from the registry once per install. The first level's ^4 keeps only the versions
+/// it allows; the next level's ^3 needs the whole document again, which the install already has - it used to fetch
+/// it a second time, and every resolve pass and integrity lookup its own.
+#[test]
+fn each_packument_is_fetched_once_per_install() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    for v in ["3.2.1", "4.3.0", "5.2.0"] {
+        c.npm.publish(&h, &Package::new("ansi-styles", v));
+    }
+    c.npm.publish(&h, &Package::new("old-chalk", "1.0.0").manifest(json!({ "dependencies": { "ansi-styles": "^3.2.1" } })));
+    c.npm.publish(&h, &Package::new("new-chalk", "1.0.0").manifest(json!({ "dependencies": { "ansi-styles": "^5.0.0" } })));
+    let r = c.install(&h, "install ansi-styles@^4.0.0 old-chalk@1.0.0 new-chalk@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(installed_version(&h, "ansi-styles"), "4.3.0");
+    let lock = h.read("bit.lock");
+    for v in ["ansi-styles@3.2.1", "ansi-styles@4.3.0", "ansi-styles@5.2.0"] {
+        assert!(lock.contains(&format!("\"{v}\"")), "{v} isn't in bit.lock:\n{lock}");
+    }
+    // (a packument's request line: `GET <registry path>/<name> HTTP/1.1` - its tarballs' are `<name>/-/…`)
+    for name in ["ansi-styles", "old-chalk", "new-chalk"] {
+        assert_eq!(c.bit_front.times_asked(&format!("/{name} http/")), 1, "{name}'s packument: {:#?}", c.bit_front.heads());
+    }
+}
+
 // ---------------------------------------------------------------- npm and bit.cloud's registry, local
 
 /// npm (an empty registry: it 404s every `@acme` package) and bit.cloud's registry (requiring `TOKEN`, holding

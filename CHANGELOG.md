@@ -6,6 +6,50 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
+  workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
+  settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
+  out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
+  apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
+  version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
+  module's graph carries its own copy of the root build files it needs (included builds and buildSrc included).
+- `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
+  written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
+  when it has none).
+- A Java repository whose root is only its build (an aggregator pom, Gradle settings) tracks the root as its
+  workspace-root component (legacy's `bit add . --root`): the root pom, `.mvn`, settings, build-logic and the shared
+  files its modules build with (apache/maven's modello templates). Each module's version records the root's, and
+  sign lays it out under the module; editing a root file tags the root, not every module.
+- A Java build doesn't have to be at the workspace root: each module builds through the nearest root pom or Gradle
+  settings above it (a `backend/` folder in a polyglot repository).
+- `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
+  `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
+  (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
+  with a main method nothing imports is an app. A binary
+  crate is an app `run` lists in every workspace. Each runs in its own process tree, stopped with bitx.
+- Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
+  (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
+  root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
+- `lint` lints crates, Python projects and Java/Kotlin modules with their languages' own linters, as the
+  repository configures them: `cargo clippy`; ruff - its findings errors when the repository configures it
+  (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
+  detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
+  no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
+  that failed before linting shows its last lines. Nothing is installed. A tracked
+  crate is linted by clippy in every workspace (Rust is always on), a JavaScript `.bitmap` one included; a linter that
+  fails on its own (a manifest it can't read, a config error) fails lint, never "clean"; `lint --json` lists what
+  wasn't linted under `skipped`.
+- The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
+
+### Changed
+
+- A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
+  checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
+  instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
+  (checked out from a version) runs through `sh`.
+
 ### Fixed
 
 - The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
@@ -14,6 +58,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
   untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
 - `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
   does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
+
+## [0.1.0-beta.2] - 2026-12-17
+
+Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
+partial builds' type declarations, builds whose capsules took the workspace root's `@types`, a JUnit report missing a
+crashed tester run, private packages bit.cloud's registry answers HTTP 400 for, and Bit's preview and templates from
+bit.cloud's registry over a company registry. Installs ask the registry for each package's metadata and tarball once.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Fixed
+
+- `bitx install` fetches each package's registry metadata once per install. Before, a package asked for in ranges
+  that the first one's versions didn't cover (ansi-styles ^4, then ^3) was fetched again, and each resolve pass and
+  integrity lookup fetched its own copy. The metadata is kept in the system's temporary directory while the install
+  runs (on disk rather than in memory; removed when it ends, and an interrupted install's is removed by the next), and
+  a registry failure that may pass (no answer, a rate limit, a server error) is still asked again.
 - `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
   that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
   workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
@@ -94,50 +160,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
   store, else the registry (offline, without it in bitx's store, the workspace's version as before); a capsule whose
   declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
   workspace's root has them.
-
-### Added
-
-- `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
-  workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
-  settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
-  out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
-  apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
-  version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
-  module's graph carries its own copy of the root build files it needs (included builds and buildSrc included).
-- `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
-  written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
-  when it has none).
-- A Java repository whose root is only its build (an aggregator pom, Gradle settings) tracks the root as its
-  workspace-root component (legacy's `bit add . --root`): the root pom, `.mvn`, settings, build-logic and the shared
-  files its modules build with (apache/maven's modello templates). Each module's version records the root's, and
-  sign lays it out under the module; editing a root file tags the root, not every module.
-- A Java build doesn't have to be at the workspace root: each module builds through the nearest root pom or Gradle
-  settings above it (a `backend/` folder in a polyglot repository).
-- `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
-  `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
-  (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
-  with a main method nothing imports is an app. A binary
-  crate is an app `run` lists in every workspace. Each runs in its own process tree, stopped with bitx.
-- Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
-  (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
-  root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
-- `lint` lints crates, Python projects and Java/Kotlin modules with their languages' own linters, as the
-  repository configures them: `cargo clippy`; ruff - its findings errors when the repository configures it
-  (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
-  detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
-  no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
-  that failed before linting shows its last lines. Nothing is installed. A tracked
-  crate is linted by clippy in every workspace (Rust is always on), a JavaScript `.bitmap` one included; a linter that
-  fails on its own (a manifest it can't read, a config error) fails lint, never "clean"; `lint --json` lists what
-  wasn't linted under `skipped`.
-- The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
+- Through a company registry, the default preview (`bitx start`, builds' previews) and the core templates (`bitx create`,
+  `bitx templates`) come from bit.cloud's registry too, as Bit's runtime does since beta.1, so a company registry's
+  stale copy of their packages no longer stops them; the company registry when bit.cloud's can't be used.
+  Their npm dependencies then come through bit.cloud's proxy of npm, not the company registry (and whatever
+  scanning it does): `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`)
+  still installs from the configured registry, which may be the only one with it.
+- An unscoped credential in an `.npmrc` (`_authToken=…`, `_auth=…`, `username`/`_password` with no `//host/` prefix),
+  in a file that sets no `registry=`, is no longer sent to bit.cloud's registry while Bit's runtime, the default
+  preview or the core templates install from it (or from a self-hosted Bit's registry) over a company registry
+  (since beta.1 for the runtime). It stays the company registry's, and goes there when they fall back to it; the
+  routed registry gets only credentials set for its host.
 
 ### Changed
 
-- A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
-  checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
-  instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
-  (checked out from a version) runs through `sh`.
+- Internal: the end-to-end suite reaches bit.cloud's and npm's registries through a local caching proxy, so each URL
+  is fetched once per run (once per CI shard) instead of once per test.
 
 ## [0.1.0-beta.1] - 2026-12-15
 
@@ -1932,7 +1970,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
 [0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19

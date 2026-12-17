@@ -14,10 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub use serde_json::{json, Value};
 
 mod deps_cache;
+mod registry_proxy;
 mod serve;
 mod standins;
 #[allow(unused_imports)]
 pub use deps_cache::*;
+#[allow(unused_imports)]
+pub use registry_proxy::registry_proxy;
 #[allow(unused_imports)]
 pub use serve::*;
 #[allow(unused_imports)]
@@ -41,6 +44,14 @@ pub struct Run {
 }
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The cases (by their directory) that reach the real registries, not the suite's caching proxy (`real_registry`).
+static REAL_REGISTRY: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether bit.cloud is off for the suite (`BITX_BIT_CLOUD=off`, as CI runs it).
+fn suite_bit_cloud_off() -> bool {
+    std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off")
+}
 
 /// The workspaces of this test process's live cases ([`settle_all`] waits on each).
 static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -403,6 +414,28 @@ impl Helper {
             c.env_remove(k);
         }
         isolate_npm_config(&mut c, &self.root.join("home"));
+        // the registries through the suite's caching proxy (see `registry_proxy`), unless the case needs the real ones
+        if !REAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).contains(&self.root) {
+            c.envs(registry_proxy::proxy_env(suite_bit_cloud_off()));
+        }
+        c
+    }
+
+    /// This case's bitx reaches the real registries (npm's, bit.cloud's), not the suite's caching proxy: a case
+    /// watching which hosts bitx asks.
+    pub fn real_registry(&self) {
+        REAL_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).push(self.root.clone());
+    }
+
+    /// `command(line)` with `env` set: bit.cloud turned off by `env` (`BITX_BIT_CLOUD=off`) takes the proxy's stand-in
+    /// for bit.cloud's registry away too, unless `env` names one - with it, the stand-in would be the default registry.
+    /// (A case turning bit.cloud off sets it here, not on `command`'s result.)
+    pub fn command_with(&self, line: &str, env: &[(&str, &str)]) -> Command {
+        let mut c = self.command(line);
+        if env.iter().any(|(k, v)| *k == "BITX_BIT_CLOUD" && *v == "off") && !env.iter().any(|(k, _)| *k == "BITX_BIT_REGISTRY_URL") {
+            c.env_remove("BITX_BIT_REGISTRY_URL");
+        }
+        c.envs(env.iter().copied());
         c
     }
 
@@ -414,14 +447,14 @@ impl Helper {
 
     /// `run` with extra environment variables (e.g. a registry URL override).
     pub fn run_with(&self, line: &str, env: &[(&str, &str)]) -> Run {
-        let Output { status, stdout, stderr } = self.command(line).envs(env.iter().copied()).output().unwrap();
+        let Output { status, stdout, stderr } = self.command_with(line, env).output().unwrap();
         Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
     }
 
     /// Start `bit <line>` with extra environment variables, its stdout and stderr piped: a command that runs while the
     /// case does something else.
     pub fn spawn_with(&self, line: &str, env: &[(&str, &str)]) -> std::process::Child {
-        self.command(line).envs(env.iter().copied()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        self.command_with(line, env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
     }
 
     /// Run `bit <line>`, which must succeed.

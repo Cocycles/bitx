@@ -775,6 +775,14 @@ impl Downloader {
         }
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+        let accept = if full { "application/json" } else { super::registry::ABBREVIATED_METADATA };
+        // (once per install: its resolve passes, and a trimmed copy read whole again, share what came - see `Packuments`)
+        regs.packuments().get_or_fetch(&format!("{url} {accept}"), || self.metadata_uncached(regs, &registry, &url, accept, tries, limit)).0
+    }
+
+    /// [`Downloader::metadata_tries`]'s requests: up to `tries`, a rate limit waited out.
+    fn metadata_uncached(&self, regs: &Registries, registry: &str, url: &str, accept: &str, tries: u32, limit: std::time::Duration) -> Result<Value> {
+        let (registry, url) = (registry.to_string(), url.to_string());
         let mut last: Option<anyhow::Error> = None;
         let mut waited = std::time::Duration::ZERO;
         let mut attempt: u32 = 0;
@@ -801,7 +809,7 @@ impl Downloader {
                 bail!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why));
             }
             // (its host turn is taken by fetch_within, held until the request's thread ends)
-            let r = self.get_packument_within(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA }, limit);
+            let r = self.get_packument_within(regs, &registry, &url, accept, limit);
             if r.as_ref().err().is_none_or(|e| { let e = format!("{e:#}"); !super::registry::rate_limited(&e) && !super::registry::connection_level(&e) }) {
                 regs.note_answered(&url);
             }

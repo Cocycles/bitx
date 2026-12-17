@@ -65,7 +65,7 @@ fn outside(h: &Helper) -> PathBuf {
 
 /// `bitx store install-runtime --json` run in `dir`: its report, which must parse (the command succeeded)
 fn install_runtime(h: &Helper, dir: &Path, env: &[(&str, &str)]) -> Value {
-    let out = h.command("store install-runtime --json").current_dir(dir).envs(env.iter().copied()).output().unwrap();
+    let out = h.command_with("store install-runtime --json", env).current_dir(dir).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
@@ -116,7 +116,7 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     assert_eq!(again["installed"], false, "{again:#}");
     assert_eq!(again["updated"], false, "{again:#}");
     assert!(again["components"].as_array().unwrap().iter().all(|p| p["installed"] == false), "{again:#}");
-    let text = h.command("store install-runtime").current_dir(&dir).envs(ENV.iter().copied()).output().unwrap();
+    let text = h.command_with("store install-runtime", ENV).current_dir(&dir).output().unwrap();
     let out = strip_ansi(&String::from_utf8_lossy(&text.stdout));
     assert!(text.status.success() && out.contains(&format!("Bit {BIT}'s runtime is current, nothing to install")), "{out}");
 
@@ -127,6 +127,168 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     let r = h.run_with("install", &[("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
     assert!(!r.out.contains("getting Bit's runtime") && !r.out.contains("installing Bit's runtime"), "{}", r.out);
+}
+
+/// Through a company registry (npm's configuration names one), the default preview and the core templates come from
+/// bit.cloud's registry (a loopback stand-in here: `BITX_BIT_REGISTRY_URL`), as Bit's runtime does - each project's
+/// own `.npmrc` routing it there - so a company registry lacking their packages (a stale copy) can't stop them.
+#[test]
+fn a_company_registry_still_installs_the_preview_and_templates_from_bit_cloud() {
+    let h = Helper::new();
+    let rt = h.root.join("home/.bitx/runtime");
+    for e in fs::read_dir(&rt).into_iter().flatten().flatten() {
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            unlink(&e.path());
+        }
+    }
+    // the company registry: Bit's runtime and the store's packages, none of the preview's or the templates'
+    let company = h.npm_registry(&[]);
+    company.route_all(&h);
+    let in_store = ["@teambit/ui", "@teambit/preview", "typescript"];
+    company.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+    for (name, version) in OTHERS.iter().filter(|(n, _)| in_store.contains(n)) {
+        company.publish(&h, &Package::new(name, version));
+    }
+    // bit.cloud's stand-in: every one of them
+    let cloud = h.extra_npm_registry("bit-cloud", &[]);
+    for (name, version) in OTHERS {
+        cloud.publish(&h, &Package::new(name, version));
+    }
+    let cloud_url = cloud.url.trim_end_matches('/').to_string();
+    let env = [("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    let r = install_runtime(&h, &outside(&h), &env);
+    assert_eq!(r["installed"], true, "{r:#}");
+    let preview = rt.join("default-preview-1.0.10-2");
+    assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+    let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
+    assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
+    for project in [&preview, &generators] {
+        let rc = fs::read_to_string(project.join(".npmrc")).unwrap_or_default();
+        assert!(rc.contains(&format!("registry={cloud_url}/")) && rc.contains(&format!("@bitdev:registry={cloud_url}/")), "{}: {rc}", project.display());
+    }
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("the default preview: from {cloud_url} (bit.cloud's registry), not from ")), "{log}");
+    assert!(log.contains(&format!("the core templates: from {cloud_url} (bit.cloud's registry), not from ")), "{log}");
+}
+
+/// The default preview and the core templates through a company registry that has their packages: when bit.cloud's
+/// registry can't serve them (its stand-in here has none), each installs again from the company registry; with
+/// `BITX_RUNTIME_REGISTRY=company` bit.cloud's registry isn't tried at all.
+#[test]
+fn the_preview_and_templates_fall_back_to_the_company_registry_or_stay_on_it() {
+    for company_only in [false, true] {
+        let (h, _company) = standin_case();
+        let rt = h.root.join("home/.bitx/runtime");
+        let cloud = h.extra_npm_registry("bit-cloud", &[]);
+        let cloud_url = cloud.url.trim_end_matches('/').to_string();
+        let mut env = vec![("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+        if company_only {
+            env.push(("BITX_RUNTIME_REGISTRY", "company"));
+        }
+        let r = install_runtime(&h, &outside(&h), &env);
+        assert_eq!(r["installed"], true, "{r:#}");
+        let preview = rt.join("default-preview-1.0.10-2");
+        assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+        let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
+        assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
+        for project in [&preview, &generators] {
+            let rc = fs::read_to_string(project.join(".npmrc")).unwrap_or_default();
+            assert!(!rc.contains(&cloud_url), "{}: {rc}", project.display());
+        }
+        let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+        for what in ["the default preview", "the core templates"] {
+            let tried = log.contains(&format!("{what}: from {cloud_url} (bit.cloud's registry), not from "));
+            let fell_back = log.contains(&format!("{what}: from {cloud_url} failed, installing it from "));
+            assert_eq!((tried, fell_back), (!company_only, !company_only), "{what}, company only: {company_only}\n{log}");
+        }
+    }
+}
+
+/// A loopback stand-in for bit.cloud's registry that has nothing (404 to every request) and records each request's
+/// `Authorization` header ("" without one)
+fn recording_empty_registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/npm", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut auth = String::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                if let Some((_, v)) = line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                    auth = v.trim().to_string();
+                }
+                line.clear();
+            }
+            record.lock().unwrap().push(auth);
+            let _ = (&stream).write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (url, seen)
+}
+
+/// An unscoped `_authToken` in the user's `.npmrc` (no `registry=` beside it: the company registry is set in the global
+/// config) is the company registry's: while Bit's runtime, the default preview and the core templates are routed to
+/// bit.cloud's registry it never goes there - and once each falls back to the company registry, which requires it,
+/// it's sent there.
+#[test]
+fn an_unscoped_token_never_goes_to_bit_cloud() {
+    let h = Helper::new();
+    let rt = h.root.join("home/.bitx/runtime");
+    for e in fs::read_dir(&rt).into_iter().flatten().flatten() {
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            unlink(&e.path());
+        }
+    }
+    let secret = "unscoped-company-secret";
+    let company = h.extra_npm_registry("company", &["--require-token", secret]);
+    company.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    company.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    company.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+    for (name, version) in OTHERS {
+        company.publish(&h, &Package::new(name, version));
+    }
+    fs::write(h.root.join("home/.npm-globalconfig"), format!("registry={}/\n", company.url)).unwrap();
+    fs::write(h.root.join("home/.npmrc"), format!("_authToken={secret}\n")).unwrap();
+    let (cloud_url, seen) = recording_empty_registry();
+    let env = [("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    let r = install_runtime(&h, &outside(&h), &env);
+    assert_eq!(r["installed"], true, "{r:#}");
+    assert!(rt.join(format!("bit-{BIT}/node_modules/@teambit/bit/package.json")).exists());
+    assert!(rt.join("default-preview-1.0.10-2/node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "bit.cloud's stand-in was never asked");
+    assert!(seen.iter().all(|a| !a.contains(secret)), "the company's token went to bit.cloud's registry: {seen:?}");
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    for what in ["Bit's runtime", "the default preview", "the core templates"] {
+        assert!(log.contains(&format!("{what}: from {cloud_url} failed, installing it from ")), "{what}\n{log}");
+    }
+}
+
+/// A workspace whose own `.npmrc` names bit.cloud's registry (its stand-in) as the default, an unscoped `_authToken` in
+/// the user's `.npmrc`: the user's files set bit.cloud's registry, so a workspace install sends the token there, as
+/// pnpm pins it - only bitx's own routing `.npmrc` keeps it off bit.cloud's.
+#[test]
+fn an_unscoped_token_goes_to_bit_cloud_when_the_users_files_name_it() {
+    let h = Helper::new();
+    let secret = "unscoped-user-token";
+    let (cloud_url, seen) = recording_empty_registry();
+    fs::write(h.ws.join(".npmrc"), format!("registry={cloud_url}/\n")).unwrap();
+    fs::write(h.root.join("home/.npmrc"), format!("_authToken={secret}\n")).unwrap();
+    h.write("comp1/index.ts", "import isOdd from 'is-odd';\nexport const comp1 = isOdd(1);\n");
+    h.bit("add comp1");
+    h.bit("env set comp1 teambit.harmony/empty-env");
+    let env = [("BITX_RUNTIME", ""), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
+    // (the stand-in has nothing: the install fails - what it sent is the point)
+    let r = h.run_with("install", &env);
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "bit.cloud's stand-in was never asked\n{}", r.out);
+    assert!(seen.iter().any(|a| a == &format!("Bearer {secret}")), "the token configured for bit.cloud's registry wasn't sent: {seen:?}\n{}", r.out);
 }
 
 /// A runtime that isn't the release lockfile's tree (installed without it) is updated in place, as an install would:
@@ -225,7 +387,7 @@ fn pruning_keeps_what_install_runtime_put_in_the_store() {
         age_by(&m, 40);
     }
 
-    let out = h.command("store prune --json").current_dir(&dir).envs(env.iter().copied()).output().unwrap();
+    let out = h.command_with("store prune --json", &env).current_dir(&dir).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     let report: Value = serde_json::from_str(&stdout).unwrap();
