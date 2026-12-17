@@ -70,6 +70,9 @@ pub struct InstallReport {
     pub overridden: Vec<(String, Option<String>)>,
     /// overrides that couldn't be used, and why
     pub override_warnings: Vec<String>,
+    /// package manager settings that couldn't be read, and what the install took instead (a pnpm-workspace.yaml that
+    /// doesn't parse: its shamefullyHoist taken as off)
+    pub config_warnings: Vec<String>,
     pub components_linked: usize,
     pub packages: usize,
     pub packages_cached: usize,
@@ -456,6 +459,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // "lockfile": "pnpm": bitx's installer writes pnpm-lock.yaml too; without it, one in the workspace goes stale
     let pnpm_lockfile = !pnpm_mode && pnpm_lock::configured(ws.config()?.as_ref());
     report.pnpm_lock_unsynced = !pnpm_mode && !pnpm_lockfile && ws.root.join(pnpm_lock::PNPM_LOCK).is_file();
+    // legacy's publicHoistPattern (ESLint/Prettier plugins, or every package with pnpm's shamefullyHoist)
+    let (public_patterns, hoist_warning) = public_hoist::checked(&ws.root);
+    report.config_warnings.extend(hoist_warning);
     // components their own toolchain installs; a missing toolchain fails them, not the npm install
     let mut by_toolchain: std::collections::BTreeMap<crate::toolchain::Toolchain, Vec<String>> = Default::default();
     for e in bitmap.entries.iter().filter(|e| e.is_available_on_current_lane() && !e.is_soft_removed()) {
@@ -515,7 +521,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // own component dependency versions and the variants peering on them; fp30: the public hoist)
         let mut h = String::from("fp30\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
-        h.push_str(&format!("public-hoist {}\n", public_hoist::patterns(&ws.root).join(" ")));
+        h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -2732,8 +2738,6 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
 
-    // legacy's publicHoistPattern (ESLint/Prettier plugins, or every package with pnpm's shamefullyHoist)
-    let public_patterns = public_hoist::patterns(&ws.root);
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins, the public hoist): node_modules is laid out again

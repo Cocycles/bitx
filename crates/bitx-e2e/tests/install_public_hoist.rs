@@ -92,6 +92,12 @@ fn shamefully_hoist_puts_every_package_at_the_root() {
     assert!(std::fs::symlink_metadata(h.path("node_modules/helper-bx")).is_err());
     assert_eq!(version_at(&h, "node_modules/.pnpm/node_modules/helper-bx").as_deref(), Some("1.0.0"));
     assert_eq!(version_at(&h, "node_modules/eslint-plugin-bxa").as_deref(), Some("1.0.0"));
+
+    // a pnpm-workspace.yaml that doesn't parse (Bit's own install fails on it): taken as off, out loud
+    std::fs::write(&yaml, "shamefullyHoist: [true\n").unwrap();
+    let out = h.bit("install");
+    assert!(out.contains("pnpm-workspace.yaml: can't be parsed (") && out.contains("shamefully-hoist is treated as off"), "{out}");
+    assert!(std::fs::symlink_metadata(h.path("node_modules/helper-bx")).is_err());
 }
 
 /// With shamefully-hoist, a type package nothing declares is at the root at the version the peer plan chose for the

@@ -16,8 +16,15 @@ use super::pnpm_lock;
 pub(crate) const DEFAULT_PATTERNS: [&str; 4] = ["@eslint/plugin-*", "*eslint-plugin*", "@prettier/plugin-*", "*prettier-plugin-*"];
 
 /// Legacy's `publicHoistPattern` for the workspace: `["*"]` with pnpm's `shamefullyHoist`, its default otherwise.
+#[cfg(feature = "pnpm")]
 pub(crate) fn patterns(ws_root: &Path) -> Vec<String> {
-    patterns_for(shamefully_hoist(ws_root, &Inputs::current()))
+    checked(ws_root).0
+}
+
+/// [`patterns`], and a warning when the pnpm-workspace.yaml it reads `shamefullyHoist` from can't be read or parsed.
+pub(crate) fn checked(ws_root: &Path) -> (Vec<String>, Option<String>) {
+    let (on, warning) = shamefully_hoist_checked(ws_root, &Inputs::current());
+    (patterns_for(on), warning)
 }
 
 pub(crate) fn patterns_for(shamefully_hoist: bool) -> Vec<String> {
@@ -33,22 +40,40 @@ pub(crate) fn patterns_for(shamefully_hoist: bool) -> Vec<String> {
 /// `NPM_CONFIG_WORKSPACE_DIR`), then from `PNPM_CONFIG_SHAMEFULLY_HOIST` / `pnpm_config_shamefully_hoist` (JSON, over
 /// the yaml). Not from `.npmrc` (that reader takes only auth and network settings there), nor from the global
 /// `config.yaml` (a workspace-only key there, cleared).
-pub(crate) fn shamefully_hoist(ws_root: &Path, sys: &Inputs) -> bool {
+#[cfg(test)]
+fn shamefully_hoist(ws_root: &Path, sys: &Inputs) -> bool {
+    shamefully_hoist_checked(ws_root, sys).0
+}
+
+/// [`shamefully_hoist`], and a warning when the pnpm-workspace.yaml found can't be read or parsed: legacy's install
+/// fails on it; bitx takes the file's `shamefullyHoist` as off (the environment still decides over it) and says so.
+fn shamefully_hoist_checked(ws_root: &Path, sys: &Inputs) -> (bool, Option<String>) {
     let mut on = false;
+    let mut warning = None;
     const YAML: &str = "pnpm-workspace.yaml";
     let yaml = match sys.var("NPM_CONFIG_WORKSPACE_DIR").or_else(|| sys.var("npm_config_workspace_dir")) {
-        Some(dir) => Some(Path::new(dir).join(YAML)),
+        // (a missing file there is no error, as in pnpm)
+        Some(dir) => Some(Path::new(dir).join(YAML)).filter(|p| p.exists()),
         None => ws_root.ancestors().map(|d| d.join(YAML)).find(|p| p.exists()),
     };
-    if let Some(v) = yaml.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|src| yaml_rust2::YamlLoader::load_from_str(&src).ok()) {
-        if let Some(b) = v.first().and_then(|d| d["shamefullyHoist"].as_bool()) {
-            on = b;
+    if let Some(path) = yaml {
+        let not_read = |why: String| format!("{}: {why} - shamefully-hoist is treated as off (Bit's own install fails on this file)", path.display());
+        match std::fs::read_to_string(&path) {
+            Err(e) => warning = Some(not_read(format!("can't be read ({e})"))),
+            Ok(src) => match yaml_rust2::YamlLoader::load_from_str(&src) {
+                Err(e) => warning = Some(not_read(format!("can't be parsed ({e})"))),
+                Ok(docs) => {
+                    if let Some(b) = docs.first().and_then(|d| d["shamefullyHoist"].as_bool()) {
+                        on = b;
+                    }
+                }
+            },
         }
     }
     if let Some(b) = sys.var("PNPM_CONFIG_SHAMEFULLY_HOIST").or_else(|| sys.var("pnpm_config_shamefully_hoist")).and_then(|v| serde_json::from_str::<bool>(v.trim()).ok()) {
         on = b;
     }
-    on
+    (on, warning)
 }
 
 /// Whether `name` matches `patterns`, as @pnpm/config.matcher's `createMatcher`: `*` is any run of characters (`/`
@@ -231,6 +256,19 @@ mod tests {
         assert!(shamefully_hoist(&ws, &sys(&[("pnpm_config_shamefully_hoist", "true")])));
         std::fs::write(ws.join("pnpm-workspace.yaml"), "shamefullyHoist: true\n").unwrap();
         assert!(!shamefully_hoist(&ws, &sys(&[("PNPM_CONFIG_SHAMEFULLY_HOIST", "false")])));
+        // a yaml that doesn't parse: off, and said, naming the file and the error
+        std::fs::write(ws.join("pnpm-workspace.yaml"), "shamefullyHoist: [true\n").unwrap();
+        let (on, warning) = shamefully_hoist_checked(&ws, &sys(&[]));
+        let warning = warning.expect("a warning");
+        assert!(!on);
+        assert!(warning.contains(&ws.join("pnpm-workspace.yaml").display().to_string()) && warning.contains("can't be parsed (") && warning.contains("shamefully-hoist is treated as off"), "{warning}");
+        // ...and one that can't be read (a directory in its place)
+        std::fs::remove_file(ws.join("pnpm-workspace.yaml")).unwrap();
+        std::fs::create_dir(ws.join("pnpm-workspace.yaml")).unwrap();
+        let (on, warning) = shamefully_hoist_checked(&ws, &sys(&[]));
+        assert!(!on && warning.is_some_and(|w| w.contains("can't be read (")));
+        std::fs::remove_dir(ws.join("pnpm-workspace.yaml")).unwrap();
+        assert_eq!(shamefully_hoist_checked(&ws, &sys(&[])), (true, None));
         // NPM_CONFIG_WORKSPACE_DIR names the yaml's directory
         assert!(!shamefully_hoist(&ws, &sys(&[("NPM_CONFIG_WORKSPACE_DIR", tmp.join("home").to_str().unwrap())])));
         let _ = std::fs::remove_dir_all(&tmp);

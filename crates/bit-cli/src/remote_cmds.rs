@@ -1306,6 +1306,9 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.pnpm_lock_unsynced && !ci_service() {
         println!(" {} pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it", st.yellow("⚠"));
     }
+    for w in &r.config_warnings {
+        println!(" {} {w}", st.yellow("⚠"));
+    }
     lifecycle_lines(&st, &r.lifecycle);
     let total = started.elapsed().as_millis();
     if r.up_to_date {
