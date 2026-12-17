@@ -6,6 +6,32 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
+  scope `my-scope`, which doesn't compile as a package).
+- A Python project created or added in a repository of independent projects is found before it's committed (git's
+  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
+- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
+  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
+- `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
+  with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
+  skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
+  the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
+  preview) fails, and a build failing on its tests only (a tester's, or a package's own test script) says which tests
+  failed. The tests the build pipeline doesn't run still run after the build, the build failed or not: Python, Java
+  and Rust components, and a package built by its own build script without a test script (its env's tests). A
+  package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
+  and its tests run once, by the script.
+- Bit's runtime has one copy of each `@teambit` package version. Bit's release lockfile gives 42 core aspects several
+  directories at the same version, named by their peers (`@teambit+generator@1.0.1259_…react@19.3.0` and
+  `…_868f132a…`), and Bit's own packages linked a mix of them, so one process loaded several `Aspect` objects for one
+  id. An app that builds its own Harmony from an aspect list (bit.cloud's `community-cloud`) then got `null` for a
+  dependency whose runtime Bit had attached to the other copy: `bitx run` failed with `Cannot read properties of null
+  (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
+  root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
+  packages outside `@teambit` are left alone.
+
 ### Added
 
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
@@ -49,15 +75,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
   (checked out from a version) runs through `sh`.
-
-### Fixed
-
-- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
-  scope `my-scope`, which doesn't compile as a package).
-- A Python project created or added in a repository of independent projects is found before it's committed (git's
-  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
-- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
-  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
 
 ## [0.1.0-beta.2] - 2026-12-17
 

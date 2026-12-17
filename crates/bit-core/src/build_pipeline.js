@@ -91,6 +91,9 @@ function errorText(e) {
   } else if (e !== undefined && e !== null) text = String(e);
   return text && text.trim() ? text : NO_MESSAGE;
 }
+const TESTER = 'teambit.defender/tester';
+// why a tester task didn't run for an env (`job.scriptTested`)
+const SCRIPT_TESTED = "its components' own test scripts run instead";
 const bare = (id) => id.toStringWithoutVersion();
 
 // what ran before a task threw (legacy's builder rethrows it: the pipeline stops, and its results are lost): the
@@ -143,6 +146,7 @@ function taskRow(t) {
     env: t.env.id,
     native: !!ran.planned.get(t.task),
     failed,
+    notRun: t.notRun,
     startTime: t.startTime,
     endTime: t.endTime,
     components,
@@ -1332,12 +1336,50 @@ async function run(job) {
         return await executeCompileTask(this, task, env);
       }
       if (job.taskCache) withTaskCache(task, { deps, throughPackages });
+      if (task.aspectId === TESTER) return await withoutScriptTested(this, task, env, () => judged(this, task, env, () => origExecuteTask.call(this, task, env)));
       return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
       if (!ran.threw) ran.threw = { aspectId: task.aspectId, name: task.name, env: env.id };
       throw e;
     }
   };
+
+  // the components whose package's own test script runs instead (`job.scriptTested`, bare ids - bitx's rule, as
+  // `bitx test` runs them): the tester task tests the env's other components, on a network without them
+  const scriptTested = new Set(job.scriptTested || []);
+  async function withoutScriptTested(pipe, task, env, run) {
+    const context = pipe.envsBuildContext[env.id];
+    const network = context && context.capsuleNetwork;
+    if (!scriptTested.size || !network || !network.seedersCapsules.some((c) => scriptTested.has(bare(c.component.id)))) return run();
+    const keep = (id) => !scriptTested.has(bare(id));
+    // (every component of the env tested by its own script: the tester doesn't run for it - not a run on no original
+    // seeders, which the builder logs as a dependency's task completed - but is reported not run, with why)
+    if (!network.getOriginalSeeders().some(keep)) {
+      // (a skip of the builder's own comes first - a task it depends on failed, or the first failure stops the rest:
+      // its executeTask skips it and says why; and a failed compile it depends on still skips what comes after it)
+      pipe.updateFailedDependencyTask(task);
+      if (pipe.failedDependencyTask || (pipe.options && pipe.options.exitOnFirstFailedTask && pipe.failedTasks.length)) return run();
+      const why = SCRIPT_TESTED;
+      const taskId = `${task.aspectId}:${task.name}`;
+      if (pipe.longProcessLogger) pipe.longProcessLogger.logProgress(`[Tester: ${task.name}] ${task.description || ''}`.trim(), false);
+      if (pipe.logger) pipe.logger.consoleWarning(`env: ${env.id}, task "${taskId}" has skipped: ${why}`);
+      const now = Date.now();
+      const componentsResults = network.seedersCapsules.map((c) => ({ component: c.component, status: 'pending' }));
+      pipe.taskResults.push({ task, env, componentsResults, artifacts: undefined, startTime: now, endTime: now, notRun: why });
+      return undefined;
+    }
+    const filtered = new Network(network.graphCapsules, network.seedersCapsules.filter((c) => keep(c.component.id)).map((c) => c.component.id), network.capsulesRootDir);
+    filtered._originalSeeders = network.getOriginalSeeders().filter(keep);
+    const components = context.components;
+    context.capsuleNetwork = filtered;
+    context.components = components && components.filter((c) => keep(c.id));
+    try {
+      return await run();
+    } finally {
+      context.capsuleNetwork = network;
+      context.components = components;
+    }
+  }
 
   // a compile task: the first of its run of compile tasks runs them all in waves (`compileInWaves`); each records its
   // merged results when the builder reaches it

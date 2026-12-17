@@ -361,6 +361,27 @@ fn bitx_test_runs_a_crates_tests_with_cargo() {
     assert!(!out.ok && out.out.contains("cargo test"), "{}", out.out);
 }
 
+/// `ci verify`'s build pipeline tests the JS components (its tester task); a crate's tests, which its build doesn't
+/// run, still run after the build - and fail the verify.
+#[test]
+fn ci_verify_runs_a_crates_tests_after_the_build() {
+    let Some(env) = rust_env() else {
+        eprintln!("skipped: no Rust toolchain on this machine");
+        return;
+    };
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n");
+    let out = h.run_with("ci verify", &env);
+    assert!(out.ok && out.out.contains("cargo test") && out.out.contains("1 Rust crate"), "{}", out.out);
+    h.write("crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a - b }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n");
+    let out = h.run_with("ci verify", &env);
+    assert!(!out.ok && out.out.contains("cargo test"), "{}", out.out);
+}
+
 #[test]
 fn an_npm_package_with_native_rust_code_stays_an_npm_package() {
     // napi-rs's layout: an npm package whose native code is a crate in the same folder, in both workspaces
