@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
+
 ## [0.1.0-beta.2] - 2026-12-17
 
 Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
