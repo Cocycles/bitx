@@ -535,6 +535,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha1_smol",
+ "ureq",
  "yaml-rust2",
 ]
 

@@ -8,6 +8,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` fetches each package's registry metadata once per install. Before, a package asked for in ranges
+  that the first one's versions didn't cover (ansi-styles ^4, then ^3) was fetched again, and each resolve pass and
+  integrity lookup fetched its own copy. The metadata is kept in the system's temporary directory while the install
+  runs (on disk rather than in memory; removed when it ends, and an interrupted install's is removed by the next), and
+  a registry failure that may pass (no answer, a rate limit, a server error) is still asked again.
 - `bitx install` links a component's own version of a component dependency outside the workspace (runtime or dev)
   that the workspace's version doesn't satisfy, even when other packages peer on it: an old theme at 0.0.29 while the
   workspace root has 2.x. The component's dependencies that peer on it get the variant built against its version, as
@@ -99,6 +104,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   preview or the core templates install from it (or from a self-hosted Bit's registry) over a company registry
   (since beta.1 for the runtime). It stays the company registry's, and goes there when they fall back to it; the
   routed registry gets only credentials set for its host.
+
+### Changed
+
+- Internal: the end-to-end suite reaches bit.cloud's and npm's registries through a local caching proxy, so each URL
+  is fetched once per run (once per CI shard) instead of once per test.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

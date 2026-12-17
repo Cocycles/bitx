@@ -65,7 +65,7 @@ fn outside(h: &Helper) -> PathBuf {
 
 /// `bitx store install-runtime --json` run in `dir`: its report, which must parse (the command succeeded)
 fn install_runtime(h: &Helper, dir: &Path, env: &[(&str, &str)]) -> Value {
-    let out = h.command("store install-runtime --json").current_dir(dir).envs(env.iter().copied()).output().unwrap();
+    let out = h.command_with("store install-runtime --json", env).current_dir(dir).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"))
@@ -116,7 +116,7 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     assert_eq!(again["installed"], false, "{again:#}");
     assert_eq!(again["updated"], false, "{again:#}");
     assert!(again["components"].as_array().unwrap().iter().all(|p| p["installed"] == false), "{again:#}");
-    let text = h.command("store install-runtime").current_dir(&dir).envs(ENV.iter().copied()).output().unwrap();
+    let text = h.command_with("store install-runtime", ENV).current_dir(&dir).output().unwrap();
     let out = strip_ansi(&String::from_utf8_lossy(&text.stdout));
     assert!(text.status.success() && out.contains(&format!("Bit {BIT}'s runtime is current, nothing to install")), "{out}");
 
@@ -387,7 +387,7 @@ fn pruning_keeps_what_install_runtime_put_in_the_store() {
         age_by(&m, 40);
     }
 
-    let out = h.command("store prune --json").current_dir(&dir).envs(env.iter().copied()).output().unwrap();
+    let out = h.command_with("store prune --json", &env).current_dir(&dir).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
     let report: Value = serde_json::from_str(&stdout).unwrap();

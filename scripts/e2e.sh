@@ -14,6 +14,8 @@
 #   E2E_PACK       a directory: build the test binaries, copy them there with a list (bins.txt), and stop - CI's build
 #                  job hands them to its shards
 #   E2E_BINS       such a list: run its binaries instead of building (a shard of CI's)
+#   BITX_E2E_REGISTRY_CACHE  the registry proxy's cache directory (default: a fresh one per run, removed after it)
+#   BITX_E2E_REGISTRY_PROXY  `off`: the cases reach bit.cloud's and npm's registries directly
 #   filter…        only the test files whose names contain one of these (`ci install_`)
 #
 # Each file's output goes to target/e2e-logs/<file>.log; timings to target/e2e-timings.tsv (the next run's
@@ -134,6 +136,18 @@ for name, exe in ordered:
     print(name, exe)
 PY
 
+# the registries' answers, shared by every case of this run (tests/common/registry_proxy.rs): each URL of bit.cloud's
+# and npm's registries is fetched once per run - a CI shard's, once per shard - not once per case. A fresh directory
+# each run (absolute: the test binaries read it; Git Bash's `pwd -W` gives Windows' form), removed at the end
+if [ -z "${BITX_E2E_REGISTRY_CACHE:-}" ]; then
+  case $TARGET in /*|?:*) abs=$TARGET ;; *) abs="$(pwd -W 2>/dev/null || pwd)/$TARGET" ;; esac
+  BITX_E2E_REGISTRY_CACHE=$abs/e2e-registry-cache
+  rm -rf "$BITX_E2E_REGISTRY_CACHE"
+  OWN_REGISTRY_CACHE=1
+fi
+mkdir -p "$BITX_E2E_REGISTRY_CACHE"
+export BITX_E2E_REGISTRY_CACHE
+
 N=$(wc -l <"$ORDERED" | tr -d ' ')
 echo "e2e: $N test files${SHARD:+ (shard $SHARD)}, $JOBS at once, $THREADS tests each · logs in $LOGS"
 START=$(date +%s)
@@ -162,6 +176,10 @@ xargs -P "$JOBS" -L 1 bash -c 'run_one "$0" "$1"' <"$ORDERED"
 WALL=$(( $(date +%s) - START ))
 
 cat "$LOGS"/*.time >"$TIMINGS" 2>/dev/null
+ASKED=$(cat "$BITX_E2E_REGISTRY_CACHE/requests.log" 2>/dev/null | wc -l | tr -d ' ')
+UPSTREAM=$(cat "$BITX_E2E_REGISTRY_CACHE/upstream.log" 2>/dev/null | wc -l | tr -d ' ')
+echo "registry proxy: $ASKED requests from the cases, $UPSTREAM sent upstream"
+[ -n "${OWN_REGISTRY_CACHE:-}" ] && rm -rf "$BITX_E2E_REGISTRY_CACHE"
 "$PY" - "$LOGS" "$WALL" <<'PY'
 import sys, os, re
 logs, wall = sys.argv[1], int(sys.argv[2])
