@@ -33,7 +33,6 @@ fn hoist_pattern_star() {
 
 /// 'pnpm install with default settings' > 'should run pnpm with public-hoist-pattern set'
 #[test]
-#[ignore = "bitx bug: no public hoisting (install passes publicHoistPattern: []): eslint-plugin-prettier, a dependency of @vue/eslint-config-prettier, isn't hoisted to node_modules/"]
 fn public_hoist_pattern_set() {
     let h = Helper::new();
     h.bit("install is-positive @vue/eslint-config-prettier@7.1.0");

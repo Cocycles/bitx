@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
+  dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
+  `@prettier/plugin-*`, `*prettier-plugin-*`; every package with `shamefully-hoist=true` in `.npmrc`). An env's ESLint
+  config that uses a plugin without declaring it no longer fails to load it ("Failed to load plugin"). Packages the
+  root links itself keep their versions; a plugin in several versions gets the one closest to the workspace, as pnpm
+  chooses. bit.lock doesn't change; the first install after upgrading lays out node_modules again.
+
 ## [0.1.0-beta.2] - 2026-12-17
 
 Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
