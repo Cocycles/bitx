@@ -6038,6 +6038,8 @@ pub fn heal_runtime_links(root: &Path) -> Option<RuntimeRelink> {
         }
         done.push(root.to_path_buf());
     }
+    // the runtime's own packages first: one copy of each (checked once, by its markers)
+    crate::ui::runtime::heal_installed_bit_core();
     let r = relink_dangling_runtime_links(root);
     if r.relinked > 0 {
         crate::progress::log(&format!("Bit's runtime: {} core aspect links re-pointed at the runtime's own copies in {}", r.relinked, root.display()));

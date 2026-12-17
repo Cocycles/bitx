@@ -17,6 +17,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   and Rust components, and a package built by its own build script without a test script (its env's tests). A
   package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
   and its tests run once, by the script.
+- Bit's runtime has one copy of each `@teambit` package version. Bit's release lockfile gives 42 core aspects several
+  directories at the same version, named by their peers (`@teambit+generator@1.0.1259_…react@19.3.0` and
+  `…_868f132a…`), and Bit's own packages linked a mix of them, so one process loaded several `Aspect` objects for one
+  id. An app that builds its own Harmony from an aspect list (bit.cloud's `community-cloud`) then got `null` for a
+  dependency whose runtime Bit had attached to the other copy: `bitx run` failed with `Cannot read properties of null
+  (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
+  root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
+  packages outside `@teambit` are left alone.
 - `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
   dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
   `@prettier/plugin-*`, `*prettier-plugin-*`; every package with pnpm's `shamefullyHoist`, read where Bit reads it:
