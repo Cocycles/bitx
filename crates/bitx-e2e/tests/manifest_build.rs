@@ -96,3 +96,64 @@ fn an_app_with_a_dev_script_runs_with_bitx_run() {
     h.bit("run my-site --port 4567");
     assert_eq!(h.read("ran.txt"), "4567");
 }
+
+// ---------------------------------------------------------------- ci verify: each package's tests, once
+
+/// A workspace of one published package (`@my-scope/lib`, on its default env) with the given scripts and files.
+fn one_package(scripts: serde_json::Value, files: &[(&str, &str)]) -> Helper {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/lib/package.json", &json!({ "name": "@my-scope/lib", "version": "1.0.0", "main": "index.js", "scripts": scripts }).to_string());
+    h.write("packages/lib/index.js", "module.exports = (a, b) => a + b;\n");
+    for (f, text) in files {
+        h.write(&format!("packages/lib/{f}"), text);
+    }
+    h.bit("install");
+    h
+}
+
+/// A package built by its own build script, without a test script: the build never reaches its env's tester, so
+/// `ci verify` runs its env's tests after the build, as `bitx test` does - and fails on them.
+#[test]
+fn ci_verify_tests_a_package_built_by_its_own_script_without_a_test_script() {
+    let h = one_package(json!({ "build": "node -e \"require('fs').writeFileSync('built.txt','')\"" }), &[("index.spec.js", "const add = require('./index');\nit('adds', () => { expect(add(1, 1)).toBe(3); });\n")]);
+    let test = h.run("test -u");
+    assert!(!test.ok, "bitx test passed:\n{}", test.out);
+    let r = h.run("ci verify");
+    assert!(!r.ok, "ci verify passed without running the package's tests:\n{}", r.out);
+    assert!(h.ws.join("packages/lib/built.txt").is_file(), "{}", r.out);
+    assert!(r.out.contains("tests failed"), "{}", r.out);
+}
+
+/// A package with its own test script and no build script goes through its env's pipeline: the script wins over the
+/// env's tester (as in `bitx test`) - its tests run once, by the script, and verify passes.
+#[test]
+fn ci_verify_runs_a_packages_own_test_script_instead_of_the_envs_tester() {
+    let h = one_package(json!({ "test": "node --test" }), &[]);
+    // (every run of the spec file - by node --test in the package, or by the env's Jest in a capsule - counted in one
+    // file outside the workspace)
+    let runs = h.root.join("runs.txt");
+    let spec = format!("const test = require('node:test');\nconst assert = require('node:assert');\nrequire('fs').appendFileSync({}, 'run\\n');\nconst add = require('./index');\ntest('adds', () => {{ assert.strictEqual(add(1, 1), 2); }});\n", serde_json::to_string(&runs).unwrap());
+    h.write("packages/lib/index.test.js", &spec);
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
+    assert!(r.ok, "ci verify failed:\n{}", r.out);
+    // (the env's only component is tested by its script: its tester is reported not run, saying why - not a run on
+    // no components counted as passed)
+    assert!(r.out.contains("not run: its components' own test scripts run instead"), "the tester isn't reported not run:\n{}", r.out);
+    assert!(!r.out.contains("[dependency] [Tester:") && !r.out.lines().any(|l| l.contains("[Tester:") && l.contains("Completed successfully")), "the tester ran:\n{}", r.out);
+    let summary = r.out.lines().find(|l| l.contains("Total ") && l.contains(" skipped.")).unwrap_or_else(|| panic!("no pipeline summary:\n{}", r.out));
+    assert!(summary.contains(" 0 failed. 1 skipped."), "the tester isn't counted as a task not run: {summary}\n{}", r.out);
+    assert!(r.out.contains("its test script"), "the package's test script didn't run:\n{}", r.out);
+    assert_eq!(std::fs::read_to_string(&runs).unwrap_or_default(), "run\n", "the package's tests didn't run exactly once:\n{}", r.out);
+}
+
+
+/// A package's own test script failing inside the build: `ci verify` says its tests failed, not that it failed to build.
+#[test]
+fn ci_verify_says_a_failing_test_script_is_a_test_failure() {
+    let h = one_package(json!({ "build": "node -e \"0\"", "test": "node -e \"process.exit(1)\"" }), &[]);
+    let r = h.run("ci verify");
+    assert!(!r.ok, "ci verify passed:\n{}", r.out);
+    assert!(r.out.contains("error: tests failed in packages/lib · its test script"), "{}", r.out);
+}
