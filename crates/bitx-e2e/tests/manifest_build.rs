@@ -136,8 +136,14 @@ fn ci_verify_runs_a_packages_own_test_script_instead_of_the_envs_tester() {
     let runs = h.root.join("runs.txt");
     let spec = format!("const test = require('node:test');\nconst assert = require('node:assert');\nrequire('fs').appendFileSync({}, 'run\\n');\nconst add = require('./index');\ntest('adds', () => {{ assert.strictEqual(add(1, 1), 2); }});\n", serde_json::to_string(&runs).unwrap());
     h.write("packages/lib/index.test.js", &spec);
-    let r = h.run("ci verify");
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
     assert!(r.ok, "ci verify failed:\n{}", r.out);
+    // (the env's only component is tested by its script: its tester is reported not run, saying why - not a run on
+    // no components counted as passed)
+    assert!(r.out.contains("not run: its components' own test scripts run instead"), "the tester isn't reported not run:\n{}", r.out);
+    assert!(!r.out.contains("[dependency] [Tester:") && !r.out.lines().any(|l| l.contains("[Tester:") && l.contains("Completed successfully")), "the tester ran:\n{}", r.out);
+    let summary = r.out.lines().find(|l| l.contains("Total ") && l.contains(" skipped.")).unwrap_or_else(|| panic!("no pipeline summary:\n{}", r.out));
+    assert!(summary.contains(" 0 failed. 1 skipped."), "the tester isn't counted as a task not run: {summary}\n{}", r.out);
     assert!(r.out.contains("its test script"), "the package's test script didn't run:\n{}", r.out);
     assert_eq!(std::fs::read_to_string(&runs).unwrap_or_default(), "run\n", "the package's tests didn't run exactly once:\n{}", r.out);
 }

@@ -1901,7 +1901,8 @@ fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
                 start: t["startTime"].as_u64().unwrap_or(0),
                 end: t["endTime"].as_u64().unwrap_or(0),
                 components,
-                skipped: pending.then(|| "a task it depends on failed".to_string()),
+                // (a task bitx didn't run, saying why: an env's tester whose components' own test scripts run instead)
+                skipped: t["notRun"].as_str().map(String::from).or_else(|| pending.then(|| "a task it depends on failed".to_string())),
                 native: t["native"] == true,
             }
         })
