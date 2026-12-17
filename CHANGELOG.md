@@ -6,6 +6,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-17
+
+Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
+partial builds' type declarations, builds whose capsules took the workspace root's `@types`, a JUnit report missing a
+crashed tester run, private packages bit.cloud's registry answers HTTP 400 for, and Bit's preview and templates from
+bit.cloud's registry over a company registry. Installs ask the registry for each package's metadata and tarball once.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
 ### Fixed
 
 - `bitx install` fetches each package's registry metadata once per install. Before, a package asked for in ranges
@@ -1903,7 +1917,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...HEAD
+[0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
 [0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19
