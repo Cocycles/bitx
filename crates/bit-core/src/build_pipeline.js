@@ -1355,6 +1355,10 @@ async function run(job) {
     // (every component of the env tested by its own script: the tester doesn't run for it - not a run on no original
     // seeders, which the builder logs as a dependency's task completed - but is reported not run, with why)
     if (!network.getOriginalSeeders().some(keep)) {
+      // (a skip of the builder's own comes first - a task it depends on failed, or the first failure stops the rest:
+      // its executeTask skips it and says why; and a failed compile it depends on still skips what comes after it)
+      pipe.updateFailedDependencyTask(task);
+      if (pipe.failedDependencyTask || (pipe.options && pipe.options.exitOnFirstFailedTask && pipe.failedTasks.length)) return run();
       const why = SCRIPT_TESTED;
       const taskId = `${task.aspectId}:${task.name}`;
       if (pipe.longProcessLogger) pipe.longProcessLogger.logProgress(`[Tester: ${task.name}] ${task.description || ''}`.trim(), false);

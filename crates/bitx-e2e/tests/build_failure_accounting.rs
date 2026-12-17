@@ -297,6 +297,22 @@ fn ci_verify_runs_the_tester_in_the_build_so_a_failed_compile_skips_the_rest() {
     assert!(summary.contains(" 1 failed. ") && !summary.contains(" 0 skipped."), "the summary doesn't count the skipped tasks: {summary}\n{}", r.out);
 }
 
+/// The same failed compile, comp1's tests run by its own test script (its env's tester leaves it out): the tester is
+/// still skipped for the failed compile it depends on - said so - and so is every task after it (none throws).
+#[test]
+fn ci_verify_skips_a_script_tested_envs_tester_after_a_failed_compile() {
+    let h = gated_ws();
+    h.write("comp1/index.js", "// COMPILE_FAILS\nmodule.exports = () => 'comp1';\n");
+    h.write("comp1/index.spec.js", "it('runs', () => {});\n");
+    h.write("comp1/package.json", r#"{ "scripts": { "test": "node -e 0" } }"#);
+    let r = h.run_with("ci verify", &[("BITX_BUILD_OUTPUT", "all")]);
+    assert!(!r.ok, "ci verify passed:\n{}", r.out);
+    assert!(r.out.contains("GATED_COMPILE_FAILED"), "{}", r.out);
+    assert!(!r.out.contains("GATED_LINT_THREW") && !r.out.contains("the pipeline stopped"), "a task after the failed compile ran:\n{}", r.out);
+    assert!(r.out.contains("task \"teambit.defender/tester:GateTest\" has skipped due to \"teambit.compilation/compiler:FailingCompile\" failure"), "{}", r.out);
+    assert!(!r.out.contains("own test scripts run instead"), "the tester's skip isn't the failed compile's:\n{}", r.out);
+}
+
 /// A build failing on its tester task only: `ci verify` says the tests failed (the pull request's comment and the
 /// job summary show it), from the pipeline's results - the tests run once, in the build.
 #[test]
