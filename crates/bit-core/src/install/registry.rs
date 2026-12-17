@@ -1001,6 +1001,12 @@ fn not_logged_in_hint() -> String {
     format!("not logged in to bit.cloud: its private packages answer 404 - run \"{BIT} login\", or set BIT_CLOUD_TOKEN")
 }
 
+/// Whether `url` is bit.cloud's own registry: node-registry.bit.cloud, or its loopback stand-in
+/// (`BITX_BIT_REGISTRY_URL`) - not a company registry Bit's `registry` setting names.
+pub fn is_bit_cloud_registry(url: &str) -> bool {
+    std::iter::once(BIT_REGISTRY.to_string()).chain(url_override("BITX_BIT_REGISTRY_URL")).any(|b| super::npm_config::under(url, &b))
+}
+
 /// Whether `url` is on bit.cloud's registry (node-registry.bit.cloud, or the configured bit registry).
 fn on_bit_registry(url: &str) -> bool {
     [bit_registry(), BIT_REGISTRY.to_string()].iter().any(|b| url.strip_prefix(b.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))

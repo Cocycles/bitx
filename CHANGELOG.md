@@ -93,6 +93,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   store, else the registry (offline, without it in bitx's store, the workspace's version as before); a capsule whose
   declared version the new root's isn't keeps the copy the workspace resolves for it. Other packages are as the
   workspace's root has them.
+- Through a company registry, the default preview (`bitx start`, builds' previews) and the core templates (`bitx create`,
+  `bitx templates`) come from bit.cloud's registry too, as Bit's runtime does since beta.1, so a company registry's
+  stale copy of their packages no longer stops them; the company registry when bit.cloud's can't be used.
+  Their npm dependencies then come through bit.cloud's proxy of npm, not the company registry (and whatever
+  scanning it does): `BITX_RUNTIME_REGISTRY=company` keeps all three there. A generator env (`bitx new --env <id>`)
+  still installs from the configured registry, which may be the only one with it.
+- An unscoped credential in an `.npmrc` (`_authToken=…`, `_auth=…`, `username`/`_password` with no `//host/` prefix),
+  in a file that sets no `registry=`, is no longer sent to bit.cloud's registry while Bit's runtime, the default
+  preview or the core templates install from it (or from a self-hosted Bit's registry) over a company registry
+  (since beta.1 for the runtime). It stays the company registry's, and goes there when they fall back to it; the
+  routed registry gets only credentials set for its host.
 
 ### Changed
 

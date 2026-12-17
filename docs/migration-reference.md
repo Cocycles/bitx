@@ -50,8 +50,8 @@ running copy was installed and how to upgrade it.
 | `BITX_RUNTIME=lazy` | The first `build`, `test`, `lint`, `format`, `check-types`, `env get` or `run` downloads it instead |
 | The download fails | The install still succeeds. The next install, build, test or lint retries. |
 | An older runtime exists | Updated in place to Bit's release tree, only when nothing is using it, a registry is reachable and the runtime installs from bit.cloud's registry |
-| A company registry is the default, or `@teambit`, `@bitdev` or `@bitdesign` is routed to a registry other than bit.cloud's (`@teambit:registry=…`) | The runtime still installs from bit.cloud's registry, from Bit's release lockfile (your proxy, TLS and credential settings still apply). If bit.cloud's registry can't be used from your network, it installs from the company registry instead, resolving its dependencies there. A runtime installed from the company registry earlier isn't updated. See [Company registries](#company-registries). |
-| `BITX_RUNTIME_REGISTRY=company` | The runtime installs only from the company registry (for networks that allow no other registry) |
+| A company registry is the default, or `@teambit`, `@bitdev` or `@bitdesign` is routed to a registry other than bit.cloud's (`@teambit:registry=…`) | The runtime still installs from bit.cloud's registry, from Bit's release lockfile (your proxy, TLS and credential settings still apply; the company registry's credentials, and an unscoped `_authToken`/`_auth` in a file that sets no `registry=`, are never sent to bit.cloud). If bit.cloud's registry can't be used from your network, it installs from the company registry instead, resolving its dependencies there. A runtime installed from the company registry earlier isn't updated. See [Company registries](#company-registries). |
+| `BITX_RUNTIME_REGISTRY=company` | Bit's runtime, the default preview and the core templates install only from the company registry (for networks that allow no other registry, or a company that requires every npm package through its registry's scanning: otherwise their npm dependencies come through bit.cloud's proxy of npm) |
 
 ### Company registries
 
