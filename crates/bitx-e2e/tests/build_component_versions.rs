@@ -138,9 +138,13 @@ export default new StrictEnv();
 "#;
 
 /// `STRICT_ENV` reporting only the diagnostics in each component's own capsule, as typescript-compiler 5 (Bit
-/// 2.2.164's core envs) leaves one in another env's capsule to that component's env.
+/// 2.2.164's core envs) leaves one in another env's capsule to that component's env. TypeScript's file names use `/`
+/// on every OS and a capsule path `\` on Windows: both are normalized before comparing.
 fn own_diagnostics_env() -> String {
-    STRICT_ENV.replace("ts.getPreEmitDiagnostics(program).map(", "ts.getPreEmitDiagnostics(program).filter((d: any) => d.file && d.file.fileName.startsWith(c.path)).map(")
+    STRICT_ENV.replace(
+        "ts.getPreEmitDiagnostics(program).map(",
+        "ts.getPreEmitDiagnostics(program).filter((d: any) => d.file && path.normalize(d.file.fileName).startsWith(path.join(c.path, path.sep))).map(",
+    )
 }
 
 /// A workspace with the strict env, `lib` on teambit.harmony/node (its source `lib`) and `app` on the strict env
