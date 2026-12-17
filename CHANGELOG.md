@@ -369,6 +369,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
   departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
   bitx keeps it in both, so local work isn't lost.
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 
 ## [0.1.0-beta.6] - 2026-12-27
 
