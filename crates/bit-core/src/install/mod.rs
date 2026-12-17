@@ -514,7 +514,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
         // own component dependency versions and the variants peering on them; fp30: the public hoist)
         let mut h = String::from("fp30\n");
-        // legacy's publicHoistPattern (shamefully-hoist in .npmrc: every package at the root)
+        // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_hoist::patterns(&ws.root).join(" ")));
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
@@ -2732,7 +2732,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
 
-    // legacy's publicHoistPattern (ESLint/Prettier plugins, or every package with shamefully-hoist)
+    // legacy's publicHoistPattern (ESLint/Prettier plugins, or every package with pnpm's shamefullyHoist)
     let public_patterns = public_hoist::patterns(&ws.root);
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
@@ -2827,7 +2827,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // a type package nothing declares - no component (its graph's direct dependencies, its package.json, its env), not
     // the workspace policy - only another package depends on it. The peer plan gives every @types package one workspace
     // version, but legacy's install keeps @types out of the public hoist (Bit's publicHoistPattern is only
-    // eslint/prettier plugins, pnpm.package-manager.ts - see public_hoist; only shamefully-hoist's `*` takes them to
+    // eslint/prettier plugins, pnpm.package-manager.ts - see public_hoist; only shamefullyHoist's `*` takes them to
     // the root, as it does under legacy): such a package isn't at the root, only in the hidden hoist. At
     // the root it would be an implicit type library of every compile (TypeScript loads each node_modules/@types) - a
     // stub without type definitions fails them all (TS2688), and @types/jasmine's globals replace jest's
@@ -2860,7 +2860,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         BTreeMap::new()
     } else {
         let laid_out: BTreeSet<String> = nodes.iter().filter(|n| !foreign.contains(peers::split_node_id(n).0)).cloned().collect();
-        let direct: BTreeSet<String> = root_votes.values().flat_map(|v| v.keys().cloned()).collect();
+        // the importers' direct dependencies: the root's choice for each name (its top vote: the version the peer plan
+        // gives a type package nothing declares, say) first, then the components' other versions
+        let mut direct: Vec<(String, String)> = root_votes.iter().filter_map(|(name, votes)| Some((name.clone(), top_vote(votes)?.0.clone()))).collect();
+        for (name, votes) in &root_votes {
+            let top = top_vote(votes).map(|(n, _)| n);
+            direct.extend(votes.keys().filter(|n| Some(*n) != top).map(|n| (name.clone(), n.clone())));
+        }
         let taken: HashSet<String> = planned_roots
             .iter()
             .map(|n| n.to_string())
@@ -7006,7 +7012,8 @@ fn link_bins_with(nm: &Path, name: &str, keep_taken: bool) -> Result<()> {
     let alias = pj["name"].as_str().is_some_and(|real| real != name);
     for (cmd, rel) in bins {
         let target = pkg_dir.join(rel.trim_start_matches("./"));
-        let taken = fs::symlink_metadata(nm.join(".bin").join(&cmd)).is_ok() || fs::symlink_metadata(nm.join(".bin").join(format!("{cmd}.cmd"))).is_ok();
+        // (a command whose package is gone - a dangling link - is nobody's)
+        let taken = fs::metadata(nm.join(".bin").join(&cmd)).is_ok() || fs::metadata(nm.join(".bin").join(format!("{cmd}.cmd"))).is_ok();
         if (alias || keep_taken) && taken {
             continue;
         }
