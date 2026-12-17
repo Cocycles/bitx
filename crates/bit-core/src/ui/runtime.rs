@@ -839,8 +839,8 @@ fn single_harmony(project: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Written in Bit's runtime once each `@teambit` package in it has one copy per version ([`single_teambit_copies`]):
-/// the revision of that rule, checked once.
+/// Written in Bit's runtime once [`single_teambit_copies`] relinked its copies (the revision of that rule): checked
+/// once. A runtime that had nothing to relink gets no marker - it's left exactly as it is.
 const SINGLE_COPIES_MARKER: &str = ".bitx-single-teambit-copies";
 const SINGLE_COPIES_REV: &str = "1";
 
@@ -874,6 +874,7 @@ fn single_teambit_copies(nm: &Path) -> Result<()> {
     }
     // each package's own links, and the hidden hoist's
     let pnpm = nm.join(".pnpm");
+    let mut relinked = 0usize;
     let mut scopes: Vec<PathBuf> = vec![pnpm.join("node_modules/@teambit")];
     scopes.extend(std::fs::read_dir(&pnpm).into_iter().flatten().flatten().map(|e| e.path().join("node_modules/@teambit")));
     for scope in scopes {
@@ -890,9 +891,14 @@ fn single_teambit_copies(nm: &Path) -> Result<()> {
             }
             let parent = crate::platform::canonicalize(&scope).unwrap_or_else(|_| scope.clone());
             relink_dir(target, &parent, &link)?;
+            relinked += 1;
         }
     }
-    std::fs::write(marker, SINGLE_COPIES_REV)?;
+    // (a runtime that already has one copy of each is left exactly as it is: no marker, checked again next time)
+    if relinked > 0 {
+        crate::progress::log(&format!("Bit's runtime: {relinked} links to another copy of a @teambit package version re-pointed at the root's copy"));
+        std::fs::write(marker, SINGLE_COPIES_REV)?;
+    }
     Ok(())
 }
 
@@ -1817,6 +1823,10 @@ mod tests {
         assert!(kept.to_string_lossy().contains("@teambit+generator@1.0.1200"), "another version stays");
         assert!(!std::fs::symlink_metadata(pnpm.join("@teambit+generator@1.0.1259_@teambit+legacy@2.1.0_868f132a/node_modules/@teambit/generator")).unwrap().file_type().is_symlink(), "a package directory is never replaced");
         assert_eq!(std::fs::read_to_string(nm.join(SINGLE_COPIES_MARKER)).unwrap(), SINGLE_COPIES_REV);
+        // (a runtime with nothing to relink is left exactly as it is: no marker)
+        std::fs::remove_file(nm.join(SINGLE_COPIES_MARKER)).unwrap();
+        single_teambit_copies(&nm).unwrap();
+        assert!(!nm.join(SINGLE_COPIES_MARKER).exists());
         std::fs::remove_dir_all(&project).unwrap();
     }
 }
