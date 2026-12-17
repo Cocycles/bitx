@@ -793,6 +793,7 @@ impl Packuments {
         let dir = inner
             .dir
             .get_or_init(|| {
+                sweep_packument_dirs(&std::env::temp_dir());
                 let d = std::env::temp_dir().join(format!("bitx-packuments-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
                 fs::create_dir_all(&d).ok().map(|_| d)
             })
@@ -811,6 +812,20 @@ impl Packuments {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.0.entries.lock().unwrap().values().filter(|p| !matches!(p, Packument::InFlight)).count()
+    }
+}
+
+/// Removes what an install that didn't end (Ctrl-C, killed, out of memory: its [`Packuments`] never dropped) left in
+/// `tmp`: each `bitx-packuments-<pid>-<id>` whose process is gone.
+fn sweep_packument_dirs(tmp: &Path) {
+    let Ok(entries) = fs::read_dir(tmp) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix("bitx-packuments-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        // (a pid that isn't one - 0, past i32 - is left: kill(2) would read it as a process group)
+        if pid > 0 && pid <= i32::MAX as u32 && pid != std::process::id() && !super::process_alive(pid) {
+            let _ = fs::remove_dir_all(e.path());
+        }
     }
 }
 
@@ -1977,6 +1992,23 @@ mod retry_tests {
 
     /// Requests for a packument being fetched wait for it (single flight): one request however many ask at once - and
     /// when it fails with no answer, each asks again itself.
+    #[test]
+    fn an_ended_installs_packuments_are_swept() {
+        let tmp = std::env::temp_dir().join(format!("bitx-sweep-{}", uuid::Uuid::new_v4().simple()));
+        // a pid no process has (beyond any pid_max), and this process's own
+        let dead = tmp.join("bitx-packuments-2147483000-abc");
+        let mine = tmp.join(format!("bitx-packuments-{}-def", std::process::id()));
+        let other = tmp.join("bitx-other-1-x");
+        for d in [&dead, &mine, &other] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("0.json"), "{}").unwrap();
+        }
+        sweep_packument_dirs(&tmp);
+        assert!(!dead.exists(), "a gone process's dir is removed");
+        assert!(mine.exists() && other.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn packuments_are_single_flight() {
         use std::sync::atomic::{AtomicUsize, Ordering};
