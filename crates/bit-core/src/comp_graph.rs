@@ -69,7 +69,8 @@ pub(crate) fn flattened_edges(repo: &Repository, remote: &crate::remote::Remote,
 /// Components' objects for the graph, fetched in batches: their Component objects (when not local), the
 /// versions' objects, and the versions' flattened edges.
 pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch: &[(ComponentId, String)]) {
-    let missing_models: Vec<ComponentId> = batch.iter().filter(|(i, _)| ModelComponent::load(repo, i).ok().flatten().is_none()).map(|(i, _)| i.clone()).collect();
+    // (a local Component without the version: an older copy, fetched again)
+    let missing_models: Vec<ComponentId> = batch.iter().filter(|(i, v)| ModelComponent::load(repo, i).ok().flatten().and_then(|m| m.resolve(v)).is_none()).map(|(i, _)| i.clone()).collect();
     if !missing_models.is_empty() {
         fetch_models(repo, remote, &missing_models);
     }
@@ -119,10 +120,11 @@ fn fetch_models(repo: &Repository, remote: &crate::remote::Remote, ids: &[Compon
     }
 }
 
-/// A component's Version at `version` (empty: its head), imported first when it isn't local, like legacy.
+/// A component's Version at `version` (empty: its head), imported first when it isn't local, like legacy: the
+/// Component too when the local one doesn't have the version (an older copy).
 fn load_version(repo: &Repository, remote: &crate::remote::Remote, id: &ComponentId, version: &str) -> Result<Option<Version>> {
     let fetch = !id.scope.is_empty();
-    if ModelComponent::load(repo, id)?.is_none() && fetch {
+    if ModelComponent::load(repo, id)?.and_then(|m| m.resolve(version)).is_none() && fetch {
         fetch_models(repo, remote, std::slice::from_ref(id));
     }
     let Some(m) = ModelComponent::load(repo, id)? else { return Ok(None) };
@@ -173,10 +175,11 @@ pub(crate) fn workspace_deps(repo: &Repository, remote: &crate::remote::Remote, 
     }
     let mut exts: Vec<(ComponentId, String)> = Vec::new();
     if let Some(env) = &st.issues.env {
-        if let (cid, Some(v)) = ComponentId::parse_scoped(env) {
-            if !crate::env_policy::is_core_env(env) {
-                exts.push((cid, v));
-            }
+        // (a workspace env is at its .bitmap version: none while it's new)
+        match ComponentId::parse_scoped(env) {
+            (cid, _) if ws_ids.contains_key(&cid) => exts.push((cid, String::new())),
+            (cid, Some(v)) if !crate::env_policy::is_core_env(env) => exts.push((cid, v)),
+            _ => {}
         }
     }
     if !ver.is_empty() {
@@ -252,8 +255,9 @@ impl DepsGraph {
         Ok(g)
     }
 
-    /// Breadth-first from `seeds`: workspace components by their current dependencies, the rest by the graph their
-    /// snap recorded (or, without one, their direct dependencies). Every visited component is a node. `local_only`:
+    /// Breadth-first from `seeds`: workspace components by their current dependencies (those outside the workspace
+    /// that the component's own snap recorded, with what they depend on, from that graph), the rest by the graph
+    /// their snap recorded (or, without one, their direct dependencies). Every visited component is a node. `local_only`:
     /// components outside the workspace aren't walked.
     fn walk(&mut self, ws: &Workspace, repo: &Repository, remote: &crate::remote::Remote, seeds: Vec<(ComponentId, String)>, local_only: bool) -> Result<()> {
         let g = self;
@@ -261,6 +265,7 @@ impl DepsGraph {
         let bitmap = ws.bitmap()?;
         let id_ver = |id: &ComponentId, v: &str| if v.is_empty() { id.to_string() } else { format!("{id}@{v}") };
         let ws_ids: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.version().to_string())).collect();
+        let ws_keys: HashSet<String> = ws_ids.iter().map(|(i, v)| id_ver(i, v)).collect();
         let mut queue: VecDeque<(ComponentId, String)> = VecDeque::from(seeds);
         let mut done: HashSet<String> = HashSet::new();
         let mut prefetched: HashSet<String> = HashSet::new();
@@ -281,9 +286,42 @@ impl DepsGraph {
             if ws_ids.contains_key(&id) {
                 let Some(st) = status.components.iter().find(|s| s.id == id) else { continue };
                 g.nodes.insert(key.clone());
-                for (cid, v, kind) in workspace_deps(repo, remote, st, &ws_ids, &ver)? {
-                    g.add(&key, &id_ver(&cid, &v), kind);
-                    queue.push_back((cid, v));
+                let deps = workspace_deps(repo, remote, st, &ws_ids, &ver)?;
+                // legacy processCompFromWorkspaceWithGraph: a dependency outside the workspace that the graph its last
+                // snap recorded has is taken from there with what it depends on (the edges from workspace components
+                // left out: their current dependencies count); the others are walked
+                let saved = match (ver.is_empty(), local_only) {
+                    (false, false) => load_version(repo, remote, &id, &ver)?.map(|v| flattened_edges(repo, remote, &id, &v)).transpose()?.unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let in_saved: HashSet<&str> = saved.iter().flat_map(|(s, t, _)| [s.as_str(), t.as_str()]).collect();
+                let from_saved: Vec<String> = deps.iter().map(|(cid, v, _)| id_ver(cid, v)).filter(|d| in_saved.contains(d.as_str()) && !ws_keys.contains(d) && !done.contains(d)).collect();
+                if !from_saved.is_empty() {
+                    let mut out: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+                    for (s, t, k) in &saved {
+                        out.entry(s.as_str()).or_default().push((t.as_str(), k.as_str()));
+                    }
+                    let mut reached: HashSet<&str> = from_saved.iter().map(String::as_str).collect();
+                    let mut todo: VecDeque<&str> = from_saved.iter().map(String::as_str).collect();
+                    while let Some(n) = todo.pop_front() {
+                        for (t, k) in out.get(n).into_iter().flatten() {
+                            if !ws_keys.contains(n) {
+                                g.add(n, t, k);
+                            }
+                            if reached.insert(t) {
+                                todo.push_back(t);
+                            }
+                        }
+                    }
+                    g.nodes.extend(reached.iter().map(|n| n.to_string()));
+                    done.extend(from_saved.iter().cloned());
+                }
+                for (cid, v, kind) in deps {
+                    let dep = id_ver(&cid, &v);
+                    g.add(&key, &dep, kind);
+                    if !from_saved.contains(&dep) {
+                        queue.push_back((cid, v));
+                    }
                 }
             } else if let Some(v) = load_version(repo, remote, &id, &ver)? {
                 g.nodes.insert(key.clone());

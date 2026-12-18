@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the

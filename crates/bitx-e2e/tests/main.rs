@@ -82,6 +82,7 @@ mod dependencies_legacy;
 mod dependency_resolver_legacy;
 mod dependents_legacy;
 mod deprecate_legacy;
+mod deps_get;
 mod deps_graph_isolation_legacy;
 mod deps_graph_legacy;
 mod deps_graph_reimport_legacy;
