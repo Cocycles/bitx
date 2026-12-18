@@ -21,6 +21,10 @@ components created on a lane. Bit's runtime loads one copy of each `@teambit` pa
 
 ### Fixed
 
+- Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
+  `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
+  workspace taken then could fail on the lock file. The command that starts background work now returns only once
+  the work holds the lock, as on macOS and Linux.
 - `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
   with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
   skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
