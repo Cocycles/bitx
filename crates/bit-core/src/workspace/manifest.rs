@@ -74,6 +74,9 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 }
 
 /// Components declared by the workspace's manifests, sorted by path.
+/// The `source` of a Java build's workspace-root component.
+pub const JAVA_ROOT: &str = "java-root";
+
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
     let mut out: BTreeMap<String, Discovered> = BTreeMap::new();
     // (only a defaultScope the user set: `bitx init`'s placeholder leaves package names to Bit Cloud's mapping)
@@ -153,6 +156,15 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
             let d = d.unwrap_or_else(|| Discovered { name: leaf(&dir), main_file: first_existing(root, &dir, &["index.ts", "index.tsx", "index.js"]).unwrap_or_else(|| "index.ts".into()), path: dir.clone(), source: "workspace.jsonc", package: None, scope: None, declared: false });
             out.entry(d.path.clone()).or_insert(d);
         }
+    }
+    // a root that is only a Java build: the workspace-root component of its modules (legacy's `bit add . --root`) -
+    // the root pom, `.mvn`, settings, build-logic and shared templates they build with; a module's version records
+    // the root's, so editing a root file tags the root, not every module
+    let java = crate::toolchain::enabled_in_config(ws_config, crate::toolchain::Toolchain::Java);
+    if java && !out.contains_key(crate::workspace::files::WORKSPACE_ROOT_DIR) && out.values().any(|d| d.source == "java") && crate::java::is_aggregator_root(root) {
+        let name = crate::java::root_module_name(root).unwrap_or_else(|| leaf(&root.to_string_lossy()));
+        let d = Discovered { path: crate::workspace::files::WORKSPACE_ROOT_DIR.to_string(), name: component_name(&name), main_file: crate::java::root_build_file(root), source: JAVA_ROOT, package: None, scope: None, declared: false };
+        out.insert(d.path.clone(), d);
     }
     // the package at the root itself: a single-package repo (whether it's tracked is synthesize's call)
     if let Some(d) = root_package(root, default_scope)? {
@@ -1136,6 +1148,12 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
 
 fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
     let mut out = Vec::new();
+    // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
+    if d.source == JAVA_ROOT {
+        out.push((crate::add::WORKSPACE_ROOT_ENV.to_string(), json!({})));
+        out.push((ENVS_ASPECT.to_string(), json!({ "env": crate::add::WORKSPACE_ROOT_ENV })));
+        return out;
+    }
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
     // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
     // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
@@ -1528,7 +1546,8 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         };
         entries.entry(d.path.clone()).or_insert_with(|| {
             let mut value = json!({ "name": d.name, "scope": "", "version": "", "defaultScope": d.scope.as_deref().unwrap_or(default_scope), "mainFile": d.main_file, "rootDir": d.path });
-            if is_root_package {
+            // (a Java build's root is the workspace root, legacy's isRoot: not a package)
+            if is_root_package && d.source != JAVA_ROOT {
                 value["packageRoot"] = json!(true);
             }
             BitMapEntry { key: d.name.clone(), value }
