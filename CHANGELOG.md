@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
+  `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
+  workspace taken then could fail on the lock file. The command that starts background work now returns only once
+  the work holds the lock, as on macOS and Linux.
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
