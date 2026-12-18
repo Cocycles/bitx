@@ -43,7 +43,9 @@ process.stdin.on('end', () => {
   const progress = (line) => process.stderr.write(`BITX_PROGRESS ${line}\n`);
   for (const { project, files, manifest, first: firstTypes } of groups) {
     const t0 = Date.now();
-    let options = { jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, skipLibCheck: true, strict: false, types: defaultTypes, paths: defaultPaths && Object.keys(defaultPaths).length ? defaultPaths : undefined };
+    // a file with no tsconfig.json: legacy's tsserver puts it in an inferred project, with tsserver's defaults (ES5,
+    // JSX preserved, JS allowed) and TypeScript's for the rest - no esModuleInterop, no strict (off in 5; 6 turns it on)
+    let options = { target: ts.ScriptTarget.ES5, jsx: ts.JsxEmit.Preserve, allowJs: true, allowNonTsExtensions: true, strict: false, types: defaultTypes, paths: defaultPaths && Object.keys(defaultPaths).length ? defaultPaths : undefined };
     let declarations = project ? [] : defaultDeclarations;
     if (project) {
       const parsed = ts.getParsedCommandLineOfConfigFile(project, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} });
