@@ -305,10 +305,10 @@ impl DepsGraph {
                     let mut todo: VecDeque<&str> = from_saved.iter().map(String::as_str).collect();
                     while let Some(n) = todo.pop_front() {
                         for (t, k) in out.get(n).into_iter().flatten() {
-                            if !ws_keys.contains(n) {
-                                g.add(n, t, k);
-                            }
-                            if reached.insert(t) {
+                            g.add(n, t, k);
+                            // a workspace component reached is walked by its current dependencies, not its recorded
+                            // ones (legacy drops its edges from the saved graph before taking the successors)
+                            if reached.insert(t) && !ws_keys.contains(*t) {
                                 todo.push_back(t);
                             }
                         }
