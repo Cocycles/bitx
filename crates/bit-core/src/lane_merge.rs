@@ -778,7 +778,10 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
     let dir = repo.path.join("last-merged");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    // (manifest mode has no .bitmap: bit.lock, below, is its record of the components)
+    if ws.root.join(crate::workspace::BITMAP).exists() {
+        std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    }
     if ws.root.join(crate::workspace::WORKSPACE_JSONC).exists() {
         std::fs::copy(ws.root.join(crate::workspace::WORKSPACE_JSONC), dir.join("workspace.jsonc"))?;
     }
@@ -856,7 +859,8 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     if !dir.is_dir() {
         bail!("unable to abort the last lane-merge: there's no lane-merge to abort (or {BIT} export ran since)");
     }
-    if !dir.join("bitmap").exists() {
+    // (a manifest-mode workspace's snapshot has bit.lock, not a .bitmap)
+    if !dir.join("bitmap").exists() && !dir.join("bit.lock").exists() {
         bail!("unable to abort the last lane-merge: the bitmap is missing from {}", dir.display());
     }
     let current = ws.bitmap()?;
@@ -879,7 +883,14 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go
     let old_dirs: HashSet<String> = {
-        std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
+        // (the record of the components: .bitmap, and bitx's bit.lock - manifest mode's only one; a snapshot taken
+        // before bitx kept bit.lock has none, and the current one stays)
+        if dir.join("bitmap").exists() {
+            std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
+        }
+        if dir.join("bit.lock").exists() {
+            std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
+        }
         ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect()
     };
     let mut removed = Vec::new();
@@ -889,10 +900,6 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     }
     if dir.join("workspace.jsonc").exists() {
         std::fs::copy(dir.join("workspace.jsonc"), ws.root.join(crate::workspace::WORKSPACE_JSONC))?;
-    }
-    // (a snapshot taken before bitx kept bit.lock has none: the current one stays)
-    if dir.join("bit.lock").exists() {
-        std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
     }
     let mut unmerged = Unmerged::load(&repo)?;
     unmerged.remove_all();

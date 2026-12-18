@@ -188,6 +188,20 @@ a company registry (it now comes from bit.cloud's registry), and package metadat
 
 ### Fixed
 
+- A crate snapped (not tagged) builds: locally after the snap and in `bitx sign` (Ripple). Its build gave Cargo the
+  snap's hash as a version, and a crate depending on it a path dependency with no version requirement (or one its
+  untagged version can't meet). A snap now records a crate at `0.0.0-<snap hash>`, and the crates depending on it
+  require exactly that version; an import of a snap writes them so.
+- `bitx lane merge` and `bitx lane merge-abort` in a workspace without a `.bitmap` (manifest mode): the merge failed
+  with `No such file or directory` before writing anything, as it kept a copy of the `.bitmap` for merge-abort;
+  `bit.lock` is that record there.
+- A crate imported into another workspace isn't modified: its Cargo.toml is written from the manifest its version
+  recorded (workspace inheritance resolved, path dependencies at this workspace's crates), and `status` compares it
+  with that, not with the file the version stores. An edit to it is still a change.
+- A crate's first tag records its dependency graph (and so builds, and signs) when Cargo.lock doesn't list it yet (a
+  crate created since the last cargo command, or a repository that commits no lock): the lock gets the workspace's
+  new crates first, as a `cargo build` would add them.
+
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
   company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured

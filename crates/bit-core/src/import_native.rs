@@ -68,22 +68,17 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
         results.extend(more);
     }
-    // each crate's dir by its crate name, every tracked crate's (to point path dependencies at)
+    // every tracked crate, to point path dependencies at
     let bitmap = ws.bitmap()?;
-    let crate_dirs: Vec<(String, String)> = bitmap
-        .entries
-        .iter()
-        .filter_map(|e| crate::cargo::crate_name(&ws.root.join(e.root_dir())).map(|n| (n, e.root_dir().to_string())))
-        .collect();
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let crates = WorkspaceCrates::new(&ws.root, &root_dirs);
     let mut cargo_members: Vec<String> = Vec::new();
     let mut python_members: Vec<String> = Vec::new();
     for r in results.iter() {
         let dir = ws.root.join(&r.root_dir);
-        if let Some((v, g)) = graph_of(r) {
-            if let Some(manifest) = g["manifests"]["Cargo.toml"].as_str() {
-                let model = ModelComponent::load(repo, &r.id)?;
-                let tag = model.as_ref().and_then(|m| m.tag_of(&v.hash)).filter(|t| crate::semver::Semver::parse(t).is_some());
-                fs::write(dir.join("Cargo.toml"), crate_manifest_here(manifest, &r.root_dir, tag.as_deref(), &crate_dirs))?;
+        if let Some((v, _)) = graph_of(r) {
+            if let Some(manifest) = ModelComponent::load(repo, &r.id)?.and_then(|m| crate_manifest_as_imported(repo, &m, &v, &r.root_dir, &crates)) {
+                fs::write(dir.join("Cargo.toml"), manifest)?;
                 cargo_members.push(r.root_dir.clone());
                 continue;
             }
@@ -107,11 +102,11 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
 
 /// A crate's recorded manifest as it builds at `dir` here: its version back (a vendored crate's stays upstream's),
 /// and each path dependency pointed at that crate's folder in this workspace.
-fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs: &[(String, String)]) -> String {
+fn crate_manifest_here(manifest: &str, dir: &str, version: &str, crate_dirs: &[(String, String)]) -> String {
     let Ok(mut m) = toml::from_str::<toml::Table>(manifest) else { return manifest.to_string() };
-    if let (Some(t), Some(pkg)) = (tag, m.get_mut("package").and_then(|p| p.as_table_mut())) {
+    if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
         if !pkg.contains_key("version") {
-            pkg.insert("version".into(), toml::Value::String(t.to_string()));
+            pkg.insert("version".into(), toml::Value::String(version.to_string()));
         }
     }
     let point = |t: &mut toml::Table| {
@@ -126,21 +121,41 @@ fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs:
             }
         }
     };
-    for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
-            point(t);
-        }
-    }
-    if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-        for (_, t) in targets.iter_mut() {
-            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
-                    point(t);
-                }
-            }
-        }
+    for t in crate::cargo::dep_sections_mut(&mut m) {
+        point(t);
     }
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
+}
+
+/// The workspace's crates by crate name → their directory, read once when first asked (each one's Cargo.toml): what
+/// an imported crate's path dependencies point at.
+pub struct WorkspaceCrates<'a> {
+    root: &'a Path,
+    dirs: &'a [String],
+    names: std::sync::OnceLock<Vec<(String, String)>>,
+}
+
+impl<'a> WorkspaceCrates<'a> {
+    pub fn new(root: &'a Path, dirs: &'a [String]) -> Self {
+        Self { root, dirs, names: Default::default() }
+    }
+
+    fn get(&self) -> &[(String, String)] {
+        self.names.get_or_init(|| self.dirs.iter().filter_map(|d| crate::cargo::crate_name(&self.root.join(d)).map(|n| (n, d.clone()))).collect())
+    }
+}
+
+/// The Cargo.toml an import writes for the crate at `root_dir` from its `version`, when the version recorded one: its
+/// recorded manifest at its version (the tag's, a snap's `0.0.0-<hash>`), path dependencies at the workspace's
+/// crates. Status compares an imported crate's Cargo.toml with it too: the file the version stores isn't this one.
+pub fn crate_manifest_as_imported(repo: &Repository, model: &ModelComponent, version: &Version, root_dir: &str, crates: &WorkspaceCrates) -> Option<String> {
+    let g = version.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten()).and_then(|o| o.json_value().ok())?;
+    if g["schemaVersion"] != "bitx/1" {
+        return None;
+    }
+    let manifest = g["manifests"]["Cargo.toml"].as_str()?;
+    let at = model.tag_of(&version.hash).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| crate::config_merge::snap_to_semver(&version.hash));
+    Some(crate_manifest_here(manifest, root_dir, &at, crates.get()))
 }
 
 /// `to` from `from`, both workspace-relative directories.
