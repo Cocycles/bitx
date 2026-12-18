@@ -23,11 +23,14 @@ function loadTypeScript(root, bitTsDir) {
   const fromRoot = createRequire(path.join(root, 'package.json'));
   try {
     return fromRoot('typescript');
-  } catch {
-    const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
-    const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
+  } catch {}
+  // a workspace without @teambit packages has no Bit to take it from either
+  const bitLink = path.join(root, 'node_modules', '@teambit', 'bit');
+  if (fs.existsSync(bitLink)) {
+    const tsAspect = require.resolve('@teambit/typescript', { paths: [fs.realpathSync(bitLink)] });
     return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
   }
+  throw new Error("no TypeScript to check types with: install typescript in the workspace, or run `bitx install` to get Bit's runtime");
 }
 
 let input = '';

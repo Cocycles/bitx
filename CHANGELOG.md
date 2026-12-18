@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
