@@ -12,8 +12,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
   results are reused after a version bump, and a new bitx version never reuses an older one's results.
   `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
-  too), `BITX_TASK_CACHE_MAX_MB` caps its size (default 1 GB, least recently used first), and `--no-cache` on
-  `build`, `ci verify` and `ci merge` turns it off.
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
 
 ## [0.1.0-beta.3] - 2026-12-18
 

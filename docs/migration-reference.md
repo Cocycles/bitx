@@ -288,7 +288,7 @@ has no config of its own):
 | `BITX_STORE_MAX_AGE_DAYS` | Pruning age (default 30) |
 | `BITX_TASK_CACHE=0` | Turns off the build and lint cache (same as `--no-cache`) |
 | `BITX_TASK_CACHE_DIR` | Where the build and lint cache is kept, in place of the per-workspace dir under `~/.bitx/cache/tasks`: a stable path for CI to save and restore |
-| `BITX_TASK_CACHE_MAX_MB` | The build and lint cache's size cap per workspace, in MB (default 1024; `0`: no cap). Past it, the least recently used results are removed |
+| `BITX_TASK_CACHE_MAX_MB` | The build and lint cache's size cap, in MB, for all workspaces together (default 1024; `0`: no cap). Past it, the least recently used results are removed |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |

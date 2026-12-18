@@ -19,8 +19,8 @@
 //!
 //! Kept in `~/.bitx/cache/tasks/<workspace>/` (`BITX_TASK_CACHE_DIR` instead: a stable path, as for CI), up to
 //! [`ENTRIES_PER_COMPONENT`] entries per component and task - the least recently hit goes first - and at most
-//! `BITX_TASK_CACHE_MAX_MB` (default [`DEFAULT_MAX_MB`]) for the whole dir, the least recently hit entries removed
-//! past it. `bitx clear-cache` drops it, `BITX_TASK_CACHE=0` (`build --no-cache`) turns it off. To see why a
+//! `BITX_TASK_CACHE_MAX_MB` (default [`DEFAULT_MAX_MB`]) for every workspace's together (`~/.bitx/cache/tasks`, or
+//! `BITX_TASK_CACHE_DIR`), the least recently hit entries removed past it. `bitx clear-cache` drops it, `BITX_TASK_CACHE=0` (`build --no-cache`) turns it off. To see why a
 //! component missed: `BITX_TASK_CACHE_DEBUG=1` logs each key (bitx.log), `BITX_TASK_CACHE_DUMP=<dir>` writes each
 //! key's input files - two builds' dumps diffed show what changed.
 
@@ -40,7 +40,7 @@ const ARTIFACTS_DIR: &str = "artifacts";
 /// The entries kept per component and task: a build at other inputs (another branch, a version bump, a revert)
 /// doesn't evict the ones before it.
 pub const ENTRIES_PER_COMPONENT: usize = 4;
-/// The workspace cache dir's size cap, in MB, when `BITX_TASK_CACHE_MAX_MB` doesn't set one (`0`: no cap).
+/// The cache's size cap (every workspace's), in MB, when `BITX_TASK_CACHE_MAX_MB` doesn't set one (`0`: no cap).
 pub const DEFAULT_MAX_MB: u64 = 1024;
 /// An entry's last hit (milliseconds since the epoch), a file of its own: a hit doesn't rewrite the entry.
 const HIT_FILE: &str = "hit";
@@ -68,10 +68,20 @@ pub fn workspace_dir(ws: &Workspace) -> PathBuf {
         return PathBuf::from(dir);
     }
     let key = crate::hash::sha1_hex(ws.root.to_string_lossy().as_bytes());
-    crate::platform::bitx_dir().join("cache").join("tasks").join(&key[..12])
+    tasks_root().join(&key[..12])
 }
 
-/// The cache dir's size cap in bytes (None: no cap): `BITX_TASK_CACHE_MAX_MB`, else [`DEFAULT_MAX_MB`].
+/// Every workspace's cache dirs: what the size cap is on (`BITX_TASK_CACHE_DIR` when it's set: that dir, the one
+/// workspace dir there is).
+fn tasks_root() -> PathBuf {
+    match std::env::var_os("BITX_TASK_CACHE_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::platform::bitx_dir().join("cache").join("tasks"),
+    }
+}
+
+/// The cache's size cap in bytes, over every workspace's (None: no cap): `BITX_TASK_CACHE_MAX_MB`, else
+/// [`DEFAULT_MAX_MB`].
 fn max_bytes() -> Option<u64> {
     let mb = std::env::var("BITX_TASK_CACHE_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_MAX_MB);
     (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
@@ -245,8 +255,8 @@ fn without_workspace_path(text: &str, root: &Path) -> String {
 
 /// Entries on disk: `<root>/<task>/<component>/<key>/` with `entry.json` (the result, the files written, the files
 /// removed), `files/` (the files' bytes) and `hit` (its last hit). A component keeps its
-/// [`ENTRIES_PER_COMPONENT`] most recently hit entries per task; the whole cache dir (`gc_root`, the stores of a
-/// workspace) is kept under its size cap, from the least recently hit entry on, once a store that stored is dropped.
+/// [`ENTRIES_PER_COMPONENT`] most recently hit entries per task; the whole cache (`gc_root`: every workspace's
+/// stores) is kept under its size cap, from the least recently hit entry on, once a store that stored is dropped.
 pub(crate) struct Store {
     root: PathBuf,
     gc_root: PathBuf,
@@ -468,7 +478,7 @@ impl BuildCache {
     pub fn new(ws: &Workspace, bit: &Path, node: &Path, capsules: &[crate::build_pipeline::Capsule]) -> Self {
         let dir = workspace_dir(ws);
         BuildCache {
-            store: enabled().then(|| Store::new(dir.join("build"), dir.clone())),
+            store: enabled().then(|| Store::new(dir.join("build"), tasks_root())),
             base: build_base(workspace_digest(ws), bit, node, &bitx_identity()),
             capsules: capsules.iter().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
             ws_root: ws.root.clone(),
@@ -739,7 +749,7 @@ impl LintCache {
         }
         let bitmap = ws.bitmap().ok()?;
         Some(LintCache {
-            store: Store::new(workspace_dir(ws).join("lint"), workspace_dir(ws)),
+            store: Store::new(workspace_dir(ws).join("lint"), tasks_root()),
             base: workspace_digest(ws),
             root: ws.root.clone(),
             dirs: bitmap.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect(),
@@ -1032,6 +1042,13 @@ mod tests {
         let kept: Vec<bool> = ["s/a", "s/b", "s/c", "s/d"].iter().map(|id| store.entry_dir("t", id, "k").is_dir()).collect();
         assert_eq!(kept, [true, false, false, true], "s/b and s/c were the least recently hit");
         assert_eq!(store.gc(), 0, "under the cap: nothing more");
+        // the cap is on every workspace's entries together: another workspace's store under the same root, its
+        // entry hit more recently, evicts this one's least recently hit
+        let other = Store { root: tmp.join("store/other-workspace/build"), gc_root: tmp.join("store"), max_bytes: Some(25_000), stored: std::cell::Cell::new(false) };
+        other.put("t", "s/x", "k", &json!({}), Some(&capsule), &["bundle.js".into()], &[], &Default::default()).unwrap();
+        std::fs::write(other.entry_dir("t", "s/x", "k").join(HIT_FILE), "6000").unwrap();
+        assert_eq!(other.gc(), 1);
+        assert!(!store.entry_dir("t", "s/d", "k").is_dir() && store.entry_dir("t", "s/a", "k").is_dir() && other.entry_dir("t", "s/x", "k").is_dir());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
