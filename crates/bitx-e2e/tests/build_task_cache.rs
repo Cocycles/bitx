@@ -531,7 +531,8 @@ fn test_runs(h: &Helper) -> Vec<String> {
     runs
 }
 
-/// A build's junit report of `comp` without its run's timestamp and durations (they differ between any two runs).
+/// A build's junit report of `comp` without its run's timestamp and its tests' durations (they differ between any
+/// two runs).
 fn junit(h: &Helper, comp: &str) -> String {
     let xml = fs::read_to_string(h.path(&format!("build/{comp}/artifacts/__bit_junit.xml"))).unwrap_or_else(|e| panic!("no junit report for {comp}: {e}"));
     let mut out = String::new();
@@ -552,7 +553,9 @@ fn junit(h: &Helper, comp: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    // a test's `time` is left out when it took 0 ms (legacy's writer skips a falsy duration): whether it's there
+    // differs between runs too
+    out.replace(" time=\"<t>\"", "")
 }
 
 /// The tester task's lines of a build's report (`BITX_BUILD_OUTPUT=all`), without their durations.
