@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the

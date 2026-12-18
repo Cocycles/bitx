@@ -254,8 +254,9 @@ jobs:
           # (Linux: memory and disk every 30s - a runner was shut down mid-job)
           if [ "$RUNNER_OS" = Linux ]; then (while sleep 30; do free -m | awk 'NR==2 {printf "[mem] used %s MB of %s MB", $3, $2}'; df -h / | awk 'NR==2 {print " · [disk] used " $3 " of " $2 " (" $5 ")"}'; done) & fi
           SHARD=${{ matrix.shard }}/${{ matrix.of }} JOBS=1 THREADS=${{ matrix.threads }} ./scripts/e2e.sh
+      # (a shard cut at its time limit is cancelled, not failed: its logs show which file hung)
       - name: test logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: e2e-logs-${{ matrix.os }}-${{ matrix.shard }}
