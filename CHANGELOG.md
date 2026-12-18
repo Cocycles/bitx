@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
