@@ -1,9 +1,12 @@
 //! `bit graph`'s image: the component graph laid out natively (layout-rs, a pure-Rust take on Graphviz's `dot`
-//! layout) and drawn as an SVG in legacy's look (components/legacy/dependency-graph/vizgraph.ts): a black
-//! background, ellipse nodes labelled with the component id in Arial 14 `#c6c5fe`, green arrows, the components
-//! asked about filled red, and with `--cycles` one "Cycle #n" cluster per cycle. A PNG is the SVG rasterized.
+//! layout) and drawn as an SVG: a header with the counts and a legend (dependency kinds, scopes), one card per
+//! component (its name, its scope and version under it, a stripe in its scope's color), curved edges (dev dashed,
+//! peer dotted), the components asked about and the edges out of them highlighted, and with `--cycles` one
+//! "Cycle #n" panel per cycle. Light, and dark where the viewer prefers it (`prefers-color-scheme`); hovering a card
+//! or an edge in a browser highlights it, and its `<title>` (the id, `source->target`) is the tooltip. A PNG is the
+//! SVG rasterized (the light look).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use layout::core::base::Orientation;
@@ -11,21 +14,91 @@ use layout::core::color::Color;
 use layout::core::format::{ClipHandle, RenderBackend};
 use layout::core::geometry::Point;
 use layout::core::style::StyleAttr;
-use layout::std_shapes::render::get_shape_size;
 use layout::std_shapes::shapes::{Arrow, Element, LineEndKind, ShapeKind};
 use layout::topo::layout::VisualGraph;
 
-/// legacy's createGraphvizOptions: node color and font color, edge color, background
-const NODE_COLOR: &str = "#c6c5fe";
-const EDGE_COLOR: &str = "green";
-const MARK_COLOR: &str = "red";
-const BACKGROUND: &str = "black";
-const FONT_SIZE: usize = 14;
-/// the space around the drawing, and between and inside cycle clusters
-const MARGIN: f64 = 8.;
-const CLUSTER_LABEL: f64 = 24.;
+use crate::hash::is_hash;
+use crate::models::ComponentId;
+
 /// above this many edges, a graph is drawn without the edges other paths imply
 const LARGE_GRAPH_EDGES: usize = 200;
+/// above this many drawn edges, the edges are drawn lighter so the cards stay readable
+const DENSE_EDGES: usize = 150;
+/// how far apart edges between the same two components are drawn
+const PARALLEL_EDGE_GAP: f64 = 18.;
+
+/// the page's margin, and the space between cycle panels
+const PAGE: f64 = 32.;
+const PANEL_GAP: f64 = 28.;
+/// inside a cycle panel: around the graph, and above it for the label
+const PANEL_PAD: f64 = 20.;
+const PANEL_LABEL: f64 = 30.;
+/// the header (title, counts) and the legend's rows under it; the font sizes are STYLE's, here for measuring
+const TITLE_SIZE: f64 = 18.;
+const SUBTITLE_SIZE: f64 = 12.5;
+const LEGEND_SIZE: f64 = 12.;
+const LEGEND_ROW: f64 = 22.;
+/// the header and the legend wrap at the graph's width, or this when the graph is narrower
+const MIN_CONTENT_WIDTH: f64 = 560.;
+/// a card: its height, the name's and the scope line's font sizes, the text's left inset (after the scope stripe)
+/// and right padding
+const CARD_HEIGHT: f64 = 50.;
+const CARD_MIN_WIDTH: f64 = 120.;
+const NAME_SIZE: f64 = 13.;
+const SCOPE_SIZE: f64 = 11.;
+const VERSION_SIZE: f64 = 10.5;
+const CARD_INSET: f64 = 22.;
+const CARD_PAD: f64 = 16.;
+
+/// The page's look: light, and the same classes again for a dark preference. (Colors live here rather than in
+/// attributes so the dark override wins.)
+const STYLE: &str = "
+text{font-family:Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Helvetica, Arial, sans-serif}
+.bg{fill:#f8fafc}
+.grid{fill:#dbe2ea}
+.title{fill:#0f172a;font-size:18px;font-weight:600;letter-spacing:-0.01em}
+.subtitle{fill:#64748b;font-size:12.5px}
+.legend{fill:#475569;font-size:12px}
+.card{fill:#ffffff;stroke:#e2e8f0;stroke-width:1}
+.shadow{fill:#0f172a;fill-opacity:0.06}
+.name{fill:#0f172a;font-size:13px;font-weight:600}
+.scope{fill:#64748b;font-size:11px}
+.version{fill:#94a3b8;font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;font-size:10.5px}
+.edge path,.key{fill:none;stroke:#94a3b8;stroke-width:1.4;stroke-linecap:round}
+.arrow{fill:#94a3b8}
+.dev path,.key.dev{stroke-dasharray:5 4}
+.peer path,.key.peer{stroke-dasharray:0.5 4}
+.edge.hot path,.key.hot{stroke:#e11d48;stroke-width:1.8}
+.arrow.hot,.swatch.hot{fill:#e11d48}
+.node.marked .card{fill:#fff1f2;stroke:#e11d48;stroke-width:2}
+.panel{fill:#fff5f6;stroke:#fecdd3;stroke-width:1}
+.panel-label{fill:#be123c;font-size:12px;font-weight:600;letter-spacing:0.04em}
+.dense .edge path{stroke-width:1;stroke-opacity:0.6}
+.dense .edge.hot path{stroke-opacity:1}
+.node:hover .card{stroke:#6366f1;stroke-width:2}
+.edge:hover path{stroke:#6366f1;stroke-width:2.4;stroke-opacity:1}
+@media (prefers-color-scheme: dark){
+.bg{fill:#0b0f19}
+.grid{fill:#1c2333}
+.title{fill:#f1f5f9}
+.subtitle{fill:#8b98ad}
+.legend{fill:#a3b0c2}
+.card{fill:#131a29;stroke:#273146}
+.shadow{fill:#000000;fill-opacity:0.3}
+.name{fill:#e2e8f0}
+.scope{fill:#8b98ad}
+.version{fill:#5d6a80}
+.edge path,.key{stroke:#4f5d77}
+.arrow{fill:#4f5d77}
+.edge.hot path,.key.hot{stroke:#fb7185}
+.arrow.hot,.swatch.hot{fill:#fb7185}
+.node.marked .card{fill:#2a1320;stroke:#fb7185}
+.panel{fill:#160f17;stroke:#4c1d2b}
+.panel-label{fill:#fda4af}
+.node:hover .card{stroke:#818cf8}
+.edge:hover path{stroke:#818cf8}
+}
+";
 
 /// One graph to draw: its nodes (component ids), edges (`source`, `target`, dependency type) and, in a cycles
 /// image, its cluster's label.
@@ -36,40 +109,285 @@ pub struct Subgraph {
     pub edges: Vec<(String, String, String)>,
 }
 
-/// The SVG of `graphs` side by side (one graph without a label is the whole image), `marked` filled red.
-pub fn render_svg(graphs: &[Subgraph], marked: &HashSet<String>) -> String {
+/// The SVG of `graphs` side by side, `marked` highlighted: one graph is the whole image, or with `cycles` each graph
+/// is a cycle's panel (with its label) and every edge is highlighted.
+pub fn render_svg(graphs: &[Subgraph], marked: &HashSet<String>, cycles: bool) -> String {
+    let graphs: Vec<&Subgraph> = graphs.iter().filter(|g| !g.nodes.is_empty()).collect();
+    let labels: Vec<Vec<Label>> = graphs.iter().map(|g| g.nodes.iter().map(|n| Label::of(n)).collect()).collect();
+    let scopes: BTreeSet<&str> = labels.iter().flatten().map(|l| l.scope.as_str()).collect();
+    let colors: HashMap<&str, String> = scopes.iter().enumerate().map(|(i, s)| (*s, scope_color(i))).collect();
+
+    // each graph laid out, then placed: one graph as is, cycles as panels side by side
+    let laid: Vec<Laid> = graphs.iter().zip(&labels).map(|(g, l)| lay_out(g, l)).collect();
+    let pad = if cycles { PANEL_PAD } else { 0. };
+    let top = if cycles { PANEL_LABEL } else { 0. };
+    let sizes: Vec<(f64, f64)> = laid.iter().map(|l| (l.width() + 2. * pad, l.height() + top + 2. * pad)).collect();
+    let content_w = sizes.iter().map(|s| s.0).sum::<f64>() + PANEL_GAP * sizes.len().saturating_sub(1) as f64;
+    let content_h = sizes.iter().map(|s| s.1).fold(0., f64::max);
+    let inner_w = content_w.max(MIN_CONTENT_WIDTH);
+
+    // the header: a title, the counts, and the legend flowed in rows across the width
+    let mut header = String::new();
+    let mut y = PAGE + TITLE_SIZE;
+    let title = if cycles { "Dependency cycles" } else { "Component graph" };
+    let _ = writeln!(header, "<text class=\"title\" x=\"{PAGE}\" y=\"{y:.1}\">{title}</text>");
+    y += SUBTITLE_SIZE + 10.;
+    let _ = writeln!(header, "<text class=\"subtitle\" x=\"{PAGE}\" y=\"{y:.1}\">{}</text>", escape(&summary(&graphs, &laid, scopes.len(), cycles)));
+    let mut legend = Legend::new(PAGE, y + 14., inner_w);
+    let kinds: BTreeSet<&str> = laid.iter().zip(&graphs).flat_map(|(l, g)| l.edges.iter().map(|(i, _, _)| g.edges[*i].2.as_str())).collect();
+    for (kind, text) in [("prod", "dependency"), ("dev", "dev dependency"), ("peer", "peer dependency")] {
+        if kinds.contains(kind) {
+            legend.item(text, |x, y| format!("<line class=\"key {kind}{}\" x1=\"{x:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\"/>", if cycles { " hot" } else { "" }, x + 22.), 30.);
+        }
+    }
+    if graphs.iter().any(|g| g.nodes.iter().any(|n| marked.contains(n))) {
+        legend.item("selected", |x, y| format!("<rect class=\"swatch hot\" x=\"{x:.1}\" y=\"{:.1}\" width=\"10\" height=\"10\" rx=\"3\"/>", y - 5.), 18.);
+    }
+    if scopes.len() > 1 || !kinds.is_empty() {
+        legend.row();
+        for s in &scopes {
+            let color = &colors[s];
+            let text = if s.is_empty() { "(no scope)" } else { s };
+            legend.item(text, |x, y| format!("<circle cx=\"{:.1}\" cy=\"{y:.1}\" r=\"4\" fill=\"{color}\"/>", x + 4.), 16.);
+        }
+    }
+    header.push_str(&legend.out);
+    let header_h = legend.bottom() + 20.;
+
+    // the graphs, centered under the header
+    let width = (inner_w + 2. * PAGE).ceil();
+    let height = (header_h + content_h + PAGE).ceil();
     let mut body = String::new();
-    let (mut x, mut height) = (MARGIN, 0f64);
-    for g in graphs.iter().filter(|g| !g.nodes.is_empty()) {
-        let canvas = draw(g, marked);
-        let (min, max) = canvas.bounds();
-        let (w, h) = (max.x - min.x, max.y - min.y);
-        let top = if g.label.is_some() { CLUSTER_LABEL } else { 0. };
-        let pad = if g.label.is_some() { MARGIN } else { 0. };
+    let mut x = PAGE + (inner_w - content_w) / 2.;
+    for (i, ((g, l), &(w, h))) in graphs.iter().zip(&laid).zip(&sizes).enumerate() {
         if let Some(label) = &g.label {
             let _ = write!(
                 body,
-                "<g class=\"cluster\">\n<title>{}</title>\n<rect x=\"{x:.2}\" y=\"{MARGIN:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"none\" stroke=\"white\"/>\n<text text-anchor=\"middle\" x=\"{:.2}\" y=\"{:.2}\" font-family=\"Arial\" font-size=\"{FONT_SIZE}\" fill=\"white\">{}</text>\n</g>\n",
+                "<g class=\"cluster\">\n<title>{0}</title>\n<rect class=\"panel\" x=\"{x:.1}\" y=\"{header_h:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"16\"/>\n<text class=\"panel-label\" x=\"{1:.1}\" y=\"{2:.1}\">{0}</text>\n</g>\n",
                 escape(label),
-                w + 2. * pad,
-                h + top + 2. * pad,
-                x + w / 2. + pad,
-                MARGIN + top - 6.,
-                escape(label)
+                x + PANEL_PAD,
+                header_h + PANEL_PAD + 8.
             );
         }
-        let _ = write!(body, "<g transform=\"translate({:.2} {:.2})\">\n{}</g>\n", x + pad - min.x, MARGIN + top + pad - min.y, canvas.out);
-        x += w + 2. * pad + MARGIN;
-        height = height.max(h + top + 2. * pad);
+        let _ = writeln!(body, "<g id=\"graph{}\" transform=\"translate({:.1} {:.1})\">", i + 1, x + pad - l.min.x, header_h + top + pad - l.min.y);
+        draw(&mut body, g, &labels[i], l, marked, &colors, cycles);
+        body.push_str("</g>\n");
+        x += w + PANEL_GAP;
     }
-    let (width, height) = (x.max(2. * MARGIN), height + 2. * MARGIN);
+
     let mut svg = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n");
-    let _ = writeln!(svg, "<svg width=\"{width:.0}pt\" height=\"{height:.0}pt\" viewBox=\"0 0 {width:.2} {height:.2}\" xmlns=\"http://www.w3.org/2000/svg\">");
-    let _ = writeln!(svg, "<defs>\n{}</defs>", markers());
-    let _ = writeln!(svg, "<g id=\"graph0\" class=\"graph\">\n<title>G</title>\n<rect width=\"100%\" height=\"100%\" fill=\"{BACKGROUND}\"/>");
+    let dense = if laid.iter().map(|l| l.edges.len()).sum::<usize>() > DENSE_EDGES { " class=\"dense\"" } else { "" };
+    let _ = writeln!(svg, "<svg{dense} width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\" xmlns=\"http://www.w3.org/2000/svg\">");
+    let _ = writeln!(svg, "<style>{}</style>", STYLE);
+    let _ = writeln!(svg, "<defs>\n{}</defs>", defs());
+    svg.push_str("<rect class=\"bg\" width=\"100%\" height=\"100%\"/>\n<rect width=\"100%\" height=\"100%\" fill=\"url(#grid)\"/>\n");
+    svg.push_str(&header);
     svg.push_str(&body);
-    svg.push_str("</g>\n</svg>\n");
+    svg.push_str("</svg>\n");
     svg
+}
+
+/// The header's second line: what the image shows.
+fn summary(graphs: &[&Subgraph], laid: &[Laid], scopes: usize, cycles: bool) -> String {
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let nodes: HashSet<&String> = graphs.iter().flat_map(|g| g.nodes.iter()).collect();
+    let edges: usize = graphs.iter().map(|g| g.edges.len()).sum();
+    let drawn: usize = laid.iter().map(|l| l.edges.len()).sum();
+    if cycles {
+        return if graphs.is_empty() { "No dependency cycles".to_string() } else { format!("{} · {}", plural(graphs.len(), "cycle", "cycles"), plural(nodes.len(), "component", "components")) };
+    }
+    if graphs.is_empty() {
+        return "No components".to_string();
+    }
+    let mut parts = vec![plural(nodes.len(), "component", "components"), plural(edges, "dependency", "dependencies")];
+    if scopes > 1 {
+        parts.push(plural(scopes, "scope", "scopes"));
+    }
+    if drawn < edges {
+        parts.push(format!("{} implied by longer paths not drawn", edges - drawn));
+    }
+    parts.join(" · ")
+}
+
+/// A scope's color, distinct from its neighbors' (golden-angle hues from blue), readable on light and dark, never
+/// the red that marks what's selected.
+fn scope_color(i: usize) -> String {
+    let hue = (0..).map(|k| (215. + k as f64 * 137.508) % 360.).filter(|h| (25. ..=330.).contains(h)).nth(i).expect("an endless sequence");
+    format!("hsl({hue:.0}, 68%, 56%)")
+}
+
+/// A path moved by `shift`: its inner points the full way, its ends (on the cards' edges) only partly, so they stay
+/// on the cards.
+fn bowed(path: &[(Point, Point)], shift: Point) -> Vec<(Point, Point)> {
+    let (ends, last) = (shift.scale(0.6), path.len() - 1);
+    path.iter().enumerate().map(|(k, (a, b))| (a.add(if k == 0 { ends } else { shift }), b.add(if k == last { ends } else { shift }))).collect()
+}
+
+/// How far to move each drawn edge sideways: edges between the same two components (a cycle's two directions, two
+/// kinds of dependency) would share one line, so each of them gets its own lane, across the line between the two.
+fn parallel_shifts(g: &Subgraph, l: &Laid) -> Vec<Point> {
+    let index: HashMap<&str, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let center = |id: &str| index.get(id).and_then(|&i| l.cards[i]).map(|(xy, size)| xy.add(size.scale(0.5)));
+    let mut pairs: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (k, (i, _, _)) in l.edges.iter().enumerate() {
+        let (s, t, _) = &g.edges[*i];
+        pairs.entry(if s <= t { (s.as_str(), t.as_str()) } else { (t.as_str(), s.as_str()) }).or_default().push(k);
+    }
+    let mut shifts = vec![Point::zero(); l.edges.len()];
+    for ((a, b), group) in pairs.iter().filter(|(_, group)| group.len() > 1) {
+        let (Some(a), Some(b)) = (center(a), center(b)) else { continue };
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = (dx * dx + dy * dy).sqrt().max(1.);
+        let normal = Point::new(-dy / len, dx / len);
+        for (j, &k) in group.iter().enumerate() {
+            shifts[k] = normal.scale((j as f64 - (group.len() - 1) as f64 / 2.) * PARALLEL_EDGE_GAP);
+        }
+    }
+    shifts
+}
+
+/// The legend: items (a key drawn by the caller, then a text) flowed left to right, wrapping at `width`.
+struct Legend {
+    out: String,
+    left: f64,
+    right: f64,
+    x: f64,
+    y: f64,
+}
+
+impl Legend {
+    fn new(left: f64, y: f64, width: f64) -> Self {
+        Legend { out: String::new(), left, right: left + width, x: left, y: y + LEGEND_ROW / 2. }
+    }
+
+    fn item(&mut self, text: &str, key: impl Fn(f64, f64) -> String, key_w: f64) {
+        let w = key_w + text_width(text, LEGEND_SIZE, false);
+        if self.x > self.left && self.x + w > self.right {
+            self.x = self.left;
+            self.y += LEGEND_ROW;
+        }
+        let _ = writeln!(self.out, "{}\n<text class=\"legend\" x=\"{:.1}\" y=\"{:.1}\">{}</text>", key(self.x, self.y), self.x + key_w, self.y + 4., escape(text));
+        self.x += w + 20.;
+    }
+
+    /// the next items on a new row
+    fn row(&mut self) {
+        if self.x > self.left {
+            self.x = self.left;
+            self.y += LEGEND_ROW;
+        }
+    }
+
+    /// below the last row (or the line above, when there are no items)
+    fn bottom(&self) -> f64 {
+        if self.out.is_empty() { self.y - LEGEND_ROW / 2. } else { self.y + LEGEND_ROW / 2. }
+    }
+}
+
+/// A component id as a card shows it: the name on top, the scope and version (`@1.2.3`) under it.
+struct Label {
+    scope: String,
+    name: String,
+    version: Option<String>,
+}
+
+impl Label {
+    fn of(id: &str) -> Label {
+        // (a graph's ids are full ones: the scope is there, dotted or not)
+        let (id, version) = ComponentId::parse_scoped(id);
+        // a snap's hash, shortened as git shows a commit
+        let version = version.map(|v| format!("@{}", if is_hash(&v) { &v[..7] } else { &v }));
+        Label { scope: id.scope, name: id.name, version }
+    }
+
+    /// the card's size: wide enough for the longer of its two lines (the version in a monospace font)
+    fn card_size(&self) -> Point {
+        let name = text_width(&self.name, NAME_SIZE, true);
+        let scope = text_width(&self.scope, SCOPE_SIZE, false) + self.version.as_ref().map_or(0., |v| 4. + v.chars().count() as f64 * VERSION_SIZE * 0.6);
+        Point::new((name.max(scope) + CARD_INSET + CARD_PAD).max(CARD_MIN_WIDTH).ceil(), CARD_HEIGHT)
+    }
+}
+
+/// About how wide a text renders in a proportional sans-serif (the cards are sized before any font is known).
+fn text_width(s: &str, size: f64, bold: bool) -> f64 {
+    let em: f64 = s
+        .chars()
+        .map(|c| match c {
+            'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | 'I' => 0.28,
+            'f' | 't' | 'r' | '-' | '/' | '(' | ')' | ' ' => 0.38,
+            'm' | 'w' | 'M' | 'W' | '@' => 0.88,
+            c if c.is_ascii_uppercase() => 0.68,
+            _ => 0.57,
+        })
+        .sum();
+    em * size * if bold { 1.06 } else { 1. }
+}
+
+/// The edges' arrowheads (muted, and highlighted) and the page's dot grid.
+fn defs() -> String {
+    let arrow = |id: &str, class: &str| {
+        format!("<marker id=\"{id}\" viewBox=\"0 0 10 10\" refX=\"9.5\" refY=\"5\" markerWidth=\"9\" markerHeight=\"9\" orient=\"auto-start-reverse\" markerUnits=\"userSpaceOnUse\">\n<path class=\"{class}\" d=\"M 0 1 L 10 5 L 0 9 L 2.5 5 Z\"/>\n</marker>\n")
+    };
+    arrow("arrow", "arrow") + &arrow("arrow-hot", "arrow hot")
+        + "<pattern id=\"grid\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">\n<circle class=\"grid\" cx=\"2\" cy=\"2\" r=\"1\"/>\n</pattern>\n"
+}
+
+/// One laid-out graph's edges and cards (`labels` by node), in its own coordinates (`min` is its top-left corner).
+fn draw(out: &mut String, g: &Subgraph, labels: &[Label], l: &Laid, marked: &HashSet<String>, colors: &HashMap<&str, String>, cycles: bool) {
+    // edges under the cards; an edge layout-rs reversed to break a cycle has its head at the path's start
+    for ((i, path, head), shift) in l.edges.iter().zip(parallel_shifts(g, l)) {
+        let (s, t, kind) = &g.edges[*i];
+        let hot = cycles || marked.contains(s);
+        let bent;
+        let path: &[(Point, Point)] = if shift.x == 0. && shift.y == 0. {
+            path
+        } else {
+            bent = bowed(path, shift);
+            &bent
+        };
+        let mut d = format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", path[0].0.x, path[0].0.y, path[0].1.x, path[0].1.y, path[1].0.x, path[1].0.y, path[1].1.x, path[1].1.y);
+        for p in &path[2..] {
+            let _ = write!(d, " S {:.1} {:.1}, {:.1} {:.1}", p.0.x, p.0.y, p.1.x, p.1.y);
+        }
+        let marker = if hot { "arrow-hot" } else { "arrow" };
+        let kind_class = if matches!(kind.as_str(), "dev" | "peer") { format!(" {kind}") } else { String::new() };
+        let _ = write!(
+            out,
+            "<g class=\"edge{kind_class}{}\" data-type=\"{}\">\n<title>{}</title>\n<path d=\"{d}\"{}{}/>\n</g>\n",
+            if hot { " hot" } else { "" },
+            escape(kind),
+            escape(&format!("{s}->{t}")),
+            if head.0 { format!(" marker-start=\"url(#{marker})\"") } else { String::new() },
+            if head.1 { format!(" marker-end=\"url(#{marker})\"") } else { String::new() },
+        );
+    }
+    for ((id, label), card) in g.nodes.iter().zip(labels).zip(&l.cards) {
+        let Some((xy, size)) = card else { continue };
+        let (x, y) = (xy.x, xy.y);
+        let _ = write!(
+            out,
+            "<g class=\"node{}\">\n<title>{}</title>\n<rect class=\"shadow\" x=\"{x:.1}\" y=\"{:.1}\" width=\"{3:.1}\" height=\"{4:.1}\" rx=\"10\"/>\n<rect class=\"card\" x=\"{x:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"10\"/>\n<rect x=\"{:.1}\" y=\"{:.1}\" width=\"4\" height=\"{:.1}\" rx=\"2\" fill=\"{}\"/>\n<text class=\"name\" x=\"{:.1}\" y=\"{:.1}\">{}</text>\n<text class=\"scope\" x=\"{:.1}\" y=\"{:.1}\">{}",
+            if marked.contains(id) { " marked" } else { "" },
+            escape(id),
+            y + 1.5,
+            size.x,
+            size.y,
+            x + 9.,
+            y + 11.,
+            size.y - 22.,
+            colors[label.scope.as_str()],
+            x + CARD_INSET,
+            y + 21.5,
+            escape(&label.name),
+            x + CARD_INSET,
+            y + 37.,
+            escape(&label.scope)
+        );
+        if let Some(v) = &label.version {
+            let _ = write!(out, "<tspan class=\"version\" dx=\"4\">{}</tspan>", escape(v));
+        }
+        out.push_str("</text>\n</g>\n");
+    }
 }
 
 /// The SVG rasterized (system fonts for the labels), as PNG bytes.
@@ -152,38 +470,67 @@ fn tarjan(succ: &[Vec<usize>]) -> Vec<Vec<usize>> {
     out
 }
 
-/// One graph laid out top to bottom and drawn on a fresh canvas.
-fn draw(g: &Subgraph, marked: &HashSet<String>) -> SvgCanvas {
+/// A drawn edge: its index in the graph's edges, its path, and its arrowheads (at the start, at the end).
+type EdgePath = (usize, Vec<(Point, Point)>, (bool, bool));
+
+/// One graph laid out top to bottom: each node's card (top-left corner and size, by the node's index) and each
+/// drawn edge's path (by the edge's index), with the drawing's bounds. It's layout-rs's RenderBackend: it records
+/// where layout-rs put things, a node's box (tagged `n<index>`) and an edge's path (tagged `e<index>`), and the SVG
+/// is drawn from that (`draw`).
+struct Laid {
+    cards: Vec<Option<(Point, Point)>>,
+    edges: Vec<EdgePath>,
+    min: Point,
+    max: Point,
+}
+
+impl Laid {
+    fn width(&self) -> f64 {
+        self.max.x - self.min.x
+    }
+
+    fn height(&self) -> f64 {
+        self.max.y - self.min.y
+    }
+}
+
+fn lay_out(g: &Subgraph, labels: &[Label]) -> Laid {
     let dir = Orientation::TopToBottom;
     let mut vg = VisualGraph::new(dir);
     // layout-rs re-verifies the whole DAG after every edge it adds (a debug check): cubic in the edges, minutes for a
     // large workspace's dependency graph
     vg.dag.set_validate(false);
-    let look = StyleAttr::new(Color::fast("black"), 1, None, 0, FONT_SIZE);
-    let mut handles = BTreeMap::new();
-    for (i, id) in g.nodes.iter().enumerate() {
-        let shape = ShapeKind::Circle(id.clone());
-        let size = get_shape_size(dir.flip(), &shape, FONT_SIZE, false);
-        let tag = if marked.contains(id) { 'm' } else { 'n' };
-        handles.insert(id.as_str(), vg.add_node(Element::create_with_properties(shape, look.clone(), dir.flip(), size, format!("{tag}{i}"))));
-    }
-    let mut canvas = SvgCanvas { nodes: g.nodes.clone(), ..SvgCanvas::default() };
+    let look = StyleAttr::new(Color::fast("black"), 1, None, 0, 13);
+    let handles: HashMap<&str, _> = g
+        .nodes
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(i, (id, label))| (id.as_str(), vg.add_node(Element::create_with_properties(ShapeKind::Box(String::new()), look.clone(), dir, label.card_size(), format!("n{i}")))))
+        .collect();
     // a large graph draws only the edges no other path implies (each dependency still shows, as a path): every edge
     // of a dense dependency graph makes the layout run for minutes (bit's own workspace) and draws a hairball
     let implied = if g.edges.len() > LARGE_GRAPH_EDGES { implied_edges(&g.edges) } else { HashSet::new() };
-    for (i, (s, t, kind)) in g.edges.iter().enumerate() {
+    for (i, (s, t, _)) in g.edges.iter().enumerate() {
         if implied.contains(&i) {
             continue;
         }
         let (Some(&from), Some(&to)) = (handles.get(s.as_str()), handles.get(t.as_str())) else { continue };
-        // (tagged with its index on the canvas, which skips the edges not drawn)
-        let tag = canvas.edges.len().to_string();
-        canvas.edges.push((format!("{s}->{t}"), kind.clone()));
-        let arrow = Arrow::with_properties(LineEndKind::None, LineEndKind::Arrow, layout::core::style::LineStyleKind::Normal, "", &look, tag, &None, &None);
+        let arrow = Arrow::with_properties(LineEndKind::None, LineEndKind::Arrow, layout::core::style::LineStyleKind::Normal, "", &look, format!("e{i}"), &None, &None);
         vg.add_edge(arrow, from, to);
     }
-    vg.do_it(false, false, false, &mut canvas);
-    canvas
+    let mut laid = Laid { cards: vec![None; g.nodes.len()], edges: Vec::new(), min: Point::zero(), max: Point::zero() };
+    vg.do_it(false, false, false, &mut laid);
+    let points = laid.cards.iter().flatten().flat_map(|(xy, size)| [*xy, xy.add(*size)]).chain(laid.edges.iter().flat_map(|(_, p, _)| p.iter().flat_map(|s| [s.0, s.1])));
+    let (mut min, mut max) = (Point::new(f64::MAX, f64::MAX), Point::new(f64::MIN, f64::MIN));
+    for p in points {
+        min = Point::new(min.x.min(p.x), min.y.min(p.y));
+        max = Point::new(max.x.max(p.x), max.y.max(p.y));
+    }
+    if min.x <= max.x {
+        (laid.min, laid.max) = (min, max);
+    }
+    laid
 }
 
 /// The edges another path already implies (`a -> c` when `a -> b -> … -> c`): their indexes in `edges`.
@@ -210,129 +557,35 @@ fn implied_edges(edges: &[(String, String, String)]) -> HashSet<usize> {
     implied
 }
 
-/// A RenderBackend writing Graphviz-shaped SVG (`<g class="node|edge"><title>…`): layout-rs tags each node's
-/// element with `m<index>` (marked) or `n<index>` and each edge with its index, the canvas looks them up.
-#[derive(Default)]
-struct SvgCanvas {
-    out: String,
-    nodes: Vec<String>,
-    /// (title, dependency type) per edge index
-    edges: Vec<(String, String)>,
-    /// a node's group, opened by its shape, closed by its label
-    open: bool,
-    min: Option<Point>,
-    max: Option<Point>,
+fn tagged(properties: &Option<String>, tag: char) -> Option<usize> {
+    properties.as_deref()?.strip_prefix(tag)?.parse().ok()
 }
 
-impl SvgCanvas {
-    fn grow(&mut self, p: Point) {
-        let min = self.min.get_or_insert(p);
-        min.x = min.x.min(p.x);
-        min.y = min.y.min(p.y);
-        let max = self.max.get_or_insert(p);
-        max.x = max.x.max(p.x);
-        max.y = max.y.max(p.y);
-    }
-
-    fn bounds(&self) -> (Point, Point) {
-        (self.min.unwrap_or_else(Point::zero), self.max.unwrap_or_else(Point::zero))
-    }
-
-    /// the node a shape belongs to: its id and whether it's marked
-    fn node(&self, properties: &Option<String>) -> Option<(String, bool)> {
-        let p = properties.as_deref()?;
-        let i: usize = p.get(1..)?.parse().ok()?;
-        Some((self.nodes.get(i)?.clone(), p.starts_with('m')))
-    }
-
-    /// opens a node's group (its title is the component id); the shape's paint: filled red when marked (legacy's
-    /// `color: red, style: filled`), else an outline
-    fn open_node(&mut self, properties: &Option<String>) -> String {
-        let marked = match self.node(properties) {
-            Some((id, marked)) => {
-                let _ = write!(self.out, "<g class=\"node\">\n<title>{}</title>\n", escape(&id));
-                self.open = true;
-                marked
-            }
-            None => false,
-        };
-        if marked {
-            format!("fill=\"{MARK_COLOR}\" stroke=\"{MARK_COLOR}\"")
-        } else {
-            format!("fill=\"none\" stroke=\"{NODE_COLOR}\"")
-        }
-    }
-}
-
-impl RenderBackend for SvgCanvas {
+impl RenderBackend for Laid {
     fn draw_rect(&mut self, xy: Point, size: Point, _look: &StyleAttr, properties: Option<String>, _clip: Option<ClipHandle>) {
-        self.grow(xy);
-        self.grow(xy.add(size));
-        let paint = self.open_node(&properties);
-        let _ = writeln!(self.out, "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" {paint}/>", xy.x, xy.y, size.x, size.y);
-    }
-
-    fn draw_line(&mut self, start: Point, stop: Point, _look: &StyleAttr, _properties: Option<String>) {
-        self.grow(start);
-        self.grow(stop);
-        let _ = writeln!(self.out, "<line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"{NODE_COLOR}\"/>", start.x, start.y, stop.x, stop.y);
-    }
-
-    fn draw_circle(&mut self, xy: Point, size: Point, _look: &StyleAttr, properties: Option<String>) {
-        self.grow(xy.sub(size.scale(0.5)));
-        self.grow(xy.add(size.scale(0.5)));
-        let paint = self.open_node(&properties);
-        let _ = writeln!(self.out, "<ellipse cx=\"{:.2}\" cy=\"{:.2}\" rx=\"{:.2}\" ry=\"{:.2}\" {paint}/>", xy.x, xy.y, size.x / 2., size.y / 2.);
-    }
-
-    fn draw_text(&mut self, xy: Point, text: &str, _look: &StyleAttr) {
-        let _ = writeln!(
-            self.out,
-            "<text text-anchor=\"middle\" dominant-baseline=\"central\" x=\"{:.2}\" y=\"{:.2}\" font-family=\"Arial\" font-size=\"{FONT_SIZE}\" fill=\"{NODE_COLOR}\">{}</text>",
-            xy.x,
-            xy.y,
-            escape(text)
-        );
-        if self.open {
-            self.out.push_str("</g>\n");
-            self.open = false;
+        if let Some(card) = tagged(&properties, 'n').and_then(|i| self.cards.get_mut(i)) {
+            *card = Some((xy, size));
         }
     }
+
+    fn draw_line(&mut self, _start: Point, _stop: Point, _look: &StyleAttr, _properties: Option<String>) {}
+
+    fn draw_circle(&mut self, _xy: Point, _size: Point, _look: &StyleAttr, _properties: Option<String>) {}
+
+    fn draw_text(&mut self, _xy: Point, _text: &str, _look: &StyleAttr) {}
 
     fn draw_arrow(&mut self, path: &[(Point, Point)], _dashed: bool, head: (bool, bool), _look: &StyleAttr, properties: Option<String>, _text: &str) {
         if path.len() < 2 {
             return;
         }
-        for p in path {
-            self.grow(p.0);
-            self.grow(p.1);
+        if let Some(i) = tagged(&properties, 'e') {
+            self.edges.push((i, path.to_vec(), head));
         }
-        // `M start C c1, c2, end` then `S c2, end` per further point (layout-rs's path encoding)
-        let mut d = format!("M {:.2} {:.2} C {:.2} {:.2}, {:.2} {:.2}, {:.2} {:.2}", path[0].0.x, path[0].0.y, path[0].1.x, path[0].1.y, path[1].0.x, path[1].0.y, path[1].1.x, path[1].1.y);
-        for p in &path[2..] {
-            let _ = write!(d, " S {:.2} {:.2}, {:.2} {:.2}", p.0.x, p.0.y, p.1.x, p.1.y);
-        }
-        let edge = properties.and_then(|p| p.parse::<usize>().ok()).and_then(|i| self.edges.get(i).cloned());
-        let (title, kind) = edge.unwrap_or_default();
-        let start = if head.0 { " marker-start=\"url(#arrow-start)\"" } else { "" };
-        let end = if head.1 { " marker-end=\"url(#arrow-end)\"" } else { "" };
-        let _ = write!(
-            self.out,
-            "<g class=\"edge\" data-type=\"{}\">\n<title>{}</title>\n<path d=\"{d}\" fill=\"none\" stroke=\"{EDGE_COLOR}\"{start}{end}/>\n</g>\n",
-            escape(&kind),
-            escape(&title)
-        );
     }
 
     fn create_clip(&mut self, _xy: Point, _size: Point, _rounded_px: usize) -> ClipHandle {
         0
     }
-}
-
-/// Graphviz's normal arrowhead, at either end of an edge
-fn markers() -> String {
-    let marker = |id: &str, points: &str| format!("<marker id=\"{id}\" markerWidth=\"10\" markerHeight=\"7\" refX=\"{}\" refY=\"3.5\" orient=\"auto\" markerUnits=\"userSpaceOnUse\">\n<polygon points=\"{points}\" fill=\"{EDGE_COLOR}\" stroke=\"{EDGE_COLOR}\"/>\n</marker>\n", if id.ends_with("end") { 10 } else { 0 });
-    marker("arrow-end", "0 0, 10 3.5, 0 7") + &marker("arrow-start", "10 0, 10 7, 0 3.5")
 }
 
 fn escape(s: &str) -> String {
@@ -350,13 +603,55 @@ mod tests {
     #[test]
     fn svg_has_every_node_and_edge() {
         let g = graph(&["s/a", "s/b", "s/c"], &[("s/a", "s/b"), ("s/b", "s/c"), ("s/a", "s/c")]);
-        let svg = render_svg(&[g], &HashSet::from(["s/a".to_string()]));
+        let svg = render_svg(&[g], &HashSet::from(["s/a".to_string()]), false);
         for id in ["s/a", "s/b", "s/c"] {
             assert!(svg.contains(&format!("<title>{id}</title>")), "{svg}");
         }
-        assert_eq!(svg.matches("<g class=\"edge\"").count(), 3, "{svg}");
+        assert_eq!(svg.matches("<g class=\"edge").count(), 3, "{svg}");
         assert!(svg.contains("<title>s/a-&gt;s/b</title>"), "{svg}");
-        assert_eq!(svg.matches("fill=\"red\"").count(), 1, "{svg}");
+        assert_eq!(svg.matches("<g class=\"node marked\">").count(), 1, "{svg}");
+        assert!(svg.contains("<g class=\"node marked\">\n<title>s/a</title>"), "{svg}");
+        // the card shows the name, the scope under it
+        assert!(svg.contains(">a</text>") && svg.contains(">s</text>"), "{svg}");
+        // the edge out of the marked component is highlighted, the rest are not
+        assert_eq!(svg.matches("<g class=\"edge hot\"").count(), 2, "{svg}");
+    }
+
+    #[test]
+    fn a_card_shows_the_name_scope_and_version() {
+        let l = Label::of("org.scope/ui/button@1.2.3");
+        assert_eq!((l.scope.as_str(), l.name.as_str(), l.version.as_deref()), ("org.scope", "ui/button", Some("@1.2.3")));
+        let snap = Label::of(&format!("org.scope/a@{}", "a".repeat(40)));
+        assert_eq!(snap.version.as_deref(), Some("@aaaaaaa"));
+        let svg = render_svg(&[graph(&["org.scope/ui/button@1.2.3"], &[])], &HashSet::new(), false);
+        assert!(svg.contains(">ui/button</text>") && svg.contains(">org.scope<tspan class=\"version\" dx=\"4\">@1.2.3</tspan>"), "{svg}");
+    }
+
+    #[test]
+    fn dev_and_peer_edges_are_styled_by_kind() {
+        let mut g = graph(&["s/a", "s/b", "s/c"], &[]);
+        g.edges = vec![("s/a".into(), "s/b".into(), "dev".into()), ("s/a".into(), "s/c".into(), "peer".into())];
+        let svg = render_svg(&[g], &HashSet::new(), false);
+        assert!(svg.contains("<g class=\"edge dev\" data-type=\"dev\">") && svg.contains("<g class=\"edge peer\" data-type=\"peer\">"), "{svg}");
+        assert!(svg.contains(">dev dependency</text>") && svg.contains(">peer dependency</text>") && !svg.contains(">dependency</text>"), "{svg}");
+    }
+
+    #[test]
+    fn a_cycle_draws_both_edges_apart_each_with_its_head() {
+        let g = graph(&["s/a", "s/b"], &[("s/a", "s/b"), ("s/b", "s/a")]);
+        let svg = render_svg(&[Subgraph { label: Some("Cycle #1".into()), ..g }], &HashSet::new(), true);
+        let paths: Vec<&str> = svg.split("<path d=\"").skip(1).filter(|p| p.starts_with('M')).map(|p| p.split('"').next().unwrap()).collect();
+        assert_eq!(paths.len(), 2, "{svg}");
+        assert_ne!(paths[0], paths[1], "{svg}");
+        // the edge layout-rs reversed to lay the cycle out keeps its arrowhead on its real target
+        assert_eq!(svg.matches("marker-end=\"url(#arrow-hot)\"").count() + svg.matches("marker-start=\"url(#arrow-hot)\"").count(), 2, "{svg}");
+        assert_eq!(svg.matches("marker-start=").count(), 1, "{svg}");
+    }
+
+    #[test]
+    fn no_cycles_is_said_so() {
+        let svg = render_svg(&[], &HashSet::new(), true);
+        assert!(svg.contains("No dependency cycles") && !svg.contains("class=\"node"), "{svg}");
     }
 
     #[test]
@@ -378,7 +673,7 @@ mod tests {
             }
         }
         let g = Subgraph { label: None, nodes: nodes.clone(), edges };
-        let svg = render_svg(&[g], &HashSet::new());
+        let svg = render_svg(&[g], &HashSet::new(), false);
         assert_eq!(svg.matches("<g class=\"edge\"").count(), 29, "{svg}");
         assert!(svg.contains("<title>s/n0-&gt;s/n1</title>"), "{svg}");
     }
@@ -394,7 +689,7 @@ mod tests {
     #[test]
     fn a_cyclic_graph_lays_out_and_rasterizes() {
         let g = graph(&["a", "b"], &[("a", "b"), ("b", "a")]);
-        let svg = render_svg(&[Subgraph { label: Some("Cycle #1".into()), ..g }], &HashSet::new());
+        let svg = render_svg(&[Subgraph { label: Some("Cycle #1".into()), ..g }], &HashSet::new(), true);
         assert!(svg.contains("Cycle #1"), "{svg}");
         let png = render_png(&svg).unwrap();
         assert_eq!(&png[1..4], b"PNG");

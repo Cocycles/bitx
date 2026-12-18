@@ -105,7 +105,7 @@ fn image(out: &str) -> (std::path::PathBuf, Vec<u8>) {
 }
 
 /// legacy's default: an SVG in the temp dir (VisualDependencyGraph.renderUsingViz): every node titled with its id,
-/// every edge `source->target`, in legacy's look (black background, green edges, #c6c5fe nodes).
+/// every edge `source->target` (bitx's own look: a card per component, its name over its scope).
 #[test]
 fn an_svg_image_in_the_temp_dir() {
     let h = Helper::with_remote(R);
@@ -118,18 +118,18 @@ fn an_svg_image_in_the_temp_dir() {
     assert!(svg.contains("<svg "), "{svg}");
     for i in 1..=3 {
         assert!(svg.contains(&format!("<title>{R}/comp{i}</title>")), "{svg}");
-        assert!(svg.contains(&format!(">{R}/comp{i}</text>")), "{svg}");
+        assert!(svg.contains(&format!(">comp{i}</text>")), "{svg}");
     }
     assert_eq!(svg.matches("<g class=\"edge\"").count(), 2, "{svg}");
     assert!(svg.contains(&format!("<title>{R}/comp1-&gt;{R}/comp2</title>")), "{svg}");
     assert!(svg.contains(&format!("<title>{R}/comp2-&gt;{R}/comp3</title>")), "{svg}");
-    assert!(svg.contains("fill=\"black\"") && svg.contains("stroke=\"green\"") && svg.contains("#c6c5fe"), "{svg}");
+    assert!(svg.contains(&format!(">{R}</text>")), "{svg}");
     // no component asked about: nothing marked
-    assert!(!svg.contains("fill=\"red\""), "{svg}");
+    assert!(!svg.contains("node marked") && !svg.contains("edge hot"), "{svg}");
     let _ = std::fs::remove_file(path);
 }
 
-/// an explicit id: its graph, the component filled red (legacy's markIds: `color: red, style: filled`).
+/// an explicit id: its graph, the component highlighted (legacy's markIds), and the edges out of it.
 #[test]
 fn the_image_of_one_component_marks_it() {
     let h = Helper::with_remote(R);
@@ -137,9 +137,9 @@ fn the_image_of_one_component_marks_it() {
     let (path, bytes) = image(&h.bit("graph comp2 --svg"));
     let svg = String::from_utf8(bytes).unwrap();
     assert!(!svg.contains(&format!("<title>{R}/comp1</title>")), "{svg}");
-    let comp2 = svg.split(&format!("<title>{R}/comp2</title>")).nth(1).unwrap();
-    assert!(comp2.split("</g>").next().unwrap().contains("fill=\"red\""), "{svg}");
-    assert_eq!(svg.matches("fill=\"red\"").count(), 1, "{svg}");
+    assert!(svg.contains(&format!("<g class=\"node marked\">\n<title>{R}/comp2</title>")), "{svg}");
+    assert_eq!(svg.matches("<g class=\"node marked\">").count(), 1, "{svg}");
+    assert_eq!(svg.matches("<g class=\"edge hot\"").count(), 1, "{svg}");
     let _ = std::fs::remove_file(path);
 }
 
@@ -160,7 +160,7 @@ fn cycles_only() {
     assert!(svg.contains("Cycle #1") && !svg.contains("Cycle #2"), "{svg}");
     assert!(svg.contains(&format!("<title>{R}/comp2</title>")) && svg.contains(&format!("<title>{R}/comp3</title>")), "{svg}");
     assert!(!svg.contains(&format!("<title>{R}/comp1</title>")) && !svg.contains(&format!("<title>{R}/comp4</title>")), "{svg}");
-    assert_eq!(svg.matches("<g class=\"edge\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("<g class=\"edge").count(), 2, "{svg}");
     let _ = std::fs::remove_file(path);
     // the full graph still has every component
     let (path, bytes) = image(&h.bit("graph --svg"));
