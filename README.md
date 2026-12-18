@@ -15,7 +15,7 @@ already there.
 
 Works alongside Git and your existing tools. No migration, no account needed.
 
-> **Alpha.** Commands and output may change between releases.
+> **Beta.** Commands and output may still change between releases.
 
 ## Quick start
 
@@ -65,7 +65,8 @@ $ bitx status
 
 On a branch with changes, `bitx impact` shows what they do to the APIs, and to everything that uses them.
 
-Works with pnpm, npm, Yarn, Bun and Cargo workspaces. One native binary for macOS, Linux and Windows; no
+Works with pnpm, npm, Yarn, Bun and Cargo workspaces; Python, Java and Kotlin projects are in alpha
+([languages](docs/languages.md)). One native binary for macOS, Linux and Windows; no
 install scripts; from npm, Node 18+ only starts it.
 
 ## Understand your software
@@ -73,7 +74,8 @@ install scripts; from npm, Node 18+ only starts it.
 A unit is an application, service or library, with:
 
 - **An identity:** `acme/payments`, independent of the path or the repository it lives in.
-- **A contract:** its public API, read from source without a build (TypeScript and Rust today).
+- **A contract:** its public API, read from source without a build (TypeScript, Python, Java, Kotlin and Rust
+  today).
 - **Versions of its own:** a history per unit, not per repository.
 - **Dependents:** the units that use it, in your workspace, in repositories you name, and on Bit Cloud.
 
