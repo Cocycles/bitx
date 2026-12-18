@@ -1525,6 +1525,29 @@ pub fn graph_layout(g: &serde_json::Value) -> Option<(Vec<(String, String)>, Vec
     Some((files, modules))
 }
 
+/// An imported module landing where it was in its own repository: the root build files its graph recorded (`files`,
+/// by those same paths) written where they were, those this workspace doesn't have - its parent poms (their
+/// `<modules>` only those present here), version catalogs, gradle.properties - so what it inherits resolves as it did.
+/// Gradle settings stay this workspace's own (registering the module adds it). What was written.
+pub fn bring_root_in_place(root: &Path, files: &[(String, String)]) -> Result<Vec<String>> {
+    let mut written = Vec::new();
+    for (key, src) in files {
+        let Some(rel) = contained_path(key) else { continue };
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        let path = root.join(&rel);
+        if name.starts_with("settings.gradle") || path.exists() {
+            continue;
+        }
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let out = if name == POM { keep_present_modules(src, path.parent().unwrap_or(root)) } else { src.clone() };
+        std::fs::write(&path, out)?;
+        written.push(rel);
+    }
+    Ok(written)
+}
+
 /// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
 /// module's repository, where the module was at `original`): written next to the module in this workspace (at
 /// `<module's folder>/../<parent artifactId>/pom.xml`, without its `<modules>`), its parent's in turn, and the

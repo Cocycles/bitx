@@ -6,6 +6,51 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
+  its version's graph (reordered), which made a freshly imported crate read modified.
+- Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
+  `workspace.jsonc` (as `create` does), instead of leaving the component unbuilt and unknown to `bitx run`.
+- A Java module imported at the path it had in its own repository gets the root build files it inherits from (its
+  parent pom, with only the modules present), and joins the workspace's build.
+- The `python-service` template's server listens on `PORT` when set (what `bitx run --port` sets), else 8000.
+- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
+  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
+  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
+  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
+  the run stops before tagging and says which components and files.
+- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
+  scope `my-scope`, which doesn't compile as a package).
+- A Python project created or added in a repository of independent projects is found before it's committed (git's
+  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
+- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
+  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
+- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
+  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
+  results are reused after a version bump, and a new bitx version never reuses an older one's results.
+  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
+  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
+  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
+  implicit `any`), and reports the TS1259 default-import errors Bit does.
+
 ### Added
 
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
@@ -53,44 +98,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
   (checked out from a version) runs through `sh`.
-
-### Fixed
-
-- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
-  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
-  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
-  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
-  the run stops before tagging and says which components and files.
-- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
-  scope `my-scope`, which doesn't compile as a package).
-- A Python project created or added in a repository of independent projects is found before it's committed (git's
-  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
-- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
-  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
-- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
-  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
-  results are reused after a version bump, and a new bitx version never reuses an older one's results.
-  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
-  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
-  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
-- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
-  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
-  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
-  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
-  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
-  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
-- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
-  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
-  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
-  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
-  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
-  format earlier bitx versions wrote is still read.
-- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
-  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
-- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
-  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
-  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
-  implicit `any`), and reports the TS1259 default-import errors Bit does.
 
 ## [0.1.0-beta.3] - 2026-12-18
 
