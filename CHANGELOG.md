@@ -6,6 +6,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.3] - 2026-12-18
+
+Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
+install links ESLint and Prettier plugins at the workspace root, and `ci merge` keeps the `.bitmap` config of
+components created on a lane. Bit's runtime loads one copy of each `@teambit` package version.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
 ### Fixed
 
 - `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
@@ -1949,7 +1962,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...HEAD
+[0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
