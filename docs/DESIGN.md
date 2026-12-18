@@ -45,6 +45,9 @@ Both modes are first-class; a workspace's mode is whether it has a `.bitmap`. Th
   Compiler/tester/linter/formatter/package/build pipelines first; preview/`bit start` fall back to legacy Bit.
 - Build: changed components + dependents, topo order, parallel, cache key = folder tree id + env id@ver + dep outputs;
   remote cache = artifacts already stored with versions on bit.cloud. Isolation (`--isolated`) via hardlink sandboxes.
+- Package scripts (proposed, [package-scripts.md](package-scripts.md)): in manifest mode, a package's `prebuild` /
+  `build` / `postbuild` scripts run as tasks inside the env's pipeline, their output recorded as a builder artifact
+  and packed into the tarball; an `app` with a `dev` script runs with `bitx run`.
 
 ## bit push (existing git repo → bit.cloud)
 1. Login if needed. 2. Detect components (workspaces/package manifests/folder conventions); confirm; pick scope.
