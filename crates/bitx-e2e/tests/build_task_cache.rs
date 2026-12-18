@@ -198,6 +198,12 @@ class ComponentsDirMap {
   get components() {
     return [...this.hashMap.values()].map(([c]) => c);
   }
+  get(component) {
+    return this.hashMap.get(component.id.toString());
+  }
+  toArray() {
+    return [...this.hashMap.values()];
+  }
 }
 
 class StandInLinter {
@@ -433,11 +439,38 @@ class FlakyCompile {
   }
 }
 
-export class LintEnv {"#;
+/** a tester logging the components each run gets, every test passing */
+class StandInTester {
+  id = 'stand-in-tester';
+  async test(context) {
+    const comps = context.patterns.toArray().map(([c]) => c);
+    fs.appendFileSync(path.join(process.cwd(), 'test-runs.log'), comps.map((c) => c.id.toStringWithoutVersion()).sort().join(',') + '\n');
+    return { components: comps.map((c) => ({ componentId: c.id, results: { testFiles: [{ file: 'index.spec.js', tests: [{ ancestor: [], name: 'runs', status: 'passed' }], pass: 1, failed: 0, pending: 0 }], success: true }, errors: [] })) };
+  }
+}
+
+/** @teambit/tester's TesterTask: the env's tester on the components' spec files, after the compile */
+class StandInTest {
+  aspectId = 'teambit.defender/tester';
+  name = 'StandInTest';
+  description = 'tests with the stand-in tester';
+  dependencies = ['teambit.compilation/compiler'];
+  async execute(context) {
+    const capsules = [...context.capsuleNetwork.originalSeedersCapsules];
+    const patterns = new ComponentsDirMap(new Map(capsules.map((c) => [c.component.id.toString(), [c.component, { componentDir: c.path, paths: [{ path: path.join(c.path, 'index.js'), relative: 'index.js' }] }]])));
+    const results = await context.env.getTester().test(Object.assign(context, { patterns, components: capsules.map((c) => c.component) }));
+    return { componentsResults: results.components.map((r) => ({ component: capsules.find((c) => c.component.id.toString() === r.componentId.toString()).component, metadata: { tests: r.results } })) };
+  }
+}
+
+export class LintEnv {
+  tester() {
+    return () => new StandInTester();
+  }"#;
     let env = LINT_ENV
         .replace("export class LintEnv {", compile)
         .replace("  name = 'StandInLint';\n", "  name = 'StandInLint';\n  dependencies = ['teambit.compilation/compiler'];\n")
-        .replace("[new StandInLint()]", "[new FlakyCompile(), new StandInLint()]");
+        .replace("[new StandInLint()]", "[new FlakyCompile(), new StandInLint(), new StandInTest()]");
     h.write("lint-env/lint-env.bit-env.ts", &env);
     h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';\n");
     h.bit("add lint-env");
@@ -452,17 +485,182 @@ export class LintEnv {"#;
     h.bit(&format!("env set comp2 {R}/lint-env"));
     h.bit("install");
     let all = [("BITX_BUILD_OUTPUT", "all")];
+    let test_runs = || fs::read_to_string(h.path("test-runs.log")).unwrap_or_default().lines().count();
     let first = h.run_with("build -u --dir build", &all);
-    assert!(first.ok && lint_runs(&h).len() == 1, "{}", first.out);
+    assert!(first.ok && lint_runs(&h).len() == 1 && test_runs() == 1, "{}", first.out);
+    let second = h.run_with("build -u --dir build", &all);
+    assert!(second.ok && reused(&second.out, "StandInTest").is_some_and(|l| l.contains("2 of 2")) && test_runs() == 1, "the tests ran again: {}", second.out);
     h.write("FAIL_COMPILE", "");
     let failed = h.run_with("build -u --dir build", &all);
     assert!(!failed.ok, "{}", failed.out);
-    assert!(reused(&failed.out, "StandInLint").is_none(), "the skipped linter was served from the cache: {}", failed.out);
-    assert!(failed.out.lines().any(|l| l.contains("[Linter: StandInLint]") && l.contains("not run: a task it depends on failed")), "the linter wasn't skipped: {}", failed.out);
-    assert_eq!(lint_runs(&h).len(), 1);
+    for (task, kind) in [("StandInLint", "Linter"), ("StandInTest", "Tester")] {
+        assert!(reused(&failed.out, task).is_none(), "the skipped {task} was served from the cache: {}", failed.out);
+        assert!(failed.out.lines().any(|l| l.contains(&format!("[{kind}: {task}]")) && l.contains("not run: a task it depends on failed")), "{task} wasn't skipped: {}", failed.out);
+    }
+    assert_eq!((lint_runs(&h).len(), test_runs()), (1, 1));
     h.remove("FAIL_COMPILE");
     let fixed = h.run_with("build -u --dir build", &all);
-    assert!(fixed.ok && reused(&fixed.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", fixed.out);
+    assert!(fixed.ok && reused(&fixed.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")) && reused(&fixed.out, "StandInTest").is_some_and(|l| l.contains("2 of 2")), "{}", fixed.out);
+}
+
+// ---------------------------------------------------------------- the env's tester in the build
+
+/// A spec of `comp` (Jest, the node env's tester) appending the component's name to the case's test-runs.log, and
+/// failing when `fail`.
+fn jest_spec(h: &Helper, comp: &str, fail: bool) -> String {
+    let log = h.path("test-runs.log").to_string_lossy().replace('\\', "/");
+    let expect = if fail { "expect(comp()).toBe('something else')" } else { "expect(typeof comp()).toBe('string')" };
+    format!("const fs = require('fs');\nconst comp = require('./index');\ndescribe('{comp}', () => {{\n  it('runs', () => {{\n    fs.appendFileSync('{log}', '{comp}\\n');\n    {expect};\n  }});\n}});\n")
+}
+
+/// comp1 -> comp2 on the node env, each with a Jest spec.
+fn tester_ws() -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/{c}.spec.js"), &jest_spec(&h, c, false));
+    }
+    h.bit("install");
+    h
+}
+
+/// The components whose tests ran, run after run.
+fn test_runs(h: &Helper) -> Vec<String> {
+    let mut runs: Vec<String> = fs::read_to_string(h.path("test-runs.log")).unwrap_or_default().lines().map(String::from).collect();
+    runs.sort();
+    runs
+}
+
+/// A build's junit report of `comp` without its run's timestamp and durations (they differ between any two runs).
+fn junit(h: &Helper, comp: &str) -> String {
+    let xml = fs::read_to_string(h.path(&format!("build/{comp}/artifacts/__bit_junit.xml"))).unwrap_or_else(|e| panic!("no junit report for {comp}: {e}"));
+    let mut out = String::new();
+    let mut rest = xml.as_str();
+    while let Some(at) = rest.find('t') {
+        let attr = ["timestamp=\"", "time=\""].iter().find(|a| rest[at..].starts_with(**a));
+        out.push_str(&rest[..at]);
+        match attr {
+            Some(a) => {
+                let value_end = rest[at + a.len()..].find('"').map(|e| at + a.len() + e + 1).unwrap_or(rest.len());
+                out.push_str(&format!("{a}<t>\""));
+                rest = &rest[value_end..];
+            }
+            None => {
+                out.push('t');
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The tester task's lines of a build's report (`BITX_BUILD_OUTPUT=all`), without their durations.
+fn tester_rows(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| l.contains("[Tester: "))
+        .map(|l| l.rsplit_once(" · ").map(|(a, _)| a).unwrap_or(l))
+        .map(|l| l.rsplit_once(" successfully in ").map(|(a, _)| a).unwrap_or(l).trim().to_string())
+        .collect()
+}
+
+/// The env's tester (Jest) tests only the components whose tests' inputs changed - their capsule, the capsules they
+/// reach - and the rest get the results it gave them before, its junit reports written by legacy's task from them:
+/// what an uncached build reports. A change and its revert, and a version bump, reuse them too.
+#[test]
+fn a_build_tests_only_the_components_whose_inputs_changed_as_an_uncached_build_reports() {
+    let h = tester_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && test_runs(&h) == ["comp1", "comp2"], "{:?}\n{}", test_runs(&h), cold.out);
+    let cold_junit = [junit(&h, "comp1"), junit(&h, "comp2")];
+    assert!(cold_junit[0].contains(&format!("{R}/comp1")) && cold_junit[0].contains("runs"), "{}", cold_junit[0]);
+
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(reused(&warm.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "{}", warm.out);
+    assert_eq!(test_runs(&h).len(), 2, "the tests ran again: {}", warm.out);
+    assert_eq!([junit(&h, "comp1"), junit(&h, "comp2")], cold_junit, "legacy's junit reports of the reused results");
+    assert_eq!(tester_rows(&warm.out), tester_rows(&cold.out));
+
+    // comp1 changes: only its tests run (comp2 doesn't reach it); comp2 changes: both (comp1 reaches comp2)
+    let comp1 = h.read("comp1/index.js");
+    h.write("comp1/index.js", &format!("{comp1}\n// changed\n"));
+    let leaf = h.run_with("build -u --dir build", &all);
+    assert!(reused(&leaf.out, "JestTest").is_some_and(|l| l.contains("1 of 2")), "{}", leaf.out);
+    assert_eq!(test_runs(&h), ["comp1", "comp1", "comp2"]);
+    let comp2 = h.read("comp2/index.js");
+    h.write("comp2/index.js", &format!("{comp2}\n// changed\n"));
+    let dep = h.run_with("build -u --dir build", &all);
+    assert!(reused(&dep.out, "JestTest").is_none(), "{}", dep.out);
+    assert_eq!(test_runs(&h).len(), 5);
+    let cached = [junit(&h, "comp1"), junit(&h, "comp2")];
+    let uncached = h.run_with("build -u --dir build", &[all[0], ("BITX_TASK_CACHE", "0")]);
+    assert_eq!([junit(&h, "comp1"), junit(&h, "comp2")], cached);
+    assert_eq!(tester_rows(&uncached.out), tester_rows(&dep.out));
+
+    // back to the first state (another branch and back): its results are still there; then a version bump
+    h.write("comp1/index.js", &comp1);
+    h.write("comp2/index.js", &comp2);
+    let reverted = h.run_with("build -u --dir build", &all);
+    assert!(reused(&reverted.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "{}", reverted.out);
+    h.bit("tag -m bump --skip-build");
+    let bumped = h.run_with("build -u --dir build", &all);
+    assert!(reused(&bumped.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "a version bump tested again: {}", bumped.out);
+    // (5 before the uncached build, which ran both)
+    assert_eq!(test_runs(&h).len(), 7, "{:?}", test_runs(&h));
+    // the junit report names the component at its new version, as legacy's writes it
+    assert!(junit(&h, "comp1").contains(&format!("{R}/comp1@0.0.1")), "{}", junit(&h, "comp1"));
+}
+
+/// A failed test is never kept: every build runs it again and reports it as an uncached build does, while the
+/// component whose tests passed is reused.
+#[test]
+fn a_failed_test_is_never_served_from_the_cache() {
+    let h = tester_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    h.write("comp2/comp2.spec.js", &jest_spec(&h, "comp2", true));
+    let first = h.run_with("build -u --dir build", &all);
+    assert!(!first.ok, "{}", first.out);
+    let second = h.run_with("build -u --dir build", &all);
+    assert!(!second.ok, "{}", second.out);
+    assert!(reused(&second.out, "JestTest").is_some_and(|l| l.contains("1 of 2")), "{}", second.out);
+    assert_eq!(test_runs(&h), ["comp1", "comp2", "comp2"], "the failed test didn't run again");
+    let cached = [junit(&h, "comp1"), junit(&h, "comp2")];
+    let uncached = h.run_with("build -u --dir build", &[all[0], ("BITX_TASK_CACHE", "0")]);
+    assert!(!uncached.ok);
+    assert_eq!(tester_rows(&second.out), tester_rows(&uncached.out));
+    assert_eq!([junit(&h, "comp1"), junit(&h, "comp2")], cached, "the cached build's junit reports are an uncached build's");
+}
+
+/// What a component's tests depend on beyond its runtime dependencies misses it too: a component its spec alone
+/// imports (a dev dependency), and the workspace's config.
+#[test]
+fn a_components_tests_miss_on_its_dev_dependencies_and_the_workspace_config() {
+    let h = tester_ws();
+    h.write("comp3/index.js", "module.exports = () => 'comp3';\n");
+    h.bit("add comp3");
+    h.write("comp3/comp3.spec.js", &jest_spec(&h, "comp3", false));
+    let spec = jest_spec(&h, "comp1", false).replace("const comp = require('./index');", &format!("const comp = require('./index');\nrequire('@{R}/comp3');"));
+    h.write("comp1/comp1.spec.js", &spec);
+    h.bit("install");
+    let cold = h.run("build -u --dir build");
+    assert!(cold.ok && test_runs(&h) == ["comp1", "comp2", "comp3"], "{:?}\n{}", test_runs(&h), cold.out);
+    let warm = h.run("build -u --dir build");
+    assert!(reused(&warm.out, "JestTest").is_some_and(|l| l.contains("3 of 3")), "{}", warm.out);
+
+    // comp3 changes: comp1, whose spec imports it, tests again with it; comp2 doesn't
+    let comp3 = h.read("comp3/index.js");
+    h.write("comp3/index.js", &format!("{comp3}\n// changed\n"));
+    let dev = h.run("build -u --dir build");
+    assert!(reused(&dev.out, "JestTest").is_some_and(|l| l.contains("1 of 3")), "{}", dev.out);
+    assert_eq!(test_runs(&h), ["comp1", "comp1", "comp2", "comp3", "comp3"]);
+
+    // the workspace's config is every component's input
+    let config = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &format!("{config}\n// changed\n"));
+    let ws = h.run("build -u --dir build");
+    assert!(ws.ok && reused(&ws.out, "JestTest").is_none(), "{}", ws.out);
+    assert_eq!(test_runs(&h).len(), 8);
 }
 
 // ---------------------------------------------------------------- bitx lint
