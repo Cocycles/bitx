@@ -48,6 +48,9 @@ pub struct PipelineOptions {
     pub tasks: Vec<String>,
     /// the tester's and linter's failures don't stop the snap/tag pipeline (`--loose`)
     pub loose: bool,
+    /// components (bare ids) the tester task leaves out: their package's own test script runs instead, as `bitx test`
+    /// runs it
+    pub script_tested: Vec<String>,
 }
 
 /// A component's capsule: its dir, and its package's name (what the other capsules require it by).
@@ -1470,6 +1473,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "skipTasks": opts.skip_tasks,
         "tasks": opts.tasks,
         "loose": opts.loose,
+        "scriptTested": opts.script_tested,
         // the slow tasks' results kept between builds (crate::task_cache), asked for with `cache` messages
         "taskCache": crate::task_cache::enabled(),
     });
@@ -1897,7 +1901,8 @@ fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
                 start: t["startTime"].as_u64().unwrap_or(0),
                 end: t["endTime"].as_u64().unwrap_or(0),
                 components,
-                skipped: pending.then(|| "a task it depends on failed".to_string()),
+                // (a task bitx didn't run, saying why: an env's tester whose components' own test scripts run instead)
+                skipped: t["notRun"].as_str().map(String::from).or_else(|| pending.then(|| "a task it depends on failed".to_string())),
                 native: t["native"] == true,
             }
         })

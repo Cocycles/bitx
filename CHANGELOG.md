@@ -12,6 +12,51 @@ version this file doesn't describe, and the section becomes the GitHub release's
   closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
   at once with "couldn't resolve <package>: … Peer disconnected".
 
+## [0.1.0-beta.3] - 2026-12-18
+
+Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
+install links ESLint and Prettier plugins at the workspace root, and `ci merge` keeps the `.bitmap` config of
+components created on a lane. Bit's runtime loads one copy of each `@teambit` package version.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Fixed
+
+- `bitx ci verify` runs the build pipeline with its tester task in it, as Bit's `ci verify` does. Before, it built
+  with the tester left out and ran the tests in a step after the build, so a failed task (an env's compile) no longer
+  skipped the tasks after it: they ran and were counted, and one that then threw (a linter missing its plugin) stopped
+  the pipeline with no summary and no tests. The tests' results are reported even when a task after them (the
+  preview) fails, and a build failing on its tests only (a tester's, or a package's own test script) says which tests
+  failed. The tests the build pipeline doesn't run still run after the build, the build failed or not: Python, Java
+  and Rust components, and a package built by its own build script without a test script (its env's tests). A
+  package's own test script wins over its env's tester, as in `bitx test`: the tester task leaves its component out,
+  and its tests run once, by the script.
+- Bit's runtime has one copy of each `@teambit` package version. Bit's release lockfile gives 42 core aspects several
+  directories at the same version, named by their peers (`@teambit+generator@1.0.1259_…react@19.3.0` and
+  `…_868f132a…`), and Bit's own packages linked a mix of them, so one process loaded several `Aspect` objects for one
+  id. An app that builds its own Harmony from an aspect list (bit.cloud's `community-cloud`) then got `null` for a
+  dependency whose runtime Bit had attached to the other copy: `bitx run` failed with `Cannot read properties of null
+  (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
+  root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
+  packages outside `@teambit` are left alone.
+- `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
+  dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
+  `@prettier/plugin-*`, `*prettier-plugin-*`; every package with pnpm's `shamefullyHoist`, read where Bit reads it:
+  `pnpm-workspace.yaml` or `PNPM_CONFIG_SHAMEFULLY_HOIST`, not `.npmrc`). An env's ESLint config that uses a plugin
+  without declaring it no longer fails to load it ("Failed to load plugin"). Packages the root links itself keep their
+  versions; for a plugin in several versions, the version is the one pnpm's hoisting walk reaches first. bit.lock
+  doesn't change; the first install after upgrading lays out node_modules again.
+- `bitx ci merge` keeps the `.bitmap` config of components created on a lane. When the workspace was on a lane, the
+  merge turns the lane's components into new components on main, and it rebuilt their `.bitmap` entries without
+  their config: an env or dependency set after the lane's last snap (`bitx env set`, `bitx deps set`) was lost, and
+  the component was tagged on main with the lane snap's config instead, its env falling back to
+  `teambit.harmony/node`, with no error.
+
 ## [0.1.0-beta.2] - 2026-12-17
 
 Fixes found on large customer workspaces since beta.1: components' own pinned versions of component dependencies,
@@ -1923,7 +1968,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...HEAD
+[0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
