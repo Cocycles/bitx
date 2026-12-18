@@ -1146,7 +1146,7 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
     ws_config?.as_object()?.keys().find(|k| k.split('@').next() == Some(env) && k.contains('@')).cloned()
 }
 
-fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
+fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>, new: bool) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
     if d.source == JAVA_ROOT {
@@ -1155,14 +1155,18 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec
         return out;
     }
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
-    // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
-    // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
-    // modified and stop their exports)
-    let core = crate::core_envs::all()
-        .into_iter()
-        .find(|e| e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo)
-        .map(|e| crate::core_envs::env_id(e.toolchain()));
-    let env = core.or_else(|| pj["bit"]["env"].as_str().map(String::from)).or_else(|| {
+    let core_t = crate::core_envs::all().into_iter().map(|e| e.toolchain()).find(|t| t.name() == d.source);
+    // a crate, a Python project, a Java module never versioned: its core env, built into bitx, at this bitx's version
+    // (core_envs::implied_env_config). A versioned one is configured as before: a Python project or a Java module its
+    // core env, a crate what it recorded before bitx had core envs - its version's env stays as it was
+    let implied_core = if new { core_t.map(|_| crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
+    let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo).map(crate::core_envs::env_id);
+    let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
+    out.extend(implied_core.unwrap_or_default());
+    let env = env.or_else(|| {
+        if out.iter().any(|(k, _)| k == ENVS_ASPECT) {
+            return None;
+        }
         let kind = default_env_kind(root, d)?;
         ws_config?[ENVS_ASPECT]["defaultEnvs"][kind].as_str().map(String::from)
     });
@@ -1556,7 +1560,8 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     // what the package's own manifest implies (its package name, its env), as component config
     for d in &discovered {
         let Some(e) = entries.get_mut(&d.path) else { continue };
-        let implied = implied_config(root, d, ws_config);
+        let new = e.value["version"].as_str().is_none_or(|v| v.is_empty()) && e.value["scope"].as_str().is_none_or(|v| v.is_empty());
+        let implied = implied_config(root, d, ws_config, new);
         if implied.is_empty() {
             continue;
         }
@@ -1616,7 +1621,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         let implied: Vec<(String, Value)> = discovered
             .iter()
             .find(|d| d.path == e.root_dir())
-            .map(|d| implied_config(root, d, ws_config))
+            .map(|d| implied_config(root, d, ws_config, e.version().is_empty() && e.scope().is_empty()))
             .unwrap_or_default()
             .into_iter()
             .map(|(k, mut v)| {

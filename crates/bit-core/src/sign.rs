@@ -281,6 +281,12 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
     let (core_versions, js_versions): (Vec<_>, Vec<_>) =
         versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+    // a version recorded with a core env newer than this bitx's: built with this one's, and said
+    for (id, _, hash) in &core_versions {
+        if let Some(why) = Version::load(repo, hash)?.and_then(|v| crate::snap::env_of(&v.value)).and_then(|e| crate::core_envs::newer_than_this_bitx(&e)) {
+            crate::ui::console::get().line(&format!(" ⚠ {id}: {why}"));
+        }
+    }
     // the components' whole pipelines: a task bitx doesn't run fails the sign before anything is built (a build that
     // skipped one is never recorded as one)
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;

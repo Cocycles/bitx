@@ -1,0 +1,8 @@
+[package]
+name = "bitx-env"
+description = "The contract of bitx's envs: what an env tells bitx about the components it builds"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -8,6 +8,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
+  version recorded no env).
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
@@ -53,6 +55,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
+  (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
+  tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
+  (`cocycles.envs/python@1.0.0`) and keeps it: a versioned component keeps the env it recorded, so a bitx upgrade
+  never changes how a version builds nor marks it modified (crates tagged before stay on their Node env). Its dev
+  files are its env's (`tests/test_*.py`, `src/test/**`), not JavaScript's, and the env is never a package to install.
+- `export` of components on a core env checks that the env is on its scope at the recorded version or later (through
+  any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
+  of a version recorded with a newer core env than the bitx running it says so.
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
   workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
   settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them

@@ -1137,7 +1137,7 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
 }
 
 /// Surefire's and Gradle's test classes
-pub const TEST_PATTERNS: &[&str] = &["src/test/**/Test*.java", "src/test/**/*Test.java", "src/test/**/*Tests.java", "src/test/**/*TestCase.java", "src/test/**/*Test.kt", "src/test/**/*Tests.kt"];
+pub const TEST_PATTERNS: &[&str] = bitx_env_java::TEST_PATTERNS;
 
 /// Run the modules' tests (Maven: with the modules they depend on built first). `Ok(true)` when they passed.
 pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {

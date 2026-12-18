@@ -113,7 +113,28 @@ impl Workspace {
             let default_scope = self.default_scope()?.unwrap_or_else(|| "my-scope".into());
             manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?
         } else {
-            BitMap::load(&self.root.join(BITMAP))?
+            let mut bitmap = BitMap::load(&self.root.join(BITMAP))?;
+            // a crate's, a Python project's, a Java module's component never versioned, configuring no env: its core
+            // env (as manifest discovery implies it; left out again when written: bitmap_files)
+            for e in bitmap.entries.iter_mut() {
+                let new = e.version().is_empty() && e.scope().is_empty();
+                if !new || e.config().is_some_and(|c| c.contains_key(crate::fs_version::ENVS_ASPECT)) {
+                    continue;
+                }
+                let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);
+                if implied.is_empty() {
+                    continue;
+                }
+                let Some(v) = e.value.as_object_mut() else { continue };
+                let Some(c) = v.entry("config").or_insert_with(|| serde_json::json!({})).as_object_mut() else { continue };
+                for (k, mut val) in implied {
+                    if let Some(m) = val.as_object_mut() {
+                        m.shift_remove("__env");
+                    }
+                    c.entry(k).or_insert(val);
+                }
+            }
+            bitmap
         };
         // package names the components configure (their own config, else the workspace variants), for
         // everything that names their packages
@@ -143,6 +164,29 @@ impl Workspace {
     pub fn bitmap_files(&self, bitmap: &BitMap) -> Result<Vec<(PathBuf, String)>> {
         if self.is_manifest_mode() {
             return manifest::persist(&self.root, &self.scope_path, bitmap, self.config()?.as_ref());
+        }
+        // the core envs bitmap() implied: not written (what a component configures itself is)
+        let mut bitmap = bitmap.clone();
+        for e in bitmap.entries.iter_mut() {
+            let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);
+            let Some(v) = e.value.as_object_mut() else { continue };
+            let Some(c) = v.get_mut("config").and_then(|c| c.as_object_mut()) else { continue };
+            let is_implied = implied.iter().all(|(k, val)| {
+                let mut val = val.clone();
+                if let Some(m) = val.as_object_mut() {
+                    m.shift_remove("__env");
+                }
+                c.get(k) == Some(&val)
+            });
+            if implied.is_empty() || !is_implied {
+                continue;
+            }
+            for (k, _) in &implied {
+                c.shift_remove(k);
+            }
+            if c.is_empty() {
+                v.shift_remove("config");
+            }
         }
         Ok(vec![(self.root.join(BITMAP), bitmap.to_string()?)])
     }

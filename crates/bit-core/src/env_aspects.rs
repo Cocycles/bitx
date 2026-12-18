@@ -37,6 +37,9 @@ pub fn for_new_component(
     if let Some(readme) = readme_defaults(bare, main_file) {
         return readme;
     }
+    if let Some(d) = crate::core_envs::descriptor_of(bare) {
+        return core_env_data(d);
+    }
     let (same, other) = from_sibling(repo, components, own, env, bare);
     // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the
     // same version may be another build's: the env's answer for its current build comes first, as legacy loads the env
@@ -381,6 +384,19 @@ fn env_unreachable(env: &str) -> Vec<(&'static str, Value)> {
     patterns.insert(COMPOSITIONS_ASPECT.into(), json!(COMPOSITION_PATTERNS));
     patterns.insert(DOCS_ASPECT.into(), json!(DOCS_PATTERNS));
     vec![(DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
+}
+
+/// What a component on one of bitx's core envs records about its env, from the env's descriptor: its test files as
+/// the tester's dev patterns, its fixtures and config as the env's own, its docs page; no compositions (they're
+/// JavaScript previews).
+pub fn core_env_data(d: &bitx_env::Descriptor) -> Vec<(&'static str, Value)> {
+    let mut patterns = Map::new();
+    patterns.insert("config".into(), json!([]));
+    patterns.insert("teambit.defender/tester".into(), json!(d.test_patterns));
+    patterns.insert(COMPOSITIONS_ASPECT.into(), json!([]));
+    patterns.insert(DOCS_ASPECT.into(), json!(d.docs));
+    patterns.insert(d.id.into(), json!(d.dev_patterns));
+    vec![(ENVS_ASPECT, json!({ "id": d.id })), (DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })), (COMPOSITIONS_ASPECT, json!({})), (DOCS_ASPECT, json!({}))]
 }
 
 /// The tester's default spec patterns (tester.main.runtime defaultConfig).

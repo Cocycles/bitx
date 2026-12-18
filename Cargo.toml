@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/bit-core", "crates/bit-cli", "crates/bit-pnpm",
-    "crates/bitx-e2e"]
+    "crates/bitx-e2e", "crates/envs/env", "crates/envs/python", "crates/envs/java", "crates/envs/rust"]
 
 # bitx: how this repository runs its tests (bitx test, ci verify, ci run): its e2e crate drives a built binary, run by scripts/e2e.sh
 [workspace.metadata.bit]

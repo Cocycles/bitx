@@ -9,6 +9,18 @@
     "crates/bit-core": {
       "id": "teambit.bitx/bit-core",
       "version": ""
+    },
+    "crates/envs/java": {
+      "id": "cocycles.envs/java",
+      "version": ""
+    },
+    "crates/envs/python": {
+      "id": "cocycles.envs/python",
+      "version": ""
+    },
+    "crates/envs/rust": {
+      "id": "cocycles.envs/rust",
+      "version": ""
     }
   }
 }

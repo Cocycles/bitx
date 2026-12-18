@@ -305,7 +305,8 @@ pub fn build(
 /// Every component aspect the Version records is a dev dependency of the component, not only its env (legacy's
 /// ComponentDependencyFactory.fromLegacyComponent: transformLegacyComponentExtensionToSerializedDependency for each
 /// extension with an extensionId, in the extensions' order, after the runtime, dev and peer components). The env's
-/// entry ([`env_dependency`]) keeps its place among them; the others are added around it.
+/// entry ([`env_dependency`]) keeps its place among them; the others are added around it. Not bitx's core envs
+/// (`cocycles.envs/python@1.0.0`): built into bitx, never a package to install.
 fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
     let aspects: Vec<(ComponentId, String)> = exts
         .iter()
@@ -314,6 +315,7 @@ fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
             let id = ComponentId::new(x["scope"].as_str()?, x["name"].as_str()?);
             Some((id, x["version"].as_str().unwrap_or_default().to_string()))
         })
+        .filter(|(id, _)| !crate::env_policy::is_bitx_env(&id.to_string()))
         .collect();
     if aspects.is_empty() {
         return;

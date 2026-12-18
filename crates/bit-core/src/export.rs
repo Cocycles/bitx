@@ -309,26 +309,65 @@ pub struct ExportOptions {
     pub busy_wait: Option<std::time::Duration>,
 }
 
-/// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
-/// scope isn't on Bit Cloud, and an exported version records its env for good. `BITX_EXPORT_BITX_ENVS=1` lifts it for
-/// the check export to a test scope.
-fn bitx_env_guard(repo: &Repository, plans: &[Plan]) -> Result<()> {
+/// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python@1.0.0`) are exported only once the env is
+/// on its scope - at that version or later - or goes in this very export: an exported version records its env for
+/// good, and whoever imports it fetches the env from there. The scope is looked up as any other (a configured remote
+/// first, a local one in tests). `BITX_EXPORT_BITX_ENVS=1` skips the check.
+fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Remote) -> Result<()> {
     if std::env::var("BITX_EXPORT_BITX_ENVS").is_ok_and(|v| v == "1") {
         return Ok(());
     }
-    let mut held: Vec<String> = Vec::new();
+    // the envs these versions record: (component, env id, its version - none for a version recorded before core envs
+    // had versions)
+    let mut needed: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for p in plans {
-        let env = p.versions.iter().find_map(|h| crate::models::Version::load(repo, h).ok().flatten().and_then(|v| v.env()).filter(|e| crate::env_policy::is_bitx_env(e)));
+        let env = p.versions.iter().find_map(|h| crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)));
         if let Some(env) = env {
-            held.push(format!("{} ({})", p.id, env.split('@').next().unwrap_or(&env)));
+            let (id, ver) = match env.split_once('@') {
+                Some((i, v)) => (i.to_string(), Some(v.to_string())),
+                None => (env.clone(), None),
+            };
+            needed.push((p.id.clone(), id, ver));
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    // the env components this export carries, with their tags
+    let exported: Vec<(String, Vec<String>)> = plans.iter().map(|p| (p.id.to_string(), p.versions.iter().filter_map(|h| p.model.tag_of(h)).collect())).collect();
+    let at_least = |have: &str, want: &str| match (crate::semver::Semver::parse(have), crate::semver::Semver::parse(want)) {
+        (Some(h), Some(w)) => h >= w,
+        _ => have == want,
+    };
+    // each env scope listed once
+    let mut listed: std::collections::HashMap<String, Result<Vec<(ComponentId, bool, String)>, String>> = std::collections::HashMap::new();
+    let mut held: Vec<String> = Vec::new();
+    let mut why: Option<String> = None;
+    for (comp, env, ver) in &needed {
+        let in_export = exported.iter().any(|(id, tags)| id == env && ver.as_ref().is_none_or(|v| tags.iter().any(|t| t == v)));
+        if in_export {
+            continue;
+        }
+        let (scope, name) = env.split_once('/').unwrap_or((env.as_str(), ""));
+        let list = listed.entry(scope.to_string()).or_insert_with(|| remote.list_with_versions(scope, None).map_err(|e| format!("{e:#}")));
+        let on_scope = match list {
+            Ok(l) => l.iter().any(|(id, _, latest)| id.name == name && ver.as_ref().is_none_or(|v| at_least(latest, v))),
+            Err(e) => {
+                why.get_or_insert_with(|| format!("{scope}: {e}"));
+                false
+            }
+        };
+        if !on_scope {
+            held.push(format!("{comp} ({env}{})", ver.as_ref().map(|v| format!("@{v}")).unwrap_or_default()));
         }
     }
     if held.is_empty() {
         return Ok(());
     }
     bail!(
-        "these components can't be exported yet - their env is built into bitx and not on bit.cloud yet:\n  {}\n  their versions stay in this workspace; everything else exports as usual once they're left out ({BIT} export <other components>)",
-        held.join("\n  ")
+        "these components can't be exported yet - their env isn't on its scope:\n  {}\n  {}their versions stay in this workspace; everything else exports as usual once they're left out ({BIT} export <other components>)",
+        held.join("\n  "),
+        why.map(|w| format!("({w})\n  ")).unwrap_or_default()
     )
 }
 
@@ -517,7 +556,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     }
     let mut report = ExportReport { lane: lane_id.clone(), ..Default::default() };
     // (a new lane goes anyway, with nothing staged: the remote gets the lane object - legacy exports it)
-    bitx_env_guard(&repo, &plans)?;
+    bitx_env_guard(&repo, &plans, remote)?;
     if plans.is_empty() && !lane.as_ref().is_some_and(|l| l.is_new) {
         report.nothing_to_export = true;
         return Ok(report);

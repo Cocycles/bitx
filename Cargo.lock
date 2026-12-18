@@ -423,6 +423,10 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bit-pnpm",
+ "bitx-env",
+ "bitx-env-java",
+ "bitx-env-python",
+ "bitx-env-rust",
  "diffy",
  "flate2",
  "globset",
@@ -537,6 +541,31 @@ dependencies = [
  "sha1_smol",
  "ureq",
  "yaml-rust2",
+]
+
+[[package]]
+name = "bitx-env"
+version = "0.1.0"
+
+[[package]]
+name = "bitx-env-java"
+version = "1.0.0"
+dependencies = [
+ "bitx-env",
+]
+
+[[package]]
+name = "bitx-env-python"
+version = "1.0.0"
+dependencies = [
+ "bitx-env",
+]
+
+[[package]]
+name = "bitx-env-rust"
+version = "1.0.0"
+dependencies = [
+ "bitx-env",
 ]
 
 [[package]]
