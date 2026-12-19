@@ -350,6 +350,11 @@ pub fn reset_lane_components_to_new(ws: &Workspace) -> Result<Vec<ComponentId>> 
         fresh.insert("defaultScope".into(), json!(id.scope));
         fresh.insert("mainFile".into(), json!(e.main_file()));
         fresh.insert("rootDir".into(), json!(e.root_dir()));
+        // the workspace config (`env set`, `deps set`) set after the lane snap lives only here; dropping it would
+        // tag the component on main with the lane snap's config instead
+        if let Some(config) = e.value.get("config").cloned() {
+            fresh.insert("config".into(), config);
+        }
         e.value = serde_json::Value::Object(fresh);
         if let Some(m) = ModelComponent::load(&repo, &id)? {
             txn.remove_object(m.hash.clone());

@@ -179,10 +179,11 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
                     }
                 }
                 // a detached snap reset (snap --detach-head): the head never moved, the detached head goes
-                let detached = comp["detachedHeads"]["current"].as_str().is_some_and(|d| removed.contains(d));
-                if detached {
-                    comp.as_object_mut().map(|o| o.shift_remove("detachedHeads"));
-                }
+                // (legacy removeLocalHeads: the reset versions leave the detached heads)
+                let mut heads = crate::models::DetachedHeads::of(&comp);
+                let detached = heads.current.as_ref().is_some_and(|d| removed.contains(d));
+                heads.remove_local_heads(&removed);
+                heads.write_to(&mut comp);
                 match &new_head {
                     _ if detached && comp["head"].as_str().is_some_and(|h| !removed.contains(h)) => {}
                     Some(h) => comp["head"] = h.clone().into(),

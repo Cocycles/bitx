@@ -6,6 +6,53 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `bitx build` (and `ci verify`, `ci merge --build`) runs the env's tests only for the components whose inputs
+  changed: their files and the files of the build's components they reach. The others get the results their tests
+  gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
+  reused, and `--no-cache` runs every test.
+
+### Fixed
+
+- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
+  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
+  results are reused after a version bump, and a new bitx version never reuses an older one's results.
+  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
+  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
+  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
+  implicit `any`), and reports the TS1259 default-import errors Bit does.
+
+## [0.1.0-beta.3] - 2026-12-18
+
+Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
+install links ESLint and Prettier plugins at the workspace root, and `ci merge` keeps the `.bitmap` config of
+components created on a lane. Bit's runtime loads one copy of each `@teambit` package version.
+
+### Known issues
+
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
 ### Fixed
 
 - The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
@@ -31,6 +78,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (reading 'registerOnComponentCreate')`. Every link to another copy of a version now goes to the copy the runtime's
   root links, once per runtime, before Bit loads (`run`, `start`, build, lint, test, `env get`). Other versions and
   packages outside `@teambit` are left alone.
+- `bitx install` links ESLint and Prettier plugins at the workspace root's `node_modules`, wherever they are in the
+  dependency graph, as Bit's own install does (pnpm's `publicHoistPattern`: `@eslint/plugin-*`, `*eslint-plugin*`,
+  `@prettier/plugin-*`, `*prettier-plugin-*`; every package with pnpm's `shamefullyHoist`, read where Bit reads it:
+  `pnpm-workspace.yaml` or `PNPM_CONFIG_SHAMEFULLY_HOIST`, not `.npmrc`). An env's ESLint config that uses a plugin
+  without declaring it no longer fails to load it ("Failed to load plugin"). Packages the root links itself keep their
+  versions; for a plugin in several versions, the version is the one pnpm's hoisting walk reaches first. bit.lock
+  doesn't change; the first install after upgrading lays out node_modules again.
+- `bitx ci merge` keeps the `.bitmap` config of components created on a lane. When the workspace was on a lane, the
+  merge turns the lane's components into new components on main, and it rebuilt their `.bitmap` entries without
+  their config: an env or dependency set after the lane's last snap (`bitx env set`, `bitx deps set`) was lost, and
+  the component was tagged on main with the lane snap's config instead, its env falling back to
+  `teambit.harmony/node`, with no error.
 
 ### Added
 
@@ -1987,7 +2046,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...HEAD
+[0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...v0.1.0-beta.1
 [0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0

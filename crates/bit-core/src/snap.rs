@@ -2337,17 +2337,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         for sn in snapped.iter().filter(|sn| !sn.previous.is_empty()) {
             let model = ModelComponent::load(&repo, &sn.id)?.unwrap();
             let mut mv = model.value.clone();
-            // --detach-head: the head stays; the new version is the current detached head
-            if (tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get())) && !sn.auto {
-                let history = mv["detachedHeads"]["history"].as_array().cloned().unwrap_or_default();
-                let mut history = history;
-                if let Some(cur) = mv["detachedHeads"]["current"].as_str() {
-                    history.push(cur.into());
-                }
-                mv["detachedHeads"] = json!({ "current": sn.hash, "history": history });
+            // --detach-head, on a version that isn't the head: the head stays; the new version is the current detached
+            // head - an auto-snapped dependent's too. On the head, the head moves, and a regular version ends the
+            // current detached head (legacy ModelComponent.addVersion: setHead + clearCurrent)
+            let mut detached = crate::models::DetachedHeads::of(&mv);
+            let detach = tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get());
+            if detach && model.head().is_some_and(|h| h != sn.previous) {
+                detached.set_head(&sn.hash);
             } else {
                 mv["head"] = sn.hash.clone().into();
+                detached.current = None;
             }
+            detached.write_to(&mut mv);
             if let Some(t) = &sn.tag {
                 let versions = mv.as_object_mut().unwrap().entry("versions").or_insert_with(|| json!({}));
                 versions[t] = sn.hash.clone().into();
@@ -3465,7 +3466,7 @@ pub(crate) fn new_component_base(repo: &Repository, ctx: &crate::fs_version::Wor
 
 /// ModelComponent.toObject key order (state before head); unknown keys keep their place after.
 pub(crate) fn component_order(v: Value) -> Value {
-    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "state", "head"];
+    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "detachedHeads", "state", "head"];
     let Value::Object(mut m) = v else { return v };
     let mut out = Map::new();
     for k in ORDER {
