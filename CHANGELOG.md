@@ -8,6 +8,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A local build's report names a crate's, a Python project's or a Java module's env (`cocycles.envs/java@1.0.0`)
+  instead of "(no env)".
 - A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
   records its dependency graph: the snap generates the lock cargo would (offline first). Before, its version had
   none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph

@@ -1528,7 +1528,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             aspect: lang.to_string(),
             name: name.to_string(),
             description: format!("{} {name}", env.toolchain().language()),
-            env: None,
+            env: Some(crate::core_envs::descriptor(env.toolchain()).id_at_version()),
             start,
             end: now(),
             components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
