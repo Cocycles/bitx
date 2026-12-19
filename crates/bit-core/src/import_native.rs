@@ -106,6 +106,12 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
                 continue;
             }
         }
+        // a crate whose version records no graph (snapped by an older bitx, or without a Cargo.lock): its own
+        // Cargo.toml, as it is
+        if crate::toolchain::Toolchain::of_dir(&dir) == Some(crate::toolchain::Toolchain::Cargo) {
+            cargo_members.push(r.root_dir.clone());
+            continue;
+        }
         if crate::python::is_project(&dir) {
             python_members.push(r.root_dir.clone());
         }

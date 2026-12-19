@@ -8,6 +8,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
+  records its dependency graph: the snap generates the lock cargo would (offline first). Before, its version had
+  none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
+  joins the importing workspace's Cargo build too.
 - A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
   version recorded no env).
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from

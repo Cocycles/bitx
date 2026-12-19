@@ -120,6 +120,12 @@ fn core_env_apps_through_local_scopes() {
         assert_eq!(c["env"], format!("cocycles.envs/{lang}"), "{list}");
         assert_eq!(recorded_env(&b, &format!("my-scope/{app}")), format!("cocycles.envs/{lang}@{}", env_version(lang)));
     }
+    // the crate - snapped in a workspace with no Cargo.lock: one generated, its graph recorded - joins the importing
+    // workspace's Cargo build
+    if apps.iter().any(|(a, _)| *a == "ledger-cli") {
+        assert!(h.path("Cargo.lock").is_file(), "the snap generated the lock");
+        assert!(b.read("Cargo.toml").contains("my-scope/ledger-cli"), "{}", b.read("Cargo.toml"));
+    }
     let status = b.bit("status");
     assert!(!status.contains("modified") && !status.contains('●') && !status.contains("issue"), "{status}");
     for (app, _) in &apps {

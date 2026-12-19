@@ -627,12 +627,29 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A Cargo workspace with no `Cargo.lock` yet (a new one, or a library repository that commits none - Tokio): the
+/// lock cargo resolves, written where any cargo build writes it, so a snap records each crate's graph. Offline first
+/// (what's in cargo's cache), else resolved from the registry; nothing when cargo can't.
+fn ensure_lock(root: &Path) {
+    if root.join("Cargo.lock").exists() || !root.join("Cargo.toml").is_file() {
+        return;
+    }
+    for args in [&["generate-lockfile", "--offline"][..], &["generate-lockfile"][..]] {
+        let ok = Command::new("cargo").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if ok {
+            crate::progress::log(&format!("cargo: generated Cargo.lock ({})", args.join(" ")));
+            return;
+        }
+    }
+}
+
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
 /// purl) and `packages` (purl → `hashes` (the registry checksum), `source` (git or a registry other than crates.io),
 /// `workspace: true` for the workspace's own crates, `dependencies`: `{ id, kind?, target? }` - a workspace crate's
 /// dev and build dependencies and platform-specific ones annotated from its Cargo.toml). None without a Cargo.lock.
 pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
     use serde_json::json;
+    ensure_lock(root);
     let lock: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).ok()?).ok()?;
     let packages = lock.get("package")?.as_array()?;
     let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
