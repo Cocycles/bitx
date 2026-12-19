@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
 - `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
   had at an older version than its head got the new snap as its head, on top of the older version, so the versions
   after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
