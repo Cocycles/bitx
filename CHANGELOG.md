@@ -60,6 +60,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
+  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
+  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
+  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
+  the run stops before tagging and says which components and files.
 - The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
   scope `my-scope`, which doesn't compile as a package).
 - A Python project created or added in a repository of independent projects is found before it's committed (git's
@@ -69,7 +74,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The build's task cache counts a dependency outside the build that's compiled only for its declarations (an
   unmodified workspace component that was never exported) as an input of its dependents, as it counts a dependency
   in the build.
-
 - The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
   so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
   results are reused after a version bump, and a new bitx version never reuses an older one's results.
