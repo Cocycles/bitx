@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `bitx build` (and `ci verify`, `ci merge --build`) runs the env's tests only for the components whose inputs
+  changed: their files and the files of the build's components they reach. The others get the results their tests
+  gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
+  reused, and `--no-cache` runs every test.
+
 ### Fixed
 
 - The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
