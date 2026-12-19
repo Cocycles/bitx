@@ -40,6 +40,7 @@ mod build_pipeline;
 mod build_task_cache;
 mod build_ts_extension_imports;
 mod cat_legacy;
+mod check_types_legacy_parity;
 mod check_types_spec_files;
 mod checkout_harmony_legacy;
 mod ci;
