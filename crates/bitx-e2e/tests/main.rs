@@ -50,6 +50,7 @@ mod ci_first_run;
 mod ci_format;
 mod ci_init;
 mod ci_merge_api_bump;
+mod ci_merge_stale_bitmap;
 mod ci_queued_export;
 mod ci_run;
 mod ci_sync_branch_ownership_legacy;
