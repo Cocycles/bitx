@@ -593,7 +593,9 @@ fn external_env_version_change_after_tag_is_modified() {
     let (_h, w) = exported_env("my-scope");
     w.populate_in("my-scope", 1);
     w.bit(&format!("envs set comp1 {}@0.0.1", env_id()));
-    w.bit("tag");
+    // (the env isn't installed here - legacy's case installs it from its registry, see the notes above - so the new
+    // component has the NonLoadedEnv issue; the case is about the version change, not the env loading)
+    w.bit("tag --ignore-issues NonLoadedEnv");
     w.bit(&format!("envs set comp1 {}@0.0.2", env_id()));
     let status = w.status();
     assert!(status["modifiedComponents"].as_array().unwrap().iter().any(|c| c == "my-scope/comp1"), "{status}");

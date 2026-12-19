@@ -273,6 +273,13 @@ pub fn env_roots_configured(cfg: Option<&Value>) -> bool {
     cfg.is_some_and(|c| c["teambit.workspace/workspace"]["resolveEnvsFromRoots"] == true || c["teambit.dependencies/dependency-resolver"]["rootComponents"] == true)
 }
 
+/// Whether legacy loads an installed env from the workspace and nowhere else: only with both `resolveEnvsFromRoots` and
+/// `rootComponents` (workspace-aspects-loader). Without one of them it loads the env from its scope aspects capsule, so
+/// an env missing from node_modules still loads.
+pub fn envs_load_only_from_roots(workspace: &Value, dependency_resolver: &Value) -> bool {
+    workspace["resolveEnvsFromRoots"] == true && dependency_resolver["rootComponents"] == true
+}
+
 /// The env roots a workspace that loads envs from roots needs: root dir → (env package, the env's version, the
 /// workspace components using it). Per env version not in the workspace (workspace and core envs load from the
 /// workspace and the runtime).

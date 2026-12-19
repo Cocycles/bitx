@@ -229,6 +229,13 @@ bit.cloud's registry over a company registry. Installs ask the registry for each
   fails when its compile reports another env's component's error, as in legacy, even if that component's own
   compile reported the same error. The same holds for a dependency outside the build compiled for its declarations:
   its error is left out only on a dependent of its own env.
+- `bitx install` links every component's env at the root of node_modules, also an env another env already depends on.
+  Before, such an env was installed but not linked, so it was reported as not loaded. A bit.lock written by an earlier
+  version that has an env only as another package's dependency fails `bitx install --frozen` once: run `bitx install`
+  and commit bit.lock.
+- `bitx status`, `snap` and `tag` report a new component's env that isn't installed ("failed loading env"), not only a
+  snapped component's, and only in a workspace with both `resolveEnvsFromRoots` and `rootComponents`, as in legacy.
+  Without both, an env missing from node_modules no longer blocks a snap or a tag.
 - `bitx build`'s capsules root (and the versions' pipeline of `snap --build`, `tag --build` and `ci merge --build`)
   holds each `@types` package at the version legacy's isolator installs there - the range most of the build's
   components agree on - when the workspace root's copy isn't in it. The workspace's install keeps one version of

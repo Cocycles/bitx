@@ -109,6 +109,7 @@ mod env_jsonc_policies_legacy;
 mod env_legacy;
 mod env_own_tester;
 mod env_peer_deps_install_legacy;
+mod env_root_links;
 mod env_version_per_component;
 mod export_harmony_legacy;
 mod export_import;
