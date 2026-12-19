@@ -50,7 +50,7 @@ fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
     include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN").replace("{{release-flags}}", "")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v7) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v8) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -122,18 +122,25 @@ fn writes_the_github_workflow_for_ci_run() {
     assert_eq!(cache["with"]["path"].as_str(), Some("~/.bitx/store"));
     assert!(cache["with"]["key"].as_str().unwrap().contains("hashFiles('bit.lock')"), "{text}");
     let steps = job["steps"].as_vec().unwrap();
-    // a deleted branch's run, a pull request closed unmerged: only the lane archived - neither cache restored (~20 s
+    // a deleted branch's run, a pull request closed unmerged: only the lane archived - no cache restored (~20 s
     // of every such run)
     let caches: Vec<&Yaml> = steps.iter().filter(|s| s["uses"].as_str().is_some_and(|u| u.starts_with("actions/cache"))).collect();
-    assert_eq!(caches.len(), 2, "{text}");
-    for c in caches {
+    assert_eq!(caches.len(), 3, "{text}");
+    for c in &caches {
         assert_eq!(c["if"].as_str(), Some("github.event_name != 'delete' && github.event.action != 'closed'"), "{text}");
     }
+    // the build's task cache: each run saves its own (a key per run and attempt), the newest restored by the prefix
+    let tasks = caches[2];
+    assert_eq!(tasks["with"]["path"].as_str(), Some("${{ runner.temp }}/bitx-tasks"), "{text}");
+    assert_eq!(tasks["with"]["key"].as_str(), Some("bitx-tasks-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}"), "{text}");
+    assert_eq!(tasks["with"]["restore-keys"].as_str(), Some("bitx-tasks-${{ runner.os }}-"), "{text}");
+    assert!(text.contains("a pull request\n        # restores its own and its base branch's; trunk can't read a pull request's"), "{text}");
     assert!(steps.iter().any(|s| s["run"].as_str() == Some("npm i -g @cocycles/bitx")), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let run = steps.iter().find(|s| s["run"].as_str() == Some("bitx ci run --wait")).expect("the bitx ci run step");
     assert_eq!(run["env"]["BIT_CLOUD_TOKEN"].as_str(), Some("${{ secrets.BIT_CLOUD_TOKEN }}"));
     assert_eq!(run["env"]["GITHUB_TOKEN"].as_str(), Some("${{ secrets.GITHUB_TOKEN }}"));
+    assert_eq!(run["env"]["BITX_TASK_CACHE_DIR"].as_str(), Some("${{ runner.temp }}/bitx-tasks"), "{text}");
     // the manual steps
     assert!(out.contains("default branch trunk"), "{out}");
     assert!(out.contains("BIT_CLOUD_TOKEN") && out.contains("\"bitx\"") && out.contains("owner or admin of my-scope"), "{out}");
@@ -188,6 +195,11 @@ fn gitlab_writes_a_pipeline_running_ci_run() {
     // Bit's runtime cached too (linked from ~/.bitx/runtime)
     assert_eq!(strs(&job["cache"][1]["paths"]), [".bitx-runtime/"]);
     assert!(strs(&job["before_script"]).iter().any(|l| l.contains("ln -sfn \"$CI_PROJECT_DIR/.bitx-runtime\" ~/.bitx/runtime")), "{text}");
+    // the build's task cache: one per branch, saved over by each run, a new branch starting from the default branch's
+    assert_eq!(job["variables"]["BITX_TASK_CACHE_DIR"].as_str(), Some("$CI_PROJECT_DIR/.bitx-tasks"), "{text}");
+    assert_eq!(job["cache"][2]["key"].as_str(), Some("bitx-tasks-$CI_COMMIT_REF_SLUG"), "{text}");
+    assert_eq!(strs(&job["cache"][2]["fallback_keys"]), ["bitx-tasks-$CI_DEFAULT_BRANCH"], "{text}");
+    assert_eq!(strs(&job["cache"][2]["paths"]), [".bitx-tasks/"], "{text}");
     assert!(strs(&job["before_script"]).iter().any(|l| l == "npm i -g @cocycles/bitx"), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let script = strs(&job["script"]);
@@ -219,7 +231,13 @@ fn azure_writes_a_pipeline_running_ci_run() {
     assert!(steps.iter().any(|s| s["script"].as_str().is_some_and(|x| x.starts_with("npm i -g @cocycles/bitx\n"))), "{text}");
     let runtime = steps.iter().filter(|s| s["task"].as_str() == Some("Cache@2")).nth(1).expect("the runtime's cache");
     assert!(runtime["inputs"]["key"].as_str().unwrap().contains("$(BITX_VERSION)") && runtime["inputs"]["path"].as_str() == Some("$(Pipeline.Workspace)/.bitx-runtime"), "{text}");
+    // the build's task cache: each run saves its own (a key per build and attempt), the newest restored by the prefix
+    let tasks = steps.iter().filter(|s| s["task"].as_str() == Some("Cache@2")).nth(2).expect("the task cache's cache");
+    assert_eq!(tasks["inputs"]["key"].as_str(), Some("bitx-tasks | \"$(Agent.OS)\" | \"$(Build.BuildId).$(System.JobAttempt)\""), "{text}");
+    assert_eq!(tasks["inputs"]["restoreKeys"].as_str().map(str::trim), Some("bitx-tasks | \"$(Agent.OS)\""), "{text}");
+    assert_eq!(tasks["inputs"]["path"].as_str(), Some("$(Pipeline.Workspace)/.bitx-tasks"), "{text}");
     let run = steps.iter().find(|s| s["script"].as_str().is_some_and(|x| x.contains("bitx ci run --wait"))).expect("the bitx ci run step");
+    assert_eq!(run["env"]["BITX_TASK_CACHE_DIR"].as_str(), Some("$(Pipeline.Workspace)/.bitx-tasks"), "{text}");
     assert_eq!(run["env"]["SYSTEM_ACCESSTOKEN"].as_str(), Some("$(System.AccessToken)"));
     assert_eq!(run["env"]["BIT_CLOUD_TOKEN"].as_str(), Some("$(BIT_CLOUD_TOKEN)"));
     assert_eq!(run["env"]["WORKSPACE_DIR"].as_str(), Some("."));
@@ -237,6 +255,8 @@ fn bitbucket_writes_a_pipeline_running_ci_run() {
     assert_eq!(strs(&cache["key"]["files"]), ["ws/bit.lock"]);
     assert_eq!(cache["path"].as_str(), Some("~/.bitx/store"));
     assert_eq!(y["definitions"]["caches"]["bitx-runtime"].as_str(), Some("~/.bitx/runtime"));
+    // no task cache: Bitbucket never saves over a cache, so it would restore the first run's results for a week
+    assert!(y["definitions"]["caches"]["bitx-tasks"].is_badvalue() && !text.contains("BITX_TASK_CACHE_DIR:") && text.contains("the build's task cache isn't cached"), "{text}");
     // the anchored step runs for every branch and every pull request
     for trigger in ["branches", "pull-requests"] {
         let step = &y["pipelines"][trigger]["**"][0]["step"];
@@ -513,21 +533,22 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v7)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v8)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     // (reported, not a failure: an older block keeps working)
     let out = h.bit("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v7") && out.contains("keeps working"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v8") && out.contains("keeps working"), "{out}");
     assert!(!out.contains("is up to date") && out.contains("the Bit CI works (an older template"), "outdated isn't up to date: {out}");
-    // the v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
-    for v in ["v5", "v4", "v3", "v2"] {
-        h.write(".gitlab-ci.yml", &current.replace("(managed, template v7)", &format!("(managed, template {v})")));
+    // the v7 (no task cache), v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still
+    // working, not hand-edited
+    for v in ["v7", "v5", "v4", "v3", "v2"] {
+        h.write(".gitlab-ci.yml", &current.replace("(managed, template v8)", &format!("(managed, template {v})")));
         let out = h.bit("ci init --check");
-        assert!(out.contains(&format!("block is template {v}, bitx writes v7")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
+        assert!(out.contains(&format!("block is template {v}, bitx writes v8")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
     }
     h.write(".gitlab-ci.yml", &old);
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v7)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v7)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v8)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v8)"), "{out}");
     // the commit to make, under one heading
     assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert!(out.contains("1. Commit and push it"), "{out}");

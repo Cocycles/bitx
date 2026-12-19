@@ -28,6 +28,8 @@ bit:
   variables:
     GIT_DEPTH: "0"
     WORKSPACE_DIR: {{working-directory}}
+    # the build's task cache, in the directory cached below
+    BITX_TASK_CACHE_DIR: $CI_PROJECT_DIR/.bitx-tasks
   # one run per branch at a time, never cancelled mid-export
   resource_group: bit-$CI_COMMIT_REF_SLUG
   # GitLab caches paths inside the project only: ~/.bitx/store and ~/.bitx/runtime are linked to these directories
@@ -38,6 +40,13 @@ bit:
     # Bit's runtime (~1 GB, the envs' build tools' host): fetched once, then updated in place by a newer bitx
     - key: bitx-runtime
       paths: [.bitx-runtime/]
+    # the build's task cache (preview bundles, lint and test results per component): a component whose inputs didn't
+    # change isn't bundled, linted or tested again. One per branch, saved by each run over the last; a branch without
+    # one starts from {{default-branch}}'s (unless "Use separate caches for protected branches" keeps a protected
+    # branch's cache from unprotected ones). BITX_TASK_CACHE_MAX_MB caps it (default 1024)
+    - key: bitx-tasks-$CI_COMMIT_REF_SLUG
+      fallback_keys: [bitx-tasks-$CI_DEFAULT_BRANCH]
+      paths: [.bitx-tasks/]
   before_script:
     - mkdir -p .bitx-store .bitx-runtime ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime
     - npm i -g @cocycles/bitx

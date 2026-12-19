@@ -3343,7 +3343,7 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
 /// What the commit-back never stages: the local scope and the install (as legacy excludes them), Bit's preview
 /// bundle (a build's preview task writes it into the workspace), bitx's preview scratch dirs, and the CI caches the
 /// managed GitLab job keeps in the project dir.
-const NEVER_COMMITTED: &[&str] = &[".bit", "node_modules", "public/bit-preview", ".bitx-preview", ".bitx-capsules", ".bitx-store", ".bitx-runtime"];
+const NEVER_COMMITTED: &[&str] = &[".bit", "node_modules", "public/bit-preview", ".bitx-preview", ".bitx-capsules", ".bitx-store", ".bitx-runtime", ".bitx-tasks"];
 
 /// How many times the commit-back is pulled onto the default branch and pushed.
 const PUSH_TRIES: u32 = 3;

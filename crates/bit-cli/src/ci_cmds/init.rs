@@ -803,6 +803,24 @@ mod tests {
         }
     }
 
+    /// The build's task cache is kept between runs where the provider can roll it (a run saves, the next restores the
+    /// newest), at the stable path `bitx ci run` gets as BITX_TASK_CACHE_DIR; Bitbucket says why it doesn't.
+    #[test]
+    fn new_files_keep_the_task_cache_between_runs() {
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false };
+        let text = |p| compose(p, None, &ctx, false).unwrap().text;
+        let github = text(Provider::GitHub);
+        assert!(github.contains("path: ${{ runner.temp }}/bitx-tasks\n") && github.contains("BITX_TASK_CACHE_DIR: ${{ runner.temp }}/bitx-tasks\n"), "{github}");
+        assert!(github.contains("key: bitx-tasks-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}\n") && github.contains("restore-keys: bitx-tasks-${{ runner.os }}-\n"), "{github}");
+        assert!(github.contains("main can't read a pull request's"), "{github}");
+        let gitlab = text(Provider::GitLab);
+        assert!(gitlab.contains("BITX_TASK_CACHE_DIR: $CI_PROJECT_DIR/.bitx-tasks\n") && gitlab.contains("key: bitx-tasks-$CI_COMMIT_REF_SLUG\n") && gitlab.contains("fallback_keys: [bitx-tasks-$CI_DEFAULT_BRANCH]\n") && gitlab.contains("paths: [.bitx-tasks/]\n"), "{gitlab}");
+        let azure = text(Provider::Azure);
+        assert!(azure.contains("key: 'bitx-tasks | \"$(Agent.OS)\" | \"$(Build.BuildId).$(System.JobAttempt)\"'\n") && azure.contains("path: $(Pipeline.Workspace)/.bitx-tasks\n") && azure.contains("BITX_TASK_CACHE_DIR: $(Pipeline.Workspace)/.bitx-tasks\n"), "{azure}");
+        let bitbucket = text(Provider::Bitbucket);
+        assert!(!bitbucket.contains("BITX_TASK_CACHE_DIR:") && bitbucket.contains("the build's task cache isn't cached"), "{bitbucket}");
+    }
+
     /// A block bitx wrote from an older template (its hash matches its content) is upgraded; edited, it is kept as
     /// an edit (the caller asks for --force).
     #[test]
@@ -813,7 +831,7 @@ mod tests {
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v7) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v8) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

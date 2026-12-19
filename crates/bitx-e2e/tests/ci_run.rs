@@ -1836,6 +1836,7 @@ fn ci_merge_build_commits_the_release_without_build_output() {
     git(&h, &["push", "-q", "origin", "main"]);
     h.write("public/bit-preview/preview.js", "/* a preview bundle */\n");
     h.write(".bitx-runtime/marker", "");
+    h.write(".bitx-tasks/marker", "");
     let r = h.run("ci merge --build");
     assert!(r.ok, "{}", r.out);
     assert!(r.out.contains("[Tester: JestTest]"), "the build ran: {}", r.out);

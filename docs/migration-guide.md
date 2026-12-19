@@ -129,7 +129,8 @@ The pipeline needs the bit.cloud token as a secret: `BIT_CLOUD_TOKEN` for a new 
 `BIT_CONFIG_USER_TOKEN` secret keeps working, and `--migrate` keeps its name. If you edit your pipeline by hand
 instead, the minimal change is to install bitx, then replace `bit ci pr` / `bit ci merge` with `bitx ci pr` /
 `bitx ci merge`, and cache `~/.bitx/store` keyed on `bit.lock` (and `~/.bitx/runtime`, Bit's runtime, keyed on bitx's
-version). More options are in [CI](migration-reference.md#ci).
+version; for a job that builds, the build cache at a stable `BITX_TASK_CACHE_DIR`, with a new key every run). More
+options are in [CI](migration-reference.md#ci).
 
 
 ## What's different (top 5)

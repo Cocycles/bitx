@@ -45,6 +45,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- The `ci init` workflows are template v8: the build's task cache (preview bundles, lint and test results) is kept
+  between runs. GitHub caches it with a key per run, restoring the newest (a pull request reads its own and its base
+  branch's); GitLab keeps one per branch, falling back to the default branch's; Azure Pipelines uses `Cache@2` with a
+  key per build. `bitx ci run` gets it as `BITX_TASK_CACHE_DIR`. Bitbucket gets none: its caches are never saved
+  over, so every run would restore the first run's results. `ci init --check` reports v7 blocks as outdated (they
+  keep working), and the commit-back never stages GitLab's `.bitx-tasks/`.
 - `bitx build` (and `ci verify`, `ci merge --build`) runs the env's tests only for the components whose inputs
   changed: their files and the files of the build's components they reach. The others get the results their tests
   gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never

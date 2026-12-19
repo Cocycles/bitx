@@ -15,6 +15,8 @@ bitx-store:
   path: ~/.bitx/store
 # Bit's runtime (~1 GB, the envs' build tools' host): fetched once, not every pipeline
 bitx-runtime: ~/.bitx/runtime
+# (the build's task cache isn't cached: Bitbucket saves a cache only when none exists for its key, and keeps it a
+# week unchanged - every run would restore the first run's results, not the last's)
 #@ step: an item of definitions.steps, the anchor each pipeline's `- step: *bitx-ci` uses
 # Bit CI, written by `bitx ci init --bitbucket`. `bitx ci run` reads the pipeline's variables and runs the matching
 # step:
