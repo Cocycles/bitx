@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
+  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
+  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
+  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
+  the run stops before tagging and says which components and files.
+
 ## [0.1.0-beta.3] - 2026-12-18
 
 Fixes found on large customer workspaces since beta.2: `ci verify` runs the tests inside the build pipeline, the
