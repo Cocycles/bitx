@@ -184,7 +184,8 @@ fn changing_a_file_invalidates_the_envs_preview_bundles() {
 // ---------------------------------------------------------------- a teambit.defender/linter task in the build
 
 /// A stand-in env whose build lints (a LinterTask: the run's totals decide whether a component's output is an error
-/// or a warning), logging the components each lint run gets, and writing what the task gave each component.
+/// or a warning), logging the components each lint run gets, and writing what the task gave each component. Its
+/// results name each file at its path in the capsule, as ESLint's do.
 const LINT_ENV: &str = r#"// @ts-nocheck
 import * as fs from 'fs';
 import * as path from 'path';
@@ -209,7 +210,7 @@ class StandInLinter {
       const src = fs.readFileSync(path.join(capsule.path, 'index.js'), 'utf8');
       const e = src.includes('LINT_ERROR') ? 1 : 0;
       const w = src.includes('LINT_WARNING') ? 1 : 0;
-      return { component: c, output: `${c.id.toStringWithoutVersion()}: ${e} error(s), ${w} warning(s)`, totalErrorCount: e, totalFatalErrorCount: 0, totalFixableErrorCount: 0, totalFixableWarningCount: 0, totalWarningCount: w, isClean: !e && !w, results: [{ filePath: 'index.js', errorCount: e, warningCount: w }] };
+      return { component: c, output: `${c.id.toStringWithoutVersion()}: ${e} error(s), ${w} warning(s)`, totalErrorCount: e, totalFatalErrorCount: 0, totalFixableErrorCount: 0, totalFixableWarningCount: 0, totalWarningCount: w, isClean: !e && !w, results: [{ filePath: path.join(capsule.path, 'index.js'), errorCount: e, warningCount: w }] };
     });
     const sum = (k) => results.reduce((s, r) => s + r[k], 0);
     const count = (k) => results.filter((r) => r[k]).length;
@@ -278,10 +279,12 @@ fn lint_build_ws() -> Helper {
     h
 }
 
-/// What the lint task gave each component in the last build (its report in the build's capsules).
+/// What the lint task gave each component in the last build (its report in the build's capsules: the capsules root
+/// of the case's workspace built last, when it moved).
 fn lint_reports(h: &Helper) -> BTreeMap<String, Value> {
     let caches = h.root.join("home").join(if cfg!(windows) { "AppData/Local" } else { "Library/Caches" }).join("bitx").join("capsules");
-    let root = fs::read_dir(&caches).unwrap().flatten().find(|e| e.file_type().unwrap().is_dir()).unwrap().path();
+    let written = |root: &Path| fs::metadata(root.join("comp1/artifacts/lint/report.json")).and_then(|m| m.modified()).ok();
+    let root = fs::read_dir(&caches).unwrap().flatten().map(|e| e.path()).filter(|p| written(p).is_some()).max_by_key(|p| written(p)).unwrap();
     ["comp1", "comp2"].iter().map(|c| (c.to_string(), serde_json::from_slice(&fs::read(root.join(c).join("artifacts/lint/report.json")).unwrap()).unwrap())).collect()
 }
 
@@ -314,6 +317,152 @@ fn a_build_lints_only_the_components_that_changed_and_reports_what_an_uncached_l
     assert_eq!(lint_runs(&h).last().map(String::as_str), Some(&*format!("{R}/comp1,{R}/comp2")), "{}", uncached.out);
     assert_eq!(lint_reports(&h), cached, "the cached build's lint results are an uncached build's");
     assert_eq!(third.ok, uncached.ok);
+}
+
+/// The version in each component's package.json (`node_modules/<package>/package.json`, what its capsule gets).
+fn package_version(h: &Helper, comp: &str) -> String {
+    let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/{comp}/package.json"))).unwrap();
+    pj["version"].as_str().unwrap_or_default().to_string()
+}
+
+/// A build at other inputs doesn't evict the entries before it: a change and its revert (another branch and back)
+/// reuse what the first build made. And a version bump of the components - a tag of comp1 and comp2, their versions
+/// and their dependencies' - still reuses the linter's results (a lint result doesn't depend on a version), as an
+/// uncached build reports them. (The env's own version is in the key: a new env version lints again.)
+#[test]
+fn lint_results_survive_a_revert_and_a_version_bump() {
+    let h = lint_build_ws();
+    h.bit("tag -m initial --skip-build");
+    h.run("build -u --dir build");
+    let cold = lint_reports(&h);
+    h.write("comp2/index.js", "// LINT_ERROR\nmodule.exports = () => 'comp2';\n");
+    h.run("build -u --dir build");
+    h.write("comp2/index.js", "module.exports = () => 'comp2';\n");
+    let reverted = h.run("build -u --dir build");
+    assert_eq!(lint_runs(&h).len(), 2, "the revert linted again: {:?}\n{}", lint_runs(&h), reverted.out);
+    assert!(reused(&reverted.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", reverted.out);
+    assert_eq!(lint_reports(&h), cold);
+
+    let before = package_version(&h, "comp1");
+    h.bit("tag comp1 comp2 --unmodified -m bump --skip-build");
+    assert_ne!(package_version(&h, "comp1"), before, "the tag gave the package a new version");
+    let bumped = h.run("build -u --dir build");
+    assert_eq!(lint_runs(&h).len(), 2, "the version bump linted again: {:?}\n{}", lint_runs(&h), bumped.out);
+    assert!(reused(&bumped.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", bumped.out);
+    let cached = lint_reports(&h);
+    let uncached = h.run_with("build -u --dir build", NO_CACHE);
+    assert!(uncached.ok == bumped.ok && lint_runs(&h).len() == 3, "{}", uncached.out);
+    assert_eq!(lint_reports(&h), cached, "the reused results are an uncached build's");
+}
+
+/// A preview bundle embeds its component's id with its version: a version bump bundles again, and a change and its
+/// revert reuse the first build's bundles.
+#[test]
+fn preview_bundles_survive_a_revert_but_not_a_version_bump() {
+    let h = preview_ws();
+    h.bit("build -u --dir build");
+    let cold = [preview_output(&h, "comp1"), preview_output(&h, "comp2")];
+    let original = h.read("comp2/index.js");
+    h.write("comp2/index.js", "module.exports = () => 'comp2 on another branch';\n");
+    h.bit("build -u --dir build");
+    h.write("comp2/index.js", &original);
+    let reverted = h.bit("build -u --dir build");
+    assert!(reused(&reverted, "GeneratePreview").is_some_and(|l| l.contains("2 of 2")), "{reverted}");
+    assert_eq!([preview_output(&h, "comp1"), preview_output(&h, "comp2")], cold);
+
+    h.bit("tag -m bump --skip-build");
+    let bumped = h.bit("build -u --dir build");
+    assert!(reused(&bumped, "GeneratePreview").is_none(), "a version bump reused the bundles: {bumped}");
+}
+
+/// `BITX_TASK_CACHE_DIR` keeps the cache there, and a workspace moved to another path (another CI checkout path)
+/// with the same cache dir reuses the lint results - their paths in the new capsules - as an uncached build there
+/// reports them.
+#[test]
+fn a_moved_workspace_sharing_the_cache_dir_reuses_its_lint_results() {
+    let h = lint_build_ws();
+    let dir = h.root.join("task-cache");
+    let shared = [("BITX_TASK_CACHE_DIR", dir.to_str().unwrap())];
+    h.run_with("build -u --dir build", &shared);
+    assert!(dir.join("build").is_dir(), "no entries in BITX_TASK_CACHE_DIR");
+    assert!(!h.root.join("home/.bitx/cache/tasks").exists(), "the default cache dir was used too");
+    // (as a checkout at another path is installed there: the install records its root)
+    let moved = h.move_to("moved");
+    moved.bit("install");
+    let out = moved.run_with("build -u --dir build", &shared);
+    assert!(reused(&out.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", out.out);
+    assert_eq!(lint_runs(&moved).len(), 1, "the moved workspace linted again: {}", out.out);
+    let cached = lint_reports(&moved);
+    assert!(cached["comp1"]["metadata"]["results"][0]["filePath"].as_str().is_some_and(|p| !p.contains(&*h.ws.to_string_lossy())), "{cached:?}");
+    moved.run_with("build -u --dir build", &[("BITX_TASK_CACHE", "0"), shared[0]]);
+    assert_eq!(lint_reports(&moved), cached, "the reused results are an uncached build's in the moved workspace");
+}
+
+/// `build --no-cache` runs every task, as `BITX_TASK_CACHE=0`, and stores nothing.
+#[test]
+fn build_no_cache_reuses_nothing() {
+    let h = lint_build_ws();
+    let out = h.run("build -u --dir build --no-cache");
+    assert!(out.ok, "{}", out.out);
+    assert!(!h.root.join("home/.bitx/cache/tasks").exists(), "--no-cache stored results");
+    h.run("build -u --dir build");
+    let again = h.run("build -u --dir build --no-cache");
+    assert!(reused(&again.out, "StandInLint").is_none(), "{}", again.out);
+    assert_eq!(lint_runs(&h).len(), 3);
+}
+
+/// A task skipped after the task it depends on failed is skipped, never served from the cache: here a linter that
+/// runs after the compile (`dependencies`), the compile failing on a file outside every key.
+#[test]
+fn a_task_skipped_after_a_failed_compile_is_never_served_from_the_cache() {
+    let h = Helper::with_remote(R);
+    let compile = r#"/** a compile copying index.js to dist, failing every component while FAIL_COMPILE is in the workspace */
+class FlakyCompile {
+  aspectId = 'teambit.compilation/compiler';
+  name = 'FlakyCompile';
+  description = 'copies, or fails';
+  async execute(context) {
+    const fail = fs.existsSync(path.join(process.cwd(), 'FAIL_COMPILE'));
+    const componentsResults = context.capsuleNetwork.seedersCapsules.map((c) => {
+      if (fail) return { component: c.component, errors: ['the compile failed'] };
+      fs.mkdirSync(path.join(c.path, 'dist'), { recursive: true });
+      fs.copyFileSync(path.join(c.path, 'index.js'), path.join(c.path, 'dist', 'index.js'));
+      return { component: c.component };
+    });
+    return { componentsResults };
+  }
+}
+
+export class LintEnv {"#;
+    let env = LINT_ENV
+        .replace("export class LintEnv {", compile)
+        .replace("  name = 'StandInLint';\n", "  name = 'StandInLint';\n  dependencies = ['teambit.compilation/compiler'];\n")
+        .replace("[new StandInLint()]", "[new FlakyCompile(), new StandInLint()]");
+    h.write("lint-env/lint-env.bit-env.ts", &env);
+    h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';\n");
+    h.bit("add lint-env");
+    h.bit("env set lint-env teambit.envs/env");
+    h.write("comp1/index.js", "module.exports = () => 'comp1';\n");
+    h.write("comp2/index.js", "module.exports = () => 'comp2';\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/lint-env"));
+    h.bit(&format!("env set comp2 {R}/lint-env"));
+    h.bit("install");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let first = h.run_with("build -u --dir build", &all);
+    assert!(first.ok && lint_runs(&h).len() == 1, "{}", first.out);
+    h.write("FAIL_COMPILE", "");
+    let failed = h.run_with("build -u --dir build", &all);
+    assert!(!failed.ok, "{}", failed.out);
+    assert!(reused(&failed.out, "StandInLint").is_none(), "the skipped linter was served from the cache: {}", failed.out);
+    assert!(failed.out.lines().any(|l| l.contains("[Linter: StandInLint]") && l.contains("not run: a task it depends on failed")), "the linter wasn't skipped: {}", failed.out);
+    assert_eq!(lint_runs(&h).len(), 1);
+    h.remove("FAIL_COMPILE");
+    let fixed = h.run_with("build -u --dir build", &all);
+    assert!(fixed.ok && reused(&fixed.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", fixed.out);
 }
 
 // ---------------------------------------------------------------- bitx lint

@@ -23,7 +23,7 @@ use crate::models::ComponentId;
 use crate::workspace::Workspace;
 
 // (with the guard on Bit's dependencies cache: deps_cache_guard.js)
-const HOST: &str = concat!(include_str!("build_pipeline.js"), include_str!("deps_cache_guard.js"));
+pub(crate) const HOST: &str = concat!(include_str!("build_pipeline.js"), include_str!("deps_cache_guard.js"));
 pub(crate) const SCHEMA_TASK: (&str, &str) = ("teambit.semantics/schema", "ExtractSchema");
 /// legacy's schema artifact (schema.task.ts: SCHEMA_ARTIFACT_NAME, getSchemaArtifactPath)
 pub(crate) const SCHEMA_ARTIFACT: (&str, &str) = ("schema", "artifacts/schema.json");

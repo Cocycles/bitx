@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
+  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
+  results are reused after a version bump, and a new bitx version never reuses an older one's results.
+  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
 - `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
   not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
   workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)

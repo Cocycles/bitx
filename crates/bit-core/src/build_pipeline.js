@@ -1628,8 +1628,13 @@ function plain(value) {
   }
 }
 
-/** each component's cache entry ({key, hit, result}, by bare id); undefined: no cache */
-async function cacheLookup(task, context, components, cache, files, extra, together) {
+/**
+ * each component's cache entry ({key, hit, result}, by bare id); undefined: no cache. `mode`: `together` (reused
+ * only all together), `versionIndependent` (the task's output doesn't depend on the versions in package.json: a
+ * version bump still hits), `pathIndependent` (nor on the capsule's absolute dir: bitx puts this build's capsules
+ * root in the result's paths)
+ */
+async function cacheLookup(task, context, components, cache, files, extra, mode = {}) {
   const graph = {};
   for (const [id, ds] of cache.deps) graph[id] = [...ds, ...(cache.throughPackages.get(id) || [])];
   let envDir;
@@ -1643,7 +1648,9 @@ async function cacheLookup(task, context, components, cache, files, extra, toget
     env: String((context.envRuntime && context.envRuntime.id) || context.id || ''),
     envDir,
     files,
-    together: !!together,
+    together: !!mode.together,
+    versionIndependent: !!mode.versionIndependent,
+    pathIndependent: !!mode.pathIndependent,
     extra: extra || null,
     graph,
     components: components.map((c) => ({ id: bare(c.id), config: aspectsConfig(c) })),
@@ -1670,7 +1677,8 @@ function cachePreview(task, cache) {
     } catch {}
     const components = [...context.capsuleNetwork.originalSeedersCapsules].map((c) => c.component);
     if (!strategy || strategy.name !== 'component' || !components.length || !context.env.getBundler) return execute.call(this, context);
-    const entries = await cacheLookup(this, context, components, cache, true, null, true);
+    // (a bundle embeds its component's id with the version, and its capsule's paths)
+    const entries = await cacheLookup(this, context, components, cache, true, null, { together: true });
     if (!entries) return execute.call(this, context);
     if (components.every((c) => entries[bare(c.id)] && entries[bare(c.id)].hit)) {
       const now = Date.now();
@@ -1748,7 +1756,9 @@ function cachedLinter(linter, task, buildContext, cache) {
       // (as an object: bitx sorts its keys)
       if (typeof identity === 'string') identity = JSON.parse(identity);
     } catch {}
-    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity });
+    // (a lint result doesn't depend on a version: package.json is a config input of the linter, its version isn't
+    // config; the paths it reports are in the capsules root, which bitx swaps for this build's)
+    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity }, { versionIndependent: true, pathIndependent: true });
     if (!entries) return linter.lint(lc, bc);
     const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
     const misses = all.filter((c) => !hit(c));
