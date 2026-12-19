@@ -1,10 +1,11 @@
-//! Per-component results of the slow build tasks kept between builds: the preview bundle (legacy's GeneratePreview)
-//! and the env's linter (a teambit.defender/linter task), and `bitx lint`'s. The task still runs - the env's own
-//! bundler and linter, never a stand-in - on what changed, and what didn't gets what the task made for the same
-//! inputs before: its result for the component and, for the preview, the files it wrote into the component's capsule
-//! (`artifacts/preview/…` and the link file in its dist), byte for byte. A linter runs on the components that
-//! changed; the preview, whose bundles depend on each other (one compilation: the exports it mangles, its chunks), is
-//! reused for an env's components only all together.
+//! Per-component results of the slow build tasks kept between builds: the preview bundle (legacy's GeneratePreview),
+//! the env's linter (a teambit.defender/linter task) and its tester (teambit.defender/tester's, a passed run only),
+//! and `bitx lint`'s. The task still runs - the env's own bundler, linter and tester, never a stand-in - on what
+//! changed, and what didn't gets what the task made for the same inputs before: its result for the component and,
+//! for the preview, the files it wrote into the component's capsule (`artifacts/preview/…` and the link file in its
+//! dist), byte for byte. A linter and a tester run on the components that changed; the preview, whose bundles depend
+//! on each other (one compilation: the exports it mangles, its chunks), is reused for an env's components only all
+//! together.
 //!
 //! A component's key is everything the task's output for it can depend on: its capsule as the task finds it (every
 //! file but `node_modules` and the other tasks' `artifacts/`, its package.json with its dependencies' versions), the
@@ -530,10 +531,12 @@ impl BuildCache {
             let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
             d.part("env-code", code.as_bytes());
         }
-        // (path-independent: the capsules root in the host's part - a linter's config naming a file in it - as the
-        // placeholder)
+        // (path-independent: the capsules root and the workspace in the host's part - a linter's or a tester's config
+        // naming a file in them - as placeholders)
         let roots = self.capsules.values().next().map(|dir| capsules_root_of(dir).1).filter(|_| path_independent).unwrap_or_default();
-        d.part("extra", canonical_json(&relocate(&msg["extra"], &roots, CAPSULES_ROOT)).as_bytes());
+        let extra = canonical_json(&relocate(&msg["extra"], &roots, CAPSULES_ROOT));
+        let extra = if path_independent { without_workspace_path(&extra, &self.ws_root) } else { extra };
+        d.part("extra", extra.as_bytes());
         let shared = d.hex();
         let debug = std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some();
         if debug {

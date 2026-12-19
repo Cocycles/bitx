@@ -495,7 +495,7 @@ pub(crate) fn sort_edges(edges: &mut [serde_json::Value]) {
 }
 
 /// `v` with every object's keys sorted (serde_json keeps insertion order here): one serialization per graph.
-fn canonical(v: serde_json::Value) -> serde_json::Value {
+pub(crate) fn canonical(v: serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => {
             let sorted: std::collections::BTreeMap<String, serde_json::Value> = m.into_iter().map(|(k, v)| (k, canonical(v))).collect();

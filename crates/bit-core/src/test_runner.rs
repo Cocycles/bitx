@@ -305,7 +305,7 @@ fn write_unreported(group: &Group, results: &Path, code: i32, ws_root: &Path) {
 fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<Option<i32>> {
     crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
     // (only the env's testers need Node: a Python-only workspace may not have it)
-    let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed ({BIT} test runs the env's tester with it)"));
+    let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!(crate::tools::missing(crate::tools::Tool::Node, &format!("{BIT} test (it runs the env's tester)"))));
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
             let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();

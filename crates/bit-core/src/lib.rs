@@ -63,6 +63,8 @@ pub mod importer_check;
 pub mod cargo;
 pub mod python;
 pub mod java;
+pub mod tools;
+pub mod lint_native;
 pub mod toolchain;
 pub mod core_envs;
 pub mod core_templates;

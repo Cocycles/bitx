@@ -204,6 +204,7 @@ mod legacy_short_flags;
 mod link_as_bit;
 mod link_legacy;
 mod lint_core_envs;
+mod lint_languages;
 mod list_legacy;
 mod load_bit_legacy;
 mod load_extensions_legacy;

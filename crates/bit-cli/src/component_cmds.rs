@@ -960,9 +960,12 @@ fn lint_json(ws: &bit_core::workspace::Workspace, r: &bit_core::defender::Defend
     let mut errors = r.errors.clone();
     errors.extend(r.unsupported.iter().map(|(id, env, why)| json!({ "componentId": id.to_string(), "env": env, "message": why })));
     lint_results.insert("errors".into(), Value::Array(errors));
+    // (crates, Python projects, Java modules no linter ran for, and why)
+    let skipped: Vec<Value> = r.skipped.iter().map(|(id, why)| json!({ "componentId": id.to_string(), "reason": why })).collect();
     Ok(json!({
         "duration": { "elapsed": elapsed.as_millis() as u64 },
         "lintResults": Value::Object(lint_results),
+        "skipped": skipped,
         "componentsIdsToLint": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
     }))
 }
@@ -1016,6 +1019,10 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
                 println!(" {}", st.bold(&c.id));
             }
             println!("{}", c.output.trim_end());
+        }
+        // crates, Python projects, Java modules no linter ran for: each, and why
+        for (id, why) in &r.skipped {
+            println!(" {} {}  {}", st.dim("·"), id, st.dim(&format!("not linted: {why}")));
         }
         let (e, w, f) = r.results.iter().fold((0, 0, 0), |a, c| (a.0 + c.errors, a.1 + c.warnings, a.2 + c.fixable));
         let dirty = r.results.iter().filter(|c| c.errors + c.warnings > 0).count();

@@ -568,26 +568,47 @@ function capsuleTsconfigs(dir) {
  * reproduce Ripple's actual outcome instead of failing earlier with a different error. It changes nothing else in
  * the env's config: bitx never adds compiler options (`rewriteRelativeImportExtensions`, `allowImportingTsExtensions`)
  * that legacy and Ripple don't.
+ *
+ * A reference by dir whose `tsconfig.json` is there names that file, as the pre-build names it when it finds it:
+ * the pre-build writes every capsule's tsconfig at once, and whether a dependency's was written by the time its
+ * dependent's checks for it is a race - the same build's capsule would say `<dep>` one run, `<dep>/tsconfig.json`
+ * the next (the same project to TypeScript). A capsule's files are its tasks' cache key (crate::task_cache): a
+ * dependent's tests and bundles would miss on a build that changed nothing.
  */
-function dropMissingReferences(dirs) {
+function settleReferences(dirs) {
   const changed = [];
   for (const dir of dirs) {
     for (const file of capsuleTsconfigs(dir)) {
+      let text;
       let config;
       try {
-        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+        text = fs.readFileSync(file, 'utf8');
+        config = JSON.parse(text);
       } catch {
         continue;
       }
       if (!Array.isArray(config.references)) continue;
-      const kept = config.references.filter((r) => {
-        if (!r || typeof r.path !== 'string') return true;
+      let rewritten = false;
+      const kept = [];
+      for (const r of config.references) {
+        if (!r || typeof r.path !== 'string') {
+          kept.push(r);
+          continue;
+        }
         const p = path.resolve(dir, r.path);
-        return fs.existsSync(/\.json$/.test(p) ? p : path.join(p, 'tsconfig.json'));
-      });
-      if (kept.length === config.references.length) continue;
+        const byDir = !/\.json$/.test(p);
+        if (!fs.existsSync(byDir ? path.join(p, 'tsconfig.json') : p)) {
+          rewritten = true;
+          continue;
+        }
+        if (byDir) rewritten = true;
+        kept.push(byDir ? { ...r, path: path.join(r.path, 'tsconfig.json') } : r);
+      }
+      if (!rewritten) continue;
       config.references = kept;
-      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      // (in the file's own indentation: the pre-build's, whether a race left anything to rewrite or not)
+      const indent = (/^\{\r?\n([ \t]+)"/.exec(text) || [])[1] || 2;
+      fs.writeFileSync(file, JSON.stringify(config, null, indent));
       changed.push(file);
     }
   }
@@ -1065,7 +1086,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   // (every pre-build has run: the tsconfigs are written)
   const graphDirs = new Map();
   for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) graphDirs.set(bare(c.component.id), c.path);
-  debugDiagnostics('references dropped', dropMissingReferences([...new Set(graphDirs.values())]));
+  debugDiagnostics('references settled', settleReferences([...new Set(graphDirs.values())]));
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
@@ -1335,7 +1356,7 @@ async function run(job) {
         watchDiagnostics(task.compilerInstance);
         return await executeCompileTask(this, task, env);
       }
-      if (job.taskCache) withTaskCache(task, { deps, throughPackages });
+      if (job.taskCache) withTaskCache(task, { deps, throughPackages, Network, bitDir });
       if (task.aspectId === TESTER) return await withoutScriptTested(this, task, env, () => judged(this, task, env, () => origExecuteTask.call(this, task, env)));
       return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
@@ -1596,11 +1617,12 @@ async function run(job) {
   return { type: 'result', tasks: allTasksResults.map(taskRow), components: out, deployed };
 }
 
-// the task cache (bitx's crate::task_cache): the preview bundles and the env's linter keep their results between
-// builds. bitx keys each component on its capsule, the capsules it reaches, its config, the env, the install and
-// Bit's runtime; the task's own code runs on what changed (the linter: those components, its totals recomputed over
-// all of them; the preview: the env's components, whose bundles depend on each other), the rest gets the result the
-// task gave for the same inputs - and for the preview the files it wrote into the capsules, which bitx puts back.
+// the task cache (bitx's crate::task_cache): the preview bundles, the env's linter and its tester keep their results
+// between builds. bitx keys each component on its capsule, the capsules it reaches, its config, the env, the install
+// and Bit's runtime; the task's own code runs on what changed (the linter and the tester: those components, the
+// linter's totals recomputed over all of them; the preview: the env's components, whose bundles depend on each
+// other), the rest gets the result the task gave for the same inputs - and for the preview the files it wrote into
+// the capsules, which bitx puts back.
 const cachedTasks = new WeakSet();
 
 function withTaskCache(task, cache) {
@@ -1608,12 +1630,20 @@ function withTaskCache(task, cache) {
   cachedTasks.add(task);
   if (task.aspectId === 'teambit.preview/preview' && task.name === 'GeneratePreview') cachePreview(task, cache);
   else if (task.aspectId === 'teambit.defender/linter') cacheLinter(task, cache);
+  else if (task.aspectId === TESTER) cacheTester(task, cache);
 }
 
-/** a component's aspects and their config, as a key part (by id: the order aspects load in varies) */
+/**
+ * a component's aspects and their config, as a key part (by id: the order aspects load in varies). The builder's
+ * entry without config isn't: a tag adds it (the build's data, recorded in the Version), nothing a task reads.
+ */
 function aspectsConfig(component) {
+  const recordedOnly = (e) => e.id.toStringWithoutVersion() === 'teambit.pipelines/builder' && !(e.config && Object.keys(e.config).length);
   try {
-    return component.state.aspects.entries.map((e) => [e.id.toString(), e.config || null]).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return component.state.aspects.entries
+      .filter((e) => !recordedOnly(e))
+      .map((e) => [e.id.toString(), e.config || null])
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   } catch {
     return null;
   }
@@ -1793,6 +1823,141 @@ function cachedLinter(linter, task, buildContext, cache) {
     const merged = { ...(fresh || {}), ...lintTotals(results, keys), results, errors };
     if (!fresh || 'isClean' in fresh) merged.isClean = lintClean(results, errors);
     return merged;
+  };
+  return wrapped;
+}
+
+/**
+ * the tester a teambit.defender/tester task tests with testing only the components missed: the task's own (the
+ * defender.tester-task's `this.tester`, which an env's `TesterTask.from` gives it) or the env's (`env.getTester()`);
+ * the task then writes each component's junit report and row from what `test` gives it
+ */
+function cacheTester(task, cache) {
+  const execute = task.execute;
+  task.execute = async function (context) {
+    const env = context.env;
+    const own = this.tester;
+    const orig = env && env.getTester;
+    const hadOwn = !!env && Object.prototype.hasOwnProperty.call(env, 'getTester');
+    try {
+      if (own) this.tester = cachedTester(own, this, context, cache);
+      else if (typeof orig === 'function') env.getTester = (...args) => cachedTester(orig.apply(env, args), this, context, cache);
+    } catch {}
+    try {
+      return await execute.call(this, context);
+    } finally {
+      try {
+        if (own) this.tester = own;
+        else if (typeof orig === 'function') {
+          if (hadOwn) env.getTester = orig;
+          else delete env.getTester;
+        }
+      } catch {}
+    }
+  };
+}
+
+/** legacy's tests-results classes (TestsResult, TestsFiles, TestResult), from the tester's copy ({}: not found) */
+function testsResultsClasses(bitDir) {
+  for (const from of ['@teambit/defender.jest-tester', '@teambit/tester', null]) {
+    try {
+      const base = from ? path.dirname(require.resolve(`${from}/package.json`, { paths: [bitDir] })) : bitDir;
+      return require(require.resolve('@teambit/tests-results', { paths: [base] }));
+    } catch {}
+  }
+  return {};
+}
+
+/** a component's cached tests result, as the tester's own: its classes, its component id this build's */
+function rehydrateTests(entry, componentId, classes) {
+  const { TestsResult, TestsFiles, TestResult } = classes;
+  const r = entry.results || {};
+  const testFiles = (r.testFiles || []).map((f) => {
+    const tests = (f.tests || []).map((t) => (TestResult ? Object.assign(new TestResult(t.ancestor, t.name, t.status, t.duration, t.error, t.failureErrOrStr), t) : t));
+    return TestsFiles ? Object.assign(new TestsFiles(f.file, tests, f.pass, f.failed, f.pending, f.duration, f.slow), f, { tests }) : { ...f, tests };
+  });
+  const results = TestsResult ? Object.assign(new TestsResult(testFiles, r.success, r.start), r, { testFiles }) : { ...r, testFiles };
+  return { ...entry, componentId, results };
+}
+
+/** a component's tests all passed (only such a result is kept) */
+function testsPassed(row) {
+  if (!row || (row.errors && row.errors.length) || !row.results) return false;
+  return (row.results.testFiles || []).every((f) => !f.error && !f.failed && (f.tests || []).every((t) => t.status !== 'failed' && !t.error));
+}
+
+/**
+ * the env's tester testing only the components whose tests' inputs changed; the others get the result it gave them
+ * before. A component without spec files isn't tested and has no result (as the tester gives none for it). The run's
+ * `success` (Jest's is the whole run's, on every component's result) is recomputed over all of them. Not cached: a
+ * failed test, a tester reporting coverage (which another component's tests add to), watch, debug and snapshot
+ * updates.
+ */
+function cachedTester(tester, task, buildContext, cache) {
+  if (!tester || typeof tester.test !== 'function') return tester;
+  const wrapped = Object.create(tester);
+  wrapped.test = async (tc) => {
+    const patterns = tc && tc.patterns;
+    if (!patterns || !patterns.hashMap || typeof patterns.toArray !== 'function' || tc.watch || tc.debug || tc.updateSnapshot) return tester.test(tc);
+    const specs = (c) => {
+      const entry = patterns.get(c);
+      return (entry && entry[1] && entry[1].paths && entry[1].paths.length) || 0;
+    };
+    const order = Array.isArray(tc.components) ? tc.components : patterns.toArray().map(([c]) => c);
+    const tested = order.filter(specs);
+    if (!tested.length) return tester.test(tc);
+    let identity = null;
+    try {
+      identity = typeof tester.displayConfig === 'function' ? tester.displayConfig() : null;
+      if (typeof identity === 'string') identity = JSON.parse(identity);
+    } catch {}
+    const entries = await cacheLookup(task, buildContext, tested, cache, true, { tester: tester.id || tester.displayName || null, config: identity }, { versionIndependent: true, pathIndependent: true });
+    if (!entries) return tester.test(tc);
+    const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
+    const misses = tested.filter((c) => !hit(c));
+    let fresh;
+    let rows = [];
+    if (misses.length) {
+      // (the components without spec files go with the misses, as in a run of them all: the tester gives them nothing)
+      const keep = new Set(order.filter((c) => !hit(c)).map((c) => c.id.toString()));
+      const only = (map) => (map && map.hashMap ? new map.constructor(new Map([...map.hashMap].filter(([, [c]]) => keep.has(c.id.toString())))) : map);
+      // (the spec files as the compiled dist and as the sources - the defender.tester-task gives both)
+      const sub = Object.assign(Object.create(Object.getPrototypeOf(tc)), tc, { patterns: only(tc.patterns), specFiles: only(tc.specFiles), sourcePatterns: only(tc.sourcePatterns), sourceSpecFiles: only(tc.sourceSpecFiles) });
+      if (Array.isArray(tc.components)) sub.components = tc.components.filter((c) => keep.has(c.id.toString()));
+      const network = tc.capsuleNetwork;
+      if (network && cache.Network) {
+        const filtered = new cache.Network(network.graphCapsules, network.seedersCapsules.filter((c) => keep.has(c.component.id.toString())).map((c) => c.component.id), network.capsulesRootDir);
+        filtered._originalSeeders = (network.getOriginalSeeders ? network.getOriginalSeeders() : network._originalSeeders || []).filter((id) => keep.has(id.toString()));
+        sub.capsuleNetwork = filtered;
+      }
+      fresh = await tester.test(sub);
+      rows = (fresh && fresh.components) || [];
+      const coverage = rows.some((r) => r.results && r.results.coverage && r.results.coverage.files && r.results.coverage.files.length);
+      const untested = rows.some((r) => !order.some((c) => c.id.toString() === String(r.componentId) && specs(c)));
+      // another component's tests count in a component's coverage, and a tester giving a component without spec files
+      // a result can't be served from the cache: the whole run, uncached
+      if (coverage || untested) return misses.length === tested.length ? fresh : tester.test(tc);
+      const store = rows
+        .filter((r) => testsPassed(r) && entries[bare(r.componentId)])
+        .map((r) => ({ id: bare(r.componentId), key: entries[bare(r.componentId)].key, result: plain({ entry: { ...r, componentId: undefined } }) }))
+        .filter((r) => r.result !== undefined);
+      // (a passed component's own `success`: a run's that another component failed says false)
+      for (const r of store) if (r.result.entry.results) r.result.entry.results.success = true;
+      if (store.length) await ask({ type: 'cache', op: 'store', files: true, task: { aspectId: task.aspectId, name: task.name }, components: store });
+    }
+    if (!cache.testsResults) cache.testsResults = testsResultsClasses(cache.bitDir);
+    const byId = new Map(rows.map((r) => [String(r.componentId), r]));
+    const components = order.map((c) => (hit(c) ? rehydrateTests(entries[bare(c.id)].result.entry, c.id, cache.testsResults) : byId.get(c.id.toString()))).filter(Boolean);
+    // (Jest's `success` is the run's: on every component's result alike - a tester's own per component is kept)
+    const successes = new Set(rows.map((r) => r.results && r.results.success));
+    if (rows.length && successes.size === 1) {
+      const success = rows[0].results && rows[0].results.success;
+      for (const r of components) if (r.results) r.results.success = success;
+    }
+    reportReuse(task, buildContext, tested.length - misses.length, tested.length);
+    const out = fresh ? Object.assign(Object.create(Object.getPrototypeOf(fresh)), fresh) : { errors: [] };
+    out.components = components;
+    return out;
   };
   return wrapped;
 }

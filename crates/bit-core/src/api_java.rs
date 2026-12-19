@@ -525,11 +525,7 @@ pub(crate) fn distinct_names(items: &mut [ApiItem]) {
         *count.entry(i.name.clone()).or_default() += 1;
     }
     // its package, from its file's path under the source root (`org/apache/maven/api/plugin`)
-    let package = |file: &str| -> Vec<String> {
-        let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        let under = ["src/main/java/", "src/main/kotlin/"].iter().find_map(|r| dir.strip_prefix(r.trim_end_matches('/')).map(|d| d.trim_start_matches('/'))).unwrap_or(dir);
-        under.split('/').filter(|s| !s.is_empty()).map(String::from).collect()
-    };
+    let package = |file: &str| -> Vec<String> { crate::java::source_package_dir(file).split('/').filter(|s| !s.is_empty()).map(String::from).collect() };
     let dups: Vec<String> = count.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
     for name in dups {
         let idx: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.name == name).map(|(n, _)| n).collect();
