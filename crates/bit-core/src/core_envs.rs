@@ -73,7 +73,9 @@ pub trait CoreEnv: Sync {
     fn refs(&self, root: &Path, dir: &str) -> Vec<Dep>;
     /// The workspace's resolved packages from its language's own lock, in bit.lock's packages form, under its
     /// ecosystem's name (`pypi`, `crates`): what install mirrors into bit.lock. None without a lock.
-    fn lock_graph(&self, _root: &Path) -> Option<(&'static str, serde_json::Value)> {
+    /// Brings the lock at `root` up to the workspace's packages before a snap reads it (best effort): nothing by default.
+    fn refresh_lock(&self, _root: &Path) {}
+        fn lock_graph(&self, _root: &Path) -> Option<(&'static str, serde_json::Value)> {
         None
     }
     /// The directory whose lock resolves the component at `dir`: the workspace root, unless the language keeps one
@@ -747,6 +749,10 @@ impl CoreEnv for Cargo {
     }
     fn lock_graph(&self, root: &Path) -> Option<(&'static str, serde_json::Value)> {
         crate::cargo::lock_graph(root).map(|g| ("crates", g))
+    }
+    fn refresh_lock(&self, root: &Path) {
+        // (a crate never built yet isn't in the lock: its version would record no graph, which sign builds from)
+        crate::cargo::ensure_lock_covers_workspace(root);
     }
     fn toolchains(&self, root: &Path, dir: &Path) -> serde_json::Value {
         let manifest: Option<toml::Value> = std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str(&s).ok());
