@@ -14,6 +14,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
   was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
   `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
   snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
+  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
+  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
+  implicit `any`), and reports the TS1259 default-import errors Bit does.
 
 ## [0.1.0-beta.3] - 2026-12-18
 
