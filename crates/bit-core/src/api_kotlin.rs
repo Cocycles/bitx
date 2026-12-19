@@ -536,9 +536,13 @@ fn items_of(out: Out, file_rel: &str) -> Vec<ApiItem> {
     items
 }
 
-/// The module's Kotlin API: every `.kt` file under its `src/main`.
+/// The module's Kotlin API: every `.kt` file of its main source sets (`src/main`, Multiplatform's `src/*Main`); a
+/// declaration in several of them (`expect` in commonMain, `actual` in jvmMain) once.
 pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut files: Vec<std::path::PathBuf> = ignore::WalkBuilder::new(dir.join("src/main")).build().flatten().map(|e| e.into_path()).filter(|p| p.extension().is_some_and(|x| x == "kt")).collect();
+    let mut files: Vec<std::path::PathBuf> = crate::java::main_source_dirs(dir)
+        .into_iter()
+        .flat_map(|d| ignore::WalkBuilder::new(d).build().flatten().map(|e| e.into_path()).filter(|p| p.extension().is_some_and(|x| x == "kt")).collect::<Vec<_>>())
+        .collect();
     files.sort();
     let mut items = Vec::new();
     for f in files {
@@ -548,6 +552,9 @@ pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiIt
             Err(e) => problems.push((rel, e.to_string())),
         }
     }
+    // (one per declaration across source sets: commonMain's sorts first)
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|i| seen.insert((i.name.clone(), i.kind.clone(), crate::java::source_package_dir(&i.file))));
     crate::api_java::distinct_names(&mut items);
     items
 }

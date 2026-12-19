@@ -149,7 +149,14 @@ pub fn add(ws: &Workspace, opts: &AddOptions) -> Result<Vec<Added>> {
             .map(|m| m.strip_prefix(&format!("{root_dir}/")).map(String::from).unwrap_or(m));
         // the root has no entry point: workspace.jsonc, the file that makes the directory a workspace, stands in
         let root_default = (is_root && main.is_none() && existing.is_none() && files.iter().any(|f| f == "workspace.jsonc")).then(|| "workspace.jsonc".to_string());
-        let main_file = root_default.or_else(|| main_file(&files, main.as_deref(), existing.as_ref().map(|e| e.main_file()), immediate_dir)).ok_or_else(|| {
+        // a crate, a Python project, a Java module: the main file its manifest discovery names (`src/lib.rs`, the
+        // package's `__init__.py`, a module's main class), as manifest mode tracks it - not a JavaScript index
+        let core_default = || {
+            let abs = ws.root.join(&root_dir);
+            let env = crate::core_envs::for_dir(&ws.root, &abs)?;
+            env.component(&ws.root, &root_dir).ok().flatten().map(|d| d.main_file).filter(|m| abs.join(m).is_file())
+        };
+        let main_file = root_default.or_else(|| main_file(&files, main.as_deref(), existing.as_ref().map(|e| e.main_file()), immediate_dir)).or_else(|| main.is_none().then(core_default).flatten()).ok_or_else(|| {
             anyhow!("the component {scope}/{name} does not contain a main file.\nadd an index file (index.[{}]) or pass --main", INDEX_EXTS.join(", "))
         })?;
         let mut value = existing.as_ref().map(|e| e.value.clone()).unwrap_or_else(|| json!({ "name": name, "scope": "", "version": "", "defaultScope": scope, "mainFile": main_file, "rootDir": root_dir }));
