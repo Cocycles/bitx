@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
 - `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
   TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
 - `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
