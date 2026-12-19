@@ -450,15 +450,15 @@ pub(crate) fn write_versions(repo: &Repository, planned: &[Planned], edges: Vec<
             for p in planned {
                 undo.remember(repo, &p.model.hash)?;
                 let mut mv = ModelComponent::load(repo, &p.id)?.ok_or_else(|| anyhow!("{} vanished from the scope", p.id))?.value;
+                // (legacy addVersion: a detached head, or the head, which ends the current detached head)
+                let mut heads = crate::models::DetachedHeads::of(&mv);
                 if detach_head {
-                    let mut history = mv["detachedHeads"]["history"].as_array().cloned().unwrap_or_default();
-                    if let Some(cur) = mv["detachedHeads"]["current"].as_str() {
-                        history.push(cur.into());
-                    }
-                    mv["detachedHeads"] = json!({ "current": p.hash, "history": history });
+                    heads.set_head(&p.hash);
                 } else {
                     mv["head"] = json!(p.hash);
+                    heads.current = None;
                 }
+                heads.write_to(&mut mv);
                 if let Some(t) = &p.tag {
                     let versions = mv.as_object_mut().expect("component").entry("versions").or_insert_with(|| json!({}));
                     versions[t] = json!(p.hash);

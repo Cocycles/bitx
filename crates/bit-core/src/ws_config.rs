@@ -649,7 +649,7 @@ mod tests {
 
 const TS_PROJECTS_FILE: &str = "bitx-ts-projects.json";
 /// bump when what ts_projects adds to the env's config changes (types, paths…)
-const TS_PROJECTS_VERSION: &str = "10";
+const TS_PROJECTS_VERSION: &str = "11";
 
 /// Each component dir → the tsconfig of its env's TypeScript project (the env writer's real file, in the configs
 /// dir). Written automatically and cached by the workspace's envs fingerprint, so a check doesn't load envs
@@ -676,17 +676,10 @@ pub fn ts_projects(ws: &Workspace) -> Result<(BTreeMap<String, PathBuf>, Vec<(St
     let mut projects: BTreeMap<String, PathBuf> = BTreeMap::new();
     let all_types = installed_types(&ws.root.join("node_modules"));
     let mut envs_failed = ctx.envs_failed.clone();
-    // core envs: their tsconfig from the installed Bit runtime
-    for (env_id, (_, _, paths)) in &by_env {
-        if !crate::env_policy::is_core_env(env_id) {
-            continue;
-        }
-        let Some(t) = core_env_tsconfig(ws, &configs_root, env_id, &all_types)? else { continue };
-        envs_failed.retain(|(e, _)| e != env_id);
-        for p in paths {
-            projects.insert(p.clone(), t.clone());
-        }
-    }
+    // core envs: no project. Legacy's check-types reads no env's tsconfig (only a tsconfig.json on disk), and no core
+    // env writes one unless workspace config writing is on: their files are checked in tsserver's inferred project
+    // (check_types.js's defaults), not with the core env's compile options (the aspect env's `strict`,
+    // `esModuleInterop`)
     // aspect-based envs (an older env: an aspect whose provider registers an env built on React's, no *.bit-env.js -
     // no config writers to ask): checked with the React env's tsconfig, as legacy checks them (their `useTypescript`
     // dev config isn't what legacy's check-types reads). Without one they were checked with TypeScript's defaults
@@ -764,9 +757,10 @@ fn save_ts_projects(state_path: &Path, fingerprint: &str, projects: BTreeMap<Str
     Ok((projects, envs_failed))
 }
 
-/// A core env's tsconfig for type checking: its compilerOptions from the installed Bit runtime (the aspect
-/// env's own; react's for react and node), with the react env's global declarations (style/asset modules).
-/// Only the options: the runtime file's `include` would pull Bit's own sources into every check.
+/// A core env's tsconfig for type checking (the aspect-based envs' project; core envs' own components get none): its
+/// compilerOptions from the installed Bit runtime (the aspect env's own; react's for react and node), with the react
+/// env's global declarations (style/asset modules). Only the options: the runtime file's `include` would pull Bit's
+/// own sources into every check.
 fn core_env_tsconfig(ws: &Workspace, configs_root: &Path, env_id: &str, types: &[String]) -> Result<Option<PathBuf>> {
     let Ok(bit) = ws.root.join("node_modules").join(crate::install::BIT_RUNTIME).canonical() else { return Ok(None) };
     let Some(teambit) = bit.parent() else { return Ok(None) };
