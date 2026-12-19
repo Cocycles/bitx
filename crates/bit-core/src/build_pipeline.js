@@ -568,26 +568,47 @@ function capsuleTsconfigs(dir) {
  * reproduce Ripple's actual outcome instead of failing earlier with a different error. It changes nothing else in
  * the env's config: bitx never adds compiler options (`rewriteRelativeImportExtensions`, `allowImportingTsExtensions`)
  * that legacy and Ripple don't.
+ *
+ * A reference by dir whose `tsconfig.json` is there names that file, as the pre-build names it when it finds it:
+ * the pre-build writes every capsule's tsconfig at once, and whether a dependency's was written by the time its
+ * dependent's checks for it is a race - the same build's capsule would say `<dep>` one run, `<dep>/tsconfig.json`
+ * the next (the same project to TypeScript). A capsule's files are its tasks' cache key (crate::task_cache): a
+ * dependent's tests and bundles would miss on a build that changed nothing.
  */
-function dropMissingReferences(dirs) {
+function settleReferences(dirs) {
   const changed = [];
   for (const dir of dirs) {
     for (const file of capsuleTsconfigs(dir)) {
+      let text;
       let config;
       try {
-        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+        text = fs.readFileSync(file, 'utf8');
+        config = JSON.parse(text);
       } catch {
         continue;
       }
       if (!Array.isArray(config.references)) continue;
-      const kept = config.references.filter((r) => {
-        if (!r || typeof r.path !== 'string') return true;
+      let rewritten = false;
+      const kept = [];
+      for (const r of config.references) {
+        if (!r || typeof r.path !== 'string') {
+          kept.push(r);
+          continue;
+        }
         const p = path.resolve(dir, r.path);
-        return fs.existsSync(/\.json$/.test(p) ? p : path.join(p, 'tsconfig.json'));
-      });
-      if (kept.length === config.references.length) continue;
+        const byDir = !/\.json$/.test(p);
+        if (!fs.existsSync(byDir ? path.join(p, 'tsconfig.json') : p)) {
+          rewritten = true;
+          continue;
+        }
+        if (byDir) rewritten = true;
+        kept.push(byDir ? { ...r, path: path.join(r.path, 'tsconfig.json') } : r);
+      }
+      if (!rewritten) continue;
       config.references = kept;
-      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      // (in the file's own indentation: the pre-build's, whether a race left anything to rewrite or not)
+      const indent = (/^\{\r?\n([ \t]+)"/.exec(text) || [])[1] || 2;
+      fs.writeFileSync(file, JSON.stringify(config, null, indent));
       changed.push(file);
     }
   }
@@ -1065,7 +1086,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   // (every pre-build has run: the tsconfigs are written)
   const graphDirs = new Map();
   for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) graphDirs.set(bare(c.component.id), c.path);
-  debugDiagnostics('references dropped', dropMissingReferences([...new Set(graphDirs.values())]));
+  debugDiagnostics('references settled', settleReferences([...new Set(graphDirs.values())]));
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none

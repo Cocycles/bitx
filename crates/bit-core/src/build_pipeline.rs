@@ -2177,7 +2177,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "errorText", "recordCompileOnlyError", "recordedCompileOnlyError", "setAsideCompileOnly"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "settleReferences", "errorText", "recordCompileOnlyError", "recordedCompileOnlyError", "setAsideCompileOnly"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\nconst NO_MESSAGE = 'no message';\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -2444,7 +2444,8 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
 
     /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't
     /// TypeScript's: a no-op compiler copying sources for Node's type stripping) is dropped: TypeScript stops the
-    /// whole compile on it ("TS5083: Cannot read file"). References to a tsconfig that's there stay.
+    /// whole compile on it ("TS5083: Cannot read file"). References to a tsconfig that's there stay (by its dir: as
+    /// its file).
     #[test]
     fn a_reference_to_a_capsule_without_a_tsconfig_is_dropped() {
         let root = std::env::temp_dir().join(format!("bitx-refs-{}", uuid::Uuid::new_v4().simple()));
@@ -2459,7 +2460,7 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
         std::fs::write(root.join("ts-lib/tsconfig.build.json"), serde_json::json!({ "references": refs(&["ts-lib"]) }).to_string()).unwrap();
         let body = format!(
             "const root = {root:?};\n\
-             const changed = dropMissingReferences(['app', 'ts-lib', 'plain-lib'].map((d) => path.join(root, d)));\n\
+             const changed = settleReferences(['app', 'ts-lib', 'plain-lib'].map((d) => path.join(root, d)));\n\
              const app = JSON.parse(fs.readFileSync(path.join(root, 'app/tsconfig.json'), 'utf8'));\n\
              const rel = (f) => path.relative(root, f).split(path.sep).join('/');\n\
              console.log(JSON.stringify([changed.map(rel), app.references.map((r) => rel(r.path)), app.compilerOptions]));\n",
@@ -2468,7 +2469,32 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
         let out = run_host_script("refs", &body);
         let _ = std::fs::remove_dir_all(&root);
         let Some(out) = out else { return };
-        assert_eq!(out, r#"[["app/tsconfig.json"],["ts-lib","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
+        assert_eq!(out, r#"[["app/tsconfig.json","ts-lib/tsconfig.build.json"],["ts-lib/tsconfig.json","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
+    }
+
+    /// Whether the TypeScript pre-build found a dependency's tsconfig when it wrote its dependent's (it writes them all
+    /// at once: a race) doesn't show in the dependent's capsule - its files are its tasks' cache key. Both outcomes
+    /// end as the same file, byte for byte, in the pre-build's own format.
+    #[test]
+    fn a_capsules_references_are_the_same_whichever_tsconfig_the_pre_build_found_first() {
+        let root = std::env::temp_dir().join(format!("bitx-refs-race-{}", uuid::Uuid::new_v4().simple()));
+        for d in ["found", "not-yet", "lib"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("lib/tsconfig.json"), "{}").unwrap();
+        let lib = root.join("lib");
+        // (legacy's pre-build: JSON.stringify(tsconfig, undefined, 2), the dependency's tsconfig or its dir)
+        let written = |reference: &Path| serde_json::to_string_pretty(&serde_json::json!({ "compilerOptions": { "composite": true }, "references": [{ "path": reference.to_string_lossy() }] })).unwrap();
+        std::fs::write(root.join("found/tsconfig.json"), written(&lib.join("tsconfig.json"))).unwrap();
+        std::fs::write(root.join("not-yet/tsconfig.json"), written(&lib)).unwrap();
+        let body = format!("console.log(JSON.stringify(settleReferences(['found', 'not-yet'].map((d) => path.join({root:?}, d))).length));\n", root = root.to_string_lossy());
+        let out = run_host_script("refs-race", &body);
+        let (found, not_yet) = (std::fs::read_to_string(root.join("found/tsconfig.json")).unwrap(), std::fs::read_to_string(root.join("not-yet/tsconfig.json")).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, "1", "only the reference by dir is rewritten");
+        assert_eq!(not_yet, found);
+        assert_eq!(found, written(&lib.join("tsconfig.json")));
     }
 
     /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"

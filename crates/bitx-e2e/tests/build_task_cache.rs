@@ -635,6 +635,29 @@ fn a_failed_test_is_never_served_from_the_cache() {
     assert_eq!([junit(&h, "comp1"), junit(&h, "comp2")], cached, "the cached build's junit reports are an uncached build's");
 }
 
+/// The TypeScript pre-build writes every capsule's tsconfig at once, and whether it found a dependency's by the time
+/// it wrote its dependent's is a race: it references `<dep>` or `<dep>/tsconfig.json` (CI saw both). The dependent's
+/// capsule - its tests' key - is the same either way: a build that changed nothing reuses them. (A preload delays the
+/// pre-build's check, so on the second build it always finds the dependency's tsconfig.)
+#[test]
+fn a_dependents_tests_are_reused_whichever_way_the_pre_builds_tsconfig_race_went() {
+    let h = tester_ws();
+    let cold = h.run("build -u --dir build");
+    assert!(cold.ok && test_runs(&h) == ["comp1", "comp2"], "{:?}\n{}", test_runs(&h), cold.out);
+    let delayed = h.path("delayed.log").to_string_lossy().replace('\\', "/");
+    h.write(
+        "delay-tsconfig-check.cjs",
+        &format!(
+            "const fs = require('fs');\nconst access = fs.access;\nfs.access = function (p, ...rest) {{\n  if (typeof p === 'string' && /capsules[\\\\/][^\\\\/]+[\\\\/]comp\\d[\\\\/]tsconfig\\.json$/.test(p)) {{\n    fs.appendFileSync('{delayed}', p + '\\n');\n    return void setTimeout(() => access.call(fs, p, ...rest), 300);\n  }}\n  return access.call(fs, p, ...rest);\n}};\n"
+        ),
+    );
+    let preload = format!("--require {}", h.path("delay-tsconfig-check.cjs").to_string_lossy().replace('\\', "/"));
+    let warm = h.run_with("build -u --dir build", &[("NODE_OPTIONS", preload.as_str())]);
+    assert!(!fs::read_to_string(h.path("delayed.log")).unwrap_or_default().is_empty(),"the pre-build's check wasn't delayed: {}", warm.out);
+    assert!(reused(&warm.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "{}", warm.out);
+    assert_eq!(test_runs(&h).len(), 2, "the tests ran again: {}", warm.out);
+}
+
 /// What a component's tests depend on beyond its runtime dependencies misses it too: a component its spec alone
 /// imports (a dev dependency), and the workspace's config.
 #[test]
