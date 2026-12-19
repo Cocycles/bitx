@@ -1018,3 +1018,131 @@ fn a_mixed_env_build_with_two_compile_tasks_reuses_what_didnt_change() {
     }
     check_uncached(&compile_outputs(&h, &comps), "the bottom component's edit");
 }
+
+/// A component's compile reads the `@types` packages the capsules root has, which the build dedupes over its
+/// components (legacy's isolator): `reader` declares none and reads `@types/ci-matchers`' global. Built with `five`
+/// (declaring 5.9.5) the root has 5.9.5 and it compiles; built with `six1` and `six2` (6.0.0, as the workspace's root)
+/// the root has 6.0.0, without that global - an uncached build fails it, and so does a cached one: reader's inputs
+/// are the same, the root's packages aren't.
+#[test]
+fn a_compile_reads_the_root_types_the_builds_components_dedupe_to() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    for (v, name) in [("5.9.5", "ciMatchersFive"), ("6.0.0", "ciMatchersSix")] {
+        reg.publish(&h, &Package::new("@types/ci-matchers", v).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", &format!("declare const {name}: number;\n")));
+    }
+    h.write("reader/index.ts", "export const read: number = ciMatchersFive;\n");
+    for c in ["five", "six1", "six2"] {
+        h.write(&format!("{c}/index.ts"), &format!("export const {c} = 1;\n"));
+    }
+    for c in ["reader", "five", "six1", "six2"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install @types/ci-matchers@6.0.0");
+    h.bit("deps set five @types/ci-matchers@5.9.5");
+    for c in ["six1", "six2"] {
+        h.bit(&format!("deps set {c} @types/ci-matchers@6.0.0"));
+    }
+    h.bit("install");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let first = h.run_with("build reader five --dir build", &all);
+    assert!(first.ok, "{}", first.out);
+
+    let missing = "Cannot find name 'ciMatchersFive'";
+    let uncached = h.run_with("build reader six1 six2 --dir build", &[all[0], NO_CACHE[0]]);
+    assert!(!uncached.ok && uncached.out.contains(missing), "the uncached build with the root at 6.0.0: {}", uncached.out);
+    let cached = h.run_with("build reader six1 six2 --dir build", &all);
+    assert!(!cached.ok && cached.out.contains(missing), "a cached build reused reader's compile against another root: {}", cached.out);
+    assert_eq!(report(&cached.out), report(&uncached.out));
+
+    // and with five again: the first build's compile
+    let again = h.run_with("build reader five --dir build", &all);
+    assert!(again.ok && reused(&again.out, TS_COMPILE).is_some_and(|l| l.contains("2 of 2")), "{}", again.out);
+}
+
+/// The multiple-compilers env ([`crate::multiple_compilers_legacy::ENV_FILE`]) with a TypeScript transformer on its
+/// declarations compiler that puts `marker` at the top of every file it emits JavaScript for.
+fn env_with_transformer(marker: &str) -> String {
+    let at = ".setShouldCopyNonSupportedFiles(false);";
+    let transformers = format!("config.raw.typescriptTransformers = {{ before: [(ctx) => (sf) => ctx.factory.updateSourceFile(sf, [ctx.factory.createExpressionStatement(ctx.factory.createStringLiteral('{marker}')), ...sf.statements])] }};");
+    let env = crate::multiple_compilers_legacy::ENV_FILE;
+    assert!(env.contains(at));
+    env.replacen(at, &format!("{at}\n      {transformers}"), 1)
+}
+
+/// comp1 and comp3 on the multiple-compilers env (`env_file`), comp2 and comp4 on `teambit.harmony/node`, each
+/// importing the next.
+fn mixed_graph_with(env_file: &str) -> Helper {
+    use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
+    let h = Helper::with_remote("remote");
+    populate_ts(&h, 4);
+    let env = set_babel_with_ts_from(&h, env_file);
+    for (c, e) in [("comp1", format!("remote/{env}")), ("comp2", "teambit.harmony/node".into()), ("comp3", format!("remote/{env}")), ("comp4", "teambit.harmony/node".into())] {
+        add_ext_to_variant(&h, c, &e, json!({}));
+    }
+    h.bit("compile");
+    h
+}
+
+/// A component whose project references reach another env's capsule: its env's TypeScript build writes that capsule's
+/// outputs when it compiles first - with its own transformers (here one marking what it emits) - and the other env
+/// then takes them as built. Reused, it wouldn't run: the other env would compile the capsule itself, unmarked. Their
+/// compile isn't cached; every build writes what an uncached one does.
+#[test]
+fn a_compile_whose_project_references_cross_into_another_envs_emit_isnt_cached() {
+    let marker = "emitted by the multiple-compilers env";
+    let h = mixed_graph_with(&env_with_transformer(marker));
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let comps = ["comp1", "comp2", "comp3", "comp4"];
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok, "{}", cold.out);
+    let cold_output = compile_outputs(&h, &comps);
+    assert!(String::from_utf8_lossy(&cold_output[3]["dist/index.js"]).contains(marker), "the multiple-compilers env's build wrote comp4's dist: {}", String::from_utf8_lossy(&cold_output[3]["dist/index.js"]));
+    for _ in 0..2 {
+        let warm = h.run_with("build -u --dir build", &all);
+        assert!(warm.ok, "{}", warm.out);
+        assert_eq!(compile_outputs(&h, &comps), cold_output, "a cached build's dists aren't the uncached one's");
+        for (task, env) in [("BabelCompiler", "remote/multiple-compilers-env"), ("TypescriptCompiler", "remote/multiple-compilers-env"), (TS_COMPILE, "teambit.harmony/node")] {
+            assert!(reused_in(&warm.out, task, env).is_none(), "{task}: {}", warm.out);
+        }
+    }
+    let uncached = h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+    assert!(uncached.ok, "{}", uncached.out);
+    assert_eq!(compile_outputs(&h, &comps), cold_output);
+}
+
+/// An env that compiles with workspace code outside its own dir (a Babel plugin in the workspace's `shared/`, not a
+/// component - nothing in the build's graph - putting its marker at the top of every file): the env's key is its own
+/// dir's, so a change of the plugin doesn't reach it. The env's compile isn't cached; the plugin's change is in the
+/// next build's dists, as uncached. (Another workspace component the env imports is in its components' keys through
+/// the graph: a component depends on its env, the env on it.)
+#[test]
+fn an_env_compiling_with_workspace_code_outside_its_dir_isnt_cached() {
+    use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
+    let h = Helper::with_remote("remote");
+    let plugin = |marker: &str| format!("module.exports.plugin = ({{ types: t }}) => ({{ visitor: {{ Program(path) {{ path.unshiftContainer('body', t.expressionStatement(t.stringLiteral('{marker}'))); }} }} }});\n");
+    h.write("shared/plugin.cjs", &plugin("plugin-one"));
+    populate_ts(&h, 2);
+    let babel = "const babelConfig = require('./babel.config.json');";
+    let env_file = crate::multiple_compilers_legacy::ENV_FILE;
+    assert!(env_file.contains(babel));
+    let env_file = env_file.replacen(babel, "const babelConfig = { ...require('./babel.config.json'), plugins: [...require('./babel.config.json').plugins, require(require('path').join(process.cwd(), 'shared/plugin.cjs')).plugin] };", 1);
+    let env = set_babel_with_ts_from(&h, &env_file);
+    for c in ["comp1", "comp2"] {
+        add_ext_to_variant(&h, c, &format!("remote/{env}"), json!({}));
+    }
+    h.bit("compile");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let dist = |h: &Helper| String::from_utf8_lossy(&compile_output(h, "comp1")["dist/index.js"]).to_string();
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && dist(&h).contains("plugin-one"), "{}\n{}", cold.out, dist(&h));
+
+    h.write("shared/plugin.cjs", &plugin("plugin-two"));
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok, "{}", warm.out);
+    assert!(dist(&h).contains("plugin-two"), "a cached build kept the plugin's old output: {}", dist(&h));
+    for task in ["BabelCompiler", "TypescriptCompiler"] {
+        assert!(reused_in(&warm.out, task, "remote/multiple-compilers-env").is_none(), "{task}: {}", warm.out);
+    }
+}

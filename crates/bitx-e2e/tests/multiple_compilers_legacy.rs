@@ -33,7 +33,7 @@ const BABEL_CONFIG: &str = r#"{
 }
 "#;
 
-const ENV_FILE: &str = r#"import { EnvsMain, EnvsAspect } from '@teambit/envs';
+pub(crate) const ENV_FILE: &str = r#"import { EnvsMain, EnvsAspect } from '@teambit/envs';
 import { ReactAspect, ReactMain } from '@teambit/react';
 import { BabelAspect, BabelMain } from '@teambit/babel';
 import type { CompilerMain } from '@teambit/compiler';
@@ -173,7 +173,7 @@ fn workspace_jsonc(h: &Helper) -> Value {
 }
 
 /// `extensions.addExtensionToVariant(variant, ext, config)`.
-fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
+pub(crate) fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
     let mut v = workspace_jsonc(h);
     v["teambit.workspace/variants"][variant][ext] = config;
     h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
@@ -181,8 +181,13 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value) {
 
 /// `env.setBabelWithTsHarmony()`: returns the env name.
 fn set_babel_with_ts(h: &Helper) -> &'static str {
+    set_babel_with_ts_from(h, ENV_FILE)
+}
+
+/// [`set_babel_with_ts`] with `env_file` as the env's code (a variant of [`ENV_FILE`]).
+pub(crate) fn set_babel_with_ts_from(h: &Helper, env_file: &str) -> &'static str {
     h.write(&format!("{ENV}/babel.config.json"), BABEL_CONFIG);
-    h.write(&format!("{ENV}/multiple-compilers-env.extension.ts"), ENV_FILE);
+    h.write(&format!("{ENV}/multiple-compilers-env.extension.ts"), env_file);
     h.write(&format!("{ENV}/index.ts"), ENV_INDEX);
     h.write(&format!("{ENV}/ts/tsconfig.json"), TS_CONFIG);
     h.bit(&format!("add {ENV}"));
@@ -206,7 +211,7 @@ fn set_babel_with_ts(h: &Helper) -> &'static str {
 }
 
 /// `fixtures.populateComponentsTS(n)`.
-fn populate_ts(h: &Helper, n: usize) {
+pub(crate) fn populate_ts(h: &Helper, n: usize) {
     for i in 1..=n {
         let body = if i == n {
             format!("export default () => 'comp{i}';")

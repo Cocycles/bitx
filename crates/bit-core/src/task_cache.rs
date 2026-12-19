@@ -14,9 +14,12 @@
 //! file but `node_modules` and the other tasks' `artifacts/`, its package.json with its dependencies' versions), the
 //! capsules of the build's components it reaches (its dependencies' dists, transitively - a dependency outside the
 //! build compiled only for its declarations among them), its aspects' config, the
-//! task, the env (its id and its code), the workspace's install (lockfiles, the install plan: every package version,
-//! the bundler's and the linter's plugins among them), the workspace config, Bit's runtime, bitx and Node. Anything
-//! else changing is a miss. Two things are left out for a task whose output doesn't depend on them (the host says
+//! task, the env (its id and its code - a lookup whose env code dir the host can't find isn't cached), the packages
+//! the capsules root and each of those capsules resolve (which copy each one links: the build dedupes the root's
+//! `@types` packages over its components, so another set of components can give a capsule's compile other implicit
+//! type libraries), the workspace's install (lockfiles, the install plan: every package version, the bundler's and
+//! the linter's plugins among them), the workspace config, Bit's runtime, bitx and Node. Anything else changing is a
+//! miss. Two things are left out for a task whose output doesn't depend on them (the host says
 //! which, per task): the versions in the capsules' package.json (`version_independent`: a linter's results are the
 //! same after a version bump; a preview bundle embeds the component's version and keeps them) and the capsule's
 //! absolute dir (`path_independent`: the capsules root a result mentions is stored as a placeholder and put back as
@@ -39,7 +42,7 @@ use serde_json::{json, Value};
 use crate::workspace::Workspace;
 
 /// Bumped when what an entry holds, or how a key is computed, changes.
-const FORMAT: &str = "bitx-task-cache-2";
+const FORMAT: &str = "bitx-task-cache-3";
 /// A task's own files (other tasks' artifacts aren't an input of the task: a test run's junit report, a schema).
 const ARTIFACTS_DIR: &str = "artifacts";
 /// The entries kept per component and task: a build at other inputs (another branch, a version bump, a revert)
@@ -223,6 +226,58 @@ fn links(dir: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     walk(dir, "", &mut out);
     out
+}
+
+/// The packages a `node_modules` resolves (its top-level entries and a scope's, `@x/y`): each one's link target, a
+/// real dir as `dir` (dot entries - `.bin`, `.cache`, the store - left out). What [`tree`] leaves out of a capsule
+/// and of the capsules root: which copy of a package each resolves (a store copy's path has its version, as a
+/// package the build root fetched has), as the build linked them for its components (the root's `@types` packages
+/// deduped over the build's components, each capsule's own versions).
+fn resolved_packages(nm: &Path) -> Vec<(String, String)> {
+    fn entries(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            let full = format!("{prefix}{name}");
+            // (Bit's own link dir for loading the workspace's aspects in its process - made by the first build that
+            // loads them - no component's code imports)
+            if full == "@teambit/_local" {
+                continue;
+            }
+            if kind.is_symlink() {
+                let target = std::fs::read_link(e.path()).map(|t| t.to_string_lossy().to_string()).unwrap_or_default();
+                out.push((full, target));
+            } else if kind.is_dir() && prefix.is_empty() && name.starts_with('@') {
+                entries(&e.path(), &format!("{name}/"), out);
+            } else if kind.is_dir() {
+                out.push((full, "dir".into()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    entries(nm, "", &mut out);
+    out.sort();
+    out
+}
+
+/// [`resolved_packages`] as a key part: as they are, and path-independent (the capsules root and the workspace in
+/// the link targets as placeholders).
+fn resolved_digests(nm: &Path, roots: &[String], ws_root: &Path) -> [String; 2] {
+    let lines: Vec<String> = resolved_packages(nm).into_iter().map(|(n, t)| format!("{n} {t}")).collect();
+    let text = lines.join("\n");
+    let relocated = roots.iter().filter(|r| !r.is_empty()).fold(text.clone(), |t, r| t.replace(r.as_str(), CAPSULES_ROOT));
+    let relocated = if ws_root.as_os_str().is_empty() { relocated } else { without_workspace_path(&relocated, ws_root) };
+    let digests = [crate::hash::sha1_hex(text.as_bytes()), crate::hash::sha1_hex(relocated.as_bytes())];
+    if let Some(dump) = std::env::var_os("BITX_TASK_CACHE_DUMP") {
+        // (each state of a node_modules a file of its own: two builds' differ in their names)
+        let _ = std::fs::create_dir_all(&dump);
+        let _ = std::fs::write(Path::new(&dump).join(format!("packages-{}-{}.txt", slug(&nm.to_string_lossy()), &digests[0][..12])), &text);
+    }
+    digests
 }
 
 /// The digest of a tree's files as a task's input, `skip`: a top-level dir left out.
@@ -546,6 +601,14 @@ pub struct BuildCache {
     ws_root: PathBuf,
     /// the package names of the build's components (their version specs aren't a version-independent input)
     packages: BTreeSet<String>,
+    /// what the capsules root's `node_modules` resolves ([`resolved_digests`]: as it is, path-independent): every
+    /// capsule's packages it doesn't have itself - an `@types` package its compile takes as an implicit type library,
+    /// a package it reaches without declaring it. The build decides them for its components (legacy's dedupe of the
+    /// build's versions): another set of components can resolve another copy
+    root_packages: [String; 2],
+    /// each capsule's own `node_modules` resolved ([`resolved_digests`]), by id: the versions it gets that the root's
+    /// aren't
+    own_packages: HashMap<String, [String; 2]>,
     /// the capsule files the components of a lookup were keyed on (they and the capsules they reach), by task and env
     inputs: HashMap<(String, String), HashMap<String, BTreeMap<String, String>>>,
     /// each missed component's key inputs at its lookup, by task: the capsules (it and those it reaches)
@@ -582,24 +645,37 @@ impl BuildCache {
     /// the build compiled for their declarations.
     pub fn new(ws: &Workspace, bit: &Path, node: &Path, capsules: &[crate::build_pipeline::Capsule], compile_only: &[crate::build_pipeline::Capsule]) -> Self {
         let dir = workspace_dir(ws);
-        let all = capsules.iter().chain(compile_only);
+        let all: Vec<&crate::build_pipeline::Capsule> = capsules.iter().chain(compile_only).collect();
+        let in_root = capsules.first().map(|c| c.dir.clone());
+        let (root_packages, own_packages) = Self::resolved(in_root.as_deref(), all.iter().map(|c| (c.id.to_string(), c.dir.as_path())), &ws.root);
         BuildCache {
             store: enabled().then(|| Store::new(dir.join("build"), tasks_root())),
             base: build_base(workspace_digest(ws), bit, node, &bitx_identity()),
-            capsules: all.clone().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
-            in_root: capsules.first().map(|c| c.dir.clone()),
+            capsules: all.iter().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
+            in_root,
             ws_root: ws.root.clone(),
-            packages: all.map(|c| c.package.clone()).collect(),
+            packages: all.iter().map(|c| c.package.clone()).collect(),
+            root_packages,
+            own_packages,
             inputs: HashMap::new(),
             keyed_on: HashMap::new(),
         }
+    }
+
+    /// What the capsules root (`in_root`'s parent) and each capsule resolve ([`resolved_digests`]): the build linked
+    /// them before it starts, they stay as they are through it.
+    fn resolved<'a>(in_root: Option<&Path>, capsules: impl Iterator<Item = (String, &'a Path)>, ws_root: &Path) -> ([String; 2], HashMap<String, [String; 2]>) {
+        let roots = in_root.map(|d| capsules_root_of(d).1).unwrap_or_default();
+        let root = in_root.and_then(Path::parent).map(|r| resolved_digests(&r.join("node_modules"), &roots, ws_root)).unwrap_or_default();
+        (root, capsules.map(|(id, dir)| (id, resolved_digests(&dir.join("node_modules"), &roots, ws_root))).collect())
     }
 
     #[cfg(test)]
     fn for_test(store: PathBuf, capsules: HashMap<String, PathBuf>) -> Self {
         let packages = capsules.keys().map(|id| format!("@{}", id.replace('/', "."))).collect();
         let in_root = capsules.values().next().cloned();
-        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, in_root, ws_root: PathBuf::new(), packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
+        let (root_packages, own_packages) = Self::resolved(in_root.as_deref(), capsules.iter().map(|(id, d)| (id.clone(), d.as_path())), Path::new(""));
+        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, in_root, ws_root: PathBuf::new(), packages, root_packages, own_packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
     }
 
     pub fn handle(&mut self, msg: &Value) -> Value {
@@ -607,6 +683,11 @@ impl BuildCache {
             Some("lookup") => self.lookup(msg),
             Some("store") => self.put(msg),
             Some("restore") => self.restore(msg),
+            // (the host's why a task isn't cached, for bitx's log)
+            Some("note") => {
+                crate::progress::log(&format!("task cache: {}", msg["text"].as_str().unwrap_or_default()));
+                Ok(json!({}))
+            }
             other => Err(anyhow::anyhow!("unknown cache op {other:?}")),
         };
         r.unwrap_or_else(|e| {
@@ -680,12 +761,17 @@ impl BuildCache {
         let mut d = Digest::default();
         d.part("base", self.base.as_bytes()).part("task", task.as_bytes()).part("env", env.as_bytes());
         d.part("mode", format!("versions:{}, path:{}", !version_independent, !path_independent).as_bytes());
-        if let Some(dir) = msg["envDir"].as_str().filter(|d| !d.is_empty()) {
-            // (an env in the workspace is hashed at its path: path-independent, at the workspace's)
-            let code = code_digest(Path::new(dir));
-            let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
-            d.part("env-code", code.as_bytes());
-        }
+        // (an env whose code the host couldn't find: nothing it ran is known - not cached)
+        let Some(env_dir) = msg["envDir"].as_str().filter(|d| !d.is_empty()) else {
+            crate::progress::log(&format!("task cache {task}: not cached: the env's code dir is unknown ({env})"));
+            return Ok(json!({ "off": true }));
+        };
+        // (an env in the workspace is hashed at its path: path-independent, at the workspace's)
+        let code = code_digest(Path::new(env_dir));
+        let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
+        d.part("env-code", code.as_bytes());
+        // the packages the capsules root resolves for every capsule (`@types` deduped over the build's components)
+        d.part("root-packages", self.root_packages[usize::from(path_independent)].as_bytes());
         // (path-independent: the capsules root and the workspace in the host's part - a linter's or a tester's config
         // naming a file in them - as placeholders)
         let roots = self.in_root.as_ref().map(|dir| capsules_root_of(dir).1).filter(|_| path_independent).unwrap_or_default();
@@ -743,14 +829,18 @@ impl BuildCache {
                 k.part("dir", dir.to_string_lossy().as_bytes());
             }
             k.part("tree", own.as_bytes());
+            let resolved = |n: &str| self.own_packages.get(n).map(|p| p[usize::from(path_independent)].as_str()).unwrap_or("");
+            k.part("own-packages", resolved(id).as_bytes());
             k.part("config", canonical_json(&c["config"]).as_bytes());
             for dep in &closures[id] {
                 k.part("dep", dep.as_bytes()).part("dep-tree", digests.get(dep).map(String::as_str).unwrap_or("outside the build").as_bytes());
+                k.part("dep-packages", resolved(dep).as_bytes());
             }
             if let Some(dump) = std::env::var_os("BITX_TASK_CACHE_DUMP") {
                 // every input file of the key, for comparing two builds' keys
-                let mut lines = vec![format!("shared {shared}"), format!("config {}", c["config"])];
+                let mut lines = vec![format!("shared {shared}"), format!("config {}", c["config"]), format!("root-packages {}", self.root_packages[usize::from(path_independent)])];
                 for n in std::iter::once(&id.to_string()).chain(closures[id].iter()) {
+                    lines.push(format!("{n} own-packages {}", resolved(n)));
                     for (rel, h) in trees.get(n).into_iter().flatten() {
                         lines.push(format!("{n} {rel} {h}"));
                     }
@@ -1033,6 +1123,9 @@ pub fn lint_totals<'a>(rows: impl Iterator<Item = &'a Value> + Clone, keys: &[St
 mod tests {
     use super::*;
 
+    /// The env's code dir of the tests' lookups (none: its digest is an empty tree's).
+    const TEST_ENV_DIR: &str = "/nonexistent/bitx-test-env";
+
     fn test_store(tmp: &Path, max_bytes: Option<u64>) -> Store {
         Store { root: tmp.join("store/build"), gc_root: tmp.join("store"), max_bytes, stored: std::cell::Cell::new(false) }
     }
@@ -1089,7 +1182,7 @@ mod tests {
     fn preview_lookup(reversed: bool) -> Value {
         let config = if reversed { json!([["teambit.envs/envs", { "env": "x", "options": { "b": 2, "a": 1 } }]]) } else { json!([["teambit.envs/envs", { "options": { "a": 1, "b": 2 }, "env": "x" }]]) };
         json!({
-            "op": "lookup", "task": { "aspectId": "teambit.preview/preview", "name": "GeneratePreview" }, "env": "teambit.harmony/node",
+            "op": "lookup", "task": { "aspectId": "teambit.preview/preview", "name": "GeneratePreview" }, "env": "teambit.harmony/node", "envDir": TEST_ENV_DIR,
             "files": true, "together": true, "graph": { "s/comp1": ["s/comp2"], "s/comp2": [] },
             "components": [{ "id": "s/comp1", "config": config }, { "id": "s/comp2", "config": config }],
         })
@@ -1233,7 +1326,7 @@ mod tests {
     /// linter's, else as a preview's (no files kept: the result only).
     fn mode_lookup(independent: bool, env: &str) -> Value {
         json!({
-            "op": "lookup", "task": { "aspectId": "teambit.defender/linter", "name": "Lint" }, "env": env,
+            "op": "lookup", "task": { "aspectId": "teambit.defender/linter", "name": "Lint" }, "env": env, "envDir": TEST_ENV_DIR,
             "versionIndependent": independent, "pathIndependent": independent,
             "graph": { "s/comp1": ["s/comp2"], "s/comp2": [] },
             "components": [{ "id": "s/comp1", "config": null }, { "id": "s/comp2", "config": null }],
@@ -1321,7 +1414,7 @@ mod tests {
         let (tmp, mut cache) = two_capsules();
         let caps = tmp.join("capsules");
         let task = json!({ "aspectId": "teambit.preview/preview", "name": "GeneratePreview" });
-        let lookup = |id: &str, env: &str| json!({ "op": "lookup", "task": task, "env": env, "files": true, "graph": {}, "components": [{ "id": id, "config": null }] });
+        let lookup = |id: &str, env: &str| json!({ "op": "lookup", "task": task, "env": env, "envDir": TEST_ENV_DIR, "files": true, "graph": {}, "components": [{ "id": id, "config": null }] });
         let first = cache.handle(&lookup("s/comp1", "env-a"));
         let second = cache.handle(&lookup("s/comp2", "env-b"));
         for (c, answer) in [("comp1", &first), ("comp2", &second)] {
@@ -1339,7 +1432,7 @@ mod tests {
     /// its hits' files written later (`deferRestore`).
     fn compile_lookup() -> Value {
         json!({
-            "op": "lookup", "task": { "aspectId": "teambit.compilation/compiler", "name": "TSCompiler" }, "env": "e",
+            "op": "lookup", "task": { "aspectId": "teambit.compilation/compiler", "name": "TSCompiler" }, "env": "e", "envDir": TEST_ENV_DIR,
             "files": true, "deferRestore": true, "versionIndependent": true,
             "graph": { "s/comp1": ["s/comp2", "s/dep"], "s/comp2": [], "s/dep": [] },
             "components": [{ "id": "s/comp1", "config": null }, { "id": "s/comp2", "config": null }],
@@ -1425,6 +1518,55 @@ mod tests {
         let answer = cache.handle(&compile_lookup());
         assert_eq!(answer["entries"]["s/comp1"]["hit"], false, "{answer}");
         assert_eq!(answer["entries"]["s/comp2"]["hit"], true, "{answer}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The copy of a package the capsules root resolves (an `@types` package the build deduped over its components:
+    /// another set of components, another version) and a capsule's own version of one are inputs: another one misses
+    /// - the capsule, and what reaches it - and the first one hits again.
+    #[cfg(unix)]
+    #[test]
+    fn the_packages_the_capsules_root_and_a_capsule_resolve_are_in_the_keys() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-resolved-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let link = |at: &Path, to: &str| {
+            let _ = std::fs::remove_file(at);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+        };
+        let types = caps.join("node_modules/@types/node");
+        let at = |v: &str| format!("../.pnpm/@types+node@{v}/node_modules/@types/node");
+        link(&types, &at("20.0.0"));
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        compile(&mut cache, &caps, "compiled");
+        let hits = |answer: &Value| ["s/comp1", "s/comp2"].map(|id| answer["entries"][id]["hit"] == true);
+
+        link(&types, &at("16.0.0"));
+        let mut other = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let answer = other.handle(&compile_lookup());
+        assert_eq!(hits(&answer), [false, false], "another root @types/node: {answer}");
+
+        link(&types, &at("20.0.0"));
+        let mut again = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let answer = again.handle(&compile_lookup());
+        assert_eq!(hits(&answer), [true, true], "the first root again: {answer}");
+
+        let capsules = compile_capsules(&tmp);
+        link(&caps.join("comp2/node_modules/react"), "../../node_modules/.pnpm/react@19.0.0/node_modules/react");
+        let mut own = BuildCache::for_test(tmp.join("store"), capsules);
+        let answer = own.handle(&compile_lookup());
+        assert_eq!(hits(&answer), [false, false], "comp2's own react (comp1 reaches comp2): {answer}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A lookup without the env's code dir (the host couldn't resolve it) isn't cached: nothing it ran is known.
+    #[test]
+    fn a_lookup_without_the_envs_code_isnt_cached() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-no-env-{}", uuid::Uuid::new_v4().simple()));
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let mut lookup = compile_lookup();
+        lookup.as_object_mut().unwrap().remove("envDir");
+        assert_eq!(cache.handle(&lookup)["off"], true);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
