@@ -125,6 +125,12 @@ fn reused(out: &str, task: &str) -> Option<String> {
     Some(out[at..].lines().next().unwrap().to_string())
 }
 
+/// [`reused`] for one env's task: `env`'s line (a task of the same name in two envs has a line for each).
+fn reused_in(out: &str, task: &str, env: &str) -> Option<String> {
+    let start = format!("bitx: {task} reused its cached results for ");
+    out.lines().find(|l| l.starts_with(&start) && l.ends_with(&format!("({env})"))).map(String::from)
+}
+
 /// comp1 -> comp2 on the node env, each with a composition (its preview bundles the component's code).
 fn preview_ws() -> Helper {
     let h = Helper::with_remote(R);
@@ -747,4 +753,268 @@ fn clear_cache_drops_the_task_cache() {
     assert!(fs::read_dir(&tasks).map(|d| d.count()).unwrap_or(0) == 0, "clear-cache left the task cache");
     let out = h.bit("build --dir build");
     assert!(reused(&out, "GeneratePreview").is_none(), "{out}");
+}
+
+// ---------------------------------------------------------------- the compile
+
+/// The node env's compile task (TypeScript, a project per capsule).
+const TS_COMPILE: &str = "TSCompiler";
+const COMP3_TS: &str = "export const comp3 = (): string => 'comp3';\n";
+
+/// `comp` importing `dep` by its package name, returning what its name and `dep()` make.
+fn ts_importing(comp: &str, dep: &str) -> String {
+    format!("import {{ {dep} }} from '@{R}/{dep}';\nexport const {comp} = () => '{comp} and ' + {dep}();\n")
+}
+
+/// comp1 -> comp2 -> comp3 in TypeScript on the node env: each one's compile reads its dependency's declarations,
+/// and its own (its return type, inferred) say what they say.
+fn ts_ws() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("comp3/index.ts", COMP3_TS);
+    h.write("comp2/index.ts", &ts_importing("comp2", "comp3"));
+    h.write("comp1/index.ts", &ts_importing("comp1", "comp2"));
+    for c in ["comp3", "comp2", "comp1"] {
+        h.bit(&format!("add {c}"));
+    }
+    for c in ["comp3", "comp2", "comp1"] {
+        h.bit(&format!("env set {c} teambit.harmony/node"));
+    }
+    h.bit("install");
+    h
+}
+
+/// What the compile left in `comp`'s capsule (`build/<comp>`, the last build's): its dist - but the preview's link
+/// file, named for the build - and its package.json (the compile runs with its source `types` taken out, put back
+/// after).
+fn compile_output(h: &Helper, comp: &str) -> BTreeMap<String, Vec<u8>> {
+    let mut out: BTreeMap<String, Vec<u8>> = files_under(&h.path(&format!("build/{comp}/dist"))).into_iter().filter(|(k, _)| !k.starts_with("preview-")).map(|(k, v)| (format!("dist/{k}"), v)).collect();
+    assert!(out.contains_key("dist/index.js") || out.contains_key("dist/index.d.ts"), "no compile output for {comp}: {:?}", out.keys().collect::<Vec<_>>());
+    out.insert("package.json".into(), fs::read(h.path(&format!("build/{comp}/package.json"))).unwrap());
+    out
+}
+
+fn compile_outputs(h: &Helper, comps: &[&str]) -> Vec<BTreeMap<String, Vec<u8>>> {
+    comps.iter().map(|c| compile_output(h, c)).collect()
+}
+
+/// A task kind's lines of a build's report (`BITX_BUILD_OUTPUT=all`: `Compiler`, `Tester`, …), without durations.
+fn task_rows(out: &str, kind: &str) -> Vec<String> {
+    out.lines()
+        // (not the live line's: a task taking long enough gets one)
+        .filter(|l| l.contains(&format!("[{kind}: ")) && !l.trim_start().starts_with("==>"))
+        .map(|l| l.rsplit_once(" · ").map(|(a, _)| a).unwrap_or(l))
+        .map(|l| l.rsplit_once(" successfully in ").map(|(a, _)| a).unwrap_or(l))
+        .map(|l| l.rsplit_once(" has failed in ").map(|(a, _)| a).unwrap_or(l).trim().to_string())
+        .collect()
+}
+
+/// The lines of a build's report that say how it went: every task's line, its errors and the totals (without
+/// durations).
+fn report(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| !l.contains("reused its cached results") && !l.contains("Completed successfully") && !l.contains("BITX_") && !l.trim().is_empty() && !l.trim_start().starts_with("==>"))
+        .filter(|l| l.contains("component:") || l.contains("error") || l.contains("Total ") || l.contains("not run") || l.contains("Failed task") || l.contains("has failed"))
+        .map(|l| l.rsplit_once(" · ").map(|(a, _)| a).unwrap_or(l))
+        .map(|l| l.rsplit_once(" has failed in ").map(|(a, _)| a).unwrap_or(l).trim().to_string())
+        .collect()
+}
+
+/// The compile reuses its output for the components whose inputs didn't change: their dist, declarations and
+/// build info put back byte for byte - what an uncached build (`BITX_TASK_CACHE=0`) writes - and their package.json
+/// as the build leaves it. `--no-cache` reuses nothing; a version bump (a tag of every component: its version and
+/// its dependencies') still reuses it, as an uncached build at the new versions writes it.
+#[test]
+fn a_second_build_reuses_the_compile_output_byte_for_byte() {
+    let h = ts_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let comps = ["comp1", "comp2", "comp3"];
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && reused(&cold.out, TS_COMPILE).is_none(), "{}", cold.out);
+    let cold_output = compile_outputs(&h, &comps);
+    assert!(String::from_utf8_lossy(&cold_output[1]["dist/index.d.ts"]).contains("comp2: () => string"), "{:?}", String::from_utf8_lossy(&cold_output[1]["dist/index.d.ts"]));
+
+    let warm = h.run_with("build -u --dir build", &all);
+    assert_eq!(reused(&warm.out, TS_COMPILE).as_deref(), Some("bitx: TSCompiler reused its cached results for 3 of 3 components (teambit.harmony/node)"), "{}", warm.out);
+    assert_eq!(compile_outputs(&h, &comps), cold_output, "the reused output is the files the first build's compile wrote");
+    assert_eq!(task_rows(&warm.out, "Compiler"), task_rows(&cold.out, "Compiler"));
+    assert_eq!(report(&warm.out), report(&cold.out));
+
+    let uncached = h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+    assert!(uncached.ok && reused(&uncached.out, TS_COMPILE).is_none(), "{}", uncached.out);
+    assert_eq!(compile_outputs(&h, &comps), cold_output, "an uncached build writes the same files");
+    let no_cache = h.run_with("build -u --dir build --no-cache", &all);
+    assert!(no_cache.ok && reused(&no_cache.out, TS_COMPILE).is_none(), "--no-cache reused the compile: {}", no_cache.out);
+
+    // a version bump: the compile's output doesn't depend on the versions in package.json
+    h.bit("tag -m bump --skip-build");
+    let bumped = h.run_with("build -u --dir build", &all);
+    assert!(reused(&bumped.out, TS_COMPILE).is_some_and(|l| l.contains("3 of 3")), "a version bump compiled again: {}", bumped.out);
+    let cached = compile_outputs(&h, &comps);
+    h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+    assert_eq!(compile_outputs(&h, &comps), cached, "the reused output at the new versions is an uncached build's");
+    assert!(String::from_utf8_lossy(&cached[0]["package.json"]).contains("0.0.1"), "{}", String::from_utf8_lossy(&cached[0]["package.json"]));
+}
+
+/// A component's compile reads its own capsule and the capsules it reaches (its dependencies' declarations): a
+/// leaf's edit compiles only the leaf; a dependency's change compiles it and its dependents; and a change and its
+/// revert (another branch and back) reuse what the first build compiled. Every build writes what an uncached one
+/// does.
+#[test]
+fn the_compile_runs_on_the_components_whose_inputs_changed_and_their_dependents() {
+    let h = ts_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let comps = ["comp1", "comp2", "comp3"];
+    let check_uncached = |cached: &[BTreeMap<String, Vec<u8>>], what: &str| {
+        let uncached = h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+        assert!(uncached.ok, "{}", uncached.out);
+        assert_eq!(compile_outputs(&h, &comps), cached, "{what}: the cached build's output isn't an uncached build's");
+    };
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok, "{}", cold.out);
+    let original = compile_outputs(&h, &comps);
+
+    // the leaf (nothing depends on it): only it compiles
+    h.write("comp1/index.ts", &format!("{}export const extra = 1;\n", ts_importing("comp1", "comp2")));
+    let leaf = h.run_with("build -u --dir build", &all);
+    assert!(reused(&leaf.out, TS_COMPILE).is_some_and(|l| l.contains("2 of 3")), "{}", leaf.out);
+    let leaf_output = compile_outputs(&h, &comps);
+    assert!(String::from_utf8_lossy(&leaf_output[0]["dist/index.d.ts"]).contains("extra"), "comp1 wasn't compiled from its new code");
+    check_uncached(&leaf_output, "a leaf's edit");
+
+    // comp3's API changes (its return type): comp3 compiles, and comp2 and comp1, whose declarations follow it
+    h.write("comp3/index.ts", "export const comp3 = (): number => 3;\n");
+    let dep = h.run_with("build -u --dir build", &all);
+    assert!(dep.ok && reused(&dep.out, TS_COMPILE).is_none(), "{}", dep.out);
+    let dep_output = compile_outputs(&h, &comps);
+    assert!(String::from_utf8_lossy(&dep_output[2]["dist/index.d.ts"]).contains("comp3: () => number"));
+    check_uncached(&dep_output, "a dependency's API change");
+
+    // back to the first state: everything the first build compiled is reused
+    h.write("comp1/index.ts", &ts_importing("comp1", "comp2"));
+    h.write("comp3/index.ts", COMP3_TS);
+    let reverted = h.run_with("build -u --dir build", &all);
+    assert!(reused(&reverted.out, TS_COMPILE).is_some_and(|l| l.contains("3 of 3")), "{}", reverted.out);
+    assert_eq!(compile_outputs(&h, &comps), original);
+}
+
+/// A failed compile is never kept: every build compiles the failing component again - and a dependent of it, whose
+/// own result may hang on it - and reports what an uncached build does, the tasks after the compile skipped alike;
+/// the component that didn't change is reused. Fixed, the build passes, its compile kept.
+#[test]
+fn a_failed_compile_is_never_served_from_the_cache_and_skips_what_an_uncached_one_does() {
+    let h = ts_ws();
+    h.write("comp3/comp3.spec.ts", "import { comp3 } from './index';\nit('runs', () => { expect(comp3()).toBe('comp3'); });\n");
+    h.bit("install");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok, "{}", cold.out);
+    h.write("comp2/index.ts", "import { comp3 } from '@cache-scope/comp3';\nexport const comp2 = (): number => comp3();\n");
+    let failed = h.run_with("build -u --dir build", &all);
+    assert!(!failed.ok && failed.out.contains("TS2322"), "{}", failed.out);
+    assert!(reused(&failed.out, TS_COMPILE).is_some_and(|l| l.contains("1 of 3")), "{}", failed.out);
+    let again = h.run_with("build -u --dir build", &all);
+    assert!(!again.ok, "{}", again.out);
+    assert!(reused(&again.out, TS_COMPILE).is_some_and(|l| l.contains("1 of 3")), "the failed compile was reused: {}", again.out);
+    let uncached = h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+    assert!(!uncached.ok, "{}", uncached.out);
+    assert_eq!(report(&again.out), report(&uncached.out), "the cached build reports what an uncached one does");
+    assert_eq!(task_rows(&again.out, "Tester"), task_rows(&uncached.out, "Tester"), "the tester is skipped alike");
+    assert!(task_rows(&again.out, "Tester").iter().any(|l| l.contains("not run")), "{}", again.out);
+
+    h.write("comp2/index.ts", &ts_importing("comp2", "comp3"));
+    let fixed = h.run_with("build -u --dir build", &all);
+    assert!(fixed.ok && reused(&fixed.out, TS_COMPILE).is_some_and(|l| l.contains("3 of 3")), "{}", fixed.out);
+}
+
+/// A dependency outside the build compiled only for its declarations (a workspace component the build reaches but
+/// doesn't build, never exported) is an input of its dependents' compile like a build component: its change compiles
+/// them again, with its new declarations, as an uncached build does - also a change of a dependency of its own.
+#[test]
+fn a_compile_only_dependencys_change_compiles_its_dependents_again() {
+    let h = ts_ws();
+    h.write("comp3/index.ts", "export const comp3 = (): number => 3;\n");
+    h.write("comp2/index.ts", "import { comp3 } from '@cache-scope/comp3';\nexport const comp2 = () => comp3();\n");
+    h.write("comp1/index.ts", "import { comp2 } from '@cache-scope/comp2';\nexport const comp1 = () => comp2();\n");
+    h.bit("compile");
+    // the build is comp1: comp2 and comp3 are compiled only for their declarations
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let cold = h.run_with("build comp1 --dir build", &all);
+    assert!(cold.ok && cold.out.contains("1 component"), "{}", cold.out);
+    let warm = h.run_with("build comp1 --dir build", &all);
+    assert!(reused(&warm.out, TS_COMPILE).is_some_and(|l| l.contains("1 of 1")), "{}", warm.out);
+    let before = compile_output(&h, "comp1");
+    assert!(String::from_utf8_lossy(&before["dist/index.d.ts"]).contains("comp1: () => number"), "{}", String::from_utf8_lossy(&before["dist/index.d.ts"]));
+
+    // only comp3 changes: comp1 reaches it through comp2
+    h.write("comp3/index.ts", "export const comp3 = (): boolean => true;\n");
+    h.bit("compile");
+    let changed = h.run_with("build comp1 --dir build", &all);
+    assert!(changed.ok, "{}", changed.out);
+    assert!(reused(&changed.out, TS_COMPILE).is_none(), "comp1's compile was reused though comp3 changed: {}", changed.out);
+    let cached = compile_output(&h, "comp1");
+    assert!(String::from_utf8_lossy(&cached["dist/index.d.ts"]).contains("comp1: () => boolean"), "{}", String::from_utf8_lossy(&cached["dist/index.d.ts"]));
+    h.run_with("build comp1 --dir build", &[all[0], NO_CACHE[0]]);
+    assert_eq!(compile_output(&h, "comp1"), cached);
+}
+
+/// An env compiling with two compile tasks (Babel for the JavaScript, TypeScript for the declarations) beside the
+/// node env's, their components depending on each other across them (comp1 and comp3 on the multiple-compilers
+/// env, comp2 and comp4 on the node env): each env's compile reused for a component only when every compile task of
+/// its env is; what every build writes is what an uncached one does; a top component's edit compiles it alone, the
+/// bottom one's compiles everything.
+#[test]
+fn a_mixed_env_build_with_two_compile_tasks_reuses_what_didnt_change() {
+    const MULTI: &str = "remote/multiple-compilers-env";
+    const NODE: &str = "teambit.harmony/node";
+    let h = crate::multiple_compilers_legacy::mixed_graph_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let comps = ["comp1", "comp2", "comp3", "comp4"];
+    let check_uncached = |cached: &[BTreeMap<String, Vec<u8>>], what: &str| {
+        let uncached = h.run_with("build -u --dir build", &[all[0], NO_CACHE[0]]);
+        assert!(uncached.ok, "{}", uncached.out);
+        assert_eq!(compile_outputs(&h, &comps), cached, "{what}: the cached build's output isn't an uncached build's");
+    };
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok, "{}", cold.out);
+    let cold_output = compile_outputs(&h, &comps);
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok, "{}", warm.out);
+    for task in ["BabelCompiler", "TypescriptCompiler"] {
+        assert!(reused_in(&warm.out, task, MULTI).is_some_and(|l| l.contains("2 of 2")), "{task}: {}", warm.out);
+    }
+    assert_eq!(compile_outputs(&h, &comps), cold_output);
+    assert_eq!(report(&warm.out), report(&cold.out));
+    // (the node env's compile can miss once here: the cold build's multiple-compilers tsc wrote comp2's and comp4's
+    // dists through its project references before the node env's compile looked up, so that one's key was on
+    // capsules with them - a restored compile writes its own capsules only. From here on it's the same build.)
+    let again = h.run_with("build -u --dir build", &all);
+    assert!(again.ok, "{}", again.out);
+    for (task, env) in [("BabelCompiler", MULTI), ("TypescriptCompiler", MULTI), (TS_COMPILE, NODE)] {
+        assert!(reused_in(&again.out, task, env).is_some_and(|l| l.contains("2 of 2")), "{task}: {}", again.out);
+    }
+    assert_eq!(compile_outputs(&h, &comps), cold_output);
+    check_uncached(&cold_output, "no change");
+
+    // the top component (the multiple-compilers env's): it alone compiles, by both its env's compile tasks
+    let top = h.read("comp1/index.ts");
+    h.write("comp1/index.ts", &format!("{top}\nexport const extra = 1;\n"));
+    let edited = h.run_with("build -u --dir build", &all);
+    assert!(edited.ok, "{}", edited.out);
+    for task in ["BabelCompiler", "TypescriptCompiler"] {
+        assert!(reused_in(&edited.out, task, MULTI).is_some_and(|l| l.contains("1 of 2")), "{task}: {}", edited.out);
+    }
+    assert!(reused_in(&edited.out, TS_COMPILE, NODE).is_some_and(|l| l.contains("2 of 2")), "{}", edited.out);
+    let edited_output = compile_outputs(&h, &comps);
+    assert!(String::from_utf8_lossy(&edited_output[0]["dist/index.d.ts"]).contains("extra"));
+    check_uncached(&edited_output, "the top component's edit");
+
+    // the bottom one (the node env's, every other component reaches it): everything compiles
+    let bottom = h.read("comp4/index.ts");
+    h.write("comp4/index.ts", &format!("{bottom}\nexport const more = 2;\n"));
+    let deep = h.run_with("build -u --dir build", &all);
+    assert!(deep.ok, "{}", deep.out);
+    for (task, env) in [("BabelCompiler", MULTI), ("TypescriptCompiler", MULTI), (TS_COMPILE, NODE)] {
+        assert!(reused_in(&deep.out, task, env).is_none(), "{task}: {}", deep.out);
+    }
+    check_uncached(&compile_outputs(&h, &comps), "the bottom component's edit");
 }

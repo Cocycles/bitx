@@ -1432,7 +1432,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root:
         let activity = activity.clone();
         std::thread::spawn(move || tee_output(err, echo, activity))
     });
-    let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
+    let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules, compile_only);
     let result = drive(ws, &mut child, &bit, capsules, compile_only, root, opts, &activity, &mut cache);
     match child.try_wait() {
         Ok(Some(status)) => tracked.finish(&status),

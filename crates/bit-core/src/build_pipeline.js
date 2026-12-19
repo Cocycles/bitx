@@ -1076,8 +1076,14 @@ function debugCompileTaskData(stage, task, env, network, watch, result) {
  * another env's dependent compiles and usually passes, and one in the dependency's own env is its compiler's to judge.
  * Only a component reaching a failed one through an installed package that wrote no declarations isn't compiled.
  * Returns the merged results by queue entry. An env compiled in one wave runs as it would have.
+ *
+ * `cache` (the task cache, when it's on): a wave's components whose inputs a compile had before - every compile
+ * task of their env - aren't compiled again. The rest of the wave is, first; then the reused ones get what their
+ * compile wrote into their capsules back (`dist`, declarations, the build info), and their results in the wave as
+ * the builder records a task's (its artifacts from those files, its skip when the builder skips the task), before a
+ * later wave compiles their dependents.
  */
-async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map(), showSource = () => {}) {
+async function compileInWaves(pipe, run, deps, executeTask, Network, throughPackages = new Map(), showSource = () => {}, cache = undefined) {
   const contexts = pipe.envsBuildContext;
   const envIds = [...new Set(run.map(({ env }) => env.id))].filter((e) => contexts[e]);
   const componentsOf = (envId) => contexts[envId].capsuleNetwork.seedersCapsules.map((c) => bare(c.component.id));
@@ -1129,6 +1135,8 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   // files (a dependency's TypeScript source, through its package) leaves out only those - the rest are the other
   // compile's failure, and fail it
   const reportedOn = new Map();
+  // (the task cache) each entry's reused components and the components looked up, over its waves
+  const reused = new Map();
   for (const { envId, ids: wave } of compileWaves(envIds, componentsOf, waitsFor)) {
     const context = contexts[envId];
     const { capsuleNetwork, components } = context;
@@ -1151,57 +1159,122 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     }
     const ids = wave.filter((id) => !broken.has(id));
     if (!ids.length) continue;
-    if (ids.length !== componentsOf(envId).length) {
-      const keep = new Set(ids);
+    // the wave's results by entry, each a builder's executeTask (or a replay of cached results)
+    const parts = new Map(entries.map((entry) => [entry, []]));
+    // the env's build context narrowed to `keepIds` (all of the env's: as it is); returns what puts it back
+    const narrowTo = (keepIds) => {
+      if (keepIds.length === componentsOf(envId).length) return () => {};
+      const keep = new Set(keepIds);
       const network = new Network(capsuleNetwork.graphCapsules, capsuleNetwork.seedersCapsules.filter((c) => keep.has(bare(c.component.id))).map((c) => c.component.id), capsuleNetwork.capsulesRootDir);
       network._originalSeeders = capsuleNetwork._originalSeeders && capsuleNetwork._originalSeeders.filter((id) => keep.has(bare(id)));
       context.capsuleNetwork = network;
       context.components = components.filter((c) => keep.has(bare(c.id)));
-    }
-    try {
-      for (const entry of entries) {
-        // every compile task's compiler is watched (not only the first one's of the run, which the builder's
-        // executeTask hook sees): its diagnostics matched by comparable paths, and each one it reported placed on a
-        // component's results before the builder judges the task (`placeReportedDiagnostics`)
-        const { task } = entry;
-        const watch = watchDiagnostics(task.compilerInstance);
-        if (watch) {
-          watch.reported.length = 0;
-          watch.lookups.length = 0;
+      return () => {
+        context.capsuleNetwork = capsuleNetwork;
+        context.components = components;
+      };
+    };
+    // whether the builder ran an entry's execute in this wave (false: it skipped the task), by entry
+    const called = new Map();
+    // `runIds` compiled by each of the env's compile tasks, in their order; `store`: the cache lookups to keep their
+    // results under (`storeCompiles`)
+    const compile = async (runIds, store) => {
+      const runs = new Map();
+      const back = narrowTo(runIds);
+      try {
+        for (const entry of entries) {
+          // every compile task's compiler is watched (not only the first one's of the run, which the builder's
+          // executeTask hook sees): its diagnostics matched by comparable paths, and each one it reported placed on a
+          // component's results before the builder judges the task (`placeReportedDiagnostics`)
+          const { task } = entry;
+          const watch = watchDiagnostics(task.compilerInstance);
+          if (watch) {
+            watch.reported.length = 0;
+            watch.lookups.length = 0;
+          }
+          const info = { called: false, defs: undefined, reported: 0, result: undefined };
+          const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
+          const execute = task.execute;
+          task.execute = async function (buildContext) {
+            info.called = true;
+            const raw = await execute.call(this, buildContext);
+            info.defs = raw && raw.artifacts;
+            info.reported = watch ? watch.reported.length : 0;
+            const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
+            debugCompileTask('compiled', task, entry.env, network, watch, raw);
+            return withDependencyFailures(setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran, { envId: entry.env.id }), task, entry.env);
+          };
+          // (an env's compile in a later wave is the same task: the builder's progress counts it once - not `(5/4)`)
+          if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+          executed.add(entry);
+          try {
+            await executeTask.call(pipe, task, entry.env);
+          } finally {
+            if (ownExecute) task.execute = execute;
+            else delete task.execute;
+          }
+          const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn, ownEnv: new Set(componentsOf(envId)) });
+          debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
+          parts.get(entry).push(result);
+          info.result = result;
+          runs.set(entry, info);
+          if (!called.has(entry)) called.set(entry, info.called);
+          for (const r of result.componentsResults || []) {
+            if (!r.errors || !r.errors.length) continue;
+            const id = bare(r.component.id);
+            broken.set(id, id);
+            if (!reportedOn.has(id)) reportedOn.set(id, new Set());
+            for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
+          }
         }
-        const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
-        const execute = task.execute;
-        task.execute = async function (buildContext) {
-          const raw = await execute.call(this, buildContext);
-          const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
-          debugCompileTask('compiled', task, entry.env, network, watch, raw);
-          return withDependencyFailures(setAsideCompileOnly(placeReportedDiagnostics(raw, network, watch && watch.reported, { compileOnly: ran }), network, ran, { envId: entry.env.id }), task, entry.env);
-        };
-        // (an env's compile in a later wave is the same task: the builder's progress counts it once - not `(5/4)`)
-        if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
-        executed.add(entry);
-        try {
-          await executeTask.call(pipe, task, entry.env);
-        } finally {
-          if (ownExecute) task.execute = execute;
-          else delete task.execute;
-        }
-        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn, ownEnv: new Set(componentsOf(envId)) });
-        debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
-        results.get(entry).push(result);
-        for (const r of result.componentsResults || []) {
-          if (!r.errors || !r.errors.length) continue;
-          const id = bare(r.component.id);
-          broken.set(id, id);
-          if (!reportedOn.has(id)) reportedOn.set(id, new Set());
-          for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
-        }
+      } finally {
+        back();
       }
-    } finally {
-      context.capsuleNetwork = capsuleNetwork;
-      context.components = components;
+      if (store) await storeCompiles(store, entries, runs, runIds);
+    };
+    // the task cache: the components whose every compile entry of the env hit (`lookupCompiles`) aren't compiled.
+    // Their dists and declarations go back in their capsules first (as their compile wrote them, all of them or
+    // none), where the wave's other components' compile finds them - TypeScript's build mode takes a referenced
+    // project whose outputs are newer than its inputs as built - and their results are replayed in the wave after
+    // it, as the builder records a task's. A wave whose components read each other's compile output without project
+    // references (in one program, through a package, in a cycle: what one reads depends on what compiled with it)
+    // is reused all together, or not at all
+    const inWave = new Set(wave);
+    const together = singleProgramEnvs.has(envId) || ids.some((id) => waitsFor(id).some((d) => d !== id && inWave.has(d)));
+    const reuse = cache ? await lookupCompiles(cache, context, entries, components.filter((c) => ids.includes(bare(c.id))), together) : undefined;
+    // (a hit reaching a component whose compile failed in this build is compiled: a failed compile is never what a
+    // reused result was made with)
+    const closureBroken = (id) => [...closureOf(cache.graph, id)].some((d) => broken.has(d) || ran.dependencyErrors.has(d));
+    let take = reuse ? reuse.hits.filter((id) => !closureBroken(id)) : [];
+    if (reuse && reuse.together && take.length !== reuse.hits.length) take = [];
+    const partlyRestored = new Map();
+    if (take.length) {
+      const last = entries[entries.length - 1];
+      const answer = await ask({ type: 'cache', op: 'restore', task: { aspectId: last.task.aspectId, name: last.task.name }, components: take.map((id) => ({ id, key: reuse.lookups.get(last)[id].key })) });
+      const restored = (answer && answer.restored) || {};
+      for (const id of take) if (typeof restored[id] === 'string' && restored[id].startsWith('broken')) partlyRestored.set(id, restored[id].replace(/^broken:\s*/, ''));
+      take = take.filter((id) => restored[id] === 'done');
+    }
+    const replayed = new Set([...take, ...partlyRestored.keys()]);
+    const misses = ids.filter((id) => !replayed.has(id));
+    if (misses.length) await compile(misses, reuse);
+    if (replayed.size) await replayCompiles({ pipe, entries, context, take, partlyRestored, reuse, called, parts, narrowTo, executeTask, executed });
+    if (reuse) {
+      for (const entry of entries) {
+        const stats = reused.get(entry) || { context, reused: 0, total: 0 };
+        stats.reused += take.length;
+        stats.total += ids.length;
+        reused.set(entry, stats);
+      }
+    }
+    for (const entry of entries) {
+      const ps = parts.get(entry);
+      // (a wave with reused results: one result, its rows in the env's order - as one compile of the wave has them)
+      if (ps.length > 1 && replayed.size) results.get(entry).push(oneResult(ps, componentsOf(envId)));
+      else results.get(entry).push(...ps);
     }
   }
+  for (const [entry, stats] of reused) reportReuse(entry.task, stats.context, stats.reused, stats.total);
   const merged = new Map();
   for (const [entry, parts] of results) {
     if (!parts.length) continue;
@@ -1216,6 +1289,184 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     });
   }
   return merged;
+}
+
+/** The components `id` reaches in a graph (`graph[id]`: what it depends on), transitively, without itself. */
+function closureOf(graph, id) {
+  const seen = new Set();
+  for (const stack = [...((graph && graph[id]) || [])]; stack.length; ) {
+    const d = stack.pop();
+    if (d === id || seen.has(d)) continue;
+    seen.add(d);
+    stack.push(...((graph && graph[d]) || []));
+  }
+  return seen;
+}
+
+// the compilers whose output for a component is a function of its inputs - its capsule, the capsules it reaches,
+// the compiler's config - and not of a version or of the other components compiled with it (a TypeScript compile
+// in one program is, its whole wave reused together): the ones whose compile the task cache reuses. Another
+// compiler compiles every time
+const REUSABLE_COMPILERS = new Set(['TypescriptCompiler', 'BabelCompiler', 'MDXCompiler']);
+
+/**
+ * A compile task's compiler as the task cache sees it: undefined when it isn't one whose output it reuses
+ * (`REUSABLE_COMPILERS`, or a MultiCompiler of them), else whether it compiles its components in one program and
+ * its identity for the key (its class, id, dist dir, artifact and config, its compilers').
+ */
+function compilerKind(compiler) {
+  if (!compiler || typeof compiler !== 'object') return undefined;
+  const kind = compiler.constructor && compiler.constructor.name;
+  let children = [];
+  if (kind === 'MultiCompiler') {
+    children = (Array.isArray(compiler.compilers) ? compiler.compilers : []).map(compilerKind);
+    if (!children.length || children.some((c) => !c)) return undefined;
+  } else if (!REUSABLE_COMPILERS.has(kind)) return undefined;
+  let config = null;
+  try {
+    config = typeof compiler.displayConfig === 'function' ? compiler.displayConfig() : null;
+  } catch {}
+  const singleProgram = !!(compiler.options && compiler.options.singleProgramCompilation) || children.some((c) => c.singleProgram);
+  const describe = plain({
+    kind,
+    id: compiler.id || null,
+    displayName: compiler.displayName || null,
+    distDir: compiler.distDir || null,
+    artifactName: compiler.artifactName || null,
+    shouldCopyNonSupportedFiles: compiler.shouldCopyNonSupportedFiles === undefined ? null : !!compiler.shouldCopyNonSupportedFiles,
+    config: typeof config === 'string' ? config : plain(config) || null,
+    compilers: children.map((c) => c.describe),
+  });
+  return describe === undefined ? undefined : { singleProgram, describe };
+}
+
+/**
+ * A wave's lookup of its components (`components`, none of them failed) for each of its env's compile tasks
+ * (`entries`): undefined when one of them isn't cached (`compilerKind`) or the cache is off. A component is a hit
+ * when every entry's lookup is: its files (kept with the last entry's) written later, by `replayCompiles`. The key
+ * has the capsule's dir (a compile's output names it: `dist/tsconfig.json`'s references), not the versions in
+ * package.json (a compile's output doesn't depend on them). `together`: an env compiling its capsules in one program
+ * - its components' results reused all together.
+ */
+async function lookupCompiles(cache, context, entries, components, together) {
+  const kinds = entries.map((e) => compilerKind(e.task.compilerInstance));
+  if (!components.length || kinds.some((k) => !k)) return undefined;
+  const oneProgram = !!together || kinds.some((k) => k.singleProgram);
+  const lookups = new Map();
+  for (const [i, entry] of entries.entries()) {
+    const last = i === entries.length - 1;
+    const found = await cacheLookup(entry.task, context, components, cache, last, { compiler: kinds[i].describe }, { together: oneProgram, versionIndependent: true, deferRestore: true });
+    if (!found) return undefined;
+    lookups.set(entry, found);
+  }
+  const hit = (entry, id) => {
+    const e = lookups.get(entry)[id];
+    return !!(e && e.hit && e.result && Array.isArray(e.result.rows));
+  };
+  const ids = components.map((c) => bare(c.id));
+  let hits = ids.filter((id) => entries.every((entry) => hit(entry, id)));
+  if (oneProgram && hits.length !== ids.length) hits = [];
+  return { hits, lookups, together: oneProgram };
+}
+
+/**
+ * The results of a wave's compile of `runIds` (`runs`: each entry's - the builder ran its execute, the artifact
+ * definitions the compiler gave, the diagnostics it reported, the result recorded), kept under the components'
+ * keys (`reuse.lookups`): each entry's rows, its artifact definitions, and with the env's last entry the files the
+ * compile wrote into the capsules (bitx reads them from the capsules). Only a compile that passed for every
+ * component and every entry, reporting no diagnostic (one it printed without failing a row isn't replayed), is kept.
+ */
+async function storeCompiles(reuse, entries, runs, runIds) {
+  const passed = (info) => !!(info && info.called && !info.reported && info.result && info.result.artifacts && (info.result.componentsResults || []).every((r) => !(r.errors && r.errors.length)));
+  if (!entries.every((entry) => passed(runs.get(entry)))) return;
+  for (const [i, entry] of entries.entries()) {
+    const { result, defs } = runs.get(entry);
+    const lookup = reuse.lookups.get(entry);
+    const store = [];
+    for (const id of runIds) {
+      if (!lookup[id] || lookup[id].hit) continue;
+      const rows = (result.componentsResults || []).filter((r) => r.component && bare(r.component.id) === id).map((r) => plain({ ...r, component: undefined, startTime: undefined, endTime: undefined }));
+      const value = plain({ rows, artifacts: defs || [] });
+      if (value === undefined || rows.some((r) => r === undefined)) continue;
+      store.push({ id, key: lookup[id].key, result: value });
+    }
+    if (store.length) await ask({ type: 'cache', op: 'store', files: i === entries.length - 1, task: { aspectId: entry.task.aspectId, name: entry.task.name }, components: store });
+  }
+}
+
+/**
+ * The wave's reused components' results (`take`: their files back in their capsules), each entry's, as the builder
+ * records a task's: their cached rows, the artifacts of their cached definitions generated from their capsules, the
+ * compiler task's links of the dists into the capsules (`_hardLinkBuildArtifactsOnCapsules`, as its execute does).
+ * Where the wave compiled other components, the builder ran the task already - judged it, or skipped it (`called`
+ * false: the reused ones are skipped too, as one run of the wave would be); where it didn't, the builder runs it on
+ * them now, its execute giving the cached results. A component whose files went back only in part
+ * (`partlyRestored`) fails the task, saying so.
+ */
+async function replayCompiles({ pipe, entries, context, take, partlyRestored, reuse, called, parts, narrowTo, executeTask, executed }) {
+  const back = narrowTo([...take, ...partlyRestored.keys()]);
+  try {
+    for (const entry of entries) {
+      const { task, env } = entry;
+      const lookup = reuse.lookups.get(entry);
+      const now = Date.now();
+      const rowsOf = (c) => {
+        const id = bare(c.id);
+        if (partlyRestored.has(id)) return [{ component: c, errors: [`bitx: the task cache couldn't put this component's compile output back in its capsule (${partlyRestored.get(id)}) - build again with --no-cache`], startTime: now, endTime: now }];
+        return lookup[id].result.rows.map((r) => ({ ...r, component: c, startTime: now, endTime: now }));
+      };
+      const componentsResults = context.components.flatMap(rowsOf);
+      const defs = take.length ? lookup[take[0]].result.artifacts || [] : [];
+      const hardLink = async (ctx) => {
+        if (take.length && typeof task._hardLinkBuildArtifactsOnCapsules === 'function') await task._hardLinkBuildArtifactsOnCapsules(ctx);
+      };
+      if (called.get(entry) === false) {
+        parts.get(entry).push({ task, env, componentsResults: context.components.map((c) => ({ component: c, status: 'pending' })), artifacts: undefined, startTime: now, endTime: now });
+      } else if (called.get(entry) === true && !partlyRestored.size) {
+        await hardLink(context);
+        parts.get(entry).push({ task, env, componentsResults, artifacts: pipe.artifactFactory.generate(context, defs, task), startTime: now, endTime: now });
+      } else {
+        const ownExecute = Object.prototype.hasOwnProperty.call(task, 'execute');
+        const execute = task.execute;
+        task.execute = async function (buildContext) {
+          await hardLink(buildContext);
+          return { componentsResults, artifacts: defs };
+        };
+        if (executed.has(entry) && pipe.longProcessLogger && typeof pipe.longProcessLogger.currentItem === 'number') pipe.longProcessLogger.currentItem -= 1;
+        executed.add(entry);
+        try {
+          await executeTask.call(pipe, task, env);
+        } finally {
+          if (ownExecute) task.execute = execute;
+          else delete task.execute;
+        }
+        parts.get(entry).push(pipe.taskResults.pop());
+      }
+    }
+  } finally {
+    back();
+  }
+}
+
+/**
+ * A wave's results of one entry (`parts`: a compile's, a replay's) as one: their rows in the env's order
+ * (`order`: its components' ids; another component's row after them, in its place), their artifacts (none when any
+ * part has none, as a failed task has none), their first start and last end.
+ */
+function oneResult(parts, order) {
+  const at = new Map(order.map((id, i) => [id, i]));
+  const position = (r) => (r.component && at.has(bare(r.component.id)) ? at.get(bare(r.component.id)) : order.length);
+  const rows = parts.flatMap((p) => p.componentsResults || []).map((r, i) => [r, i]);
+  rows.sort((a, b) => position(a[0]) - position(b[0]) || a[1] - b[1]);
+  const failed = parts.some((p) => !p.artifacts);
+  const maps = parts.map((p) => p.artifacts).filter(Boolean);
+  return {
+    ...parts[0],
+    componentsResults: rows.map(([r]) => r),
+    artifacts: failed ? undefined : maps.length === 1 ? maps[0] : new maps[0].constructor(new Map(maps.flatMap((m) => [...m.hashMap]))),
+    startTime: Math.min(...parts.map((p) => p.startTime)),
+    endTime: Math.max(...parts.map((p) => p.endTime)),
+  };
 }
 
 async function run(job) {
@@ -1294,6 +1545,14 @@ async function run(job) {
     return new Capsule(container, container.fs, new Console(), new State(), compileOnlyById.get(id));
   });
   for (const c of compileOnlyCapsules) ran.compileOnly.add(bare(c.component.id));
+  // the task cache's graph (bitx keys each component on the capsules it reaches): each component's dependencies of
+  // the build and the compile-only ones (runtime, dev and peer), and those it reaches through installed packages - a
+  // compile-only dependency's change is a change of what its dependents' tasks read, as a build component's is
+  const keyDeps = buildDependencies(depResolver, [...loaded, ...compileOnly]);
+  const keyThrough = reachedThroughPackages({ ...(job.compileOnly || {}), ...job.capsules }, keyDeps);
+  const keyGraph = {};
+  for (const [id, ds] of keyDeps) keyGraph[id] = [...new Set([...ds, ...(keyThrough.get(id) || [])])];
+  const taskCache = job.taskCache ? { graph: keyGraph, Network, bitDir } : undefined;
   warnUnloadedEnvs(envs, [...components, ...compileOnly], job.envs);
   linkMissingDependencies(harmony, components, job, bitDir);
   if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
@@ -1356,7 +1615,7 @@ async function run(job) {
         watchDiagnostics(task.compilerInstance);
         return await executeCompileTask(this, task, env);
       }
-      if (job.taskCache) withTaskCache(task, { deps, throughPackages, Network, bitDir });
+      if (taskCache) withTaskCache(task, taskCache);
       if (task.aspectId === TESTER) return await withoutScriptTested(this, task, env, () => judged(this, task, env, () => origExecuteTask.call(this, task, env)));
       return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
@@ -1435,9 +1694,12 @@ async function run(job) {
           if (restore) restore();
         }
       };
+      // (the task cache: not for the compile-only dependencies' own compile - each build compiles them - nor after
+      // one of theirs failed, whose rows the build's compile tasks take on)
+      const compileCache = taskCache && !ran.compilingDependencies && !ran.dependencyErrors.size && !ran.dependencyFailures.length ? taskCache : undefined;
       const merged = ran.compilingDependencies
         ? await compileInWaves(pipe, queue.slice(at, end), compileOnlyDeps, execute, Network, new Map(), showSource)
-        : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages, showSource);
+        : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages, showSource, compileCache);
       for (const [entry, result] of merged) done.set(entry, result);
       // (the compile-only dependencies' failed compiles: the build's, from its first compile on)
       if (!ran.compilingDependencies) extraResults.set(queue[at], failDependencies(pipe, queue.slice(at, end), done));
@@ -1662,11 +1924,10 @@ function plain(value) {
  * each component's cache entry ({key, hit, result}, by bare id); undefined: no cache. `mode`: `together` (reused
  * only all together), `versionIndependent` (the task's output doesn't depend on the versions in package.json: a
  * version bump still hits), `pathIndependent` (nor on the capsule's absolute dir: bitx puts this build's capsules
- * root in the result's paths)
+ * root in the result's paths), `deferRestore` (a hit's files aren't written yet: a `restore` op writes them)
  */
 async function cacheLookup(task, context, components, cache, files, extra, mode = {}) {
-  const graph = {};
-  for (const [id, ds] of cache.deps) graph[id] = [...ds, ...(cache.throughPackages.get(id) || [])];
+  const graph = cache.graph;
   let envDir;
   try {
     envDir = fs.realpathSync(context.envRuntime.envAspectDefinition.aspectPath);
@@ -1681,6 +1942,7 @@ async function cacheLookup(task, context, components, cache, files, extra, mode 
     together: !!mode.together,
     versionIndependent: !!mode.versionIndependent,
     pathIndependent: !!mode.pathIndependent,
+    deferRestore: !!mode.deferRestore,
     extra: extra || null,
     graph,
     components: components.map((c) => ({ id: bare(c.id), config: aspectsConfig(c) })),

@@ -279,9 +279,9 @@ fn simple_ts_tag_saves_d_ts_files_under_declaration_artifact() {
 
 // ---------------------------------------------------------------- different envs in the dependency graph
 
-/// comp1, comp3 on the multiple-compilers env; comp2, comp4 on `teambit.harmony/node`; compiled; the build's
-/// result.
-fn mixed_graph() -> (Helper, Run) {
+/// comp1, comp3 on the multiple-compilers env; comp2, comp4 on `teambit.harmony/node`; compiled (comp1 imports
+/// `@remote/comp2`, and so on).
+pub(crate) fn mixed_graph_ws() -> Helper {
     let h = Helper::with_remote(R);
     populate_ts(&h, 4);
     let env = set_babel_with_ts(&h);
@@ -290,6 +290,12 @@ fn mixed_graph() -> (Helper, Run) {
     add_ext_to_variant(&h, "comp3", &format!("{R}/{env}"), json!({}));
     add_ext_to_variant(&h, "comp4", "teambit.harmony/node", json!({}));
     h.bit("compile");
+    h
+}
+
+/// [`mixed_graph_ws`]; the build's result.
+fn mixed_graph() -> (Helper, Run) {
+    let h = mixed_graph_ws();
     let run = h.run("build --dir build");
     (h, run)
 }

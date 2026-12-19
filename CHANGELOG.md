@@ -12,9 +12,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   changed: their files and the files of the build's components they reach. The others get the results their tests
   gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
   reused, and `--no-cache` runs every test.
+- `bitx build` compiles only the components whose inputs changed and their dependents. The others get back what
+  their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached build writes it, before
+  their dependents compile. This applies to the TypeScript, Babel and MDX compilers; another env's compiler still
+  compiles every time. A failed compile is never reused, and `--no-cache` compiles everything.
 
 ### Fixed
 
+- The build's task cache counts a dependency outside the build that's compiled only for its declarations (an
+  unmodified workspace component that was never exported) as an input of its dependents, as it counts a dependency
+  in the build.
 - The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
   so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
   results are reused after a version bump, and a new bitx version never reuses an older one's results.

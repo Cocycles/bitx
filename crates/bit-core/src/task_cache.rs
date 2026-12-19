@@ -1,15 +1,19 @@
-//! Per-component results of the slow build tasks kept between builds: the preview bundle (legacy's GeneratePreview),
+//! Per-component results of the slow build tasks kept between builds: the compile (teambit.compilation/compiler's,
+//! with the TypeScript, Babel or MDX compiler, a passed compile only), the preview bundle (legacy's GeneratePreview),
 //! the env's linter (a teambit.defender/linter task) and its tester (teambit.defender/tester's, a passed run only),
-//! and `bitx lint`'s. The task still runs - the env's own bundler, linter and tester, never a stand-in - on what
-//! changed, and what didn't gets what the task made for the same inputs before: its result for the component and,
-//! for the preview, the files it wrote into the component's capsule (`artifacts/preview/…` and the link file in its
-//! dist), byte for byte. A linter and a tester run on the components that changed; the preview, whose bundles depend
-//! on each other (one compilation: the exports it mangles, its chunks), is reused for an env's components only all
-//! together.
+//! and `bitx lint`'s. The task still runs - the env's own compiler, bundler, linter and tester, never a stand-in - on
+//! what changed, and what didn't gets what the task made for the same inputs before: its result for the component
+//! and, for the compile and the preview, the files it wrote into the component's capsule (the compile's dist,
+//! declarations and build info; `artifacts/preview/…` and the link file in its dist), byte for byte. A compiler, a
+//! linter and a tester run on the components that changed; the preview, whose bundles depend on each other (one
+//! compilation: the exports it mangles, its chunks), is reused for an env's components only all together. A
+//! compile's files are put back only once the host decides which hits it takes (`deferRestore`, then a `restore` op
+//! writing every hit's files or none), before the components that changed compile against them.
 //!
 //! A component's key is everything the task's output for it can depend on: its capsule as the task finds it (every
 //! file but `node_modules` and the other tasks' `artifacts/`, its package.json with its dependencies' versions), the
-//! capsules of the build's components it reaches (its dependencies' dists, transitively), its aspects' config, the
+//! capsules of the build's components it reaches (its dependencies' dists, transitively - a dependency outside the
+//! build compiled only for its declarations among them), its aspects' config, the
 //! task, the env (its id and its code), the workspace's install (lockfiles, the install plan: every package version,
 //! the bundler's and the linter's plugins among them), the workspace config, Bit's runtime, bitx and Node. Anything
 //! else changing is a miss. Two things are left out for a task whose output doesn't depend on them (the host says
@@ -200,6 +204,27 @@ fn stamp_free(rel: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The symbolic links under a dir (relative paths with `/`), without any `node_modules`: what [`tree`] can't see. A
+/// task that made or removed one (its output a link) isn't cached - an entry keeps files only.
+fn links(dir: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, rel: &str, out: &mut BTreeSet<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(kind) = e.file_type() else { continue };
+            let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            if kind.is_symlink() {
+                out.insert(r);
+            } else if kind.is_dir() && name != "node_modules" {
+                walk(&e.path(), &r, out);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(dir, "", &mut out);
+    out
+}
+
 /// The digest of a tree's files as a task's input, `skip`: a top-level dir left out.
 pub(crate) fn tree_digest(files: &BTreeMap<String, String>, skip: Option<&str>) -> String {
     let mut d = Digest::default();
@@ -304,6 +329,43 @@ fn entries_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// An entry's files copied beside their places in a capsule ([`Store::stage`]), not in them yet.
+pub(crate) struct Staged {
+    id: String,
+    /// (the copy, its place)
+    files: Vec<(PathBuf, PathBuf)>,
+    /// the dirs the staging made, outermost first
+    made: Vec<PathBuf>,
+    /// the files the task removed
+    removed: Vec<PathBuf>,
+}
+
+impl Staged {
+    /// The copies removed, and the dirs made for them when they're empty again: the capsule as it was.
+    fn undo(&self) {
+        for (tmp, _) in &self.files {
+            let _ = std::fs::remove_file(tmp);
+        }
+        for d in self.made.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+
+    /// The copies moved into place, the task's removed files removed. Err: some were, not all.
+    fn commit(&self) -> std::result::Result<(), String> {
+        for (tmp, to) in &self.files {
+            std::fs::rename(tmp, to).map_err(|e| format!("moving {} into place: {e}", to.display()))?;
+        }
+        for f in &self.removed {
+            match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("removing {}: {e}", f.display())),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     /// `gc_root`: the dir whose size the cap is on (it holds `root`).
     pub(crate) fn new(root: PathBuf, gc_root: PathBuf) -> Self {
@@ -350,6 +412,41 @@ impl Store {
         true
     }
 
+    /// Copies the entry's files beside their places in `dir` (`<file>.bitx-restore-<pid>`), each checked against the
+    /// hash it was stored with: the first half of an all-or-nothing restore ([`Staged::commit`] moves them into
+    /// place). An entry that can't be staged (a file missing, unreadable or not what was stored) is removed, and
+    /// what was staged of it undone: None.
+    pub(crate) fn stage(&self, task: &str, id: &str, key: &str, record: &Value, dir: &Path) -> Option<Staged> {
+        let entry = self.entry_dir(task, id, key);
+        let from = entry.join("files");
+        let hashes = record["hashes"].as_object();
+        let mut staged = Staged { id: id.to_string(), files: Vec::new(), made: Vec::new(), removed: Vec::new() };
+        let tag = format!(".bitx-restore-{}", std::process::id());
+        for f in record["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let to = dir.join(f);
+            let parent = to.parent().unwrap_or(dir).to_path_buf();
+            let mut missing: Vec<PathBuf> = parent.ancestors().take_while(|a| a.starts_with(dir) && !a.exists()).map(Path::to_path_buf).collect();
+            missing.reverse();
+            let tmp = PathBuf::from(format!("{}{tag}", to.display()));
+            let copied = std::fs::create_dir_all(&parent).is_ok() && {
+                staged.made.extend(missing);
+                std::fs::copy(from.join(f), &tmp).is_ok()
+            };
+            if copied {
+                staged.files.push((tmp.clone(), to));
+            }
+            let verified = copied && hashes.and_then(|h| h.get(f)).and_then(Value::as_str).is_none_or(|want| std::fs::read(&tmp).is_ok_and(|b| crate::hash::sha1_hex(&b) == want));
+            if !verified {
+                staged.undo();
+                crate::progress::log(&format!("task cache {task} {id}: entry {key} can't be restored ({f}): removed"));
+                let _ = std::fs::remove_dir_all(&entry);
+                return None;
+            }
+        }
+        staged.removed = record["removed"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| dir.join(f)).collect();
+        Some(staged)
+    }
+
     /// Stores an entry (its files read from `dir`), beside the component's other entries for the task - the least
     /// recently hit of them removed past [`ENTRIES_PER_COMPONENT`]. `hashes`: each file's sha1 as the task left it - a
     /// copy that doesn't match (a file still being written) isn't kept.
@@ -373,7 +470,7 @@ impl Store {
                 }
             }
         }
-        let record = json!({ "key": key, "result": result, "files": files, "removed": removed });
+        let record = json!({ "key": key, "result": result, "files": files, "removed": removed, "hashes": hashes });
         std::fs::write(tmp.join("entry.json"), serde_json::to_vec(&record)?)?;
         std::fs::write(tmp.join(HIT_FILE), now_ms().to_string())?;
         let _ = std::fs::remove_dir_all(comp.join(key));
@@ -441,7 +538,11 @@ impl Drop for Store {
 pub struct BuildCache {
     store: Option<Store>,
     base: String,
+    /// every capsule a key can have: the build's and its compile-only dependencies' (a compile, and the tasks after
+    /// it, read theirs as they read a dependency's in the build)
     capsules: HashMap<String, PathBuf>,
+    /// a capsule of the build's (its parent is the capsules root a path-independent result names)
+    in_root: Option<PathBuf>,
     ws_root: PathBuf,
     /// the package names of the build's components (their version specs aren't a version-independent input)
     packages: BTreeSet<String>,
@@ -457,6 +558,8 @@ struct Missed {
     on: BTreeSet<String>,
     env: String,
     path_independent: bool,
+    /// (a task keeping files) the links in its capsule at the lookup: one made or removed since isn't kept
+    links: Option<BTreeSet<String>>,
 }
 
 /// What a build's every entry depends on besides the workspace: Bit's runtime (`bit`: its package dir), bitx
@@ -475,15 +578,18 @@ fn bitx_identity() -> String {
 }
 
 impl BuildCache {
-    /// `bit`: the Bit package running the pipeline; `node`: the Node binary.
-    pub fn new(ws: &Workspace, bit: &Path, node: &Path, capsules: &[crate::build_pipeline::Capsule]) -> Self {
+    /// `bit`: the Bit package running the pipeline; `node`: the Node binary; `compile_only`: the dependencies outside
+    /// the build compiled for their declarations.
+    pub fn new(ws: &Workspace, bit: &Path, node: &Path, capsules: &[crate::build_pipeline::Capsule], compile_only: &[crate::build_pipeline::Capsule]) -> Self {
         let dir = workspace_dir(ws);
+        let all = capsules.iter().chain(compile_only);
         BuildCache {
             store: enabled().then(|| Store::new(dir.join("build"), tasks_root())),
             base: build_base(workspace_digest(ws), bit, node, &bitx_identity()),
-            capsules: capsules.iter().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
+            capsules: all.clone().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
+            in_root: capsules.first().map(|c| c.dir.clone()),
             ws_root: ws.root.clone(),
-            packages: capsules.iter().map(|c| c.package.clone()).collect(),
+            packages: all.map(|c| c.package.clone()).collect(),
             inputs: HashMap::new(),
             keyed_on: HashMap::new(),
         }
@@ -492,19 +598,65 @@ impl BuildCache {
     #[cfg(test)]
     fn for_test(store: PathBuf, capsules: HashMap<String, PathBuf>) -> Self {
         let packages = capsules.keys().map(|id| format!("@{}", id.replace('/', "."))).collect();
-        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, ws_root: PathBuf::new(), packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
+        let in_root = capsules.values().next().cloned();
+        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, in_root, ws_root: PathBuf::new(), packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
     }
 
     pub fn handle(&mut self, msg: &Value) -> Value {
         let r = match msg["op"].as_str() {
             Some("lookup") => self.lookup(msg),
             Some("store") => self.put(msg),
+            Some("restore") => self.restore(msg),
             other => Err(anyhow::anyhow!("unknown cache op {other:?}")),
         };
         r.unwrap_or_else(|e| {
             crate::progress::log(&format!("task cache: {e:#}"));
             json!({ "error": format!("{e:#}") })
         })
+    }
+
+    /// The `restore` op: the entries a `deferRestore` lookup found (`components`: each one's id and key), their
+    /// files written into the capsules, all of them or none: every entry's files are staged first ([`Store::stage`]),
+    /// then moved into place. By id: `done`; `missed` (nothing was written - an entry couldn't be staged, and that one
+    /// is removed: the task runs on them all); `broken: <why>` (a move failed: the capsule holds part of it).
+    fn restore(&mut self, msg: &Value) -> Result<Value> {
+        let Some(store) = &self.store else { return Ok(json!({ "off": true })) };
+        let task = Self::task_of(msg);
+        let wanted: Vec<(&str, &str)> = msg["components"].as_array().into_iter().flatten().filter_map(|c| Some((c["id"].as_str()?, c["key"].as_str()?))).collect();
+        let mut staged: Vec<Staged> = Vec::new();
+        for (id, key) in &wanted {
+            // (read again: the lookup found the entry, it may have gone since - another build's GC)
+            let one = self.capsules.get(*id).and_then(|dir| store.get(&task, id, key).and_then(|rec| store.stage(&task, id, key, &rec, dir)));
+            match one {
+                Some(s) => staged.push(s),
+                None => {
+                    for s in &staged {
+                        s.undo();
+                    }
+                    return Ok(json!({ "restored": wanted.iter().map(|(id, _)| (id.to_string(), json!("missed"))).collect::<serde_json::Map<_, _>>() }));
+                }
+            }
+        }
+        let mut out = serde_json::Map::new();
+        let mut failed: Option<String> = None;
+        for s in &staged {
+            if let Some(why) = &failed {
+                s.undo();
+                out.insert(s.id.clone(), json!(format!("broken: another component's restore failed ({why})")));
+                continue;
+            }
+            match s.commit() {
+                Ok(()) => {
+                    out.insert(s.id.clone(), json!("done"));
+                }
+                Err(why) => {
+                    crate::progress::log(&format!("task cache {task} {}: restored in part: {why}", s.id));
+                    out.insert(s.id.clone(), json!(format!("broken: {why}")));
+                    failed = Some(why);
+                }
+            }
+        }
+        Ok(json!({ "restored": out }))
     }
 
     fn task_of(msg: &Value) -> String {
@@ -516,6 +668,9 @@ impl BuildCache {
         let task = Self::task_of(msg);
         let with_files = msg["files"] == true;
         let together = msg["together"] == true;
+        // (the files of a hit written later, by a `restore` op - the host decides first which hits it takes: a
+        // compile's every entry of an env must hit, and its hits are written once the wave's misses compiled)
+        let defer_restore = msg["deferRestore"] == true;
         // what the task's output doesn't depend on (the host knows the task): the versions in package.json, the
         // capsule's absolute dir
         let version_independent = msg["versionIndependent"] == true;
@@ -533,7 +688,7 @@ impl BuildCache {
         }
         // (path-independent: the capsules root and the workspace in the host's part - a linter's or a tester's config
         // naming a file in them - as placeholders)
-        let roots = self.capsules.values().next().map(|dir| capsules_root_of(dir).1).filter(|_| path_independent).unwrap_or_default();
+        let roots = self.in_root.as_ref().map(|dir| capsules_root_of(dir).1).filter(|_| path_independent).unwrap_or_default();
         let extra = canonical_json(&relocate(&msg["extra"], &roots, CAPSULES_ROOT));
         let extra = if path_independent { without_workspace_path(&extra, &self.ws_root) } else { extra };
         d.part("extra", extra.as_bytes());
@@ -629,7 +784,7 @@ impl BuildCache {
         let mut entries = serde_json::Map::new();
         let (mut hits, total) = (0, keyed.len());
         for ((id, dir, key), rec) in keyed.iter().zip(records) {
-            let rec = rec.filter(|_| all || !together).filter(|rec| !with_files || store.restore(&task, id, key, rec, dir));
+            let rec = rec.filter(|_| all || !together).filter(|rec| !with_files || defer_restore || store.restore(&task, id, key, rec, dir));
             match rec {
                 Some(rec) => {
                     hits += 1;
@@ -640,7 +795,8 @@ impl BuildCache {
                 None => {
                     let mut on = closures.get(id).cloned().unwrap_or_default();
                     on.insert(id.clone());
-                    self.keyed_on.insert((task.clone(), id.clone()), Missed { on, env: env.clone(), path_independent });
+                    let links = with_files.then(|| links(dir));
+                    self.keyed_on.insert((task.clone(), id.clone()), Missed { on, env: env.clone(), path_independent, links });
                     entries.insert(id.clone(), json!({ "key": key, "hit": false }));
                 }
             }
@@ -662,7 +818,11 @@ impl BuildCache {
         for c in msg["components"].as_array().into_iter().flatten() {
             let (Some(id), Some(key)) = (c["id"].as_str(), c["key"].as_str()) else { continue };
             let Some(dir) = self.capsules.get(id) else { continue };
-            let Some(Missed { on, env, path_independent }) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
+            let Some(Missed { on, env, path_independent, links: links_before }) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
+            if with_files && links_before.as_ref().is_some_and(|before| *before != links(dir)) {
+                crate::progress::log(&format!("task cache {task} {id}: not stored: the task made or removed a link in its capsule"));
+                continue;
+            }
             let Some(inputs) = self.inputs.get(&(task.clone(), env.clone())) else { continue };
             for n in &on {
                 if !now.contains_key(n) {
@@ -1172,6 +1332,114 @@ mod tests {
             assert_eq!(stored["stored"], 1, "{c}: {stored}");
         }
         assert!(cache.inputs.is_empty(), "no lookup's inputs kept once every result is stored");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A compile's lookup of comp1 (reaching comp2, and `dep` outside the lookup: a compile-only dependency) and comp2,
+    /// its hits' files written later (`deferRestore`).
+    fn compile_lookup() -> Value {
+        json!({
+            "op": "lookup", "task": { "aspectId": "teambit.compilation/compiler", "name": "TSCompiler" }, "env": "e",
+            "files": true, "deferRestore": true, "versionIndependent": true,
+            "graph": { "s/comp1": ["s/comp2", "s/dep"], "s/comp2": [], "s/dep": [] },
+            "components": [{ "id": "s/comp1", "config": null }, { "id": "s/comp2", "config": null }],
+        })
+    }
+
+    /// A compile: the lookup, and for the components it missed their dist written and stored. Returns the lookup's
+    /// answer.
+    fn compile(cache: &mut BuildCache, caps: &Path, dist: &str) -> Value {
+        let answer = cache.handle(&compile_lookup());
+        let missed: Vec<&str> = ["s/comp1", "s/comp2"].into_iter().filter(|id| answer["entries"][*id]["hit"] != true).collect();
+        for id in &missed {
+            let c = id.trim_start_matches("s/");
+            std::fs::create_dir_all(caps.join(c).join("dist")).unwrap();
+            std::fs::write(caps.join(c).join("dist/index.js"), format!("{dist} {c}")).unwrap();
+            std::fs::write(caps.join(c).join("dist/index.d.ts"), format!("declare {c}")).unwrap();
+        }
+        let components: Vec<Value> = missed.iter().map(|id| json!({ "id": id, "key": answer["entries"][*id]["key"], "result": { "rows": [{}] } })).collect();
+        if !components.is_empty() {
+            cache.handle(&json!({ "op": "store", "task": compile_lookup()["task"], "files": true, "components": components }));
+        }
+        answer
+    }
+
+    fn restore_op(answer: &Value) -> Value {
+        let components: Vec<Value> = ["s/comp1", "s/comp2"].iter().map(|id| json!({ "id": id, "key": answer["entries"][*id]["key"] })).collect();
+        json!({ "op": "restore", "task": compile_lookup()["task"], "components": components })
+    }
+
+    /// comp1, comp2 and dep (a compile-only dependency of comp1's) as fresh capsules, each with its source only.
+    fn compile_capsules(tmp: &Path) -> HashMap<String, PathBuf> {
+        let caps = tmp.join("capsules");
+        for c in ["comp1", "comp2", "dep"] {
+            let _ = std::fs::remove_dir_all(caps.join(c));
+            std::fs::create_dir_all(caps.join(c)).unwrap();
+            std::fs::write(caps.join(c).join("index.ts"), format!("export const {c} = 1;")).unwrap();
+        }
+        ["comp1", "comp2", "dep"].iter().map(|c| (format!("s/{c}"), caps.join(c))).collect()
+    }
+
+    /// A deferred lookup's hits get their files only from the `restore` op - every component's or none: an entry
+    /// whose file isn't what was stored restores nothing (and is removed), another one's files aren't written either.
+    #[test]
+    fn a_deferred_restore_writes_every_hits_files_or_none() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-restore-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        compile(&mut cache, &caps, "compiled");
+        compile_capsules(&tmp);
+        let answer = cache.handle(&compile_lookup());
+        assert!(["s/comp1", "s/comp2"].iter().all(|id| answer["entries"][*id]["hit"] == true), "{answer}");
+        assert!(!caps.join("comp1/dist").exists(), "a deferred lookup wrote the files");
+        let restored = cache.handle(&restore_op(&answer));
+        assert_eq!(restored["restored"], json!({ "s/comp1": "done", "s/comp2": "done" }));
+        assert_eq!(std::fs::read_to_string(caps.join("comp1/dist/index.js")).unwrap(), "compiled comp1");
+        assert_eq!(std::fs::read_to_string(caps.join("comp2/dist/index.d.ts")).unwrap(), "declare comp2");
+
+        // comp2's entry's file changed in the cache: nothing is restored, comp2's entry is gone, comp1's stays
+        let key2 = answer["entries"]["s/comp2"]["key"].as_str().unwrap();
+        let entry2 = tmp.join("store/teambit.compilation_compiler_TSCompiler/s_comp2").join(key2);
+        std::fs::write(entry2.join("files/dist/index.js"), "tampered").unwrap();
+        compile_capsules(&tmp);
+        let answer = cache.handle(&compile_lookup());
+        let restored = cache.handle(&restore_op(&answer));
+        assert_eq!(restored["restored"], json!({ "s/comp1": "missed", "s/comp2": "missed" }));
+        assert!(!caps.join("comp1/dist").exists() && !caps.join("comp2/dist").exists(), "a restore that failed wrote files");
+        let left: Vec<String> = std::fs::read_dir(&caps.join("comp1")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, ["index.ts"], "the staging left files behind");
+        assert!(!entry2.exists(), "the bad entry is still there");
+        assert_eq!(cache.handle(&compile_lookup())["entries"]["s/comp1"]["hit"], true);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A compile-only dependency (a capsule outside the lookup, in the graph) is an input of its dependents' keys.
+    #[test]
+    fn a_compile_only_dependency_is_in_its_dependents_keys() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-compile-only-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        compile(&mut cache, &caps, "compiled");
+        compile_capsules(&tmp);
+        std::fs::write(caps.join("dep/index.ts"), "export const dep = 2;").unwrap();
+        let answer = cache.handle(&compile_lookup());
+        assert_eq!(answer["entries"]["s/comp1"]["hit"], false, "{answer}");
+        assert_eq!(answer["entries"]["s/comp2"]["hit"], true, "{answer}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A task that made a link in its capsule (an entry keeps files only) isn't stored.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_made_a_link_isnt_stored() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-link-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let answer = cache.handle(&compile_lookup());
+        std::fs::create_dir_all(caps.join("comp2/dist")).unwrap();
+        std::os::unix::fs::symlink(caps.join("comp2/index.ts"), caps.join("comp2/dist/index.ts")).unwrap();
+        let stored = cache.handle(&json!({ "op": "store", "task": compile_lookup()["task"], "files": true, "components": [{ "id": "s/comp2", "key": answer["entries"]["s/comp2"]["key"], "result": { "rows": [] } }] }));
+        assert_eq!(stored["stored"], 0, "{stored}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
