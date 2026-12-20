@@ -1146,3 +1146,73 @@ fn an_env_compiling_with_workspace_code_outside_its_dir_isnt_cached() {
         assert!(reused_in(&warm.out, task, "remote/multiple-compilers-env").is_none(), "{task}: {}", warm.out);
     }
 }
+
+/// A Babel plugin putting `marker` at the top of every file it compiles (JS source).
+fn marker_plugin(marker: &str) -> String {
+    format!("({{ types: t }}) => ({{ visitor: {{ Program(path) {{ path.unshiftContainer('body', t.expressionStatement(t.stringLiteral('{marker}'))); }} }} }})")
+}
+
+/// comp1 -> comp2 on the multiple-compilers env, its Babel options `babel` (JS source for its `babelConfig`), the
+/// workspace's Babel code given by `write` (called with a marker): a plugin Babel loads itself - not the env's
+/// modules. The cold build's comp1 dist has the first marker; after `write` gives the second one, the next build's
+/// has it too, the env's compile not reused.
+fn babel_code_outside_the_env_isnt_reused(babel: &str, write: impl Fn(&Helper, &str)) {
+    use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
+    let h = Helper::with_remote("remote");
+    write(&h, "plugin-one");
+    populate_ts(&h, 2);
+    let from = "const babelConfig = require('./babel.config.json');";
+    let env_file = crate::multiple_compilers_legacy::ENV_FILE;
+    assert!(env_file.contains(from));
+    let env = set_babel_with_ts_from(&h, &env_file.replacen(from, &format!("const babelConfig = {babel};"), 1));
+    for c in ["comp1", "comp2"] {
+        add_ext_to_variant(&h, c, &format!("remote/{env}"), json!({}));
+    }
+    h.bit("compile");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let dist = |h: &Helper| String::from_utf8_lossy(&compile_output(h, "comp1")["dist/index.js"]).to_string();
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && dist(&h).contains("plugin-one"), "{}\n{}", cold.out, dist(&h));
+
+    write(&h, "plugin-two");
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok, "{}", warm.out);
+    assert!(dist(&h).contains("plugin-two"), "a cached build kept the plugin's old output: {}", dist(&h));
+    assert!(reused_in(&warm.out, "BabelCompiler", "remote/multiple-compilers-env").is_none(), "{}", warm.out);
+}
+
+/// A Babel plugin named by its path in the workspace (a string: Babel requires it, not the env).
+#[test]
+fn a_babel_plugin_named_by_a_workspace_path_isnt_reused() {
+    babel_code_outside_the_env_isnt_reused(
+        "{ ...require('./babel.config.json'), plugins: [...require('./babel.config.json').plugins, require('path').join(process.cwd(), 'shared/plugin.cjs')] }",
+        |h, marker| h.write("shared/plugin.cjs", &format!("module.exports = {};\n", marker_plugin(marker))),
+    );
+}
+
+/// A Babel plugin named by the package of a workspace component (linked in node_modules: its dist the workspace's
+/// compile's) that nothing in the build's graph imports (`module:` - Babel takes the name as it is).
+#[test]
+fn a_babel_plugin_named_by_a_linked_workspace_package_isnt_reused() {
+    use crate::multiple_compilers_legacy::add_ext_to_variant;
+    babel_code_outside_the_env_isnt_reused("{ ...require('./babel.config.json'), plugins: [...require('./babel.config.json').plugins, 'module:@remote/env-plugin'] }", |h, marker| {
+        let first = !h.path("env-plugin").exists();
+        h.write("env-plugin/index.ts", &format!("const plugin: any = {};\nexport default plugin;\n", marker_plugin(marker)));
+        if first {
+            h.bit("add env-plugin");
+            add_ext_to_variant(h, "env-plugin", "teambit.harmony/node", json!({}));
+            h.bit("link");
+        }
+        h.bit("compile");
+    });
+}
+
+/// The workspace's root Babel config as code (`babel.config.cjs`, which Babel loads for an env whose options turn
+/// config files on), requiring a local helper: the config's own text doesn't change when the helper does.
+#[test]
+fn a_root_babel_config_requiring_a_workspace_helper_isnt_reused() {
+    babel_code_outside_the_env_isnt_reused("{ ...require('./babel.config.json'), configFile: true }", |h, marker| {
+        h.write("babel.config.cjs", "module.exports = { plugins: [require('./shared/helper.cjs')] };\n");
+        h.write("shared/helper.cjs", &format!("module.exports = {};\n", marker_plugin(marker)));
+    });
+}

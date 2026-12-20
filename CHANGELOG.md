@@ -53,10 +53,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached build writes it, before
   their dependents compile. This applies to the TypeScript, Babel and MDX compilers from their own `@teambit`
   packages; another env's compiler still compiles every time, and so does an env that compiles with another
-  workspace component's code (a Babel plugin, a TypeScript transformer) and a component whose project references
-  reach another env's capsule that env's TypeScript build would write differently. A compile with a custom Babel
-  plugin or TypeScript transformer runs again after a version bump. A failed compile is never reused, and
-  `--no-cache` compiles everything.
+  workspace component's code (a Babel plugin, a TypeScript transformer), whether the env imports it or Babel loads it
+  by name or path, an env whose Babel options load a config file that is code (`babel.config.js` and the like; a
+  JSON one is an input), and a component whose project references reach another env's capsule that
+  env's TypeScript build would write differently. A compile with a custom Babel plugin or TypeScript transformer runs
+  again after a version bump, and `BABEL_ENV`, `NODE_ENV` and the browserslist variables are inputs. A failed
+  compile is never reused, and `--no-cache` compiles everything.
 - A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
@@ -81,7 +83,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The build's task cache counts the packages the build area resolves for each component as inputs: the `@types`
   versions the build dedupes over its components (another set of components can give a component other type
   libraries) and each component's own versions. A test, lint or preview result made against other packages was
-  reused. The env's code dir not found turns the cache off for that task.
+  reused. An npm or yarn install (no package store) counts by its lockfile and each package's version. The env's
+  code dir not found turns the cache off for that task.
 - The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
   so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
   results are reused after a version bump, and a new bitx version never reuses an older one's results.

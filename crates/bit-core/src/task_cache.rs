@@ -229,7 +229,8 @@ fn links(dir: &Path) -> BTreeSet<String> {
 }
 
 /// The packages a `node_modules` resolves (its top-level entries and a scope's, `@x/y`): each one's link target, a
-/// real dir as `dir` (dot entries - `.bin`, `.cache`, the store - left out). What [`tree`] leaves out of a capsule
+/// real dir as `dir:<its package.json version>` (an npm or yarn install's copy: its path has no version; dot entries
+/// - `.bin`, `.cache`, the store - left out). What [`tree`] leaves out of a capsule
 /// and of the capsules root: which copy of a package each resolves (a store copy's path has its version, as a
 /// package the build root fetched has), as the build linked them for its components (the root's `@types` packages
 /// deduped over the build's components, each capsule's own versions).
@@ -254,7 +255,12 @@ fn resolved_packages(nm: &Path) -> Vec<(String, String)> {
             } else if kind.is_dir() && prefix.is_empty() && name.starts_with('@') {
                 entries(&e.path(), &format!("{name}/"), out);
             } else if kind.is_dir() {
-                out.push((full, "dir".into()));
+                let version = std::fs::read(e.path().join("package.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|p| p["version"].as_str().map(str::to_string))
+                    .unwrap_or_default();
+                out.push((full, format!("dir:{version}")));
             }
         }
     }
@@ -309,7 +315,8 @@ pub(crate) fn workspace_digest(ws: &Workspace) -> Digest {
     let mut d = Digest::default();
     d.part("format", FORMAT.as_bytes()).part("os", std::env::consts::OS.as_bytes()).part("arch", std::env::consts::ARCH.as_bytes());
     let debug = std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some();
-    for f in ["workspace.jsonc", "package.json", "pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "node_modules/.pnpm/lock.yaml"] {
+    // (npm's and yarn's lockfiles too: an external package manager's install has no store whose paths name versions)
+    for f in ["workspace.jsonc", "package.json", "pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "node_modules/.pnpm/lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock"] {
         let bytes = std::fs::read(ws.root.join(f)).unwrap_or_default();
         let text = without_workspace_path(&String::from_utf8_lossy(&bytes), &ws.root);
         if debug {
@@ -406,10 +413,16 @@ impl Staged {
         }
     }
 
-    /// The copies moved into place, the task's removed files removed. Err: some were, not all.
+    /// The copies moved into place, the task's removed files removed. Err: some were, not all (the copies not moved
+    /// are removed: no staged file is left in the capsule).
     fn commit(&self) -> std::result::Result<(), String> {
-        for (tmp, to) in &self.files {
-            std::fs::rename(tmp, to).map_err(|e| format!("moving {} into place: {e}", to.display()))?;
+        for (i, (tmp, to)) in self.files.iter().enumerate() {
+            if let Err(e) = std::fs::rename(tmp, to) {
+                for (left, _) in &self.files[i..] {
+                    let _ = std::fs::remove_file(left);
+                }
+                return Err(format!("moving {} into place: {e}", to.display()));
+            }
         }
         for f in &self.removed {
             match std::fs::remove_file(f) {
@@ -698,8 +711,9 @@ impl BuildCache {
 
     /// The `restore` op: the entries a `deferRestore` lookup found (`components`: each one's id and key), their
     /// files written into the capsules, all of them or none: every entry's files are staged first ([`Store::stage`]),
-    /// then moved into place. By id: `done`; `missed` (nothing was written - an entry couldn't be staged, and that one
-    /// is removed: the task runs on them all); `broken: <why>` (a move failed: the capsule holds part of it).
+    /// then moved into place. By id: `done`; `missed` (nothing of it was written - an entry couldn't be staged, and that
+    /// one is removed: the task runs on them all; or another one's move failed before its own); `broken: <why>` (its
+    /// move failed: the capsule holds part of it, no staged copy left).
     fn restore(&mut self, msg: &Value) -> Result<Value> {
         let Some(store) = &self.store else { return Ok(json!({ "off": true })) };
         let task = Self::task_of(msg);
@@ -721,9 +735,11 @@ impl BuildCache {
         let mut out = serde_json::Map::new();
         let mut failed: Option<String> = None;
         for s in &staged {
+            // (one whose files weren't written yet: nothing of it is in its capsule - the task runs on it)
             if let Some(why) = &failed {
                 s.undo();
-                out.insert(s.id.clone(), json!(format!("broken: another component's restore failed ({why})")));
+                crate::progress::log(&format!("task cache {task} {}: not restored: another component's restore failed ({why})", s.id));
+                out.insert(s.id.clone(), json!("missed"));
                 continue;
             }
             match s.commit() {
@@ -1506,6 +1522,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A restore whose move fails part of the way: that component is broken, with no staged copy left in its capsule;
+    /// one not written yet is missed (the task runs on it), nothing of it in its capsule.
+    #[test]
+    fn a_move_that_fails_leaves_no_staged_files_and_misses_the_rest() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-move-fails-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        compile(&mut cache, &caps, "compiled");
+        compile_capsules(&tmp);
+        let answer = cache.handle(&compile_lookup());
+        // (a dir where comp1's dist/index.js goes: its move fails)
+        std::fs::create_dir_all(caps.join("comp1/dist/index.js")).unwrap();
+        std::fs::write(caps.join("comp1/dist/index.js/keep"), "x").unwrap();
+        let restored = cache.handle(&restore_op(&answer));
+        assert!(restored["restored"]["s/comp1"].as_str().is_some_and(|s| s.starts_with("broken")), "{restored}");
+        assert_eq!(restored["restored"]["s/comp2"], "missed", "{restored}");
+        let staged_left = |dir: &Path| walkdir_names(dir).into_iter().any(|n| n.contains(".bitx-restore-"));
+        assert!(!staged_left(&caps.join("comp1")), "staged copies left in comp1: {:?}", walkdir_names(&caps.join("comp1")));
+        assert!(!caps.join("comp2/dist").exists(), "comp2's files were written");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Every file's path under `dir`, recursively.
+    fn walkdir_names(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            out.push(p.to_string_lossy().to_string());
+            if p.is_dir() {
+                out.extend(walkdir_names(&p));
+            }
+        }
+        out
+    }
+
     /// A compile-only dependency (a capsule outside the lookup, in the graph) is an input of its dependents' keys.
     #[test]
     fn a_compile_only_dependency_is_in_its_dependents_keys() {
@@ -1556,6 +1607,32 @@ mod tests {
         let mut own = BuildCache::for_test(tmp.join("store"), capsules);
         let answer = own.handle(&compile_lookup());
         assert_eq!(hits(&answer), [false, false], "comp2's own react (comp1 reaches comp2): {answer}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An npm or yarn install's real dir (no store path naming its version) is in the keys by its package.json's
+    /// version.
+    #[test]
+    fn a_real_dir_packages_version_is_in_the_keys() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-real-dir-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let pkg = caps.join("node_modules/@types/node");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let version = |v: &str| std::fs::write(pkg.join("package.json"), format!(r#"{{"name":"@types/node","version":"{v}"}}"#)).unwrap();
+        version("20.0.0");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        compile(&mut cache, &caps, "compiled");
+        let hits = |answer: &Value| ["s/comp1", "s/comp2"].map(|id| answer["entries"][id]["hit"] == true);
+
+        version("16.0.0");
+        let mut other = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let answer = other.handle(&compile_lookup());
+        assert_eq!(hits(&answer), [false, false], "another version in the real dir: {answer}");
+
+        version("20.0.0");
+        let mut again = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let answer = again.handle(&compile_lookup());
+        assert_eq!(hits(&answer), [true, true], "the first version again: {answer}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

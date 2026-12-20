@@ -1098,6 +1098,11 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (the task cache: the components whose compile isn't cached for their project references across envs)
   const crossEnv = cache ? crossEnvReferences(envIds, componentsOf, run, graphDirs) : new Map();
+  // (the task cache: what Node had loaded before the compiles, and the envs' code dirs - workspace code loaded since
+  // outside them isn't in a key: `workspaceCodeLoadedSince`)
+  const loadedBefore = cache ? new Set(Object.keys(require.cache)) : new Set();
+  const envDirs = cache ? Object.values(contexts).map(envDirOf).filter(Boolean) : [];
+  const codeLoaded = () => workspaceCodeLoadedSince(loadedBefore, envDirs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
   // does: the dependent would type-check its source)
@@ -1234,7 +1239,11 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
       } finally {
         back();
       }
-      if (store) await storeCompiles(store, entries, runs, runIds);
+      if (store) {
+        const loaded = codeLoaded();
+        if (loaded) await cacheNote(`${envId}: the compile isn't stored: it loaded workspace code outside the envs' dirs (${loaded})`);
+        else await storeCompiles(store, entries, runs, runIds);
+      }
     };
     // the task cache: the components whose every compile entry of the env hit (`lookupCompiles`) aren't compiled.
     // Their dists and declarations go back in their capsules first (as their compile wrote them, all of them or
@@ -1250,7 +1259,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     const crossing = ids.filter((id) => crossEnv.has(id));
     for (const id of crossing) if (cache) await cacheNote(`${id}: the compile isn't cached: ${crossEnv.get(id)}`);
     const lookFor = components.filter((c) => ids.includes(bare(c.id)) && !crossEnv.has(bare(c.id)));
-    const reuse = cache && !(together && crossing.length) && !compileMayBeSkipped(pipe, entries) ? await lookupCompiles(cache, context, entries, lookFor, together) : undefined;
+    const reuse = cache && !(together && crossing.length) && !compileMayBeSkipped(pipe, entries) ? await lookupCompiles(cache, context, entries, lookFor, together, codeLoaded) : undefined;
     // (a hit reaching a component whose compile failed in this build is compiled: a failed compile is never what a
     // reused result was made with)
     const closureBroken = (id) => [...closureOf(cache.graph, id)].some((d) => broken.has(d) || ran.dependencyErrors.has(d));
@@ -1262,7 +1271,10 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
       const answer = await ask({ type: 'cache', op: 'restore', task: reuse.cacheTasks.get(last), components: take.map((id) => ({ id, key: reuse.lookups.get(last)[id].key })) });
       const restored = (answer && answer.restored) || {};
       for (const id of take) if (typeof restored[id] === 'string' && restored[id].startsWith('broken')) partlyRestored.set(id, restored[id].replace(/^broken:\s*/, ''));
-      take = take.filter((id) => restored[id] === 'done');
+      // (a restore that failed part of the way: those not written are compiled - and in a wave reused all
+      // together, those written too)
+      const done = take.filter((id) => restored[id] === 'done');
+      take = reuse.together && done.length !== take.length ? [] : done;
     }
     const replayed = new Set([...take, ...partlyRestored.keys()]);
     const misses = ids.filter((id) => !replayed.has(id));
@@ -1381,19 +1393,142 @@ function versionFreeBabel(options, rootConfig) {
   return [...(options.presets || []), ...(options.plugins || [])].every(babels);
 }
 
+// the root Babel config files Babel looks for in its root dir, in its order
+const BABEL_ROOT_CONFIGS = ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json', 'babel.config.cts', 'babel.config.ts', 'babel.config.mts'];
+
 /**
- * The workspace's root Babel config files (`babel.config.*` in the dir Bit runs in, which Babel's root mode loads
- * for a compile whose options don't turn it off): their digest, undefined when there's none.
+ * The config file a Babel compile's options make it load, undefined when none: Bit's compiler turns config files
+ * off unless the env's options say otherwise (`configFile` undefined is false), a string names one (from the dir
+ * Bit runs in, Babel's cwd), `true` searches the root dir (`root`, else the cwd) - `{ unknown }` when another root
+ * mode could search elsewhere.
+ */
+function babelConfigFile(options) {
+  if (!options || typeof options !== 'object' || options.configFile === undefined || options.configFile === false) return undefined;
+  if (typeof options.configFile === 'string') return { file: path.resolve(process.cwd(), options.configFile) };
+  if (options.rootMode !== undefined && options.rootMode !== 'root') return { unknown: true };
+  const root = path.resolve(process.cwd(), typeof options.root === 'string' ? options.root : '.');
+  const found = BABEL_ROOT_CONFIGS.map((f) => path.join(root, f)).find((f) => fs.existsSync(f));
+  return found ? { file: found } : undefined;
+}
+
+/** Whether a Babel config file is code (which can require anything), not data. */
+function babelConfigIsCode(file) {
+  return /\.([cm]?[jt]s)$/.test(file);
+}
+
+/**
+ * The config file a Babel compile loads when it's data (`babelConfigFile`, not code: one that is isn't cached -
+ * `babelUncacheable`): its name and digest, undefined when there's none.
  */
 function babelRootConfig(options) {
-  if (options && options.configFile === false) return undefined;
-  const found = [];
-  for (const f of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json', 'babel.config.cts']) {
-    try {
-      found.push(`${f}:${require('crypto').createHash('sha1').update(fs.readFileSync(path.join(process.cwd(), f))).digest('hex')}`);
-    } catch {}
+  const found = babelConfigFile(options);
+  if (!found || !found.file || babelConfigIsCode(found.file)) return undefined;
+  try {
+    return `${path.basename(found.file)}:${require('crypto').createHash('sha1').update(fs.readFileSync(found.file)).digest('hex')}`;
+  } catch {
+    return `${path.basename(found.file)}:unreadable`;
   }
-  return found.length ? found.join(',') : undefined;
+}
+
+const localPackageDirs = new Map();
+
+/**
+ * Whether `file` (a resolved path) is an install's copy of a package - a `.pnpm` store's, bitx's own runtime's, an
+ * npm or yarn install's real dir under a `node_modules` (whose versions are in the key: the lockfiles, the resolved
+ * packages) - and not workspace code: not a workspace component's link dir in node_modules (its package.json
+ * `_bit_local`: its source files are links into the workspace, its dist the workspace's compile's).
+ */
+function installCopy(file) {
+  const parts = file.split(path.sep);
+  if (parts.includes('.pnpm') || parts.includes('.bitx')) return true;
+  const at = parts.lastIndexOf('node_modules');
+  if (at < 0 || at + 1 >= parts.length) return false;
+  const dir = parts.slice(0, at + (parts[at + 1].startsWith('@') ? 3 : 2)).join(path.sep);
+  if (!localPackageDirs.has(dir)) {
+    let local = true;
+    try {
+      local = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))._bit_local === true;
+    } catch {}
+    localPackageDirs.set(dir, local);
+  }
+  return !localPackageDirs.get(dir);
+}
+
+/**
+ * The file Babel loads for a plugin or preset named `name` (`type`: `plugin` or `preset`) in options whose dirname
+ * is `from` (the dir Bit runs in, for the options a compiler passes it), resolved as Babel does: a path as it is,
+ * `module:x` as `x`, else its standardized name only (`@babel/x` → `@babel/plugin-x`, `@scope/x` →
+ * `@scope/babel-plugin-x`, `@scope` → `@scope/babel-plugin`, `x` → `babel-plugin-x`). Undefined when it doesn't
+ * resolve.
+ */
+function resolveBabelName(name, type, from) {
+  let id = name;
+  if (path.isAbsolute(name) || /^\.\.?([\\/]|$)/.test(name)) id = path.resolve(from, name);
+  else if (name.startsWith('module:')) id = name.slice('module:'.length);
+  else {
+    const m = name.match(/^(@[^/]+)(?:\/(.+))?$/);
+    if (m && m[1] === '@babel' && m[2]) id = m[2].startsWith(`${type}-`) ? name : `@babel/${type}-${m[2]}`;
+    else if (m && m[2]) id = m[2].startsWith(`babel-${type}`) ? name : `${m[1]}/babel-${type}-${m[2]}`;
+    else if (m) id = `${m[1]}/babel-${type}`;
+    else id = name.startsWith(`babel-${type}-`) ? name : `babel-${type}-${name}`;
+  }
+  try {
+    return fs.realpathSync(require.resolve(id, { paths: [from] }));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Why Babel options (`options`, their dirname `from`) can make a compile's output depend on code its key doesn't
+ * have, undefined when they can't: a plugin or preset named by a string that doesn't resolve into an install's copy
+ * (`installCopy`) - a path into the workspace, a workspace component linked in node_modules: Babel loads it itself,
+ * and its code isn't the env's (whose dir is in the key) - or an `extends` that doesn't. One given as a value is the
+ * env's (`workspaceCodeOutside` follows what the env's modules load).
+ */
+function babelNamesUncacheable(options, from) {
+  if (!options || typeof options !== 'object') return undefined;
+  if (options.extends !== undefined) {
+    const file = typeof options.extends === 'string' ? (() => { try { return fs.realpathSync(path.resolve(from, options.extends)); } catch { return undefined; } })() : undefined;
+    if (!file || !installCopy(file)) return `its Babel options extend ${String(options.extends)}, which isn't an installed package's`;
+  }
+  const named = [...(options.presets || []).map((p) => ['preset', p]), ...(options.plugins || []).map((p) => ['plugin', p])];
+  for (const [type, p] of named) {
+    const name = Array.isArray(p) ? p[0] : p;
+    if (typeof name !== 'string') continue;
+    const file = resolveBabelName(name, type, from);
+    if (!file) return `its Babel ${type} ${name} doesn't resolve`;
+    if (!installCopy(file)) return `its Babel ${type} ${name} is workspace code (${file})`;
+  }
+  // (the options of its `env` sections and `overrides`, too)
+  const nested = [...Object.values(options.env && typeof options.env === 'object' ? options.env : {}), ...(Array.isArray(options.overrides) ? options.overrides : [])];
+  for (const o of nested) {
+    const why = babelNamesUncacheable(o, from);
+    if (why) return why;
+  }
+  return undefined;
+}
+
+/**
+ * Why a Babel compile's output can depend on code its key doesn't have, undefined when it can't: its options'
+ * (`babelNamesUncacheable`), the config file it loads (`babelConfigFile`) being code - which can require anything -
+ * or one bitx can't tell, or the names in a JSON one (whose own content is in the key: `babelRootConfig`).
+ */
+function babelUncacheable(options) {
+  const named = babelNamesUncacheable(options, process.cwd());
+  if (named) return named;
+  const config = babelConfigFile(options);
+  if (!config) return undefined;
+  if (config.unknown) return `its Babel options' root mode (${options.rootMode}) can load a config file bitx doesn't know`;
+  if (babelConfigIsCode(config.file)) return `the Babel config file it loads is code (${config.file})`;
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(config.file, 'utf8'));
+  } catch {
+    return `the Babel config file it loads isn't JSON bitx can read (${config.file})`;
+  }
+  const inFile = babelNamesUncacheable(parsed, path.dirname(config.file));
+  return inFile && `${inFile}, in ${config.file}`;
 }
 
 /**
@@ -1401,7 +1536,8 @@ function babelRootConfig(options) {
  * (`REUSABLE_COMPILERS`, or a MultiCompiler of them), else whether it compiles its components in one program,
  * whether its output can't depend on the component's version (`versionFree`: a TypeScript compile without
  * transformers, a Babel one with Babel's own presets and plugins only - a custom one could inline package.json's
- * version), and its identity for the key (its class, version, id, dist dir, artifact and config, its compilers').
+ * version), its identity for the key (its class, version, id, dist dir, artifact and config, its compilers'), and
+ * why its output can depend on code the key doesn't have (`uncacheable`: `babelUncacheable`), if it can.
  */
 function compilerKind(compiler) {
   if (!compiler || typeof compiler !== 'object') return undefined;
@@ -1432,6 +1568,7 @@ function compilerKind(compiler) {
     version = kind === 'TypescriptCompiler' ? (compiler.tsModule && compiler.tsModule.version) || null : typeof compiler.version === 'function' ? compiler.version() : null;
   } catch {}
   const rootConfig = kind === 'BabelCompiler' ? babelRootConfig(compiler.transformOptions) : undefined;
+  const uncacheable = kind === 'BabelCompiler' ? babelUncacheable(compiler.transformOptions) : children.map((c) => c.uncacheable).find(Boolean);
   const versionFree =
     kind === 'MultiCompiler' ? children.every((c) => c.versionFree) : kind === 'TypescriptCompiler' ? withoutTransformers(compiler) : kind === 'BabelCompiler' ? versionFreeBabel(compiler.transformOptions, rootConfig) : false;
   const singleProgram = !!(compiler.options && compiler.options.singleProgramCompilation) || children.some((c) => c.singleProgram);
@@ -1447,7 +1584,7 @@ function compilerKind(compiler) {
     babelRootConfig: rootConfig || null,
     compilers: children.map((c) => c.describe),
   });
-  return describe === undefined ? undefined : { singleProgram, versionFree, describe };
+  return describe === undefined ? undefined : { singleProgram, versionFree, describe, uncacheable };
 }
 
 /**
@@ -1523,8 +1660,7 @@ function workspaceCodeOutside(envDir) {
   } catch {
     return process.cwd();
   }
-  const inside = (f, dir) => f === dir || f.startsWith(dir + path.sep);
-  const workspaceCode = (f) => inside(f, ws) && !f.split(path.sep).includes('.pnpm');
+  const workspaceCode = (f) => inside(f, ws) && !installCopy(f);
   const seen = new Set();
   const stack = Object.values(require.cache).filter((m) => m && typeof m.filename === 'string' && inside(m.filename, envDir));
   while (stack.length) {
@@ -1537,6 +1673,33 @@ function workspaceCodeOutside(envDir) {
       continue;
     }
     stack.push(...(m.children || []));
+  }
+  return undefined;
+}
+
+/** Whether the path `f` is `dir` or under it. */
+function inside(f, dir) {
+  return f === dir || f.startsWith(dir + path.sep);
+}
+
+/**
+ * Workspace code loaded since `before` (the modules Node had loaded then, by file) outside the build's env dirs
+ * (`envDirs`), whoever loaded it: a module under the workspace that isn't an install's copy (`installCopy`). A
+ * compile that loads such code - a Babel plugin Babel requires itself, what a root config requires - ran code its
+ * key doesn't have: its output isn't stored. The first such file, undefined when there's none. (Since the build's
+ * compiles began, not since the process did: the workspace's aspects Bit loaded first run in every build, and
+ * aren't what a compile loads.)
+ */
+function workspaceCodeLoadedSince(before, envDirs) {
+  let ws;
+  try {
+    ws = fs.realpathSync(process.cwd());
+  } catch {
+    return process.cwd();
+  }
+  for (const file of Object.keys(require.cache)) {
+    if (before.has(file) || !inside(file, ws) || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
+    return file;
   }
   return undefined;
 }
@@ -1580,12 +1743,17 @@ async function cacheNote(text) {
  * package.json unless every compiler is `versionFree`. `together`: an env compiling its capsules in one program -
  * its components' results reused all together.
  */
-async function lookupCompiles(cache, context, entries, components, together) {
+async function lookupCompiles(cache, context, entries, components, together, codeLoaded = () => undefined) {
   const kinds = entries.map((e) => compilerKind(e.task.compilerInstance));
   if (!components.length) return undefined;
   const envId = String((context.envRuntime && context.envRuntime.id) || context.id || '');
   if (kinds.some((k) => !k)) {
     await cacheNote(`${envId}: the compile isn't cached: its compiler isn't one bitx reuses the output of (${entries.map((e) => e.task.name).join(', ')})`);
+    return undefined;
+  }
+  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || (codeLoaded() && `an earlier compile loaded workspace code outside the envs' dirs (${codeLoaded()})`);
+  if (uncacheable) {
+    await cacheNote(`${envId}: the compile isn't cached: ${uncacheable}`);
     return undefined;
   }
   // (the env's code is its dir's: one bitx can't find, or that runs workspace code outside it, isn't all of it)
@@ -1600,10 +1768,13 @@ async function lookupCompiles(cache, context, entries, components, together) {
   // (two compile tasks of an env with one name: each its own entries)
   const named = (entry, i) => (entries.filter((e) => e.task.aspectId === entry.task.aspectId && e.task.name === entry.task.name).length > 1 ? `${entry.task.name}#${i}` : entry.task.name);
   const cacheTasks = new Map(entries.map((entry, i) => [entry, { aspectId: entry.task.aspectId, name: named(entry, i) }]));
+  // (the environment variables Babel's config and its presets read: BABEL_ENV and NODE_ENV pick `env` sections,
+  // browserslist's pick the targets)
+  const processEnv = Object.fromEntries(['BABEL_ENV', 'NODE_ENV', 'BROWSERSLIST', 'BROWSERSLIST_ENV'].map((v) => [v, process.env[v] === undefined ? null : process.env[v]]));
   const lookups = new Map();
   for (const [i, entry] of entries.entries()) {
     const last = i === entries.length - 1;
-    const found = await cacheLookup(cacheTasks.get(entry), context, components, cache, last, { compiler: kinds[i].describe }, { together: oneProgram, versionIndependent, deferRestore: true });
+    const found = await cacheLookup(cacheTasks.get(entry), context, components, cache, last, { compiler: kinds[i].describe, processEnv },{ together: oneProgram, versionIndependent, deferRestore: true });
     if (!found) return undefined;
     lookups.set(entry, found);
   }
