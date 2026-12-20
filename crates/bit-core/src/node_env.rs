@@ -160,7 +160,7 @@ pub fn node_proxy(bit: &dyn Fn(&str) -> Option<String>, env: &dyn Fn(&str) -> Op
     Some(NodeProxy { url, source, no_proxy: n.no_proxy.map(|(l, _)| l).unwrap_or_default() })
 }
 
-/// The proxy preload's file name, in `~/.bitx/node/`, and its code.
+/// The proxy preload's file name ([`preload_path`]) and its code.
 const PROXY_PRELOAD_FILE: &str = "https-proxy.cjs";
 const PROXY_PRELOAD: &str = include_str!("proxy_preload.cjs");
 
@@ -178,17 +178,30 @@ fn with_preload(current: Option<&str>, file: &str, option: &dyn Fn() -> Option<S
 /// The preload: `process.emitWarning` without DEP0040, any other warning passed on as it was.
 const PUNYCODE_PRELOAD: &str = "// written by bitx: drops only Node's `punycode` deprecation (DEP0040), which Bit's runtime and the envs' tools\n// trigger through their dependencies. Every other warning is emitted as it was.\n'use strict';\nconst emit = process.emitWarning;\nprocess.emitWarning = function (warning, ...rest) {\n  const o = rest[0];\n  const code = o && typeof o === 'object' ? o.code : rest[1];\n  if (code === 'DEP0040' || (warning && typeof warning === 'object' && warning.code === 'DEP0040')) return;\n  return emit.call(this, warning, ...rest);\n};\n";
 
-/// The preload's file name, in `~/.bitx/node/`.
+/// The preload's file name (its directory: punycode_preload_path).
 const PUNYCODE_PRELOAD_FILE: &str = "no-punycode-warning.cjs";
+
+/// A preload's path: `~/.bitx/node/node_modules/bitx/<file>`, inside a `node_modules` because a preload loads into
+/// Node processes bitx starts - a repository's own test script too - and coverage tools (node:test, c8, vitest)
+/// leave `node_modules` out. Anywhere else its lines count in the repository's coverage and fail a threshold (nanoid's
+/// 100%: 91 of 91 tests passing, 98.94% of lines covered).
+fn preload_path(bitx_dir: &std::path::Path, file: &str) -> std::path::PathBuf {
+    bitx_dir.join("node").join("node_modules").join("bitx").join(file)
+}
+
+#[cfg(test)]
+fn punycode_preload_path(bitx_dir: &std::path::Path) -> std::path::PathBuf {
+    preload_path(bitx_dir, PUNYCODE_PRELOAD_FILE)
+}
 
 fn punycode_preload() -> Option<String> {
     preload_option(PUNYCODE_PRELOAD_FILE, PUNYCODE_PRELOAD)
 }
 
-/// A preload's `--require` option (its path quoted when it has a space), its file (`file` in `~/.bitx/node/`) written
-/// when missing or out of date; None when it can't be written.
+/// A preload's `--require` option (its path quoted when it has a space), its file ([`preload_path`]) written when
+/// missing or out of date; None when it can't be written.
 fn preload_option(file: &str, code: &str) -> Option<String> {
-    let path = crate::platform::bitx_dir().join("node").join(file);
+    let path = preload_path(&crate::platform::bitx_dir(), file);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(code) {
         std::fs::create_dir_all(path.parent()?).ok()?;
         // (another bitx may write it at the same time: written aside, then moved in place)
@@ -600,6 +613,35 @@ mod tests {
         let Some(out) = request_through_preload(&[(PROXY_ENV, proxy.as_str()), (NO_PROXY_ENV, "corp.example,example.invalid")]) else { return };
         assert!(seen.lock().unwrap().is_empty(), "{out}");
         assert!(out.contains("ENOTFOUND") || out.contains("EAI_AGAIN"), "{out}");
+    }
+
+    /// A repository's own test run with coverage (node:test, what nanoid's `bnt --coverage 100` runs) doesn't count
+    /// the preload: its path is in a `node_modules`, which coverage leaves out. (At `~/.bitx/node/` its lines counted:
+    /// nanoid's 100% threshold failed with every test passing.)
+    #[test]
+    fn a_repos_test_coverage_leaves_the_preload_out() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let root = std::env::temp_dir().join(format!("bitx-punycode-coverage-{}", std::process::id()));
+        let (bitx_dir, repo) = (root.join(".bitx"), root.join("repo"));
+        let preload = punycode_preload_path(&bitx_dir);
+        std::fs::create_dir_all(preload.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&preload, PUNYCODE_PRELOAD).unwrap();
+        std::fs::write(repo.join("index.js"), "exports.one = () => 1;\n").unwrap();
+        std::fs::write(repo.join("index.test.js"), "const { test } = require('node:test');\nconst assert = require('node:assert');\ntest('one', () => assert.equal(require('./index.js').one(), 1));\n").unwrap();
+        let out = std::process::Command::new(node)
+            .current_dir(&repo)
+            .env("NODE_OPTIONS", require_option(&preload.to_string_lossy()))
+            .args(["--test", "--experimental-test-coverage", "index.test.js"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let report = String::from_utf8_lossy(&out.stdout);
+        // (a Node without test coverage prints no report: nothing to check)
+        if !report.contains("all files") {
+            return;
+        }
+        assert!(out.status.success() && report.contains("index.js") && !report.contains(PUNYCODE_PRELOAD_FILE), "{report}");
     }
 
     #[test]
