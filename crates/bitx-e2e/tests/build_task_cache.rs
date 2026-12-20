@@ -1216,3 +1216,80 @@ fn a_root_babel_config_requiring_a_workspace_helper_isnt_reused() {
         h.write("shared/helper.cjs", &format!("module.exports = {};\n", marker_plugin(marker)));
     });
 }
+
+/// A Babel plugin the env requires by its path outside the workspace (a monorepo's sibling dir): not an installed
+/// package's code, wherever it is.
+#[test]
+fn a_babel_plugin_the_env_requires_from_outside_the_workspace_isnt_reused() {
+    babel_code_outside_the_env_isnt_reused(
+        "{ ...require('./babel.config.json'), plugins: [...require('./babel.config.json').plugins, require(require('path').join(process.cwd(), '../tools/plugin.cjs'))] }",
+        |h, marker| h.write("../tools/plugin.cjs", &format!("module.exports = {};\n", marker_plugin(marker))),
+    );
+}
+
+/// preset-env without targets reads browserslist's config, looked for from the dir Bit runs in up: a
+/// `.browserslistrc` the workspace gets is a change of every Babel compile's targets (an arrow function kept as it
+/// is for a recent Chrome, made a function for the default targets).
+#[test]
+fn a_browserslist_config_is_an_input_of_a_babel_compile() {
+    use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
+    let h = Helper::with_remote("remote");
+    populate_ts(&h, 2);
+    let env = set_babel_with_ts_from(&h, crate::multiple_compilers_legacy::ENV_FILE);
+    for c in ["comp1", "comp2"] {
+        add_ext_to_variant(&h, c, &format!("remote/{env}"), json!({}));
+    }
+    h.bit("compile");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let dist = |h: &Helper| String::from_utf8_lossy(&compile_output(h, "comp2")["dist/index.js"]).to_string();
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && !dist(&h).contains("=>"), "{}\n{}", cold.out, dist(&h));
+
+    h.write(".browserslistrc", "last 1 chrome version\n");
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok, "{}", warm.out);
+    assert!(dist(&h).contains("=>"), "a cached build kept the default targets' output: {}", dist(&h));
+    assert!(reused_in(&warm.out, "BabelCompiler", "remote/multiple-compilers-env").is_none(), "{}", warm.out);
+    // (and the same config again: reused)
+    let again = h.run_with("build -u --dir build", &all);
+    assert!(again.ok && dist(&h).contains("=>"), "{}", again.out);
+    assert!(reused_in(&again.out, "BabelCompiler", "remote/multiple-compilers-env").is_some(), "{}", again.out);
+}
+
+/// TypeScript's automatic types (a compile without `types`) include every `node_modules/@types` above the capsules
+/// root - here one in the home dir, the capsules root under it: another version of it is another input.
+#[test]
+fn types_above_the_capsules_root_are_an_input_of_a_compile() {
+    let h = ts_ws();
+    h.write("comp3/index.ts", "export const comp3 = (): string => ciHomeGlobal;\n");
+    let types = |version: &str, name: &str| {
+        h.write("../home/node_modules/@types/ci-home/package.json", &format!(r#"{{ "name": "@types/ci-home", "version": "{version}", "types": "index.d.ts" }}"#));
+        h.write("../home/node_modules/@types/ci-home/index.d.ts", &format!("declare const {name}: string;\n"));
+    };
+    types("1.0.0", "ciHomeGlobal");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let cold = h.run_with("build comp3 --dir build", &all);
+    assert!(cold.ok, "the home dir's types aren't read: {}", cold.out);
+
+    types("2.0.0", "ciHomeOther");
+    let missing = "Cannot find name 'ciHomeGlobal'";
+    let uncached = h.run_with("build comp3 --dir build", &[all[0], NO_CACHE[0]]);
+    assert!(!uncached.ok && uncached.out.contains(missing), "{}", uncached.out);
+    let cached = h.run_with("build comp3 --dir build", &all);
+    assert!(!cached.ok && cached.out.contains(missing), "a cached build reused the compile against other types: {}", cached.out);
+}
+
+/// With the cache off, none of its work runs: no workspace digest, no listing of what the capsules resolve (each
+/// dumped when `BITX_TASK_CACHE_DUMP` is set).
+#[test]
+fn the_cache_off_does_no_cache_work() {
+    let h = ts_ws();
+    let dump = h.path("../dump");
+    let dump_s = dump.to_string_lossy().to_string();
+    let off = h.run_with("build comp3 --dir build", &[NO_CACHE[0], ("BITX_TASK_CACHE_DUMP", &dump_s)]);
+    assert!(off.ok, "{}", off.out);
+    let written: Vec<String> = fs::read_dir(&dump).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    assert!(written.is_empty(), "the cache did work while off: {written:?}");
+    let on = h.run_with("build comp3 --dir build", &[("BITX_TASK_CACHE_DUMP", &dump_s)]);
+    assert!(on.ok && fs::read_dir(&dump).is_ok_and(|mut d| d.next().is_some()), "the dump is how this test sees the cache's work: {}", on.out);
+}

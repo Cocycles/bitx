@@ -660,10 +660,12 @@ impl BuildCache {
         let dir = workspace_dir(ws);
         let all: Vec<&crate::build_pipeline::Capsule> = capsules.iter().chain(compile_only).collect();
         let in_root = capsules.first().map(|c| c.dir.clone());
-        let (root_packages, own_packages) = Self::resolved(in_root.as_deref(), all.iter().map(|c| (c.id.to_string(), c.dir.as_path())), &ws.root);
+        // (off, none of the cache's work runs: no digests, no listings)
+        let on = enabled();
+        let (root_packages, own_packages) = if on { Self::resolved(in_root.as_deref(), all.iter().map(|c| (c.id.to_string(), c.dir.as_path())), &ws.root) } else { Default::default() };
         BuildCache {
-            store: enabled().then(|| Store::new(dir.join("build"), tasks_root())),
-            base: build_base(workspace_digest(ws), bit, node, &bitx_identity()),
+            store: on.then(|| Store::new(dir.join("build"), tasks_root())),
+            base: if on { build_base(workspace_digest(ws), bit, node, &bitx_identity()) } else { String::new() },
             capsules: all.iter().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
             in_root,
             ws_root: ws.root.clone(),
@@ -679,7 +681,17 @@ impl BuildCache {
     /// them before it starts, they stay as they are through it.
     fn resolved<'a>(in_root: Option<&Path>, capsules: impl Iterator<Item = (String, &'a Path)>, ws_root: &Path) -> ([String; 2], HashMap<String, [String; 2]>) {
         let roots = in_root.map(|d| capsules_root_of(d).1).unwrap_or_default();
-        let root = in_root.and_then(Path::parent).map(|r| resolved_digests(&r.join("node_modules"), &roots, ws_root)).unwrap_or_default();
+        // (the capsules root's node_modules, and every node_modules above it up to the filesystem's root: Node and
+        // TypeScript resolve a package a capsule doesn't have there, and TypeScript's automatic types - a compile
+        // without `types` - include every `node_modules/@types` up the tree)
+        let root = in_root
+            .and_then(Path::parent)
+            .map(|r| {
+                // (those above that exist only: a path-independent key doesn't depend on how deep the root is)
+                let parts: Vec<[String; 2]> = r.ancestors().enumerate().filter(|(i, a)| *i == 0 || a.join("node_modules").is_dir()).map(|(_, a)| resolved_digests(&a.join("node_modules"), &roots, ws_root)).collect();
+                [0, 1].map(|i| crate::hash::sha1_hex(parts.iter().map(|p| p[i].as_str()).collect::<Vec<_>>().join("\n").as_bytes()))
+            })
+            .unwrap_or_default();
         (root, capsules.map(|(id, dir)| (id, resolved_digests(&dir.join("node_modules"), &roots, ws_root))).collect())
     }
 

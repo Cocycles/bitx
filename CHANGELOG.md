@@ -52,13 +52,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx build` compiles only the components whose inputs changed and their dependents. The others get back what
   their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached build writes it, before
   their dependents compile. This applies to the TypeScript, Babel and MDX compilers from their own `@teambit`
-  packages; another env's compiler still compiles every time, and so does an env that compiles with another
-  workspace component's code (a Babel plugin, a TypeScript transformer), whether the env imports it or Babel loads it
-  by name or path, an env whose Babel options load a config file that is code (`babel.config.js` and the like; a
-  JSON one is an input), and a component whose project references reach another env's capsule that
-  env's TypeScript build would write differently. A compile with a custom Babel plugin or TypeScript transformer runs
-  again after a version bump, and `BABEL_ENV`, `NODE_ENV` and the browserslist variables are inputs. A failed
-  compile is never reused, and `--no-cache` compiles everything.
+  packages; another env's compiler still compiles every time, and so does an env that compiles with code outside its
+  own dir that isn't an installed package's (a Babel plugin, a TypeScript transformer - another workspace
+  component's, a file elsewhere on disk), whether the env imports it or Babel loads it by name or path, an env whose
+  Babel options load a config file that is code (`babel.config.js` and the like; a JSON one is an input) or
+  `.babelrc` files, one whose browserslist config extends another, and a component whose project references reach
+  another env's capsule that env's TypeScript build would write differently. A compile with a custom Babel plugin
+  or TypeScript transformer runs again after a version bump. Browserslist's config files (from the workspace and
+  the capsules root up), `BABEL_ENV`, `NODE_ENV` and the browserslist variables are inputs, and so are the packages
+  in every `node_modules` above the capsules root (TypeScript's automatic `@types`). A failed compile is never
+  reused, and `--no-cache` compiles everything, doing none of the cache's work.
 - A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit

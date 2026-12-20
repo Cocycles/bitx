@@ -1241,7 +1241,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
       }
       if (store) {
         const loaded = codeLoaded();
-        if (loaded) await cacheNote(`${envId}: the compile isn't stored: it loaded workspace code outside the envs' dirs (${loaded})`);
+        if (loaded) await cacheNote(`${envId}: the compile isn't stored: it loaded code outside the envs' dirs that isn't an installed package's (${loaded})`);
         else await storeCompiles(store, entries, runs, runIds);
       }
     };
@@ -1498,7 +1498,7 @@ function babelNamesUncacheable(options, from) {
     if (typeof name !== 'string') continue;
     const file = resolveBabelName(name, type, from);
     if (!file) return `its Babel ${type} ${name} doesn't resolve`;
-    if (!installCopy(file)) return `its Babel ${type} ${name} is workspace code (${file})`;
+    if (!installCopy(file)) return `its Babel ${type} ${name} isn't an installed package's (${file})`;
   }
   // (the options of its `env` sections and `overrides`, too)
   const nested = [...Object.values(options.env && typeof options.env === 'object' ? options.env : {}), ...(Array.isArray(options.overrides) ? options.overrides : [])];
@@ -1517,6 +1517,8 @@ function babelNamesUncacheable(options, from) {
 function babelUncacheable(options) {
   const named = babelNamesUncacheable(options, process.cwd());
   if (named) return named;
+  // (`.babelrc` files: looked for from each file up to its package's root, wherever that is)
+  if (options && (options.babelrc === true || options.babelrcRoots !== undefined)) return "its Babel options load .babelrc files, which bitx doesn't follow";
   const config = babelConfigFile(options);
   if (!config) return undefined;
   if (config.unknown) return `its Babel options' root mode (${options.rootMode}) can load a config file bitx doesn't know`;
@@ -1527,8 +1529,85 @@ function babelUncacheable(options) {
   } catch {
     return `the Babel config file it loads isn't JSON bitx can read (${config.file})`;
   }
+  if (parsed && (parsed.babelrc === true || parsed.babelrcRoots !== undefined)) return `the Babel config file it loads turns on .babelrc files (${config.file})`;
   const inFile = babelNamesUncacheable(parsed, path.dirname(config.file));
   return inFile && `${inFile}, in ${config.file}`;
+}
+
+// the files browserslist reads, looked for from a dir up to the filesystem's root (package.json: its `browserslist`)
+const BROWSERSLIST_FILES = ['.browserslistrc', 'browserslist', 'browserslist-stats.json', 'package.json'];
+// the environment variables browserslist and Babel read
+const COMPILE_ENV_VARS = ['BABEL_ENV', 'NODE_ENV', 'BROWSERSLIST', 'BROWSERSLIST_ENV', 'BROWSERSLIST_CONFIG', 'BROWSERSLIST_STATS', 'BROWSERSLIST_ROOT_PATH', 'BROWSERSLIST_DANGEROUS_EXTEND'];
+
+/**
+ * What a Babel compile's targets can come from besides its options (`babelOptions`: each Babel compiler's, and the
+ * JSON config file it loads): browserslist's config - `.browserslistrc`, `browserslist`, the stats file, a
+ * package.json's `browserslist` - from every dir it can look in up to the filesystem's root (the dir Bit runs in,
+ * Babel's `cwd` and `root`, preset-env's `configPath`, the capsules root `capsulesRoot`, whose capsules' own are
+ * their files), the files `BROWSERSLIST_CONFIG`, `BROWSERSLIST_STATS` and `browserslistConfigFile` name, and the
+ * environment variables (`COMPILE_ENV_VARS`). `{ inputs }` for the key, or `{ uncacheable }`: a config extending
+ * another (a shareable config is code, a path another file), one bitx can't read.
+ */
+function babelEnvironment(babelOptions, capsulesRoot) {
+  const env = Object.fromEntries(COMPILE_ENV_VARS.map((v) => [v, process.env[v] === undefined ? null : process.env[v]]));
+  if (!babelOptions.length) return { inputs: { env } };
+  const all = [];
+  const collect = (o) => {
+    if (!o || typeof o !== 'object') return;
+    all.push(o);
+    for (const n of [...Object.values(o.env && typeof o.env === 'object' ? o.env : {}), ...(Array.isArray(o.overrides) ? o.overrides : [])]) collect(n);
+  };
+  for (const o of babelOptions) {
+    collect(o);
+    const config = babelConfigFile(o);
+    if (config && config.file && !babelConfigIsCode(config.file)) {
+      try {
+        collect(JSON.parse(fs.readFileSync(config.file, 'utf8')));
+      } catch {}
+    }
+  }
+  const starts = new Set([process.cwd()]);
+  if (capsulesRoot) starts.add(path.resolve(capsulesRoot));
+  const named = [];
+  for (const o of all) {
+    for (const k of ['cwd', 'root']) if (typeof o[k] === 'string') starts.add(path.resolve(process.cwd(), o[k]));
+    if (typeof o.browserslistConfigFile === 'string') named.push(path.resolve(process.cwd(), o.browserslistConfigFile));
+    for (const p of o.presets || []) {
+      const opts = Array.isArray(p) ? p[1] : undefined;
+      if (opts && typeof opts === 'object' && typeof opts.configPath === 'string') starts.add(path.resolve(process.cwd(), opts.configPath));
+    }
+  }
+  for (const v of ['BROWSERSLIST_CONFIG', 'BROWSERSLIST_STATS']) if (process.env[v]) named.push(path.resolve(process.cwd(), process.env[v]));
+  const files = new Set(named);
+  for (const start of starts) {
+    for (let dir = start; ; dir = path.dirname(dir)) {
+      for (const f of BROWSERSLIST_FILES) if (fs.existsSync(path.join(dir, f))) files.add(path.join(dir, f));
+      if (path.dirname(dir) === dir) break;
+    }
+  }
+  const inputs = { env, files: {} };
+  for (const file of [...files].sort()) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      if (named.includes(file)) return { uncacheable: `bitx can't read ${file}, which browserslist reads` };
+      continue;
+    }
+    if (path.basename(file) === 'package.json') {
+      let field;
+      try {
+        field = JSON.parse(text).browserslist;
+      } catch {
+        return { uncacheable: `bitx can't read ${file}'s browserslist` };
+      }
+      if (field === undefined) continue;
+      text = JSON.stringify(field);
+    }
+    if (/\bextends\b/.test(text)) return { uncacheable: `the browserslist config ${file} extends another` };
+    inputs.files[file] = require('crypto').createHash('sha1').update(text).digest('hex');
+  }
+  return { inputs };
 }
 
 /**
@@ -1584,7 +1663,8 @@ function compilerKind(compiler) {
     babelRootConfig: rootConfig || null,
     compilers: children.map((c) => c.describe),
   });
-  return describe === undefined ? undefined : { singleProgram, versionFree, describe, uncacheable };
+  const babelOptions = kind === 'BabelCompiler' ? [compiler.transformOptions || {}] : children.flatMap((c) => c.babelOptions);
+  return describe === undefined ? undefined : { singleProgram, versionFree, describe, uncacheable, babelOptions };
 }
 
 /**
@@ -1646,21 +1726,16 @@ function crossEnvReferences(envIds, componentsOf, run, graphDirs) {
 }
 
 /**
- * Workspace code the env's own modules (those under `envDir`) load outside its dir: a module under the workspace
- * that isn't an install's immutable copy, which the env's modules require, directly or through each other (Node's
- * record of what each module required: `module.children`, cached ones too). An env importing a Babel plugin or a
- * TypeScript transformer from another workspace component - or extending another workspace env - runs code the key
- * doesn't have: the env's key is its own dir's. What an install's copy requires isn't followed (a package's code is
- * its version's). The first such file, undefined when there's none.
+ * Code the env's own modules (those under `envDir`) load outside its dir that isn't an install's copy
+ * (`installCopy`), wherever it is - in the workspace, a sibling dir of a monorepo, a linked package outside it -
+ * which the env's modules require, directly or through each other (Node's record of what each module required:
+ * `module.children`, cached ones too). An env importing a Babel plugin or a TypeScript transformer from another
+ * workspace component, extending another workspace env or requiring a file by its path runs code the key doesn't
+ * have: the env's key is its own dir's. What an install's copy requires isn't followed (a package's code is its
+ * version's). The first such file, undefined when there's none.
  */
 function workspaceCodeOutside(envDir) {
-  let ws;
-  try {
-    ws = fs.realpathSync(process.cwd());
-  } catch {
-    return process.cwd();
-  }
-  const workspaceCode = (f) => inside(f, ws) && !installCopy(f);
+  const workspaceCode = (f) => !installCopy(f);
   const seen = new Set();
   const stack = Object.values(require.cache).filter((m) => m && typeof m.filename === 'string' && inside(m.filename, envDir));
   while (stack.length) {
@@ -1683,22 +1758,16 @@ function inside(f, dir) {
 }
 
 /**
- * Workspace code loaded since `before` (the modules Node had loaded then, by file) outside the build's env dirs
- * (`envDirs`), whoever loaded it: a module under the workspace that isn't an install's copy (`installCopy`). A
- * compile that loads such code - a Babel plugin Babel requires itself, what a root config requires - ran code its
- * key doesn't have: its output isn't stored. The first such file, undefined when there's none. (Since the build's
- * compiles began, not since the process did: the workspace's aspects Bit loaded first run in every build, and
- * aren't what a compile loads.)
+ * Code loaded since `before` (the modules Node had loaded then, by file) outside the build's env dirs (`envDirs`)
+ * that isn't an install's copy (`installCopy`), wherever it is and whoever loaded it. A compile that loads such
+ * code - a Babel plugin Babel requires itself, what a config file requires - ran code its key doesn't have: its
+ * output isn't stored. The first such file, undefined when there's none. (Since the build's compiles began, not
+ * since the process did: the workspace's aspects Bit loaded first run in every build, and aren't what a compile
+ * loads.)
  */
 function workspaceCodeLoadedSince(before, envDirs) {
-  let ws;
-  try {
-    ws = fs.realpathSync(process.cwd());
-  } catch {
-    return process.cwd();
-  }
   for (const file of Object.keys(require.cache)) {
-    if (before.has(file) || !inside(file, ws) || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
+    if (before.has(file) || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
     return file;
   }
   return undefined;
@@ -1751,16 +1820,16 @@ async function lookupCompiles(cache, context, entries, components, together, cod
     await cacheNote(`${envId}: the compile isn't cached: its compiler isn't one bitx reuses the output of (${entries.map((e) => e.task.name).join(', ')})`);
     return undefined;
   }
-  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || (codeLoaded() && `an earlier compile loaded workspace code outside the envs' dirs (${codeLoaded()})`);
+  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || (codeLoaded() && `an earlier compile loaded code outside the envs' dirs that isn't an installed package's (${codeLoaded()})`);
   if (uncacheable) {
     await cacheNote(`${envId}: the compile isn't cached: ${uncacheable}`);
     return undefined;
   }
-  // (the env's code is its dir's: one bitx can't find, or that runs workspace code outside it, isn't all of it)
+  // (the env's code is its dir's: one bitx can't find, or that runs code outside it, isn't all of it)
   const envDir = envDirOf(context);
   const outside = envDir && workspaceCodeOutside(envDir);
   if (!envDir || outside) {
-    await cacheNote(`${envId}: the compile isn't cached: ${envDir ? `workspace code outside the env's dir is loaded (${outside})` : "the env's code dir is unknown"}`);
+    await cacheNote(`${envId}: the compile isn't cached: ${envDir ? `code outside the env's dir that isn't an installed package's is loaded (${outside})` : "the env's code dir is unknown"}`);
     return undefined;
   }
   const oneProgram = !!together || kinds.some((k) => k.singleProgram);
@@ -1768,13 +1837,20 @@ async function lookupCompiles(cache, context, entries, components, together, cod
   // (two compile tasks of an env with one name: each its own entries)
   const named = (entry, i) => (entries.filter((e) => e.task.aspectId === entry.task.aspectId && e.task.name === entry.task.name).length > 1 ? `${entry.task.name}#${i}` : entry.task.name);
   const cacheTasks = new Map(entries.map((entry, i) => [entry, { aspectId: entry.task.aspectId, name: named(entry, i) }]));
-  // (the environment variables Babel's config and its presets read: BABEL_ENV and NODE_ENV pick `env` sections,
-  // browserslist's pick the targets)
-  const processEnv = Object.fromEntries(['BABEL_ENV', 'NODE_ENV', 'BROWSERSLIST', 'BROWSERSLIST_ENV'].map((v) => [v, process.env[v] === undefined ? null : process.env[v]]));
+  // (what a Babel compile reads besides its options: browserslist's config files, the environment variables - BABEL_ENV
+  // and NODE_ENV pick `env` sections, browserslist's the targets)
+  const environment = babelEnvironment(
+    kinds.flatMap((k) => k.babelOptions),
+    context.capsuleNetwork && context.capsuleNetwork.capsulesRootDir
+  );
+  if (environment.uncacheable) {
+    await cacheNote(`${envId}: the compile isn't cached: ${environment.uncacheable}`);
+    return undefined;
+  }
   const lookups = new Map();
   for (const [i, entry] of entries.entries()) {
     const last = i === entries.length - 1;
-    const found = await cacheLookup(cacheTasks.get(entry), context, components, cache, last, { compiler: kinds[i].describe, processEnv },{ together: oneProgram, versionIndependent, deferRestore: true });
+    const found = await cacheLookup(cacheTasks.get(entry), context, components, cache, last, { compiler: kinds[i].describe, environment: environment.inputs }, { together: oneProgram, versionIndependent, deferRestore: true });
     if (!found) return undefined;
     lookups.set(entry, found);
   }
@@ -1967,11 +2043,15 @@ async function run(job) {
   // the task cache's graph (bitx keys each component on the capsules it reaches): each component's dependencies of
   // the build and the compile-only ones (runtime, dev and peer), and those it reaches through installed packages - a
   // compile-only dependency's change is a change of what its dependents' tasks read, as a build component's is
-  const keyDeps = buildDependencies(depResolver, [...loaded, ...compileOnly]);
-  const keyThrough = reachedThroughPackages({ ...(job.compileOnly || {}), ...job.capsules }, keyDeps);
-  const keyGraph = {};
-  for (const [id, ds] of keyDeps) keyGraph[id] = [...new Set([...ds, ...(keyThrough.get(id) || [])])];
-  const taskCache = job.taskCache ? { graph: keyGraph, Network, bitDir } : undefined;
+  // (only with the cache on: off, none of its work runs)
+  let taskCache;
+  if (job.taskCache) {
+    const keyDeps = buildDependencies(depResolver, [...loaded, ...compileOnly]);
+    const keyThrough = reachedThroughPackages({ ...(job.compileOnly || {}), ...job.capsules }, keyDeps);
+    const keyGraph = {};
+    for (const [id, ds] of keyDeps) keyGraph[id] = [...new Set([...ds, ...(keyThrough.get(id) || [])])];
+    taskCache = { graph: keyGraph, Network, bitDir };
+  }
   warnUnloadedEnvs(envs, [...components, ...compileOnly], job.envs);
   linkMissingDependencies(harmony, components, job, bitDir);
   if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
