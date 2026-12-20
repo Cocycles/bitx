@@ -49,19 +49,33 @@ version this file doesn't describe, and the section becomes the GitHub release's
   changed: their files and the files of the build's components they reach. The others get the results their tests
   gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
   reused, and `--no-cache` runs every test.
-- `bitx build` compiles only the components whose inputs changed and their dependents. The others get back what
-  their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached build writes it, before
-  their dependents compile. This applies to the TypeScript, Babel and MDX compilers from their own `@teambit`
-  packages; another env's compiler still compiles every time, and so does an env that compiles with code outside its
-  own dir that isn't an installed package's (a Babel plugin, a TypeScript transformer - another workspace
-  component's, a file elsewhere on disk), whether the env imports it or Babel loads it by name or path, an env whose
-  Babel options load a config file that is code (`babel.config.js` and the like; a JSON one is an input) or
-  `.babelrc` files, one whose browserslist config extends another, and a component whose project references reach
-  another env's capsule that env's TypeScript build would write differently. A compile with a custom Babel plugin
-  or TypeScript transformer runs again after a version bump. Browserslist's config files (from the workspace and
-  the capsules root up), `BABEL_ENV`, `NODE_ENV` and the browserslist variables are inputs, and so are the packages
-  in every `node_modules` above the capsules root (TypeScript's automatic `@types`). A failed compile is never
-  reused, and `--no-cache` compiles everything, doing none of the cache's work.
+- Opt-in (off by default): `bitx build` can compile only the components whose inputs changed and their dependents,
+  with `BITX_COMPILE_CACHE=1` or `"compileCache": true` under `teambit.workspace/workspace` in workspace.jsonc. The
+  others get back what their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached
+  build writes it, before their dependents compile. This applies to the TypeScript, Babel and MDX compilers from
+  their own `@teambit` packages. Still compiled every time:
+  - another env's compiler;
+  - an env that runs code outside its own dir that isn't an installed package's (a Babel plugin, a TypeScript
+    transformer - another workspace component's, a file elsewhere on disk, one an installed loader loads), however
+    it's loaded (require, import(), Babel by name or path); bitx records every module the build's Node resolves, which
+    needs Node 22.15 or 23.5 on - with an older Node nothing is compile-cached;
+  - an env whose Babel options load a config file that is code (`babel.config.js` and the like; a JSON one is an
+    input) or `.babelrc` files, or name a pattern or a dir too big to hash, or whose browserslist config extends
+    another;
+  - a component whose project references reach another env's capsule that env's TypeScript build writes differently.
+
+  Inputs besides the components' files: the env's dir, the files the compiler's config names outside the capsules
+  (the tsconfig `extends` chain, absolute paths, a Babel plugin's file options - by content), browserslist's config
+  files (from the workspace and the capsules root up), the packages in every `node_modules` above the capsules root
+  (TypeScript's automatic `@types`), and Node's version. A compile with a custom Babel plugin or TypeScript transformer
+  runs again after a version bump. Not guarded: what an installed third-party plugin or transformer reads from disk
+  at compile time, and an in-place edit of a package under a `node_modules` that keeps its version. A failed compile
+  is never reused.
+- Every task the build's cache keeps (tests, lint, preview bundles, compile output) is keyed on the whole
+  environment, but for variables that change from run to run and can't change a result (a CI run's ids and tokens,
+  the runner's name, a terminal's session, bitx's own cache and output switches): another value of any other
+  variable is a miss. `"taskCache": false` under `teambit.workspace/workspace` turns the whole cache off for a
+  workspace; with the cache off (that, `BITX_TASK_CACHE=0` or `--no-cache`) none of its work runs.
 - A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
@@ -86,8 +100,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - The build's task cache counts the packages the build area resolves for each component as inputs: the `@types`
   versions the build dedupes over its components (another set of components can give a component other type
   libraries) and each component's own versions. A test, lint or preview result made against other packages was
-  reused. An npm or yarn install (no package store) counts by its lockfile and each package's version. The env's
-  code dir not found turns the cache off for that task.
+  reused. An npm or yarn install (no package store) counts by its lockfile, `patches/` and each package's version
+  (without a lockfile, by each package's files), a `file:` or `link:` dependency by its files. Which other workspace
+  components the build builds isn't one of them (the graph keys a component's dependencies). The env's code dir not found turns the cache off for that task.
 - The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
   so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
   results are reused after a version bump, and a new bitx version never reuses an older one's results.

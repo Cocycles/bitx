@@ -42,7 +42,45 @@ use serde_json::{json, Value};
 use crate::workspace::Workspace;
 
 /// Bumped when what an entry holds, or how a key is computed, changes.
-const FORMAT: &str = "bitx-task-cache-3";
+const FORMAT: &str = "bitx-task-cache-4";
+/// The files that pin a workspace install's versions (pnpm's, bitx's, npm's, yarn's).
+const LOCKFILES: [&str; 6] = ["pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock"];
+
+/// The environment variables left out of every key: ones that change from run to run, or from terminal to terminal,
+/// and that no task's output reads - a CI run's ids and tokens, a shell's session, bitx's own switches for the cache
+/// and its output. Every other variable is an input (an unknown one makes a miss, never a stale result).
+const VOLATILE_ENV: [&str; 64] = [
+    // a shell's and a terminal's session
+    "PWD", "OLDPWD", "SHLVL", "_", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "COLORTERM", "COLUMNS", "LINES", "WINDOWID", "DISPLAY",
+    "SECURITYSESSIONID", "LaunchInstanceID", "Apple_PubSub_Socket_Render", "TMUX", "TMUX_PANE", "STY", "GPG_TTY", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_ID", "XDG_RUNTIME_DIR", "INVOCATION_ID", "JOURNAL_STREAM",
+    // GitHub Actions: a run's, an attempt's, a step's
+    "GITHUB_RUN_ID", "GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR",
+    "GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "GITHUB_ACTION", "GITHUB_ACTION_PATH", "GITHUB_ACTION_REF",
+    "GITHUB_ACTION_REPOSITORY", "RUNNER_NAME", "RUNNER_TRACKING_ID",
+    // GitLab, Jenkins, Buildkite, CircleCI: a job's and a pipeline's ids
+    "CI_JOB_ID", "CI_JOB_URL", "CI_JOB_TOKEN", "CI_JOB_STARTED_AT", "CI_PIPELINE_ID", "CI_PIPELINE_IID", "CI_PIPELINE_URL", "CI_PIPELINE_CREATED_AT", "CI_COMMIT_SHA",
+    "CI_COMMIT_SHORT_SHA", "CI_RUNNER_ID", "BUILD_ID", "BUILD_NUMBER", "BUILD_URL", "BUILDKITE_BUILD_ID", "BUILDKITE_JOB_ID", "CIRCLE_BUILD_NUM", "CIRCLE_WORKFLOW_ID",
+    "CIRCLE_SHA1",
+];
+/// [`VOLATILE_ENV`]'s prefixes: a terminal's own (`ITERM_`, `VSCODE_`, …), SSH's, macOS's per-session ones, the
+/// Actions runtime's tokens and URLs, bitx's cache switches and output.
+const VOLATILE_ENV_PREFIXES: [&str; 12] = ["SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "ACTIONS_", "BITX_TASK_CACHE", "BITX_COMPILE_CACHE", "BITX_BUILD_OUTPUT", "RUST_"];
+
+/// The environment as an input of every key: every variable but the volatile ones ([`VOLATILE_ENV`]), names and
+/// values, sorted (`ws_root`'s path in them as a placeholder: a moved workspace's results still hit).
+pub(crate) fn env_digest(ws_root: &Path) -> String {
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| (k.to_string_lossy().to_string(), v.to_string_lossy().to_string()))
+        .filter(|(k, _)| !VOLATILE_ENV.contains(&k.as_str()) && !VOLATILE_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .collect();
+    vars.sort();
+    let text = without_workspace_path(&vars.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"), ws_root);
+    if std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some() {
+        crate::progress::log(&format!("task cache: environment {}: {}", crate::hash::sha1_hex(text.as_bytes()), vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")));
+    }
+    crate::hash::sha1_hex(text.as_bytes())
+}
 /// A task's own files (other tasks' artifacts aren't an input of the task: a test run's junit report, a schema).
 const ARTIFACTS_DIR: &str = "artifacts";
 /// The entries kept per component and task: a build at other inputs (another branch, a version bump, a revert)
@@ -62,6 +100,25 @@ static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Whether the cache is on (`BITX_TASK_CACHE=0|off|false` turns it off, and [`disable`]).
 pub fn enabled() -> bool {
     !DISABLED.load(std::sync::atomic::Ordering::Relaxed) && !std::env::var("BITX_TASK_CACHE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the cache is on for `ws`: [`enabled`], and its workspace.jsonc doesn't turn it off for the team
+/// (`"teambit.workspace/workspace": { "taskCache": false }`).
+pub fn enabled_for(ws: &Workspace) -> bool {
+    enabled() && ws.config().ok().flatten().is_none_or(|c| c["teambit.workspace/workspace"]["taskCache"] != false)
+}
+
+/// Whether a build reuses compile output (opt-in, with the cache on: [`enabled_for`]): `BITX_COMPILE_CACHE=1|on|true`,
+/// or workspace.jsonc's `"teambit.workspace/workspace": { "compileCache": true }` when the variable isn't set
+/// (`BITX_COMPILE_CACHE=0` turns it off for a run).
+pub fn compile_enabled(ws: &Workspace) -> bool {
+    if !enabled_for(ws) {
+        return false;
+    }
+    match std::env::var("BITX_COMPILE_CACHE") {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        Err(_) => ws.config().ok().flatten().is_some_and(|c| c["teambit.workspace/workspace"]["compileCache"] == true),
+    }
 }
 
 /// Turns the cache off for this process, as `BITX_TASK_CACHE=0` does (`build --no-cache`).
@@ -234,7 +291,55 @@ fn links(dir: &Path) -> BTreeSet<String> {
 /// and of the capsules root: which copy of a package each resolves (a store copy's path has its version, as a
 /// package the build root fetched has), as the build linked them for its components (the root's `@types` packages
 /// deduped over the build's components, each capsule's own versions).
-fn resolved_packages(nm: &Path) -> Vec<(String, String)> {
+///
+/// A link into the capsules root (`roots`: its forms) outside any `node_modules` is a workspace component's capsule -
+/// the graph keys it, and which capsule it is depends on what the build builds: left out. A link elsewhere outside a
+/// `node_modules` (a workspace dir, a `link:` dependency) and a store node of a `file:` or `link:` dependency (its
+/// copy isn't a version's) count by their files. A real dir counts by its files too when nothing pins its version
+/// (`trust_real_dirs` false: the workspace has no lockfile).
+fn resolved_packages(nm: &Path, roots: &[String], trust_real_dirs: bool) -> Vec<(String, String)> {
+    let content = |dir: &Path| tree_digest(&tree(dir), None);
+    let resolve = |at: &Path, target: &str| -> PathBuf {
+        let joined = at.parent().unwrap_or(at).join(target);
+        let mut out = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for (name, target) in package_entries(nm) {
+        let Some(link) = target.strip_prefix("link:") else {
+            let version = target.strip_prefix("dir:").unwrap_or_default();
+            out.push((name.clone(), if trust_real_dirs { format!("dir:{version}") } else { format!("dir:{version}:{}", content(&nm.join(&name))) }));
+            continue;
+        };
+        let abs = resolve(&nm.join(&name), link);
+        let parts: Vec<String> = abs.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        let in_store = parts.iter().any(|p| p == "node_modules");
+        let local_node = parts.iter().position(|p| p == ".pnpm").and_then(|i| parts.get(i + 1)).is_some_and(|n| n.starts_with("file+") || n.starts_with("link+") || n.contains("@file+") || n.contains("@link+"));
+        let s = abs.to_string_lossy();
+        if !in_store && roots.iter().any(|r| !r.is_empty() && (s == r.as_str() || s.starts_with(&format!("{r}/")))) {
+            continue;
+        }
+        if !in_store || local_node {
+            out.push((name, format!("{link} files:{}", content(&abs))));
+        } else {
+            out.push((name, link.to_string()));
+        }
+    }
+    out
+}
+
+/// A `node_modules`' top-level entries and a scope's (`@x/y`), sorted: a link as `link:<its target>`, a real dir as
+/// `dir:<its package.json version>` (dot entries - `.bin`, `.cache`, the store - and Bit's `@teambit/_local` left out).
+fn package_entries(nm: &Path) -> Vec<(String, String)> {
     fn entries(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -251,7 +356,7 @@ fn resolved_packages(nm: &Path) -> Vec<(String, String)> {
             }
             if kind.is_symlink() {
                 let target = std::fs::read_link(e.path()).map(|t| t.to_string_lossy().to_string()).unwrap_or_default();
-                out.push((full, target));
+                out.push((full, format!("link:{target}")));
             } else if kind.is_dir() && prefix.is_empty() && name.starts_with('@') {
                 entries(&e.path(), &format!("{name}/"), out);
             } else if kind.is_dir() {
@@ -272,8 +377,8 @@ fn resolved_packages(nm: &Path) -> Vec<(String, String)> {
 
 /// [`resolved_packages`] as a key part: as they are, and path-independent (the capsules root and the workspace in
 /// the link targets as placeholders).
-fn resolved_digests(nm: &Path, roots: &[String], ws_root: &Path) -> [String; 2] {
-    let lines: Vec<String> = resolved_packages(nm).into_iter().map(|(n, t)| format!("{n} {t}")).collect();
+fn resolved_digests(nm: &Path, roots: &[String], ws_root: &Path, trust_real_dirs: bool) -> [String; 2] {
+    let lines: Vec<String> = resolved_packages(nm, roots, trust_real_dirs).into_iter().map(|(n, t)| format!("{n} {t}")).collect();
     let text = lines.join("\n");
     let relocated = roots.iter().filter(|r| !r.is_empty()).fold(text.clone(), |t, r| t.replace(r.as_str(), CAPSULES_ROOT));
     let relocated = if ws_root.as_os_str().is_empty() { relocated } else { without_workspace_path(&relocated, ws_root) };
@@ -316,7 +421,7 @@ pub(crate) fn workspace_digest(ws: &Workspace) -> Digest {
     d.part("format", FORMAT.as_bytes()).part("os", std::env::consts::OS.as_bytes()).part("arch", std::env::consts::ARCH.as_bytes());
     let debug = std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some();
     // (npm's and yarn's lockfiles too: an external package manager's install has no store whose paths name versions)
-    for f in ["workspace.jsonc", "package.json", "pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "node_modules/.pnpm/lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock"] {
+    for f in ["workspace.jsonc", "package.json", "node_modules/.pnpm/lock.yaml"].into_iter().chain(LOCKFILES) {
         let bytes = std::fs::read(ws.root.join(f)).unwrap_or_default();
         let text = without_workspace_path(&String::from_utf8_lossy(&bytes), &ws.root);
         if debug {
@@ -328,6 +433,10 @@ pub(crate) fn workspace_digest(ws: &Workspace) -> Digest {
         }
         d.part(f, text.as_bytes());
     }
+    // (patch-package's patches, applied over an npm or yarn install after it: not in its lockfile)
+    d.part("patches", tree_digest(&tree(&ws.root.join("patches")), None).as_bytes());
+    // (the environment every task runs in: `env_digest`)
+    d.part("env", env_digest(&ws.root).as_bytes());
     d
 }
 
@@ -661,7 +770,7 @@ impl BuildCache {
         let all: Vec<&crate::build_pipeline::Capsule> = capsules.iter().chain(compile_only).collect();
         let in_root = capsules.first().map(|c| c.dir.clone());
         // (off, none of the cache's work runs: no digests, no listings)
-        let on = enabled();
+        let on = enabled_for(ws);
         let (root_packages, own_packages) = if on { Self::resolved(in_root.as_deref(), all.iter().map(|c| (c.id.to_string(), c.dir.as_path())), &ws.root) } else { Default::default() };
         BuildCache {
             store: on.then(|| Store::new(dir.join("build"), tasks_root())),
@@ -681,18 +790,20 @@ impl BuildCache {
     /// them before it starts, they stay as they are through it.
     fn resolved<'a>(in_root: Option<&Path>, capsules: impl Iterator<Item = (String, &'a Path)>, ws_root: &Path) -> ([String; 2], HashMap<String, [String; 2]>) {
         let roots = in_root.map(|d| capsules_root_of(d).1).unwrap_or_default();
+        // (a real dir's version is its copy's when a lockfile pins it; else its files count)
+        let trust = ws_root.as_os_str().is_empty() || LOCKFILES.iter().any(|f| ws_root.join(f).is_file());
         // (the capsules root's node_modules, and every node_modules above it up to the filesystem's root: Node and
         // TypeScript resolve a package a capsule doesn't have there, and TypeScript's automatic types - a compile
-        // without `types` - include every `node_modules/@types` up the tree)
+        // without `types` - include every `node_modules/@types` up the tree; those above count by their versions)
         let root = in_root
             .and_then(Path::parent)
             .map(|r| {
                 // (those above that exist only: a path-independent key doesn't depend on how deep the root is)
-                let parts: Vec<[String; 2]> = r.ancestors().enumerate().filter(|(i, a)| *i == 0 || a.join("node_modules").is_dir()).map(|(_, a)| resolved_digests(&a.join("node_modules"), &roots, ws_root)).collect();
+                let parts: Vec<[String; 2]> = r.ancestors().enumerate().filter(|(i, a)| *i == 0 || a.join("node_modules").is_dir()).map(|(i, a)| resolved_digests(&a.join("node_modules"), &roots, ws_root, i > 0 || trust)).collect();
                 [0, 1].map(|i| crate::hash::sha1_hex(parts.iter().map(|p| p[i].as_str()).collect::<Vec<_>>().join("\n").as_bytes()))
             })
             .unwrap_or_default();
-        (root, capsules.map(|(id, dir)| (id, resolved_digests(&dir.join("node_modules"), &roots, ws_root))).collect())
+        (root, capsules.map(|(id, dir)| (id, resolved_digests(&dir.join("node_modules"), &roots, ws_root, trust))).collect())
     }
 
     #[cfg(test)]
@@ -1025,7 +1136,7 @@ pub struct LintCache {
 impl LintCache {
     /// None: the cache is off.
     pub fn new(ws: &Workspace) -> Option<Self> {
-        if !enabled() {
+        if !enabled_for(ws) {
             return None;
         }
         let bitmap = ws.bitmap().ok()?;

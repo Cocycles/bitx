@@ -16,6 +16,21 @@ use std::path::Path;
 const R: &str = "cache-scope";
 const NO_CACHE: &[(&str, &str)] = &[("BITX_TASK_CACHE", "0")];
 
+/// workspace.jsonc's `teambit.workspace/workspace` gets the key `key` set to `val` (put first: a later one
+/// already there isn't).
+fn set_workspace_key(h: &Helper, key: &str, val: serde_json::Value) {
+    let text = h.read("workspace.jsonc");
+    let at = "\"teambit.workspace/workspace\": {";
+    let i = text.find(at).expect("workspace.jsonc has teambit.workspace/workspace") + at.len();
+    h.write("workspace.jsonc", &format!("{}\n    \"{key}\": {val},{}", &text[..i], &text[i..]));
+}
+
+/// `h` with compile reuse on (opt-in: workspace.jsonc's `compileCache`) - this file's cases cover it.
+fn compile_cache_on(h: Helper) -> Helper {
+    set_workspace_key(&h, "compileCache", json!(true));
+    h
+}
+
 /// Every file under `dir` (relative path → bytes).
 fn files_under(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
@@ -133,7 +148,7 @@ fn reused_in(out: &str, task: &str, env: &str) -> Option<String> {
 
 /// comp1 -> comp2 on the node env, each with a composition (its preview bundles the component's code).
 fn preview_ws() -> Helper {
-    let h = Helper::with_remote(R);
+    let h = compile_cache_on(Helper::with_remote(R));
     h.populate_in(R, 2);
     for c in ["comp1", "comp2"] {
         h.write(&format!("{c}/{c}.composition.js"), &format!("const comp = require('./index');\nexport const Basic = () => comp();\n"));
@@ -274,7 +289,7 @@ export default new LintEnv();
 
 /// comp1 (a lint warning) and comp2 (clean), independent, on the lint env.
 fn lint_build_ws() -> Helper {
-    let h = Helper::with_remote(R);
+    let h = compile_cache_on(Helper::with_remote(R));
     h.write("lint-env/lint-env.bit-env.ts", LINT_ENV);
     h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';\n");
     h.bit("add lint-env");
@@ -427,7 +442,7 @@ fn build_no_cache_reuses_nothing() {
 /// runs after the compile (`dependencies`), the compile failing on a file outside every key.
 #[test]
 fn a_task_skipped_after_a_failed_compile_is_never_served_from_the_cache() {
-    let h = Helper::with_remote(R);
+    let h = compile_cache_on(Helper::with_remote(R));
     let compile = r#"/** a compile copying index.js to dist, failing every component while FAIL_COMPILE is in the workspace */
 class FlakyCompile {
   aspectId = 'teambit.compilation/compiler';
@@ -521,7 +536,7 @@ fn jest_spec(h: &Helper, comp: &str, fail: bool) -> String {
 
 /// comp1 -> comp2 on the node env, each with a Jest spec.
 fn tester_ws() -> Helper {
-    let h = Helper::with_remote(R);
+    let h = compile_cache_on(Helper::with_remote(R));
     h.populate_in(R, 2);
     for c in ["comp1", "comp2"] {
         h.write(&format!("{c}/{c}.spec.js"), &jest_spec(&h, c, false));
@@ -648,16 +663,19 @@ fn a_failed_test_is_never_served_from_the_cache() {
 #[test]
 fn a_dependents_tests_are_reused_whichever_way_the_pre_builds_tsconfig_race_went() {
     let h = tester_ws();
-    let cold = h.run("build -u --dir build");
-    assert!(cold.ok && test_runs(&h) == ["comp1", "comp2"], "{:?}\n{}", test_runs(&h), cold.out);
+    // (the preload in both builds - the environment is an input of every key - delaying only once `delay.on` is there)
     let delayed = h.path("delayed.log").to_string_lossy().replace('\\', "/");
+    let on = h.path("delay.on").to_string_lossy().replace('\\', "/");
     h.write(
         "delay-tsconfig-check.cjs",
         &format!(
-            "const fs = require('fs');\nconst access = fs.access;\nfs.access = function (p, ...rest) {{\n  if (typeof p === 'string' && /capsules[\\\\/][^\\\\/]+[\\\\/]comp\\d[\\\\/]tsconfig\\.json$/.test(p)) {{\n    fs.appendFileSync('{delayed}', p + '\\n');\n    return void setTimeout(() => access.call(fs, p, ...rest), 300);\n  }}\n  return access.call(fs, p, ...rest);\n}};\n"
+            "const fs = require('fs');\nconst access = fs.access;\nfs.access = function (p, ...rest) {{\n  if (fs.existsSync('{on}') && typeof p === 'string' && /capsules[\\\\/][^\\\\/]+[\\\\/]comp\\d[\\\\/]tsconfig\\.json$/.test(p)) {{\n    fs.appendFileSync('{delayed}', p + '\\n');\n    return void setTimeout(() => access.call(fs, p, ...rest), 300);\n  }}\n  return access.call(fs, p, ...rest);\n}};\n"
         ),
     );
     let preload = format!("--require {}", h.path("delay-tsconfig-check.cjs").to_string_lossy().replace('\\', "/"));
+    let cold = h.run_with("build -u --dir build", &[("NODE_OPTIONS", preload.as_str())]);
+    assert!(cold.ok && test_runs(&h) == ["comp1", "comp2"], "{:?}\n{}", test_runs(&h), cold.out);
+    h.write("delay.on", "");
     let warm = h.run_with("build -u --dir build", &[("NODE_OPTIONS", preload.as_str())]);
     assert!(!fs::read_to_string(h.path("delayed.log")).unwrap_or_default().is_empty(),"the pre-build's check wasn't delayed: {}", warm.out);
     assert!(reused(&warm.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "{}", warm.out);
@@ -715,7 +733,7 @@ fn lint_reused(h: &Helper) -> Option<String> {
 
 #[test]
 fn lints_cached_results_are_an_uncached_lints_including_after_an_edit() {
-    let h = Helper::new();
+    let h = compile_cache_on(Helper::new());
     h.write("comp1/index.js", "module.exports = () => undefinedVariable;\n");
     h.write("comp2/index.js", "module.exports = () => 2;\n");
     h.bit("add comp1");
@@ -769,7 +787,7 @@ fn ts_importing(comp: &str, dep: &str) -> String {
 /// comp1 -> comp2 -> comp3 in TypeScript on the node env: each one's compile reads its dependency's declarations,
 /// and its own (its return type, inferred) say what they say.
 fn ts_ws() -> Helper {
-    let h = Helper::with_remote(R);
+    let h = compile_cache_on(Helper::with_remote(R));
     h.write("comp3/index.ts", COMP3_TS);
     h.write("comp2/index.ts", &ts_importing("comp2", "comp3"));
     h.write("comp1/index.ts", &ts_importing("comp1", "comp2"));
@@ -966,7 +984,7 @@ fn a_compile_only_dependencys_change_compiles_its_dependents_again() {
 fn a_mixed_env_build_with_two_compile_tasks_reuses_what_didnt_change() {
     const MULTI: &str = "remote/multiple-compilers-env";
     const NODE: &str = "teambit.harmony/node";
-    let h = crate::multiple_compilers_legacy::mixed_graph_ws();
+    let h = compile_cache_on(crate::multiple_compilers_legacy::mixed_graph_ws());
     let all = [("BITX_BUILD_OUTPUT", "all")];
     let comps = ["comp1", "comp2", "comp3", "comp4"];
     let check_uncached = |cached: &[BTreeMap<String, Vec<u8>>], what: &str| {
@@ -1026,7 +1044,7 @@ fn a_mixed_env_build_with_two_compile_tasks_reuses_what_didnt_change() {
 /// are the same, the root's packages aren't.
 #[test]
 fn a_compile_reads_the_root_types_the_builds_components_dedupe_to() {
-    let h = Helper::new_with_scope(R);
+    let h = compile_cache_on(Helper::new_with_scope(R));
     let reg = h.npm_registry(&["@types"]);
     reg.publish_default_env_types(&h);
     for (v, name) in [("5.9.5", "ciMatchersFive"), ("6.0.0", "ciMatchersSix")] {
@@ -1075,7 +1093,7 @@ fn env_with_transformer(marker: &str) -> String {
 /// importing the next.
 fn mixed_graph_with(env_file: &str) -> Helper {
     use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
-    let h = Helper::with_remote("remote");
+    let h = compile_cache_on(Helper::with_remote("remote"));
     populate_ts(&h, 4);
     let env = set_babel_with_ts_from(&h, env_file);
     for (c, e) in [("comp1", format!("remote/{env}")), ("comp2", "teambit.harmony/node".into()), ("comp3", format!("remote/{env}")), ("comp4", "teambit.harmony/node".into())] {
@@ -1120,7 +1138,7 @@ fn a_compile_whose_project_references_cross_into_another_envs_emit_isnt_cached()
 #[test]
 fn an_env_compiling_with_workspace_code_outside_its_dir_isnt_cached() {
     use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
-    let h = Helper::with_remote("remote");
+    let h = compile_cache_on(Helper::with_remote("remote"));
     let plugin = |marker: &str| format!("module.exports.plugin = ({{ types: t }}) => ({{ visitor: {{ Program(path) {{ path.unshiftContainer('body', t.expressionStatement(t.stringLiteral('{marker}'))); }} }} }});\n");
     h.write("shared/plugin.cjs", &plugin("plugin-one"));
     populate_ts(&h, 2);
@@ -1158,7 +1176,7 @@ fn marker_plugin(marker: &str) -> String {
 /// has it too, the env's compile not reused.
 fn babel_code_outside_the_env_isnt_reused(babel: &str, write: impl Fn(&Helper, &str)) {
     use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
-    let h = Helper::with_remote("remote");
+    let h = compile_cache_on(Helper::with_remote("remote"));
     write(&h, "plugin-one");
     populate_ts(&h, 2);
     let from = "const babelConfig = require('./babel.config.json');";
@@ -1233,7 +1251,7 @@ fn a_babel_plugin_the_env_requires_from_outside_the_workspace_isnt_reused() {
 #[test]
 fn a_browserslist_config_is_an_input_of_a_babel_compile() {
     use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
-    let h = Helper::with_remote("remote");
+    let h = compile_cache_on(Helper::with_remote("remote"));
     populate_ts(&h, 2);
     let env = set_babel_with_ts_from(&h, crate::multiple_compilers_legacy::ENV_FILE);
     for c in ["comp1", "comp2"] {
@@ -1292,4 +1310,125 @@ fn the_cache_off_does_no_cache_work() {
     assert!(written.is_empty(), "the cache did work while off: {written:?}");
     let on = h.run_with("build comp3 --dir build", &[("BITX_TASK_CACHE_DUMP", &dump_s)]);
     assert!(on.ok && fs::read_dir(&dump).is_ok_and(|mut d| d.next().is_some()), "the dump is how this test sees the cache's work: {}", on.out);
+}
+
+/// The environment is an input of every task's key: a test reading a variable bitx knows nothing of gets its own
+/// result for each value. What changes from one CI run of a commit to the next (the run's ids, tokens, the runner)
+/// isn't: a second run hits.
+#[test]
+fn the_environment_is_an_input_of_a_tests_key() {
+    let h = tester_ws();
+    h.write("comp2/comp2.spec.js", "describe('comp2', () => {\n  it('reads the flag', () => {\n    expect(process.env.REVIEW_FLAG).not.toBe('bad');\n  });\n});\n");
+    let all = ("BITX_BUILD_OUTPUT", "all");
+    let good = h.run_with("build -u --dir build", &[all, ("REVIEW_FLAG", "good")]);
+    assert!(good.ok, "{}", good.out);
+    let bad = h.run_with("build -u --dir build", &[all, ("REVIEW_FLAG", "bad")]);
+    assert!(!bad.ok, "a cached build passed the test the variable fails: {}", bad.out);
+
+    let run = |id: &str| {
+        let summary = h.path(&format!("../step_summary_{id}")).to_string_lossy().to_string();
+        h.run_with(
+            "build -u --dir build",
+            &[
+                all,
+                ("REVIEW_FLAG", "good"),
+                ("GITHUB_RUN_ID", id),
+                ("GITHUB_RUN_NUMBER", id),
+                ("GITHUB_RUN_ATTEMPT", id),
+                ("GITHUB_SHA", &format!("{id}abc")),
+                ("RUNNER_NAME", &format!("runner-{id}")),
+                ("RUNNER_TRACKING_ID", &format!("github_{id}")),
+                ("ACTIONS_RUNTIME_TOKEN", &format!("token-{id}")),
+                ("GITHUB_OUTPUT", &summary),
+                ("GITHUB_ENV", &summary),
+                ("INVOCATION_ID", id),
+            ],
+        )
+    };
+    let first = run("101");
+    assert!(first.ok, "{}", first.out);
+    let second = run("202");
+    assert!(second.ok && reused(&second.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "another CI run of the same commit missed: {}", second.out);
+}
+
+/// What another build builds doesn't change a component's key: a build of comp2 alone, then of comp1 and comp2
+/// (the capsules root links comp1 now), reuses comp2's tests.
+#[test]
+fn another_set_of_built_components_still_hits() {
+    let h = tester_ws();
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let alone = h.run_with("build comp2 --dir build", &all);
+    assert!(alone.ok, "{}", alone.out);
+    let both = h.run_with("build comp1 comp2 --dir build", &all);
+    assert!(both.ok && reused(&both.out, "JestTest").is_some_and(|l| l.contains("1 of 2")), "comp2 missed with comp1 in the build: {}", both.out);
+}
+
+/// Code the env loads through an installed package (a loader taking a path) - an installed copy itself, the file it
+/// loads the workspace's.
+#[test]
+fn a_babel_plugin_an_installed_loader_loads_from_the_workspace_isnt_reused() {
+    let loader = "../store/.pnpm/review-loader@1.0.0/node_modules/review-loader/index.js";
+    babel_code_outside_the_env_isnt_reused(
+        &format!("{{ ...require('./babel.config.json'), plugins: [...require('./babel.config.json').plugins, require(require('path').join(process.cwd(), '{loader}'))(require('path').join(process.cwd(), 'shared/plugin.cjs'))] }}"),
+        move |h, marker| {
+            h.write(loader, "module.exports = (file) => require(file);\n");
+            h.write("shared/plugin.cjs", &format!("module.exports = {};\n", marker_plugin(marker)));
+        },
+    );
+}
+
+/// A tsconfig the env's extends by its path in the workspace: its content is an input (here `stripInternal`, which
+/// decides whether an `@internal` declaration is in the declarations).
+#[test]
+fn a_tsconfig_the_env_extends_is_an_input_by_its_content() {
+    use crate::multiple_compilers_legacy::{add_ext_to_variant, populate_ts, set_babel_with_ts_from};
+    let h = compile_cache_on(Helper::with_remote("remote"));
+    h.write("tsconfig.base.json", "{ \"compilerOptions\": { \"stripInternal\": false } }\n");
+    populate_ts(&h, 2);
+    let from = ".mergeTsConfig(tsconfig)";
+    let env_file = crate::multiple_compilers_legacy::ENV_FILE;
+    assert!(env_file.contains(from));
+    let env = set_babel_with_ts_from(&h, &env_file.replacen(from, ".mergeTsConfig({ ...tsconfig, extends: require('path').join(process.cwd(), 'tsconfig.base.json') })", 1));
+    h.write("comp2/index.ts", "/** @internal */\nexport const hidden = 1;\nexport default () => 'comp2';\n");
+    for c in ["comp1", "comp2"] {
+        add_ext_to_variant(&h, c, &format!("remote/{env}"), json!({}));
+    }
+    h.bit("compile");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let dts = |h: &Helper| String::from_utf8_lossy(&compile_output(h, "comp2")["dist/index.d.ts"]).to_string();
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && dts(&h).contains("hidden"), "{}\n{}", cold.out, dts(&h));
+
+    h.write("tsconfig.base.json", "{ \"compilerOptions\": { \"stripInternal\": true } }\n");
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok, "{}", warm.out);
+    assert!(!dts(&h).contains("hidden"), "a cached build kept the declarations of the tsconfig's old content: {}", dts(&h));
+}
+
+/// Compile reuse is opt-in; the cache's other tasks (tests here) are on by default. `BITX_COMPILE_CACHE=1` (or
+/// workspace.jsonc's `compileCache`) turns compile reuse on, and workspace.jsonc's `taskCache: false` turns the
+/// whole cache off for a team.
+#[test]
+fn compile_reuse_is_opt_in_and_a_workspace_can_turn_the_cache_off() {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/{c}.spec.js"), &jest_spec(&h, c, false));
+    }
+    h.bit("install");
+    let all = ("BITX_BUILD_OUTPUT", "all");
+    let cold = h.run_with("build -u --dir build", &[all]);
+    assert!(cold.ok, "{}", cold.out);
+    let warm = h.run_with("build -u --dir build", &[all]);
+    assert!(warm.ok && reused(&warm.out, "JestTest").is_some(), "tests aren't reused by default: {}", warm.out);
+    assert!(reused(&warm.out, TS_COMPILE).is_none() && reused(&warm.out, "BabelCompiler").is_none(), "compile output was reused by default: {}", warm.out);
+
+    let opted = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
+    let again = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
+    assert!(opted.ok && again.ok && (reused(&again.out, TS_COMPILE).is_some() || reused(&again.out, "BabelCompiler").is_some()), "BITX_COMPILE_CACHE=1 didn't reuse compile output: {}", again.out);
+
+    set_workspace_key(&h, "taskCache", json!(false));
+    let first = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
+    let off = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
+    assert!(first.ok && off.ok && !off.out.contains("reused its cached results"), "workspace.jsonc's taskCache: false didn't turn the cache off: {}", off.out);
 }

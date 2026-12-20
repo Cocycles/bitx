@@ -1475,7 +1475,9 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "loose": opts.loose,
         "scriptTested": opts.script_tested,
         // the slow tasks' results kept between builds (crate::task_cache), asked for with `cache` messages
-        "taskCache": crate::task_cache::enabled(),
+        "taskCache": crate::task_cache::enabled_for(ws),
+        // compile output reused too (opt-in)
+        "compileCache": crate::task_cache::compile_enabled(ws),
     });
     let send = |stdin: &mut std::process::ChildStdin, v: &Value| -> Result<()> {
         // one message per line: Node's readline also breaks lines at U+2028/U+2029, which JSON leaves unescaped

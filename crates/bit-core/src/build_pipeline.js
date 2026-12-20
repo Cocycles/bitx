@@ -1098,9 +1098,9 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (the task cache: the components whose compile isn't cached for their project references across envs)
   const crossEnv = cache ? crossEnvReferences(envIds, componentsOf, run, graphDirs) : new Map();
-  // (the task cache: what Node had loaded before the compiles, and the envs' code dirs - workspace code loaded since
+  // (the task cache: how many modules were resolved before the compiles, and the envs' code dirs - code loaded since
   // outside them isn't in a key: `workspaceCodeLoadedSince`)
-  const loadedBefore = cache ? new Set(Object.keys(require.cache)) : new Set();
+  const loadedBefore = loads ? loads.count : 0;
   const envDirs = cache ? Object.values(contexts).map(envDirOf).filter(Boolean) : [];
   const codeLoaded = () => workspaceCodeLoadedSince(loadedBefore, envDirs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
@@ -1432,17 +1432,26 @@ function babelRootConfig(options) {
 
 const localPackageDirs = new Map();
 
+// the files that pin the workspace install's versions: without one, an npm or yarn install's real dir isn't trusted
+const LOCKFILES = ['pnpm-lock.yaml', 'bit.lock', 'node_modules/.bitx-install.json', 'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'];
+let lockedInstall;
+
 /**
- * Whether `file` (a resolved path) is an install's copy of a package - a `.pnpm` store's, bitx's own runtime's, an
- * npm or yarn install's real dir under a `node_modules` (whose versions are in the key: the lockfiles, the resolved
- * packages) - and not workspace code: not a workspace component's link dir in node_modules (its package.json
- * `_bit_local`: its source files are links into the workspace, its dist the workspace's compile's).
+ * Whether `file` (a resolved path) is an install's copy of a package, its code its version's - a `.pnpm` store's
+ * (not a `file:` or `link:` dependency's node, which is a dir's copy), bitx's own runtime's, an npm or yarn install's
+ * real dir under a `node_modules` when a lockfile pins the workspace's versions (they're in the key: the lockfiles,
+ * the resolved packages) - and not workspace code: not a workspace component's link dir in node_modules (its
+ * package.json `_bit_local`: its source files are links into the workspace, its dist the workspace's compile's).
  */
 function installCopy(file) {
   const parts = file.split(path.sep);
-  if (parts.includes('.pnpm') || parts.includes('.bitx')) return true;
+  const store = parts.indexOf('.pnpm');
+  if (store >= 0) return !/(^|@)(file|link)\+/.test(parts[store + 1] || '');
+  if (parts.includes('.bitx')) return true;
   const at = parts.lastIndexOf('node_modules');
   if (at < 0 || at + 1 >= parts.length) return false;
+  if (lockedInstall === undefined) lockedInstall = LOCKFILES.some((f) => fs.existsSync(path.join(process.cwd(), f)));
+  if (!lockedInstall) return false;
   const dir = parts.slice(0, at + (parts[at + 1].startsWith('@') ? 3 : 2)).join(path.sep);
   if (!localPackageDirs.has(dir)) {
     let local = true;
@@ -1536,21 +1545,18 @@ function babelUncacheable(options) {
 
 // the files browserslist reads, looked for from a dir up to the filesystem's root (package.json: its `browserslist`)
 const BROWSERSLIST_FILES = ['.browserslistrc', 'browserslist', 'browserslist-stats.json', 'package.json'];
-// the environment variables browserslist and Babel read
-const COMPILE_ENV_VARS = ['BABEL_ENV', 'NODE_ENV', 'BROWSERSLIST', 'BROWSERSLIST_ENV', 'BROWSERSLIST_CONFIG', 'BROWSERSLIST_STATS', 'BROWSERSLIST_ROOT_PATH', 'BROWSERSLIST_DANGEROUS_EXTEND'];
-
 /**
  * What a Babel compile's targets can come from besides its options (`babelOptions`: each Babel compiler's, and the
  * JSON config file it loads): browserslist's config - `.browserslistrc`, `browserslist`, the stats file, a
  * package.json's `browserslist` - from every dir it can look in up to the filesystem's root (the dir Bit runs in,
  * Babel's `cwd` and `root`, preset-env's `configPath`, the capsules root `capsulesRoot`, whose capsules' own are
- * their files), the files `BROWSERSLIST_CONFIG`, `BROWSERSLIST_STATS` and `browserslistConfigFile` name, and the
- * environment variables (`COMPILE_ENV_VARS`). `{ inputs }` for the key, or `{ uncacheable }`: a config extending
- * another (a shareable config is code, a path another file), one bitx can't read.
+ * their files), and the files `BROWSERSLIST_CONFIG`, `BROWSERSLIST_STATS` and `browserslistConfigFile` name (the
+ * environment variables are every key's: bitx keys the whole environment). `{ inputs }` for the key, or
+ * `{ uncacheable }`: a config extending another (a shareable config is code, a path another file), one bitx can't
+ * read.
  */
 function babelEnvironment(babelOptions, capsulesRoot) {
-  const env = Object.fromEntries(COMPILE_ENV_VARS.map((v) => [v, process.env[v] === undefined ? null : process.env[v]]));
-  if (!babelOptions.length) return { inputs: { env } };
+  if (!babelOptions.length) return { inputs: {} };
   const all = [];
   const collect = (o) => {
     if (!o || typeof o !== 'object') return;
@@ -1585,7 +1591,7 @@ function babelEnvironment(babelOptions, capsulesRoot) {
       if (path.dirname(dir) === dir) break;
     }
   }
-  const inputs = { env, files: {} };
+  const inputs = { files: {} };
   for (const file of [...files].sort()) {
     let text;
     try {
@@ -1608,6 +1614,137 @@ function babelEnvironment(babelOptions, capsulesRoot) {
     inputs.files[file] = require('crypto').createHash('sha1').update(text).digest('hex');
   }
   return { inputs };
+}
+
+// the build's capsules root (its real path), set by `run`: what's under it is the build's own, keyed by the graph
+let capsulesRootReal;
+// the most files a dir a config names may have for bitx to hash it: a bigger one isn't cached
+const MAX_NAMED_DIR_FILES = 2000;
+
+/**
+ * The content of the files and dirs a compiler's config (`config`, `kind`: `tsconfig` or `babel`) names outside the
+ * capsules and the installs - which its key would otherwise have only by their paths: an absolute path anywhere in
+ * it, a `./`/`../` one in Babel's options (from the dir Bit runs in), the chain of tsconfigs it `extends` (an absolute
+ * path, or a package the workspace resolves to a non-installed dir - each one read with TypeScript's parser
+ * (`ts`) and named paths in it resolved from its own dir). `{ files }` (path → digest: a file's content, a dir's
+ * files', `missing`), or `{ uncacheable }`: a glob or a relative `include` bitx can't enumerate outside the capsule,
+ * an `extends` that leaves the capsule by a relative path, a dir too big, a tsconfig it can't read.
+ */
+function configFileInputs(config, kind, ts) {
+  const files = {};
+  const crypto = require('crypto');
+  const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
+  const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal));
+  const glob = (s) => /[*?{}[\]]/.test(s);
+  const digestOf = (p) => {
+    let real;
+    try {
+      real = fs.realpathSync(p);
+    } catch {
+      return 'missing';
+    }
+    if (skip(real)) return undefined;
+    const st = fs.statSync(real);
+    if (st.isFile()) return sha(fs.readFileSync(real));
+    const list = [];
+    const walk = (dir, rel) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (list.length > MAX_NAMED_DIR_FILES) return;
+        const r = rel ? `${rel}/${e.name}` : e.name;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full, r);
+        else if (e.isFile()) list.push(`${r}:${sha(fs.readFileSync(full))}`);
+        else if (e.isSymbolicLink()) list.push(`${r}->${fs.readlinkSync(full)}`);
+      }
+    };
+    walk(real, '');
+    if (list.length > MAX_NAMED_DIR_FILES) throw new Error(`${real} has more than ${MAX_NAMED_DIR_FILES} files`);
+    return sha(list.sort().join('\n'));
+  };
+  const add = (p) => {
+    if (p in files) return;
+    const d = digestOf(p);
+    if (d !== undefined) files[p] = d;
+  };
+  const readTsconfig = (file) => {
+    const text = fs.readFileSync(file, 'utf8');
+    const parsed = ts && typeof ts.parseConfigFileTextToJson === 'function' ? ts.parseConfigFileTextToJson(file, text) : { config: JSON.parse(text) };
+    if (parsed.error || !parsed.config) throw new Error(`can't read ${file}`);
+    return parsed.config;
+  };
+  // (`base`: the dir a relative path in it is from - none: the capsule's, which its tree keys)
+  const scan = (value, base, key) => {
+    if (typeof value === 'string') {
+      const s = value;
+      const relative = /^\.\.?([\\/]|$)/.test(s);
+      if (!path.isAbsolute(s) && !(relative && base)) {
+        if (kind === 'tsconfig' && key === 'extends' && /^\.\.([\\/]|$)/.test(s)) throw new Error(`its tsconfig extends ${s}, outside the capsule`);
+        return;
+      }
+      if (glob(s)) throw new Error(`its config names ${s}, a pattern bitx can't follow outside the capsule`);
+      const p = path.isAbsolute(s) ? s : path.resolve(base, s);
+      add(p);
+      return;
+    }
+    if (Array.isArray(value)) value.forEach((v) => scan(v, base, key));
+    else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) scan(v, base, k);
+  };
+  // a tsconfig's `extends` chain: the named ones read too, their paths from their own dir
+  const followExtends = (cfg, from, seen) => {
+    const ext = cfg && cfg.extends;
+    for (const e of Array.isArray(ext) ? ext : ext ? [ext] : []) {
+      if (typeof e !== 'string') continue;
+      let file;
+      if (path.isAbsolute(e)) file = e;
+      else if (/^\.\.?([\\/]|$)/.test(e)) file = from ? path.resolve(from, e) : undefined;
+      else {
+        try {
+          file = require.resolve(e.endsWith('.json') ? e : `${e}${e.includes('/') ? '' : '/tsconfig.json'}`, { paths: [from || process.cwd()] });
+        } catch {
+          try {
+            file = require.resolve(e, { paths: [from || process.cwd()] });
+          } catch {}
+        }
+        if (!file) throw new Error(`its tsconfig extends ${e}, which bitx can't resolve`);
+      }
+      if (!file) continue;
+      let real;
+      try {
+        real = fs.realpathSync(file);
+      } catch {
+        add(file);
+        continue;
+      }
+      if (skip(real) || seen.has(real)) continue;
+      seen.add(real);
+      add(real);
+      const inner = readTsconfig(real);
+      const dir = path.dirname(real);
+      // (its own `include`, `files` and `exclude` are from its dir: patterns there aren't followed)
+      for (const k of ['include', 'files']) if (inner[k] !== undefined) throw new Error(`the tsconfig it extends (${real}) has its own ${k}, from outside the capsule`);
+      scan(inner.compilerOptions || {}, dir, 'compilerOptions');
+      followExtends(inner, dir, seen);
+    }
+  };
+  try {
+    if (kind === 'tsconfig') {
+      scan(config, undefined, '');
+      followExtends(config, undefined, new Set());
+    } else {
+      // Babel's options: a plugin's or preset's options' paths, from the dir Bit runs in (Babel's cwd)
+      const all = [];
+      const collect = (o) => {
+        if (!o || typeof o !== 'object') return;
+        all.push(o);
+        for (const n of [...Object.values(o.env && typeof o.env === 'object' ? o.env : {}), ...(Array.isArray(o.overrides) ? o.overrides : [])]) collect(n);
+      };
+      collect(config);
+      for (const o of all) for (const p of [...(o.presets || []), ...(o.plugins || [])]) if (Array.isArray(p) && p.length > 1) scan(p.slice(1), process.cwd(), '');
+    }
+  } catch (e) {
+    return { uncacheable: (e && e.message) || String(e) };
+  }
+  return { files };
 }
 
 /**
@@ -1647,7 +1784,14 @@ function compilerKind(compiler) {
     version = kind === 'TypescriptCompiler' ? (compiler.tsModule && compiler.tsModule.version) || null : typeof compiler.version === 'function' ? compiler.version() : null;
   } catch {}
   const rootConfig = kind === 'BabelCompiler' ? babelRootConfig(compiler.transformOptions) : undefined;
-  const uncacheable = kind === 'BabelCompiler' ? babelUncacheable(compiler.transformOptions) : children.map((c) => c.uncacheable).find(Boolean);
+  // (the files its config names outside the capsules: their content, `configFileInputs`)
+  const named =
+    kind === 'TypescriptCompiler'
+      ? configFileInputs(compiler.tsconfig || (config && typeof config === 'object' ? config : {}), 'tsconfig', compiler.tsModule)
+      : kind === 'BabelCompiler'
+        ? configFileInputs(compiler.transformOptions || {}, 'babel')
+        : { files: {} };
+  const uncacheable = (kind === 'BabelCompiler' ? babelUncacheable(compiler.transformOptions) : children.map((c) => c.uncacheable).find(Boolean)) || named.uncacheable;
   const versionFree =
     kind === 'MultiCompiler' ? children.every((c) => c.versionFree) : kind === 'TypescriptCompiler' ? withoutTransformers(compiler) : kind === 'BabelCompiler' ? versionFreeBabel(compiler.transformOptions, rootConfig) : false;
   const singleProgram = !!(compiler.options && compiler.options.singleProgramCompilation) || children.some((c) => c.singleProgram);
@@ -1661,6 +1805,7 @@ function compilerKind(compiler) {
     shouldCopyNonSupportedFiles: compiler.shouldCopyNonSupportedFiles === undefined ? null : !!compiler.shouldCopyNonSupportedFiles,
     config: typeof config === 'string' ? config : plain(config) || null,
     babelRootConfig: rootConfig || null,
+    configFiles: named.files || null,
     compilers: children.map((c) => c.describe),
   });
   const babelOptions = kind === 'BabelCompiler' ? [compiler.transformOptions || {}] : children.flatMap((c) => c.babelOptions);
@@ -1725,29 +1870,80 @@ function crossEnvReferences(envIds, componentsOf, run, graphDirs) {
   return out;
 }
 
+// (compile reuse) every module the build's process resolved since `recordLoads` - CommonJS and ESM alike, a
+// require, an import(), a require of ESM - by its real path: `edges` (what each file resolved; '' for none's) and
+// `seq` (the order each was first resolved in); null when not recorded (Node without `module.registerHooks`)
+let loads = null;
+
+/**
+ * Records every module resolution from now on (`loads`), through Node's in-thread module hooks
+ * (`module.registerHooks`, Node 22.15/23.5 on): what the task cache's compile guards look at
+ * (`workspaceCodeOutside`, `workspaceCodeLoadedSince`). Without them nothing is recorded - and no compile is cached.
+ */
+function recordLoads() {
+  const Module = require('module');
+  if (typeof Module.registerHooks !== 'function') return;
+  const { fileURLToPath } = require('url');
+  const real = new Map();
+  const toFile = (url) => {
+    if (typeof url !== 'string' || !url.startsWith('file:')) return undefined;
+    if (!real.has(url)) {
+      let f;
+      try {
+        f = fileURLToPath(url);
+        f = fs.realpathSync(f);
+      } catch {}
+      real.set(url, f);
+    }
+    return real.get(url);
+  };
+  const recorded = { edges: new Map(), seq: new Map(), count: 0 };
+  Module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const r = nextResolve(specifier, context);
+      try {
+        const child = toFile(r && r.url);
+        if (child) {
+          if (!recorded.seq.has(child)) recorded.seq.set(child, ++recorded.count);
+          const parent = toFile(context && context.parentURL) || '';
+          if (!recorded.edges.has(parent)) recorded.edges.set(parent, new Set());
+          recorded.edges.get(parent).add(child);
+        }
+      } catch {}
+      return r;
+    },
+  });
+  loads = recorded;
+}
+
+/** Why bitx can't tell what a compile ran (`loads` not recorded), undefined when it can. */
+function loadsUnknown() {
+  return loads ? undefined : "this Node doesn't have module.registerHooks (22.15 or 23.5 on): bitx can't record what the env loads";
+}
+
 /**
  * Code the env's own modules (those under `envDir`) load outside its dir that isn't an install's copy
  * (`installCopy`), wherever it is - in the workspace, a sibling dir of a monorepo, a linked package outside it -
- * which the env's modules require, directly or through each other (Node's record of what each module required:
- * `module.children`, cached ones too). An env importing a Babel plugin or a TypeScript transformer from another
- * workspace component, extending another workspace env or requiring a file by its path runs code the key doesn't
- * have: the env's key is its own dir's. What an install's copy requires isn't followed (a package's code is its
- * version's). The first such file, undefined when there's none.
+ * directly or through each other, or through an installed package (a loader taking a path): every module resolution
+ * of the process is recorded (`loads`: require, import() and ESM alike). An env importing a Babel plugin or a
+ * TypeScript transformer from another workspace component, extending another workspace env or requiring a file by
+ * its path runs code the key doesn't have: the env's key is its own dir's. What Bit's and bitx's own runtime (a
+ * `.bitx` copy, keyed by its version) loads isn't followed: Bit loads the workspace's aspects through it. The first
+ * such file, undefined when there's none (the reason, when nothing was recorded: `loadsUnknown`).
  */
 function workspaceCodeOutside(envDir) {
-  const workspaceCode = (f) => !installCopy(f);
+  if (!loads) return loadsUnknown();
   const seen = new Set();
-  const stack = Object.values(require.cache).filter((m) => m && typeof m.filename === 'string' && inside(m.filename, envDir));
+  const stack = [...loads.seq.keys()].filter((f) => inside(f, envDir));
   while (stack.length) {
-    const m = stack.pop();
-    if (!m || seen.has(m)) continue;
-    seen.add(m);
-    const f = typeof m.filename === 'string' ? m.filename : '';
+    const f = stack.pop();
+    if (seen.has(f)) continue;
+    seen.add(f);
     if (!inside(f, envDir)) {
-      if (workspaceCode(f)) return f;
-      continue;
+      if (!installCopy(f)) return f;
+      if (f.split(path.sep).includes('.bitx')) continue;
     }
-    stack.push(...(m.children || []));
+    stack.push(...(loads.edges.get(f) || []));
   }
   return undefined;
 }
@@ -1758,16 +1954,17 @@ function inside(f, dir) {
 }
 
 /**
- * Code loaded since `before` (the modules Node had loaded then, by file) outside the build's env dirs (`envDirs`)
- * that isn't an install's copy (`installCopy`), wherever it is and whoever loaded it. A compile that loads such
- * code - a Babel plugin Babel requires itself, what a config file requires - ran code its key doesn't have: its
- * output isn't stored. The first such file, undefined when there's none. (Since the build's compiles began, not
- * since the process did: the workspace's aspects Bit loaded first run in every build, and aren't what a compile
- * loads.)
+ * Code first resolved after `mark` (`loads.count` then) outside the build's env dirs (`envDirs`) that isn't an
+ * install's copy (`installCopy`), wherever it is and whoever loaded it (require, import() alike). A compile that
+ * loads such code - a Babel plugin Babel loads itself, what a config file requires - ran code its key doesn't have:
+ * its output isn't stored. The first such file, undefined when there's none. (Since the build's compiles began: the
+ * workspace's aspects Bit loaded first run in every build, and aren't what a compile loads - what the env loads at
+ * any time is `workspaceCodeOutside`'s.)
  */
-function workspaceCodeLoadedSince(before, envDirs) {
-  for (const file of Object.keys(require.cache)) {
-    if (before.has(file) || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
+function workspaceCodeLoadedSince(mark, envDirs) {
+  if (!loads) return loadsUnknown();
+  for (const [file, n] of loads.seq) {
+    if (n <= mark || installCopy(file) || envDirs.some((d) => inside(file, d))) continue;
     return file;
   }
   return undefined;
@@ -1820,7 +2017,7 @@ async function lookupCompiles(cache, context, entries, components, together, cod
     await cacheNote(`${envId}: the compile isn't cached: its compiler isn't one bitx reuses the output of (${entries.map((e) => e.task.name).join(', ')})`);
     return undefined;
   }
-  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || (codeLoaded() && `an earlier compile loaded code outside the envs' dirs that isn't an installed package's (${codeLoaded()})`);
+  const uncacheable = kinds.map((k) => k.uncacheable).find(Boolean) || loadsUnknown() || (codeLoaded() && `an earlier compile loaded code outside the envs' dirs that isn't an installed package's (${codeLoaded()})`);
   if (uncacheable) {
     await cacheNote(`${envId}: the compile isn't cached: ${uncacheable}`);
     return undefined;
@@ -1966,6 +2163,13 @@ function oneResult(parts, order) {
 
 async function run(job) {
   process.chdir(job.workspaceDir);
+  // (compile reuse: every module loaded from here on recorded, before Bit loads the envs)
+  if (job.taskCache && job.compileCache) {
+    recordLoads();
+    try {
+      capsulesRootReal = fs.realpathSync(job.capsulesRootDir);
+    } catch {}
+  }
   const bitDir = fs.realpathSync(job.bitDir);
   // the process is Bit's, as under legacy's CLI: code that runs Bit again by the process's own script (the e2e
   // helper's getBitBin, `${process.argv[0]} ${process.argv[1]}`, behind Bit's own specs' `bit init`) runs Bit, not
@@ -2195,7 +2399,8 @@ async function run(job) {
       };
       // (the task cache: not for the compile-only dependencies' own compile - each build compiles them - nor after
       // one of theirs failed, whose rows the build's compile tasks take on)
-      const compileCache = taskCache && !ran.compilingDependencies && !ran.dependencyErrors.size && !ran.dependencyFailures.length ? taskCache : undefined;
+      // (compile reuse is opt-in: `job.compileCache`)
+      const compileCache = taskCache && job.compileCache && !ran.compilingDependencies && !ran.dependencyErrors.size && !ran.dependencyFailures.length ? taskCache : undefined;
       const merged = ran.compilingDependencies
         ? await compileInWaves(pipe, queue.slice(at, end), compileOnlyDeps, execute, Network, new Map(), showSource)
         : await compileInWaves(pipe, queue.slice(at, end), deps, execute, Network, throughPackages, showSource, compileCache);
@@ -2442,7 +2647,8 @@ async function cacheLookup(task, context, components, cache, files, extra, mode 
     versionIndependent: !!mode.versionIndependent,
     pathIndependent: !!mode.pathIndependent,
     deferRestore: !!mode.deferRestore,
-    extra: extra || null,
+    // (the Node running the task: its version, not only its binary's path)
+    extra: { ...(extra || {}), node: process.version },
     graph,
     components: components.map((c) => ({ id: bare(c.id), config: aspectsConfig(c) })),
   });
