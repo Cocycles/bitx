@@ -969,6 +969,7 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         out = root;
         break;
     }
+    types.at_root = out.iter().filter(|(n, _)| n.starts_with("@types/")).map(|(n, r)| (n.clone(), r.canonical().unwrap_or_else(|_| r.clone()))).collect();
     for (p, range, c) in &swaps {
         crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
     }
@@ -1034,12 +1035,13 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     // wouldn't have it) gives way to the root's, with a warning. A copy it declares stays - its own packages are bound
     // to it below - and another component built with another copy is reported: legacy's capsules of the two hold
     // the two copies as well.
-    let mut stale: Vec<(usize, String, String)> = Vec::new();
+    let mut stale: Vec<(usize, String, String, Option<String>)> = Vec::new();
     for (i, c) in comps.iter().enumerate().filter(|(_, c)| c.in_build) {
         for (p, copy) in own_of[&c.package].iter().filter(|(n, _)| n.starts_with("@types/") && out.contains_key(n.as_str())) {
             // (declared: at a version the root's copy isn't in - its own copy for that; a link the install left it is
             // there for no version it declares now)
-            let declared = c.deps.iter().any(|(n, spec)| n == p && !allows(spec, out.get(p).and_then(|r| package_version(r)).as_deref()));
+            let spec = c.deps.iter().find(|(n, _)| n == p).map(|(_, s)| s.clone());
+            let declared = spec.as_deref().is_some_and(|s| !allows(s, out.get(p).and_then(|r| package_version(r)).as_deref()));
             let want: HashMap<&str, PathBuf> = HashMap::from([(p.as_str(), canon(copy))]);
             let mut by: Option<(String, Option<PathBuf>)> = None;
             for j in reached(i) {
@@ -1062,22 +1064,27 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             let Some((by, theirs)) = by else { continue };
             if declared {
                 warn(format!(
-                    "{} declares {p}@{}, but {by}, which its compile reaches, builds with {p}@{}: two copies of a type library in one compile don't type-check together",
+                    "{} declares {p} {} and builds with its {}, but {by}, which its compile reaches, builds with {p}@{}: two copies of a type library in one compile don't type-check together",
                     c.package,
+                    spec.as_deref().unwrap_or("?"),
                     version(Some(copy)),
                     version(theirs.as_ref())
                 ));
             } else {
-                stale.push((i, p.clone(), by));
+                stale.push((i, p.clone(), by, spec));
             }
         }
     }
-    for (i, p, by) in stale {
+    for (i, p, by, spec) in stale {
         let mine = own_of.get_mut(&comps[i].package).expect("each component's own");
         let Some(at) = mine.iter().position(|(n, _)| *n == p) else { continue };
         let (_, own) = mine.remove(at);
+        let why = match spec {
+            Some(s) => format!("it declares {s}, which the root's allows"),
+            None => "it doesn't declare it".to_string(),
+        };
         warn(format!(
-            "{} builds with the build root's {p}@{}, not the {} the install left it (at no version it declares): {by}, which its compile reaches, is bound to the root's",
+            "{} builds with the build root's {p}@{}, not the {} the install left it ({why}): {by}, which its compile reaches, is bound to the root's",
             comps[i].package,
             version(out.get(&p)),
             version(Some(&own))
@@ -1171,11 +1178,17 @@ struct TypeBindings<'a> {
     bound: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
     // a package → the copies it's bound to ([`want_key`]) → its copy bound to them (None: none can be)
     made: HashMap<PathBuf, HashMap<String, Option<PathBuf>>>,
+    // the build root's type libraries (their real paths), once decided: what a declaration TypeScript resolves up the
+    // dirs finds ([`AT_ROOT`])
+    at_root: HashMap<String, PathBuf>,
 }
+
+/// A copy [`TypeBindings::bound`] finds as the build root's (TypeScript resolving it up the dirs).
+const AT_ROOT: &str = "\0the build root's";
 
 impl<'a> TypeBindings<'a> {
     fn new(store: &'a crate::build_store::StoreMap, in_store: &'a HashMap<String, Vec<PathBuf>>, fetched_dir: &'a Path) -> Self {
-        TypeBindings { store, in_store, fetched_dir, dirs: HashMap::new(), refs: HashMap::new(), bound: HashMap::new(), made: HashMap::new() }
+        TypeBindings { store, in_store, fetched_dir, dirs: HashMap::new(), refs: HashMap::new(), bound: HashMap::new(), made: HashMap::new(), at_root: HashMap::new() }
     }
 
     /// The first of `want` (name → a copy, its real path), by name, that the declarations reached from `name` (at its
@@ -1183,7 +1196,17 @@ impl<'a> TypeBindings<'a> {
     fn disagreeing(&mut self, name: &str, at: &Path, want: &HashMap<&str, PathBuf>) -> Option<String> {
         let mut names: Vec<&&str> = want.keys().collect();
         names.sort();
-        names.into_iter().find(|p| self.bound(name, at, p).iter().any(|c| *c != want[**p])).map(|p| p.to_string())
+        names
+            .into_iter()
+            .find(|p| {
+                let copies = self.bound(name, at, p);
+                // (the build root's copy: the one decided, while it's being decided the one wanted)
+                copies.iter().any(|c| match c.as_os_str() == AT_ROOT {
+                    true => self.at_root.get(**p).is_some_and(|r| *r != want[**p]),
+                    false => *c != want[**p],
+                })
+            })
+            .map(|p| p.to_string())
     }
 
     /// The dir a package's dependencies are linked in: the store dir holding it, or a package the build root made or
@@ -1242,6 +1265,15 @@ impl<'a> TypeBindings<'a> {
                     stack.push((n.clone(), r.clone()));
                 }
             }
+            // (one its declarations import without its install linking it: what TypeScript finds up the dirs - the
+            // store's hoisted copy (`.pnpm/node_modules`), else the build root's)
+            if refs.contains(p) && !entries.iter().any(|(n, _)| n == p) {
+                let hoisted = dir.parent().and_then(Path::parent).filter(|s| s.file_name().is_some_and(|f| f == crate::build_store::STORE_DIR)).map(|s| s.join("node_modules").join(p)).and_then(|h| h.canonical().ok());
+                let copy = hoisted.map(|h| self.store.unlocate(&h).unwrap_or(h)).unwrap_or_else(|| PathBuf::from(AT_ROOT));
+                if !found.contains(&copy) {
+                    found.push(copy);
+                }
+            }
         }
         self.bound.entry(at.to_path_buf()).or_default().insert(p.to_string(), found.clone());
         found
@@ -1274,26 +1306,67 @@ impl<'a> TypeBindings<'a> {
         made
     }
 
+    // (only the compiles see the copy: a package only code reaches it from - another package's runtime dependency on
+    // it - still loads the store's, so at run time the two can both load; legacy's install has one copy of each)
     fn make(&mut self, name: &str, at: &Path, version: &str, want: &HashMap<&str, PathBuf>) -> Result<PathBuf> {
         let n = self.made.values().map(HashMap::len).sum::<usize>();
-        let dir = self.fetched_dir.join(format!("{name}@{version}+types{n}"));
+        let dir = made_dir(self.fetched_dir, name, version, n)?;
         crate::build_store::copy_package(at, &dir)?;
         let from = self.deps_dir(name, at).ok_or_else(|| anyhow!("its dependencies aren't where the store links them"))?;
         let deps: Vec<(String, PathBuf)> = self.entries(&from).iter().filter(|(d, r)| !(d == name && r == at)).cloned().collect();
+        let store = self.store;
+        let link_to = |target: &Path, link: &Path| -> Result<()> {
+            match store.locate(target) {
+                Some(copy) => crate::platform::link_dir(&copy, link),
+                None => crate::platform::link_dir_absolute(target, link),
+            }
+        };
+        let mut linked: Vec<String> = Vec::new();
+        let mut targets: Vec<(String, PathBuf)> = Vec::new();
         for (dep, real) in deps {
             let target = match want.get(dep.as_str()) {
                 Some(copy) => copy.clone(),
                 None if self.refs_of(at).contains(dep.as_str()) && self.disagreeing(&dep, &real, want).is_some() => self.rebind(&dep, &real, want).unwrap_or(real),
                 None => real,
             };
-            let link = dir.join("node_modules").join(&dep);
-            match self.store.locate(&target) {
-                Some(copy) => crate::platform::link_dir(&copy, &link)?,
-                None => crate::platform::link_dir_absolute(&target, &link)?,
-            }
+            linked.push(dep.clone());
+            targets.push((dep, target));
+        }
+        // (a type library its declarations import without depending on it - found by TypeScript up the dirs, where
+        // another copy can be - linked beside it too)
+        let refs = self.refs_of(at).clone();
+        for (p, copy) in want.iter().filter(|(p, _)| refs.contains(**p) && !linked.iter().any(|l| l == *p)) {
+            targets.push((p.to_string(), copy.clone()));
+        }
+        for (dep, target) in targets {
+            link_to(&target, &dir.join("node_modules").join(&dep))?;
         }
         Ok(dir.canonical()?)
     }
+}
+
+/// Where the build root makes its copy of `name` at `version` (the `n`th it makes): `<fetched_dir>/<name>@<version>+
+/// types<n>`, always inside `fetched_dir` - a version that isn't a semver one (a git or `file:` dependency's
+/// package.json can say anything, `1.0.0/../../x`) is left out of the name, and a name that isn't a package name is
+/// an error.
+fn made_dir(fetched_dir: &Path, name: &str, version: &str, n: usize) -> Result<PathBuf> {
+    let parts: Vec<&str> = name.split('/').collect();
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['\\', ':', '\0']);
+    let shape = match parts.as_slice() {
+        [one] => !one.starts_with('@') && valid(one),
+        [scope, one] => scope.starts_with('@') && valid(scope) && valid(one),
+        _ => false,
+    };
+    if !shape {
+        return Err(anyhow!("{name:?} isn't a package name"));
+    }
+    let version = crate::semver::Semver::parse(version).map(|_| format!("@{version}")).unwrap_or_default();
+    let dir = fetched_dir.join(format!("{name}{version}+types{n}"));
+    let inside = dir.strip_prefix(fetched_dir).is_ok_and(|rest| rest.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+    if !inside {
+        return Err(anyhow!("{} isn't inside {}", dir.display(), fetched_dir.display()));
+    }
+    Ok(dir)
 }
 
 /// `want`'s copies as a key: each name and path, by name.
@@ -1303,12 +1376,15 @@ fn want_key(want: &HashMap<&str, PathBuf>) -> String {
     parts.join("\n")
 }
 
-/// The packages a package's TypeScript files (its declarations; its sources, for one that ships them) import,
-/// reference (`/// <reference types>`) or augment (`declare module`), outside its own `node_modules`: each by its
-/// name and its `@types` package's (`react` and `@types/react`; `@scope/name` and `@types/scope__name`), as
-/// TypeScript resolves either.
+/// The packages a package's declaration files (`.d.ts`, `.d.mts`, `.d.cts`; its TypeScript sources too when its
+/// `types`/`typings` names a source file - not its specs or compositions) import, reference (`/// <reference types>`)
+/// or augment (`declare module`), outside its own `node_modules` and comments: each by its name and its `@types`
+/// package's (`react` and `@types/react`; `@scope/name` and `@types/scope__name`), as TypeScript resolves either.
 fn type_refs(dir: &Path) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
+    let pj = read_package_json(dir);
+    let entry = pj["types"].as_str().or_else(|| pj["typings"].as_str()).unwrap_or_default();
+    let sources = [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| entry.ends_with(x)) && !is_declaration_file(entry);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
@@ -1321,10 +1397,12 @@ fn type_refs(dir: &Path) -> std::collections::HashSet<String> {
                 }
                 continue;
             }
-            if !kind.is_file() || ![".ts", ".tsx", ".mts", ".cts"].iter().any(|x| file.ends_with(x)) {
+            let typed = is_declaration_file(&file) || (sources && [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| file.ends_with(x)));
+            if !kind.is_file() || !typed || [".spec.", ".test.", ".composition.", ".stories."].iter().any(|x| file.contains(x)) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+            let text = without_comments(&text);
             for spec in module_specifiers(&text) {
                 if spec.is_empty() || spec.starts_with('.') || spec.starts_with('/') || spec.contains(':') {
                     continue;
@@ -1345,6 +1423,71 @@ fn type_refs(dir: &Path) -> std::collections::HashSet<String> {
                 };
                 out.insert(name);
                 out.insert(other);
+            }
+        }
+    }
+    out
+}
+
+fn is_declaration_file(file: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| file.ends_with(x))
+}
+
+/// TypeScript source without its comments (JSDoc's examples aren't imports), but for triple-slash directives
+/// (`/// <reference types="…" />`); strings and template literals are kept as they are.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut line_start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                out.push(c);
+                while let Some(s) = chars.next() {
+                    out.push(s);
+                    if s == '\\' {
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    } else if s == c || (s == '\n' && c != '`') {
+                        break;
+                    }
+                }
+                line_start = false;
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                let mut comment = String::from("/");
+                while let Some(&s) = chars.peek() {
+                    if s == '\n' {
+                        break;
+                    }
+                    comment.push(s);
+                    chars.next();
+                }
+                if line_start && comment.starts_with("///") {
+                    out.push_str(&comment);
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for s in chars.by_ref() {
+                    if last == '*' && s == '/' {
+                        break;
+                    }
+                    if s == '\n' {
+                        out.push('\n');
+                    }
+                    last = s;
+                }
+            }
+            _ => {
+                out.push(c);
+                if c == '\n' {
+                    line_start = true;
+                } else if !c.is_whitespace() {
+                    line_start = false;
+                }
             }
         }
     }
@@ -3009,5 +3152,46 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);
         let _ = child.wait();
+    }
+
+    /// The build root's copy of a package stays inside `.bitx-packages` whatever its package.json says: a version
+    /// that isn't semver (a git or `file:` dependency's `1.0.0/../../../../x`) is left out of its dir's name, and a
+    /// name that isn't a package name is refused.
+    #[test]
+    fn a_made_copys_dir_stays_inside_the_build_roots_packages() {
+        let at = std::path::Path::new("/build/.bitx-packages");
+        assert_eq!(super::made_dir(at, "@ci/ui", "1.0.0", 2).unwrap(), at.join("@ci/ui@1.0.0+types2"));
+        assert_eq!(super::made_dir(at, "ui", "1.0.0-rc.1", 0).unwrap(), at.join("ui@1.0.0-rc.1+types0"));
+        for version in ["1.0.0/../../../../x", "../../x", "/etc", "1.0.0\\..\\..\\x", ""] {
+            let dir = super::made_dir(at, "@ci/ui", version, 3).unwrap();
+            assert_eq!(dir, at.join("@ci/ui+types3"), "{version}");
+        }
+        for name in ["..", "../x", "@ci/../../x", "@ci/ui/../../x", "/abs", "@ci", "a\\..\\b", "", "x/y"] {
+            assert!(super::made_dir(at, name, "1.0.0", 0).is_err(), "{name}");
+        }
+    }
+
+    /// Declarations' imports, references and augmentations - not what their comments mention.
+    #[test]
+    fn type_refs_reads_declarations_not_comments() {
+        let dir = std::env::temp_dir().join(format!("bitx-type-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{ "name": "x", "types": "dist/index.d.ts" }"#).unwrap();
+        std::fs::write(
+            dir.join("dist/index.d.ts"),
+            "/// <reference types=\"node\" />\n/** @example import { x } from 'in-jsdoc'; */\n// import 'in-line-comment';\nimport type { A } from '@scope/a/sub';\nexport * from \"b\";\ndeclare module 'c' {}\nexport type D = import('d').D;\nexport declare const s = \"from 'in-a-string-is-kept-loosely'\";\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("dist/index.spec.d.ts"), "import 'in-a-spec';\n").unwrap();
+        std::fs::write(dir.join("dist/source.ts"), "import 'in-a-source';\n").unwrap();
+        let refs = super::type_refs(&dir);
+        for name in ["@types/node", "node", "@scope/a", "@types/scope__a", "b", "@types/b", "c", "d"] {
+            assert!(refs.contains(name), "{name}: {refs:?}");
+        }
+        for name in ["in-jsdoc", "in-line-comment", "in-a-spec", "in-a-source"] {
+            assert!(!refs.contains(name), "{name}: {refs:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

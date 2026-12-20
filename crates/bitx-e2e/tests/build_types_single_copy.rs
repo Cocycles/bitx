@@ -40,6 +40,14 @@ fn registry(h: &Helper) {
                 .file("index.js", "exports.ui = () => ({});\n"),
         );
     }
+    // (its declarations import `ci-react` without depending or peering on it: TypeScript finds it up the dirs)
+    reg.publish(
+        h,
+        &Package::new("@ci/ui3", "1.0.0")
+            .manifest(json!({ "types": "index.d.ts" }))
+            .file("index.d.ts", "import type { Element } from 'ci-react';\nexport declare function ui(): Element;\n")
+            .file("index.js", "exports.ui = () => ({});\n"),
+    );
     reg.publish(
         h,
         &Package::new("@ci/tool", "1.0.0")
@@ -221,6 +229,34 @@ fn a_components_own_package_is_bound_to_the_type_library_it_builds_with() {
     let own = [root.join("comp3/node_modules/@ci/ui"), root.join(format!(".bitx-deps/@{R}/comp3/node_modules/@ci/ui"))].into_iter().find(|p| p.exists()).expect("comp3's own @ci/ui");
     assert_eq!(package_version(&own), "2.0.0");
     assert_eq!(bound_types(&own), real(&root.join("node_modules/@types/ci-react")));
+}
+
+/// `@ci/ui3`'s declarations import `ci-react` without depending or peering on it (TypeScript finds the root's, up the
+/// dirs). comp1 declares `@types/ci-react` 18.0.0 - its own copy - while comp2 and comp3 keep the root at 19.0.0:
+/// comp1's `@ci/ui3` is a copy with 18.0.0 beside it, so its compile has one copy.
+#[test]
+fn a_package_finding_its_type_library_up_the_dirs_gets_the_components_copy() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    h.write("comp1/index.ts", "import type { Element } from 'ci-react';\nimport { ui } from '@ci/ui3';\n\nexport const e: Element = ui();\n");
+    for c in ["comp2", "comp3"] {
+        h.write(&format!("{c}/index.ts"), "import type { Element } from 'ci-react';\n\nexport type E = Element;\n");
+    }
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install @types/ci-react@19.0.0 @ci/ui3@1.0.0");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("deps set comp2 @types/ci-react@19.0.0");
+    h.bit("deps set comp3 @types/ci-react@19.0.0");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("error TS"), "{}", out.out);
+    let root = capsules_root(&h);
+    assert_eq!(package_version(&root.join("node_modules/@types/ci-react")), "19.0.0");
+    let own = root.join("comp1/node_modules/@ci/ui3");
+    assert_eq!(package_version(&real(&own.join("node_modules/@types/ci-react"))), "18.0.0");
 }
 
 /// The workspace's capsules root (not the preview bundle's dir beside it).

@@ -63,7 +63,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   workspace's copy, or a component kept a nested copy the install had left it while the packages it uses resolved
   the root's. Now a package whose declarations reach another copy is bound to the copy its component builds with -
   the install's variant of it, else a copy the build makes - as legacy's install binds peers; a dependency only a
-  package's code uses doesn't count. A leftover nested copy gives way to the root's, and a swap the build can't keep,
+  package's code uses doesn't count, and one its declarations import without depending on it gets the copy linked
+  beside it. A leftover nested copy gives way to the root's, and a swap the build can't keep,
   or a declared copy another component's types conflict with, is a warning naming the versions.
 - A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
   publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
