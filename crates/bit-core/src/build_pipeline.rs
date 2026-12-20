@@ -1434,7 +1434,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root:
         let activity = activity.clone();
         std::thread::spawn(move || tee_output(err, echo, activity))
     });
-    let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
+    let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules, compile_only);
     let result = drive(ws, &mut child, &bit, capsules, compile_only, root, opts, &activity, &mut cache);
     match child.try_wait() {
         Ok(Some(status)) => tracked.finish(&status),
@@ -1477,7 +1477,11 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "loose": opts.loose,
         "scriptTested": opts.script_tested,
         // the slow tasks' results kept between builds (crate::task_cache), asked for with `cache` messages
-        "taskCache": crate::task_cache::enabled(),
+        "taskCache": crate::task_cache::enabled_for(ws),
+        // compile output reused too (opt-in)
+        "compileCache": crate::task_cache::compile_enabled(ws),
+        // test results reused too (opt-in)
+        "testCache": crate::task_cache::test_enabled(ws),
     });
     let send = |stdin: &mut std::process::ChildStdin, v: &Value| -> Result<()> {
         // one message per line: Node's readline also breaks lines at U+2028/U+2029, which JSON leaves unescaped
