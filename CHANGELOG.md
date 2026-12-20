@@ -45,10 +45,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
-- `bitx build` (and `ci verify`, `ci merge --build`) runs the env's tests only for the components whose inputs
-  changed: their files and the files of the build's components they reach. The others get the results their tests
-  gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
-  reused, and `--no-cache` runs every test.
+- Opt-in (off by default): `bitx build` (and `ci verify`, `ci merge --build`) can run the env's tests only for the
+  components whose inputs changed, with `BITX_TEST_CACHE=1` or `"testCache": true` under
+  `teambit.workspace/workspace` in workspace.jsonc (`BITX_TEST_CACHE=0` turns it off for a run). Inputs: their
+  files and the files of the build's components they reach. The others get the results their tests gave before,
+  and legacy's tester task writes their junit reports and results from them. A failed test is never reused, and
+  `--no-cache` runs every test. Lint and preview reuse stay on by default.
 - Opt-in (off by default): `bitx build` can compile only the components whose inputs changed and their dependents,
   with `BITX_COMPILE_CACHE=1` or `"compileCache": true` under `teambit.workspace/workspace` in workspace.jsonc. The
   others get back what their compile wrote before (`dist`, declarations, build info), byte for byte as an uncached
@@ -72,10 +74,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
   at compile time, and an in-place edit of a package under a `node_modules` that keeps its version. A failed compile
   is never reused.
 - Every task the build's cache keeps (tests, lint, preview bundles, compile output) is keyed on the whole
-  environment, but for variables that change from run to run and can't change a result (a CI run's ids and tokens,
-  the runner's name, a terminal's session, bitx's own cache and output switches): another value of any other
-  variable is a miss. `"taskCache": false` under `teambit.workspace/workspace` turns the whole cache off for a
-  workspace; with the cache off (that, `BITX_TASK_CACHE=0` or `--no-cache`) none of its work runs.
+  environment, but for variables that change from run to run, terminal to terminal or branch to branch and can't
+  change a result: another value of any other variable is a miss. Left out: a shell's, a terminal's or a coding
+  agent's session (`*SESSION*`, `CLAUDE_*`, `HOSTNAME`, `TMPDIR`, terminals' own variables), version managers'
+  per-shell state (`FNM_MULTISHELL_PATH`, also as it appears in `PATH`; `__MISE_*`, `DIRENV_*`), tokens and secrets
+  (`*_TOKEN`, `*_PASSWORD`, `*_SECRET*`, `*ACCESS_KEY*`, `*_JWT*`, `CI_REPOSITORY_URL`), `*_UUID`, CI run metadata
+  on GitHub, GitLab, Bitbucket, Azure Pipelines, Jenkins, Buildkite and CircleCI (run, job and pipeline ids and
+  numbers, commit SHAs, messages and timestamps, runners and agents, who started it), branch refs and merge or pull
+  request ids (so branches share results; tags are still keyed), and bitx's own cache and output switches. The full
+  list is in docs/migration-reference.md. `BITX_TASK_CACHE_DEBUG=1` logs the names of the variables an environment
+  differs in from the nearest one seen before (bitx keeps the last 16 environments' names and value digests, never
+  the values). `"taskCache": false` under `teambit.workspace/workspace` turns the whole cache off for a workspace;
+  with the cache off (that, `BITX_TASK_CACHE=0` or `--no-cache`) none of its work runs.
+- Test and lint results are also keyed on the files the tester's and the linter's config names outside the
+  capsules, the env and installed packages (a Jest config's `setupFiles`, `globalSetup`, transforms, module mappers,
+  a snapshot resolver; ESLint's plugins and `parserOptions.project`), by content. A config naming a pattern
+  outside those, or one that is a function or ESM/TypeScript bitx can't load, isn't cached. Not keyed: a file a test
+  reads at run time from outside its component (a fixture by a path from `process.cwd()`), the OS time zone and
+  locale when `TZ`/`LANG` aren't set, and an undeclared dependency reached only through the capsules root's
+  `node_modules`. Test and lint results survive a version bump, so a spec asserting its own package.json version
+  can be served from before a tag. `build --no-cache` or `"taskCache": false` is the way out for any of these.
 - A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
   checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
   instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit

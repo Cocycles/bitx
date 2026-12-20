@@ -1,7 +1,7 @@
 //! Per-component results of the slow build tasks kept between builds: the compile (teambit.compilation/compiler's,
 //! with the TypeScript, Babel or MDX compiler, a passed compile only), the preview bundle (legacy's GeneratePreview),
 //! the env's linter (a teambit.defender/linter task) and its tester (teambit.defender/tester's, a passed run only),
-//! and `bitx lint`'s. The task still runs - the env's own compiler, bundler, linter and tester, never a stand-in - on
+//! and `bitx lint`'s (the compile's and the tester's opt-in: [`compile_enabled`], [`test_enabled`]). The task still runs - the env's own compiler, bundler, linter and tester, never a stand-in - on
 //! what changed, and what didn't gets what the task made for the same inputs before: its result for the component
 //! and, for the compile and the preview, the files it wrote into the component's capsule (the compile's dist,
 //! declarations and build info; `artifacts/preview/…` and the link file in its dist), byte for byte. A compiler, a
@@ -46,40 +46,149 @@ const FORMAT: &str = "bitx-task-cache-4";
 /// The files that pin a workspace install's versions (pnpm's, bitx's, npm's, yarn's).
 const LOCKFILES: [&str; 6] = ["pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock"];
 
-/// The environment variables left out of every key: ones that change from run to run, or from terminal to terminal,
-/// and that no task's output reads - a CI run's ids and tokens, a shell's session, bitx's own switches for the cache
-/// and its output. Every other variable is an input (an unknown one makes a miss, never a stale result).
-const VOLATILE_ENV: [&str; 64] = [
-    // a shell's and a terminal's session
+/// The environment variables left out of every key: ones that change from run to run, from terminal to terminal or
+/// from branch to branch, and that no task's output reads - a CI run's ids, commit and branch, tokens and secrets
+/// that rotate, a shell's or a terminal's session, a version manager's per-shell state, bitx's own switches for the
+/// cache and its output. Every other variable is an input (an unknown one makes a miss, never a stale result). The
+/// rules: [`VOLATILE_ENV`] (exact names), [`VOLATILE_ENV_PREFIXES`], [`VOLATILE_ENV_SUFFIXES`] and
+/// [`VOLATILE_ENV_INFIXES`]; docs/migration-reference.md ("Build caches") lists them.
+const VOLATILE_ENV: &[&str] = &[
+    // a shell's, a terminal's and a machine's session
     "PWD", "OLDPWD", "SHLVL", "_", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "COLORTERM", "COLUMNS", "LINES", "WINDOWID", "DISPLAY",
-    "SECURITYSESSIONID", "LaunchInstanceID", "Apple_PubSub_Socket_Render", "TMUX", "TMUX_PANE", "STY", "GPG_TTY", "GPG_AGENT_INFO", "DBUS_SESSION_BUS_ADDRESS",
-    "XDG_SESSION_ID", "XDG_RUNTIME_DIR", "INVOCATION_ID", "JOURNAL_STREAM",
-    // GitHub Actions: a run's, an attempt's, a step's
+    "LaunchInstanceID", "Apple_PubSub_Socket_Render", "TMUX", "TMUX_PANE", "STY", "GPG_TTY", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "INVOCATION_ID",
+    "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "HOSTNAME", "HOST", "TMPDIR", "CLAUDECODE", "CURSOR_TRACE_ID", "ImageVersion", "ImageOS",
+    // a version manager's per-shell state (the Node binary itself is in every key, by its resolved path)
+    "FNM_MULTISHELL_PATH",
+    // GitHub Actions: a run's, an attempt's, a step's, the commit and the branch
     "GITHUB_RUN_ID", "GITHUB_RUN_NUMBER", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR",
     "GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT", "GITHUB_STATE", "GITHUB_STEP_SUMMARY", "GITHUB_ACTION", "GITHUB_ACTION_PATH", "GITHUB_ACTION_REF",
-    "GITHUB_ACTION_REPOSITORY", "RUNNER_NAME", "RUNNER_TRACKING_ID",
-    // GitLab, Jenkins, Buildkite, CircleCI: a job's and a pipeline's ids
-    "CI_JOB_ID", "CI_JOB_URL", "CI_JOB_TOKEN", "CI_JOB_STARTED_AT", "CI_PIPELINE_ID", "CI_PIPELINE_IID", "CI_PIPELINE_URL", "CI_PIPELINE_CREATED_AT", "CI_COMMIT_SHA",
-    "CI_COMMIT_SHORT_SHA", "CI_RUNNER_ID", "BUILD_ID", "BUILD_NUMBER", "BUILD_URL", "BUILDKITE_BUILD_ID", "BUILDKITE_JOB_ID", "CIRCLE_BUILD_NUM", "CIRCLE_WORKFLOW_ID",
-    "CIRCLE_SHA1",
+    "GITHUB_ACTION_REPOSITORY", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REF_TYPE", "GITHUB_HEAD_REF", "GITHUB_BASE_REF", "GITHUB_WORKFLOW_REF", "RUNNER_NAME",
+    "RUNNER_TRACKING_ID",
+    // GitLab: a job's and a pipeline's ids, the commit, the branch, the merge request, who ran it
+    "CI_JOB_ID", "CI_JOB_URL", "CI_JOB_STARTED_AT", "CI_PIPELINE_ID", "CI_PIPELINE_IID", "CI_PIPELINE_URL", "CI_PIPELINE_CREATED_AT", "CI_COMMIT_SHA",
+    "CI_COMMIT_SHORT_SHA", "CI_COMMIT_BEFORE_SHA", "CI_COMMIT_MESSAGE", "CI_COMMIT_TITLE", "CI_COMMIT_DESCRIPTION", "CI_COMMIT_TIMESTAMP", "CI_COMMIT_AUTHOR",
+    "CI_COMMIT_REF_NAME", "CI_COMMIT_REF_SLUG", "CI_COMMIT_BRANCH", "CI_DEFAULT_BRANCH", "CI_REPOSITORY_URL", "CI_BUILDS_DIR", "CI_CONCURRENT_ID",
+    "CI_CONCURRENT_PROJECT_ID",
+    // Bitbucket
+    "BITBUCKET_BUILD_NUMBER", "BITBUCKET_COMMIT", "BITBUCKET_BRANCH", "BITBUCKET_STEP_RUN_NUMBER", "BITBUCKET_PR_ID", "BITBUCKET_PR_DESTINATION_BRANCH",
+    "BITBUCKET_PR_DESTINATION_COMMIT",
+    // Azure Pipelines
+    "BUILD_BUILDID", "BUILD_BUILDNUMBER", "BUILD_BUILDURI", "BUILD_SOURCEVERSION", "BUILD_SOURCEVERSIONMESSAGE", "BUILD_SOURCEVERSIONAUTHOR", "BUILD_SOURCEBRANCH",
+    "BUILD_SOURCEBRANCHNAME", "SYSTEM_JOBID", "SYSTEM_TIMELINEID", "SYSTEM_PLANID", "SYSTEM_JOBATTEMPT", "SYSTEM_STAGEATTEMPT", "SYSTEM_PHASEATTEMPT",
+    "SYSTEM_ACCESSTOKEN", "AGENT_ID", "AGENT_NAME", "AGENT_MACHINENAME",
+    // Jenkins
+    "BUILD_ID", "BUILD_NUMBER", "BUILD_URL", "BUILD_TAG", "BUILD_DISPLAY_NAME", "EXECUTOR_NUMBER", "NODE_NAME", "JENKINS_SERVER_COOKIE", "HUDSON_SERVER_COOKIE",
+    "HUDSON_COOKIE", "GIT_COMMIT", "GIT_PREVIOUS_COMMIT", "GIT_PREVIOUS_SUCCESSFUL_COMMIT", "GIT_BRANCH", "GIT_LOCAL_BRANCH", "BRANCH_NAME", "CHANGE_ID",
+    "CHANGE_BRANCH", "CHANGE_TARGET", "CHANGE_TITLE", "CHANGE_URL", "CHANGE_AUTHOR", "CHANGE_AUTHOR_DISPLAY_NAME", "CHANGE_AUTHOR_EMAIL", "RUN_DISPLAY_URL",
+    "RUN_CHANGES_DISPLAY_URL", "RUN_ARTIFACTS_DISPLAY_URL", "RUN_TESTS_DISPLAY_URL", "WORKSPACE_TMP",
+    // Buildkite
+    "BUILDKITE_BUILD_ID", "BUILDKITE_BUILD_NUMBER", "BUILDKITE_BUILD_URL", "BUILDKITE_JOB_ID", "BUILDKITE_STEP_ID", "BUILDKITE_COMMIT", "BUILDKITE_MESSAGE",
+    "BUILDKITE_BRANCH", "BUILDKITE_PULL_REQUEST", "BUILDKITE_PULL_REQUEST_BASE_BRANCH", "BUILDKITE_AGENT_ID", "BUILDKITE_AGENT_NAME", "BUILDKITE_RETRY_COUNT",
+    "BUILDKITE_LAST_HOOK_EXIT_STATUS",
+    // CircleCI
+    "CIRCLE_BUILD_NUM", "CIRCLE_BUILD_URL", "CIRCLE_WORKFLOW_ID", "CIRCLE_WORKFLOW_JOB_ID", "CIRCLE_WORKFLOW_WORKSPACE_ID", "CIRCLE_PIPELINE_ID", "CIRCLE_SHA1",
+    "CIRCLE_BRANCH", "CIRCLE_PULL_REQUEST", "CIRCLE_PULL_REQUESTS", "CIRCLE_PR_NUMBER", "CIRCLE_USERNAME", "CIRCLE_PREVIOUS_BUILD_NUM", "CIRCLE_OIDC_TOKEN_V2",
 ];
-/// [`VOLATILE_ENV`]'s prefixes: a terminal's own (`ITERM_`, `VSCODE_`, …), SSH's, macOS's per-session ones, the
-/// Actions runtime's tokens and URLs, bitx's cache switches and output.
-const VOLATILE_ENV_PREFIXES: [&str; 12] = ["SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "ACTIONS_", "BITX_TASK_CACHE", "BITX_COMPILE_CACHE", "BITX_BUILD_OUTPUT", "RUST_"];
+/// [`VOLATILE_ENV`]'s prefixes: a terminal's own, SSH's, macOS's per-session ones, the coding agents', version
+/// managers' per-shell state, the Actions runtime's tokens and URLs, GitLab's merge request and runner, who started
+/// a run, bitx's cache switches and output.
+const VOLATILE_ENV_PREFIXES: &[&str] = &[
+    "SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "__INTELLIJ_", "GNOME_TERMINAL_", "ZELLIJ", "WEZTERM_", "ALACRITTY_", "CLAUDE_", "__MISE_",
+    "DIRENV_", "ACTIONS_", "CI_MERGE_REQUEST_", "CI_EXTERNAL_PULL_REQUEST_", "CI_RUNNER_", "GITLAB_USER_", "SYSTEM_PULLREQUEST_", "BUILD_REQUESTEDFOR",
+    "BUILD_QUEUEDBY", "BUILDKITE_BUILD_CREATOR", "BUILDKITE_BUILD_AUTHOR", "BUILDKITE_REBUILT_FROM_", "BUILDKITE_TRIGGERED_FROM_", "BITX_TASK_CACHE",
+    "BITX_COMPILE_CACHE", "BITX_TEST_CACHE", "BITX_BUILD_OUTPUT", "RUST_",
+];
+/// [`VOLATILE_ENV`]'s suffixes: tokens and passwords (they rotate; what a build does with one - an install's
+/// access - doesn't change its output), and ids.
+const VOLATILE_ENV_SUFFIXES: &[&str] = &["_TOKEN", "_PASSWORD", "_UUID"];
+/// [`VOLATILE_ENV`]'s infixes: a session's (`*SESSION*`), secrets (`*_SECRET*`, `*ACCESS_KEY*`, `*_JWT*`).
+const VOLATILE_ENV_INFIXES: &[&str] = &["SESSION", "_SECRET", "ACCESS_KEY", "_JWT"];
 
-/// The environment as an input of every key: every variable but the volatile ones ([`VOLATILE_ENV`]), names and
-/// values, sorted (`ws_root`'s path in them as a placeholder: a moved workspace's results still hit).
+/// Whether `name` is left out of every key ([`VOLATILE_ENV`]).
+fn volatile_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    VOLATILE_ENV.contains(&name)
+        || VOLATILE_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
+        || VOLATILE_ENV_SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || VOLATILE_ENV_INFIXES.iter().any(|i| upper.contains(i))
+}
+
+/// The environment as an input of every key: every variable but the volatile ones ([`volatile_env`]), names and
+/// values, sorted (`ws_root`'s path in them as a placeholder: a moved workspace's results still hit; fnm's per-shell
+/// dir in PATH as one too: each shell has its own, the Node it links to is in every key).
 pub(crate) fn env_digest(ws_root: &Path) -> String {
+    let multishell = std::env::var("FNM_MULTISHELL_PATH").ok().filter(|p| !p.is_empty());
     let mut vars: Vec<(String, String)> = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().to_string(), v.to_string_lossy().to_string()))
-        .filter(|(k, _)| !VOLATILE_ENV.contains(&k.as_str()) && !VOLATILE_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
+        .filter(|(k, _)| !volatile_env(k))
+        .map(|(k, v)| match &multishell {
+            Some(m) if k == "PATH" => (k, v.replace(m.as_str(), "<fnm-multishell>")),
+            _ => (k, v),
+        })
         .collect();
     vars.sort();
-    let text = without_workspace_path(&vars.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"), ws_root);
+    let lines: Vec<String> = vars.iter().map(|(k, v)| without_workspace_path(&format!("{k}={v}"), ws_root)).collect();
+    let digest = crate::hash::sha1_hex(lines.join("\n").as_bytes());
+    // (each environment's names and its values' digests - never the values - kept a while: a miss's debug log names
+    // the variables it differs from the nearest one in)
+    let values: BTreeMap<String, String> = vars.iter().zip(&lines).map(|((k, _), l)| (k.clone(), crate::hash::sha1_hex(l.as_bytes()))).collect();
+    let snapshots = environments_dir();
+    let nearest = if std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some() { nearest_env(&snapshots, &digest, &values) } else { None };
+    keep_env_snapshot(&snapshots, &digest, &values);
     if std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some() {
-        crate::progress::log(&format!("task cache: environment {}: {}", crate::hash::sha1_hex(text.as_bytes()), vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")));
+        crate::progress::log(&format!("task cache: environment {digest}: {}", vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")));
+        if let Some((other, differ)) = nearest {
+            crate::progress::log(&format!("task cache: environment {digest} differs from the nearest one seen before ({other}) in: {}", differ.join(" ")));
+        }
     }
-    crate::hash::sha1_hex(text.as_bytes())
+    digest
+}
+
+/// Where [`env_digest`] keeps the environments it saw (a dot dir: never taken for a task's entries, nor counted in
+/// the size cap's).
+pub fn environments_dir() -> PathBuf {
+    tasks_root().join(".environments")
+}
+
+/// How many environments [`env_digest`] keeps the names of.
+const ENV_SNAPSHOTS: usize = 16;
+
+/// The environment seen before that differs from `values` in the fewest variables, and those variables' names
+/// (none when it's the same).
+fn nearest_env(dir: &Path, digest: &str, values: &BTreeMap<String, String>) -> Option<(String, Vec<String>)> {
+    let mut best: Option<(String, Vec<String>)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(other) = name.strip_suffix(".json") else { continue };
+        if other == digest {
+            return None;
+        }
+        let Some(seen) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok()) else { continue };
+        let differ: Vec<String> = values.keys().chain(seen.keys()).collect::<BTreeSet<_>>().into_iter().filter(|k| values.get(*k) != seen.get(*k)).cloned().collect();
+        if best.as_ref().is_none_or(|(_, d)| differ.len() < d.len()) {
+            best = Some((other.to_string(), differ));
+        }
+    }
+    best
+}
+
+/// Keeps `values` as environment `digest`'s, and the [`ENV_SNAPSHOTS`] most recent environments.
+fn keep_env_snapshot(dir: &Path, digest: &str, values: &BTreeMap<String, String>) {
+    let file = dir.join(format!("{digest}.json"));
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    // (touched when it's there: the most recent ones stay)
+    let _ = std::fs::write(&file, serde_json::to_vec(values).unwrap_or_default());
+    let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map(|d| d.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect())
+        .unwrap_or_default();
+    if all.len() > ENV_SNAPSHOTS {
+        all.sort();
+        for (_, p) in &all[..all.len() - ENV_SNAPSHOTS] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 /// A task's own files (other tasks' artifacts aren't an input of the task: a test run's junit report, a schema).
 const ARTIFACTS_DIR: &str = "artifacts";
@@ -112,12 +221,25 @@ pub fn enabled_for(ws: &Workspace) -> bool {
 /// or workspace.jsonc's `"teambit.workspace/workspace": { "compileCache": true }` when the variable isn't set
 /// (`BITX_COMPILE_CACHE=0` turns it off for a run).
 pub fn compile_enabled(ws: &Workspace) -> bool {
+    opted_in(ws, "BITX_COMPILE_CACHE", "compileCache")
+}
+
+/// Whether a build reuses test results (opt-in, as [`compile_enabled`]): `BITX_TEST_CACHE=1|on|true`, or
+/// workspace.jsonc's `"teambit.workspace/workspace": { "testCache": true }` when the variable isn't set
+/// (`BITX_TEST_CACHE=0` turns it off for a run).
+pub fn test_enabled(ws: &Workspace) -> bool {
+    opted_in(ws, "BITX_TEST_CACHE", "testCache")
+}
+
+/// An opt-in part of the cache: with the cache on ([`enabled_for`]), `var` when it's set, else workspace.jsonc's
+/// `key` under `teambit.workspace/workspace`.
+fn opted_in(ws: &Workspace, var: &str, key: &str) -> bool {
     if !enabled_for(ws) {
         return false;
     }
-    match std::env::var("BITX_COMPILE_CACHE") {
+    match std::env::var(var) {
         Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
-        Err(_) => ws.config().ok().flatten().is_some_and(|c| c["teambit.workspace/workspace"]["compileCache"] == true),
+        Err(_) => ws.config().ok().flatten().is_some_and(|c| c["teambit.workspace/workspace"][key] == true),
     }
 }
 
@@ -1267,6 +1389,20 @@ mod tests {
 
     fn test_store(tmp: &Path, max_bytes: Option<u64>) -> Store {
         Store { root: tmp.join("store/build"), gc_root: tmp.join("store"), max_bytes, stored: std::cell::Cell::new(false) }
+    }
+
+    #[test]
+    fn per_run_and_per_session_variables_are_left_out_of_the_key_and_what_selects_a_tool_isnt() {
+        for v in [
+            "CLAUDE_CODE_SESSION_ID", "STARSHIP_SESSION_KEY", "SECURITYSESSIONID", "HOSTNAME", "TMPDIR", "FNM_MULTISHELL_PATH", "__MISE_DIFF", "DIRENV_DIFF",
+            "GITHUB_TOKEN", "NPM_TOKEN", "CI_JOB_JWT_V2", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "CI_REPOSITORY_URL", "GITHUB_REF_NAME",
+            "CI_COMMIT_REF_NAME", "BITBUCKET_PIPELINE_UUID", "BUILD_SOURCEBRANCH", "CI_MERGE_REQUEST_IID", "ZELLIJ_SESSION_NAME", "WEZTERM_PANE",
+        ] {
+            assert!(volatile_env(v), "{v} is keyed");
+        }
+        for v in ["PATH", "NODE_OPTIONS", "NODE_ENV", "TZ", "LANG", "BROWSERSLIST_ENV", "BABEL_ENV", "NVM_BIN", "FNM_DIR", "CI", "GITHUB_EVENT_NAME", "CI_COMMIT_TAG"] {
+            assert!(!volatile_env(v), "{v} isn't keyed");
+        }
     }
 
     /// Sets an entry's last hit (the tests' clock: a hit in the same millisecond as another isn't ordered).

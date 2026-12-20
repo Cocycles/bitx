@@ -1618,6 +1618,8 @@ function babelEnvironment(babelOptions, capsulesRoot) {
 
 // the build's capsules root (its real path), set by `run`: what's under it is the build's own, keyed by the graph
 let capsulesRootReal;
+// whether the build reuses test results (opt-in), set by `run`
+let testCacheOn = false;
 // the most files a dir a config names may have for bitx to hash it: a bigger one isn't cached
 const MAX_NAMED_DIR_FILES = 2000;
 
@@ -1630,40 +1632,44 @@ const MAX_NAMED_DIR_FILES = 2000;
  * files', `missing`), or `{ uncacheable }`: a glob or a relative `include` bitx can't enumerate outside the capsule,
  * an `extends` that leaves the capsule by a relative path, a dir too big, a tsconfig it can't read.
  */
-function configFileInputs(config, kind, ts) {
+/**
+ * A path a config names as a key input: undefined when its content is keyed already (`skip(real)`: an install's
+ * copy, the capsules root, an env's dir), else its file's content, its dir's files (throws past
+ * `MAX_NAMED_DIR_FILES`), or `missing`.
+ */
+function namedPathDigest(p, skip) {
+  const sha = (b) => require('crypto').createHash('sha1').update(b).digest('hex');
+  let real;
+  try {
+    real = fs.realpathSync(p);
+  } catch {
+    return 'missing';
+  }
+  if (skip(real)) return undefined;
+  if (fs.statSync(real).isFile()) return sha(fs.readFileSync(real));
+  const list = [];
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (list.length > MAX_NAMED_DIR_FILES) return;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, r);
+      else if (e.isFile()) list.push(`${r}:${sha(fs.readFileSync(full))}`);
+      else if (e.isSymbolicLink()) list.push(`${r}->${fs.readlinkSync(full)}`);
+    }
+  };
+  walk(real, '');
+  if (list.length > MAX_NAMED_DIR_FILES) throw new Error(`${real} has more than ${MAX_NAMED_DIR_FILES} files`);
+  return sha(list.sort().join('\n'));
+}
+
+function configFileInputs(config, kind, ts, capsuleDir) {
   const files = {};
-  const crypto = require('crypto');
-  const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
   const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal));
   const glob = (s) => /[*?{}[\]]/.test(s);
-  const digestOf = (p) => {
-    let real;
-    try {
-      real = fs.realpathSync(p);
-    } catch {
-      return 'missing';
-    }
-    if (skip(real)) return undefined;
-    const st = fs.statSync(real);
-    if (st.isFile()) return sha(fs.readFileSync(real));
-    const list = [];
-    const walk = (dir, rel) => {
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (list.length > MAX_NAMED_DIR_FILES) return;
-        const r = rel ? `${rel}/${e.name}` : e.name;
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) walk(full, r);
-        else if (e.isFile()) list.push(`${r}:${sha(fs.readFileSync(full))}`);
-        else if (e.isSymbolicLink()) list.push(`${r}->${fs.readlinkSync(full)}`);
-      }
-    };
-    walk(real, '');
-    if (list.length > MAX_NAMED_DIR_FILES) throw new Error(`${real} has more than ${MAX_NAMED_DIR_FILES} files`);
-    return sha(list.sort().join('\n'));
-  };
   const add = (p) => {
     if (p in files) return;
-    const d = digestOf(p);
+    const d = namedPathDigest(p, skip);
     if (d !== undefined) files[p] = d;
   };
   const readTsconfig = (file) => {
@@ -1698,11 +1704,13 @@ function configFileInputs(config, kind, ts) {
       if (path.isAbsolute(e)) file = e;
       else if (/^\.\.?([\\/]|$)/.test(e)) file = from ? path.resolve(from, e) : undefined;
       else {
+        // (a package: from the tsconfig's own dir, as TypeScript resolves it - the top one's is the capsule's)
+        const at = from || capsuleDir || process.cwd();
         try {
-          file = require.resolve(e.endsWith('.json') ? e : `${e}${e.includes('/') ? '' : '/tsconfig.json'}`, { paths: [from || process.cwd()] });
+          file = require.resolve(e.endsWith('.json') ? e : `${e}${e.includes('/') ? '' : '/tsconfig.json'}`, { paths: [at] });
         } catch {
           try {
-            file = require.resolve(e, { paths: [from || process.cwd()] });
+            file = require.resolve(e, { paths: [at] });
           } catch {}
         }
         if (!file) throw new Error(`its tsconfig extends ${e}, which bitx can't resolve`);
@@ -1748,6 +1756,95 @@ function configFileInputs(config, kind, ts) {
 }
 
 /**
+ * The content of the files and dirs a tester's or linter's config names (`tool`: its instance) outside what its key
+ * has already (the installs, the capsules root, the env's dir `envDir`): its config file (`jestConfig`,
+ * `configPath`, a `config`/`mochaConfig`/`vitestConfig` path - required, as the tool does, for its values) or object
+ * (`config`, `options`), every path in it - absolute, `<rootDir>/…` and `./`/`../` from the config file's dir (where
+ * Jest's rootDir is), a module name that resolves to a non-installed file (a `setupFiles` entry, a transform, a
+ * test environment, a `moduleNameMapper` target, ESLint's plugins and `parserOptions.project`). `{ files }`, or
+ * `{ uncacheable }`: a config that's a function (made at run time), a pattern bitx can't enumerate outside the
+ * capsules, a dir too big, a config file bitx can't load. (What a test reads at run time - a fixture by a
+ * cwd-relative path - isn't a config's: not keyed.)
+ */
+function toolConfigInputs(tool, envDir) {
+  const files = {};
+  const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal)) || (envDir && inside(real, envDir));
+  // (a workspace file by its path in the workspace: a moved workspace's results still hit)
+  const ws = process.cwd();
+  const add = (p) => {
+    const at = inside(p, ws) ? `<workspace>/${path.relative(ws, p).split(path.sep).join('/')}` : p;
+    if (at in files) return;
+    const d = namedPathDigest(p, skip);
+    if (d !== undefined) files[at] = d;
+  };
+  const special = /[*?{}[\]$()|^+]/;
+  const seen = new Set();
+  const scan = (value, base, depth) => {
+    if (depth > 12) return;
+    if (typeof value === 'string') {
+      let s = value;
+      if (s.startsWith('<rootDir>')) s = path.join(base, s.slice('<rootDir>'.length));
+      else if (/^\.\.?([\\/]|$)/.test(s)) s = path.resolve(base, s);
+      else if (!path.isAbsolute(s)) {
+        // (a module name: what it resolves to, when that's a file outside what's keyed)
+        if (!/^(@[\w.-]+\/)?[\w.-]+(\/[\w.-]+)*$/.test(s) || s.length > 200) return;
+        let file;
+        try {
+          file = require.resolve(s, { paths: [base] });
+        } catch {
+          return;
+        }
+        if (path.isAbsolute(file)) add(file);
+        return;
+      }
+      if (special.test(s)) {
+        // (a pattern: fine inside what's keyed - its fixed head - else not followed)
+        const head = s.split(/[\\/]/).reduce((acc, seg) => (acc.done || special.test(seg) ? { done: true, parts: acc.parts } : { done: false, parts: [...acc.parts, seg] }), { done: false, parts: [] }).parts.join(path.sep);
+        let real = head;
+        try {
+          real = fs.realpathSync(head);
+        } catch {}
+        if (head && skip(real)) return;
+        throw new Error(`its config names ${value}, a pattern bitx can't follow outside the capsules`);
+      }
+      add(s);
+      return;
+    }
+    if (typeof value === 'function') return;
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) value.forEach((v) => scan(v, base, depth + 1));
+    else {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return;
+      for (const [k, v] of Object.entries(value)) {
+        scan(k, base, depth + 1);
+        scan(v, base, depth + 1);
+      }
+    }
+  };
+  try {
+    for (const k of ['jestConfig', 'configPath', 'config', 'mochaConfig', 'vitestConfig', 'options']) {
+      const v = tool && tool[k];
+      if (typeof v === 'string' && path.isAbsolute(v)) {
+        add(v);
+        if (/\.(c?js|json)$/.test(v) && fs.existsSync(v)) {
+          const loaded = require(v);
+          const cfg = loaded && loaded.__esModule && loaded.default ? loaded.default : loaded;
+          if (typeof cfg === 'function') throw new Error(`its config ${v} is a function, made at run time`);
+          scan(cfg, path.dirname(v), 0);
+        } else if (/\.(mjs|ts|cts|mts)$/.test(v)) {
+          throw new Error(`its config ${v} isn't one bitx can load`);
+        }
+      } else if (v && typeof v === 'object') scan(v, process.cwd(), 0);
+    }
+  } catch (e) {
+    return { uncacheable: (e && e.message) || String(e) };
+  }
+  return { files };
+}
+
+/**
  * A compile task's compiler as the task cache sees it: undefined when it isn't one whose output it reuses
  * (`REUSABLE_COMPILERS`, or a MultiCompiler of them), else whether it compiles its components in one program,
  * whether its output can't depend on the component's version (`versionFree`: a TypeScript compile without
@@ -1755,13 +1852,13 @@ function configFileInputs(config, kind, ts) {
  * version), its identity for the key (its class, version, id, dist dir, artifact and config, its compilers'), and
  * why its output can depend on code the key doesn't have (`uncacheable`: `babelUncacheable`), if it can.
  */
-function compilerKind(compiler) {
+function compilerKind(compiler, capsuleDir) {
   if (!compiler || typeof compiler !== 'object') return undefined;
   const kind = compiler.constructor && compiler.constructor.name;
   if (!REUSABLE_COMPILERS[kind] || !fromKnownPackage(compiler.constructor, REUSABLE_COMPILERS[kind])) return undefined;
   let children = [];
   if (kind === 'MultiCompiler') {
-    children = (Array.isArray(compiler.compilers) ? compiler.compilers : []).map(compilerKind);
+    children = (Array.isArray(compiler.compilers) ? compiler.compilers : []).map((c) => compilerKind(c, capsuleDir));
     if (!children.length || children.some((c) => !c)) return undefined;
   }
   let config = null;
@@ -1787,7 +1884,7 @@ function compilerKind(compiler) {
   // (the files its config names outside the capsules: their content, `configFileInputs`)
   const named =
     kind === 'TypescriptCompiler'
-      ? configFileInputs(compiler.tsconfig || (config && typeof config === 'object' ? config : {}), 'tsconfig', compiler.tsModule)
+      ? configFileInputs(compiler.tsconfig || (config && typeof config === 'object' ? config : {}), 'tsconfig', compiler.tsModule, capsuleDir)
       : kind === 'BabelCompiler'
         ? configFileInputs(compiler.transformOptions || {}, 'babel')
         : { files: {} };
@@ -2010,7 +2107,9 @@ async function cacheNote(text) {
  * its components' results reused all together.
  */
 async function lookupCompiles(cache, context, entries, components, together, codeLoaded = () => undefined) {
-  const kinds = entries.map((e) => compilerKind(e.task.compilerInstance));
+  // (a capsule of the env's, where a tsconfig's package `extends` resolves from)
+  const capsuleDir = context.capsuleNetwork && context.capsuleNetwork.seedersCapsules && context.capsuleNetwork.seedersCapsules[0] && context.capsuleNetwork.seedersCapsules[0].path;
+  const kinds = entries.map((e) => compilerKind(e.task.compilerInstance, capsuleDir));
   if (!components.length) return undefined;
   const envId = String((context.envRuntime && context.envRuntime.id) || context.id || '');
   if (kinds.some((k) => !k)) {
@@ -2163,9 +2262,11 @@ function oneResult(parts, order) {
 
 async function run(job) {
   process.chdir(job.workspaceDir);
+  // (test reuse is opt-in: `job.testCache`)
+  testCacheOn = !!job.testCache;
   // (compile reuse: every module loaded from here on recorded, before Bit loads the envs)
-  if (job.taskCache && job.compileCache) {
-    recordLoads();
+  if (job.taskCache && job.compileCache) recordLoads();
+  if (job.taskCache) {
     try {
       capsulesRootReal = fs.realpathSync(job.capsulesRootDir);
     } catch {}
@@ -2596,7 +2697,7 @@ function withTaskCache(task, cache) {
   cachedTasks.add(task);
   if (task.aspectId === 'teambit.preview/preview' && task.name === 'GeneratePreview') cachePreview(task, cache);
   else if (task.aspectId === 'teambit.defender/linter') cacheLinter(task, cache);
-  else if (task.aspectId === TESTER) cacheTester(task, cache);
+  else if (task.aspectId === TESTER && testCacheOn) cacheTester(task, cache);
 }
 
 /**
@@ -2755,7 +2856,13 @@ function cachedLinter(linter, task, buildContext, cache) {
     } catch {}
     // (a lint result doesn't depend on a version: package.json is a config input of the linter, its version isn't
     // config; the paths it reports are in the capsules root, which bitx swaps for this build's)
-    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity }, { versionIndependent: true, pathIndependent: true });
+    // (the files its config names: their content - one bitx can't follow isn't cached)
+    const named = toolConfigInputs(linter, envDirOf(buildContext));
+    if (named.uncacheable) {
+      await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
+      return linter.lint(lc, bc);
+    }
+    const entries = await cacheLookup(task, buildContext, all, cache, false, { linter: linter.id || linter.name || null, config: identity, files: named.files }, { versionIndependent: true, pathIndependent: true });
     if (!entries) return linter.lint(lc, bc);
     const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
     const misses = all.filter((c) => !hit(c));
@@ -2878,7 +2985,13 @@ function cachedTester(tester, task, buildContext, cache) {
       identity = typeof tester.displayConfig === 'function' ? tester.displayConfig() : null;
       if (typeof identity === 'string') identity = JSON.parse(identity);
     } catch {}
-    const entries = await cacheLookup(task, buildContext, tested, cache, true, { tester: tester.id || tester.displayName || null, config: identity }, { versionIndependent: true, pathIndependent: true });
+    // (the files its config names: their content - one bitx can't follow isn't cached)
+    const named = toolConfigInputs(tester, envDirOf(buildContext));
+    if (named.uncacheable) {
+      await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
+      return tester.test(tc);
+    }
+    const entries = await cacheLookup(task, buildContext, tested, cache, true, { tester: tester.id || tester.displayName || null, config: identity, files: named.files }, { versionIndependent: true, pathIndependent: true });
     if (!entries) return tester.test(tc);
     const hit = (c) => !!(entries[bare(c.id)] && entries[bare(c.id)].hit);
     const misses = tested.filter((c) => !hit(c));

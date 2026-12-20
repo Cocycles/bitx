@@ -31,6 +31,12 @@ fn compile_cache_on(h: Helper) -> Helper {
     h
 }
 
+/// `h` with test reuse on (opt-in: workspace.jsonc's `testCache`) - this file's tester cases cover it.
+fn test_cache_on(h: Helper) -> Helper {
+    set_workspace_key(&h, "testCache", json!(true));
+    h
+}
+
 /// Every file under `dir` (relative path → bytes).
 fn files_under(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>) {
@@ -442,7 +448,7 @@ fn build_no_cache_reuses_nothing() {
 /// runs after the compile (`dependencies`), the compile failing on a file outside every key.
 #[test]
 fn a_task_skipped_after_a_failed_compile_is_never_served_from_the_cache() {
-    let h = compile_cache_on(Helper::with_remote(R));
+    let h = test_cache_on(compile_cache_on(Helper::with_remote(R)));
     let compile = r#"/** a compile copying index.js to dist, failing every component while FAIL_COMPILE is in the workspace */
 class FlakyCompile {
   aspectId = 'teambit.compilation/compiler';
@@ -534,9 +540,9 @@ fn jest_spec(h: &Helper, comp: &str, fail: bool) -> String {
     format!("const fs = require('fs');\nconst comp = require('./index');\ndescribe('{comp}', () => {{\n  it('runs', () => {{\n    fs.appendFileSync('{log}', '{comp}\\n');\n    {expect};\n  }});\n}});\n")
 }
 
-/// comp1 -> comp2 on the node env, each with a Jest spec.
+/// comp1 -> comp2 on the node env, each with a Jest spec, test reuse on.
 fn tester_ws() -> Helper {
-    let h = compile_cache_on(Helper::with_remote(R));
+    let h = test_cache_on(compile_cache_on(Helper::with_remote(R)));
     h.populate_in(R, 2);
     for c in ["comp1", "comp2"] {
         h.write(&format!("{c}/{c}.spec.js"), &jest_spec(&h, c, false));
@@ -1342,13 +1348,75 @@ fn the_environment_is_an_input_of_a_tests_key() {
                 ("GITHUB_OUTPUT", &summary),
                 ("GITHUB_ENV", &summary),
                 ("INVOCATION_ID", id),
+                ("GITHUB_REF", &format!("refs/heads/branch-{id}")),
+                ("GITHUB_REF_NAME", &format!("branch-{id}")),
+                ("GITHUB_HEAD_REF", &format!("branch-{id}")),
+                ("GITHUB_BASE_REF", &format!("base-{id}")),
+                ("GITHUB_WORKFLOW_REF", &format!("org/repo/.github/workflows/ci.yml@refs/heads/branch-{id}")),
+                ("GITHUB_TOKEN", &format!("ghs_{id}")),
+                ("HOSTNAME", &format!("host-{id}")),
+                ("CLAUDE_CODE_SESSION_ID", &format!("session-{id}")),
             ],
         )
     };
     let first = run("101");
     assert!(first.ok, "{}", first.out);
     let second = run("202");
-    assert!(second.ok && reused(&second.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "another CI run of the same commit missed: {}", second.out);
+    assert!(second.ok && reused(&second.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "another CI run (another branch) of the same commit missed: {}", second.out);
+}
+
+/// Two GitLab CI jobs of the same commit on two branches (each its own job and pipeline ids, job token, runner and
+/// builds dir, merge request): the second hits.
+#[test]
+fn another_gitlab_job_of_the_same_commit_hits() {
+    let h = tester_ws();
+    let all = ("BITX_BUILD_OUTPUT", "all");
+    let run = |id: &str| {
+        let token = format!("glcbt-{id}");
+        h.run_with(
+            "build -u --dir build",
+            &[
+                all,
+                ("GITLAB_CI", "true"),
+                ("CI_JOB_ID", id),
+                ("CI_JOB_URL", &format!("https://gitlab.example/org/repo/-/jobs/{id}")),
+                ("CI_JOB_TOKEN", &token),
+                ("CI_JOB_JWT_V2", &format!("jwt-{id}")),
+                ("CI_JOB_STARTED_AT", &format!("2026-12-20T10:{}:00Z", &id[..2])),
+                ("CI_PIPELINE_ID", id),
+                ("CI_PIPELINE_IID", id),
+                ("CI_PIPELINE_CREATED_AT", &format!("2026-12-20T10:{}:00Z", &id[..2])),
+                ("CI_COMMIT_SHA", &format!("{id}abc")),
+                ("CI_COMMIT_SHORT_SHA", id),
+                ("CI_COMMIT_REF_NAME", &format!("branch-{id}")),
+                ("CI_COMMIT_REF_SLUG", &format!("branch-{id}")),
+                ("CI_COMMIT_BRANCH", &format!("branch-{id}")),
+                ("CI_COMMIT_MESSAGE", &format!("change {id}")),
+                ("CI_COMMIT_TIMESTAMP", &format!("2026-12-20T09:{}:00Z", &id[..2])),
+                ("CI_MERGE_REQUEST_IID", id),
+                ("CI_RUNNER_ID", id),
+                ("CI_RUNNER_SHORT_TOKEN", &format!("rt{id}")),
+                ("CI_CONCURRENT_ID", &id[..1]),
+                ("CI_BUILDS_DIR", &format!("/builds/rt{id}/{}", &id[..1])),
+                ("CI_REPOSITORY_URL", &format!("https://gitlab-ci-token:{token}@gitlab.example/org/repo.git")),
+                ("CI_REGISTRY_PASSWORD", &token),
+                ("GITLAB_USER_LOGIN", &format!("user-{id}")),
+                ("HOSTNAME", &format!("runner-{id}-project-1-concurrent-0")),
+            ],
+        )
+    };
+    let first = run("31");
+    assert!(first.ok, "{}", first.out);
+    let second = run("42");
+    assert!(second.ok && reused(&second.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "another GitLab job of the same commit missed: {}", second.out);
+
+    // a variable that is keyed: a miss, and the debug log names it (never its value)
+    let missed = h.run_with("build -u --dir build", &[all, ("GITLAB_CI", "true"), ("REVIEW_KEYED", "secret-looking-value"), ("BITX_TASK_CACHE_DEBUG", "1")]);
+    assert!(missed.ok && reused(&missed.out, "JestTest").is_none(), "{}", missed.out);
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    let differs = log.lines().filter(|l| l.contains("differs from the nearest one seen before")).last().unwrap_or_else(|| panic!("no environment diff in the log:\n{log}"));
+    assert!(differs.trim_end().ends_with(": REVIEW_KEYED"), "{differs}");
+    assert!(!log.contains("secret-looking-value"), "the log has a variable's value");
 }
 
 /// What another build builds doesn't change a component's key: a build of comp2 alone, then of comp1 and comp2
@@ -1361,6 +1429,76 @@ fn another_set_of_built_components_still_hits() {
     assert!(alone.ok, "{}", alone.out);
     let both = h.run_with("build comp1 comp2 --dir build", &all);
     assert!(both.ok && reused(&both.out, "JestTest").is_some_and(|l| l.contains("1 of 2")), "comp2 missed with comp1 in the build: {}", both.out);
+}
+
+/// A file the tester's config names by its path in the workspace - a Jest `setupFiles` entry outside every
+/// component - is an input of the tests' key by its content: editing it tests again, as an uncached build would.
+/// (A tester shaped as Jest's: its config file in `jestConfig`, the setup files it names run before the specs.)
+#[test]
+fn a_workspace_setup_file_the_testers_config_names_is_an_input_of_a_tests_key() {
+    let h = test_cache_on(Helper::with_remote(R));
+    let tester = r#"/** a Jest-shaped tester: its config's setupFiles run first; a component passes when they set SETUP to 'ok' */
+class SetupTester {
+  id = 'setup-tester';
+  jestConfig = path.join(process.cwd(), 'lint-env', 'jest.config.cjs');
+  async test(context) {
+    const comps = context.patterns.toArray().map(([c]) => c);
+    fs.appendFileSync(path.join(process.cwd(), 'test-runs.log'), comps.map((c) => c.id.toStringWithoutVersion()).sort().join(',') + '\n');
+    const config = require(this.jestConfig);
+    for (const f of config.setupFiles) {
+      delete require.cache[require.resolve(f)];
+      require(f);
+    }
+    const ok = globalThis.SETUP === 'ok';
+    return { components: comps.map((c) => ({ componentId: c.id, results: { testFiles: [{ file: 'index.spec.js', tests: [{ ancestor: [], name: 'runs', status: ok ? 'passed' : 'failed' }], pass: ok ? 1 : 0, failed: ok ? 0 : 1, pending: 0 }], success: ok }, errors: [] })) };
+  }
+}
+
+/** @teambit/tester's TesterTask: the env's tester on the components' spec files */
+class StandInTest {
+  aspectId = 'teambit.defender/tester';
+  name = 'StandInTest';
+  description = 'tests with the stand-in tester';
+  async execute(context) {
+    const capsules = [...context.capsuleNetwork.originalSeedersCapsules];
+    const patterns = new ComponentsDirMap(new Map(capsules.map((c) => [c.component.id.toString(), [c.component, { componentDir: c.path, paths: [{ path: path.join(c.path, 'index.js'), relative: 'index.js' }] }]])));
+    const results = await context.env.getTester().test(Object.assign(context, { patterns, components: capsules.map((c) => c.component) }));
+    return { componentsResults: results.components.map((r) => ({ component: capsules.find((c) => c.component.id.toString() === r.componentId.toString()).component, errors: r.results.success ? [] : ['a test failed'], metadata: { tests: r.results } })) };
+  }
+}
+
+export class LintEnv {
+  tester() {
+    return () => new SetupTester();
+  }"#;
+    let env = LINT_ENV.replace("export class LintEnv {", tester).replace("[new StandInLint()]", "[new StandInTest()]");
+    h.write("lint-env/lint-env.bit-env.ts", &env);
+    h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';\n");
+    h.write("lint-env/jest.config.cjs","module.exports = { setupFiles: [require('path').join(process.cwd(), 'shared', 'setup.cjs')] };\n");
+    h.write("shared/setup.cjs", "globalThis.SETUP = 'ok';\n");
+    h.bit("add lint-env");
+    h.bit("env set lint-env teambit.envs/env");
+    h.write("comp1/index.js", "module.exports = () => 'comp1';\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/lint-env"));
+    h.bit("install");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let runs = || fs::read_to_string(h.path("test-runs.log")).unwrap_or_default().lines().count();
+    let cold = h.run_with("build -u --dir build", &all);
+    assert!(cold.ok && runs() == 1, "{}", cold.out);
+    let warm = h.run_with("build -u --dir build", &all);
+    assert!(warm.ok && reused(&warm.out, "StandInTest").is_some_and(|l| l.contains("1 of 1")) && runs() == 1, "the tests ran again: {}", warm.out);
+
+    h.write("shared/setup.cjs", "globalThis.SETUP = 'broken';\n");
+    let edited = h.run_with("build -u --dir build", &all);
+    assert!(!edited.ok && runs() == 2, "a cached build kept the result of the setup file's old content: {}", edited.out);
+    let uncached = h.run_with("build -u --dir build", &[all[0], ("BITX_TASK_CACHE", "0")]);
+    assert!(!uncached.ok, "{}", uncached.out);
+    h.write("shared/setup.cjs", "globalThis.SETUP = 'ok';\n");
+    let reverted = h.run_with("build -u --dir build", &all);
+    assert!(reverted.ok && reused(&reverted.out, "StandInTest").is_some_and(|l| l.contains("1 of 1")), "{}", reverted.out);
 }
 
 /// Code the env loads through an installed package (a loader taking a path) - an installed copy itself, the file it
@@ -1405,11 +1543,11 @@ fn a_tsconfig_the_env_extends_is_an_input_by_its_content() {
     assert!(!dts(&h).contains("hidden"), "a cached build kept the declarations of the tsconfig's old content: {}", dts(&h));
 }
 
-/// Compile reuse is opt-in; the cache's other tasks (tests here) are on by default. `BITX_COMPILE_CACHE=1` (or
-/// workspace.jsonc's `compileCache`) turns compile reuse on, and workspace.jsonc's `taskCache: false` turns the
-/// whole cache off for a team.
+/// Compile and test reuse are opt-in (lint and preview reuse are on by default). `BITX_COMPILE_CACHE=1` (or
+/// workspace.jsonc's `compileCache`) turns compile reuse on, `BITX_TEST_CACHE=1` (or `testCache`) test reuse, `=0`
+/// turns either off for a run, and workspace.jsonc's `taskCache: false` turns the whole cache off for a team.
 #[test]
-fn compile_reuse_is_opt_in_and_a_workspace_can_turn_the_cache_off() {
+fn compile_and_test_reuse_are_opt_in_and_a_workspace_can_turn_the_cache_off() {
     let h = Helper::with_remote(R);
     h.populate_in(R, 2);
     for c in ["comp1", "comp2"] {
@@ -1420,8 +1558,21 @@ fn compile_reuse_is_opt_in_and_a_workspace_can_turn_the_cache_off() {
     let cold = h.run_with("build -u --dir build", &[all]);
     assert!(cold.ok, "{}", cold.out);
     let warm = h.run_with("build -u --dir build", &[all]);
-    assert!(warm.ok && reused(&warm.out, "JestTest").is_some(), "tests aren't reused by default: {}", warm.out);
+    assert!(warm.ok && reused(&warm.out, "JestTest").is_none(), "tests were reused by default: {}", warm.out);
     assert!(reused(&warm.out, TS_COMPILE).is_none() && reused(&warm.out, "BabelCompiler").is_none(), "compile output was reused by default: {}", warm.out);
+    assert_eq!(test_runs(&h).len(), 4, "the tests didn't run on every build");
+
+    // tests: the variable, then workspace.jsonc (the variable at 0 turning it off for a run)
+    let opted = h.run_with("build -u --dir build", &[all, ("BITX_TEST_CACHE", "1")]);
+    let again = h.run_with("build -u --dir build", &[all, ("BITX_TEST_CACHE", "1")]);
+    assert!(opted.ok && again.ok && reused(&again.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "BITX_TEST_CACHE=1 didn't reuse test results: {}", again.out);
+    // (workspace.jsonc is an input of every key: the first build after the edit misses)
+    set_workspace_key(&h, "testCache", json!(true));
+    let edited = h.run_with("build -u --dir build", &[all]);
+    let config = h.run_with("build -u --dir build", &[all]);
+    assert!(edited.ok && config.ok && reused(&config.out, "JestTest").is_some_and(|l| l.contains("2 of 2")), "workspace.jsonc's testCache didn't reuse test results: {}", config.out);
+    let off_for_run = h.run_with("build -u --dir build", &[all, ("BITX_TEST_CACHE", "0")]);
+    assert!(off_for_run.ok && reused(&off_for_run.out, "JestTest").is_none(), "BITX_TEST_CACHE=0 reused test results: {}", off_for_run.out);
 
     let opted = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
     let again = h.run_with("build -u --dir build", &[all, ("BITX_COMPILE_CACHE", "1")]);
