@@ -16,8 +16,9 @@
 //! - a client certificate: `network.cert`, `proxy.cert` and `network.key`, `proxy.key` (PEM, or a PEM file's path).
 //!
 //! Without a proxy in Bit's config, the environment's (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, either case, and
-//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests. The settings are
-//! read again when Bit's config file changes.
+//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests, so the Node
+//! processes bitx starts get the same https proxy through a preload (node_env.rs). The settings are read again when
+//! Bit's config file changes.
 
 use std::sync::{Arc, OnceLock};
 

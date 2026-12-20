@@ -53,6 +53,14 @@ impl GlobalConfig {
         Self { values }
     }
 
+    /// The config as it is on disk, nothing imported or moved (for `main`'s first moments, before any thread starts):
+    /// bitx's file, else - not imported yet - the legacy CLI's, which the import would bring over.
+    pub fn load_without_import() -> Self {
+        let read = |dir: PathBuf| std::fs::read(dir.join("config").join("config.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let values = read(Self::dir()).or_else(|| read(Self::legacy_dir())).unwrap_or(Value::Null);
+        Self { values }
+    }
+
     /// `BIT_CONFIG_<KEY>` (dots → underscores, upper-cased) overrides the file, like the legacy CLI. `user.token`
     /// is the token from the environment first (`env_token`: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN).
     pub fn get(&self, key: &str) -> Option<String> {

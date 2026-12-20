@@ -56,6 +56,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
+  `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
+  own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version
+  number`. Every Node process bitx starts now sends its `https` requests through bitx's proxy - Bit's config, else
+  `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the credentials in the proxy URL sent as
+  Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and loopback direct, and the TLS settings of
+  the request's own agent kept. A request Bit's own proxy agent sends (legacy's config naming a proxy) is left to it;
+  `BITX_NODE_PROXY=off` turns this off. A request the proxy refuses (a 407: the credentials) names the proxy, its
+  password hidden, and a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's
+  stack.
+- `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
+  that use it - instead of refusing with "there is no data about it in the scope".
 - `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
   Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
   older version's files, so the tag released them as a new version, dropping what the head had changed. A component
