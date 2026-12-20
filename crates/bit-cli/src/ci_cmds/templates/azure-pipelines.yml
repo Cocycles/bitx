@@ -70,6 +70,17 @@ jobs:
     restoreKeys: |
       bitx-runtime | "$(Agent.OS)"
     path: $(Pipeline.Workspace)/.bitx-runtime
+# the build's task cache (preview bundles, lint and test results per component): a component whose inputs didn't change
+# isn't bundled, linted or tested again. A cache is never overwritten, so each run saves its own and the newest one is
+# restored. Azure scopes caches per branch: a pull request's build restores its own, its target branch's and
+# {{default-branch}}'s; {{default-branch}} can't read a pull request's (BITX_TASK_CACHE_MAX_MB caps each saved cache, default 1024)
+- task: Cache@2
+  displayName: Cache the build results
+  inputs:
+    key: 'bitx-tasks | "$(Agent.OS)" | "$(Build.BuildId).$(System.JobAttempt)"'
+    restoreKeys: |
+      bitx-tasks | "$(Agent.OS)"
+    path: $(Pipeline.Workspace)/.bitx-tasks
 - script: |
     mkdir -p "$BITX_STORE" "$BITX_RUNTIME" ~/.bitx && ln -sfn "$BITX_STORE" ~/.bitx/store && ln -sfn "$BITX_RUNTIME" ~/.bitx/runtime
     # Azure checks out a detached commit: a pushed branch by name, for the merge's .bitmap commit
@@ -82,5 +93,6 @@ jobs:
     WORKSPACE_DIR: {{working-directory}}
     BITX_STORE: $(Pipeline.Workspace)/.bitx-store
     BITX_RUNTIME: $(Pipeline.Workspace)/.bitx-runtime
+    BITX_TASK_CACHE_DIR: $(Pipeline.Workspace)/.bitx-tasks
     {{token-env}}: $({{token-secret}})
     SYSTEM_ACCESSTOKEN: $(System.AccessToken)

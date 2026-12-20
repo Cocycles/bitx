@@ -192,6 +192,29 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 `bitx install --frozen` fails instead of changing `bit.lock`. Jobs that only snap and export can set
 `BITX_RUNTIME=lazy`.
 
+**The build cache.** A job that builds (`ci verify`, `ci merge --build`, `bitx ci run`) reuses preview bundles, lint
+and test results of the components whose inputs didn't change, from the task cache (see "Build caches" below). To keep
+it between runs, point `BITX_TASK_CACHE_DIR` at a stable path and cache that path. Its results don't depend on the
+workspace's path. GitHub and Azure never save over a cache, so give each run its own key and restore the newest by
+prefix (a fixed key would keep the first run's results). `BITX_TASK_CACHE_MAX_MB` (default 1024) caps what's saved.
+
+```yaml
+- uses: actions/cache@v6
+  with:
+    path: ${{ runner.temp }}/bitx-tasks
+    key: bitx-tasks-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+    restore-keys: bitx-tasks-${{ runner.os }}-
+- run: bitx ci run
+  env:
+    BITX_TASK_CACHE_DIR: ${{ runner.temp }}/bitx-tasks
+```
+
+GitHub scopes caches per branch: a pull request restores its own and its base branch's, and the default branch can't
+read a pull request's. `bitx ci init` writes this for GitHub, and the equivalent for GitLab (a cache per branch,
+falling back to the default branch's, in `.bitx-tasks/` in the project) and Azure Pipelines (`Cache@2`, a key per
+build). It skips Bitbucket: Bitbucket saves a cache only when its key has none and keeps it unchanged for a week, so
+every run would restore the first run's results.
+
 **Bit's runtime ahead of time.** Bit's runtime (~1 GB in `~/.bitx/runtime`) otherwise downloads on first use: during
 `bitx install` when the workspace's envs need it, else on the first command that runs Bit's code. `bitx store
 install-runtime` downloads it now, outside any workspace, with the default preview and the core templates. It reads
@@ -287,7 +310,7 @@ has no config of its own):
 | `BITX_STORE_PRUNE=0` | Turns off daily pruning |
 | `BITX_STORE_MAX_AGE_DAYS` | Pruning age (default 30) |
 | `BITX_TASK_CACHE=0` | Turns off the build and lint cache (same as `--no-cache`) |
-| `BITX_TASK_CACHE_DIR` | Where the build and lint cache is kept, in place of the per-workspace dir under `~/.bitx/cache/tasks`: a stable path for CI to save and restore |
+| `BITX_TASK_CACHE_DIR` | Where the build and lint cache is kept, in place of the per-workspace dir under `~/.bitx/cache/tasks`: a stable path for CI to save and restore. The `bitx ci init` workflows set it for GitHub, GitLab and Azure (see [CI](#ci), "The build cache") |
 | `BITX_TASK_CACHE_MAX_MB` | The build and lint cache's size cap, in MB, for all workspaces together (default 1024; `0`: no cap). Past it, the least recently used results are removed |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |

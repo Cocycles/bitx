@@ -72,6 +72,18 @@ jobs:
           path: ~/.bitx/runtime
           key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
           restore-keys: bitx-runtime-${{ runner.os }}-
+      - name: Cache the build results
+        # the build's task cache (BITX_TASK_CACHE_DIR below: preview bundles, lint and test results per component): a
+        # component whose inputs didn't change isn't bundled, linted or tested again. A cache is never overwritten, so
+        # each run saves its own and the newest one is restored. GitHub scopes caches per branch: a pull request
+        # restores its own and its base branch's; {{default-branch}} can't read a pull request's (BITX_TASK_CACHE_MAX_MB caps
+        # each saved cache, default 1024; GitHub evicts a repository's least recently used caches past its limit)
+        if: github.event_name != 'delete' && github.event.action != 'closed'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/bitx-tasks
+          key: bitx-tasks-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bitx-tasks-${{ runner.os }}-
       - name: One annotation per error
         # setup-node's TypeScript and ESLint problem matchers would annotate the error lines of bitx's log a second
         # time; bitx annotates them itself, at the workspace's files
@@ -86,3 +98,5 @@ jobs:
           # a bit.cloud access token with write access to the workspace's scopes (the repository secret)
           {{token-env}}: ${{ secrets.{{token-secret}} }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # the build's task cache, at the path the cache step above saves and restores
+          BITX_TASK_CACHE_DIR: ${{ runner.temp }}/bitx-tasks
