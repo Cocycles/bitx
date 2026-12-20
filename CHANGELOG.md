@@ -79,6 +79,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   a proxy set a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's stack.
 - `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
   that use it - instead of refusing with "there is no data about it in the scope".
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
 - A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
   publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
   the version even when the file was gitignored. Every root build file it records (settings, root build script,
