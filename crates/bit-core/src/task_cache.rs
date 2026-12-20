@@ -451,8 +451,7 @@ fn resolved_packages(nm: &Path, roots: &[String], trust_real_dirs: bool) -> Vec<
         let parts: Vec<String> = abs.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
         let in_store = parts.iter().any(|p| p == "node_modules");
         let local_node = parts.iter().position(|p| p == ".pnpm").and_then(|i| parts.get(i + 1)).is_some_and(|n| n.starts_with("file+") || n.starts_with("link+") || n.contains("@file+") || n.contains("@link+"));
-        let s = abs.to_string_lossy();
-        if !in_store && roots.iter().any(|r| !r.is_empty() && (s == r.as_str() || s.starts_with(&format!("{r}/")))) {
+        if !in_store && roots.iter().any(|r| under_root(&abs.to_string_lossy(), r)) {
             continue;
         }
         if !in_store || local_node {
@@ -462,6 +461,20 @@ fn resolved_packages(nm: &Path, roots: &[String], trust_real_dirs: bool) -> Vec<
         }
     }
     out
+}
+
+/// Whether the path `p` is the dir `root` or under it, whichever separator either has and with Windows' verbatim
+/// prefix (`\\?\`, which `canonicalize` and a junction's target have) or without - on Windows a sibling capsule's
+/// link (a junction to `\\?\C:\…\capsules\comp2`) is under the capsules root `C:\…\capsules` too.
+fn under_root(p: &str, root: &str) -> bool {
+    let plain = |s: &str| {
+        let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(s).to_string());
+        let s = s.replace('\\', "/");
+        let s = s.trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    };
+    let (p, root) = (plain(p), plain(root));
+    !root.is_empty() && (p == root || p.starts_with(&format!("{root}/")))
 }
 
 /// A `node_modules`' top-level entries and a scope's (`@x/y`), sorted: a link as `link:<its target>`, a real dir as
@@ -1266,20 +1279,16 @@ impl BuildCache {
     }
 }
 
-/// A capsule's capsules root (its parent): as this build names it, and every form a result can have it in (its path
-/// as given and resolved, longest first).
+/// A capsule's capsules root (its parent): as this build names it, and every form a result, a key's extra or a link
+/// target can have it in (its path as given and resolved, in each of [`path_forms`]' forms, longest first).
 fn capsules_root_of(capsule: &Path) -> (String, Vec<String>) {
     let root = capsule.parent().unwrap_or(capsule);
     let given = root.to_string_lossy().to_string();
     let mut forms = vec![given.clone()];
     if let Ok(real) = std::fs::canonicalize(root) {
-        let real = real.to_string_lossy().to_string();
-        if real != given {
-            forms.push(real);
-        }
+        forms.push(real.to_string_lossy().to_string());
     }
-    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-    (given, forms)
+    (given, path_forms(forms))
 }
 
 /// A config file a linter (or the TypeScript program a type-aware one builds) looks up from a component's dir to the
@@ -1992,6 +2001,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp2);
     }
 
+    /// A sibling capsule's link is under the capsules root in Windows' forms too: a junction's verbatim target, `\`
+    /// separators, a relative symlink resolved without the prefix - left out of every component's key, as on Linux
+    /// (it was hashed by its files there, so any edit, build output or version bump in one capsule missed them all).
+    #[test]
+    fn a_sibling_capsule_is_under_the_capsules_root_in_windows_forms() {
+        let root = r"C:\Users\r\AppData\Local\bitx\capsules\abc";
+        for p in [r"\\?\C:\Users\r\AppData\Local\bitx\capsules\abc\comp2", r"C:\Users\r\AppData\Local\bitx\capsules\abc\comp2", "C:/Users/r/AppData/Local/bitx/capsules/abc/comp2", root] {
+            assert!(under_root(p, root), "{p}");
+            assert!(under_root(p, &format!(r"\\?\{root}")), "{p}");
+        }
+        assert!(!under_root(r"C:\Users\r\AppData\Local\bitx\capsules\abcd\comp2", root));
+        assert!(!under_root(r"C:\Users\r\ws\comp2", root));
+        assert!(under_root("/tmp/caps/x/comp2", "/tmp/caps/x") && !under_root("/tmp/caps/xy/comp2", "/tmp/caps/x"));
+    }
+
     /// A workspace moved on Windows: its root in a JSON file (an install's `.bitx-install.json`, the resolved path
     /// with its verbatim prefix, escaped), in Node's form (no prefix) and with `/` is the placeholder at either path,
     /// so the workspace's inputs - and the keys of a path-independent task - are the same.
@@ -2010,5 +2034,30 @@ mod tests {
         assert_eq!(here, at(r"D:\b\moved"));
         let unix = without_workspace_path(&json!({ "root": "/tmp/ws/x" }).to_string(), Path::new("/tmp/ws"));
         assert_eq!(unix, json!({ "root": format!("{WORKSPACE_ROOT}/x") }).to_string());
+    }
+
+    /// The capsules root on Windows - as given, resolved (`\\?\`), with `/` separators or JSON-escaped in a string - is
+    /// a placeholder in a result, a key's extra and the link targets, the same as on Linux: a result or a key made in
+    /// one capsules root is the same in another, and a hit's result names this build's.
+    #[test]
+    fn the_capsules_root_is_relocated_in_its_windows_and_json_forms() {
+        let at = |root: &str| {
+            let forms = path_forms(vec![root.to_string(), format!(r"\\?\{root}")]);
+            let embedded = json!({ "outDir": format!(r"{root}\comp1\dist") }).to_string();
+            let v = json!({
+                "given": format!(r"{root}\comp1\dist\index.js"),
+                "real": format!(r"\\?\{root}\comp1\src"),
+                "slashed": format!("{}/comp1/x.ts", root.replace('\\', "/")),
+                "embedded": embedded,
+            });
+            let relocated = relocate(&v, &forms, CAPSULES_ROOT);
+            let links = format!(r"comp2 \\?\{root}\comp2") + &format!("\ncomp3 {}/comp3", root.replace('\\', "/"));
+            (relocated, forms.iter().fold(links, |t, f| t.replace(f.as_str(), CAPSULES_ROOT)))
+        };
+        let (here, links) = at(r"C:\Users\r\AppData\Local\bitx\capsules\abc");
+        assert!(!here.to_string().contains("AppData") && !links.contains("AppData"), "{here} {links}");
+        assert_eq!((here.clone(), links), at(r"D:\caps\other"));
+        let back = relocate(&here, &[CAPSULES_ROOT.to_string()], r"E:\caps\x");
+        assert_eq!(back["given"], json!(r"E:\caps\x\comp1\dist\index.js"));
     }
 }
