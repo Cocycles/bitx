@@ -15,25 +15,37 @@ use std::path::{Path, PathBuf};
 const R: &str = "remote-scope";
 
 /// `@types/ci-react` 18.0.0 and 19.0.0 (each copy's `Element` branded by its own `unique symbol`: two copies don't
-/// type-check together), and `@ci/ui`, a UI library whose `ui()` returns `ci-react`'s `Element`, peering on it.
+/// type-check together; 18's `Only18` an API 19 doesn't have); `@ci/ui` 1.0.0 and 2.0.0, a UI library whose `ui()`
+/// returns `ci-react`'s `Element`, peering on it; and `@ci/tool`, whose code uses `@ci/ui` but whose declarations
+/// don't.
 fn registry(h: &Helper) {
     let reg = h.npm_registry(&["@types", "@ci"]);
     reg.publish_default_env_types(h);
     for v in ["18.0.0", "19.0.0"] {
         let major = v.split('.').next().unwrap();
+        let only = if major == "18" { "export interface Only18 {\n  readonly only: 18;\n}\n" } else { "" };
         reg.publish(
             h,
             &Package::new("@types/ci-react", v)
                 .manifest(json!({ "types": "index.d.ts" }))
-                .file("index.d.ts", &format!("declare const brand: unique symbol;\nexport interface Element {{\n  readonly [brand]: {major};\n}}\nexport declare function element(): Element;\n")),
+                .file("index.d.ts", &format!("declare const brand: unique symbol;\nexport interface Element {{\n  readonly [brand]: {major};\n}}\nexport declare function element(): Element;\n{only}")),
+        );
+    }
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(
+            h,
+            &Package::new("@ci/ui", v)
+                .manifest(json!({ "types": "index.d.ts", "peerDependencies": { "@types/ci-react": "*" } }))
+                .file("index.d.ts", "import type { Element } from 'ci-react';\nexport declare function ui(): Element;\n")
+                .file("index.js", "exports.ui = () => ({});\n"),
         );
     }
     reg.publish(
         h,
-        &Package::new("@ci/ui", "1.0.0")
-            .manifest(json!({ "types": "index.d.ts", "peerDependencies": { "@types/ci-react": "*" } }))
-            .file("index.d.ts", "import type { Element } from 'ci-react';\nexport declare function ui(): Element;\n")
-            .file("index.js", "exports.ui = () => ({});\n"),
+        &Package::new("@ci/tool", "1.0.0")
+            .manifest(json!({ "types": "index.d.ts", "dependencies": { "@ci/ui": "1.0.0" } }))
+            .file("index.d.ts", "export declare function tool(): number;\n")
+            .file("index.js", "const { ui } = require('@ci/ui');\nexports.tool = () => (ui(), 1);\n"),
     );
     h.keep(reg);
 }
@@ -82,12 +94,12 @@ export class NodeEnv {
 
 /// The components' env gives them `@types/ci-react` 18.0.0 (as a React env's policy gives `@types/react`) and Bit
 /// can't load it (they build with teambit.harmony/node); the workspace's install keeps its root's 19.0.0, `@ci/ui`
-/// bound to it. The build's components' versions dedupe to 18.0.0, which the build root fetched for its top - beside
+/// bound to it. The build's components' versions dedupe to 18.0.0, which the build root fetches for its top - beside
 /// the root's `@ci/ui`, bound to 19.0.0, which comp1 reaches through comp2: two copies in comp1's compile (TS2741).
-/// With no copy of `@ci/ui` bound to 18.0.0 anywhere, the root keeps the workspace's 19.0.0, what the workspace
-/// compiles with.
+/// With no copy of `@ci/ui` bound to 18.0.0 in the workspace, the build root makes one, as legacy's install binds
+/// `@ci/ui`'s peer to the capsules root's `@types/ci-react`.
 #[test]
-fn the_build_root_keeps_the_type_library_the_packages_it_holds_are_bound_to() {
+fn the_build_root_binds_the_packages_it_holds_to_its_type_library() {
     let h = Helper::new_with_scope(R);
     registry(&h);
     h.write("node-env/index.ts", NODE_ENV_INDEX);
@@ -102,9 +114,11 @@ fn the_build_root_keeps_the_type_library_the_packages_it_holds_are_bound_to() {
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit(&format!("env set comp2 {R}/node-env"));
     h.bit("install");
-    builds(&h);
+    for out in builds(&h) {
+        assert!(!out.contains(" ⚠ the build's components' versions of @types/ci-react"), "{out}");
+    }
     let root = capsules_root(&h).join("node_modules");
-    assert_eq!(package_version(&root.join("@types/ci-react")), "19.0.0");
+    assert_eq!(package_version(&root.join("@types/ci-react")), "18.0.0");
     assert_eq!(bound_types(&root.join("@ci/ui")), real(&root.join("@types/ci-react")));
 }
 
@@ -125,27 +139,88 @@ fn a_package_at_the_build_root_is_bound_to_the_roots_type_library() {
     assert_eq!(bound_types(&root.join("@ci/ui")), real(&root.join("@types/ci-react")));
 }
 
-/// comp1 has its own `@types/ci-react` 18.0.0 in the workspace (it declares it; else a link the install left it,
-/// which it no longer declares), but comp2, which it imports, resolves the root's `@ci/ui`, bound to the root's
-/// 19.0.0, and the workspace has no `@ci/ui` bound to 18.0.0. comp1 builds with the root's 19.0.0, as the packages it
-/// uses do, and the build says so - its own copy beside theirs doesn't type-check (TS2741).
+/// comp1 declares `@types/ci-react` 18.0.0 (the install gives it its own copy; the root has 19.0.0) and imports
+/// comp2, which resolves the root's `@ci/ui`, bound to 19.0.0. As legacy's capsules root, the build root takes 18.0.0
+/// and a `@ci/ui` bound to it: one copy, the one comp1 declares.
 #[test]
-fn a_components_own_type_library_gives_way_to_the_one_its_dependencies_are_bound_to() {
-    for declared in [true, false] {
-        let h = Helper::new_with_scope(R);
-        registry(&h);
-        components(&h, "");
-        h.bit("deps set comp1 @types/ci-react@18.0.0");
-        h.bit("install");
-        if !declared {
-            h.bit("deps remove comp1 @types/ci-react");
-        }
-        assert_eq!(package_version(&h.path(&format!("node_modules/@{R}/comp1/node_modules/@types/ci-react"))), "18.0.0", "declared: {declared}");
-        for out in builds(&h) {
-            assert!(out.contains(&format!("@{R}/comp1 builds with the build root's @types/ci-react@19.0.0, not its own 18.0.0")), "declared: {declared}\n{out}");
-        }
-        assert!(!capsules_root(&h).join("comp1/node_modules/@types/ci-react").exists(), "declared: {declared}");
+fn a_declared_type_library_is_the_one_the_packages_its_compile_reaches_are_bound_to() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    components(&h, "");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("install");
+    assert_eq!(package_version(&h.path(&format!("node_modules/@{R}/comp1/node_modules/@types/ci-react"))), "18.0.0");
+    for out in builds(&h) {
+        assert!(!out.contains(" ⚠ "), "{out}");
     }
+    let root = capsules_root(&h).join("node_modules");
+    assert_eq!(package_version(&root.join("@types/ci-react")), "18.0.0");
+    assert_eq!(bound_types(&root.join("@ci/ui")), real(&root.join("@types/ci-react")));
+}
+
+/// comp1 has a link to `@types/ci-react` 18.0.0 the install left it, at no version it declares now, while comp2, which
+/// it imports, resolves the root's `@ci/ui`, bound to the root's 19.0.0. Legacy's capsule wouldn't have the link:
+/// comp1 builds with the root's 19.0.0, and the build says so.
+#[test]
+fn a_type_library_link_a_component_no_longer_declares_gives_way_to_the_roots() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    components(&h, "");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("install");
+    h.bit("deps remove comp1 @types/ci-react");
+    assert_eq!(package_version(&h.path(&format!("node_modules/@{R}/comp1/node_modules/@types/ci-react"))), "18.0.0");
+    for out in builds(&h) {
+        assert!(out.contains(&format!("@{R}/comp1 builds with the build root's @types/ci-react@19.0.0, not the 18.0.0 the install left it")), "{out}");
+    }
+    assert!(!capsules_root(&h).join("comp1/node_modules/@types/ci-react").exists());
+}
+
+/// comp1 declares `@types/ci-react` 18.0.0 and uses its 18-only API; comp2, which it imports, re-exports `@ci/tool`,
+/// whose code uses `@ci/ui` (bound to the root's 19.0.0) but whose declarations don't. No compile reaches `@ci/ui`'s
+/// types: the build root takes 18.0.0, without a warning, and keeps the workspace's `@ci/tool`.
+#[test]
+fn a_dependency_only_a_packages_code_uses_doesnt_hold_the_build_roots_type_library() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    h.write("comp2/index.ts", "export { tool } from '@ci/tool';\n");
+    h.write("comp1/index.ts", &format!("import type {{ Only18 }} from 'ci-react';\nimport {{ tool }} from '@{R}/comp2';\n\nexport const only: Only18 = {{ only: 18 }};\nexport const n: number = tool();\n"));
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("install @types/ci-react@19.0.0 @ci/tool@1.0.0");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("install");
+    for out in builds(&h) {
+        assert!(!out.contains(" ⚠ "), "{out}");
+    }
+    let root = capsules_root(&h).join("node_modules");
+    assert_eq!(package_version(&root.join("@types/ci-react")), "18.0.0");
+    assert!(!real(&root.join("@ci/tool")).to_string_lossy().contains(".bitx-packages"));
+}
+
+/// comp3 pins `@ci/ui` 2.0.0 - its own copy, bound by the install to the workspace root's `@types/ci-react` 19.0.0 -
+/// while comp1's 18.0.0 is the build root's. comp1 takes comp3's `ui()` as its `Element`: comp3's `@ci/ui` is bound to
+/// the build root's 18.0.0, as legacy's install of comp3's capsule binds it.
+#[test]
+fn a_components_own_package_is_bound_to_the_type_library_it_builds_with() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    h.write("comp3/index.ts", "import { ui } from '@ci/ui';\n\nexport const made: ReturnType<typeof ui> = ui();\n");
+    h.write("comp1/index.ts", &format!("import type {{ Element }} from 'ci-react';\nimport {{ made }} from '@{R}/comp3';\n\nexport const e: Element = made;\n"));
+    h.bit("add comp1");
+    h.bit("add comp3");
+    h.bit("install @types/ci-react@19.0.0 @ci/ui@1.0.0");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("deps set comp3 @ci/ui@2.0.0");
+    h.bit("install");
+    assert_eq!(package_version(&h.path(&format!("node_modules/@{R}/comp3/node_modules/@ci/ui"))), "2.0.0");
+    builds(&h);
+    let root = capsules_root(&h);
+    assert_eq!(package_version(&root.join("node_modules/@types/ci-react")), "18.0.0");
+    // (comp3's capsule; when only comp1 is built, its copy beside the capsules)
+    let own = [root.join("comp3/node_modules/@ci/ui"), root.join(format!(".bitx-deps/@{R}/comp3/node_modules/@ci/ui"))].into_iter().find(|p| p.exists()).expect("comp3's own @ci/ui");
+    assert_eq!(package_version(&own), "2.0.0");
+    assert_eq!(bound_types(&own), real(&root.join("node_modules/@types/ci-react")));
 }
 
 /// The workspace's capsules root (not the preview bundle's dir beside it).
@@ -164,7 +239,10 @@ fn real(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// The `@types/ci-react` a scoped package at `dir` is bound to: the one beside it in its store dir.
+/// The `@types/ci-react` a scoped package at `dir` is bound to: the one in its own `node_modules` (a copy the build
+/// root made), else the one beside it in its store dir.
 fn bound_types(dir: &Path) -> PathBuf {
-    real(&real(dir).parent().unwrap().parent().unwrap().join("@types/ci-react"))
+    let at = real(dir);
+    let own = at.join("node_modules/@types/ci-react");
+    real(&if own.exists() { own } else { at.parent().unwrap().parent().unwrap().join("@types/ci-react") })
 }
