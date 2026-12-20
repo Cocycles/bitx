@@ -10,7 +10,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
   workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
-  settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
+  settings, root script, version catalogs, included builds and `buildSrc` - never `gradle.properties`), and sign lays them
   out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
   apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
   version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
@@ -65,6 +65,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the install's variant of it, else a copy the build makes - as legacy's install binds peers; a dependency only a
   package's code uses doesn't count. A leftover nested copy gives way to the root's, and a swap the build can't keep,
   or a declared copy another component's types conflict with, is a warning naming the versions.
+- A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
+  publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
+  the version even when the file was gitignored. Every root build file it records (settings, root build script,
+  version catalogs, poms, included builds and `buildSrc`) now follows the workspace's ignore rules - its root
+  .bitignore / .gitignore, `ignoredFiles`, each folder's own ignore file - in a git repository or not, as the
+  workspace's file listing does. A Java repository's workspace-root component (a root that is only its build) no
+  longer tracks `gradle.properties` or `.gradle/` either.
+- `import` of a Java module writes its parent pom only inside the workspace: a parent artifactId that is a path
+  (`..`, a root, a Windows drive like `C:\x`) is rejected. `import` also rejects a version whose file paths leave the
+  component's folder (`..`, absolute, a drive) before writing any of them.
+- `bitx lint` no longer reports a crate clippy didn't finish checking (its build script failed, a dependency didn't
+  build) as clean when another crate in the same run had findings: each crate without a checked target in a failed
+  run is reported as failed, with clippy's output.
 - `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
   Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
   older version's files, so the tag released them as a new version, dropping what the head had changed. A component
