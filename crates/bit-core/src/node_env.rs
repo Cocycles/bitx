@@ -100,12 +100,12 @@ pub fn prepare(args: &[OsString]) {
         std::env::remove_var(k);
     }
     if let Some(p) = proxy.as_ref().filter(|_| proxy_for_all()) {
-        std::env::set_var(PROXY_ENV, &p.url);
-        std::env::set_var(PROXY_SOURCE_ENV, &p.source);
-        std::env::set_var(NO_PROXY_ENV, p.no_proxy.join(","));
         let current = std::env::var("NODE_OPTIONS").ok();
-        if let Some(options) = with_preload(current.as_deref(), PROXY_PRELOAD_FILE, &|| preload_option(PROXY_PRELOAD_FILE, PROXY_PRELOAD)) {
+        if let Some(options) = with_preload(current.as_deref(), &|| preload_option(PROXY_PRELOAD_FILE, PROXY_PRELOAD)) {
             std::env::set_var("NODE_OPTIONS", options);
+            std::env::set_var(PROXY_ENV, &p.url);
+            std::env::set_var(PROXY_SOURCE_ENV, &p.source);
+            std::env::set_var(NO_PROXY_ENV, p.no_proxy.join(","));
         }
     }
     let _ = ENGINE_PROXY.set(proxy);
@@ -127,12 +127,10 @@ pub fn engine_process(cmd: &mut std::process::Command) -> &mut std::process::Com
 /// `cmd` with `proxy` and its preload (`preload`'s option, after bitx's own `NODE_OPTIONS`); as it is with none.
 fn with_engine_proxy<'c>(cmd: &'c mut std::process::Command, proxy: Option<&NodeProxy>, preload: &dyn Fn() -> Option<String>) -> &'c mut std::process::Command {
     let Some(p) = proxy else { return cmd };
-    cmd.env(PROXY_ENV, &p.url).env(PROXY_SOURCE_ENV, &p.source).env(NO_PROXY_ENV, p.no_proxy.join(","));
+    // (the proxy only with the preload that takes it out of the engine's environment)
     let current = std::env::var("NODE_OPTIONS").ok();
-    if let Some(options) = with_preload(current.as_deref(), PROXY_PRELOAD_FILE, preload) {
-        cmd.env("NODE_OPTIONS", options);
-    }
-    cmd
+    let Some(options) = with_preload(current.as_deref(), preload) else { return cmd };
+    cmd.env("NODE_OPTIONS", options).env(PROXY_ENV, &p.url).env(PROXY_SOURCE_ENV, &p.source).env(NO_PROXY_ENV, p.no_proxy.join(","))
 }
 
 /// The proxy the Node processes bitx starts send their `https` requests through: the one bitx's own clients use for
@@ -164,14 +162,15 @@ pub fn node_proxy(bit: &dyn Fn(&str) -> Option<String>, env: &dyn Fn(&str) -> Op
 const PROXY_PRELOAD_FILE: &str = "https-proxy.cjs";
 const PROXY_PRELOAD: &str = include_str!("proxy_preload.cjs");
 
-/// `NODE_OPTIONS` with the preload `file` (`option`'s) after the caller's own, unless it's there already (a bitx
-/// started by a bitx process); None: left as it is.
-fn with_preload(current: Option<&str>, file: &str, option: &dyn Fn() -> Option<String>) -> Option<String> {
+/// `NODE_OPTIONS` that loads the preload (`option`, its `--require`): after the caller's own, or as it is when that
+/// exact option is in it already (a bitx started by a bitx process). None: the preload can't be written - the proxy
+/// then goes nowhere (no preload to take its credentials out of the environment).
+fn with_preload(current: Option<&str>, option: &dyn Fn() -> Option<String>) -> Option<String> {
     let current = current.unwrap_or_default().trim();
-    if current.contains(file) {
-        return None;
-    }
     let option = option()?;
+    if format!(" {current} ").contains(&format!(" {option} ")) {
+        return Some(current.to_string());
+    }
     Some(if current.is_empty() { option } else { format!("{current} {option}") })
 }
 
@@ -349,9 +348,13 @@ mod tests {
     #[test]
     fn a_preload_goes_in_once() {
         let opt = || Some("--require /h/.bitx/node/https-proxy.cjs".to_string());
-        assert_eq!(with_preload(None, PROXY_PRELOAD_FILE, &opt).as_deref(), Some("--require /h/.bitx/node/https-proxy.cjs"));
-        assert_eq!(with_preload(Some("--inspect"), PROXY_PRELOAD_FILE, &opt).as_deref(), Some("--inspect --require /h/.bitx/node/https-proxy.cjs"));
-        assert_eq!(with_preload(Some("--require /h/.bitx/node/https-proxy.cjs"), PROXY_PRELOAD_FILE, &opt), None);
+        assert_eq!(with_preload(None, &opt).as_deref(), Some("--require /h/.bitx/node/https-proxy.cjs"));
+        assert_eq!(with_preload(Some("--inspect"), &opt).as_deref(), Some("--inspect --require /h/.bitx/node/https-proxy.cjs"));
+        // there already (that exact option): as it is
+        assert_eq!(with_preload(Some("--require /h/.bitx/node/https-proxy.cjs --inspect"), &opt).as_deref(), Some("--require /h/.bitx/node/https-proxy.cjs --inspect"));
+        // the file name alone, another path, isn't the preload
+        assert_eq!(with_preload(Some("--require /tmp/https-proxy.cjs"), &opt).as_deref(), Some("--require /tmp/https-proxy.cjs --require /h/.bitx/node/https-proxy.cjs"));
+        assert_eq!(with_preload(Some("--inspect"), &|| None), None);
     }
 
     /// A loopback CONNECT proxy wanting `auth` (a `Proxy-Authorization` value; None: none), each request's head
@@ -548,6 +551,11 @@ mod tests {
         let mut none = std::process::Command::new("node");
         with_engine_proxy(&mut none, None, &preload);
         assert_eq!(none.get_envs().count(), 0);
+        // a preload that can't be written: no proxy either (nothing would take its credentials out of the engine's
+        // environment, and everything the engine starts would inherit them)
+        let mut unwritable = std::process::Command::new("node");
+        with_engine_proxy(&mut unwritable, Some(&p), &|| None);
+        assert_eq!(unwritable.get_envs().count(), 0);
     }
 
     /// An https request on an agent of its own goes through the proxy: CONNECT to its host with the URL's credentials

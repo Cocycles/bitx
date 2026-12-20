@@ -67,7 +67,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   request's abort, `destroy()` and `timeout` honoured while the proxy hasn't answered. The proxy (its credentials) is
   put only on the commands that start those processes, never in bitx's own environment, and they take it out of
   theirs: every other process - what the engine starts (your apps' servers), the env host,
-  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was.
+  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was. (Code that
+  runs in-process in the engine - build tasks, in-band tests - can see the proxy and its credentials; the engine's
+  child processes don't get them. With no preload to load, the engine gets no proxy either.)
   `BITX_NODE_PROXY=all` sends every Node process's through the proxy, `BITX_NODE_PROXY=off` turns it off. A request
   Bit's own proxy agent sends (legacy's config naming a proxy), or an agent that connects its own way, is left to
   it. `NO_PROXY` has no CIDR ranges (`10.*` and `192.168.` prefixes work), and a fully qualified `example.com.` is

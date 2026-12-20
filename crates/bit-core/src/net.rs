@@ -211,7 +211,9 @@ fn split_host_port(s: &str) -> (&str, Option<u16>) {
 /// Whether `host` (port `port`) bypasses the proxy: legacy's (pnpm's `checkNoProxy`) trailing-label match, plus `*`
 /// for every host, a leading `*.`, an entry's port, and a prefix (`10.*`, `intranet*`, and an IP address's leading
 /// octets `192.168.`: ureq's reading of `NO_PROXY`). A fully qualified name (`example.com.`, as entry or host) is the
-/// name. No CIDR ranges (`10.0.0.0/8`). Kept identical to the Node preload's `matches` (proxy_preload.cjs).
+/// name. No CIDR ranges (`10.0.0.0/8`). The entry matching is kept identical to the Node preload's `matches`
+/// (proxy_preload.cjs); loopback is not: the preload always sends it direct, bitx's own clients only when NO_PROXY
+/// names it.
 pub fn no_proxy_matches(entries: &[String], host: &str, port: u16) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
     let host_labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).rev().collect();

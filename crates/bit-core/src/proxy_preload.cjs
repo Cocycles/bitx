@@ -70,7 +70,8 @@
     return [s, null];
   }
 
-  /** bitx's reading of a no-proxy entry - kept identical to net.rs `no_proxy_matches`. `host`: lower-cased. */
+  /** bitx's reading of a no-proxy entry - kept identical to net.rs `no_proxy_matches` (loopback, below, is the
+   * preload's own: bitx's clients send it direct only when NO_PROXY names it). `host`: lower-cased. */
   function matches(entry, host, port) {
     if (entry === '*') return true;
     host = host.replace(/\.$/, '');
