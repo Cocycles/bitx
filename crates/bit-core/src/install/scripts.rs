@@ -369,7 +369,6 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(path_dirs.into_iter().chain(std::env::split_paths(&inherited)))?;
     let mut cmd = crate::platform::shell(script);
-    crate::node_env::user_process(&mut cmd);
     // Bit's own credentials stay out of third-party scripts (npm and pnpm pass the whole environment; bitx keeps its
     // tokens to itself)
     for (k, _) in std::env::vars_os() {

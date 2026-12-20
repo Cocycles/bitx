@@ -59,15 +59,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
   `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
   own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version
-  number`. Bit's engine - the Node process bitx runs Bit's framework in - now sends its `https` requests through
-  bitx's proxy - Bit's config, else `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the credentials in
-  the proxy URL sent as Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and loopback direct, and
-  the TLS settings of the request's own agent kept. The processes it starts (your apps' servers, dev servers) and
-  the scripts bitx runs for you (package-script apps, test and lifecycle scripts) are left as they were;
-  `BITX_NODE_PROXY=all` sends theirs through the proxy too, `BITX_NODE_PROXY=off` turns it off. A request Bit's own
-  proxy agent sends (legacy's config naming a proxy) is left to it. A request the proxy refuses (a 407: the
-  credentials) names the proxy, its password hidden, and a TLS connection answered in plain HTTP says which proxy
-  setting to look at, instead of Bit's stack.
+  number`. Bit's engine - the Node processes bitx loads Bit's framework in: `run`'s app host, the env data probes,
+  and the build pipeline's host of `tag`/`snap` (with the build tasks it runs in-process) - now sends its `https`
+  requests through bitx's proxy - Bit's config, else `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the
+  credentials in the proxy URL sent as Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and
+  loopback (`localhost`, `127.x`, `::1`, `0.0.0.0`) direct, the TLS settings of the request's own agent kept, and the
+  request's abort, `destroy()` and `timeout` honoured while the proxy hasn't answered. The proxy (its credentials) is
+  put only on the commands that start those processes, never in bitx's own environment, and they take it out of
+  theirs: every other process - what the engine starts (your apps' servers), the env host,
+  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was.
+  `BITX_NODE_PROXY=all` sends every Node process's through the proxy, `BITX_NODE_PROXY=off` turns it off. A request
+  Bit's own proxy agent sends (legacy's config naming a proxy), or an agent that connects its own way, is left to
+  it. `NO_PROXY` has no CIDR ranges (`10.*` and `192.168.` prefixes work), and a fully qualified `example.com.` is
+  `example.com`, in bitx's own requests too (an entry `internal.` no longer matches every host starting with it).
+  bitx's `network.ca` isn't passed on: a proxy that re-signs TLS needs its CA in `NODE_EXTRA_CA_CERTS` (or legacy's
+  `ca`/`cafile`). A request the proxy refuses (a 407: the credentials) names the proxy, its password hidden, and with
+  a proxy set a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's stack.
 - `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
   that use it - instead of refusing with "there is no data about it in the scope".
 - A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and

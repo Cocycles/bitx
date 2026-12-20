@@ -204,7 +204,8 @@ function networkHint(err, cmd) {
   if (named.length) {
     return `a TLS connection was answered in plain HTTP: ${named.join(', ')} ${named.length > 1 ? 'are' : 'is'} set but wasn't used (a SOCKS proxy, or BITX_NODE_PROXY=off): set an http:// proxy with ${set}`;
   }
-  return `a TLS connection was answered in plain HTTP, as on a network that only lets an HTTP proxy out: set it with ${set}`;
+  // (no proxy anywhere: nothing to say about one - the error and its stack as they are)
+  return null;
 }
 
 /** A failed aspect load makes Bit recompile the aspect and its env's whole graph with its own compiler,

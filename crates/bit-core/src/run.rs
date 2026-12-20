@@ -134,7 +134,7 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
 fn run_foreground(cmd: &mut std::process::Command, name: &str) -> Result<i32> {
     // (its own process tree, the terminal handed over, stopped with bitx: `cargo run`'s, `uv run`'s and `gradle run`'s
     // children too)
-    let status = crate::children::run_tree(crate::node_env::user_process(cmd)).with_context(|| format!("starting {name}"))?;
+    let status = crate::children::run_tree(cmd).with_context(|| format!("starting {name}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -160,6 +160,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // (a signal stopping bitx removes it too: the handlers end bitx before the removal below)
     crate::children::register_temp_file(&script);
     let mut cmd = crate::env_host::node_command(&node);
+    // (Bit's engine: its scope requests through the network's proxy, node_env.rs)
+    crate::node_env::engine_process(&mut cmd);
     // (its loading phases go into this command's lines of bitx.log: what a slow start spent its time on)
     cmd.envs(crate::progress::child_log_env(&format!("run: starting {} in Bit's runtime ({})", app.name, bit_nm.display())));
     cmd.arg(&script).arg(bit_nm.join("@teambit/bit")).arg(&ws.root).arg(app.id.to_string()).arg(&app.name);
@@ -208,7 +210,7 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
     }
     for (name, command) in steps {
         let mut cmd = crate::platform::shell(command);
-        crate::node_env::user_process(&mut cmd).current_dir(&dir).env("PATH", &path).env("npm_lifecycle_event", name);
+        cmd.current_dir(&dir).env("PATH", &path).env("npm_lifecycle_event", name);
         if let Some(n) = pj["name"].as_str() {
             cmd.env("npm_package_name", n);
         }

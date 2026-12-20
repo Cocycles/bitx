@@ -385,7 +385,6 @@ fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<O
             let c = &group.components[0];
             let dir = ws.root.join(&c.root_dir);
             let mut cmd = crate::platform::shell(script);
-            crate::node_env::user_process(&mut cmd);
             // no terminal input: a tester that watches when it has one (vitest) runs once and exits
             exec(cmd.current_dir(&dir).env("PATH", script_path(&ws.root, &dir)?).stdin(std::process::Stdio::null()))?
         }

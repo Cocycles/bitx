@@ -248,7 +248,8 @@ fn a_refused_proxy_says_what_to_set() {
 }
 
 /// A TLS connection a network answers in plain HTTP (`EPROTO … wrong version number`): a hint naming the proxy
-/// settings - with no proxy set, to set one; with one set, that the host went direct (loopback, NO_PROXY).
+/// settings when one is set - that the host went direct (loopback, NO_PROXY); with none set, no hint: the error and
+/// its stack as they are.
 #[test]
 fn a_tls_request_answered_in_plain_http_hints_at_the_proxy() {
     if !has_node() {
@@ -259,8 +260,7 @@ fn a_tls_request_answered_in_plain_http_hints_at_the_proxy() {
     let scope = format!("https://127.0.0.1:{}/graphql", plain_http_server());
     let r = run(&h, &[("SCOPE_URL", &scope)]);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("hint: a TLS connection was answered in plain HTTP, as on a network that only lets an HTTP proxy out") && r.out.contains("HTTPS_PROXY"), "{}", r.out);
-    assert!(!r.out.contains("    at "), "{}", r.out);
+    assert!(!r.out.contains("hint:") && r.out.contains("    at "), "{}", r.out);
     let proxy = Proxy::start(None);
     let r = run(&h, &[("SCOPE_URL", &scope), ("HTTPS_PROXY", &format!("http://127.0.0.1:{}", proxy.port)), ("NO_PROXY", "internal.example")]);
     assert!(r.out.contains("hint: a TLS connection was answered in plain HTTP: the request didn't go through the proxy from environment HTTPS_PROXY") && r.out.contains("internal.example"), "{}", r.out);

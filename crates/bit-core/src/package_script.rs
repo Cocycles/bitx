@@ -59,7 +59,6 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
         let Some(line) = pj["scripts"][&step].as_str().filter(|s| !s.trim().is_empty()) else { continue };
         output.push_str(&format!("> {step}: {line}\n"));
         let mut cmd = crate::platform::shell(line);
-        crate::node_env::user_process(&mut cmd);
         cmd.current_dir(dir)
             .env("PATH", &path)
             .env("npm_lifecycle_event", &step)
