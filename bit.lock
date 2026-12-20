@@ -10,6 +10,10 @@
       "id": "teambit.bitx/bit-core",
       "version": ""
     },
+    "crates/envs/env": {
+      "id": "cocycles.envs/env",
+      "version": ""
+    },
     "crates/envs/java": {
       "id": "cocycles.envs/java",
       "version": ""
