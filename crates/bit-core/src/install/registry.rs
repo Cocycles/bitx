@@ -846,6 +846,30 @@ pub fn connection_level(err: &str) -> bool {
         .any(|m| e.contains(m))
 }
 
+/// Whether reading a response's body failed for its connection: closed before the body's length came, reset or
+/// aborted, stalled past a timeout - not a body over the size limit, nor one that isn't JSON.
+fn body_cut(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(kind, UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut)
+}
+
+/// A JSON body cut off part-way ([`body_cut`]): "broke off", which [`transient`] tries again and [`connection_level`]
+/// counts as no answer - as a tarball's download that broke off is. (ureq says "Peer disconnected" for a connection
+/// closed or reset before the body's length came, which neither recognized: a packument cut once failed the install.)
+fn broke_off(url: &str, e: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow!("{url}: the response broke off: {e}")
+}
+
+/// A JSON response's body (at most 256 MB), a cut one "broke off" ([`broke_off`]).
+fn json_body(resp: &mut ureq::http::Response<ureq::Body>, url: &str) -> Result<serde_json::Value> {
+    resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json().map_err(|e| match e {
+        ureq::Error::Io(io) if body_cut(io.kind()) => broke_off(url, &io),
+        // a body without a Content-Length (chunked) is parsed as it streams: a cut there is the parser's I/O error
+        ureq::Error::Json(j) if j.io_error_kind().is_some_and(body_cut) => broke_off(url, &j),
+        e => anyhow!(e),
+    })
+}
+
 /// Whether a request's failure is its host's name not resolving (no DNS record, no DNS server answering) - the
 /// operating system's resolver errors as the HTTP client reports them on macOS, Linux and Windows.
 pub fn dns_failure(err: &str) -> bool {
@@ -1579,7 +1603,10 @@ impl Downloader {
             return Err(status_error(url, &resp, auth.is_some()));
         }
         let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(256 * 1024 * 1024).reader());
-        let slim: SlimPackument = serde_json::from_reader(reader).with_context(|| format!("reading {url}"))?;
+        let slim: SlimPackument = serde_json::from_reader(reader).map_err(|e| match e.io_error_kind() {
+            Some(kind) if body_cut(kind) => broke_off(url, &e),
+            _ => anyhow!(e).context(format!("reading {url}")),
+        })?;
         Ok(serde_json::to_value(slim)?)
     }
 
@@ -1592,7 +1619,7 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
+        json_body(&mut resp, url)
     }
 
     pub fn get_json(&self, regs: &Registries, registry: &str, url: &str) -> Result<serde_json::Value> {
@@ -1610,7 +1637,7 @@ impl Downloader {
         if !resp.status().is_success() {
             return Err(status_error(url, &resp, auth.is_some()));
         }
-        Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
+        json_body(&mut resp, url)
     }
 
     /// The registry's `dist.integrity` for `name@version` (for graph entries recorded without one).
@@ -2169,6 +2196,58 @@ mod retry_tests {
         let r = Downloader::new().get_packument_within(&regs, "http://127.0.0.1", &url, ABBREVIATED_METADATA, Duration::from_millis(300));
         assert!(r.is_err());
         assert_eq!(regs.gates.lock().unwrap()[&host].in_flight, 1, "the request is still running");
+    }
+
+    /// A packument whose body the connection cut part-way (a registry that promised more than it sent) is a transient
+    /// failure, tried again - not the install's end, as it was while ureq's "Peer disconnected" matched no retry rule;
+    /// a body that isn't JSON stays an answer.
+    #[test]
+    fn a_packument_cut_part_way_is_tried_again() {
+        use std::io::{Read, Write};
+        // the whole request read and the client's side drained before closing: Windows resets a connection closed with
+        // unread bytes, which would fail the request before its body
+        let serve_raw = |response: String| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s.write_all(response.as_bytes());
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+                }
+            });
+            url
+        };
+        let serve = |body: &'static str, length: usize| {
+            serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"))
+        };
+        let (regs, _dir) = regs_with("http://127.0.0.1", false, &[]);
+        let d = Downloader::new();
+        let cut = serve(r#"{"name":"x","versions":{"1.0.0":{"#, 4096);
+        for e in [d.get_packument_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30))] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
+        }
+        // chunked, cut inside a chunk: the body is parsed as it streams
+        let body = r#"{"name":"x","versions":{"1.0.0":{"#;
+        let chunked = serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000\r\n{body}"));
+        for e in [d.get_packument_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30))] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
+        }
+        let not_json = "<html>maintenance</html>";
+        let bad = serve(not_json, not_json.len());
+        let e = format!("{:#}", d.get_packument_within(&regs, "http://127.0.0.1", &bad, ABBREVIATED_METADATA, Duration::from_secs(30)).unwrap_err());
+        assert!(!transient(&e), "{e}");
     }
 
     /// A stalled host is cut after two rounds of the asking pool's requests: downloads' 16 at once, metadata's 32.

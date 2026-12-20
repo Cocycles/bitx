@@ -567,14 +567,41 @@ pub(crate) fn workspace_digest(ws: &Workspace) -> Digest {
     d
 }
 
-/// `text` with the workspace's path (as given and resolved) as a placeholder.
+/// `text` with the workspace's path (as given and resolved) as a placeholder, in every form [`path_forms`] gives.
 fn without_workspace_path(text: &str, root: &Path) -> String {
     let mut forms = vec![root.to_string_lossy().to_string()];
     if let Ok(real) = std::fs::canonicalize(root) {
         forms.push(real.to_string_lossy().to_string());
     }
-    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
-    forms.iter().filter(|f| !f.is_empty()).fold(text.to_string(), |t, f| t.replace(f.as_str(), WORKSPACE_ROOT))
+    path_forms(forms).iter().fold(text.to_string(), |t, f| t.replace(f.as_str(), WORKSPACE_ROOT))
+}
+
+/// The forms paths have in a file: as is, without Windows' verbatim prefix (`canonicalize` adds it, Node's
+/// `realpath` doesn't), with `/` separators, and each one escaped as in a JSON (or double-quoted YAML) string - an
+/// install records the workspace's root in `.bitx-install.json` so, `C:\\ws` on Windows. Longest first, none empty.
+fn path_forms(mut forms: Vec<String>) -> Vec<String> {
+    for f in forms.clone() {
+        if let Some(rest) = f.strip_prefix(r"\\?\UNC\") {
+            forms.push(format!(r"\\{rest}"));
+        } else if let Some(rest) = f.strip_prefix(r"\\?\") {
+            forms.push(rest.to_string());
+        }
+    }
+    for f in forms.clone() {
+        if f.contains('\\') {
+            forms.push(f.replace('\\', "/"));
+        }
+    }
+    for f in forms.clone() {
+        let quoted = serde_json::to_string(&f).unwrap_or_default();
+        if let Some(escaped) = quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).filter(|e| *e != f) {
+            forms.push(escaped.to_string());
+        }
+    }
+    forms.retain(|f| !f.is_empty());
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
 }
 
 /// Entries on disk: `<root>/<task>/<component>/<key>/` with `entry.json` (the result, the files written, the files
@@ -1963,5 +1990,25 @@ mod tests {
         assert_eq!(after["entries"]["s/comp1"]["hit"], false, "{after}");
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    /// A workspace moved on Windows: its root in a JSON file (an install's `.bitx-install.json`, the resolved path
+    /// with its verbatim prefix, escaped), in Node's form (no prefix) and with `/` is the placeholder at either path,
+    /// so the workspace's inputs - and the keys of a path-independent task - are the same.
+    #[test]
+    fn the_workspace_path_is_left_out_in_its_windows_and_json_forms() {
+        let at = |root: &str| {
+            let real = format!(r"\\?\{root}");
+            let state = json!({ "root": real, "plan": "p" }).to_string();
+            let text = format!("{state}\n{}\\node_modules\n{}/node_modules\n{root}", root, root.replace('\\', "/"));
+            let mut forms = vec![root.to_string()];
+            forms.push(real);
+            path_forms(forms).iter().fold(text, |t, f| t.replace(f.as_str(), WORKSPACE_ROOT))
+        };
+        let here = at(r"C:\a\checkout\ws");
+        assert!(!here.contains("checkout"), "{here}");
+        assert_eq!(here, at(r"D:\b\moved"));
+        let unix = without_workspace_path(&json!({ "root": "/tmp/ws/x" }).to_string(), Path::new("/tmp/ws"));
+        assert_eq!(unix, json!({ "root": format!("{WORKSPACE_ROOT}/x") }).to_string());
     }
 }

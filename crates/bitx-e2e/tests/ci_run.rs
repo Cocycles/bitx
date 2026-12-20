@@ -299,10 +299,7 @@ impl Cloud {
                         let _ = write!(out, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\nconnection: close\r\n\r\nunavailable");
                         continue;
                     }
-                    let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
-                    for l in log {
-                        let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
-                    }
+                    serve_sse_log(out, &log);
                     continue;
                 }
                 let mut body = vec![0u8; len];
