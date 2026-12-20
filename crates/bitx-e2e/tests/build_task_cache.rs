@@ -1085,6 +1085,63 @@ fn a_compile_reads_the_root_types_the_builds_components_dedupe_to() {
     assert!(again.ok && reused(&again.out, TS_COMPILE).is_some_and(|l| l.contains("2 of 2")), "{}", again.out);
 }
 
+/// The files a component's TypeScript program had (its build info's `fileNames`, the capsules root's path cut).
+fn program_files(h: &Helper, comp: &str) -> Vec<String> {
+    let info: Value = serde_json::from_slice(&compile_output(h, comp)["dist/tsconfig.tsbuildinfo"]).unwrap();
+    let mut files: Vec<String> = info["fileNames"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+    files.sort();
+    files
+}
+
+/// A component compiled again while the rest of its env's components are reused has the program an uncached build
+/// gives it. TypeScript's build mode compiles an env's projects with one resolution cache: a `/// <reference
+/// types>` in a package they share (here `@types/ci-dom`, every component's automatic type) is resolved once, from
+/// the first project's type roots. `breader` declares `@types/ci-matchers@1.0.0` (its capsule's), `atwo` and `ctwo`
+/// 2.0.0 (the capsules root's too): an uncached build gives breader both versions - its own, and 2.0.0 through
+/// `@types/ci-dom` as `atwo` resolved it - while breader compiled alone would get 1.0.0 only. After an edit of
+/// breader, the cached build's program, build info, output and diagnostics are an uncached build's.
+#[test]
+fn a_component_compiled_alone_sees_the_automatic_types_an_uncached_build_does() {
+    let h = compile_cache_on(Helper::new_with_scope(R));
+    let reg = h.npm_registry(&["@types"]);
+    reg.publish_default_env_types(&h);
+    for (v, name) in [("1.0.0", "ciMatchersOne"), ("2.0.0", "ciMatchersTwo")] {
+        reg.publish(&h, &Package::new("@types/ci-matchers", v).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", &format!("declare const {name}: number;\n")));
+    }
+    reg.publish(&h, &Package::new("@types/ci-dom", "1.0.0").manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "/// <reference types=\"ci-matchers\" />\ndeclare const ciDom: number;\n"));
+    h.write("breader/index.ts", "export const read: number = ciMatchersOne;\n");
+    for c in ["atwo", "ctwo"] {
+        h.write(&format!("{c}/index.ts"), &format!("export const {c} = 1;\n"));
+    }
+    for c in ["atwo", "breader", "ctwo"] {
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} teambit.harmony/node"));
+    }
+    h.bit("install @types/ci-matchers@2.0.0 @types/ci-dom@1.0.0");
+    h.bit("deps set breader @types/ci-matchers@1.0.0 @types/ci-dom@1.0.0");
+    for c in ["atwo", "ctwo"] {
+        h.bit(&format!("deps set {c} @types/ci-matchers@2.0.0 @types/ci-dom@1.0.0"));
+    }
+    h.bit("install");
+    let all = [("BITX_BUILD_OUTPUT", "all")];
+    let build = "build atwo breader ctwo --dir build";
+    let cold = h.run_with(build, &all);
+    assert!(cold.ok, "{}", cold.out);
+
+    // breader uses 2.0.0's global too: whether its program has it is what an uncached build says
+    h.write("breader/index.ts", "export const read: number = ciMatchersOne + ciMatchersTwo;\n");
+    let cached = h.run_with(build, &all);
+    let cached_files = if cached.ok { program_files(&h, "breader") } else { vec![] };
+    let cached_output = if cached.ok { compile_output(&h, "breader") } else { BTreeMap::new() };
+    let uncached = h.run_with(build, &[all[0], NO_CACHE[0]]);
+    let uncached_files = if uncached.ok { program_files(&h, "breader") } else { vec![] };
+    assert!(uncached.ok && uncached_files.iter().any(|f| f.contains("ci-matchers@2.0.0")), "the uncached build is the case's premise:\n{}\n{uncached_files:#?}", uncached.out);
+    assert_eq!(cached.ok, uncached.ok, "cached:\n{}\nuncached:\n{}", cached.out, uncached.out);
+    assert_eq!(report(&cached.out), report(&uncached.out));
+    assert_eq!(cached_files, uncached_files, "breader's program in the cached build isn't an uncached build's");
+    assert_eq!(without_timestamps(&cached_output), without_timestamps(&compile_output(&h, "breader")));
+}
+
 /// The multiple-compilers env ([`crate::multiple_compilers_legacy::ENV_FILE`]) with a TypeScript transformer on its
 /// declarations compiler that puts `marker` at the top of every file it emits JavaScript for.
 fn env_with_transformer(marker: &str) -> String {
@@ -1356,6 +1413,14 @@ fn the_environment_is_an_input_of_a_tests_key() {
                 ("GITHUB_TOKEN", &format!("ghs_{id}")),
                 ("HOSTNAME", &format!("host-{id}")),
                 ("CLAUDE_CODE_SESSION_ID", &format!("session-{id}")),
+                // (an IDE's terminal against a plain shell's)
+                ("COMMAND_MODE", if id == "101" { "unix2003" } else { "legacy" }),
+                ("EDITOR", &format!("editor-{id}")),
+                ("GIT_ASKPASS", &format!("/ide-{id}/askpass.sh")),
+                ("LESS", &format!("-R{id}")),
+                ("LOGNAME", &format!("user{id}")),
+                ("MallocNanoZone", if id == "101" { "0" } else { "1" }),
+                ("PAGER", &format!("pager-{id}")),
             ],
         )
     };

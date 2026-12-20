@@ -57,6 +57,9 @@ const VOLATILE_ENV: &[&str] = &[
     "PWD", "OLDPWD", "SHLVL", "_", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "COLORTERM", "COLUMNS", "LINES", "WINDOWID", "DISPLAY",
     "LaunchInstanceID", "Apple_PubSub_Socket_Render", "TMUX", "TMUX_PANE", "STY", "GPG_TTY", "GPG_AGENT_INFO", "XDG_RUNTIME_DIR", "INVOCATION_ID",
     "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "HOSTNAME", "HOST", "TMPDIR", "CLAUDECODE", "CURSOR_TRACE_ID", "ImageVersion", "ImageOS",
+    // an IDE's or a shell's interactive tools, and who is logged in
+    "COMMAND_MODE", "EDITOR", "VISUAL", "GIT_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "SSH_ASKPASS", "PAGER", "LESS", "LESSOPEN", "LESSCLOSE", "MANPATH", "USER",
+    "LOGNAME",
     // a version manager's per-shell state (the Node binary itself is in every key, by its resolved path)
     "FNM_MULTISHELL_PATH",
     // GitHub Actions: a run's, an attempt's, a step's, the commit and the branch
@@ -93,7 +96,7 @@ const VOLATILE_ENV: &[&str] = &[
 /// managers' per-shell state, the Actions runtime's tokens and URLs, GitLab's merge request and runner, who started
 /// a run, bitx's cache switches and output.
 const VOLATILE_ENV_PREFIXES: &[&str] = &[
-    "SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "__INTELLIJ_", "GNOME_TERMINAL_", "ZELLIJ", "WEZTERM_", "ALACRITTY_", "CLAUDE_", "__MISE_",
+    "SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "Malloc", "__INTELLIJ_", "GNOME_TERMINAL_", "ZELLIJ", "WEZTERM_", "ALACRITTY_", "CLAUDE_", "__MISE_",
     "DIRENV_", "ACTIONS_", "CI_MERGE_REQUEST_", "CI_EXTERNAL_PULL_REQUEST_", "CI_RUNNER_", "GITLAB_USER_", "SYSTEM_PULLREQUEST_", "BUILD_REQUESTEDFOR",
     "BUILD_QUEUEDBY", "BUILDKITE_BUILD_CREATOR", "BUILDKITE_BUILD_AUTHOR", "BUILDKITE_REBUILT_FROM_", "BUILDKITE_TRIGGERED_FROM_", "BITX_TASK_CACHE",
     "BITX_COMPILE_CACHE", "BITX_TEST_CACHE", "BITX_BUILD_OUTPUT", "RUST_",
@@ -199,6 +202,8 @@ pub const ENTRIES_PER_COMPONENT: usize = 4;
 pub const DEFAULT_MAX_MB: u64 = 1024;
 /// An entry's last hit (milliseconds since the epoch), a file of its own: a hit doesn't rewrite the entry.
 const HIT_FILE: &str = "hit";
+/// An entry's size in bytes (its files and its record), a file of its own written when it's stored.
+const SIZE_FILE: &str = "size";
 /// What a path-independent result has in place of the capsules root it was made in.
 const CAPSULES_ROOT: &str = "<bitx-capsules-root>";
 /// What a key part has in place of the workspace's path, when the task's output doesn't depend on it.
@@ -594,6 +599,16 @@ fn last_hit(entry: &Path) -> u64 {
     })
 }
 
+/// An entry's size: the one it recorded when stored ([`SIZE_FILE`]), else its files' (an entry an older bitx stored:
+/// recorded then, so the walk is once).
+fn entry_size(entry: &Path) -> u64 {
+    std::fs::read_to_string(entry.join(SIZE_FILE)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| {
+        let size = dir_size(entry);
+        let _ = std::fs::write(entry.join(SIZE_FILE), size.to_string());
+        size
+    })
+}
+
 /// The bytes of a dir's files.
 fn dir_size(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
@@ -756,11 +771,12 @@ impl Store {
         let tmp = comp.join(format!(".{key}.{}.tmp", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
+        let mut size: u64 = 0;
         if let Some(dir) = dir {
             for f in files {
                 let to = tmp.join("files").join(f);
                 std::fs::create_dir_all(to.parent().unwrap_or(&tmp))?;
-                std::fs::copy(dir.join(f), &to).with_context(|| format!("caching {f}"))?;
+                size += std::fs::copy(dir.join(f), &to).with_context(|| format!("caching {f}"))?;
                 if let Some(want) = hashes.get(f).and_then(Value::as_str) {
                     if crate::hash::sha1_hex(&std::fs::read(&to)?) != want {
                         let _ = std::fs::remove_dir_all(&tmp);
@@ -770,8 +786,12 @@ impl Store {
             }
         }
         let record = json!({ "key": key, "result": result, "files": files, "removed": removed, "hashes": hashes });
-        std::fs::write(tmp.join("entry.json"), serde_json::to_vec(&record)?)?;
+        let record = serde_json::to_vec(&record)?;
+        size += record.len() as u64;
+        std::fs::write(tmp.join("entry.json"), &record)?;
         std::fs::write(tmp.join(HIT_FILE), now_ms().to_string())?;
+        // (its size, for the size cap: reading it beats walking every entry's files after every build)
+        std::fs::write(tmp.join(SIZE_FILE), size.to_string())?;
         let _ = std::fs::remove_dir_all(comp.join(key));
         std::fs::rename(&tmp, comp.join(key))?;
         self.stored.set(true);
@@ -800,10 +820,14 @@ impl Store {
     /// entries removed.
     pub(crate) fn gc(&self) -> usize {
         let Some(max) = self.max_bytes else { return 0 };
+        let started = std::time::Instant::now();
         let mut entries = Vec::new();
         entries_under(&self.gc_root, &mut entries);
-        let mut sized: Vec<(u64, u64, PathBuf)> = entries.into_par_iter().map(|e| (last_hit(&e), dir_size(&e), e)).collect();
+        let mut sized: Vec<(u64, u64, PathBuf)> = entries.into_par_iter().map(|e| (last_hit(&e), entry_size(&e), e)).collect();
         let mut total: u64 = sized.iter().map(|(_, size, _)| size).sum();
+        if std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some() {
+            crate::progress::log(&format!("task cache: size cap check of {} entries ({} MB) in {} ms", sized.len(), total / (1024 * 1024), started.elapsed().as_millis()));
+        }
         if total <= max {
             return 0;
         }
@@ -1395,6 +1419,7 @@ mod tests {
     fn per_run_and_per_session_variables_are_left_out_of_the_key_and_what_selects_a_tool_isnt() {
         for v in [
             "CLAUDE_CODE_SESSION_ID", "STARSHIP_SESSION_KEY", "SECURITYSESSIONID", "HOSTNAME", "TMPDIR", "FNM_MULTISHELL_PATH", "__MISE_DIFF", "DIRENV_DIFF",
+            "COMMAND_MODE", "EDITOR", "VISUAL", "GIT_ASKPASS", "LESS", "LESSOPEN", "LOGNAME", "USER", "MallocNanoZone", "MallocStackLogging", "PAGER", "MANPATH",
             "GITHUB_TOKEN", "NPM_TOKEN", "CI_JOB_JWT_V2", "DB_PASSWORD", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "CI_REPOSITORY_URL", "GITHUB_REF_NAME",
             "CI_COMMIT_REF_NAME", "BITBUCKET_PIPELINE_UUID", "BUILD_SOURCEBRANCH", "CI_MERGE_REQUEST_IID", "ZELLIJ_SESSION_NAME", "WEZTERM_PANE",
         ] {

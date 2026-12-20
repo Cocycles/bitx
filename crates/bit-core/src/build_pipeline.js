@@ -1253,7 +1253,19 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     // references (in one program, through a package, in a cycle: what one reads depends on what compiled with it)
     // is reused all together, or not at all
     const inWave = new Set(wave);
-    const together = singleProgramEnvs.has(envId) || ids.some((id) => waitsFor(id).some((d) => d !== id && inWave.has(d)));
+    let together = singleProgramEnvs.has(envId) || ids.some((id) => waitsFor(id).some((d) => d !== id && inWave.has(d)));
+    // (a TypeScript build of capsules whose automatic types resolve differently: what one's program has depends on the
+    // others built with it - `typeRootsDiverge`)
+    if (cache && !together && ids.length > 1 && entries.some(({ task }) => compilesTypeScript(task.compilerInstance))) {
+      const diverging = typeRootsDiverge(
+        ids.map((id) => graphDirs.get(id)).filter(Boolean),
+        capsuleNetwork.capsulesRootDir
+      );
+      if (diverging) {
+        together = true;
+        await cacheNote(`${envId}: its compile is reused only for all of its ${ids.length} components together: they resolve @types/${diverging} differently, and TypeScript's build shares what one resolves with the others`);
+      }
+    }
     // (not the components whose project references cross into another env's emit, nor a wave the builder may skip:
     // its uncached run writes nothing)
     const crossing = ids.filter((id) => crossEnv.has(id));
@@ -1766,7 +1778,7 @@ function configFileInputs(config, kind, ts, capsuleDir) {
  * capsules, a dir too big, a config file bitx can't load. (What a test reads at run time - a fixture by a
  * cwd-relative path - isn't a config's: not keyed.)
  */
-function toolConfigInputs(tool, envDir) {
+async function toolConfigInputs(tool, envDir) {
   const files = {};
   const skip = (real) => installCopy(real) || (capsulesRootReal && inside(real, capsulesRootReal)) || (envDir && inside(real, envDir));
   // (a workspace file by its path in the workspace: a moved workspace's results still hit)
@@ -1828,12 +1840,13 @@ function toolConfigInputs(tool, envDir) {
       const v = tool && tool[k];
       if (typeof v === 'string' && path.isAbsolute(v)) {
         add(v);
-        if (/\.(c?js|json)$/.test(v) && fs.existsSync(v)) {
-          const loaded = require(v);
-          const cfg = loaded && loaded.__esModule && loaded.default ? loaded.default : loaded;
+        if (/\.(c?js|json|mjs)$/.test(v) && fs.existsSync(v)) {
+          // (an ES module config - Vitest's `vitest.config.mjs` - by import())
+          const loaded = v.endsWith('.mjs') ? await import(require('url').pathToFileURL(v).href) : require(v);
+          const cfg = loaded && (loaded.__esModule || v.endsWith('.mjs')) && loaded.default ? loaded.default : loaded;
           if (typeof cfg === 'function') throw new Error(`its config ${v} is a function, made at run time`);
           scan(cfg, path.dirname(v), 0);
-        } else if (/\.(mjs|ts|cts|mts)$/.test(v)) {
+        } else if (/\.(ts|cts|mts)$/.test(v)) {
           throw new Error(`its config ${v} isn't one bitx can load`);
         }
       } else if (v && typeof v === 'object') scan(v, process.cwd(), 0);
@@ -1931,6 +1944,53 @@ function emitIdentity(entries) {
     return `${m.version}:${typeof m.createProgram === 'function' ? 'api' : 'native'}`;
   });
   return ids.some((i) => !i) ? undefined : [...new Set(ids)].sort().join(',');
+}
+
+/** Whether a compile task's compiler is TypeScript's, or a MultiCompiler with one. */
+function compilesTypeScript(compiler) {
+  if (!compiler || typeof compiler !== 'object') return false;
+  const kind = compiler.constructor && compiler.constructor.name;
+  if (kind === 'TypescriptCompiler') return true;
+  return kind === 'MultiCompiler' && Array.isArray(compiler.compilers) && compiler.compilers.some(compilesTypeScript);
+}
+
+/**
+ * Whether the capsules `dirs` (a wave's, compiled by one TypeScript build) resolve an automatic type differently -
+ * a name in a capsule's `node_modules/@types` the others resolve to another package or not at all (each project's
+ * type roots are its capsule's `node_modules/@types`, then the capsules root's and up, the same for all). TypeScript's
+ * build mode resolves a `/// <reference types>` in a package the projects share once, from the type roots of the
+ * first project that reaches it: what a project's program has then depends on the projects compiled with it, so a
+ * component compiled alone can get another program than in a build of them all. Such a wave is reused all together.
+ * Returns the first name that differs.
+ */
+function typeRootsDiverge(dirs, capsulesRootDir) {
+  const typesOf = (dir) => {
+    const at = path.join(dir, 'node_modules', '@types');
+    const out = new Map();
+    let names = [];
+    try {
+      names = fs.readdirSync(at);
+    } catch {
+      return out;
+    }
+    for (const n of names) {
+      if (n.startsWith('.')) continue;
+      let real = path.join(at, n);
+      try {
+        real = fs.realpathSync(real);
+      } catch {}
+      out.set(n, real);
+    }
+    return out;
+  };
+  const root = capsulesRootDir ? typesOf(capsulesRootDir) : new Map();
+  const own = dirs.map(typesOf);
+  const names = new Set(own.flatMap((m) => [...m.keys()]));
+  for (const n of names) {
+    const seen = new Set(own.map((m) => m.get(n) || root.get(n) || ''));
+    if (seen.size > 1) return n;
+  }
+  return undefined;
 }
 
 /**
@@ -2857,7 +2917,7 @@ function cachedLinter(linter, task, buildContext, cache) {
     // (a lint result doesn't depend on a version: package.json is a config input of the linter, its version isn't
     // config; the paths it reports are in the capsules root, which bitx swaps for this build's)
     // (the files its config names: their content - one bitx can't follow isn't cached)
-    const named = toolConfigInputs(linter, envDirOf(buildContext));
+    const named = await toolConfigInputs(linter, envDirOf(buildContext));
     if (named.uncacheable) {
       await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
       return linter.lint(lc, bc);
@@ -2986,7 +3046,7 @@ function cachedTester(tester, task, buildContext, cache) {
       if (typeof identity === 'string') identity = JSON.parse(identity);
     } catch {}
     // (the files its config names: their content - one bitx can't follow isn't cached)
-    const named = toolConfigInputs(tester, envDirOf(buildContext));
+    const named = await toolConfigInputs(tester, envDirOf(buildContext));
     if (named.uncacheable) {
       await cacheNote(`${String(buildContext.id || '')}: ${task.name} isn't cached: ${named.uncacheable}`);
       return tester.test(tc);

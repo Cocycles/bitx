@@ -66,6 +66,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
     another;
   - a component whose project references reach another env's capsule that env's TypeScript build writes differently.
 
+  An env's TypeScript build whose capsules resolve an automatic `@types` name differently (one capsule's own
+  `@types/jest` against the capsules root's, say) is reused only for all the components it compiles together:
+  TypeScript's build mode resolves a `/// <reference types>` in a package its projects share once for all of them,
+  so a component compiled alone could get another program than in an uncached build.
+
   Inputs besides the components' files: the env's dir, the files the compiler's config names outside the capsules
   (the tsconfig `extends` chain, absolute paths, a Babel plugin's file options - by content), browserslist's config
   files (from the workspace and the capsules root up), the packages in every `node_modules` above the capsules root
@@ -76,7 +81,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Every task the build's cache keeps (tests, lint, preview bundles, compile output) is keyed on the whole
   environment, but for variables that change from run to run, terminal to terminal or branch to branch and can't
   change a result: another value of any other variable is a miss. Left out: a shell's, a terminal's or a coding
-  agent's session (`*SESSION*`, `CLAUDE_*`, `HOSTNAME`, `TMPDIR`, terminals' own variables), version managers'
+  agent's session (`*SESSION*`, `CLAUDE_*`, `HOSTNAME`, `TMPDIR`, terminals' own variables), an IDE's or a shell's
+  interactive tools and login (`EDITOR`, `VISUAL`, `PAGER`, `LESS*`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_PAGER`,
+  `MANPATH`, `COMMAND_MODE`, `Malloc*`, `USER`, `LOGNAME`), version managers'
   per-shell state (`FNM_MULTISHELL_PATH`, also as it appears in `PATH`; `__MISE_*`, `DIRENV_*`), tokens and secrets
   (`*_TOKEN`, `*_PASSWORD`, `*_SECRET*`, `*ACCESS_KEY*`, `*_JWT*`, `CI_REPOSITORY_URL`), `*_UUID`, CI run metadata
   on GitHub, GitLab, Bitbucket, Azure Pipelines, Jenkins, Buildkite and CircleCI (run, job and pipeline ids and
@@ -89,7 +96,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Test and lint results are also keyed on the files the tester's and the linter's config names outside the
   capsules, the env and installed packages (a Jest config's `setupFiles`, `globalSetup`, transforms, module mappers,
   a snapshot resolver; ESLint's plugins and `parserOptions.project`), by content. A config naming a pattern
-  outside those, or one that is a function or ESM/TypeScript bitx can't load, isn't cached. Not keyed: a file a test
+  outside those, or one that is a function or TypeScript bitx can't load, isn't cached (an `.mjs` config, as
+  Vitest's often is, is loaded with `import()`). Not keyed: a file a test
   reads at run time from outside its component (a fixture by a path from `process.cwd()`), the OS time zone and
   locale when `TZ`/`LANG` aren't set, and an undeclared dependency reached only through the capsules root's
   `node_modules`. Test and lint results survive a version bump, so a spec asserting its own package.json version
