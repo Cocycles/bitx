@@ -56,6 +56,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
 - On Windows, a build in a workspace at another path (another CI checkout directory, a moved or copied workspace)
   sharing `BITX_TASK_CACHE_DIR` now reuses its cached lint and test results: the workspace's path, as an install
   records it in `node_modules`, was part of every cache key there, so none were reused.
