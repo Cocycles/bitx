@@ -864,6 +864,8 @@ fn broke_off(url: &str, e: &dyn std::fmt::Display) -> anyhow::Error {
 fn json_body(resp: &mut ureq::http::Response<ureq::Body>, url: &str) -> Result<serde_json::Value> {
     resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json().map_err(|e| match e {
         ureq::Error::Io(io) if body_cut(io.kind()) => broke_off(url, &io),
+        // a body without a Content-Length (chunked) is parsed as it streams: a cut there is the parser's I/O error
+        ureq::Error::Json(j) if j.io_error_kind().is_some_and(body_cut) => broke_off(url, &j),
         e => anyhow!(e),
     })
 }
@@ -2202,21 +2204,43 @@ mod retry_tests {
     #[test]
     fn a_packument_cut_part_way_is_tried_again() {
         use std::io::{Read, Write};
-        let serve = |body: &'static str, length: usize| {
+        // the whole request read and the client's side drained before closing: Windows resets a connection closed with
+        // unread bytes, which would fail the request before its body
+        let serve_raw = |response: String| {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/x", l.local_addr().unwrap());
             std::thread::spawn(move || {
                 for mut s in l.incoming().flatten() {
-                    let _ = s.read(&mut [0u8; 4096]);
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = s.write_all(response.as_bytes());
+                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                    while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
                 }
             });
             url
+        };
+        let serve = |body: &'static str, length: usize| {
+            serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"))
         };
         let (regs, _dir) = regs_with("http://127.0.0.1", false, &[]);
         let d = Downloader::new();
         let cut = serve(r#"{"name":"x","versions":{"1.0.0":{"#, 4096);
         for e in [d.get_packument_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &cut, ABBREVIATED_METADATA, Duration::from_secs(30))] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
+        }
+        // chunked, cut inside a chunk: the body is parsed as it streams
+        let body = r#"{"name":"x","versions":{"1.0.0":{"#;
+        let chunked = serve_raw(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000\r\n{body}"));
+        for e in [d.get_packument_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30)), d.get_json_within(&regs, "http://127.0.0.1", &chunked, ABBREVIATED_METADATA, Duration::from_secs(30))] {
             let e = format!("{:#}", e.unwrap_err());
             assert!(e.contains("broke off") && transient(&e) && connection_level(&e), "{e}");
         }

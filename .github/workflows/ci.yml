@@ -260,7 +260,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: e2e-logs-${{ matrix.os }}-${{ matrix.shard }}
-          path: target/e2e-logs/
+          # the registry proxy's errors.log too: a shard cancelled at its time limit never reaches e2e.sh's copy of it
+          path: |
+            target/e2e-logs/
+            target/e2e-registry-cache/errors.log
       # each file's seconds on this runner: the shards' files together refresh scripts/e2e-timings.tsv, which deals the
       # files out (a file missing from it counts as 60s - 72 were, and the shard that got the slow ones ran twice as
       # long as the rest). Merged with: gh run download <run> -p 'e2e-timings-ubuntu-latest-*' and a sort

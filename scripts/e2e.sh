@@ -184,6 +184,7 @@ if [ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ]; then
   echo "registry proxy: $(wc -l <"$BITX_E2E_REGISTRY_CACHE/errors.log" | tr -d ' ') responses not sent whole:"
   head -20 "$BITX_E2E_REGISTRY_CACHE/errors.log" | sed 's/^/  /'
 fi
+[ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ] && cp "$BITX_E2E_REGISTRY_CACHE/errors.log" "$LOGS/registry-proxy-errors.log"
 [ -n "${OWN_REGISTRY_CACHE:-}" ] && rm -rf "$BITX_E2E_REGISTRY_CACHE"
 "$PY" - "$LOGS" "$WALL" <<'PY'
 import sys, os, re
