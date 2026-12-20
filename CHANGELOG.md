@@ -118,7 +118,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the install's variant of it, else a copy the build makes - as legacy's install binds peers; a dependency only a
   package's code uses doesn't count, and one its declarations import without depending on it gets the copy linked
   beside it. A leftover nested copy gives way to the root's, and a swap the build can't keep,
-  or a declared copy another component's types conflict with, is a warning naming the versions.
+  or a declared copy another component's types conflict with, is a warning naming the versions. The build's task
+  cache keys a package the build root fetched or made by its name, version and the type libraries it's bound to, so
+  a build binding it differently doesn't reuse another binding's test, lint or compile results.
 - `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
   `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
   own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version

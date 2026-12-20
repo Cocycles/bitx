@@ -699,7 +699,7 @@ fn package_version(dir: &Path) -> Option<String> {
 
 /// Where the build root keeps a package it fetched itself (a version the workspace's install has nowhere):
 /// `<root>/.bitx-packages/<name>@<version>`, beside the capsules, fresh every build.
-const PACKAGES_DIR: &str = ".bitx-packages";
+pub(crate) const PACKAGES_DIR: &str = ".bitx-packages";
 
 /// What [`root_packages`] decides: the capsules root's top (package → its real path: the workspace install's, or a
 /// copy the build root fetched) and each workspace component's own packages by its package name.
@@ -1309,8 +1309,7 @@ impl<'a> TypeBindings<'a> {
     // (only the compiles see the copy: a package only code reaches it from - another package's runtime dependency on
     // it - still loads the store's, so at run time the two can both load; legacy's install has one copy of each)
     fn make(&mut self, name: &str, at: &Path, version: &str, want: &HashMap<&str, PathBuf>) -> Result<PathBuf> {
-        let n = self.made.values().map(HashMap::len).sum::<usize>();
-        let dir = made_dir(self.fetched_dir, name, version, n)?;
+        let dir = made_dir(self.fetched_dir, name, version, &made_tag(self.fetched_dir, at, want))?;
         crate::build_store::copy_package(at, &dir)?;
         let from = self.deps_dir(name, at).ok_or_else(|| anyhow!("its dependencies aren't where the store links them"))?;
         let deps: Vec<(String, PathBuf)> = self.entries(&from).iter().filter(|(d, r)| !(d == name && r == at)).cloned().collect();
@@ -1345,11 +1344,26 @@ impl<'a> TypeBindings<'a> {
     }
 }
 
-/// Where the build root makes its copy of `name` at `version` (the `n`th it makes): `<fetched_dir>/<name>@<version>+
-/// types<n>`, always inside `fetched_dir` - a version that isn't a semver one (a git or `file:` dependency's
-/// package.json can say anything, `1.0.0/../../x`) is left out of the name, and a name that isn't a package name is
-/// an error.
-fn made_dir(fetched_dir: &Path, name: &str, version: &str, n: usize) -> Result<PathBuf> {
+/// What tells the build root's copies of a package apart (`tag`, see [`made_dir`]): a digest of the copy it's made
+/// from (`at`) and the copies it's bound to (`want`), by their paths in the build root - the same in every build that
+/// binds it the same (a path a task's output can name, as a compile's build info does), another for another binding.
+fn made_tag(fetched_dir: &Path, at: &Path, want: &HashMap<&str, PathBuf>) -> String {
+    let roots: Vec<PathBuf> = fetched_dir.parent().into_iter().flat_map(|r| [r.to_path_buf(), r.canonical().unwrap_or_else(|_| r.to_path_buf())]).collect();
+    let rel = |p: &Path| roots.iter().find_map(|r| p.strip_prefix(r).ok()).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let mut parts: Vec<String> = want.iter().map(|(n, p)| format!("{n}={}", rel(p))).collect();
+    parts.sort();
+    let text = format!("{}\n{}", rel(at), parts.join("\n"));
+    crate::hash::sha1_hex(text.as_bytes())[..12].to_string()
+}
+
+/// Where the build root makes its copy of `name` at `version` bound to the build's type libraries (`tag`: which
+/// binding, [`made_tag`]): `<fetched_dir>/<name>@<version>+types<tag>`, always inside `fetched_dir` - a version that
+/// isn't a semver one (a git or `file:` dependency's package.json can say anything, `1.0.0/../../x`) is left out of
+/// the name, and a name that isn't a package name, or a tag that isn't alphanumeric, is an error.
+fn made_dir(fetched_dir: &Path, name: &str, version: &str, tag: &str) -> Result<PathBuf> {
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(anyhow!("{tag:?} isn't a copy's tag"));
+    }
     let parts: Vec<&str> = name.split('/').collect();
     let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['\\', ':', '\0']);
     let shape = match parts.as_slice() {
@@ -1361,7 +1375,7 @@ fn made_dir(fetched_dir: &Path, name: &str, version: &str, n: usize) -> Result<P
         return Err(anyhow!("{name:?} isn't a package name"));
     }
     let version = crate::semver::Semver::parse(version).map(|_| format!("@{version}")).unwrap_or_default();
-    let dir = fetched_dir.join(format!("{name}{version}+types{n}"));
+    let dir = fetched_dir.join(format!("{name}{version}+types{tag}"));
     let inside = dir.strip_prefix(fetched_dir).is_ok_and(|rest| rest.components().all(|c| matches!(c, std::path::Component::Normal(_))));
     if !inside {
         return Err(anyhow!("{} isn't inside {}", dir.display(), fetched_dir.display()));
@@ -3166,15 +3180,31 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
     #[test]
     fn a_made_copys_dir_stays_inside_the_build_roots_packages() {
         let at = std::path::Path::new("/build/.bitx-packages");
-        assert_eq!(super::made_dir(at, "@ci/ui", "1.0.0", 2).unwrap(), at.join("@ci/ui@1.0.0+types2"));
-        assert_eq!(super::made_dir(at, "ui", "1.0.0-rc.1", 0).unwrap(), at.join("ui@1.0.0-rc.1+types0"));
+        assert_eq!(super::made_dir(at, "@ci/ui", "1.0.0", "a2").unwrap(), at.join("@ci/ui@1.0.0+typesa2"));
+        assert_eq!(super::made_dir(at, "ui", "1.0.0-rc.1", "0f").unwrap(), at.join("ui@1.0.0-rc.1+types0f"));
         for version in ["1.0.0/../../../../x", "../../x", "/etc", "1.0.0\\..\\..\\x", ""] {
-            let dir = super::made_dir(at, "@ci/ui", version, 3).unwrap();
-            assert_eq!(dir, at.join("@ci/ui+types3"), "{version}");
+            let dir = super::made_dir(at, "@ci/ui", version, "b3").unwrap();
+            assert_eq!(dir, at.join("@ci/ui+typesb3"), "{version}");
         }
         for name in ["..", "../x", "@ci/../../x", "@ci/ui/../../x", "/abs", "@ci", "a\\..\\b", "", "x/y"] {
-            assert!(super::made_dir(at, name, "1.0.0", 0).is_err(), "{name}");
+            assert!(super::made_dir(at, name, "1.0.0", "c0").is_err(), "{name}");
         }
+        for tag in ["", "../x", "a/b"] {
+            assert!(super::made_dir(at, "@ci/ui", "1.0.0", tag).is_err(), "{tag}");
+        }
+    }
+
+    /// A made copy's tag is its binding's, by the paths in the build root: the same in another build root, another
+    /// for another binding.
+    #[test]
+    fn a_made_copys_tag_is_its_bindings_wherever_the_build_root_is() {
+        let tag = |root: &str, types: &str| {
+            let root = std::path::Path::new(root);
+            let want: HashMap<&str, PathBuf> = [("@types/ci-react", root.join(format!("node_modules/.pnpm/@types+ci-react@{types}/node_modules/@types/ci-react")))].into();
+            super::made_tag(&root.join(".bitx-packages"), &root.join("node_modules/.pnpm/@ci+ui@1.0.0/node_modules/@ci/ui"), &want)
+        };
+        assert_eq!(tag("/one/root", "18.0.0"), tag("/another/root", "18.0.0"));
+        assert_ne!(tag("/one/root", "18.0.0"), tag("/one/root", "19.0.0"));
     }
 
     /// Declarations' imports, references and augmentations - not what their comments mention.

@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 
 const R: &str = "remote-scope";
 
-/// `@types/ci-react` 18.0.0 and 19.0.0 (each copy's `Element` branded by its own `unique symbol`: two copies don't
+/// `@types/ci-react` 17.0.0, 18.0.0 and 19.0.0 (each copy's `Element` branded by its own `unique symbol`: two copies don't
 /// type-check together; 18's `Only18` an API 19 doesn't have); `@ci/ui` 1.0.0 and 2.0.0, a UI library whose `ui()`
 /// returns `ci-react`'s `Element`, peering on it; and `@ci/tool`, whose code uses `@ci/ui` but whose declarations
 /// don't.
 fn registry(h: &Helper) {
     let reg = h.npm_registry(&["@types", "@ci"]);
     reg.publish_default_env_types(h);
-    for v in ["18.0.0", "19.0.0"] {
+    for v in ["17.0.0", "18.0.0", "19.0.0"] {
         let major = v.split('.').next().unwrap();
         let only = if major == "18" { "export interface Only18 {\n  readonly only: 18;\n}\n" } else { "" };
         reg.publish(
@@ -100,6 +100,20 @@ export class NodeEnv {
 }
 ";
 
+/// An env at `dir` composing Bit's node env whose policy gives its components `@types/ci-react` at `types` (as a
+/// React env's policy gives `@types/react`), and which Bit can't load: its components build with
+/// teambit.harmony/node, and the workspace's install doesn't apply its policy.
+fn unloadable_env(h: &Helper, dir: &str, types: &str) {
+    h.write(&format!("{dir}/index.ts"), NODE_ENV_INDEX);
+    h.write(&format!("{dir}/node-env.extension.ts"), &format!("{NODE_ENV_EXT}\nthrow new Error('a dependency of the env is missing');\n"));
+    h.write(&format!("{dir}/env.jsonc"), &serde_json::to_string_pretty(&json!({ "policy": { "dev": [{ "name": "@types/ci-react", "version": types, "hidden": true, "force": true }] } })).unwrap());
+    h.bit(&format!("add {dir}"));
+    let mut bitmap = h.bitmap();
+    let key = bitmap.as_object().unwrap().keys().find(|k| k.ends_with(dir)).unwrap().clone();
+    bitmap[&key]["config"] = json!({ "teambit.envs/env": {} });
+    h.write(".bitmap", &serde_json::to_string_pretty(&bitmap).unwrap());
+}
+
 /// The components' env gives them `@types/ci-react` 18.0.0 (as a React env's policy gives `@types/react`) and Bit
 /// can't load it (they build with teambit.harmony/node); the workspace's install keeps its root's 19.0.0, `@ci/ui`
 /// bound to it. The build's components' versions dedupe to 18.0.0, which the build root fetches for its top - beside
@@ -110,14 +124,7 @@ export class NodeEnv {
 fn the_build_root_binds_the_packages_it_holds_to_its_type_library() {
     let h = Helper::new_with_scope(R);
     registry(&h);
-    h.write("node-env/index.ts", NODE_ENV_INDEX);
-    h.write("node-env/node-env.extension.ts", &format!("{NODE_ENV_EXT}\nthrow new Error('a dependency of the env is missing');\n"));
-    h.write("node-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "dev": [{ "name": "@types/ci-react", "version": "18.0.0", "hidden": true, "force": true }] } })).unwrap());
-    h.bit("add node-env");
-    let mut bitmap = h.bitmap();
-    let key = bitmap.as_object().unwrap().keys().find(|k| k.ends_with("node-env")).unwrap().clone();
-    bitmap[&key]["config"] = json!({ "teambit.envs/env": {} });
-    h.write(".bitmap", &serde_json::to_string_pretty(&bitmap).unwrap());
+    unloadable_env(&h, "node-env", "18.0.0");
     components(&h, "");
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit(&format!("env set comp2 {R}/node-env"));
@@ -257,6 +264,66 @@ fn a_package_finding_its_type_library_up_the_dirs_gets_the_components_copy() {
     assert_eq!(package_version(&root.join("node_modules/@types/ci-react")), "19.0.0");
     let own = root.join("comp1/node_modules/@ci/ui3");
     assert_eq!(package_version(&real(&own.join("node_modules/@types/ci-react"))), "18.0.0");
+}
+
+/// comp1 lints in its env's build (bit-core's task_cache keeps the results); comp3 and comp5 re-export `@ci/ui` on an
+/// env giving them `@types/ci-react` 18.0.0, comp4 on one giving 17.0.0 - none of them in the workspace's install, so
+/// the build root fetches the one its components dedupe to and makes a copy of the root's `@ci/ui` bound to it. comp1
+/// reaches none of them, but its lint ran beside the build root's packages: a build whose root binds `@ci/ui` to
+/// another copy doesn't reuse its results, and one binding it to the same does. What the build root's packages put in
+/// the keys (`BITX_TASK_CACHE_DUMP`'s) names the made copy's binding - not only through another input that happens to
+/// see it, as the lint env's compile, which sees the root's `@types` - and is the same in every build binding it the
+/// same.
+#[test]
+fn a_cached_lint_is_reused_for_the_build_roots_binding_it_ran_with_only() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    unloadable_env(&h, "env18", "18.0.0");
+    unloadable_env(&h, "env17", "17.0.0");
+    h.write("lint-env/lint-env.bit-env.ts", crate::build_task_cache::LINT_ENV);
+    h.write("lint-env/index.ts", "export { LintEnv } from './lint-env.bit-env';\n");
+    h.bit("add lint-env");
+    h.bit("env set lint-env teambit.envs/env");
+    h.write("comp1/index.js", "module.exports = () => 'comp1';\n");
+    for c in ["comp3", "comp4", "comp5"] {
+        h.write(&format!("{c}/index.ts"), "export { ui } from '@ci/ui';\n");
+    }
+    for c in ["comp1", "comp3", "comp4", "comp5"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install @types/ci-react@19.0.0 @ci/ui@1.0.0");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/lint-env"));
+    h.bit(&format!("env set comp3 {R}/env18"));
+    h.bit(&format!("env set comp5 {R}/env18"));
+    h.bit(&format!("env set comp4 {R}/env17"));
+    h.bit("install");
+    let builds = std::cell::Cell::new(0);
+    // `build comp1 <with>`: whether its lint reused cached results, the version of `@ci/ui`'s `@types/ci-react`, and
+    // what the build root's packages put in the keys
+    let lint = |with: &str| {
+        builds.set(builds.get() + 1);
+        let dump = h.root.join(format!("dumps/{}", builds.get()));
+        let out = h.run_with(&format!("build comp1 {with}"), &[("BITX_TASK_CACHE_DUMP", &dump.to_string_lossy())]);
+        assert!(out.ok && !out.out.contains("error TS") && out.out.contains("StandInLint"), "{with}:\n{}", out.out);
+        let root = capsules_root(&h);
+        let ui = real(&root.join("node_modules/@ci/ui"));
+        assert!(ui.components().any(|c| c.as_os_str() == ".bitx-packages"), "{with}: the root's @ci/ui is a copy the build made: {}", ui.display());
+        let slug = format!("{}_node_modules-", root.file_name().unwrap().to_string_lossy());
+        let packages = fs::read_dir(&dump).unwrap().flatten().find(|e| e.file_name().to_string_lossy().contains(&slug)).map(|e| fs::read_to_string(e.path()).unwrap()).expect("the build root's packages in the keys");
+        (crate::build_task_cache::reused(&out.out, "StandInLint"), package_version(&bound_types(&root.join("node_modules/@ci/ui"))), packages)
+    };
+    let (first, bound, key18) = lint("comp3");
+    assert!(first.is_none() && bound == "18.0.0", "{first:?} {bound}");
+    let (again, _, key) = lint("comp3");
+    assert!(again.as_deref().is_some_and(|l| l.contains("1 of 1")), "the same build: {again:?}");
+    assert_eq!(key, key18, "the same build's");
+    let (other, bound, key17) = lint("comp4");
+    assert!(other.is_none() && bound == "17.0.0", "the root's @ci/ui bound to 17.0.0: {other:?} {bound}");
+    assert_ne!(key17, key18, "a build binding the root's @ci/ui to 17.0.0");
+    let (same, bound, key) = lint("comp5");
+    assert!(same.as_deref().is_some_and(|l| l.contains("1 of 1")) && bound == "18.0.0", "another build binding it to 18.0.0: {same:?} {bound}");
+    assert_eq!(key, key18, "another build binding it to 18.0.0");
 }
 
 /// The workspace's capsules root (not the preview bundle's dir beside it).
