@@ -211,6 +211,11 @@ pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     if let Some((k, folder)) = folder_kind(rel) {
         return info(Some(k), format!("in {folder}"));
     }
+    // a main method in a module nothing imports: a program (`java -cp … Main`)
+    let main = crate::java::main_file(dir);
+    if main.starts_with("src/main/") && std::fs::read_to_string(dir.join(&main)).is_ok_and(|s| s.contains("static void main(") || s.contains("fun main(")) {
+        return info(Some(APP), format!("has a main method ({})", main.rsplit('/').next().unwrap_or(&main)));
+    }
     if dir.join("src/main").is_dir() {
         return info(Some(LIBRARY), "a library module (src/main)".into());
     }

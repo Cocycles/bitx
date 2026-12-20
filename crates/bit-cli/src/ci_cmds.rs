@@ -106,7 +106,12 @@ fn switch_options(lane: &str, fetch: bool, skip_fetch: bool) -> bit_core::switch
 /// legacy's CI switch (forceOurs, the workspace's components only). In CI mode one line and the conflicts, without
 /// a terminal's hints (the background remote check, components unavailable on the target).
 fn ci_switch(st: &Style, lane: &str, fetch: bool) -> Result<()> {
-    let opts = switch_options(lane, fetch, false);
+    ci_switch_with(st, switch_options(lane, fetch, false))
+}
+
+/// `ci_switch` with its own options (`ci merge`'s switch to main: a component behind its main head isn't kept at its
+/// older files, `Strategy::ForceOursUnlessBehind`).
+fn ci_switch_with(st: &Style, opts: bit_core::switch::SwitchOptions) -> Result<()> {
     if !ci_mode() {
         return crate::remote_cmds::switch(&opts, false, true);
     }
@@ -2901,7 +2906,10 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         }
         sum.phase("switch");
         note(st, &format!("currently on lane {}, switching to main", l.name));
-        ci_switch(st, "main", false)?;
+        // (a component whose .bitmap version is behind its main head, or diverged from it - a dependent auto-snapped
+        // on a lane forked from an older main version - gets the head merged in, as the checkout to main head below
+        // does: kept, its older files would be tagged on top of the head)
+        ci_switch_with(st, bit_core::switch::SwitchOptions { strategy: bit_core::checkout::Strategy::ForceOursUnlessBehind, ..switch_options("main", false, false) })?;
         // components the lane created are new on main: tagged below as their first version
         let reset = bit_core::switch::reset_lane_components_to_new(&ws()?)?;
         if !reset.is_empty() {
@@ -2953,7 +2961,13 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     let strategy = match (&opts.auto_merge_resolve, opts.force_theirs) {
         (_, true) => bit_core::checkout::Strategy::ForceTheirs,
         (Some(s), _) => bit_core::checkout::Strategy::parse(s)?,
-        (None, false) => bit_core::checkout::Strategy::ForceOurs,
+        // legacy's forceOurs: the merged files in git win over main's head - except for a component whose .bitmap
+        // version is behind its head (the head tagged elsewhere, its .bitmap never committed back): its files in git
+        // are the older version's, so the head's are written (merged with the pull request's changes; a conflict
+        // stops the run). Kept under the head's version, the older files would be tagged on top of it, dropping what
+        // the head changed. (Legacy's forceOurs moves .bitmap and keeps them too; its run then stops with
+        // ComponentsPendingImport before tagging.)
+        (None, false) => bit_core::checkout::Strategy::ForceOursUnlessBehind,
     };
     let manual = opts.auto_merge_resolve.as_deref() == Some("manual");
     let w = ws()?;

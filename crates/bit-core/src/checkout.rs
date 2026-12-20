@@ -61,9 +61,38 @@ pub enum Strategy {
     Theirs,
     ForceOurs,
     ForceTheirs,
+    /// `ForceOurs`, except for a component whose target has versions its own version lacks (it's behind the target,
+    /// or diverged from it): its files are based on an older version, plus whatever the workspace changed - kept as
+    /// they are under the target's version, they'd revert what the target changed. Those are checked out as without a
+    /// strategy, from the version both share: unmodified since, the target's files; modified, merged with it; a
+    /// conflict stops the checkout. (`ci merge`'s switch to main and checkout to main head: a committed .bitmap behind
+    /// the scope's heads otherwise releases the older files on top of them.)
+    ForceOursUnlessBehind,
 }
 
 impl Strategy {
+    /// What `plan_files` applies to one component going from `from_hash` to `to_hash`, and the version its files
+    /// merge from: `ForceOursUnlessBehind` resolved to `None` with the closest version `from_hash` and `to_hash`
+    /// share - `from_hash` itself when it's behind, their fork point when they diverged (an auto-snap of a dependent
+    /// on a lane forked from an older main version) - or to `ForceOurs` when the target has nothing the workspace's
+    /// version lacks (an ancestor of it); any other strategy as it is, merged from `from_hash`.
+    fn for_component(self, repo: &Repository, id: &ComponentId, from_hash: &str, to_hash: &str) -> (Strategy, String) {
+        if self != Strategy::ForceOursUnlessBehind {
+            return (self, from_hash.to_string());
+        }
+        // (a history the local scope can't walk: not known to be behind, kept as forceOurs keeps it)
+        let common = if from_hash == to_hash { None } else { VersionGraph::load(repo, id).and_then(|g| g.common(from_hash, to_hash)).ok().flatten() };
+        match common {
+            Some(c) if c != to_hash => (Strategy::None, c),
+            _ => (Strategy::ForceOurs, from_hash.to_string()),
+        }
+    }
+
+    /// keeps the workspace's files (all of them, or all but those behind their target)
+    fn forces_ours(self) -> bool {
+        matches!(self, Strategy::ForceOurs | Strategy::ForceOursUnlessBehind)
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "manual" => Strategy::Manual,
@@ -465,7 +494,7 @@ fn bare_aspect_id(s: &str) -> &str {
 /// getLocalConfigMergeResult): the workspace's side is the version it's at with the local config on top, merged
 /// with `bitx merge`'s config merger; only the aspects set locally count (the others come from the version anyway).
 fn local_config_conflicts(repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap, plans: &[Plan], opts: &Options) -> Vec<crate::config_merge::ConfigMergeResult> {
-    if opts.to == To::Reset || matches!(opts.strategy, Strategy::ForceOurs | Strategy::ForceTheirs) {
+    if opts.to == To::Reset || opts.strategy.forces_ours() || opts.strategy == Strategy::ForceTheirs {
         return Vec::new();
     }
     let ctx = crate::merge::MergeContext::new(bitmap, &[]);
@@ -721,19 +750,28 @@ pub(crate) fn plan_component(
         report.skipped.push((id, format!("{} isn't in the local scope ({BIT} import it)", model.display_version(to_hash))));
         return Ok(None);
     };
-    // the workspace's version is the merge base: without it (a cold scope) every file would read as modified
-    if from_hash != to_hash && !id.scope.is_empty() && !has_version_and_files(repo, from_hash) {
-        if let Err(e) = fetch_version(repo, remote, &id, from_hash) {
+    // the workspace's version is the merge base (`ForceOursUnlessBehind`: the version it shares with the target):
+    // without it (a cold scope) every file would read as modified
+    let (strategy, base_hash) = opts.strategy.for_component(repo, &id, from_hash, to_hash);
+    if from_hash != to_hash && !id.scope.is_empty() && !has_version_and_files(repo, &base_hash) {
+        if let Err(e) = fetch_version(repo, remote, &id, &base_hash) {
             report.fetch_error = Some(format!("{e:#}"));
         }
     }
-    let base = Version::load(repo, from_hash)?;
+    let base = Version::load(repo, &base_hash)?;
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let dir_exists = ws.root.join(entry.root_dir()).is_dir();
     let on_disk = if dir_exists { component_files(ignore, entry.root_dir(), &nested)? } else { Vec::new() };
     let labels = (format!("{} modified", model.display_version(from_hash)), model.display_version(to_hash));
-    let plan = plan_files(repo, &id, entry, base.as_ref(), &target, &on_disk, dir_exists, opts, &labels)?;
+    let own_opts;
+    let file_opts = if strategy == opts.strategy {
+        opts
+    } else {
+        own_opts = Options { to: opts.to.clone(), patterns: Vec::new(), all: opts.all, strategy, workspace_only: opts.workspace_only };
+        &own_opts
+    };
+    let plan = plan_files(repo, &id, entry, base.as_ref(), &target, &on_disk, dir_exists, file_opts, &labels)?;
     let plan = Plan {
         from_hash: Some(from_hash.to_string()),
         from: model.display_version(from_hash),
@@ -763,7 +801,7 @@ pub(crate) fn plan_adopted(
     matches: &dyn Fn(&ComponentId) -> bool,
     report: &mut CheckoutReport,
 ) -> Result<Vec<Plan>> {
-    if !matches!(strategy, Strategy::ForceTheirs | Strategy::ForceOurs) {
+    if !strategy.forces_ours() && strategy != Strategy::ForceTheirs {
         return Ok(Vec::new());
     }
     let adopt: Vec<(ComponentId, String, String)> = bitmap
@@ -777,7 +815,7 @@ pub(crate) fn plan_adopted(
     for (id, head, dir) in adopt {
         for mut plan in plan_new_components(ws, repo, vec![(id, head)], root_dirs, report)? {
             plan.root_dir = dir.clone();
-            if strategy == Strategy::ForceOurs {
+            if strategy.forces_ours() {
                 plan.writes.clear();
             }
             plans.push(plan);
@@ -854,6 +892,19 @@ pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> 
         );
     }
     let unresolved: Vec<String> = plans.iter().filter(|p| !p.conflicts.is_empty()).map(|p| format!("{} ({})", p.id, p.conflicts.join(", "))).collect();
+    // (only a component behind its target was merged: never released with its older files, nor a guess between them)
+    if !unresolved.is_empty() && strategy == Strategy::ForceOursUnlessBehind {
+        bail!(
+            "{} component{} behind {} target version, and the workspace's files conflict with it:\n  {}\nnothing was written. \
+             the target has changes their .bitmap version doesn't: kept as they are, the files would drop them. \
+             check them out to it and resolve the conflicts ({BIT} checkout head), then commit .bitmap and the files; \
+             or rerun with --auto-merge-resolve <manual|ours|theirs> or --force-theirs",
+            unresolved.len(),
+            if unresolved.len() == 1 { " is" } else { "s are" },
+            if unresolved.len() == 1 { "its" } else { "their" },
+            unresolved.join("\n  ")
+        );
+    }
     if !unresolved.is_empty() && strategy == Strategy::None {
         bail!(
             "automatic merge failed for {} component{}:\n  {}\nnothing was written. rerun with --auto-merge-resolve <manual|ours|theirs>, --force-ours or --force-theirs",

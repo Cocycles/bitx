@@ -769,6 +769,21 @@ pub fn root_module_name(root: &Path) -> Option<String> {
     read_pom(root).and_then(|p| p.artifact_id).or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))
 }
 
+/// A root that is only a Java build - an aggregator pom (`<packaging>pom</packaging>`) or Gradle settings including
+/// projects - and no module of its own: its files (the root pom, `.mvn`, settings, build-logic, shared templates) are
+/// the workspace-root component its modules build with.
+pub fn is_aggregator_root(root: &Path) -> bool {
+    root_tool(root).is_some() && !is_module(root)
+}
+
+/// The main file of a root Java build: its pom, else its Gradle settings.
+pub fn root_build_file(root: &Path) -> String {
+    if root.join(POM).is_file() {
+        return POM.into();
+    }
+    GRADLE_SETTINGS.iter().find(|f| root.join(f).is_file()).map(|f| f.to_string()).unwrap_or_else(|| POM.into())
+}
+
 /// Bit's settings for a module (`bit.name`, `bit.scope`, `bit.kind`): Maven `<properties>`, else gradle.properties.
 pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
     let key = format!("bit.{key}");
@@ -816,6 +831,33 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
         let prop = |d: &Path| properties_file(d).into_iter().find(|(k, _)| k == "version").map(|(_, v)| v);
         prop(dir).or_else(|| prop(root))
     })
+    // the root build script's own, then the one version the build's convention plugins set (okhttp's
+    // `version = "5.6.0-SNAPSHOT"` in build-logic's base conventions)
+    .or_else(|| gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| gradle_version(&b)).map(|v| v.value))
+    .or_else(|| convention_version(root))
+}
+
+/// The version the convention plugins of a Gradle build's included builds (and buildSrc) set at their top level, when
+/// they agree on one.
+fn convention_version(root: &Path) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = included_builds(&gradle_settings(root)?).into_iter().map(|d| root.join(d)).collect();
+    dirs.push(root.join("buildSrc"));
+    let mut found: Vec<String> = Vec::new();
+    for d in dirs.into_iter().filter(|d| d.is_dir() && d.starts_with(root)) {
+        let walk = ignore::WalkBuilder::new(d.join("src")).max_depth(Some(8)).build();
+        for e in walk.flatten() {
+            let name = e.file_name().to_string_lossy();
+            if !(name.ends_with(".gradle.kts") || name.ends_with(".gradle")) {
+                continue;
+            }
+            if let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|s| gradle_version(&s)) {
+                if !found.contains(&v.value) {
+                    found.push(v.value);
+                }
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 /// A pom value with its `${property}`s from the module's pom and the poms above it to the workspace root (Maven's
@@ -925,6 +967,33 @@ fn gradle_plugins(build: &str) -> Vec<String> {
 
 // ---- the build tool --------------------------------------------------------------------------------------------
 
+/// A module's main source sets: `src/main`, and Kotlin Multiplatform's `src/<target>Main` (`commonMain`, `jvmMain`,
+/// `androidMain`, …) - not its tests'.
+pub fn main_source_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n == "main" || (n.ends_with("Main") && n.len() > 4)))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// A source file's directory under its source root, as a package path: `src/jvmMain/kotlin/okhttp3/tls/X.kt` →
+/// `okhttp3/tls`.
+pub fn source_package_dir(file: &str) -> String {
+    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let parts: Vec<&str> = dir.split('/').collect();
+    match parts.as_slice() {
+        ["src", _set, lang, rest @ ..] if matches!(*lang, "java" | "kotlin") => rest.join("/"),
+        ["src", _set, rest @ ..] => rest.join("/"),
+        _ => dir.to_string(),
+    }
+}
+
 /// The build tool's command at `root`: its wrapper when the repo has one, else the installed tool.
 fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     let (wrapper, name) = match t {
@@ -932,8 +1001,26 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
         BuildTool::Gradle => (if cfg!(windows) { "gradlew.bat" } else { "gradlew" }, "gradle"),
     };
     let w = root.join(wrapper);
-    let program = if w.is_file() { w } else { crate::platform::which(name).with_context(|| format!("{name} isn't installed (and the repo has no ./{wrapper})"))? };
-    let mut cmd = Command::new(program);
+    let mut cmd = if w.is_file() {
+        // (a wrapper checked out without its executable bit - from a version, or a zip - runs through sh)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&w).is_ok_and(|m| m.permissions().mode() & 0o111 == 0) {
+                let mut c = Command::new("sh");
+                c.arg(&w);
+                c
+            } else {
+                Command::new(&w)
+            }
+        }
+        #[cfg(not(unix))]
+        Command::new(&w)
+    } else {
+        Command::new(crate::platform::which(name).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(if t == BuildTool::Maven { crate::tools::Tool::Maven } else { crate::tools::Tool::Gradle }, &format!("building with {name}"))))?)
+    };
+    // (no JDK check of bitx's own: Maven and Gradle find theirs - Homebrew's keg-only openjdk through its own
+    // wrapper, with no JAVA_HOME and only macOS's /usr/bin/java stub on PATH)
     cmd.current_dir(root).stdin(Stdio::null());
     match t {
         BuildTool::Maven => cmd.args(["-B", "-q"]),
@@ -1019,6 +1106,14 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
         BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "dependencies")).stdout(Stdio::null()),
     };
     let ok = cmd.status().context("running the build tool")?.success();
+    // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
+    // SNAPSHOT siblings aren't published anywhere: the prefetch fails where the build itself resolves them.
+    // Compile resolves what it needs, and reports a dependency that really is missing)
+    if !ok && t == BuildTool::Maven {
+        crate::progress::log("java install: Maven's dependency prefetch didn't complete (go-offline asks for the build's own modules); compile resolves the rest");
+        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete - often only the build's own modules, which aren't published; compile resolves what it needs and says what's missing");
+        return Ok(Installed::Done);
+    }
     if !ok {
         return Ok(Installed::Failed);
     }
@@ -1084,6 +1179,469 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
         }
     }
     Ok(copied > 0)
+}
+
+/// The builds Gradle settings include (`includeBuild("build-logic")`, `includeBuild 'plugins'`), by their paths.
+fn included_builds(settings: &str) -> Vec<String> {
+    let code = strip_comments(settings);
+    let mut out = Vec::new();
+    let mut rest = code.as_str();
+    while let Some(i) = rest.find("includeBuild") {
+        let after = &rest[i + "includeBuild".len()..];
+        rest = after;
+        let args: String = match after.trim_start().strip_prefix('(') {
+            Some(a) => a[..a.find(')').unwrap_or(a.len())].to_string(),
+            None => after.lines().next().unwrap_or_default().to_string(),
+        };
+        if let Some(p) = quoted(&args).into_iter().next() {
+            let p = normalize(&p);
+            if !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The build tool's command at `root` (its wrapper first), for a command bitx runs on a module's behalf.
+pub fn command(root: &Path, t: BuildTool) -> Result<Command> {
+    tool(root, t)
+}
+
+/// Gradle task paths for `dirs` (relative to the build root).
+pub fn tasks(dirs: &[String], task: &str) -> Vec<String> {
+    gradle_tasks(dirs, task)
+}
+
+/// Whether a Gradle project applies (or configures) the application plugin: `gradle run` runs it.
+pub fn applies_application(dir: &Path) -> bool {
+    let Some(build) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+    gradle_plugins(&build).iter().any(|p| p == "application" || p == "org.springframework.boot") || build.lines().any(|l| l.trim_start().starts_with("application {") || l.trim_start().starts_with("application{"))
+}
+
+/// The module's main class (`com.acme.Cli`; a Kotlin file's top-level `main`: `com.acme.CliKt`), from its main file.
+pub fn main_class(dir: &Path) -> Option<String> {
+    let main = main_file(dir);
+    let src = std::fs::read_to_string(dir.join(&main)).ok()?;
+    if !(src.contains("static void main(") || src.contains("fun main(")) {
+        return None;
+    }
+    let stem = main.rsplit('/').next()?.rsplit_once('.')?.0.to_string();
+    let class = if main.ends_with(".kt") { format!("{stem}Kt") } else { stem };
+    Some(match declared_package(&src) {
+        Some(pkg) if !pkg.is_empty() => format!("{pkg}.{class}"),
+        _ => class,
+    })
+}
+
+/// The build a module builds through: the workspace root's when it has one (a pom or a Gradle build), else the
+/// nearest Gradle settings above the module, else its topmost pom - a Java build in a folder of a polyglot repository
+/// (`backend/`), or a sign's layout of one (`repo/`).
+pub fn build_root(ws_root: &Path, module: &Path) -> Option<PathBuf> {
+    if root_tool(ws_root).is_some() {
+        return Some(ws_root.to_path_buf());
+    }
+    let mut topmost = None;
+    for anc in module.ancestors() {
+        if same_path(anc, ws_root) || !anc.starts_with(ws_root) {
+            break;
+        }
+        if gradle_settings(anc).is_some() {
+            return Some(anc.to_path_buf());
+        }
+        if anc.join(POM).is_file() {
+            topmost = Some(anc.to_path_buf());
+        }
+    }
+    topmost
+}
+
+/// The modules (`dirs`, from the workspace root) by the build each builds through: (its root, the modules' paths
+/// from it, their paths from the workspace root).
+pub fn by_build_root(ws_root: &Path, dirs: &[String]) -> Vec<(PathBuf, Vec<String>, Vec<String>)> {
+    let mut out: Vec<(PathBuf, Vec<String>, Vec<String>)> = Vec::new();
+    for d in dirs {
+        let abs = ws_root.join(d);
+        let Some(root) = build_root(ws_root, &abs) else { continue };
+        let rel = abs.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let rel = if rel.is_empty() { ".".to_string() } else { rel };
+        match out.iter_mut().find(|(r, _, _)| *r == root) {
+            Some((_, rels, origs)) => {
+                rels.push(rel);
+                origs.push(d.clone());
+            }
+            None => out.push((root, vec![rel], vec![d.clone()])),
+        }
+    }
+    out
+}
+
+/// A pom's `<parent><relativePath>` (Maven's default `../pom.xml`; an empty one: none in the repository), when it
+/// has a parent.
+fn parent_relative_path(src: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(src).ok()?;
+    let parent = child(doc.root_element(), "parent")?;
+    match child(parent, "relativePath") {
+        Some(n) => Some(n.text().unwrap_or_default().trim().to_string()).filter(|p| !p.is_empty()),
+        None => Some("../pom.xml".into()),
+    }
+}
+
+/// A file no version records (`rel` from a build's root): Gradle's `gradle.properties` - where a build keeps its
+/// signing and publishing passwords - and anything in a `.gradle` folder (Gradle's project cache, `~/.gradle`).
+pub fn private_build_file(rel: &str) -> bool {
+    let rel = rel.replace('\\', "/");
+    rel.split('/').any(|s| s == ".gradle") || rel.rsplit('/').next() == Some("gradle.properties")
+}
+
+/// Which of a build's root files a version may record: inside the root (a symlink's target too), never a private
+/// one ([`private_build_file`]), Gradle's user home or a file the workspace ignores - by the rules its file listing
+/// applies, in a git repository or not (the root .bitignore / .gitignore, `ignoredFiles`, Bit's own lists), and by
+/// each folder's own .bitignore / .gitignore between the root and the file.
+struct BuildFileFilter {
+    root: PathBuf,
+    root_c: PathBuf,
+    ignore: Option<crate::workspace::files::WorkspaceIgnore>,
+    gradle_home: Option<PathBuf>,
+}
+
+impl BuildFileFilter {
+    fn new(root: &Path) -> Self {
+        let gradle_home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).unwrap_or_else(|| crate::platform::home_dir().join(".gradle"));
+        Self {
+            root: root.to_path_buf(),
+            root_c: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            // (rules it can't read: nothing is recorded - the workspace's file listing fails on them too)
+            ignore: crate::workspace::files::WorkspaceIgnore::new(root, false).ok(),
+            gradle_home: gradle_home.canonicalize().ok(),
+        }
+    }
+
+    /// `path`'s key (its path from the root) when a version may record it.
+    fn key(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
+        let canonical = path.canonicalize().ok()?;
+        if rel.is_empty() || private_build_file(&rel) || !canonical.starts_with(&self.root_c) || self.gradle_home.as_ref().is_some_and(|h| canonical.starts_with(h)) {
+            return None;
+        }
+        if self.ignore.as_ref().is_none_or(|i| i.is_ignored(&rel)) {
+            return None;
+        }
+        // (the folders' own ignore files, as a component's: its .bitignore, else its .gitignore)
+        let mut d = path.parent();
+        while let Some(dir) = d {
+            if dir == self.root || !dir.starts_with(&self.root) {
+                break;
+            }
+            let own = [".bitignore", ".gitignore"].iter().map(|f| dir.join(f)).find(|p| p.is_file());
+            if let Some(own) = own {
+                let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+                if b.add(&own).is_some() {
+                    return None;
+                }
+                let Ok(g) = b.build() else { return None };
+                if g.matched_path_or_any_parents(path.strip_prefix(dir).ok()?, false).is_ignore() {
+                    return None;
+                }
+            }
+            d = dir.parent();
+        }
+        Some(rel)
+    }
+}
+
+/// The build files a module needs from outside its own directory, by their paths from the root: Maven's poms from
+/// the root down to the module and its `<parent>` chain (by relativePath); Gradle's settings, root build script and
+/// version catalogs, and its included builds' files. Never `gradle.properties` nor a file the workspace ignores
+/// ([`BuildFileFilter`]): the graph is uploaded with the version.
+pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let filter = BuildFileFilter::new(root);
+    let add = |out: &mut Vec<(String, String)>, path: &Path| {
+        if let Some(r) = filter.key(path) {
+            if !out.iter().any(|(k, _)| *k == r) {
+                if let Ok(src) = std::fs::read_to_string(path) {
+                    out.push((r, src));
+                }
+            }
+        }
+    };
+    match root_tool(root) {
+        Some(BuildTool::Maven) => {
+            let module = root.join(dir);
+            // the poms above the module, up to the root
+            let mut a = module.parent();
+            while let Some(d) = a {
+                if d.join(POM).is_file() {
+                    add(&mut out, &d.join(POM));
+                }
+                if same_path(d, root) {
+                    break;
+                }
+                a = d.parent();
+            }
+            // its parent chain, wherever relativePath puts it in the repository
+            let mut pom = module.join(POM);
+            for _ in 0..16 {
+                let Some(rp) = std::fs::read_to_string(&pom).ok().and_then(|s| parent_relative_path(&s)) else { break };
+                let target = pom.parent().unwrap_or(root).join(&rp);
+                let target = if target.is_dir() { target.join(POM) } else { target };
+                let Ok(target) = target.canonicalize() else { break };
+                if !target.starts_with(root.canonicalize().unwrap_or(root.to_path_buf())) || !target.is_file() {
+                    break;
+                }
+                // (by its path under the root as given: the filter keys paths from it)
+                let root_c = root.canonicalize().unwrap_or(root.to_path_buf());
+                if let Ok(r) = target.strip_prefix(&root_c) {
+                    add(&mut out, &root.join(r));
+                }
+                pom = target;
+            }
+        }
+        Some(BuildTool::Gradle) => {
+            // (never gradle.properties: it holds the build's signing and publishing passwords)
+            for f in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"] {
+                if root.join(f).is_file() {
+                    add(&mut out, &root.join(f));
+                }
+            }
+            for e in std::fs::read_dir(root.join("gradle")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().ends_with(".versions.toml") {
+                    add(&mut out, &e.path());
+                }
+            }
+            // the builds the settings include (`includeBuild("build-logic")`: convention plugins) and buildSrc:
+            // every file of theirs but their outputs
+            let settings = gradle_settings(root).unwrap_or_default();
+            let mut included: Vec<String> = included_builds(&settings);
+            if root.join("buildSrc").is_dir() {
+                included.push("buildSrc".into());
+            }
+            for inc in included {
+                let dir = root.join(&inc);
+                if !dir.is_dir() || !dir.starts_with(root) {
+                    continue;
+                }
+                // (their .gitignore files outside a git repository too; the filter applies the workspace's rules)
+                let walk = ignore::WalkBuilder::new(&dir).hidden(true).git_ignore(true).require_git(false).max_depth(Some(16)).filter_entry(|e| !matches!(e.file_name().to_str(), Some("build" | ".gradle" | "out" | "target"))).build();
+                for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
+                    if e.metadata().is_ok_and(|m| m.len() <= 512 * 1024) {
+                        add(&mut out, e.path());
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    out.sort();
+    out
+}
+
+/// A Java module's bitx graph (schema `bitx/1`): its directory in the build, the workspace modules it builds with -
+/// each `id@version` at its directory - and the root build files it needs ([`root_build_files`]). `bitx sign` lays
+/// them out as they are in the repository and builds the module with its own build tool. (Maven and Gradle have no
+/// lock: external dependencies resolve from the poms' and build scripts' versions, as the repository's build does.)
+pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]) -> Option<Vec<u8>> {
+    // (the root build files of every module it lays out: a dependency under another folder needs that folder's pom)
+    let mut files = root_build_files(root, dir);
+    for (_, d) in deps.iter().filter(|(_, d)| d != "." ) {
+        for f in root_build_files(root, d) {
+            if !files.iter().any(|(k, _)| *k == f.0) {
+                files.push(f);
+            }
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return None;
+    }
+    let mut packages = serde_json::Map::new();
+    let edges: Vec<serde_json::Value> = deps.iter().map(|(_, d)| serde_json::json!({ "id": format!("module:{d}") })).collect();
+    packages.insert(format!("module:{dir}"), serde_json::json!({ "component": id, "dir": dir, "dependencies": edges }));
+    for (dep, d) in deps {
+        packages.insert(format!("module:{d}"), serde_json::json!({ "component": dep, "dir": d }));
+    }
+    let workspace: serde_json::Map<String, serde_json::Value> = files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+    let graph = serde_json::json!({ "schemaVersion": "bitx/1", "root": format!("module:{dir}"), "packages": packages, "workspace": workspace });
+    serde_json::to_vec(&crate::toolchain::canonical(graph)).ok()
+}
+
+/// A path a version's graph names, as one that stays inside the folder it's laid out in: relative, `/`-separated,
+/// with no `..`, no root and no drive. None for anything else - a Version is data from a scope, and sign writes
+/// where it says (Ripple runs it on a CI host).
+pub fn contained_path(rel: &str) -> Option<String> {
+    let rel = rel.replace('\\', "/");
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.iter().any(|p| *p == "..") {
+        return None;
+    }
+    Some(if parts.is_empty() { ".".into() } else { parts.join("/") })
+}
+
+/// The root build files a Java graph recorded, written into `root` (a sign's workspace, the modules laid out where
+/// they are in their repository): each pom's `<module>`s and the Gradle settings' includes kept to the modules that
+/// are there, so the build tool builds them and nothing it doesn't have.
+pub fn lay_out_root(root: &Path, files: &[(String, String)]) -> Result<()> {
+    // (only paths inside the layout: a graph's keys are a scope's data)
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(rel, src)| contained_path(rel).filter(|r| r != ".").map(|r| (r, src.clone())).ok_or_else(|| anyhow::anyhow!("the version's build files name a path outside its layout: {rel}")))
+        .collect::<Result<_>>()?;
+    let files = &files;
+    // (every file first: a pom keeps a module when the module's pom is there - an intermediate one written here too)
+    for (rel, src) in files {
+        let path = root.join(rel);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        std::fs::write(&path, src)?;
+    }
+    for (rel, src) in files {
+        let path = root.join(rel);
+        let dir = path.parent().unwrap_or(root).to_path_buf();
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if name == POM {
+            std::fs::write(&path, keep_present_modules(src, &dir))?;
+        } else if name.starts_with("settings.gradle") && !rel.contains('/') {
+            std::fs::write(&path, keep_present_projects(src, root))?;
+        }
+    }
+    Ok(())
+}
+
+/// A pom with only the `<module>` entries whose directory (or pom) is under `dir`.
+fn keep_present_modules(src: &str, dir: &Path) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("<module>") {
+        let Some(j) = rest[i..].find("</module>").map(|j| i + j + "</module>".len()) else { break };
+        let module = rest[i + "<module>".len()..j - "</module>".len()].trim();
+        out.push_str(&rest[..i]);
+        let target = dir.join(module);
+        if (target.is_dir() && target.join(POM).is_file()) || (target.is_file() && module.ends_with(".xml")) {
+            out.push_str(&rest[i..j]);
+        }
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Gradle settings with their includes (and the projects' `projectDir` / `name` assignments) replaced by the
+/// projects whose directories are under `root`: everything else the settings configure (plugin management,
+/// repositories, version catalogs) stays.
+fn keep_present_projects(src: &str, root: &Path) -> String {
+    let kept: Vec<GradleProject> = gradle_projects(src).into_iter().filter(|p| root.join(&p.dir).is_dir()).collect();
+    let mut out = String::new();
+    let mut skipping_parens = false;
+    let mut skipping_commas = false;
+    for line in src.lines() {
+        let t = line.trim_start();
+        if skipping_parens {
+            skipping_parens = !line.contains(')');
+            continue;
+        }
+        if skipping_commas {
+            skipping_commas = t.trim_end().ends_with(',');
+            continue;
+        }
+        let is_include = t.strip_prefix("include").is_some_and(|r| r.starts_with(['(', ' ', '\t']));
+        if is_include {
+            if t.contains('(') && !t.contains(')') {
+                skipping_parens = true;
+            } else if !t.contains('(') && t.trim_end().ends_with(',') {
+                skipping_commas = true;
+            }
+            continue;
+        }
+        if t.starts_with("project(") && (t.contains(".projectDir") || t.contains(".name")) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("\n// bitx sign: the modules laid out for this build\n");
+    for p in &kept {
+        let path = format!(":{}", p.path.replace('/', ":"));
+        out.push_str(&format!("include(\"{path}\")\n"));
+        if p.dir != p.path {
+            out.push_str(&format!("project(\"{path}\").projectDir = file(\"{}\")\n", p.dir));
+        }
+    }
+    out
+}
+
+/// A Java graph's layout, when it is one ([`version_graph`]): its root build files, and each module it lays out
+/// (`id@version` or the root's bare id) at its directory.
+pub fn graph_layout(g: &serde_json::Value) -> Option<(Vec<(String, String)>, Vec<(String, String)>)> {
+    let files: Vec<(String, String)> = g["workspace"].as_object()?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    let root = g["root"].as_str()?;
+    g["packages"][root]["dir"].as_str()?;
+    // (a module's folder only inside the layout: a graph naming another is not a Java graph sign lays out)
+    let modules: Vec<(String, String)> = g["packages"].as_object()?.values().filter_map(|n| Some((n["component"].as_str()?.to_string(), n["dir"].as_str()?.to_string()))).collect();
+    if modules.iter().any(|(_, d)| contained_path(d).is_none()) || files.iter().any(|(k, _)| contained_path(k).is_none_or(|r| r == ".")) {
+        return None;
+    }
+    let modules = modules.into_iter().map(|(c, d)| (c, contained_path(&d).unwrap_or_default())).collect();
+    Some((files, modules))
+}
+
+/// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
+/// module's repository, where the module was at `original`): written next to the module in this workspace (at
+/// `<module's folder>/../<parent artifactId>/pom.xml`, without its `<modules>`), its parent's in turn, and the
+/// module's `<relativePath>` pointed at it - so what the module inherits (dependency versions, plugins, the Java
+/// release) resolves here. None: the module has no parent, or one the recorded build doesn't have (Maven resolves
+/// it from a repository).
+pub fn bring_parent(root: &Path, dir: &str, original: &str, files: &[(String, String)]) -> Result<Option<String>> {
+    let pom_path = root.join(dir).join(POM);
+    let Ok(src) = std::fs::read_to_string(&pom_path) else { return Ok(None) };
+    let Some(rp) = parent_relative_path(&src) else { return Ok(None) };
+    let mut key = normalize(&format!("{original}/{rp}"));
+    if !key.ends_with(POM) {
+        key = normalize(&format!("{key}/{POM}"));
+    }
+    let Some((_, parent_src)) = files.iter().find(|(k, _)| *k == key) else { return Ok(None) };
+    let Some(artifact) = parse_pom(parent_src).and_then(|p| p.artifact_id) else { return Ok(None) };
+    let module_parent = Path::new(dir).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    // (the artifactId is a scope's data: a folder name, never a path - `..`, a root or a drive (`C:\x`) would write
+    // the pom outside the workspace)
+    let target = Some(artifact.as_str())
+        .filter(|a| !a.contains(['/', '\\']))
+        .and_then(contained_path)
+        .filter(|a| a != ".")
+        .and_then(|a| if module_parent.is_empty() { Some(a) } else { contained_path(&format!("{module_parent}/{a}")) })
+        .filter(|t| t != ".")
+        .ok_or_else(|| anyhow::anyhow!("the parent pom's artifactId isn't a folder name: {artifact}"))?;
+    let mut written = None;
+    if !root.join(&target).join(POM).is_file() {
+        std::fs::create_dir_all(root.join(&target))?;
+        // (no modules of its own here: it's only inherited from)
+        std::fs::write(root.join(&target).join(POM), keep_present_modules(parent_src, Path::new("/nonexistent-bitx-dir")))?;
+        let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        bring_parent(root, &target, &parent_original, files)?;
+        written = Some(format!("{target}/{POM} ({artifact}, the parent pom it inherits from)"));
+    }
+    let depth = dir.split('/').filter(|s| !s.is_empty()).count();
+    let relative = format!("{}{target}/{POM}", "../".repeat(depth));
+    std::fs::write(&pom_path, with_relative_path(&src, &relative))?;
+    Ok(written)
+}
+
+/// A pom whose `<parent>` has `<relativePath>` set to `relative`.
+fn with_relative_path(src: &str, relative: &str) -> String {
+    let (Some(start), Some(end)) = (src.find("<parent>"), src.find("</parent>")) else { return src.to_string() };
+    let block = &src[start..end];
+    let new_block = match (block.find("<relativePath"), block.find("</relativePath>")) {
+        (Some(a), Some(b)) => format!("{}<relativePath>{relative}{}", &block[..a], &block[b..]),
+        _ => match block.find("<relativePath/>") {
+            Some(a) => format!("{}<relativePath>{relative}</relativePath>{}", &block[..a], &block[a + "<relativePath/>".len()..]),
+            None => format!("{block}<relativePath>{relative}</relativePath>"),
+        },
+    };
+    format!("{}{new_block}{}", &src[..start], &src[end..])
 }
 
 #[cfg(test)]
@@ -1177,6 +1735,136 @@ include 'groovy',
         assert!(env.import_matches("com.acme.money.format", "com.acme.money"));
         assert!(!env.import_matches("com.acme.moneyx.Money", "com.acme.money"));
         assert!(!env.import_matches("com.acme.money.fx.Rate", "com.acme.money"));
+    }
+
+    #[test]
+    fn a_graphs_paths_stay_inside_the_layout() {
+        assert_eq!(contained_path("api/pom.xml").as_deref(), Some("api/pom.xml"));
+        assert_eq!(contained_path("./a/./b").as_deref(), Some("a/b"));
+        assert_eq!(contained_path(".").as_deref(), Some("."));
+        for bad in ["../x", "a/../../x", "/etc/passwd", "C:\\x", "a\\..\\..\\x", ""] {
+            assert_eq!(contained_path(bad), None, "{bad}");
+        }
+        let d = std::env::temp_dir().join(format!("bitx-java-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = lay_out_root(&d.join("repo"), &[("../escaped.txt".into(), "x".into())]).unwrap_err();
+        assert!(e.to_string().contains("outside its layout"), "{e}");
+        assert!(!d.join("escaped.txt").exists());
+        let g = serde_json::json!({ "root": "module:a", "packages": { "module:a": { "component": "s/a", "dir": "../../tmp/a" } }, "workspace": { "pom.xml": "<project/>" } });
+        assert!(graph_layout(&g).is_none(), "a module folder outside the layout isn't laid out");
+        let g = serde_json::json!({ "root": "module:a", "packages": { "module:a": { "component": "s/a", "dir": "a" } }, "workspace": { "/etc/x": "y" } });
+        assert!(graph_layout(&g).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_graph_never_records_gradle_properties_nor_ignored_files() {
+        // (a temp folder: no git repository - the workspace's own ignore rules apply all the same)
+        let d = std::env::temp_dir().join(format!("bitx-java-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["money", "gradle", "buildSrc/src", "build-logic", ".gradle/8.10"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle.kts", "rootProject.name = \"shop\"\nincludeBuild(\"build-logic\")\ninclude(\":money\")\n");
+        w("build.gradle.kts", "plugins { java }\n");
+        w("money/build.gradle.kts", "plugins { `java-library` }\n");
+        w("gradle.properties", "signing.password=hunter2\nossrhPassword=hunter3\n");
+        w("gradle/libs.versions.toml", "[versions]\n");
+        w("gradle/local.versions.toml", "[versions]\n");
+        w(".gitignore", "gradle/local.versions.toml\nbuildSrc/secret.txt\n");
+        w("buildSrc/build.gradle.kts", "plugins { `kotlin-dsl` }\n");
+        w("buildSrc/gradle.properties", "token=hunter4\n");
+        w("buildSrc/secret.txt", "hunter5\n");
+        w("buildSrc/.gitignore", "local.txt\n");
+        w("buildSrc/local.txt", "hunter6\n");
+        w("buildSrc/src/Conv.kt", "class Conv\n");
+        w("build-logic/build.gradle.kts", "plugins { `kotlin-dsl` }\n");
+        w("build-logic/gradle.properties", "key=hunter7\n");
+        w(".gradle/8.10/cache.properties", "hunter8\n");
+        let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["build-logic/build.gradle.kts", "build.gradle.kts", "buildSrc/build.gradle.kts", "buildSrc/src/Conv.kt", "gradle/libs.versions.toml", "settings.gradle.kts"], "{keys:?}");
+        let graph = String::from_utf8(version_graph(&d, "money", "acme.shop/money", &[]).unwrap()).unwrap();
+        assert!(!graph.contains("hunter") && !graph.contains("gradle.properties"), "{graph}");
+        // a root build file the workspace ignores isn't recorded either (its .bitignore replaces its .gitignore)
+        w(".bitignore", "build.gradle.kts\n");
+        let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
+        assert!(!keys.contains(&"build.gradle.kts".to_string()) && keys.contains(&"gradle/local.versions.toml".to_string()), "{keys:?}");
+        std::fs::remove_file(d.join(".bitignore")).unwrap();
+        // the workspace-root component lists what the graph records: never gradle.properties nor Gradle's cache
+        let ws = crate::workspace::files::WorkspaceIgnore::new(&d, false).unwrap();
+        let files: Vec<String> = crate::workspace::files::component_files(&ws, ".", &["money".to_string()]).unwrap().into_iter().map(|f| f.relative_path).collect();
+        assert!(files.contains(&"settings.gradle.kts".to_string()) && files.contains(&"buildSrc/src/Conv.kt".to_string()), "{files:?}");
+        assert!(!files.iter().any(|f| f.ends_with("gradle.properties") || f.starts_with(".gradle/") || f == "gradle/local.versions.toml"), "{files:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_parent_pom_is_never_written_outside_the_workspace() {
+        let d = std::env::temp_dir().join(format!("bitx-java-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ws = d.join("ws");
+        std::fs::create_dir_all(ws.join("shop/money")).unwrap();
+        let module = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent><artifactId>money</artifactId></project>";
+        for bad in ["C:\\evil", "c:/evil", "../../evil", "/tmp/evil", "..", "a/b", "a\\..\\..\\evil"] {
+            std::fs::write(ws.join("shop/money/pom.xml"), module).unwrap();
+            let files = vec![("parent/pom.xml".to_string(), format!("<project><artifactId>{bad}</artifactId><packaging>pom</packaging></project>"))];
+            let e = bring_parent(&ws, "shop/money", "money", &files).unwrap_err();
+            assert!(e.to_string().contains("isn't a folder name"), "{bad}: {e}");
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing written next to the workspace");
+        assert!(!ws.join("evil").exists());
+        let files = vec![("parent/pom.xml".to_string(), "<project><artifactId>shop-parent</artifactId><packaging>pom</packaging></project>".to_string())];
+        assert!(bring_parent(&ws, "shop/money", "money", &files).unwrap().is_some());
+        assert!(ws.join("shop/shop-parent/pom.xml").is_file());
+        assert!(std::fs::read_to_string(ws.join("shop/money/pom.xml")).unwrap().contains("<relativePath>../../shop/shop-parent/pom.xml</relativePath>"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_layout_keeps_only_the_modules_it_has() {
+        let d = std::env::temp_dir().join(format!("bitx-java-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("money")).unwrap();
+        std::fs::write(d.join("money/pom.xml"), "<project/>").unwrap();
+        std::fs::create_dir_all(d.join("web")).unwrap();
+        let pom = "<project><modules>\n  <module>money</module>\n  <module>billing</module>\n  <module>web</module>\n</modules></project>";
+        let out = keep_present_modules(pom, &d);
+        assert!(out.contains("<module>money</module>") && !out.contains("billing") && !out.contains("<module>web</module>"), "{out}");
+        let settings = "pluginManagement { includeBuild(\"build-logic\") }\nrootProject.name = \"shop\"\ninclude(\n  \":money\",\n  \":billing\",\n)\ninclude(\":mockwebserver\")\nproject(\":mockwebserver\").name = \"mws3\"\n";
+        std::fs::create_dir_all(d.join("mockwebserver")).unwrap();
+        let out = keep_present_projects(settings, &d);
+        assert!(out.contains("includeBuild(\"build-logic\")") && out.contains("rootProject.name"), "{out}");
+        assert!(out.contains("include(\":money\")") && !out.contains("billing"), "{out}");
+        assert!(out.contains("include(\":mws3\")") && out.contains("project(\":mws3\").projectDir = file(\"mockwebserver\")"), "{out}");
+        assert_eq!(included_builds(settings), vec!["build-logic".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_parent_is_pointed_at_where_it_was_written() {
+        let pom = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent></project>";
+        assert!(with_relative_path(pom, "../p/pom.xml").contains("<version>1</version><relativePath>../p/pom.xml</relativePath></parent>"));
+        let pom = "<project><parent><relativePath/><artifactId>p</artifactId></parent></project>";
+        assert!(with_relative_path(pom, "../p/pom.xml").contains("<parent><relativePath>../p/pom.xml</relativePath><artifactId>"));
+        assert_eq!(parent_relative_path("<project><parent><artifactId>p</artifactId></parent></project>").as_deref(), Some("../pom.xml"));
+        assert_eq!(parent_relative_path("<project><parent><relativePath /></parent></project>"), None);
+    }
+
+    #[test]
+    fn a_module_builds_through_the_build_above_it() {
+        let d = std::env::temp_dir().join(format!("bitx-java-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("backend/api")).unwrap();
+        std::fs::write(d.join("backend/pom.xml"), "<project/>").unwrap();
+        std::fs::write(d.join("backend/api/pom.xml"), "<project/>").unwrap();
+        assert_eq!(build_root(&d, &d.join("backend/api")), Some(d.join("backend")));
+        let groups = by_build_root(&d, &["backend/api".to_string()]);
+        assert_eq!(groups, vec![(d.join("backend"), vec!["api".to_string()], vec!["backend/api".to_string()])]);
+        std::fs::write(d.join("pom.xml"), "<project/>").unwrap();
+        assert_eq!(build_root(&d, &d.join("backend/api")), Some(d.clone()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1864,6 +1864,9 @@ enum Cmd {
         /// allow the build to succeed even if tasks like tests fail
         #[arg(long)]
         loose: bool,
+        /// run every task on every component: no results reused from earlier builds (same as BITX_TASK_CACHE=0)
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Run an app: found and compiled natively, loading only that app
     ///
@@ -3025,7 +3028,12 @@ impl Cli {
                 Some(RippleCmd::Stop { job_id, lane, json }) => crate::ripple_view::stop(job_id.as_deref(), lane.as_deref(), json),
                 Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
             },
-            Cmd::Ci(CiCmd::Verify) => crate::ci_cmds::verify(),
+            Cmd::Ci(CiCmd::Verify { no_cache }) => {
+                if no_cache {
+                    bit_core::task_cache::disable();
+                }
+                crate::ci_cmds::verify()
+            }
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
@@ -3041,8 +3049,11 @@ impl Cli {
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
                 crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
-            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
+            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, no_cache, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
                 ci_create_scopes(create_scopes);
+                if no_cache {
+                    bit_core::task_cache::disable();
+                }
                 if [patch, minor, major, pre_release.is_some()].iter().filter(|x| **x).count() > 1 {
                     bail!("you can use only one of the following - patch, minor, major, pre-release");
                 }
@@ -3147,7 +3158,12 @@ impl Cli {
                 };
                 crate::remote_cmds::sign(&ids, &opts, always_succeed, save_exit_code_file.as_deref(), legacy_output, save_report_file.as_deref(), report_dir.as_deref())
             }
-            Cmd::Build { ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose } => warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::build(&ids, dir, unmodified, tasks.as_deref(), skip_tasks.as_deref(), skip_tests, loose)),
+            Cmd::Build { ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose, no_cache } => {
+                if no_cache {
+                    bit_core::task_cache::disable();
+                }
+                warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::build(&ids, dir, unmodified, tasks.as_deref(), skip_tasks.as_deref(), skip_tests, loose))
+            }
             Cmd::Run { app, port, skip_compile, watch, no_browser, args, .. } if watch => {
                 run_env(no_browser, args.as_deref());
                 crate::remote_cmds::run_app_watching(app.as_deref(), port, skip_compile)
@@ -4212,7 +4228,11 @@ pub enum RippleCmd {
 #[derive(Subcommand)]
 pub enum CiCmd {
     /// Ensures the workspace passes CI checks on every commit: status, then each component built and tested
-    Verify,
+    Verify {
+        /// run every build task on every component: no results reused from earlier builds (same as BITX_TASK_CACHE=0)
+        #[arg(long)]
+        no_cache: bool,
+    },
     /// Exports a feature lane when a pull request is opened or updated (lane from --lane or the git branch)
     Pr {
         /// the snap message (default: the last git commit's message)
@@ -4405,6 +4425,10 @@ pub enum CiCmd {
         /// with --build: export even when the build fails (the failed components unbuilt)
         #[arg(long)]
         ignore_build_errors: bool,
+        /// with --build: run every task on every component, no results reused from earlier builds (same as
+        /// BITX_TASK_CACHE=0)
+        #[arg(long)]
+        no_cache: bool,
         /// fail on warnings as well as errors
         #[arg(short, long)]
         strict: bool,

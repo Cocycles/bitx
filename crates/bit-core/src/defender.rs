@@ -50,6 +50,8 @@ pub struct DefenderReport {
     /// a tool that failed an env's whole batch (a file it can't parse): legacy's JSON `errors`, and their messages
     pub errors: Vec<Value>,
     pub error_messages: Vec<(String, String)>,
+    /// lint: crates, Python projects and Java modules no linter ran for, and why (crate::lint_native)
+    pub skipped: Vec<(ComponentId, String)>,
 }
 
 /// The components `bitx lint|format [pattern] [--changed]` covers: the pattern's, the new and modified ones, or all.
@@ -145,6 +147,10 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
     let mut by_env: BTreeMap<(String, String), Vec<(ComponentId, String)>> = BTreeMap::new();
     for (id, dir, env) in crate::compile::component_envs(ws)? {
         if !ids.contains(&id) {
+            continue;
+        }
+        // (a crate, a Python project, a Java module: its language's own linter lints it, below - not a JavaScript env)
+        if matches!(tool, Tool::Lint { .. }) && crate::core_envs::for_dir(&ws.root, &ws.root.join(&dir)).is_some() {
             continue;
         }
         let env = env.unwrap_or_else(|| ("teambit.harmony/node".into(), String::new()));
@@ -279,6 +285,12 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         }
     }
     report.results.sort_by(|a, b| a.id.cmp(&b.id));
+    // crates, Python projects, Java modules: their languages' own linters
+    if let Tool::Lint { fix, .. } = tool {
+        let native = crate::lint_native::lint(ws, ids, *fix);
+        report.results.extend(native.results);
+        report.skipped = native.skipped;
+    }
     Ok(report)
 }
 

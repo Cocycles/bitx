@@ -254,7 +254,7 @@ has no config of its own):
 | New versions | Versions published in the last 24 hours aren't picked unless `minimumReleaseAge` is set. Your own scopes are exempt. |
 | API verdicts | `status`, `api --diff`, `tag` and `ci merge` share them: breaking, feature, compatible, review. `@internal` exports are ignored, and `@beta` breaks are reviews. |
 | Lanes | `status` suggests snap and lists the dependents that will be auto-snapped. `lane import` and `switch` finish fetching in the background. |
-| Build caches | Preview and lint results are reused per component (`~/.bitx/cache/tasks`). `clear-cache` clears them, and `BITX_TASK_CACHE=0` turns them off. |
+| Build caches | Preview and lint results are reused per component (`~/.bitx/cache/tasks`). Up to 4 results per component and task are kept, so switching back to an earlier state still hits. Lint results survive a version bump and a moved workspace. `clear-cache` clears them. `BITX_TASK_CACHE=0`, or `--no-cache` on `build`, `ci verify` and `ci merge`, turns them off. |
 | Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. `bitx store install-runtime` downloads Bit's runtime ahead of time. |
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
@@ -286,7 +286,9 @@ has no config of its own):
 | `BITX_STORE` | Package store location (default `~/.bitx/store`) |
 | `BITX_STORE_PRUNE=0` | Turns off daily pruning |
 | `BITX_STORE_MAX_AGE_DAYS` | Pruning age (default 30) |
-| `BITX_TASK_CACHE=0` | Turns off the build and lint cache |
+| `BITX_TASK_CACHE=0` | Turns off the build and lint cache (same as `--no-cache`) |
+| `BITX_TASK_CACHE_DIR` | Where the build and lint cache is kept, in place of the per-workspace dir under `~/.bitx/cache/tasks`: a stable path for CI to save and restore |
+| `BITX_TASK_CACHE_MAX_MB` | The build and lint cache's size cap, in MB, for all workspaces together (default 1024; `0`: no cap). Past it, the least recently used results are removed |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |

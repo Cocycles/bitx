@@ -615,11 +615,9 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             let mut v = m.value.clone();
             if detached.contains(id) {
                 // detachedHeads.setHead: the head stays, this one is the detached head (marked local, to export)
-                let mut history = v["detachedHeads"]["history"].as_array().cloned().unwrap_or_default();
-                if let Some(cur) = v["detachedHeads"]["current"].as_str() {
-                    history.push(cur.into());
-                }
-                v["detachedHeads"] = json!({ "current": head, "history": history });
+                let mut heads = crate::models::DetachedHeads::of(&v);
+                heads.set_head(head);
+                heads.write_to(&mut v);
                 if !v["state"]["versions"].is_object() {
                     v["state"]["versions"] = json!({});
                 }

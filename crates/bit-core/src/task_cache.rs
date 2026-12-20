@@ -1,20 +1,29 @@
-//! Per-component results of the slow build tasks kept between builds: the preview bundle (legacy's GeneratePreview)
-//! and the env's linter (a teambit.defender/linter task), and `bitx lint`'s. The task still runs - the env's own
-//! bundler and linter, never a stand-in - on what changed, and what didn't gets what the task made for the same
-//! inputs before: its result for the component and, for the preview, the files it wrote into the component's capsule
-//! (`artifacts/preview/…` and the link file in its dist), byte for byte. A linter runs on the components that
-//! changed; the preview, whose bundles depend on each other (one compilation: the exports it mangles, its chunks), is
-//! reused for an env's components only all together.
+//! Per-component results of the slow build tasks kept between builds: the preview bundle (legacy's GeneratePreview),
+//! the env's linter (a teambit.defender/linter task) and its tester (teambit.defender/tester's, a passed run only),
+//! and `bitx lint`'s. The task still runs - the env's own bundler, linter and tester, never a stand-in - on what
+//! changed, and what didn't gets what the task made for the same inputs before: its result for the component and,
+//! for the preview, the files it wrote into the component's capsule (`artifacts/preview/…` and the link file in its
+//! dist), byte for byte. A linter and a tester run on the components that changed; the preview, whose bundles depend
+//! on each other (one compilation: the exports it mangles, its chunks), is reused for an env's components only all
+//! together.
 //!
 //! A component's key is everything the task's output for it can depend on: its capsule as the task finds it (every
 //! file but `node_modules` and the other tasks' `artifacts/`, its package.json with its dependencies' versions), the
 //! capsules of the build's components it reaches (its dependencies' dists, transitively), its aspects' config, the
 //! task, the env (its id and its code), the workspace's install (lockfiles, the install plan: every package version,
-//! the bundler's and the linter's plugins among them), the workspace config, Bit's runtime and Node. Anything else
-//! changing is a miss. Kept in `~/.bitx/cache/tasks/<workspace>/`, one entry per component and task (a new one
-//! replaces the old); `bitx clear-cache` drops it, `BITX_TASK_CACHE=0` turns it off. To see why a component
-//! missed: `BITX_TASK_CACHE_DEBUG=1` logs each key (bitx.log), `BITX_TASK_CACHE_DUMP=<dir>` writes each key's input
-//! files - two builds' dumps diffed show what changed.
+//! the bundler's and the linter's plugins among them), the workspace config, Bit's runtime, bitx and Node. Anything
+//! else changing is a miss. Two things are left out for a task whose output doesn't depend on them (the host says
+//! which, per task): the versions in the capsules' package.json (`version_independent`: a linter's results are the
+//! same after a version bump; a preview bundle embeds the component's version and keeps them) and the capsule's
+//! absolute dir (`path_independent`: the capsules root a result mentions is stored as a placeholder and put back as
+//! the current one).
+//!
+//! Kept in `~/.bitx/cache/tasks/<workspace>/` (`BITX_TASK_CACHE_DIR` instead: a stable path, as for CI), up to
+//! [`ENTRIES_PER_COMPONENT`] entries per component and task - the least recently hit goes first - and at most
+//! `BITX_TASK_CACHE_MAX_MB` (default [`DEFAULT_MAX_MB`]) for every workspace's together (`~/.bitx/cache/tasks`, or
+//! `BITX_TASK_CACHE_DIR`), the least recently hit entries removed past it. `bitx clear-cache` drops it, `BITX_TASK_CACHE=0` (`build --no-cache`) turns it off. To see why a
+//! component missed: `BITX_TASK_CACHE_DEBUG=1` logs each key (bitx.log), `BITX_TASK_CACHE_DUMP=<dir>` writes each
+//! key's input files - two builds' dumps diffed show what changed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,19 +35,91 @@ use serde_json::{json, Value};
 use crate::workspace::Workspace;
 
 /// Bumped when what an entry holds, or how a key is computed, changes.
-const FORMAT: &str = "bitx-task-cache-1";
+const FORMAT: &str = "bitx-task-cache-2";
 /// A task's own files (other tasks' artifacts aren't an input of the task: a test run's junit report, a schema).
 const ARTIFACTS_DIR: &str = "artifacts";
+/// The entries kept per component and task: a build at other inputs (another branch, a version bump, a revert)
+/// doesn't evict the ones before it.
+pub const ENTRIES_PER_COMPONENT: usize = 4;
+/// The cache's size cap (every workspace's), in MB, when `BITX_TASK_CACHE_MAX_MB` doesn't set one (`0`: no cap).
+pub const DEFAULT_MAX_MB: u64 = 1024;
+/// An entry's last hit (milliseconds since the epoch), a file of its own: a hit doesn't rewrite the entry.
+const HIT_FILE: &str = "hit";
+/// What a path-independent result has in place of the capsules root it was made in.
+const CAPSULES_ROOT: &str = "<bitx-capsules-root>";
+/// What a key part has in place of the workspace's path, when the task's output doesn't depend on it.
+const WORKSPACE_ROOT: &str = "<bitx-workspace-root>";
 
-/// Whether the cache is on (`BITX_TASK_CACHE=0|off|false` turns it off).
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the cache is on (`BITX_TASK_CACHE=0|off|false` turns it off, and [`disable`]).
 pub fn enabled() -> bool {
-    !std::env::var("BITX_TASK_CACHE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    !DISABLED.load(std::sync::atomic::Ordering::Relaxed) && !std::env::var("BITX_TASK_CACHE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// The workspace's cache dir (one per workspace, as its capsules root).
+/// Turns the cache off for this process, as `BITX_TASK_CACHE=0` does (`build --no-cache`).
+pub fn disable() {
+    DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The workspace's cache dir: `BITX_TASK_CACHE_DIR` when it's set (a stable path whatever the workspace's, as in
+/// CI), else one per workspace, as its capsules root.
 pub fn workspace_dir(ws: &Workspace) -> PathBuf {
+    if let Some(dir) = std::env::var_os("BITX_TASK_CACHE_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let key = crate::hash::sha1_hex(ws.root.to_string_lossy().as_bytes());
-    crate::platform::bitx_dir().join("cache").join("tasks").join(&key[..12])
+    tasks_root().join(&key[..12])
+}
+
+/// Every workspace's cache dirs: what the size cap is on (`BITX_TASK_CACHE_DIR` when it's set: that dir, the one
+/// workspace dir there is).
+fn tasks_root() -> PathBuf {
+    match std::env::var_os("BITX_TASK_CACHE_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => crate::platform::bitx_dir().join("cache").join("tasks"),
+    }
+}
+
+/// The cache's size cap in bytes, over every workspace's (None: no cap): `BITX_TASK_CACHE_MAX_MB`, else
+/// [`DEFAULT_MAX_MB`].
+fn max_bytes() -> Option<u64> {
+    let mb = std::env::var("BITX_TASK_CACHE_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_MAX_MB);
+    (mb > 0).then(|| mb.saturating_mul(1024 * 1024))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// A package.json as an input of a task whose output doesn't depend on versions: without its `version`, its
+/// `componentId.version`, and the version specs of the build's own components among its dependencies (`in_build`:
+/// their package names) - their content is an input already, as capsules the component reaches. None: not JSON.
+pub(crate) fn version_free_package_json(bytes: &[u8], in_build: &BTreeSet<String>) -> Option<String> {
+    let mut pj: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = pj.as_object_mut()?;
+    obj.shift_remove("version");
+    if let Some(id) = obj.get_mut("componentId").and_then(Value::as_object_mut) {
+        id.shift_remove("version");
+    }
+    for key in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+        for (name, spec) in obj.get_mut(key).and_then(Value::as_object_mut).into_iter().flatten() {
+            if in_build.contains(name) {
+                *spec = json!("<in the build>");
+            }
+        }
+    }
+    Some(canonical_json(&pj))
+}
+
+/// Every string in `v` with `from` as `to` (a result's capsules root as a placeholder, and back).
+fn relocate(v: &Value, from: &[String], to: &str) -> Value {
+    match v {
+        Value::String(s) => Value::String(from.iter().fold(s.clone(), |s, f| if f.is_empty() { s } else { s.replace(f.as_str(), to) })),
+        Value::Array(a) => Value::Array(a.iter().map(|x| relocate(x, from, to)).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), relocate(x, from, to))).collect()),
+        other => other.clone(),
+    }
 }
 
 /// An incremental sha1 over labelled parts (each part's length goes in first: no two part lists hash alike).
@@ -142,40 +223,131 @@ pub(crate) fn code_digest(dir: &Path) -> String {
 }
 
 /// What every entry of a workspace depends on: the cache's format, the workspace's install (its lockfiles and bitx's
-/// install plan - every package's version), its config, and the platform.
+/// install plan - every package's version), its config, and the platform. Where the workspace is isn't (its path in
+/// those files is a placeholder): a task whose output depends on it has its capsule's dir in its key.
 pub(crate) fn workspace_digest(ws: &Workspace) -> Digest {
     let mut d = Digest::default();
     d.part("format", FORMAT.as_bytes()).part("os", std::env::consts::OS.as_bytes()).part("arch", std::env::consts::ARCH.as_bytes());
+    let debug = std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some();
     for f in ["workspace.jsonc", "package.json", "pnpm-lock.yaml", "bit.lock", "node_modules/.bitx-install.json", "node_modules/.pnpm/lock.yaml"] {
         let bytes = std::fs::read(ws.root.join(f)).unwrap_or_default();
-        d.part(f, &bytes);
+        let text = without_workspace_path(&String::from_utf8_lossy(&bytes), &ws.root);
+        if debug {
+            crate::progress::log(&format!("task cache: workspace input {f}: {}", crate::hash::sha1_hex(text.as_bytes())));
+        }
+        if let Some(dump) = std::env::var_os("BITX_TASK_CACHE_DUMP") {
+            let _ = std::fs::create_dir_all(&dump);
+            let _ = std::fs::write(Path::new(&dump).join(format!("workspace-{}", slug(f))), &text);
+        }
+        d.part(f, text.as_bytes());
     }
     d
 }
 
+/// `text` with the workspace's path (as given and resolved) as a placeholder, in every form [`path_forms`] gives.
+fn without_workspace_path(text: &str, root: &Path) -> String {
+    let mut forms = vec![root.to_string_lossy().to_string()];
+    if let Ok(real) = std::fs::canonicalize(root) {
+        forms.push(real.to_string_lossy().to_string());
+    }
+    path_forms(forms).iter().fold(text.to_string(), |t, f| t.replace(f.as_str(), WORKSPACE_ROOT))
+}
+
+/// The forms paths have in a file: as is, without Windows' verbatim prefix (`canonicalize` adds it, Node's
+/// `realpath` doesn't), with `/` separators, and each one escaped as in a JSON (or double-quoted YAML) string - an
+/// install records the workspace's root in `.bitx-install.json` so, `C:\\ws` on Windows. Longest first, none empty.
+fn path_forms(mut forms: Vec<String>) -> Vec<String> {
+    for f in forms.clone() {
+        if let Some(rest) = f.strip_prefix(r"\\?\UNC\") {
+            forms.push(format!(r"\\{rest}"));
+        } else if let Some(rest) = f.strip_prefix(r"\\?\") {
+            forms.push(rest.to_string());
+        }
+    }
+    for f in forms.clone() {
+        if f.contains('\\') {
+            forms.push(f.replace('\\', "/"));
+        }
+    }
+    for f in forms.clone() {
+        let quoted = serde_json::to_string(&f).unwrap_or_default();
+        if let Some(escaped) = quoted.strip_prefix('"').and_then(|q| q.strip_suffix('"')).filter(|e| *e != f) {
+            forms.push(escaped.to_string());
+        }
+    }
+    forms.retain(|f| !f.is_empty());
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
+}
+
 /// Entries on disk: `<root>/<task>/<component>/<key>/` with `entry.json` (the result, the files written, the files
-/// removed) and `files/` (the files' bytes).
+/// removed), `files/` (the files' bytes) and `hit` (its last hit). A component keeps its
+/// [`ENTRIES_PER_COMPONENT`] most recently hit entries per task; the whole cache (`gc_root`: every workspace's
+/// stores) is kept under its size cap, from the least recently hit entry on, once a store that stored is dropped.
 pub(crate) struct Store {
     root: PathBuf,
+    gc_root: PathBuf,
+    max_bytes: Option<u64>,
+    stored: std::cell::Cell<bool>,
 }
 
 fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
+/// An entry's last hit: its `hit` file, else when it was written.
+fn last_hit(entry: &Path) -> u64 {
+    std::fs::read_to_string(entry.join(HIT_FILE)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| {
+        std::fs::metadata(entry.join("entry.json")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)
+    })
+}
+
+/// The bytes of a dir's files.
+fn dir_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// The entries under `dir` (a dir with an `entry.json`), at any depth.
+fn entries_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) || e.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if e.path().join("entry.json").is_file() {
+            out.push(e.path());
+        } else {
+            entries_under(&e.path(), out);
+        }
+    }
+}
+
 impl Store {
-    pub(crate) fn new(root: PathBuf) -> Self {
-        Store { root }
+    /// `gc_root`: the dir whose size the cap is on (it holds `root`).
+    pub(crate) fn new(root: PathBuf, gc_root: PathBuf) -> Self {
+        Store { root, gc_root, max_bytes: max_bytes(), stored: std::cell::Cell::new(false) }
     }
 
     fn entry_dir(&self, task: &str, id: &str, key: &str) -> PathBuf {
         self.root.join(slug(task)).join(slug(id)).join(key)
     }
 
-    /// The entry's record (None: no entry for this key).
+    /// The entry's record (None: no entry for this key); a hit, recorded as the entry's last.
     pub(crate) fn get(&self, task: &str, id: &str, key: &str) -> Option<Value> {
-        let bytes = std::fs::read(self.entry_dir(task, id, key).join("entry.json")).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let dir = self.entry_dir(task, id, key);
+        let bytes = std::fs::read(dir.join("entry.json")).ok()?;
+        let record = serde_json::from_slice(&bytes).ok()?;
+        let _ = std::fs::write(dir.join(HIT_FILE), now_ms().to_string());
+        Some(record)
     }
 
     /// Whether the entry has all its files.
@@ -205,9 +377,9 @@ impl Store {
         true
     }
 
-    /// Stores an entry (its files read from `dir`), replacing the component's other entries for the task.
-    /// `hashes`: each file's sha1 as the task left it - a copy that doesn't match (a file still being written) isn't
-    /// kept.
+    /// Stores an entry (its files read from `dir`), beside the component's other entries for the task - the least
+    /// recently hit of them removed past [`ENTRIES_PER_COMPONENT`]. `hashes`: each file's sha1 as the task left it - a
+    /// copy that doesn't match (a file still being written) isn't kept.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn put(&self, task: &str, id: &str, key: &str, result: &Value, dir: Option<&Path>, files: &[String], removed: &[String], hashes: &serde_json::Map<String, Value>) -> Result<()> {
         let comp = self.root.join(slug(task)).join(slug(id));
@@ -230,13 +402,63 @@ impl Store {
         }
         let record = json!({ "key": key, "result": result, "files": files, "removed": removed });
         std::fs::write(tmp.join("entry.json"), serde_json::to_vec(&record)?)?;
+        std::fs::write(tmp.join(HIT_FILE), now_ms().to_string())?;
+        let _ = std::fs::remove_dir_all(comp.join(key));
+        std::fs::rename(&tmp, comp.join(key))?;
+        self.stored.set(true);
+        // the component's entries for the task past the most recently hit ones; another process's temp dir left
+        // behind (an interrupted build) once it's an hour old
+        let mut kept: Vec<(u64, PathBuf)> = Vec::new();
         for e in std::fs::read_dir(&comp)?.flatten() {
-            if e.path() != tmp {
-                let _ = std::fs::remove_dir_all(e.path());
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+                if old {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+                continue;
+            }
+            kept.push((if name == key { u64::MAX } else { last_hit(&e.path()) }, e.path()));
+        }
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, dir) in kept.into_iter().skip(ENTRIES_PER_COMPONENT) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
+    /// Keeps the cache dir under its size cap: the least recently hit entries removed until it fits. Returns the
+    /// entries removed.
+    pub(crate) fn gc(&self) -> usize {
+        let Some(max) = self.max_bytes else { return 0 };
+        let mut entries = Vec::new();
+        entries_under(&self.gc_root, &mut entries);
+        let mut sized: Vec<(u64, u64, PathBuf)> = entries.into_par_iter().map(|e| (last_hit(&e), dir_size(&e), e)).collect();
+        let mut total: u64 = sized.iter().map(|(_, size, _)| size).sum();
+        if total <= max {
+            return 0;
+        }
+        sized.sort_by_key(|(hit, _, _)| *hit);
+        let mut removed = 0;
+        for (_, size, dir) in sized {
+            if total <= max {
+                break;
+            }
+            if std::fs::remove_dir_all(&dir).is_ok() {
+                total = total.saturating_sub(size);
+                removed += 1;
             }
         }
-        std::fs::rename(&tmp, comp.join(key))?;
-        Ok(())
+        crate::progress::log(&format!("task cache: {removed} least recently used entries removed (over {} MB)", max / (1024 * 1024)));
+        removed
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.stored.get() {
+            self.gc();
+        }
     }
 }
 
@@ -247,23 +469,48 @@ pub struct BuildCache {
     store: Option<Store>,
     base: String,
     capsules: HashMap<String, PathBuf>,
-    /// the capsule files every component of the last lookup was keyed on (it and the capsules it reaches)
-    inputs: HashMap<String, BTreeMap<String, String>>,
+    ws_root: PathBuf,
+    /// the package names of the build's components (their version specs aren't a version-independent input)
+    packages: BTreeSet<String>,
+    /// the capsule files the components of a lookup were keyed on (they and the capsules they reach), by task and env
+    inputs: HashMap<(String, String), HashMap<String, BTreeMap<String, String>>>,
     /// each missed component's key inputs at its lookup, by task: the capsules (it and those it reaches)
-    keyed_on: HashMap<(String, String), BTreeSet<String>>,
+    keyed_on: HashMap<(String, String), Missed>,
+}
+
+/// A component a lookup missed, until the task's result for it is stored.
+struct Missed {
+    /// the capsules its key was computed on (it and those it reaches)
+    on: BTreeSet<String>,
+    env: String,
+    path_independent: bool,
+}
+
+/// What a build's every entry depends on besides the workspace: Bit's runtime (`bit`: its package dir), bitx
+/// (`bitx`: its version and the build host's code), Node.
+fn build_base(mut d: Digest, bit: &Path, node: &Path, bitx: &str) -> String {
+    let bit_version = std::fs::read(bit.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from)).unwrap_or_default();
+    d.part("bit", bit.to_string_lossy().as_bytes()).part("bit-version", bit_version.as_bytes());
+    d.part("bitx", bitx.as_bytes());
+    d.part("node", std::fs::canonicalize(node).unwrap_or_else(|_| node.to_path_buf()).to_string_lossy().as_bytes());
+    d.hex()
+}
+
+/// bitx as an input: its version and the build host's code (the tasks' wrappers: what a cached result goes through).
+fn bitx_identity() -> String {
+    format!("{}:{}", crate::remote::CLIENT_VERSION, crate::hash::sha1_hex(crate::build_pipeline::HOST.as_bytes()))
 }
 
 impl BuildCache {
     /// `bit`: the Bit package running the pipeline; `node`: the Node binary.
     pub fn new(ws: &Workspace, bit: &Path, node: &Path, capsules: &[crate::build_pipeline::Capsule]) -> Self {
-        let mut d = workspace_digest(ws);
-        let bit_version = std::fs::read(bit.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from)).unwrap_or_default();
-        d.part("bit", bit.to_string_lossy().as_bytes()).part("bit-version", bit_version.as_bytes());
-        d.part("node", std::fs::canonicalize(node).unwrap_or_else(|_| node.to_path_buf()).to_string_lossy().as_bytes());
+        let dir = workspace_dir(ws);
         BuildCache {
-            store: enabled().then(|| Store::new(workspace_dir(ws).join("build"))),
-            base: d.hex(),
+            store: enabled().then(|| Store::new(dir.join("build"), tasks_root())),
+            base: build_base(workspace_digest(ws), bit, node, &bitx_identity()),
             capsules: capsules.iter().map(|c| (c.id.to_string(), c.dir.clone())).collect(),
+            ws_root: ws.root.clone(),
+            packages: capsules.iter().map(|c| c.package.clone()).collect(),
             inputs: HashMap::new(),
             keyed_on: HashMap::new(),
         }
@@ -271,7 +518,8 @@ impl BuildCache {
 
     #[cfg(test)]
     fn for_test(store: PathBuf, capsules: HashMap<String, PathBuf>) -> Self {
-        BuildCache { store: Some(Store::new(store)), base: "test".into(), capsules, inputs: HashMap::new(), keyed_on: HashMap::new() }
+        let packages = capsules.keys().map(|id| format!("@{}", id.replace('/', "."))).collect();
+        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, ws_root: PathBuf::new(), packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
     }
 
     pub fn handle(&mut self, msg: &Value) -> Value {
@@ -295,13 +543,27 @@ impl BuildCache {
         let task = Self::task_of(msg);
         let with_files = msg["files"] == true;
         let together = msg["together"] == true;
+        // what the task's output doesn't depend on (the host knows the task): the versions in package.json, the
+        // capsule's absolute dir
+        let version_independent = msg["versionIndependent"] == true;
+        let path_independent = msg["pathIndependent"] == true;
+        let env = msg["env"].as_str().unwrap_or_default().to_string();
         // the task's inputs every component shares: the env (its id, its code) and what the host adds
         let mut d = Digest::default();
-        d.part("base", self.base.as_bytes()).part("task", task.as_bytes()).part("env", msg["env"].as_str().unwrap_or_default().as_bytes());
+        d.part("base", self.base.as_bytes()).part("task", task.as_bytes()).part("env", env.as_bytes());
+        d.part("mode", format!("versions:{}, path:{}", !version_independent, !path_independent).as_bytes());
         if let Some(dir) = msg["envDir"].as_str().filter(|d| !d.is_empty()) {
-            d.part("env-code", code_digest(Path::new(dir)).as_bytes());
+            // (an env in the workspace is hashed at its path: path-independent, at the workspace's)
+            let code = code_digest(Path::new(dir));
+            let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
+            d.part("env-code", code.as_bytes());
         }
-        d.part("extra", canonical_json(&msg["extra"]).as_bytes());
+        // (path-independent: the capsules root and the workspace in the host's part - a linter's or a tester's config
+        // naming a file in them - as placeholders)
+        let roots = self.capsules.values().next().map(|dir| capsules_root_of(dir).1).filter(|_| path_independent).unwrap_or_default();
+        let extra = canonical_json(&relocate(&msg["extra"], &roots, CAPSULES_ROOT));
+        let extra = if path_independent { without_workspace_path(&extra, &self.ws_root) } else { extra };
+        d.part("extra", extra.as_bytes());
         let shared = d.hex();
         let debug = std::env::var_os("BITX_TASK_CACHE_DEBUG").is_some();
         if debug {
@@ -331,14 +593,28 @@ impl BuildCache {
         let mut involved: BTreeSet<String> = ids.iter().cloned().collect();
         involved.extend(closures.values().flatten().cloned());
         let trees: HashMap<String, BTreeMap<String, String>> = involved.par_iter().filter_map(|id| Some((id.clone(), tree(self.capsules.get(id)?)))).collect();
-        let digests: HashMap<&String, String> = trees.iter().map(|(id, t)| (id, tree_digest(t, Some(ARTIFACTS_DIR)))).collect();
+        // (version-independent: each capsule's package.json as its version-free form)
+        let version_free = |id: &String, t: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+            let mut t = t.clone();
+            if t.contains_key("package.json") {
+                let bytes = self.capsules.get(id).and_then(|d| std::fs::read(d.join("package.json")).ok()).unwrap_or_default();
+                let free = version_free_package_json(&bytes, &self.packages).unwrap_or_else(|| String::from_utf8_lossy(&bytes).to_string());
+                t.insert("package.json".into(), crate::hash::sha1_hex(free.as_bytes()));
+            }
+            t
+        };
+        let digests: HashMap<&String, String> = trees.iter().map(|(id, t)| (id, if version_independent { tree_digest(&version_free(id, t), Some(ARTIFACTS_DIR)) } else { tree_digest(t, Some(ARTIFACTS_DIR)) })).collect();
         let mut keyed: Vec<(String, PathBuf, String)> = Vec::new();
         for c in components {
             let Some(id) = c["id"].as_str() else { continue };
             let Some(dir) = self.capsules.get(id) else { continue };
             let Some(own) = digests.get(&id.to_string()) else { continue };
             let mut k = Digest::default();
-            k.part("shared", shared.as_bytes()).part("id", id.as_bytes()).part("dir", dir.to_string_lossy().as_bytes()).part("tree", own.as_bytes());
+            k.part("shared", shared.as_bytes()).part("id", id.as_bytes());
+            if !path_independent {
+                k.part("dir", dir.to_string_lossy().as_bytes());
+            }
+            k.part("tree", own.as_bytes());
             k.part("config", canonical_json(&c["config"]).as_bytes());
             for dep in &closures[id] {
                 k.part("dep", dep.as_bytes()).part("dep-tree", digests.get(dep).map(String::as_str).unwrap_or("outside the build").as_bytes());
@@ -374,7 +650,7 @@ impl BuildCache {
                 *key = Digest::default().part("component", key.as_bytes()).part("set", set.as_bytes()).hex();
             }
         }
-        self.inputs = trees.clone();
+        self.inputs.insert((task.clone(), env.clone()), trees);
         let records: Vec<Option<Value>> = keyed.iter().map(|(id, _, key)| store.get(&task, id, key).filter(|rec| !with_files || store.complete(&task, id, key, rec))).collect();
         let all = records.iter().all(Option::is_some);
         let mut entries = serde_json::Map::new();
@@ -384,15 +660,20 @@ impl BuildCache {
             match rec {
                 Some(rec) => {
                     hits += 1;
-                    entries.insert(id.clone(), json!({ "key": key, "hit": true, "result": rec["result"] }));
+                    // (a path-independent result made in another capsules root: this build's in its place)
+                    let result = if path_independent { relocate(&rec["result"], &[CAPSULES_ROOT.to_string()], &capsules_root_of(dir).0) } else { rec["result"].clone() };
+                    entries.insert(id.clone(), json!({ "key": key, "hit": true, "result": result }));
                 }
                 None => {
                     let mut on = closures.get(id).cloned().unwrap_or_default();
                     on.insert(id.clone());
-                    self.keyed_on.insert((task.clone(), id.clone()), on);
+                    self.keyed_on.insert((task.clone(), id.clone()), Missed { on, env: env.clone(), path_independent });
                     entries.insert(id.clone(), json!({ "key": key, "hit": false }));
                 }
             }
+        }
+        if !self.keyed_on.iter().any(|((t, _), m)| *t == task && m.env == env) {
+            self.inputs.remove(&(task.clone(), env.clone()));
         }
         crate::progress::log(&format!("task cache {task}: {hits} of {total} components reused"));
         Ok(json!({ "entries": entries }))
@@ -408,7 +689,8 @@ impl BuildCache {
         for c in msg["components"].as_array().into_iter().flatten() {
             let (Some(id), Some(key)) = (c["id"].as_str(), c["key"].as_str()) else { continue };
             let Some(dir) = self.capsules.get(id) else { continue };
-            let Some(on) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
+            let Some(Missed { on, env, path_independent }) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
+            let Some(inputs) = self.inputs.get(&(task.clone(), env.clone())) else { continue };
             for n in &on {
                 if !now.contains_key(n) {
                     if let Some(d) = self.capsules.get(n) {
@@ -420,7 +702,7 @@ impl BuildCache {
             // lookup (still being written then, or the task's own change of an input) leaves the key unreliable -
             // the result isn't kept. (The task's new files and other tasks' artifacts aren't inputs.)
             let changed = on.iter().find_map(|n| {
-                let (before, after) = (self.inputs.get(n)?, now.get(n)?);
+                let (before, after) = (inputs.get(n)?, now.get(n)?);
                 before.iter().find(|(rel, hash)| rel.split('/').next() != Some(ARTIFACTS_DIR) && after.get(*rel) != Some(*hash)).map(|(rel, _)| format!("{n}: {rel}"))
             });
             if let Some(what) = changed {
@@ -430,18 +712,39 @@ impl BuildCache {
             let (mut files, mut removed) = (Vec::new(), Vec::new());
             let mut hashes = serde_json::Map::new();
             if with_files {
-                let (Some(before), Some(after)) = (self.inputs.get(id), now.get(id)) else { continue };
+                let (Some(before), Some(after)) = (inputs.get(id), now.get(id)) else { continue };
                 files = after.iter().filter(|(rel, hash)| before.get(*rel) != Some(*hash)).map(|(rel, _)| rel.clone()).collect();
                 removed = before.keys().filter(|rel| !after.contains_key(*rel)).cloned().collect();
                 hashes = files.iter().map(|f| (f.clone(), json!(after[f]))).collect();
             }
-            match store.put(&task, id, key, &c["result"], with_files.then_some(dir.as_path()), &files, &removed, &hashes) {
+            // (a path-independent result keeps the capsules root it mentions as a placeholder)
+            let result = if path_independent { relocate(&c["result"], &capsules_root_of(dir).1, CAPSULES_ROOT) } else { c["result"].clone() };
+            match store.put(&task, id, key, &result, with_files.then_some(dir.as_path()), &files, &removed, &hashes) {
                 Ok(()) => stored += 1,
                 Err(e) => crate::progress::log(&format!("task cache {task} {id}: not stored: {e:#}")),
             }
         }
+        // a lookup's inputs no missed component waits on any more
+        let waiting: BTreeSet<(String, String)> = self.keyed_on.iter().map(|((t, _), m)| (t.clone(), m.env.clone())).collect();
+        self.inputs.retain(|k, _| waiting.contains(k));
         Ok(json!({ "stored": stored }))
     }
+}
+
+/// A capsule's capsules root (its parent): as this build names it, and every form a result can have it in (its path
+/// as given and resolved, longest first).
+fn capsules_root_of(capsule: &Path) -> (String, Vec<String>) {
+    let root = capsule.parent().unwrap_or(capsule);
+    let given = root.to_string_lossy().to_string();
+    let mut forms = vec![given.clone()];
+    if let Ok(real) = std::fs::canonicalize(root) {
+        let real = real.to_string_lossy().to_string();
+        if real != given {
+            forms.push(real);
+        }
+    }
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    (given, forms)
 }
 
 /// A config file a linter (or the TypeScript program a type-aware one builds) looks up from a component's dir to the
@@ -476,7 +779,7 @@ impl LintCache {
         }
         let bitmap = ws.bitmap().ok()?;
         Some(LintCache {
-            store: Store::new(workspace_dir(ws).join("lint")),
+            store: Store::new(workspace_dir(ws).join("lint"), tasks_root()),
             base: workspace_digest(ws),
             root: ws.root.clone(),
             dirs: bitmap.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect(),
@@ -597,17 +900,26 @@ pub fn lint_totals<'a>(rows: impl Iterator<Item = &'a Value> + Clone, keys: &[St
 mod tests {
     use super::*;
 
+    fn test_store(tmp: &Path, max_bytes: Option<u64>) -> Store {
+        Store { root: tmp.join("store/build"), gc_root: tmp.join("store"), max_bytes, stored: std::cell::Cell::new(false) }
+    }
+
+    /// Sets an entry's last hit (the tests' clock: a hit in the same millisecond as another isn't ordered).
+    fn hit_at(store: &Store, id: &str, key: &str, ms: u64) {
+        std::fs::write(store.entry_dir("t", id, key).join(HIT_FILE), ms.to_string()).unwrap();
+    }
+
     #[test]
-    fn an_entry_restores_its_files_and_replaces_the_older_one() {
+    fn an_entry_restores_its_files_and_keeps_the_older_one() {
         let tmp = std::env::temp_dir().join(format!("bitx-task-cache-{}", uuid::Uuid::new_v4().simple()));
         let capsule = tmp.join("capsule");
         std::fs::create_dir_all(capsule.join("artifacts/preview")).unwrap();
         std::fs::write(capsule.join("artifacts/preview/a.js"), "bundle").unwrap();
         std::fs::write(capsule.join("gone.txt"), "x").unwrap();
-        let store = Store::new(tmp.join("store"));
+        let store = test_store(&tmp, None);
         store.put("t", "s/c", "k1", &json!({ "n": 1 }), Some(&capsule), &["artifacts/preview/a.js".into()], &[], &Default::default()).unwrap();
         store.put("t", "s/c", "k2", &json!({ "n": 2 }), Some(&capsule), &["artifacts/preview/a.js".into()], &["gone.txt".into()], &Default::default()).unwrap();
-        assert!(store.get("t", "s/c", "k1").is_none(), "the older entry is replaced");
+        assert_eq!(store.get("t", "s/c", "k1").unwrap()["result"]["n"], 1, "a new entry doesn't evict the one before it");
         let rec = store.get("t", "s/c", "k2").unwrap();
         assert_eq!(rec["result"]["n"], 2);
         let other = tmp.join("other");
@@ -718,5 +1030,214 @@ mod tests {
     fn canonical_json_sorts_keys_at_every_level() {
         assert_eq!(canonical_json(&json!({ "b": [{ "y": 1, "x": 2 }], "a": null })), canonical_json(&json!({ "a": null, "b": [{ "x": 2, "y": 1 }] })));
         assert_ne!(canonical_json(&json!([1, 2])), canonical_json(&json!([2, 1])));
+    }
+
+    /// A component keeps its most recently hit entries per task: a new one evicts the least recently hit past
+    /// [`ENTRIES_PER_COMPONENT`], and a hit keeps an entry.
+    #[test]
+    fn a_component_keeps_its_most_recently_hit_entries() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-lru-{}", uuid::Uuid::new_v4().simple()));
+        let store = test_store(&tmp, None);
+        let put = |key: &str| store.put("t", "s/c", key, &json!({ "key": key }), None, &[], &[], &Default::default()).unwrap();
+        for (i, key) in ["k0", "k1", "k2", "k3"].iter().enumerate() {
+            put(key);
+            hit_at(&store, "s/c", key, 1000 + i as u64);
+        }
+        // k0, the oldest, is hit: k1 is now the least recently hit
+        assert!(store.get("t", "s/c", "k0").is_some());
+        put("k4");
+        let left: BTreeSet<String> = std::fs::read_dir(tmp.join("store/build/t/s_c")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, ["k0", "k2", "k3", "k4"].iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
+        // another task's and component's entries are their own
+        store.put("t", "s/other", "k9", &json!({}), None, &[], &[], &Default::default()).unwrap();
+        assert!(store.get("t", "s/c", "k2").is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Over the size cap, the least recently hit entries go first - any task's, any store's in the dir - until the
+    /// cache fits.
+    #[test]
+    fn gc_removes_the_least_recently_hit_entries_over_the_cap() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-gc-{}", uuid::Uuid::new_v4().simple()));
+        let capsule = tmp.join("capsule");
+        std::fs::create_dir_all(&capsule).unwrap();
+        std::fs::write(capsule.join("bundle.js"), vec![b'x'; 10_000]).unwrap();
+        let store = test_store(&tmp, Some(25_000));
+        for (i, id) in ["s/a", "s/b", "s/c", "s/d"].iter().enumerate() {
+            store.put("t", id, "k", &json!({}), Some(&capsule), &["bundle.js".into()], &[], &Default::default()).unwrap();
+            hit_at(&store, id, "k", 1000 + i as u64);
+        }
+        hit_at(&store, "s/a", "k", 5000);
+        assert_eq!(store.gc(), 2, "4 × 10 KB over a 25 KB cap: two entries go");
+        let kept: Vec<bool> = ["s/a", "s/b", "s/c", "s/d"].iter().map(|id| store.entry_dir("t", id, "k").is_dir()).collect();
+        assert_eq!(kept, [true, false, false, true], "s/b and s/c were the least recently hit");
+        assert_eq!(store.gc(), 0, "under the cap: nothing more");
+        // the cap is on every workspace's entries together: another workspace's store under the same root, its
+        // entry hit more recently, evicts this one's least recently hit
+        let other = Store { root: tmp.join("store/other-workspace/build"), gc_root: tmp.join("store"), max_bytes: Some(25_000), stored: std::cell::Cell::new(false) };
+        other.put("t", "s/x", "k", &json!({}), Some(&capsule), &["bundle.js".into()], &[], &Default::default()).unwrap();
+        std::fs::write(other.entry_dir("t", "s/x", "k").join(HIT_FILE), "6000").unwrap();
+        assert_eq!(other.gc(), 1);
+        assert!(!store.entry_dir("t", "s/d", "k").is_dir() && store.entry_dir("t", "s/a", "k").is_dir() && other.entry_dir("t", "s/x", "k").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_version_free_package_json_drops_the_versions_only() {
+        let in_build: BTreeSet<String> = ["@s/dep".to_string()].into();
+        let pj = |version: &str, dep: &str| {
+            json!({ "name": "@s/c", "version": version, "componentId": { "scope": "s", "name": "c", "version": version }, "dependencies": { "@s/dep": dep, "lodash": "4.17.21" }, "peerDependencies": { "@s/dep": format!("^{dep}") } }).to_string()
+        };
+        let free = |s: String| version_free_package_json(s.as_bytes(), &in_build).unwrap();
+        assert_eq!(free(pj("1.0.0", "2.0.0")), free(pj("1.0.1", "2.0.5")), "own and in-build dependencies' versions left out");
+        let other_pkg = pj("1.0.0", "2.0.0").replace("4.17.21", "4.17.20");
+        assert_ne!(free(pj("1.0.0", "2.0.0")), free(other_pkg), "a package outside the build keeps its version");
+        assert_ne!(free(pj("1.0.0", "2.0.0")), free(pj("1.0.0", "2.0.0").replace("\"@s/c\"", "\"@s/renamed\"")), "the rest stays in");
+        assert!(version_free_package_json(b"not json", &in_build).is_none());
+    }
+
+    /// A lint-like lookup of comp1 (reaching comp2) and comp2: `version_independent` and `path_independent` as a
+    /// linter's, else as a preview's (no files kept: the result only).
+    fn mode_lookup(independent: bool, env: &str) -> Value {
+        json!({
+            "op": "lookup", "task": { "aspectId": "teambit.defender/linter", "name": "Lint" }, "env": env,
+            "versionIndependent": independent, "pathIndependent": independent,
+            "graph": { "s/comp1": ["s/comp2"], "s/comp2": [] },
+            "components": [{ "id": "s/comp1", "config": null }, { "id": "s/comp2", "config": null }],
+        })
+    }
+
+    /// A lookup and, for the components it missed, a store of `result` for each.
+    fn run(cache: &mut BuildCache, lookup: &Value, result: impl Fn(&str) -> Value) -> usize {
+        let answer = cache.handle(lookup);
+        let ids = ["s/comp1", "s/comp2"];
+        let missed: Vec<Value> = ids.iter().filter(|id| answer["entries"][**id]["hit"] != true).map(|id| json!({ "id": id, "key": answer["entries"][*id]["key"], "result": result(id) })).collect();
+        if !missed.is_empty() {
+            cache.handle(&json!({ "op": "store", "task": lookup["task"], "components": missed }));
+        }
+        ids.len() - missed.len()
+    }
+
+    /// Capsules comp1 and comp2 under `root`, each with a package.json at `version` (comp1 depending on comp2 at it).
+    fn versioned_capsules(root: &Path, version: &str) -> HashMap<String, PathBuf> {
+        for c in ["comp1", "comp2"] {
+            let dir = root.join(c);
+            std::fs::create_dir_all(dir.join("dist")).unwrap();
+            std::fs::write(dir.join("dist/index.js"), format!("module.exports = '{c}';")).unwrap();
+            let deps = if c == "comp1" { json!({ "@s.comp2": version }) } else { json!({}) };
+            std::fs::write(dir.join("package.json"), json!({ "name": format!("@s.{c}"), "version": version, "componentId": { "scope": "s", "name": c, "version": version }, "dependencies": deps }).to_string()).unwrap();
+        }
+        ["comp1", "comp2"].iter().map(|c| (format!("s/{c}"), root.join(c))).collect()
+    }
+
+    /// Every component's package.json version bumped (its own and its dependencies'): a version-independent task (a
+    /// linter) hits, a version-dependent one (the preview: its bundles embed the version) misses.
+    #[test]
+    fn a_version_bump_hits_a_version_independent_task_only() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-version-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), versioned_capsules(&caps, "1.0.0"));
+        assert_eq!(run(&mut cache, &mode_lookup(true, "e"), |_| json!({ "row": 1 })), 0);
+        assert_eq!(run(&mut cache, &mode_lookup(false, "e"), |_| json!({ "row": 1 })), 0);
+        versioned_capsules(&caps, "1.0.1");
+        assert_eq!(run(&mut cache, &mode_lookup(true, "e"), |_| panic!("the linter ran again after a version bump")), 2);
+        assert_eq!(run(&mut cache, &mode_lookup(false, "e"), |_| json!({ "row": 1 })), 0, "the version-dependent task misses");
+        // a change of content still misses, version-independent or not
+        std::fs::write(caps.join("comp2/dist/index.js"), "module.exports = 'changed';").unwrap();
+        assert_eq!(run(&mut cache, &mode_lookup(true, "e"), |_| json!({ "row": 2 })), 0, "comp2 changed, and comp1 reaches it");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The same capsules under another root (a workspace moved, another CI checkout path, one cache dir): a
+    /// path-independent task hits, its result's paths in this root; a path-dependent one misses.
+    #[test]
+    fn a_relocated_capsules_root_hits_a_path_independent_task_with_its_paths() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-path-{}", uuid::Uuid::new_v4().simple()));
+        let (a, b) = (tmp.join("a/capsules"), tmp.join("b/capsules"));
+        let mut cache = BuildCache::for_test(tmp.join("store"), versioned_capsules(&a, "1.0.0"));
+        let report = |root: &Path, id: &str| json!({ "output": format!("{}/{}/index.js: 1 warning", root.display(), id.replace("s/", "")) });
+        let a2 = a.clone();
+        run(&mut cache, &mode_lookup(true, "e"), |id| report(&a2, id));
+        run(&mut cache, &mode_lookup(false, "e"), |id| report(&a2, id));
+        let mut moved = BuildCache::for_test(tmp.join("store"), versioned_capsules(&b, "1.0.0"));
+        let answer = moved.handle(&mode_lookup(true, "e"));
+        assert_eq!(answer["entries"]["s/comp1"]["hit"], true, "{answer}");
+        assert_eq!(answer["entries"]["s/comp1"]["result"], report(&b, "s/comp1"), "the result names this build's capsules");
+        assert_eq!(run(&mut moved, &mode_lookup(false, "e"), |id| report(&b, id)), 0, "the path-dependent task misses");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Builds at inputs X, then Y, then X again: X's entries are still there.
+    #[test]
+    fn a_build_at_other_inputs_doesnt_evict_the_first_ones() {
+        let (tmp, mut cache) = two_capsules();
+        let caps = tmp.join("capsules");
+        build(&mut cache, &caps, false, || {});
+        std::fs::write(caps.join("comp2/dist/index.js"), "module.exports = 'Y';").unwrap();
+        build(&mut cache, &caps, false, || {});
+        std::fs::write(caps.join("comp2/dist/index.js"), "module.exports = 'comp2';").unwrap();
+        let again = build(&mut cache, &caps, false, || panic!("X bundled again"));
+        assert!(["s/comp1", "s/comp2"].iter().all(|id| again["entries"][*id]["hit"] == true), "{again}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Two envs' lookups before either stores (a lookup's inputs are its own, by task and env, not the last
+    /// lookup's): each env's result is kept.
+    #[test]
+    fn a_lookup_of_another_env_before_the_store_keeps_the_first_ones_inputs() {
+        let (tmp, mut cache) = two_capsules();
+        let caps = tmp.join("capsules");
+        let task = json!({ "aspectId": "teambit.preview/preview", "name": "GeneratePreview" });
+        let lookup = |id: &str, env: &str| json!({ "op": "lookup", "task": task, "env": env, "files": true, "graph": {}, "components": [{ "id": id, "config": null }] });
+        let first = cache.handle(&lookup("s/comp1", "env-a"));
+        let second = cache.handle(&lookup("s/comp2", "env-b"));
+        for (c, answer) in [("comp1", &first), ("comp2", &second)] {
+            std::fs::create_dir_all(caps.join(c).join("artifacts/preview")).unwrap();
+            std::fs::write(caps.join(c).join("artifacts/preview/bundle.js"), c).unwrap();
+            let id = format!("s/{c}");
+            let stored = cache.handle(&json!({ "op": "store", "task": task, "files": true, "components": [{ "id": id, "key": answer["entries"][&id]["key"], "result": {} }] }));
+            assert_eq!(stored["stored"], 1, "{c}: {stored}");
+        }
+        assert!(cache.inputs.is_empty(), "no lookup's inputs kept once every result is stored");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// bitx is an input of every key: another version (or build host) misses everything.
+    #[test]
+    fn another_bitx_is_another_base() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-base-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let base = |bitx: &str| build_base(Digest::default(), &tmp, &tmp, bitx);
+        assert_eq!(base("0.1.0:abc"), base("0.1.0:abc"));
+        assert_ne!(base("0.1.0:abc"), base("0.1.1:abc"));
+        assert_ne!(base("0.1.0:abc"), base("0.1.0:def"));
+        let (tmp2, mut cache) = two_capsules();
+        let caps = tmp2.join("capsules");
+        build(&mut cache, &caps, false, || {});
+        cache.base = base("another bitx");
+        let after = build(&mut cache, &caps, false, || {});
+        assert_eq!(after["entries"]["s/comp1"]["hit"], false, "{after}");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    /// A workspace moved on Windows: its root in a JSON file (an install's `.bitx-install.json`, the resolved path
+    /// with its verbatim prefix, escaped), in Node's form (no prefix) and with `/` is the placeholder at either path,
+    /// so the workspace's inputs - and the keys of a path-independent task - are the same.
+    #[test]
+    fn the_workspace_path_is_left_out_in_its_windows_and_json_forms() {
+        let at = |root: &str| {
+            let real = format!(r"\\?\{root}");
+            let state = json!({ "root": real, "plan": "p" }).to_string();
+            let text = format!("{state}\n{}\\node_modules\n{}/node_modules\n{root}", root, root.replace('\\', "/"));
+            let mut forms = vec![root.to_string()];
+            forms.push(real);
+            path_forms(forms).iter().fold(text, |t, f| t.replace(f.as_str(), WORKSPACE_ROOT))
+        };
+        let here = at(r"C:\a\checkout\ws");
+        assert!(!here.contains("checkout"), "{here}");
+        assert_eq!(here, at(r"D:\b\moved"));
+        let unix = without_workspace_path(&json!({ "root": "/tmp/ws/x" }).to_string(), Path::new("/tmp/ws"));
+        assert_eq!(unix, json!({ "root": format!("{WORKSPACE_ROOT}/x") }).to_string());
     }
 }

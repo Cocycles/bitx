@@ -6,12 +6,137 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
+  workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
+  settings, root script, version catalogs, included builds and `buildSrc` - never `gradle.properties`), and sign lays them
+  out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
+  apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
+  version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
+  module's graph carries its own copy of the root build files it needs (included builds and buildSrc included).
+- `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
+  written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
+  when it has none).
+- A Java repository whose root is only its build (an aggregator pom, Gradle settings) tracks the root as its
+  workspace-root component (legacy's `bit add . --root`): the root pom, `.mvn`, settings, build-logic and the shared
+  files its modules build with (apache/maven's modello templates). Each module's version records the root's, and
+  sign lays it out under the module; editing a root file tags the root, not every module.
+- A Java build doesn't have to be at the workspace root: each module builds through the nearest root pom or Gradle
+  settings above it (a `backend/` folder in a polyglot repository).
+- `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
+  `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
+  (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
+  with a main method nothing imports is an app. A binary
+  crate is an app `run` lists in every workspace. Each runs in its own process tree, stopped with bitx.
+- Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
+  (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
+  root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
+- `lint` lints crates, Python projects and Java/Kotlin modules with their languages' own linters, as the
+  repository configures them: `cargo clippy`; ruff - its findings errors when the repository configures it
+  (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
+  detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
+  no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
+  that failed before linting shows its last lines. Nothing is installed. A tracked
+  crate is linted by clippy in every workspace (Rust is always on), a JavaScript `.bitmap` one included; a linter that
+  fails on its own (a manifest it can't read, a config error) fails lint, never "clean"; `lint --json` lists what
+  wasn't linted under `skipped`.
+- The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
+
+### Changed
+
+- `bitx build` (and `ci verify`, `ci merge --build`) runs the env's tests only for the components whose inputs
+  changed: their files and the files of the build's components they reach. The others get the results their tests
+  gave before, and legacy's tester task writes their junit reports and results from them. A failed test is never
+  reused, and `--no-cache` runs every test.
+- A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
+  checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
+  instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
+  (checked out from a version) runs through `sh`.
+
 ### Fixed
 
 - Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
   `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
   workspace taken then could fail on the lock file. The command that starts background work now returns only once
   the work holds the lock, as on macOS and Linux.
+- `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
+  `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
+  own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version
+  number`. Bit's engine - the Node processes bitx loads Bit's framework in: `run`'s app host, the env data probes,
+  and the build pipeline's host of `tag`/`snap` (with the build tasks it runs in-process) - now sends its `https`
+  requests through bitx's proxy - Bit's config, else `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the
+  credentials in the proxy URL sent as Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and
+  loopback (`localhost`, `127.x`, `::1`, `0.0.0.0`) direct, the TLS settings of the request's own agent kept, and the
+  request's abort, `destroy()` and `timeout` honoured while the proxy hasn't answered. The proxy (its credentials) is
+  put only on the commands that start those processes, never in bitx's own environment, and they take it out of
+  theirs: every other process - what the engine starts (your apps' servers), the env host,
+  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was. (Code that
+  runs in-process in the engine - build tasks, in-band tests - can see the proxy and its credentials; the engine's
+  child processes don't get them. With no preload to load, the engine gets no proxy either.)
+  `BITX_NODE_PROXY=all` sends every Node process's through the proxy, `BITX_NODE_PROXY=off` turns it off. A request
+  Bit's own proxy agent sends (legacy's config naming a proxy), or an agent that connects its own way, is left to
+  it. `NO_PROXY` has no CIDR ranges (`10.*` and `192.168.` prefixes work), and a fully qualified `example.com.` is
+  `example.com`, in bitx's own requests too (an entry `internal.` no longer matches every host starting with it).
+  bitx's `network.ca` isn't passed on: a proxy that re-signs TLS needs its CA in `NODE_EXTRA_CA_CERTS` (or legacy's
+  `ca`/`cafile`). A request the proxy refuses (a 407: the credentials) names the proxy, its password hidden, and with
+  a proxy set a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's stack.
+- `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
+  that use it - instead of refusing with "there is no data about it in the scope".
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
+- On Windows, a build in a workspace at another path (another CI checkout directory, a moved or copied workspace)
+  sharing `BITX_TASK_CACHE_DIR` now reuses its cached lint and test results: the workspace's path, as an install
+  records it in `node_modules`, was part of every cache key there, so none were reused.
+- A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
+  publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
+  the version even when the file was gitignored. Every root build file it records (settings, root build script,
+  version catalogs, poms, included builds and `buildSrc`) now follows the workspace's ignore rules - its root
+  .bitignore / .gitignore, `ignoredFiles`, each folder's own ignore file - in a git repository or not, as the
+  workspace's file listing does. A Java repository's workspace-root component (a root that is only its build) no
+  longer tracks `gradle.properties` or `.gradle/` either.
+- `import` of a Java module writes its parent pom only inside the workspace: a parent artifactId that is a path
+  (`..`, a root, a Windows drive like `C:\x`) is rejected. `import` also rejects a version whose file paths leave the
+  component's folder (`..`, absolute, a drive) before writing any of them.
+- `bitx lint` no longer reports a crate clippy didn't finish checking (its build script failed, a dependency didn't
+  build) as clean when another crate in the same run had findings: each crate without a checked target in a failed
+  run is reported as failed, with clippy's output.
+- `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
+  Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
+  older version's files, so the tag released them as a new version, dropping what the head had changed. A component
+  behind its head now gets the head's files, merged with what the merged pull request changed; when the two conflict,
+  the run stops before tagging and says which components and files.
+- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
+  scope `my-scope`, which doesn't compile as a package).
+- A Python project created or added in a repository of independent projects is found before it's committed (git's
+  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
+- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
+  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
+- The build's task cache (preview bundles, lint results) keeps up to 4 results per component and task instead of one,
+  so a build at other inputs (another branch, a revert, a version bump) no longer evicts everything before it. Lint
+  results are reused after a version bump, and a new bitx version never reuses an older one's results.
+  `BITX_TASK_CACHE_DIR` puts the cache at a stable path for CI (lint results then hit from another workspace path
+  too), `BITX_TASK_CACHE_MAX_MB` caps its size over all workspaces (default 1 GB, least recently used first), and
+  `--no-cache` on `build`, `ci verify` and `ci merge` turns it off.
+- `bitx deps get` lists all of a component's dependencies, as Bit does. A component whose env is a workspace component
+  not snapped yet listed none of the env's dependencies, and a workspace component's dependencies outside the
+  workspace were expanded from their own objects only: one the local scope had no usable copy of (or an older one)
+  was listed without what it depends on, so the list could be far shorter than Bit's (the env's `teambit.*` and
+  `bitdev.*` components missing) and show some at a longer depth. They now come from the graph the component's last
+  snap recorded, as in Bit, and an older local copy of a dependency is fetched again.
+- `bitx snap --detach-head` keeps the head of the dependents it snaps along, as Bit does. A dependent the workspace
+  had at an older version than its head got the new snap as its head, on top of the older version, so the versions
+  after it dropped out of the head's history (and `export` then refused: "the remote has versions this workspace
+  doesn't"). Now the head stays and the snap is the dependent's detached head; a dependent the workspace has at its
+  head moves on as before. Detached heads are written in Bit's format (`detachedHeads: { heads, current }`); the
+  format earlier bitx versions wrote is still read.
+- `bitx check-types` works in a workspace with no `@teambit` packages installed: it type-checks with Bit's own
+  TypeScript, as Bit does, where it failed with `ENOENT … node_modules/@teambit`.
+- `bitx check-types` checks components on core envs (`teambit.react/react`, `teambit.envs/env`…) that have no
+  tsconfig.json with the compiler options Bit's check-types uses for them (TypeScript's inferred-project defaults), not
+  with the env's build options: it no longer reports strict-mode errors Bit doesn't (TS2322 on `null`/`undefined`,
+  implicit `any`), and reports the TS1259 default-import errors Bit does.
 
 ## [0.1.0-beta.3] - 2026-12-18
 

@@ -39,7 +39,8 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     };
     // the workspace components their graphs name that the workspace doesn't have: imported along, as source (not
     // again for those: brought along by an import above)
-    let along = ALONG.with(|a| a.get());
+    // (a sign checks out everything its versions build with itself)
+    let along = ALONG.with(|a| a.get()) || opts.as_in_repository;
     let tracked: BTreeSet<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).collect();
     let mut missing: Vec<String> = Vec::new();
     for r in results.iter().filter(|_| !along) {
@@ -95,6 +96,33 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     if !cargo_members.is_empty() {
         if let Some(n) = register_members(&ws.root.join("Cargo.toml"), "[workspace]", &cargo_members, "[workspace]\nresolver = \"2\"\nmembers = []\n")? {
             notes.push(n);
+        }
+    }
+    // Java modules: their parent poms brought along from the root build their graphs recorded, then each module
+    // registered with the workspace's build (an aggregator pom made when it has none)
+    let mut java_modules: Vec<(String, String)> = Vec::new();
+    for r in results.iter() {
+        let Some((_, g)) = graph_of(r) else { continue };
+        let Some((files, _)) = crate::java::graph_layout(&g) else { continue };
+        let original = g["root"].as_str().and_then(|root| g["packages"][root]["dir"].as_str()).unwrap_or_default().to_string();
+        // (at the path it has in its own repository - a sign's layout, under the root build it recorded: as it is)
+        if opts.as_in_repository || crate::core_envs::normalize(&r.root_dir) == original {
+            continue;
+        }
+        if let Some(n) = crate::java::bring_parent(&ws.root, &r.root_dir, &original, &files)? {
+            notes.push(format!("wrote {n}"));
+        }
+        java_modules.push((r.root_dir.clone(), r.id.scope.clone()));
+    }
+    if let Some((_, scope)) = java_modules.first() {
+        let ws_name = ws.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into());
+        if crate::core_templates::ensure_java_root(&ws.root, scope, &ws_name)? {
+            notes.push("created pom.xml, a Maven build of the Java modules".into());
+        }
+        for (dir, _) in &java_modules {
+            if let Some(n) = crate::core_templates::register(&ws.root, crate::toolchain::Toolchain::Java, dir)? {
+                notes.push(n);
+            }
         }
     }
     if !python_members.is_empty() && crate::python::uv_workspace(&ws.root).is_some() {

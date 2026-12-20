@@ -30,15 +30,121 @@ pub fn prepare(ws: &Workspace, name: Option<&str>, compile: bool) -> Result<Prep
             many => bail!("several apps, pick one: {}", many.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")),
         },
     };
-    // (an app its own dev script runs builds itself)
-    let compile = if compile && app.script.is_none() { Some(crate::compile::compile(ws, &[], false)?) } else { None };
+    // (an app its own dev script runs builds itself; a crate, a Python project, a Java module: its toolchain builds
+    // what it runs)
+    let compile = if compile && app.script.is_none() && core_toolchain(&app.app_type).is_none() { Some(crate::compile::compile(ws, &[], false)?) } else { None };
     Ok(Prepared { app, compile })
+}
+
+/// The toolchain of a core env's app (`apps::list` names its type after it).
+fn core_toolchain(app_type: &str) -> Option<crate::toolchain::Toolchain> {
+    use crate::toolchain::Toolchain;
+    [Toolchain::Cargo, Toolchain::Python, Toolchain::Java].into_iter().find(|t| t.name() == app_type)
+}
+
+/// A crate, a Python project or a Java module run with its own toolchain, in the foreground: `cargo run -p`, the
+/// project's script (`uv run`, else the workspace venv's Python), Gradle's `run` (the application plugin) or Maven's
+/// compile and the module's runtime classpath for `java`. `PORT` is set when asked.
+fn run_core(ws: &Workspace, app: &App, t: crate::toolchain::Toolchain, port: Option<u16>) -> Result<i32> {
+    use crate::tools::{require, Tool};
+    use crate::toolchain::Toolchain;
+    let dir = ws.root.join(&app.root_dir);
+    let what = format!("running {}", app.name);
+    let mut cmd = match t {
+        Toolchain::Cargo => {
+            let name = crate::cargo::crate_name(&dir).ok_or_else(|| anyhow!("{}: no crate name in its Cargo.toml", app.id))?;
+            let mut c = std::process::Command::new(require(Tool::Cargo, &what)?);
+            c.args(["run", "-q", "-p", &name]).current_dir(&dir);
+            c
+        }
+        Toolchain::Python => {
+            let v = crate::python::read_pyproject(&dir).ok_or_else(|| anyhow!("{}: no pyproject.toml", app.id))?;
+            let script = v.get("project").and_then(|p| p.get("scripts")).and_then(|s| s.as_table()).and_then(|s| s.iter().next()).map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()));
+            let (name, target) = script.ok_or_else(|| anyhow!("{}: its pyproject.toml has no [project.scripts] entry to run", app.id))?;
+            match crate::tools::find(Tool::Uv) {
+                Some(uv) => {
+                    let mut c = std::process::Command::new(uv);
+                    c.args(["run", "--project"]).arg(&dir).arg(&name).current_dir(&dir);
+                    c
+                }
+                None => {
+                    let (module, func) = target.split_once(':').ok_or_else(|| anyhow!("{}: script {name} isn't `module:function`", app.id))?;
+                    // (the project installed into the workspace's venv first, with what it depends on - as `bitx
+                    // install` does - so its script's imports resolve)
+                    if matches!(crate::python::install(&ws.root, std::slice::from_ref(&app.root_dir), false)?, crate::toolchain::Installed::Failed) {
+                        bail!("{}: installing it into the workspace's .venv failed (pip's output above)", app.id);
+                    }
+                    let mut c = std::process::Command::new(crate::python::python(&ws.root)?);
+                    c.arg("-c").arg(format!("import sys; from {module} import {func}; sys.exit({func}())")).current_dir(&dir);
+                    c
+                }
+            }
+        }
+        Toolchain::Java => return run_java(ws, app, &dir, port),
+    };
+    if let Some(p) = port {
+        cmd.env("PORT", p.to_string());
+    }
+    run_foreground(&mut cmd, &app.name)
+}
+
+fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>) -> Result<i32> {
+    use crate::java::BuildTool;
+    let root = crate::java::build_root(&ws.root, dir).ok_or_else(|| anyhow!("{}: no Maven or Gradle build above it", app.id))?;
+    let rel = dir.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let rel = if rel.is_empty() { ".".to_string() } else { rel };
+    match crate::java::root_tool(&root) {
+        Some(BuildTool::Gradle) => {
+            if !crate::java::applies_application(dir) {
+                bail!("{} is a Gradle project without the application plugin: apply it (`plugins {{ application }}`, `application {{ mainClass = \"…\" }}`) to run it", app.id);
+            }
+            let mut cmd = crate::java::command(&root, BuildTool::Gradle)?;
+            cmd.args(crate::java::tasks(&[rel], "run"));
+            if let Some(p) = port {
+                cmd.env("PORT", p.to_string());
+            }
+            run_foreground(&mut cmd, &app.name)
+        }
+        Some(BuildTool::Maven) => {
+            let main = crate::java::main_class(dir).ok_or_else(|| anyhow!("{}: no class with a main method under src/main", app.id))?;
+            let cp_file = ws.scope_path.join("tmp").join(format!("run-classpath-{}.txt", std::process::id()));
+            std::fs::create_dir_all(cp_file.parent().unwrap_or(&ws.scope_path))?;
+            let mut build = crate::java::command(&root, BuildTool::Maven)?;
+            build.args(["-DskipTests", "compile", "dependency:build-classpath", "-Dmdep.includeScope=runtime"]).arg(format!("-Dmdep.outputFile={}", cp_file.display())).args(["-am", "-pl", &rel]);
+            if !crate::children::run_tree(&mut build).context("running Maven")?.success() {
+                bail!("{} didn't compile (Maven's output above)", app.id);
+            }
+            let deps = std::fs::read_to_string(&cp_file).unwrap_or_default();
+            let _ = std::fs::remove_file(&cp_file);
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let classes = dir.join("target").join("classes");
+            let classpath = if deps.trim().is_empty() { classes.display().to_string() } else { format!("{}{sep}{}", classes.display(), deps.trim()) };
+            let mut cmd = std::process::Command::new(crate::tools::require(crate::tools::Tool::Java, &format!("running {}", app.name))?);
+            cmd.arg("-cp").arg(classpath).arg(&main).current_dir(dir);
+            if let Some(p) = port {
+                cmd.env("PORT", p.to_string());
+            }
+            run_foreground(&mut cmd, &app.name)
+        }
+        None => bail!("{}: no Maven or Gradle build above it", app.id),
+    }
+}
+
+/// Run in the foreground, stopped with bitx; its exit code.
+fn run_foreground(cmd: &mut std::process::Command, name: &str) -> Result<i32> {
+    // (its own process tree, the terminal handed over, stopped with bitx: `cargo run`'s, `uv run`'s and `gradle run`'s
+    // children too)
+    let status = crate::children::run_tree(cmd).with_context(|| format!("starting {name}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 /// Start the app in the foreground; returns its exit code.
 pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     if let Some(script) = &app.script {
         return run_package_script(ws, app, script, port);
+    }
+    if let Some(t) = core_toolchain(&app.app_type) {
+        return run_core(ws, app, t, port);
     }
     // Bit's framework: the workspace's own (BITX_RUNTIME=full installs it there), else bitx's runtime in ~/.bitx -
     // never a global bit
@@ -54,6 +160,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // (a signal stopping bitx removes it too: the handlers end bitx before the removal below)
     crate::children::register_temp_file(&script);
     let mut cmd = crate::env_host::node_command(&node);
+    // (Bit's engine: its scope requests through the network's proxy, node_env.rs)
+    crate::node_env::engine_process(&mut cmd);
     // (its loading phases go into this command's lines of bitx.log: what a slow start spent its time on)
     cmd.envs(crate::progress::child_log_env(&format!("run: starting {} in Bit's runtime ({})", app.name, bit_nm.display())));
     cmd.arg(&script).arg(bit_nm.join("@teambit/bit")).arg(&ws.root).arg(app.id.to_string()).arg(&app.name);
