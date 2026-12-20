@@ -461,7 +461,9 @@ fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, dept
         let in_store = parts.iter().any(|p| p == "node_modules");
         let local_node = parts.iter().position(|p| p == ".pnpm").and_then(|i| parts.get(i + 1)).is_some_and(|n| n.starts_with("file+") || n.starts_with("link+") || n.contains("@file+") || n.contains("@link+"));
         if !in_store {
-            if let Some(i) = parts.iter().position(|p| p == crate::build_pipeline::PACKAGES_DIR) {
+            // (by its path's parts: any form of the root - Windows' `\\?\`, `\` - and its case there)
+            let packages = |p: &String| if cfg!(windows) { p.eq_ignore_ascii_case(crate::build_pipeline::PACKAGES_DIR) } else { p == crate::build_pipeline::PACKAGES_DIR };
+            if let Some(i) = parts.iter().position(packages) {
                 out.push((name, build_root_package(&abs, &parts[i + 1..], roots, trust_real_dirs, depth)));
                 continue;
             }

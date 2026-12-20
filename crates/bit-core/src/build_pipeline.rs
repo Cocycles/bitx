@@ -1348,8 +1348,22 @@ impl<'a> TypeBindings<'a> {
 /// from (`at`) and the copies it's bound to (`want`), by their paths in the build root - the same in every build that
 /// binds it the same (a path a task's output can name, as a compile's build info does), another for another binding.
 fn made_tag(fetched_dir: &Path, at: &Path, want: &HashMap<&str, PathBuf>) -> String {
-    let roots: Vec<PathBuf> = fetched_dir.parent().into_iter().flat_map(|r| [r.to_path_buf(), r.canonical().unwrap_or_else(|_| r.to_path_buf())]).collect();
-    let rel = |p: &Path| roots.iter().find_map(|r| p.strip_prefix(r).ok()).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    // (by their text in one form: `/` for `\`, without Windows' `\\?\`, and case-insensitive there - a store path and
+    // the root can come in either form)
+    let form = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").map(str::to_string).unwrap_or(s);
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let roots: Vec<String> = fetched_dir.parent().into_iter().flat_map(|r| [form(r), form(&r.canonical().unwrap_or_else(|_| r.to_path_buf()))]).map(|r| r.trim_end_matches('/').to_string()).collect();
+    let rel = |p: &Path| {
+        let s = form(p);
+        roots.iter().find_map(|r| s.strip_prefix(r.as_str()).and_then(|rest| rest.strip_prefix('/')).map(str::to_string)).unwrap_or(s)
+    };
     let mut parts: Vec<String> = want.iter().map(|(n, p)| format!("{n}={}", rel(p))).collect();
     parts.sort();
     let text = format!("{}\n{}", rel(at), parts.join("\n"));
@@ -3205,6 +3219,13 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
         };
         assert_eq!(tag("/one/root", "18.0.0"), tag("/another/root", "18.0.0"));
         assert_ne!(tag("/one/root", "18.0.0"), tag("/one/root", "19.0.0"));
+        // a path in Windows' other forms (`\\?\`, `\`) is the same path
+        let root = std::path::Path::new("/one/root");
+        let ui = "/one/root/node_modules/.pnpm/@ci+ui@1.0.0/node_modules/@ci/ui";
+        let types = "/one/root/node_modules/.pnpm/@types+ci-react@18.0.0/node_modules/@types/ci-react";
+        let verbatim = |p: &str| PathBuf::from(format!(r"\\?\{}", p.replace('/', "\\")));
+        let want: HashMap<&str, PathBuf> = [("@types/ci-react", verbatim(types))].into();
+        assert_eq!(super::made_tag(&root.join(".bitx-packages"), &verbatim(ui), &want), tag("/one/root", "18.0.0"));
     }
 
     /// Declarations' imports, references and augmentations - not what their comments mention.
