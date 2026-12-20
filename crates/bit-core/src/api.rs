@@ -713,7 +713,7 @@ impl Extractor {
             // another workspace package (or one of its subpaths), read from its source; anything else is external -
             // but inside an installed package's types (a base class read there), its own imports are followed too
             let workspace = self.packages.entries.get(spec).filter(|f| f.is_file()).cloned();
-            let installed = || from.components().any(|c| c.as_os_str() == "node_modules").then(|| self.installed_types(from, spec)).flatten();
+            let installed = || self.in_installed_package(from).then(|| self.installed_types(from, spec)).flatten();
             return workspace.or_else(installed);
         }
         let base = from.parent()?.join(spec);
@@ -731,6 +731,15 @@ impl Extractor {
         }
         candidates.extend(exts.iter().map(|e| base.join(format!("index.{e}"))));
         candidates.into_iter().find(|c| c.is_file())
+    }
+
+    /// Whether `file` is an installed package's: under a `node_modules` of the package being read or of a workspace
+    /// package. Where those packages are themselves doesn't count - `impact --base` reads the base from a copy of the
+    /// repository under the workspace's `node_modules/.cache`.
+    fn in_installed_package(&self, file: &Path) -> bool {
+        let roots = std::iter::once(&self.dir).chain(self.packages.dirs.iter().map(|(_, d)| d));
+        let inside = roots.filter_map(|d| file.strip_prefix(d).ok()).min_by_key(|r| r.components().count()).unwrap_or(file);
+        inside.components().any(|c| c.as_os_str() == "node_modules")
     }
 
     /// `installed_types`, once per importing directory and specifier.
@@ -2824,6 +2833,36 @@ mod tests {
         assert!(d.iter().all(|c| c.change == "changed" && !c.name.contains('.')), "only the classes' lines changed: {d:#?}");
         let panel = new.items.iter().find(|i| i.name == "Panel").unwrap();
         assert_eq!(panel.unresolved_bases, vec!["HTMLElement".to_string()], "a global base is named, not read");
+    }
+
+    /// the same package read from a copy under `node_modules/.cache` (`impact --base`'s) has the same API: an
+    /// `export *` of an installed package stays one line in both
+    #[test]
+    fn a_copy_under_node_modules_reads_the_same() {
+        let root = std::env::temp_dir().join(format!("bitx-api-copy-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("node_modules/chains/package.json", r#"{ "name": "chains", "types": "index.d.ts" }"#);
+        write("node_modules/chains/index.d.ts", "export declare const mainnet: number;\nexport declare const sepolia: number;\n");
+        let copy = "node_modules/.cache/bitx-base/tree";
+        for at in ["packages", &format!("{copy}/packages")] {
+            write(&format!("{at}/ui/index.ts"), "export * from 'chains';\nexport * from '@x/core';\n");
+            write(&format!("{at}/core/index.ts"), "export * from 'chains';\nexport const core = 1;\n");
+        }
+        let read = |base: PathBuf| {
+            let mut packages = WorkspacePackages::default();
+            packages.entries.insert("@x/core".into(), base.join("packages/core/index.ts"));
+            packages.dirs.push(("@x/core".into(), base.join("packages/core")));
+            package_api_in("x", &base.join("packages/ui"), "index.ts", &std::sync::Arc::new(packages))
+        };
+        let (now, before) = (read(root.clone()), read(root.join(copy)));
+        std::fs::remove_dir_all(&root).ok();
+        assert!(now.items.iter().any(|i| i.name == "* from chains") && now.items.iter().any(|i| i.name == "core"), "{:#?}", now.items);
+        let d = package_diff(&before, &now);
+        assert!(d.is_empty(), "{d:#?}");
     }
 
     /// a mixin (`extends Focusable(Base)`): Base's members are read, the mixin's can't be - a member "removed" that may
@@ -5684,7 +5723,7 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
 
 /// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
 /// directory) linked instead of theirs.
-fn mirror_node_modules(from: &Path, to: &Path, overrides: &HashMap<String, PathBuf>) {
+pub(crate) fn mirror_node_modules(from: &Path, to: &Path, overrides: &HashMap<String, PathBuf>) {
     #[cfg(unix)]
     fn link(target: &Path, at: &Path) {
         let _ = std::os::unix::fs::symlink(target, at);
