@@ -16,7 +16,6 @@ use crate::common;
 use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const R: &str = "remote-scope";
 
