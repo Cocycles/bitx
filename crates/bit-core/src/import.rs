@@ -1184,6 +1184,9 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
 pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Result<usize> {
     let base = ws.root.join(root_dir);
     let files = files_that_land(ws, ver, root_dir);
+    // (a Version is a scope's data: none of its files is written outside the component's folder - every path is
+    // checked before any is written)
+    check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
     for f in &files {
         let src = repo.load_required(&f.hash).with_context(|| format!("file {} of the component", f.relative_path))?;
         let path = base.join(&f.relative_path);
@@ -1193,6 +1196,20 @@ pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root
         fs::write(path, &src.body)?;
     }
     Ok(files.len())
+}
+
+/// Every one of a version's file paths stays inside the component's folder: relative, no `..`, no root, no drive
+/// (a `:` elsewhere is a file name's on Unix; on Windows, never).
+fn check_contained_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for rel in paths {
+        let p = rel.replace('\\', "/");
+        let drive = p.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && p.contains(':'));
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if p.starts_with('/') || drive || parts.is_empty() || parts.contains(&"..") {
+            bail!("the component's version names a file outside its folder: \"{rel}\" (a file's path must be relative, without \"..\", a root or a drive) - nothing was written");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn add_to_bitmap(ws: &Workspace, id: &ComponentId, version: &str, main_file: &str, root_dir: &str) -> Result<()> {
@@ -2305,6 +2322,15 @@ pub fn fetch_missing_history(repo: &Repository, remote: &Remote, id: &ComponentI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_versions_files_never_land_outside_the_component() {
+        assert!(check_contained_paths(["index.ts", "src/a.ts", "./lib/b.ts", "docs/ab:c.txt"].iter().copied()).is_ok() || cfg!(windows));
+        for bad in ["../escaped.ts", "src/../../escaped.ts", "/etc/passwd", "C:\\x", "c:/x", "..\\x", "src\\..\\..\\x", "", "."] {
+            let e = check_contained_paths(["index.ts", bad]).unwrap_err();
+            assert!(e.to_string().contains("outside its folder"), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn a_non_origin_component_never_moves_the_head() {
