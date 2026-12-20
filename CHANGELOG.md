@@ -56,6 +56,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `build` compiles each component against one copy of each type library. A build could load two copies of
+  `@types/react` in one TypeScript program (TS2786, "Element is not assignable to ReactNode" in dependencies'
+  sources): the build root took the components' declared `@types` version while the packages it holds (a UI library
+  peering on `@types/react`) stayed bound to the workspace's copy, or a component kept its own nested copy while the
+  packages and components it uses resolved the root's. Now a package at the build root is rebound to the workspace's
+  copy of it that's bound to the root's types, as legacy's install binds peers; with none, the root keeps the
+  workspace's version. A component's own copy gives way to the one its dependencies use, with a warning naming it.
 - `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
   Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
   older version's files, so the tag released them as a new version, dropping what the head had changed. A component

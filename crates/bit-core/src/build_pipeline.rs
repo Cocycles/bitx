@@ -822,6 +822,8 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         own: Vec<(String, PathBuf)>,
         deps: Vec<(String, String)>,
         in_build: bool,
+        // the workspace components it depends on
+        uses: Vec<ComponentId>,
     }
     let comps: Vec<Comp> = report
         .components
@@ -829,7 +831,8 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         .map(|st| {
             let package = links.get(&st.id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&st.id));
             let own = own_links(ws, &package, root_dir_of(&st.id).as_deref());
-            Comp { package, own, deps: component_deps(st, &in_workspace), in_build: build.contains(&st.id) }
+            let uses = st.issues.ordered.components.iter().filter(|c| c.id != st.id && in_workspace(&c.id)).map(|c| c.id.clone()).collect();
+            Comp { package, own, deps: component_deps(st, &in_workspace), in_build: build.contains(&st.id), uses }
         })
         .collect();
     // package → the ranges the build's components declare, in component order (legacy's indexByDepId)
@@ -915,18 +918,55 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     }
     // (decided together: a swap stays only while every root `@types` package agrees with it - none bound to another
     // copy of it, and its copy bound to no other copy of one at the root (`@types/react-dom` peering on `@types/react`:
-    // two copies would load as implicit type libraries of every capsule). Dropping one can unsettle another: again
-    // until none is dropped)
+    // two copies would load as implicit type libraries of every capsule) - and while the packages the build's
+    // components resolve at the root are bound to it too: a UI library peering on `@types/react`, bound to the
+    // workspace's copy, beside the root's new one is two React type libraries in one compile (TS2786, "'X' cannot be
+    // used as a JSX component"). Such a package gives way to the workspace store's copy of its version bound to the
+    // new one (the install's variant of it for a component declaring that version), as legacy's install binds its
+    // peers to the capsules root's; with none, the swap is dropped. Dropping one can unsettle another: again until
+    // none is dropped)
+    let mut reach = Reach::new(store);
+    let mut seeds: Vec<&String> = ranges.iter().map(|(n, _)| n).filter(|n| out.contains_key(n.as_str())).collect();
+    seeds.sort();
     loop {
         let mut root = out.clone();
         root.extend(swaps.iter().map(|(p, _, c)| (p.clone(), c.clone())));
-        let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c, &|r| store.locate(r)).is_some()) else {
-            out = root;
-            break;
-        };
-        let (p, range, c) = swaps.remove(i);
-        let q = disagrees(&root, &p, &c, &|r| store.locate(r)).unwrap_or_default();
-        crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to another copy), though the build's components' versions dedupe to {range}"));
+        if let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c, &|r| store.locate(r)).is_some()) {
+            let (p, range, c) = swaps.remove(i);
+            let q = disagrees(&root, &p, &c, &|r| store.locate(r)).unwrap_or_default();
+            crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to another copy), though the build's components' versions dedupe to {range}"));
+            continue;
+        }
+        let swapped: HashMap<&str, PathBuf> = swaps.iter().map(|(p, _, c)| (p.as_str(), c.canonical().unwrap_or_else(|_| c.clone()))).collect();
+        let mut rebinds: Vec<(String, PathBuf)> = Vec::new();
+        let mut dropped = None;
+        for seed in seeds.iter().filter(|s| !swapped.is_empty() && !swapped.contains_key(s.as_str())) {
+            let at = &root[seed.as_str()];
+            let Some(wrong) = reach.disagreeing(seed, at, &swapped) else { continue };
+            // (the workspace store's other copies of its version, bound to the root's)
+            let version = version_of(at);
+            let mut others: Vec<&PathBuf> = in_store.get(seed.as_str()).into_iter().flatten().filter(|o| *o != at && version.is_some() && version_of(o) == version).collect();
+            others.sort();
+            match others.into_iter().find(|o| reach.disagreeing(seed, o, &swapped).is_none()) {
+                Some(o) => rebinds.push(((*seed).clone(), o.clone())),
+                None => {
+                    dropped = Some((wrong, (*seed).clone()));
+                    break;
+                }
+            }
+        }
+        if let Some((p, by)) = dropped {
+            let i = swaps.iter().position(|(q, _, _)| *q == p).expect("a swapped package");
+            let (p, range, _) = swaps.remove(i);
+            crate::progress::log(&format!("build root: {p} stays the workspace root's ({by}, which the build's components use, is bound to another copy), though the build's components' versions dedupe to {range}"));
+            continue;
+        }
+        for (name, copy) in rebinds {
+            crate::progress::log(&format!("build root: {name} ({}), bound to the build root's types", copy.display()));
+            root.insert(name, copy);
+        }
+        out = root;
+        break;
     }
     for (p, range, c) in &swaps {
         crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
@@ -961,6 +1001,61 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             }
         }
         own_of.insert(c.package.clone(), mine);
+    }
+    // (one copy of an `@types` package per compile: a component's own copy stays only while what its compile reaches
+    // - the packages it and the workspace components it depends on resolve, and those of them that declare the
+    // package - is bound to that copy too. Else it builds with the root's, as the packages it uses do, with a warning:
+    // its own beside theirs is two copies of one type library in one compile - TS2786, "Element is not assignable to
+    // ReactNode" in their sources - where legacy's install binds them all to the one copy its capsule resolves)
+    let index: HashMap<&ComponentId, usize> = report.components.iter().enumerate().map(|(i, st)| (&st.id, i)).collect();
+    loop {
+        let mut conflict: Option<(usize, String, String)> = None;
+        'comps: for (i, c) in comps.iter().enumerate().filter(|(_, c)| c.in_build) {
+            let mine = &own_of[&c.package];
+            // (with no copy at the root, its own is the only one)
+            for (p, copy) in mine.iter().filter(|(n, _)| n.starts_with("@types/") && out.contains_key(n.as_str())) {
+                let want: HashMap<&str, PathBuf> = HashMap::from([(p.as_str(), copy.canonical().unwrap_or_else(|_| copy.clone()))]);
+                // (it and the workspace components it reaches)
+                let mut reached = vec![i];
+                let mut k = 0;
+                while k < reached.len() {
+                    for u in comps[reached[k]].uses.iter().filter_map(|u| index.get(u)) {
+                        if !reached.contains(u) {
+                            reached.push(*u);
+                        }
+                    }
+                    k += 1;
+                }
+                for j in reached {
+                    let d = &comps[j];
+                    let d_own = &own_of[&d.package];
+                    let resolves = |n: &str| d_own.iter().find(|(m, _)| m == n).map(|(_, r)| r).or_else(|| out.get(n));
+                    if j != i && d.deps.iter().any(|(n, _)| n == p) && resolves(p) != Some(copy) {
+                        conflict = Some((i, p.clone(), d.package.clone()));
+                        break 'comps;
+                    }
+                    for (n, _) in d.deps.iter().filter(|(n, _)| n != p && !owns(n)) {
+                        if resolves(n).is_some_and(|at| reach.disagreeing(n, at, &want).is_some()) {
+                            conflict = Some((i, p.clone(), n.clone()));
+                            break 'comps;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((i, p, by)) = conflict else { break };
+        let mine = own_of.get_mut(&comps[i].package).expect("each component's own");
+        let at = mine.iter().position(|(n, _)| *n == p).expect("its own copy");
+        let (_, own) = mine.remove(at);
+        let version = |r: Option<&PathBuf>| r.and_then(|r| package_version(r)).unwrap_or_else(|| "?".into());
+        let line = format!(
+            "{} builds with the build root's {p}@{}, not its own {}: {by}, which its compile reaches, is bound to that copy (two copies of a type library don't type-check together)",
+            comps[i].package,
+            version(out.get(&p)),
+            version(Some(&own))
+        );
+        crate::progress::log(&format!("build root: {line}"));
+        eprintln!(" ⚠ {line}");
     }
     Resolution { at_root: out, own_of }
 }
@@ -997,6 +1092,64 @@ fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn
         let binds_q = sibling(copy, q).is_some_and(|b| !same(&b, q_at));
         binds_p || binds_q
     }).cloned()
+}
+
+/// The packages of the workspace's store a package reaches through its dependencies, as the store links them (each
+/// package's dependencies beside it: `.pnpm/<id>/node_modules/*`), each store dir read once.
+struct Reach<'a> {
+    store: &'a crate::build_store::StoreMap,
+    dirs: HashMap<PathBuf, Vec<(String, PathBuf)>>,
+    // (a package's real path, a package name) → the copies of that package it's bound to
+    copies: HashMap<(PathBuf, String), Vec<PathBuf>>,
+}
+
+impl Reach<'_> {
+    fn new(store: &crate::build_store::StoreMap) -> Reach<'_> {
+        Reach { store, dirs: HashMap::new(), copies: HashMap::new() }
+    }
+
+    /// The first of `want` (name → a copy, its real path), by name, that a store package reached from `name` (at its
+    /// real path `at`, itself included) is bound to another copy of: the package beside it of that name isn't the
+    /// wanted one.
+    fn disagreeing(&mut self, name: &str, at: &Path, want: &HashMap<&str, PathBuf>) -> Option<String> {
+        let mut names: Vec<&&str> = want.keys().collect();
+        names.sort();
+        names.into_iter().find(|p| self.bound(name, at, p).iter().any(|c| *c != want[**p])).map(|p| p.to_string())
+    }
+
+    /// The copies of `p` the store packages reached from `name` (at its real path `at`) are bound to, as their real
+    /// paths. A package outside the workspace's store (Bit's runtime, a package the build root fetched) isn't
+    /// followed.
+    fn bound(&mut self, name: &str, at: &Path, p: &str) -> &[PathBuf] {
+        let key = (at.to_path_buf(), p.to_string());
+        if !self.copies.contains_key(&key) {
+            let mut seen = std::collections::HashSet::new();
+            let mut found: Vec<PathBuf> = Vec::new();
+            let mut stack = vec![(name.to_string(), at.to_path_buf())];
+            while let Some((name, real)) = stack.pop() {
+                if self.store.locate(&real).is_none() {
+                    continue;
+                }
+                // (the dir its dependencies are linked in: the one holding it)
+                let Some(dir) = name.split('/').try_fold(real.as_path(), |d, _| d.parent()).map(Path::to_path_buf) else { continue };
+                if dir.file_name().is_none_or(|n| n != "node_modules") || !seen.insert(dir.clone()) {
+                    continue;
+                }
+                let entries = self.dirs.entry(dir.clone()).or_insert_with(|| crate::build_store::top_level_packages(&dir));
+                for (n, r) in entries.iter() {
+                    if n == p {
+                        if !found.contains(r) {
+                            found.push(r.clone());
+                        }
+                    } else if *n != name {
+                        stack.push((n.clone(), r.clone()));
+                    }
+                }
+            }
+            self.copies.insert(key.clone(), found);
+        }
+        &self.copies[&key]
+    }
 }
 
 /// A package the build root fetched (`dir`) given its dependencies in its own `node_modules`: for each, the newest
