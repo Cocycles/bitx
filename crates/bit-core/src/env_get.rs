@@ -37,6 +37,7 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     let script = std::env::temp_dir().join(format!("bitx-env-get-{}.cjs", std::process::id()));
     std::fs::write(&script, SCRIPT)?;
     let mut cmd = crate::env_host::node_command(&node);
+    crate::node_env::engine_process(&mut cmd);
     cmd.arg(&script).arg(bit_nm.join(crate::install::BIT_RUNTIME)).arg(&ws.root).arg(entry.id().to_string()).arg(services.unwrap_or_default());
     cmd.env("FORCE_COLOR", if color { "1" } else { "0" });
     crate::progress::phase(format!("loading Bit's runtime to ask {}'s env services", entry.id()), 0);

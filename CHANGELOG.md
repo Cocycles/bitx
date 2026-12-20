@@ -10,7 +10,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
   workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
-  settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
+  settings, root script, version catalogs, included builds and `buildSrc` - never `gradle.properties`), and sign lays them
   out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
   apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
   version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
@@ -56,6 +56,45 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
+  `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
+  own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version
+  number`. Bit's engine - the Node processes bitx loads Bit's framework in: `run`'s app host, the env data probes,
+  and the build pipeline's host of `tag`/`snap` (with the build tasks it runs in-process) - now sends its `https`
+  requests through bitx's proxy - Bit's config, else `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` in either case - with the
+  credentials in the proxy URL sent as Proxy-Authorization on CONNECT, `NO_PROXY` (`proxy.no_proxy`) hosts and
+  loopback (`localhost`, `127.x`, `::1`, `0.0.0.0`) direct, the TLS settings of the request's own agent kept, and the
+  request's abort, `destroy()` and `timeout` honoured while the proxy hasn't answered. The proxy (its credentials) is
+  put only on the commands that start those processes, never in bitx's own environment, and they take it out of
+  theirs: every other process - what the engine starts (your apps' servers), the env host,
+  `start`'s dev servers, package-script apps, test and lifecycle scripts, toolchains - is left as it was. (Code that
+  runs in-process in the engine - build tasks, in-band tests - can see the proxy and its credentials; the engine's
+  child processes don't get them. With no preload to load, the engine gets no proxy either.)
+  `BITX_NODE_PROXY=all` sends every Node process's through the proxy, `BITX_NODE_PROXY=off` turns it off. A request
+  Bit's own proxy agent sends (legacy's config naming a proxy), or an agent that connects its own way, is left to
+  it. `NO_PROXY` has no CIDR ranges (`10.*` and `192.168.` prefixes work), and a fully qualified `example.com.` is
+  `example.com`, in bitx's own requests too (an entry `internal.` no longer matches every host starting with it).
+  bitx's `network.ca` isn't passed on: a proxy that re-signs TLS needs its CA in `NODE_EXTRA_CA_CERTS` (or legacy's
+  `ca`/`cafile`). A request the proxy refuses (a 407: the credentials) names the proxy, its password hidden, and with
+  a proxy set a TLS connection answered in plain HTTP says which proxy setting to look at, instead of Bit's stack.
+- `bitx dependents` of a new component (never exported) answers from the workspace graph - the workspace components
+  that use it - instead of refusing with "there is no data about it in the scope".
+- `bitx install` asks the registry again for a package's metadata whose response was cut off part-way (the connection
+  closed or reset before the whole document came), as it already did for a tarball. Before, it failed the install
+  at once with "couldn't resolve <package>: … Peer disconnected".
+- A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
+  publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
+  the version even when the file was gitignored. Every root build file it records (settings, root build script,
+  version catalogs, poms, included builds and `buildSrc`) now follows the workspace's ignore rules - its root
+  .bitignore / .gitignore, `ignoredFiles`, each folder's own ignore file - in a git repository or not, as the
+  workspace's file listing does. A Java repository's workspace-root component (a root that is only its build) no
+  longer tracks `gradle.properties` or `.gradle/` either.
+- `import` of a Java module writes its parent pom only inside the workspace: a parent artifactId that is a path
+  (`..`, a root, a Windows drive like `C:\x`) is rejected. `import` also rejects a version whose file paths leave the
+  component's folder (`..`, absolute, a drive) before writing any of them.
+- `bitx lint` no longer reports a crate clippy didn't finish checking (its build script failed, a dependency didn't
+  build) as clean when another crate in the same run had findings: each crate without a checked target in a failed
+  run is reported as failed, with clippy's output.
 - `bitx ci merge` no longer tags a component's older files when the committed `.bitmap` is behind the scope's heads.
   Its switch to main and checkout to main head moved such a component's `.bitmap` entry to the head and kept the
   older version's files, so the tag released them as a new version, dropping what the head had changed. A component

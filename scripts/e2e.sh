@@ -179,6 +179,12 @@ cat "$LOGS"/*.time >"$TIMINGS" 2>/dev/null
 ASKED=$(cat "$BITX_E2E_REGISTRY_CACHE/requests.log" 2>/dev/null | wc -l | tr -d ' ')
 UPSTREAM=$(cat "$BITX_E2E_REGISTRY_CACHE/upstream.log" 2>/dev/null | wc -l | tr -d ' ')
 echo "registry proxy: $ASKED requests from the cases, $UPSTREAM sent upstream"
+# (a response the proxy couldn't send whole: the case that asked saw it cut off)
+if [ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ]; then
+  echo "registry proxy: $(wc -l <"$BITX_E2E_REGISTRY_CACHE/errors.log" | tr -d ' ') responses not sent whole:"
+  head -20 "$BITX_E2E_REGISTRY_CACHE/errors.log" | sed 's/^/  /'
+fi
+[ -s "$BITX_E2E_REGISTRY_CACHE/errors.log" ] && cp "$BITX_E2E_REGISTRY_CACHE/errors.log" "$LOGS/registry-proxy-errors.txt"  # (not .log: those are test files)
 [ -n "${OWN_REGISTRY_CACHE:-}" ] && rm -rf "$BITX_E2E_REGISTRY_CACHE"
 "$PY" - "$LOGS" "$WALL" <<'PY'
 import sys, os, re
