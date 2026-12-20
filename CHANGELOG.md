@@ -109,6 +109,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
+  `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
+  workspace taken then could fail on the lock file. The command that starts background work now returns only once
+  the work holds the lock, as on macOS and Linux.
 - `bitx run` behind an HTTP proxy (an agent sandbox whose only way out is a proxy): Bit's runtime ignored
   `HTTPS_PROXY` and bitx's own `bitx config set https_proxy`/`proxy` for its scope requests (it passes an agent of its
   own and reads only legacy Bit's config file), so its first request to bit.cloud failed with `EPROTO … wrong version

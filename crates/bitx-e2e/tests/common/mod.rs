@@ -71,6 +71,29 @@ pub fn wait_for_background(ws: &Path) {
     }
 }
 
+/// `cp -a src dst` (`dst` new) without bitx's lock files (`.bitx-*.lock`, in a scope directory: `src` itself or any
+/// `.bit` in it): a copy never reads a lock some bitx process still holds - Windows locks are mandatory, so `cp`
+/// fails on one - and a copy of a held lock means nothing anyway.
+pub fn copy_dir_skipping_locks(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap_or_else(|e| panic!("mkdir {}: {e}", dst.display()));
+    let mut entries: Vec<_> = fs::read_dir(src).unwrap_or_else(|e| panic!("read {}: {e}", src.display())).map(|e| e.unwrap()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        if n.starts_with(".bitx-") && n.ends_with(".lock") {
+            continue;
+        }
+        let (from, to) = (e.path(), dst.join(&name));
+        if n == ".bit" && e.file_type().unwrap().is_dir() {
+            copy_dir_skipping_locks(&from, &to);
+            continue;
+        }
+        let ok = Command::new(posix_tool("cp")).arg("-a").arg(&from).arg(&to).status().unwrap().success();
+        assert!(ok, "cp -a {}", from.display());
+    }
+}
+
 /// `fs::remove_dir_all`, tried again for up to 10 s while a file in it is in use: Windows doesn't delete a file
 /// another process has open (os error 32), and a process that just ended, or the antivirus scanning what was just
 /// written, can hold one a moment longer.
