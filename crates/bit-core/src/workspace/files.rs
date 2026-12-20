@@ -141,6 +141,11 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // a core env's component: never what its toolchain generates - a venv, caches, build output (whatever its
     // .gitignore says)
     let core = crate::core_envs::for_dir(&ws.root, &base);
+    // the workspace-root component of a Java build whose root is only the build (not a module itself): never its
+    // gradle.properties (the build's signing and publishing passwords) nor Gradle's caches - what a Java version's
+    // graph never records either (java::root_build_files). (A root that is a module keeps its gradle.properties as
+    // any module does: its own `version` / `bit.*` settings, unless ignored.)
+    let java_root = is_root && core.is_none() && crate::java::root_tool(&ws.root).is_some();
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(&base)
         .standard_filters(false)
@@ -151,7 +156,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
             let dir = e.file_type().is_some_and(|t| t.is_dir());
             // (an npm project inside it - a bundled tool's sources, a web UI - stays its files: it's often what the
             // component is built from; it just isn't read for npm imports, see fs_version)
-            !(dir && (SCAN_SKIP_DIRS.contains(&name.as_ref()) || core.is_some_and(|c| c.generated_dir(&name, e.depth()))))
+            !(dir && (SCAN_SKIP_DIRS.contains(&name.as_ref()) || core.is_some_and(|c| c.generated_dir(&name, e.depth())) || (java_root && name == ".gradle")))
         })
         .build();
     for entry in walker {
@@ -180,7 +185,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
         if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
             continue;
         }
-        if ws.ignored(&ws_rel) {
+        if ws.ignored(&ws_rel) || (java_root && crate::java::private_build_file(&rel)) {
             continue;
         }
         if core.is_some_and(|c| c.generated_file(&rel)) {
