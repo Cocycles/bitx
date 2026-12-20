@@ -313,6 +313,11 @@ a company registry (it now comes from bit.cloud's registry), and package metadat
 
 ### Fixed
 
+- `bitx impact` and `bitx api --diff` read a TypeScript function's type parameters past their modifiers and
+  constraints (`const T extends X = Y`, `in out T`): a type parameter added with a default is a feature, since calls
+  naming the type arguments (`f<A>(…)`) still compile. It was a run-on name (`constTextendsX`) to review. The reason
+  for a TypeScript function shows how its calls name type arguments (`f<…>(…)`), not Rust's `f::<…>(…)`.
+
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
   company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured
