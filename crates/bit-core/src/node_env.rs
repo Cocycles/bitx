@@ -16,11 +16,36 @@
 //!   code, and every Node process printed it - ~140 lines of a CI run's log. Every other warning still shows, on
 //!   every Node version (a preload, not a flag an older Node refuses); a `NODE_OPTIONS` that asks for deprecations
 //!   (`--trace-deprecation`, `--throw-deprecation`, `--pending-deprecation`) gets no preload.
+//! - behind an HTTP proxy, a `--require` preload of bitx's (`proxy_preload.cjs`) that sends `https` requests through it:
+//!   Bit's runtime passes its own agent to every scope request (remote resolution, object fetches from bit.cloud) and
+//!   reads the proxy from its own global config only - never `HTTPS_PROXY`, never bitx's config - so behind a proxy
+//!   its first request failed (a TLS error: the network answered plain HTTP). The proxy is bitx's ([`node_proxy`]:
+//!   `bitx config set https_proxy`/`proxy`, `BIT_CONFIG_*`, else the environment's `HTTPS_PROXY`/`ALL_PROXY`/
+//!   `HTTP_PROXY` in either case), in `BITX_HTTPS_PROXY` with `BITX_NO_PROXY` (the hosts that go direct). Only when a
+//!   proxy is set; `BITX_NODE_PROXY=off` turns it off. Bit's engine only, failing closed: the proxy (its credentials)
+//!   is never in bitx's own environment, only on the commands that start the engine ([`engine_process`]: `run`'s app
+//!   host, the env data probes, the build pipeline's host), and the engine takes it out of its environment so what it
+//!   starts (the user's app servers, dev servers, testers' workers) doesn't get it. Every other process bitx starts -
+//!   the env host, `start`'s servers, package scripts, toolchains - gets nothing. `BITX_NODE_PROXY=all`: every Node
+//!   process under bitx, through bitx's own environment.
 
 use std::ffi::OsString;
 
 pub const NODE_OPTIONS_ENV: &str = "BITX_NODE_OPTIONS";
 pub const COMMAND_ENV: &str = "BITX_COMMAND";
+/// The proxy the preload sends `https` requests through (`http://` or `https://`, credentials in the URL).
+pub const PROXY_ENV: &str = "BITX_HTTPS_PROXY";
+/// Where that proxy came from (`environment HTTPS_PROXY`, `Bit config https_proxy`), for its messages.
+pub const PROXY_SOURCE_ENV: &str = "BITX_HTTPS_PROXY_SOURCE";
+/// The hosts that go direct (comma-separated, net.rs's `no_proxy_matches` reading).
+pub const NO_PROXY_ENV: &str = "BITX_NO_PROXY";
+/// `off`: no proxy preload; `all`: every Node process under bitx gets it, the user's apps too (default: Bit's engine).
+pub const NODE_PROXY_SWITCH_ENV: &str = "BITX_NODE_PROXY";
+
+/// Whether the proxy preload applies to every Node process under bitx (`BITX_NODE_PROXY=all`), not only Bit's engine.
+pub fn proxy_for_all() -> bool {
+    std::env::var(NODE_PROXY_SWITCH_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+}
 
 /// `NODE_OPTIONS` with `prefix` in front - unless it's there already (a bitx started by a bitx process).
 pub fn with_prefix(prefix: &str, current: Option<&str>) -> String {
@@ -66,6 +91,87 @@ pub fn prepare(args: &[OsString]) {
     if let Some(options) = without_punycode_warning(current.as_deref(), &punycode_preload) {
         std::env::set_var("NODE_OPTIONS", options);
     }
+    let off = std::env::var(NODE_PROXY_SWITCH_ENV).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false"));
+    let cfg = crate::remote::GlobalConfig::load_without_import();
+    let proxy = node_proxy(&|k| cfg.get(k), &|k| std::env::var(k).ok()).filter(|_| !off);
+    // fail closed: the proxy (its credentials) is never in bitx's own environment, which every process it starts
+    // inherits - only on the commands that start Bit's engine ([`engine_process`]) - unless BITX_NODE_PROXY=all
+    for k in [PROXY_ENV, PROXY_SOURCE_ENV, NO_PROXY_ENV] {
+        std::env::remove_var(k);
+    }
+    if let Some(p) = proxy.as_ref().filter(|_| proxy_for_all()) {
+        let current = std::env::var("NODE_OPTIONS").ok();
+        if let Some(options) = with_preload(current.as_deref(), &|| preload_option(PROXY_PRELOAD_FILE, PROXY_PRELOAD)) {
+            std::env::set_var("NODE_OPTIONS", options);
+            std::env::set_var(PROXY_ENV, &p.url);
+            std::env::set_var(PROXY_SOURCE_ENV, &p.source);
+            std::env::set_var(NO_PROXY_ENV, p.no_proxy.join(","));
+        }
+    }
+    let _ = ENGINE_PROXY.set(proxy);
+}
+
+/// The proxy for Bit's engine, as `prepare` resolved it (None: none, or turned off).
+static ENGINE_PROXY: std::sync::OnceLock<Option<NodeProxy>> = std::sync::OnceLock::new();
+
+/// A command that starts Bit's engine - the Node process bitx loads Bit's framework in, whose scope requests (remote
+/// resolution, object fetches) ignore the proxy environment variables: `run`'s app host, the env data probes, the
+/// build pipeline's host. It gets the proxy and the preload that applies it; the preload takes the settings out of the
+/// engine's environment, so the processes it starts don't get them. (With BITX_NODE_PROXY=all every process has them
+/// already.)
+pub fn engine_process(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    let proxy = ENGINE_PROXY.get().and_then(|p| p.as_ref()).filter(|_| !proxy_for_all());
+    with_engine_proxy(cmd, proxy, &|| preload_option(PROXY_PRELOAD_FILE, PROXY_PRELOAD))
+}
+
+/// `cmd` with `proxy` and its preload (`preload`'s option, after bitx's own `NODE_OPTIONS`); as it is with none.
+fn with_engine_proxy<'c>(cmd: &'c mut std::process::Command, proxy: Option<&NodeProxy>, preload: &dyn Fn() -> Option<String>) -> &'c mut std::process::Command {
+    let Some(p) = proxy else { return cmd };
+    // (the proxy only with the preload that takes it out of the engine's environment)
+    let current = std::env::var("NODE_OPTIONS").ok();
+    let Some(options) = with_preload(current.as_deref(), preload) else { return cmd };
+    cmd.env("NODE_OPTIONS", options).env(PROXY_ENV, &p.url).env(PROXY_SOURCE_ENV, &p.source).env(NO_PROXY_ENV, p.no_proxy.join(","))
+}
+
+/// The proxy the Node processes bitx starts send their `https` requests through: the one bitx's own clients use for
+/// an https URL (net.rs: Bit's config `https_proxy`, then `proxy`, with `proxy.no_proxy`; else the environment's, with
+/// `NO_PROXY`) - when it's an HTTP(S) proxy (a SOCKS one is left to Bit's own config). A proxy without a scheme is
+/// `http://`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeProxy {
+    pub url: String,
+    pub source: String,
+    pub no_proxy: Vec<String>,
+}
+
+pub fn node_proxy(bit: &dyn Fn(&str) -> Option<String>, env: &dyn Fn(&str) -> Option<String>) -> Option<NodeProxy> {
+    // (only the proxy settings are read: no CA files, no client certificate)
+    let proxy_keys = |k: &str| if k == "proxy" || k == "https_proxy" || k == "proxy.no_proxy" { bit(k) } else { None };
+    let proxy_env = |k: &str| if k.to_ascii_lowercase().ends_with("_proxy") { env(k) } else { None };
+    let n = crate::net::BitNetwork::resolve(&proxy_keys, &proxy_env, std::path::Path::new(""));
+    let (url, source) = n.https_proxy?;
+    let url = if url.contains("://") { url } else { format!("http://{url}") };
+    let scheme = url.split("://").next().unwrap_or_default().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    Some(NodeProxy { url, source, no_proxy: n.no_proxy.map(|(l, _)| l).unwrap_or_default() })
+}
+
+/// The proxy preload's file name ([`preload_path`]) and its code.
+const PROXY_PRELOAD_FILE: &str = "https-proxy.cjs";
+const PROXY_PRELOAD: &str = include_str!("proxy_preload.cjs");
+
+/// `NODE_OPTIONS` that loads the preload (`option`, its `--require`): after the caller's own, or as it is when that
+/// exact option is in it already (a bitx started by a bitx process). None: the preload can't be written - the proxy
+/// then goes nowhere (no preload to take its credentials out of the environment).
+fn with_preload(current: Option<&str>, option: &dyn Fn() -> Option<String>) -> Option<String> {
+    let current = current.unwrap_or_default().trim();
+    let option = option()?;
+    if format!(" {current} ").contains(&format!(" {option} ")) {
+        return Some(current.to_string());
+    }
+    Some(if current.is_empty() { option } else { format!("{current} {option}") })
 }
 
 /// The preload: `process.emitWarning` without DEP0040, any other warning passed on as it was.
@@ -74,23 +180,32 @@ const PUNYCODE_PRELOAD: &str = "// written by bitx: drops only Node's `punycode`
 /// The preload's file name (its directory: punycode_preload_path).
 const PUNYCODE_PRELOAD_FILE: &str = "no-punycode-warning.cjs";
 
-/// The preload's path: `~/.bitx/node/node_modules/bitx/`, inside a `node_modules` because the preload loads into
-/// every Node process bitx starts - a repository's own test script too - and coverage tools (node:test, c8, vitest)
+/// A preload's path: `~/.bitx/node/node_modules/bitx/<file>`, inside a `node_modules` because a preload loads into
+/// Node processes bitx starts - a repository's own test script too - and coverage tools (node:test, c8, vitest)
 /// leave `node_modules` out. Anywhere else its lines count in the repository's coverage and fail a threshold (nanoid's
 /// 100%: 91 of 91 tests passing, 98.94% of lines covered).
-fn punycode_preload_path(bitx_dir: &std::path::Path) -> std::path::PathBuf {
-    bitx_dir.join("node").join("node_modules").join("bitx").join(PUNYCODE_PRELOAD_FILE)
+fn preload_path(bitx_dir: &std::path::Path, file: &str) -> std::path::PathBuf {
+    bitx_dir.join("node").join("node_modules").join("bitx").join(file)
 }
 
-/// The preload's `--require` option (its path quoted when it has a space), written when missing or out of date; None
-/// when it can't be written.
+#[cfg(test)]
+fn punycode_preload_path(bitx_dir: &std::path::Path) -> std::path::PathBuf {
+    preload_path(bitx_dir, PUNYCODE_PRELOAD_FILE)
+}
+
 fn punycode_preload() -> Option<String> {
-    let path = punycode_preload_path(&crate::platform::bitx_dir());
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(PUNYCODE_PRELOAD) {
+    preload_option(PUNYCODE_PRELOAD_FILE, PUNYCODE_PRELOAD)
+}
+
+/// A preload's `--require` option (its path quoted when it has a space), its file ([`preload_path`]) written when
+/// missing or out of date; None when it can't be written.
+fn preload_option(file: &str, code: &str) -> Option<String> {
+    let path = preload_path(&crate::platform::bitx_dir(), file);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(code) {
         std::fs::create_dir_all(path.parent()?).ok()?;
         // (another bitx may write it at the same time: written aside, then moved in place)
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, PUNYCODE_PRELOAD).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        if std::fs::write(&tmp, code).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
@@ -210,6 +325,302 @@ mod tests {
         let err = String::from_utf8_lossy(&out.stderr);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!err.contains("gone") && err.contains("kept") && err.contains("DEP9999"), "{err}");
+    }
+
+    fn node_proxy_of(bit: &[(&str, &str)], env: &[(&str, &str)]) -> Option<NodeProxy> {
+        let get = |list: &[(&str, &str)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        node_proxy(&|k| get(bit, k), &|k| get(env, k))
+    }
+
+    /// The environment's proxy in either case, bitx's config over it, a schemeless one as http://, never a SOCKS one.
+    #[test]
+    fn the_node_proxy_is_bitx_s_https_proxy() {
+        assert_eq!(node_proxy_of(&[], &[]), None);
+        let p = node_proxy_of(&[], &[("https_proxy", "http://u:p@proxy.corp:3128"), ("no_proxy", "localhost, .corp")]).unwrap();
+        assert_eq!((p.url.as_str(), p.source.as_str(), p.no_proxy), ("http://u:p@proxy.corp:3128", "environment https_proxy", vec!["localhost".to_string(), ".corp".to_string()]));
+        assert_eq!(node_proxy_of(&[], &[("HTTP_PROXY", "http://h:1")]).unwrap().url, "http://h:1");
+        let p = node_proxy_of(&[("https_proxy", "corp-user:pw@127.0.0.1:9"), ("proxy.no_proxy", "a.example")], &[("HTTPS_PROXY", "http://env:1"), ("NO_PROXY", "b.example")]).unwrap();
+        assert_eq!((p.url.as_str(), p.source.as_str(), p.no_proxy), ("http://corp-user:pw@127.0.0.1:9", "Bit config https_proxy", vec!["a.example".to_string()]));
+        assert_eq!(node_proxy_of(&[("proxy", "http://bit:2")], &[]).unwrap().url, "http://bit:2");
+        assert_eq!(node_proxy_of(&[], &[("ALL_PROXY", "socks5h://s:1080")]), None);
+    }
+
+    #[test]
+    fn a_preload_goes_in_once() {
+        let opt = || Some("--require /h/.bitx/node/https-proxy.cjs".to_string());
+        assert_eq!(with_preload(None, &opt).as_deref(), Some("--require /h/.bitx/node/https-proxy.cjs"));
+        assert_eq!(with_preload(Some("--inspect"), &opt).as_deref(), Some("--inspect --require /h/.bitx/node/https-proxy.cjs"));
+        // there already (that exact option): as it is
+        assert_eq!(with_preload(Some("--require /h/.bitx/node/https-proxy.cjs --inspect"), &opt).as_deref(), Some("--require /h/.bitx/node/https-proxy.cjs --inspect"));
+        // the file name alone, another path, isn't the preload
+        assert_eq!(with_preload(Some("--require /tmp/https-proxy.cjs"), &opt).as_deref(), Some("--require /tmp/https-proxy.cjs --require /h/.bitx/node/https-proxy.cjs"));
+        assert_eq!(with_preload(Some("--inspect"), &|| None), None);
+    }
+
+    /// A loopback CONNECT proxy wanting `auth` (a `Proxy-Authorization` value; None: none), each request's head
+    /// recorded; a tunnel it opens goes to `target`, whatever host was asked for.
+    fn connect_proxy(auth: Option<&'static str>, target: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let s = seen.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(client.try_clone().unwrap());
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    s.lock().unwrap().push(head.clone());
+                    let mut client = client;
+                    if let Some(want) = auth {
+                        if !head.lines().any(|l| l.eq_ignore_ascii_case(&format!("proxy-authorization: {want}"))) {
+                            let _ = client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n");
+                            return;
+                        }
+                    }
+                    let Ok(up) = std::net::TcpStream::connect(("127.0.0.1", target)) else { return };
+                    let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    let (mut c2, mut u2) = (client.try_clone().unwrap(), up.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut c2, &mut u2);
+                    });
+                    let (mut up, mut client) = (up, client);
+                    let _ = std::io::copy(&mut up, &mut client);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// A loopback TCP server keeping the first bytes each connection sends (a TLS client hello), then closing it.
+    fn first_bytes_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let got: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+        let g = got.clone();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                g.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        (port, got)
+    }
+
+    /// Node with the proxy preload making an https request the way Bit's runtime does (an agent of its own, through
+    /// node-fetch's `https.request`), to a host that doesn't exist: its output (the error's message).
+    fn request_through_preload(env: &[(&str, &str)]) -> Option<String> {
+        request_to("https://scope.example.invalid/graphql", "{ agent: new https.Agent({ keepAlive: true, maxSockets: 15 }) }", "", env)
+    }
+
+    /// Node with the proxy preload making a POST to `url` with `options` (a JS expression, `https` in scope), after
+    /// `setup` (JS, `req` in scope): its output - `status N`, `error <code> <message>`, `elapsed <ms>`.
+    fn request_to(url: &str, options: &str, setup: &str, env: &[(&str, &str)]) -> Option<String> {
+        let node = crate::platform::which("node")?;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("bitx-proxy-preload-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join(PROXY_PRELOAD_FILE);
+        std::fs::write(&preload, PROXY_PRELOAD).unwrap();
+        let script = format!(
+            "const https = require('https');\nconst started = Date.now();\nconst req = https.request({url:?}, Object.assign({{ method: 'POST' }}, {options}), (res) => {{ console.log('status ' + res.statusCode); }});\nreq.on('error', (e) => {{ console.log('error ' + (e.name === 'AbortError' ? 'AbortError' : e.code) + ' ' + e.message); console.log('elapsed ' + (Date.now() - started)); }});\n{setup}\nreq.end('{{}}');\nsetTimeout(() => {{ console.log('timed out'); process.exit(2); }}, 20000).unref();\n"
+        );
+        let out = std::process::Command::new(node).args(["--require", preload.to_str().unwrap(), "-e", &script]).env_remove(NODE_PROXY_SWITCH_ENV).envs(env.iter().copied()).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// A loopback proxy that takes connections and never answers (each request's first bytes recorded).
+    fn silent_proxy() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let s = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    s.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    // (held open, silent, until the client goes)
+                    while c.read(&mut buf).is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn elapsed_ms(out: &str) -> u64 {
+        out.lines().find_map(|l| l.strip_prefix("elapsed ")).and_then(|n| n.trim().parse().ok()).unwrap_or(u64::MAX)
+    }
+
+    /// A proxy that never answers CONNECT: the request's AbortSignal, its `destroy()` and its `timeout` still end it
+    /// at once - as without the proxy - not the tunnel's 60s.
+    #[test]
+    fn a_silent_proxy_doesn_t_outlast_the_request_s_abort_destroy_or_timeout() {
+        let (port, seen) = silent_proxy();
+        let proxy = format!("http://127.0.0.1:{port}");
+        let env = [(PROXY_ENV, proxy.as_str())];
+        let url = "https://scope.example.invalid/graphql";
+        let Some(out) = request_to(url, "{ signal: AbortSignal.timeout(300) }", "", &env) else { return };
+        assert!(out.contains("error AbortError") && elapsed_ms(&out) < 5000, "{out}");
+        let out = request_to(url, "{}", "setTimeout(() => req.destroy(), 300);", &env).unwrap();
+        assert!(out.contains("error ECONNRESET socket hang up") && elapsed_ms(&out) < 5000, "{out}");
+        let out = request_to(url, "{}", "setTimeout(() => req.destroy(new Error('given up')), 300);", &env).unwrap();
+        assert!(out.contains("given up") && elapsed_ms(&out) < 5000, "{out}");
+        let out = request_to(url, "{ timeout: 300 }", "req.on('timeout', () => { console.log('timeout event'); req.destroy(); });", &env).unwrap();
+        assert!(out.contains("timeout event") && out.contains("error ECONNRESET") && elapsed_ms(&out) < 5000, "{out}");
+        // an agent's own timeout as well
+        let out = request_to(url, "{ agent: new https.Agent({ timeout: 300 }) }", "req.on('timeout', () => req.destroy());", &env).unwrap();
+        assert!(out.contains("error ECONNRESET") && elapsed_ms(&out) < 5000, "{out}");
+        assert!(seen.lock().unwrap().iter().all(|h| h.starts_with("CONNECT scope.example.invalid:443")), "{:?}", seen.lock().unwrap());
+    }
+
+    /// The agent's TLS options carry into the tunnel (its `servername` names the host in the client hello); an agent
+    /// that connects its own way (its own createConnection) is left alone.
+    #[test]
+    fn the_tunnel_keeps_the_agent_s_options_and_leaves_an_agent_that_connects_its_own_way() {
+        let (target, hello) = first_bytes_server();
+        let (port, seen) = connect_proxy(None, target);
+        let proxy = format!("http://127.0.0.1:{port}");
+        let env = [(PROXY_ENV, proxy.as_str())];
+        let url = "https://scope.example.invalid/graphql";
+        let Some(out) = request_to(url, "{ agent: new https.Agent({ servername: 'sni.example.test', ALPNProtocols: ['http/1.1'] }) }", "", &env) else { return };
+        let got = String::from_utf8_lossy(&hello.lock().unwrap()).to_string();
+        assert!(got.contains("sni.example.test") && !got.contains("scope.example.invalid") && got.contains("http/1.1"), "{out}");
+        seen.lock().unwrap().clear();
+        let own = "{ agent: new (class extends https.Agent { createConnection(o, cb) { console.log('own connection'); return super.createConnection(o, cb); } })() }";
+        let out = request_to(url, own, "", &env).unwrap();
+        assert!(out.contains("own connection") && seen.lock().unwrap().is_empty(), "{out}");
+    }
+
+    /// A fully qualified NO_PROXY name is the name (never a prefix); loopback in every spelling goes direct.
+    #[test]
+    fn the_preload_reads_no_proxy_and_loopback_as_net_rs_does() {
+        let (target, _) = first_bytes_server();
+        let (port, seen) = connect_proxy(None, target);
+        let proxy = format!("http://127.0.0.1:{port}");
+        let direct = |url: &str, no_proxy: &str| {
+            seen.lock().unwrap().clear();
+            let out = request_to(url, "{}", "", &[(PROXY_ENV, proxy.as_str()), (NO_PROXY_ENV, no_proxy)])?;
+            Some((seen.lock().unwrap().is_empty(), out))
+        };
+        let Some((went_direct, out)) = direct("https://scope.example.invalid/", "example.invalid.") else { return };
+        assert!(went_direct, "{out}");
+        let (went_direct, out) = direct("https://scope.example.invalid./", "example.invalid").unwrap();
+        assert!(went_direct, "{out}");
+        let (went_direct, out) = direct("https://scope.example.invalid/", "scope.").unwrap();
+        assert!(!went_direct, "a trailing dot isn't a prefix: {out}");
+        for host in ["0.0.0.0:9", "[::ffff:127.0.0.1]:9", "[0:0:0:0:0:0:0:1]:9", "[::1]:9", "127.1.2.3:9"] {
+            let (went_direct, out) = direct(&format!("https://{host}/"), "").unwrap();
+            assert!(went_direct, "{host}: {out}");
+        }
+    }
+
+    /// A proxy URL Node can't read: a warning naming where it came from, never the URL (its password).
+    #[test]
+    fn an_unreadable_proxy_url_warns_without_its_credentials() {
+        let Some(out) = request_to("https://127.0.0.1:9/", "{}", "", &[(PROXY_ENV, "http://user:planted-pass@[bad"), (PROXY_SOURCE_ENV, "environment HTTPS_PROXY")]) else { return };
+        assert!(out.contains("bitx: the proxy from environment HTTPS_PROXY isn't a valid URL") && !out.contains("planted-pass"), "{out}");
+    }
+
+    /// Bit's engine only: the proxy goes on the command that starts it, never in bitx's own environment.
+    #[test]
+    fn the_engine_s_command_gets_the_proxy_and_nothing_else_does() {
+        let p = NodeProxy { url: "http://u:p@127.0.0.1:9".into(), source: "environment HTTPS_PROXY".into(), no_proxy: vec!["a.example".into(), ".corp".into()] };
+        let preload = || Some("--require /h/.bitx/node/https-proxy.cjs".to_string());
+        let mut cmd = std::process::Command::new("node");
+        with_engine_proxy(&mut cmd, Some(&p), &preload);
+        let envs: std::collections::HashMap<String, String> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().to_string(), v?.to_string_lossy().to_string()))).collect();
+        assert_eq!(envs.get(PROXY_ENV).map(String::as_str), Some("http://u:p@127.0.0.1:9"));
+        assert_eq!(envs.get(NO_PROXY_ENV).map(String::as_str), Some("a.example,.corp"));
+        assert!(envs.get("NODE_OPTIONS").is_some_and(|o| o.ends_with("--require /h/.bitx/node/https-proxy.cjs")), "{envs:?}");
+        let mut none = std::process::Command::new("node");
+        with_engine_proxy(&mut none, None, &preload);
+        assert_eq!(none.get_envs().count(), 0);
+        // a preload that can't be written: no proxy either (nothing would take its credentials out of the engine's
+        // environment, and everything the engine starts would inherit them)
+        let mut unwritable = std::process::Command::new("node");
+        with_engine_proxy(&mut unwritable, Some(&p), &|| None);
+        assert_eq!(unwritable.get_envs().count(), 0);
+    }
+
+    /// An https request on an agent of its own goes through the proxy: CONNECT to its host with the URL's credentials
+    /// (decoded, as Basic), then TLS to that host inside the tunnel.
+    #[test]
+    fn the_proxy_preload_tunnels_https_requests_with_the_proxy_s_credentials() {
+        let (target, hello) = first_bytes_server();
+        // `Basic base64("corp-user:s3cr@t")`
+        let (port, seen) = connect_proxy(Some("Basic Y29ycC11c2VyOnMzY3JAdA=="), target);
+        let proxy = format!("http://corp-user:s3cr%40t@127.0.0.1:{port}");
+        let Some(out) = request_through_preload(&[(PROXY_ENV, proxy.as_str()), (NO_PROXY_ENV, "localhost,other.example")]) else { return };
+        let heads = seen.lock().unwrap().clone();
+        assert!(heads.iter().any(|h| h.starts_with("CONNECT scope.example.invalid:443 HTTP/1.1")), "{heads:?}\n{out}");
+        // the TLS client hello, inside the tunnel, names the host (SNI)
+        let hello = hello.lock().unwrap().clone();
+        assert!(hello.first() == Some(&0x16) && String::from_utf8_lossy(&hello).contains("scope.example.invalid"), "{out}");
+        assert!(!out.contains("s3cr"), "{out}");
+    }
+
+    /// Credentials the proxy refuses: an error naming the proxy (its password hidden) and its answer.
+    #[test]
+    fn a_refused_tunnel_says_so_without_the_password() {
+        let (target, _) = first_bytes_server();
+        let (port, _) = connect_proxy(Some("Basic Zm9vOmJhcg=="), target);
+        let proxy = format!("http://corp-user:planted-pass@127.0.0.1:{port}");
+        let Some(out) = request_through_preload(&[(PROXY_ENV, proxy.as_str()), (PROXY_SOURCE_ENV, "environment HTTPS_PROXY")]) else { return };
+        assert!(out.contains(&format!("the proxy http://***@127.0.0.1:{port} (environment HTTPS_PROXY) refused to tunnel to scope.example.invalid:443: HTTP/1.1 407")), "{out}");
+        assert!(!out.contains("planted-pass"), "{out}");
+    }
+
+    /// Bit's engine only: the process with the preload takes the settings out of its environment, so what it starts
+    /// doesn't get them - but with BITX_NODE_PROXY=all.
+    #[test]
+    fn the_preload_s_settings_stay_in_its_process_unless_all() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx-proxy-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join(PROXY_PRELOAD_FILE);
+        std::fs::write(&preload, PROXY_PRELOAD).unwrap();
+        let script = "const own = require('https').request.bitxProxy === true; const child = require('child_process').execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.BITX_HTTPS_PROXY))']).toString(); console.log(own + ' ' + child);";
+        let run = |all: Option<&str>| {
+            let mut c = std::process::Command::new(&node);
+            c.args(["--require", preload.to_str().unwrap(), "-e", script]).env(PROXY_ENV, "http://127.0.0.1:9").env_remove("NODE_OPTIONS");
+            if let Some(all) = all {
+                c.env(NODE_PROXY_SWITCH_ENV, all);
+            } else {
+                c.env_remove(NODE_PROXY_SWITCH_ENV);
+            }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).trim().to_string()
+        };
+        let (engine, all) = (run(None), run(Some(" All ")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(engine, "true undefined");
+        assert_eq!(all, "true http://127.0.0.1:9", "BITX_NODE_PROXY read as Rust reads it (trimmed, any case)");
+    }
+
+    /// A NO_PROXY host, and loopback, go direct: the proxy sees nothing.
+    #[test]
+    fn a_no_proxy_host_goes_direct() {
+        let (target, _) = first_bytes_server();
+        let (port, seen) = connect_proxy(None, target);
+        let proxy = format!("http://127.0.0.1:{port}");
+        let Some(out) = request_through_preload(&[(PROXY_ENV, proxy.as_str()), (NO_PROXY_ENV, "corp.example,example.invalid")]) else { return };
+        assert!(seen.lock().unwrap().is_empty(), "{out}");
+        assert!(out.contains("ENOTFOUND") || out.contains("EAI_AGAIN"), "{out}");
     }
 
     /// A repository's own test run with coverage (node:test, what nanoid's `bnt --coverage 100` runs) doesn't count

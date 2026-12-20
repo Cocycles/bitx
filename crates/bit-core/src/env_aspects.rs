@@ -825,6 +825,7 @@ fn probe_envs(node: &Path, script: &Path, bit: &Path, nm: &Path, objects: Option
         let _ = std::fs::remove_file(&answers_file);
         let t = std::time::Instant::now();
         let mut cmd = crate::env_host::node_command(node);
+        crate::node_env::engine_process(&mut cmd);
         cmd.arg(script).arg(bit).arg(nm).arg(jobs_file).arg(probe_dir).arg(objects.unwrap_or(Path::new(""))).arg(ws_file).arg(&answers_file);
         if probes_offline(root) {
             cmd.env("BITX_PROBE_OFFLINE", "1");
@@ -1422,6 +1423,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             std::fs::write(&script, concat!(include_str!("env_data.js"), include_str!("deps_cache_guard.js"))).ok()?;
             crate::progress::phase(format!("asking {env} what it records on a snap (once per env version)"), 0);
             let mut cmd = crate::env_host::node_command(crate::env_host::node_binary()?);
+            crate::node_env::engine_process(&mut cmd);
             cmd.arg(&script).arg(&bit).arg(&nm).arg(env).arg(main_file.rsplit('/').next().unwrap_or(main_file));
             if let Some(objects) = scope_objects(root) {
                 cmd.arg(objects);

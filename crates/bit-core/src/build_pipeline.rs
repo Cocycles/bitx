@@ -1928,6 +1928,8 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], compile_only: &[Capsule], root:
     let script = std::env::temp_dir().join(format!("bitx-build-pipeline-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, HOST).context("writing the build pipeline host")?;
     let mut cmd = crate::env_host::node_command(&node);
+    // (Bit's engine: the aspects it loads can fetch from the scope - through the network's proxy, node_env.rs)
+    crate::node_env::engine_process(&mut cmd);
     if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
         cmd.arg("--max-old-space-size=8192");
     }

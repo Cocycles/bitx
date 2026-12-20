@@ -291,6 +291,7 @@ mod revert_legacy;
 mod ripple;
 mod root_components_legacy;
 mod run_app;
+mod run_behind_proxy;
 mod run_package_script;
 mod same_name_different_scopes_legacy;
 mod scope_cmd_legacy;

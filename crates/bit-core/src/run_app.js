@@ -180,7 +180,15 @@ process.on('exit', () => {
 for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) process.once(sig, () => process.exit(code));
 
 main().catch((err) => {
-  logLine(`run: failed: ${String((err && err.message) || err).split('\n')[0]}`);
-  process.stderr.write(`${BIT_CMD} run failed: ${(err && err.stack) || err}\n`);
+  const first = String((err && err.message) || err).split('\n')[0];
+  logLine(`run: failed: ${first}`);
+  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD);
+  if (hint) {
+    logLine(`run: ${(err && err.stack) || err}`);
+    process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);
+  } else {
+    process.stderr.write(`${BIT_CMD} run failed: ${(err && err.stack) || err}\n`);
+  }
   process.exit(1);
 });

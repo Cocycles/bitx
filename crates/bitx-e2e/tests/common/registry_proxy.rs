@@ -8,7 +8,8 @@
 //! entries count for an hour. A response is kept with its status and content type: 2xx and the registry's definitive
 //! answers (404, 401, 403, 410); a transient one (5xx, 429, no answer) is passed on, not kept. A URL being fetched is
 //! locked (`<key>.lock`): another process asking for it waits for the body instead of fetching it too. Every request
-//! the cases make is logged in `requests.log` there, every one sent upstream in `upstream.log`.
+//! the cases make is logged in `requests.log` there, every one sent upstream in `upstream.log`, a response that
+//! didn't go out whole in `errors.log` (scripts/e2e.sh prints those).
 //!
 //! The registries' own URLs in what the proxy serves (packuments' `dist.tarball`) are rewritten to the proxy's, so
 //! tarballs come through it too, and a lockfile records them as it would the registry's (its standard path).
@@ -115,12 +116,35 @@ impl Proxy {
             _ => Ok(Cached { status: 405, content_type: "text/plain".into(), body: format!("the e2e registry proxy only reads ({method} {path})").into_bytes() }),
         };
         let c = r.unwrap_or_else(|e| Cached { status: 502, content_type: "text/plain".into(), body: format!("e2e registry proxy: {e}").into_bytes() });
+        let sent = Self::respond(&mut stream, &mut reader, &c, method != "HEAD");
+        // (a response that didn't go out whole: the case's bitx saw it cut - "Peer disconnected" - and e2e.sh prints
+        // these after the run)
+        if let Err(e) = &sent {
+            self.log("errors.log", path, &format!("{} of {} bytes: {e} ({:?}, os error {:?})", c.status, c.body.len(), e.kind(), e.raw_os_error()));
+        }
+        sent
+    }
+
+    /// Sends `c`, then closes the connection gracefully. On loaded Windows runners the cases' bitx saw packuments cut
+    /// part-way ("Peer disconnected"), as did a local run under memory pressure; against both suspects: the body goes
+    /// in pieces, not one multi-MB send, and the socket goes only after our side is shut and the client's is read to
+    /// its end - Windows resets a connection closed with bytes unread, and a reset throws away what the client hadn't
+    /// read yet.
+    fn respond(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, c: &Cached, body: bool) -> std::io::Result<()> {
         let head = format!("HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", c.status, c.content_type, c.body.len());
         stream.write_all(head.as_bytes())?;
-        if method != "HEAD" {
-            stream.write_all(&c.body)?;
+        if body {
+            for piece in c.body.chunks(64 * 1024) {
+                stream.write_all(piece)?;
+            }
         }
-        stream.flush()
+        stream.flush()?;
+        // (the body is out: a client that already closed its side is no failure)
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        // (until the client closes its side - it does once it has the whole body - or the read timeout)
+        let mut rest = [0u8; 4096];
+        while matches!(reader.read(&mut rest), Ok(n) if n > 0) {}
+        Ok(())
     }
 
     /// A JSON body with the upstream registries' URLs pointing at the proxy (this process's: the cache keeps the

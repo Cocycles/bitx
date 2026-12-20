@@ -160,6 +160,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // (a signal stopping bitx removes it too: the handlers end bitx before the removal below)
     crate::children::register_temp_file(&script);
     let mut cmd = crate::env_host::node_command(&node);
+    // (Bit's engine: its scope requests through the network's proxy, node_env.rs)
+    crate::node_env::engine_process(&mut cmd);
     // (its loading phases go into this command's lines of bitx.log: what a slow start spent its time on)
     cmd.envs(crate::progress::child_log_env(&format!("run: starting {} in Bit's runtime ({})", app.name, bit_nm.display())));
     cmd.arg(&script).arg(bit_nm.join("@teambit/bit")).arg(&ws.root).arg(app.id.to_string()).arg(&app.name);
