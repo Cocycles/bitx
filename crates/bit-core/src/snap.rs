@@ -683,6 +683,42 @@ fn newer_version_found(newer: &[(ComponentId, String, String)]) -> String {
     format!("{}\nuse checkout to merge latest versions with current changes. you can also tag current changes as a newer version with the --ignore-newest-version flag", each.join("\n"))
 }
 
+/// A Version's direct component dependencies (runtime and dev): `(id, version)`.
+fn direct_component_deps(v: &Value) -> Vec<(ComponentId, String)> {
+    ["dependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| v[*k].as_array().cloned().unwrap_or_default())
+        .filter_map(|d| {
+            let id = &d["id"];
+            let (scope, name, version) = (id["scope"].as_str().or(d["scope"].as_str())?, id["name"].as_str().or(d["name"].as_str())?, id["version"].as_str().or(d["version"].as_str())?);
+            Some((ComponentId::new(scope, name), version.to_string()))
+        })
+        .collect()
+}
+
+/// Every component a Version builds with, transitively: a dependency this snap makes gives its own direct ones, one
+/// already in the scope its stored flattened dependencies.
+fn java_closure(v: &Value, snapped: &HashMap<(ComponentId, String), Vec<(ComponentId, String)>>, repo: &Repository) -> Vec<(ComponentId, String)> {
+    let mut out: Vec<(ComponentId, String)> = Vec::new();
+    let mut todo = direct_component_deps(v);
+    while let Some(d) = todo.pop() {
+        if out.contains(&d) {
+            continue;
+        }
+        out.push(d.clone());
+        if let Some(next) = snapped.get(&d) {
+            todo.extend(next.iter().cloned());
+        } else if let Some(stored) = ModelComponent::load(repo, &d.0).ok().flatten().and_then(|m| m.resolve(&d.1)).and_then(|h| Version::load(repo, &h).ok().flatten()) {
+            for f in stored.value["flattenedDependencies"].as_array().into_iter().flatten() {
+                if let (Some(s), Some(n), Some(ver)) = (f["scope"].as_str(), f["name"].as_str(), f["version"].as_str()) {
+                    todo.push((ComponentId::new(s, n), ver.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
 
 fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option<&TagOpts>, ignore_issues: Option<&str>, snap_unmodified: bool) -> Result<SnapReport> {
@@ -1423,6 +1459,10 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 components.entry(key.clone()).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
             }
         }
+        // each version of this snap: its direct component dependencies `(id, version)` (a Java module's graph walks
+        // them: the flattened ones are computed later)
+        let snapped_deps: HashMap<(ComponentId, String), Vec<(ComponentId, String)>> =
+            built.iter().zip(preps.iter()).map(|(b, p)| ((p.s.id.clone(), p.name.clone()), direct_component_deps(&b.v))).collect();
         for (b, p) in built.iter_mut().zip(preps.iter()) {
             if p.s.pending_delete {
                 continue;
@@ -1431,6 +1471,31 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
             let key = (env.toolchain(), env.lock_root(&ws.root, &dir));
             let t = env.toolchain();
+            // a Java module: no lock - its graph is its directory, the workspace modules it builds with (all of them,
+            // transitively: Maven's reactor and Gradle's project references need each) and the root build it needs
+            if t == crate::toolchain::Toolchain::Java {
+                let deps: Vec<(String, String)> = java_closure(&b.v, &snapped_deps, &repo)
+                    .into_iter()
+                    .filter_map(|(dep, version)| {
+                        let entry = bitmap.entries.iter().find(|e| e.id() == dep)?;
+                        Some((format!("{dep}@{version}"), crate::core_envs::normalize(entry.root_dir())))
+                    })
+                    .collect();
+                // (the workspace-root component - the root build's files - at the version it has after this snap)
+                let mut deps = deps;
+                if let Some(r) = bitmap.entries.iter().find(|e| e.is_workspace_root()).filter(|_| crate::java::root_tool(&ws.root).is_some()) {
+                    let version = version_of.get(&r.id()).cloned().unwrap_or_else(|| r.version().to_string());
+                    if !version.is_empty() {
+                        deps.push((format!("{}@{version}", r.id()), crate::workspace::files::WORKSPACE_ROOT_DIR.to_string()));
+                    }
+                }
+                if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
+                    let src = RawObject::source(bytes);
+                    b.v["dependenciesGraphRef"] = src.hash.clone().into();
+                    b.sources.push(src);
+                }
+                continue;
+            }
             let (Some(Some(lock)), Some(name)) = (locks.get(&key), env.lock_name(&dir)) else { continue };
             let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
             // (the toolchain's version, asked once per workspace; the requirement, the component's own)
@@ -2272,17 +2337,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         for sn in snapped.iter().filter(|sn| !sn.previous.is_empty()) {
             let model = ModelComponent::load(&repo, &sn.id)?.unwrap();
             let mut mv = model.value.clone();
-            // --detach-head: the head stays; the new version is the current detached head
-            if (tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get())) && !sn.auto {
-                let history = mv["detachedHeads"]["history"].as_array().cloned().unwrap_or_default();
-                let mut history = history;
-                if let Some(cur) = mv["detachedHeads"]["current"].as_str() {
-                    history.push(cur.into());
-                }
-                mv["detachedHeads"] = json!({ "current": sn.hash, "history": history });
+            // --detach-head, on a version that isn't the head: the head stays; the new version is the current detached
+            // head - an auto-snapped dependent's too. On the head, the head moves, and a regular version ends the
+            // current detached head (legacy ModelComponent.addVersion: setHead + clearCurrent)
+            let mut detached = crate::models::DetachedHeads::of(&mv);
+            let detach = tagging.is_some_and(|o| o.detach_head) || DETACH.with(|d| d.get());
+            if detach && model.head().is_some_and(|h| h != sn.previous) {
+                detached.set_head(&sn.hash);
             } else {
                 mv["head"] = sn.hash.clone().into();
+                detached.current = None;
             }
+            detached.write_to(&mut mv);
             if let Some(t) = &sn.tag {
                 let versions = mv.as_object_mut().unwrap().entry("versions").or_insert_with(|| json!({}));
                 versions[t] = sn.hash.clone().into();
@@ -3400,7 +3466,7 @@ pub(crate) fn new_component_base(repo: &Repository, ctx: &crate::fs_version::Wor
 
 /// ModelComponent.toObject key order (state before head); unknown keys keep their place after.
 pub(crate) fn component_order(v: Value) -> Value {
-    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "state", "head"];
+    const ORDER: &[&str] = &["name", "scope", "versions", "lang", "deprecated", "bindingPrefix", "remotes", "schema", "detachedHeads", "state", "head"];
     let Value::Object(mut m) = v else { return v };
     let mut out = Map::new();
     for k in ORDER {

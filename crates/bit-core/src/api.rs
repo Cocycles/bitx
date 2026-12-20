@@ -158,6 +158,11 @@ pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
 
 /// `package_api`, following re-exports of the workspace's other packages (`packages`) into their exports.
 pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
+    // a Java build's workspace-root component (its entry the root pom or the Gradle settings): no API of its own -
+    // its modules have theirs (reading it would read every source under the repository)
+    if matches!(main_file, "pom.xml" | "settings.gradle" | "settings.gradle.kts") && crate::java::is_aggregator_root(dir) {
+        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items: Vec::new(), entries: Vec::new(), problems: Vec::new(), private: false, locals: Default::default() };
+    }
     // a Python project: read by Python's own parser; a Java module: its public types (Kotlin's not read yet)
     // a crate, a Python project, a Java module: its core env's reader (by its entry file: a JavaScript package
     // with a Cargo.toml, napi-rs's, is read as JavaScript)

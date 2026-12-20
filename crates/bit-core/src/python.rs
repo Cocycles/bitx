@@ -204,13 +204,14 @@ pub fn git_version_overrides(version: &str) -> Vec<(&'static str, String)> {
     ["SETUPTOOLS_SCM_PRETEND_VERSION", "UV_DYNAMIC_VERSIONING_BYPASS", "POETRY_DYNAMIC_VERSIONING_BYPASS", "PDM_BUILD_SCM_VERSION"].into_iter().map(|k| (k, version.to_string())).collect()
 }
 
-/// The projects of a repository with no workspace: every tracked `pyproject.toml` with a project table (git's list;
-/// none where there's no git), relative to `root` - none under tests, fixtures, templates or generated folders.
+/// The projects of a repository with no workspace: every `pyproject.toml` git tracks or would (untracked, not ignored:
+/// a project just created) with a project table (git's list; none where there's no git), relative to `root` - none
+/// under tests, fixtures, templates or generated folders.
 pub fn independent_projects(root: &Path) -> Vec<String> {
     let skip = |rel: &str| {
         rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "fixtures" | "testdata" | "test_data" | "templates" | "template" | "node_modules" | "site-packages") || seg.starts_with('.') || seg.contains("{{") || generated_dir(seg))
     };
-    let files: Vec<String> = match Command::new("git").args(["ls-files", "-z", "--", "*pyproject.toml", "pyproject.toml"]).current_dir(root).output() {
+    let files: Vec<String> = match Command::new("git").args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*pyproject.toml", "pyproject.toml"]).current_dir(root).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split('\0').filter(|f| !f.is_empty()).map(String::from).collect(),
         // no git: none. The projects of a repository are git's list; outside one (a command run in /tmp or a home
         // folder) a walk for pyproject.toml files read the whole tree, minutes before anything ran
@@ -599,7 +600,7 @@ fn venv_python(root: &Path) -> Option<PathBuf> {
 /// puts python.exe on PATH, and `python3` there is often only the Microsoft Store's stub.
 fn system_python() -> Result<PathBuf> {
     let order = if cfg!(windows) { ["python", "python3"] } else { ["python3", "python"] };
-    order.iter().find_map(|n| crate::platform::which(n)).context("Python isn't installed (no python3 or python on PATH)")
+    order.iter().find_map(|n| crate::platform::which(n)).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(crate::tools::Tool::Python, "building and testing Python projects")))
 }
 
 /// The interpreter a project's commands run with: the workspace venv's, else the machine's.
@@ -677,6 +678,8 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
             editables(&mut cmd, true);
             created && run(&mut cmd, root, "uv pip install")?
         }
+        // (a uv workspace's members resolve each other through `[tool.uv.sources]`, which pip can't read)
+        None if uv_workspace(root).is_some() => anyhow::bail!(crate::tools::missing(crate::tools::Tool::Uv, "installing this uv workspace's projects")),
         None => {
             let created = venv_python(root).is_some() || run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?;
             if !created {

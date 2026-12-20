@@ -654,3 +654,138 @@ fn ripples_config_keys_place_the_build_and_the_store() {
     let g: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
     assert_eq!(g["bitx Package Store"], store.display().to_string(), "{g}");
 }
+
+fn tool_available(tool: &str) -> bool {
+    std::process::Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// A Maven build of two modules (`billing` uses `money`), under a parent pom; tagged and exported unbuilt.
+fn exported_unbuilt_maven() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let props = "<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>";
+    h.write("pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging>{props}<modules><module>money</module><module>billing</module></modules><dependencyManagement><dependencies><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.10.2</version></dependency></dependencies></dependencyManagement><build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build></project>\n"));
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId><version>2.1.0</version></project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100 + \".\" + String.format(\"%02d\", cents % 100); }\n}\n");
+    h.write("billing/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>billing</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>2.1.0</version></dependency><dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency></dependencies></project>\n");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.write("billing/src/test/java/com/acme/billing/InvoiceTest.java", "package com.acme.billing;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n\nclass InvoiceTest {\n  @Test\n  void formats() { assertEquals(\"$9.50\", Invoice.total(950)); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/billing@{head}"))
+}
+
+#[test]
+fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_maven();
+    // only billing: money (its dependency) and the parent pom come from the scope
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let jar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "jar").unwrap_or_else(|| panic!("no jar artifact: {data}"));
+    assert!(jar["files"].as_array().unwrap().iter().any(|f| f["relativePath"].as_str().unwrap().ends_with(".jar")), "{jar}");
+}
+
+/// A Gradle (Kotlin DSL) build of the same two modules; tagged and exported unbuilt.
+fn exported_unbuilt_gradle() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\", \"billing\")\n");
+    h.write("build.gradle.kts", "subprojects {\n  apply(plugin = \"java-library\")\n  group = \"com.acme\"\n  repositories { mavenCentral() }\n  extensions.configure<JavaPluginExtension> { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) } }\n}\n");
+    h.write("money/build.gradle.kts", "version = \"2.1.0\"\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100; }\n}\n");
+    h.write("billing/build.gradle.kts", "version = \"1.0.0\"\n\ndependencies {\n  \"implementation\"(project(\":money\"))\n}\n");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/billing"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/billing@{head}"))
+}
+
+#[test]
+fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_gradle();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "jar"), "{data}");
+}
+
+#[test]
+fn an_imported_maven_module_joins_the_importing_build() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_maven();
+    // another workspace imports only billing: money comes along, both become modules of its build
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let ws = b.read("workspace.jsonc");
+    b.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let out = b.bit(&format!("import {R}/billing -x"));
+    assert!(b.path("pom.xml").exists(), "no aggregator pom:\n{out}");
+    let root = b.read("pom.xml");
+    assert!(root.contains(&format!("<module>{R}/billing</module>")) && root.contains(&format!("<module>{R}/money</module>")), "{root}\n{out}");
+    let built = std::process::Command::new("mvn").args(["-q", "-B", "test"]).current_dir(&b.ws).output().unwrap();
+    assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+}
+
+/// A manifest-mode Maven repository whose root holds what its modules build with besides the poms (here a resource
+/// folder `shared/` the module packages, as apache/maven's modules read `src/mdo`): the root is the workspace-root
+/// component, a module's version records it, and sign lays it out under the module.
+#[test]
+fn sign_lays_out_the_workspace_root_component_a_maven_module_builds_with() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging><properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties><modules><module>money</module></modules></project>\n");
+    h.write("shared/currencies.txt", "USD\nEUR\n");
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent><artifactId>money</artifactId><version>2.1.0</version><build><resources><resource><directory>${project.basedir}/../shared</directory></resource></resources></build></project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents; }\n}\n");
+    h.bit("tag --skip-build -m first");
+    let lock = h.read("bit.lock");
+    assert!(lock.contains("\".\": {") && lock.contains(&format!("{R}/shop")), "the root is the workspace-root component:\n{lock}");
+    let out = Command::new(bin()).current_dir(&h.ws).args(["export"]).env("HOME", h.root.join("home")).env("CI", "1").env("BITX_EXPORT_BITX_ENVS", "1").envs(toolchain_env()).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    let run = Command::new(bin()).current_dir(&scope).args(format!("sign {id} --save-locally --tasks install,compile,build").split_whitespace()).env("HOME", h.root.join("home")).env("CI", "1").env("BITX_SIGN_KEEP", "1").envs(toolchain_env()).output().unwrap();
+    let out = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr)));
+    assert!(run.status.success(), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    // the root's files laid out under the module, and what the module took from them in its build
+    let kept = out.lines().find_map(|l| l.split_once("the build's workspace: ").map(|(_, p)| PathBuf::from(p.trim()))).unwrap_or_else(|| panic!("{out}"));
+    assert!(kept.join("repo/shared/currencies.txt").is_file(), "{out}");
+    assert!(kept.join("repo/money/target/classes/currencies.txt").is_file(), "{out}");
+    assert!(!kept.join("repo/bit.lock").exists() && !kept.join("repo/workspace.jsonc").exists(), "bitx's own files aren't the build's");
+}

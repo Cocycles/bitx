@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::models::ComponentId;
+use crate::platform::Canonical;
 use crate::workspace::files::WorkspaceIgnore;
 use crate::workspace::Workspace;
 
@@ -83,7 +84,7 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
     if groups.is_empty() {
         return Ok(report);
     }
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed: check-types runs TypeScript, which needs it"))?;
+    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!(crate::tools::missing(crate::tools::Tool::Node, "check-types (it runs TypeScript)")))?;
     let cache = ws.root.join("node_modules").join(".cache").join("bitx-tsbuildinfo");
     std::fs::create_dir_all(&cache)?;
     let script = std::env::temp_dir().join(format!("bitx-check-types-{}.js", std::process::id()));
@@ -137,8 +138,11 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
         b.1.push(json!({ "project": project, "files": files, "manifest": manifest, "first": if mocha { json!(["mocha"]) } else { Value::Null } }));
     }
     // the TypeScript legacy checks with: Bit's own (its tsserver, found from @teambit/ts-server in Bit's install - not
-    // the workspace's), from Bit's runtime in ~/.bitx when it's there; else the workspace's
-    let bit_ts: Option<std::path::PathBuf> = crate::ui::runtime::installed_bit_core().and_then(|nm| crate::compile::find_package_version(&nm, "@teambit/ts-server", ""));
+    // the workspace's), from Bit's runtime in ~/.bitx when it's there; else the workspace's. A workspace with neither
+    // (no typescript, no @teambit packages installed) gets Bit's runtime installed now: legacy always has its own
+    let ws_ts = ws.root.join("node_modules").join("typescript").join("package.json").is_file();
+    let bit_core = crate::ui::runtime::installed_bit_core().or_else(|| if ws_ts { None } else { crate::ui::runtime::bit_core().ok() });
+    let bit_ts: Option<std::path::PathBuf> = bit_core.as_deref().and_then(ts_server_dir);
     let results: Vec<Result<Value>> = if batches.iter().all(|(_, g)| g.is_empty()) { vec![] } else { std::thread::scope(|s| {
         let handles: Vec<_> = batches
             .into_iter()
@@ -217,6 +221,26 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
     }
     report.diagnostics.sort_by(|a, b| (a.file.as_str(), a.line, a.col).cmp(&(b.file.as_str(), b.line, b.col)));
     Ok(report)
+}
+
+/// `@teambit/ts-server` in Bit's runtime: at its root, else in its virtual store (pnpm hoists only Bit's direct
+/// dependencies; the TypeScript aspect's own aren't), the newest when there are several.
+fn ts_server_dir(nm: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(d) = crate::compile::find_package_version(nm, "@teambit/ts-server", "") {
+        return Some(d);
+    }
+    let mut found: Vec<(Vec<u64>, std::path::PathBuf)> = std::fs::read_dir(nm.join(".pnpm"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let ver = n.strip_prefix("@teambit+ts-server@")?.split(['_', '(']).next()?.to_string();
+            let dir = e.path().join("node_modules/@teambit/ts-server");
+            dir.join("package.json").is_file().then(|| (ver.split('.').map(|p| p.parse().unwrap_or(0)).collect(), dir))
+        })
+        .collect();
+    found.sort();
+    found.pop().and_then(|(_, d)| d.canonical().ok())
 }
 
 /// The nearest tsconfig.json from `dir` up to the workspace root.

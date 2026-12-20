@@ -93,11 +93,26 @@ pub(crate) const WORKSPACE_OWN_FILES: &[&str] = &["workspace.jsonc", "bit.lock",
 fn package_root_nested(root: &Path) -> Option<Vec<String>> {
     let lock = crate::workspace::manifest::read_lock(root).ok()?;
     lock.get(WORKSPACE_ROOT_DIR).filter(|e| e["packageRoot"] == true)?;
+    Some(manifest_components_dirs(root, &lock))
+}
+
+/// In manifest mode (no .bitmap), when bit.lock tracks the workspace-root component at "." (a Java build's root):
+/// the other components' directories, as for a package root - it owns what none of them does.
+fn manifest_root_nested(root: &Path) -> Option<Vec<String>> {
+    if root.join(".bitmap").is_file() {
+        return None;
+    }
+    let lock = crate::workspace::manifest::read_lock(root).ok()?;
+    lock.get(WORKSPACE_ROOT_DIR).filter(|e| e["packageRoot"] != true)?;
+    Some(manifest_components_dirs(root, &lock))
+}
+
+fn manifest_components_dirs(root: &Path, lock: &std::collections::BTreeMap<String, serde_json::Value>) -> Vec<String> {
     let ws_config = std::fs::read_to_string(root.join("workspace.jsonc")).ok().and_then(|s| crate::workspace::jsonc::parse(&s).ok());
     let discovered = crate::workspace::manifest::discover(root, ws_config.as_ref()).unwrap_or_default();
     let mut dirs: std::collections::BTreeSet<String> = lock.keys().cloned().collect();
     dirs.extend(discovered.into_iter().map(|d| d.path));
-    Some(dirs.into_iter().filter(|d| !d.is_empty() && d.as_str() != WORKSPACE_ROOT_DIR).collect())
+    dirs.into_iter().filter(|d| !d.is_empty() && d.as_str() != WORKSPACE_ROOT_DIR).collect()
 }
 
 /// List a component's files. `nested_dirs` are other components' rootDirs inside this one - for the workspace-root
@@ -107,8 +122,11 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // a package root (manifest mode, `packageRoot` in bit.lock) is a package, not the workspace-root: it skips the
     // other components' directories as bit.lock lists them and never owns the workspace's own files
     let package_root = if is_root { package_root_nested(&ws.root) } else { None };
+    // (manifest mode's workspace-root component: bit.lock's components are the others; bitx writes bit.lock on every
+    // tag - not a file of the root)
+    let manifest_root = if is_root && package_root.is_none() { manifest_root_nested(&ws.root) } else { None };
     let root_nested: Vec<String>;
-    let nested_dirs: &[String] = if let Some(others) = &package_root {
+    let nested_dirs: &[String] = if let Some(others) = package_root.as_ref().or(manifest_root.as_ref()) {
         others
     } else if is_root {
         root_nested = crate::workspace::bitmap::BitMap::load(&ws.root.join(".bitmap"))
@@ -157,6 +175,9 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
             continue;
         }
         if package_root.is_some() && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()) {
+            continue;
+        }
+        if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
             continue;
         }
         if ws.ignored(&ws_rel) {

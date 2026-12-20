@@ -178,9 +178,41 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     // 3. the build's workspace: the seeders checked out, their packages installed
     crate::progress::phase(format!("checking out {} component{} to build", versions.len(), plural(versions.len())), 0);
-    let checkout: Vec<String> = versions.iter().map(|(id, v, _)| format!("{id}@{v}")).collect();
-    let write = crate::import::ImportOptions { override_local: true, ..Default::default() };
+    let mut checkout: Vec<String> = versions.iter().map(|(id, v, _)| format!("{id}@{v}")).collect();
+    // Java modules: checked out where they are in their repository (Maven's parent paths and Gradle's project paths
+    // are its), with the workspace modules they build with, under the root build their graphs recorded
+    let mut java_files: Vec<(String, String)> = Vec::new();
+    let mut path_per_id: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (id, _, hash) in &versions {
+        let Some(g) = Version::load(repo, hash)?.and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from)).and_then(|r| repo.load(&r).ok().flatten()).and_then(|o| o.json_value().ok()) else { continue };
+        let Some((files, modules)) = crate::java::graph_layout(&g) else { continue };
+        for (component, dir) in modules {
+            let bare = component.split('@').next().unwrap_or(&component).to_string();
+            // (under `repo/`: the build's tree holds the repository's files only - not the workspace's own, which a
+            // license check over the tree (Apache RAT) would refuse)
+            let dir = crate::java::contained_path(&dir).ok_or_else(|| anyhow!("{id}: its version's graph names a module folder outside the layout: {dir}"))?;
+            path_per_id.insert(bare.clone(), if dir == "." { JAVA_TREE.to_string() } else { format!("{JAVA_TREE}/{dir}") });
+            if component.contains('@') && bare != id.to_string() && !checkout.iter().any(|c| c.split('@').next() == Some(bare.as_str())) {
+                checkout.push(component);
+            }
+        }
+        for f in files {
+            if !java_files.iter().any(|(k, _)| *k == f.0) {
+                java_files.push(f);
+            }
+        }
+    }
+    let as_in_repository = !java_files.is_empty();
+    let write = crate::import::ImportOptions { override_local: true, path_per_id, as_in_repository, ..Default::default() };
     crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
+    if !java_files.is_empty() {
+        let tree = ws.root.join(JAVA_TREE);
+        crate::java::lay_out_root(&tree, &java_files)?;
+        // (the workspace-root component carries the repository's bitx files: not the build's)
+        for f in ["workspace.jsonc", crate::workspace::manifest::LOCK, crate::workspace::BITMAP] {
+            let _ = std::fs::remove_file(tree.join(f));
+        }
+    }
     // the workspace components a version's bitx graph builds with (a crate's path dependencies) that this run doesn't
     // sign: their versions' objects, so the isolated build can lay them out
     let mut graph_deps: Vec<String> = Vec::new();
@@ -203,6 +235,12 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
     let t_install = std::time::Instant::now();
+    // (only core env components to build - crates, Python projects, Java modules: no JavaScript install; their own
+    // builds install what they need. A Java build's workspace-root component is thousands of files to scan for none)
+    let only_core = {
+        let bitmap = ws.bitmap()?;
+        versions.iter().all(|(id, _, _)| bitmap.entries.iter().find(|e| e.id() == *id).is_some_and(|e| crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_some()))
+    };
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
     // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name.
     // Read before the install (an env not installed yet from the package store), so one install plans the components'
@@ -223,10 +261,14 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
     // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
     // (core env components aren't installed here: their build installs them from each version's graph)
-    crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
-    let installed = crate::install::install(&ws, remote, false, false, false, false);
-    crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
-    let installed = installed.context("installing the components' dependencies")?;
+    let installed = if only_core {
+        crate::install::InstallReport::default()
+    } else {
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let installed = crate::install::install(&ws, remote, false, false, false, false);
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+        installed.context("installing the components' dependencies")?
+    };
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
         bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));
@@ -551,6 +593,9 @@ pub fn build_root(scope_dir: &Path) -> PathBuf {
 
 /// The build's workspace at `dir`: its local scope is the bare scope (`.bit` links to it), so what it imports lands
 /// there and the versions it builds are the scope's.
+/// Where a sign lays out the repository of the Java modules it builds, in its workspace.
+const JAVA_TREE: &str = "repo";
+
 pub(crate) fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace> {
     std::fs::create_dir_all(dir)?;
     let scope_real = scope_dir.canonical()?;
