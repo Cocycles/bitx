@@ -56,6 +56,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- On Windows, a build in a workspace at another path (another CI checkout directory, a moved or copied workspace)
+  sharing `BITX_TASK_CACHE_DIR` now reuses its cached lint and test results: the workspace's path, as an install
+  records it in `node_modules`, was part of every cache key there, so none were reused.
 - A Java module's version no longer records the root `gradle.properties` (where a build keeps its signing and
   publishing passwords), and never a file under a `.gradle` folder or Gradle's user home: its graph was uploaded with
   the version even when the file was gitignored. Every root build file it records (settings, root build script,
