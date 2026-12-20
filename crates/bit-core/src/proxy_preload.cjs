@@ -6,22 +6,37 @@
 // and its subdomains, `*` every host, `host:port` that port only, `10.*` a prefix); loopback always goes direct.
 // A request whose agent is a proxy agent already (Bit's own when its config names a proxy), or that brings its
 // own connection (`socketPath`, `createConnection`), is left as it is.
+//
+// Bit's engine only: the process bitx starts takes the settings out of its environment, so the processes it starts
+// in turn - the user's apps, their dev servers - don't get them (bitx doesn't pass them to the apps it starts itself
+// either). BITX_NODE_PROXY=all keeps them, for every Node process under bitx. What the engine's process asks itself
+// - an app type that serves in-process - goes through the proxy.
 'use strict';
 (() => {
   const https = require('https');
-  if (!process.env.BITX_HTTPS_PROXY || https.request.bitxProxy) return;
+  const env = process.env;
+  const url = env.BITX_HTTPS_PROXY;
+  const source = env.BITX_HTTPS_PROXY_SOURCE || 'HTTPS_PROXY';
+  const noProxyList = env.BITX_NO_PROXY || '';
+  if (url && String(env.BITX_NODE_PROXY || '').toLowerCase() !== 'all') {
+    delete env.BITX_HTTPS_PROXY;
+    delete env.BITX_HTTPS_PROXY_SOURCE;
+    delete env.BITX_NO_PROXY;
+  }
+  if (!url || https.request.bitxProxy) return;
   let proxy;
   try {
-    proxy = new URL(process.env.BITX_HTTPS_PROXY);
+    proxy = new URL(url);
   } catch {
     return;
   }
   if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') return;
+  // (for bitx's harness: the hint on a failed request names the settings - no credentials)
+  Object.defineProperty(process, Symbol.for('bitx.httpsProxy'), { value: { source, noProxy: noProxyList } });
   const http = require('http');
   const net = require('net');
   const tls = require('tls');
 
-  const source = process.env.BITX_HTTPS_PROXY_SOURCE || 'HTTPS_PROXY';
   const proxyHost = proxy.hostname.replace(/^\[|\]$/g, '');
   const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
   // (never its credentials in a message)
@@ -34,7 +49,7 @@
     }
   };
   const auth = proxy.username || proxy.password ? `Basic ${Buffer.from(`${decode(proxy.username)}:${decode(proxy.password)}`).toString('base64')}` : null;
-  const noProxy = (process.env.BITX_NO_PROXY || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+  const noProxy = noProxyList.split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 
   /** `host[:port]`, `[v6]:port`: the name and the port (null: none). */
   function splitHostPort(s) {

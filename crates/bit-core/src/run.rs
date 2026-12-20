@@ -134,7 +134,7 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
 fn run_foreground(cmd: &mut std::process::Command, name: &str) -> Result<i32> {
     // (its own process tree, the terminal handed over, stopped with bitx: `cargo run`'s, `uv run`'s and `gradle run`'s
     // children too)
-    let status = crate::children::run_tree(cmd).with_context(|| format!("starting {name}"))?;
+    let status = crate::children::run_tree(crate::node_env::user_process(cmd)).with_context(|| format!("starting {name}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -208,7 +208,7 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
     }
     for (name, command) in steps {
         let mut cmd = crate::platform::shell(command);
-        cmd.current_dir(&dir).env("PATH", &path).env("npm_lifecycle_event", name);
+        crate::node_env::user_process(&mut cmd).current_dir(&dir).env("PATH", &path).env("npm_lifecycle_event", name);
         if let Some(n) = pj["name"].as_str() {
             cmd.env("npm_package_name", n);
         }

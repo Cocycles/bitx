@@ -22,7 +22,10 @@
 //!   its first request failed (a TLS error: the network answered plain HTTP). The proxy is bitx's ([`node_proxy`]:
 //!   `bitx config set https_proxy`/`proxy`, `BIT_CONFIG_*`, else the environment's `HTTPS_PROXY`/`ALL_PROXY`/
 //!   `HTTP_PROXY` in either case), in `BITX_HTTPS_PROXY` with `BITX_NO_PROXY` (the hosts that go direct). Only when a
-//!   proxy is set; `BITX_NODE_PROXY=off` turns it off.
+//!   proxy is set; `BITX_NODE_PROXY=off` turns it off. Bit's engine only: the process bitx starts takes the settings
+//!   out of its environment (so the user's apps, dev servers and tools it starts don't get them), and the processes of
+//!   the user's own bitx starts (an app's script, a test script, a lifecycle script: [`user_process`]) don't get them
+//!   either. `BITX_NODE_PROXY=all`: every Node process under bitx.
 
 use std::ffi::OsString;
 
@@ -34,8 +37,26 @@ pub const PROXY_ENV: &str = "BITX_HTTPS_PROXY";
 pub const PROXY_SOURCE_ENV: &str = "BITX_HTTPS_PROXY_SOURCE";
 /// The hosts that go direct (comma-separated, net.rs's `no_proxy_matches` reading).
 pub const NO_PROXY_ENV: &str = "BITX_NO_PROXY";
-/// `off`: no proxy preload.
+/// `off`: no proxy preload; `all`: every Node process under bitx gets it, the user's apps too (default: Bit's engine).
 pub const NODE_PROXY_SWITCH_ENV: &str = "BITX_NODE_PROXY";
+
+/// Whether the proxy preload applies to every Node process under bitx (`BITX_NODE_PROXY=all`), not only Bit's engine.
+pub fn proxy_for_all() -> bool {
+    std::env::var(NODE_PROXY_SWITCH_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+}
+
+/// A process of the user's own that bitx starts (an app's script, a package's test script, a workspace script, a
+/// lifecycle script): without the proxy preload's settings, so its Node processes send their requests as they would
+/// without bitx - unless `BITX_NODE_PROXY=all`. (Bit's engine takes them out of its own environment for what it
+/// starts: proxy_preload.cjs.)
+pub fn user_process(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    if !proxy_for_all() {
+        for k in [PROXY_ENV, PROXY_SOURCE_ENV, NO_PROXY_ENV] {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
 
 /// `NODE_OPTIONS` with `prefix` in front - unless it's there already (a bitx started by a bitx process).
 pub fn with_prefix(prefix: &str, current: Option<&str>) -> String {
@@ -410,6 +431,32 @@ mod tests {
         let Some(out) = request_through_preload(&[(PROXY_ENV, proxy.as_str()), (PROXY_SOURCE_ENV, "environment HTTPS_PROXY")]) else { return };
         assert!(out.contains(&format!("the proxy http://***@127.0.0.1:{port} (environment HTTPS_PROXY) refused to tunnel to scope.example.invalid:443: HTTP/1.1 407")), "{out}");
         assert!(!out.contains("planted-pass"), "{out}");
+    }
+
+    /// Bit's engine only: the process with the preload takes the settings out of its environment, so what it starts
+    /// doesn't get them - but with BITX_NODE_PROXY=all.
+    #[test]
+    fn the_preload_s_settings_stay_in_its_process_unless_all() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx-proxy-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join(PROXY_PRELOAD_FILE);
+        std::fs::write(&preload, PROXY_PRELOAD).unwrap();
+        let script = "const own = require('https').request.bitxProxy === true; const child = require('child_process').execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.BITX_HTTPS_PROXY))']).toString(); console.log(own + ' ' + child);";
+        let run = |all: bool| {
+            let mut c = std::process::Command::new(&node);
+            c.args(["--require", preload.to_str().unwrap(), "-e", script]).env(PROXY_ENV, "http://127.0.0.1:9").env_remove("NODE_OPTIONS");
+            if all {
+                c.env(NODE_PROXY_SWITCH_ENV, "all");
+            } else {
+                c.env_remove(NODE_PROXY_SWITCH_ENV);
+            }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).trim().to_string()
+        };
+        let (engine, all) = (run(false), run(true));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(engine, "true undefined");
+        assert_eq!(all, "true http://127.0.0.1:9");
     }
 
     /// A NO_PROXY host, and loopback, go direct: the proxy sees nothing.

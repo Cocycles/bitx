@@ -188,15 +188,16 @@ logLine(`node ${process.version} (${process.execPath})`);
  * naming the proxy settings; null: an error of another kind. `cmd`: the command name (`bit`, `bitx`). */
 function networkHint(err, cmd) {
   const text = String((err && (err.stack || err.message)) || err);
-  const proxy = process.env.BITX_HTTPS_PROXY;
-  const source = process.env.BITX_HTTPS_PROXY_SOURCE || 'HTTPS_PROXY';
+  // (the preload took the settings out of the environment: what it kept for this, no credentials)
+  const proxy = process[Symbol.for('bitx.httpsProxy')];
+  const source = (proxy && proxy.source) || 'HTTPS_PROXY';
   const set = `${cmd} config set https_proxy http://user:password@host:port (credentials percent-encoded), or HTTPS_PROXY`;
   if (proxy && /the proxy \S+ \(.*\) (refused|closed|didn't answer|sent no valid)|couldn't reach the proxy/.test(text)) {
     return `the request went through the proxy from ${source} and the proxy failed it: check its address and credentials (${set}); a host that should go direct goes in NO_PROXY or ${cmd} config set proxy.no_proxy`;
   }
   if (!/EPROTO|wrong version number|packet length too long|unknown protocol/i.test(text)) return null;
   if (proxy) {
-    const direct = process.env.BITX_NO_PROXY ? ` (the hosts that go direct: ${process.env.BITX_NO_PROXY})` : '';
+    const direct = proxy.noProxy ? ` (the hosts that go direct: ${proxy.noProxy})` : '';
     return `a TLS connection was answered in plain HTTP: the request didn't go through the proxy from ${source} - is its host in NO_PROXY or proxy.no_proxy${direct}?`;
   }
   const named = ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy'].filter((k) => process.env[k]);

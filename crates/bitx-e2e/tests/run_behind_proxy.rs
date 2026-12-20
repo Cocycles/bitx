@@ -3,6 +3,7 @@
 //! first request spoke TLS to a network answering plain HTTP. bitx's preload (node_env.rs) sends them through the
 //! proxy - `HTTPS_PROXY` or `bitx config set https_proxy`, the credentials in its URL as Proxy-Authorization on
 //! CONNECT, `NO_PROXY` hosts direct - and a request failing on the proxy says what to set instead of Bit's stack.
+//! Bit's engine only: the app's own requests go as they would without bitx, unless `BITX_NODE_PROXY=all`.
 //!
 //! Offline: Bit's framework is a stand-in whose `loadBit` makes the request the way Bit's scope client does (node-fetch
 //! over `https.request`, an agentkeepalive-like agent of its own) to a `.invalid` host, the proxy a loopback CONNECT
@@ -103,16 +104,28 @@ fn plain_http_server() -> u16 {
     port
 }
 
-/// Bit's framework as a stand-in: `loadBit` POSTs to `$SCOPE_URL` (default `https://scope.example.invalid/graphql`)
+/// The host an app's own request goes to.
+const APP_HOST: &str = "app.example.invalid";
+
+/// A Node script making one https request to `APP_HOST` on the default agent, then exiting (an app's server asking
+/// an API).
+fn app_request_js() -> String {
+    format!("const req = require('https').get('https://{APP_HOST}/api', (res) => {{ res.resume(); process.exit(0); }});\nreq.on('error', () => process.exit(0));\nsetTimeout(() => process.exit(0), 15000).unref();\n")
+}
+
+/// Bit's framework as a stand-in: `loadBit` forks the app's server (its own request to `APP_HOST`), waits for it,
+/// then POSTs to `$SCOPE_URL` (default `https://scope.example.invalid/graphql`)
 /// on an agent of its own, a failure thrown as node-fetch words it under Bit's remote resolution.
 fn stand_in_bit(h: &Helper) {
     h.write("node_modules/@teambit/bit/package.json", &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string());
     h.write(
         "node_modules/@teambit/bit/dist/load-bit.js",
         &format!(
-            "const https = require('https');\nconst agent = new https.Agent({{ keepAlive: true, maxSockets: 15 }});\nexports.loadBit = () => new Promise((resolve, reject) => {{\n  const url = process.env.SCOPE_URL || 'https://{HOST}/graphql';\n  const req = https.request(url, {{ method: 'POST', agent, headers: {{ 'content-type': 'application/json' }} }}, (res) => {{ res.resume(); res.on('end', () => {{ console.log('scope answered ' + res.statusCode); process.exit(0); }}); }});\n  req.on('error', (e) => reject(new Error(`bitdev.node: request to ${{url}} failed, reason: ${{e.message}}`)));\n  req.end('{{}}');\n}});\n"
+            "const https = require('https');\nconst path = require('path');\nconst agent = new https.Agent({{ keepAlive: true, maxSockets: 15 }});\nexports.loadBit = () => new Promise((resolve, reject) => {{\n  require('child_process').fork(path.join(__dirname, 'app-server.js')).on('exit', () => {{\n    const url = process.env.SCOPE_URL || 'https://{HOST}/graphql';\n    const req = https.request(url, {{ method: 'POST', agent, headers: {{ 'content-type': 'application/json' }} }}, (res) => {{ res.resume(); res.on('end', () => {{ console.log('scope answered ' + res.statusCode); process.exit(0); }}); }});\n    req.on('error', (e) => reject(new Error(`bitdev.node: request to ${{url}} failed, reason: ${{e.message}}`)));\n    req.end('{{}}');\n  }});\n}});\n"
         ),
     );
+    // the app's server, which Bit's runtime forks: its own request to an API
+    h.write("node_modules/@teambit/bit/dist/app-server.js", &app_request_js());
     h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
     h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
@@ -140,10 +153,47 @@ fn the_runtime_s_scope_requests_go_through_https_proxy_with_its_credentials() {
     let connects = proxy.connects_to(&format!("{HOST}:443"));
     assert!(!connects.is_empty(), "the runtime's request didn't go through the proxy: {:?}\n{}", proxy.heads(), r.out);
     assert!(!r.out.contains("s3cr"), "the proxy's password printed:\n{}", r.out);
+    // Bit's engine only: the app's server it forked asks its API as it would without bitx
+    assert!(proxy.connects_to(&format!("{APP_HOST}:443")).is_empty(), "the app's own request went through the proxy: {:?}", proxy.heads());
     // the lower-case names too
     let proxy = Proxy::start(None);
     let r = run(&h, &[("https_proxy", &format!("http://127.0.0.1:{}", proxy.port))]);
     assert!(!proxy.connects_to(&format!("{HOST}:443")).is_empty(), "{:?}\n{}", proxy.heads(), r.out);
+}
+
+/// `BITX_NODE_PROXY=all`: the app's server Bit's runtime forks sends its own request through the proxy too.
+#[test]
+fn bitx_node_proxy_all_proxies_the_app_s_own_requests() {
+    if !has_node() {
+        return;
+    }
+    let h = Helper::new();
+    stand_in_bit(&h);
+    let proxy = Proxy::start(None);
+    let r = run(&h, &[("HTTPS_PROXY", &format!("http://127.0.0.1:{}", proxy.port)), ("BITX_NODE_PROXY", "all")]);
+    assert!(!proxy.connects_to(&format!("{APP_HOST}:443")).is_empty(), "{:?}\n{}", proxy.heads(), r.out);
+    assert!(!proxy.connects_to(&format!("{HOST}:443")).is_empty(), "{:?}\n{}", proxy.heads(), r.out);
+}
+
+/// A package-script app (its own dev script, no Bit runtime) is the user's process: its request goes as it would
+/// without bitx - through the proxy only with `BITX_NODE_PROXY=all`.
+#[test]
+fn a_package_script_app_is_proxied_only_with_all() {
+    if !has_node() {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", r#"{ "name": "root", "private": true, "workspaces": ["apps/*"] }"#);
+    h.write("apps/web/package.json", r#"{ "name": "web", "version": "1.0.0", "main": "index.js", "dependencies": { "next": "^16.0.0" }, "scripts": { "dev": "node serve.js" } }"#);
+    h.write("apps/web/index.js", "module.exports = {};\n");
+    h.write("apps/web/serve.js", &app_request_js());
+    let proxy = Proxy::start(None);
+    let url = format!("http://127.0.0.1:{}", proxy.port);
+    let r = h.run_with("run web --skip-compile", &[("HTTPS_PROXY", &url)]);
+    assert!(proxy.heads().is_empty(), "{:?}\n{}", proxy.heads(), r.out);
+    let r = h.run_with("run web --skip-compile", &[("HTTPS_PROXY", &url), ("BITX_NODE_PROXY", "all")]);
+    assert!(!proxy.connects_to(&format!("{APP_HOST}:443")).is_empty(), "{:?}\n{}", proxy.heads(), r.out);
 }
 
 /// `bitx config set https_proxy` (bitx's config, which Bit's runtime doesn't read) reaches the runtime's requests.
