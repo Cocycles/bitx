@@ -3100,7 +3100,11 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     bit_core::progress::mark("build: selecting the components");
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
     let selection: Vec<String>;
-    let ids = if ids.is_empty() && !unmodified {
+    // (`--reuse-capsules` without ids: what the last build built, in its capsules)
+    let ids = if ids.is_empty() && bit_core::build_pipeline::reusing() {
+        selection = bit_core::build_pipeline::last_build_ids(&ws)?.iter().map(|id| id.to_string()).collect();
+        &selection[..]
+    } else if ids.is_empty() && !unmodified {
         selection = bit_core::compile::build_selection(&ws)?.iter().map(|id| id.to_string()).collect();
         if selection.is_empty() {
             println!(" {} {}", st.dim("·"), "no components found to build. use \"--unmodified\" flag to build all components or specify the ids to build, otherwise, only new and modified components will be built");
@@ -3408,10 +3412,17 @@ impl BuildTotal {
 /// The build pipeline on workspace components in the workspace's capsules, then the capsules copied to
 /// `out/<component>`; the tasks as they ran.
 fn build_pipeline_in(ws: &Workspace, out: &Path, ids: &[bit_core::models::ComponentId], opts: &bit_core::build_pipeline::PipelineOptions) -> Result<bit_core::local_build::BuildReport> {
-    let build_root = bit_core::build_pipeline::prepare_root(ws)?;
+    // (`--reuse-capsules`: the capsules root as the last build left it, its files as they are now)
+    let (build_root, capsules, compile_only) = if bit_core::build_pipeline::reusing() {
+        bit_core::build_pipeline::reuse_root(ws, ids)?
+    } else {
+        let build_root = bit_core::build_pipeline::prepare_root(ws)?;
+        let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, &build_root.dir)?;
+        let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, &build_root.dir, &capsules)?;
+        bit_core::build_pipeline::record_build(&build_root.dir, &capsules, &compile_only)?;
+        (build_root, capsules, compile_only)
+    };
     let root = &build_root.dir;
-    let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, root)?;
-    let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
     let started = Instant::now();
     let run = bit_core::build_pipeline::run(ws, &capsules, &compile_only, root, opts);
     // what built, even when a task failed (its output is what there is to look at)

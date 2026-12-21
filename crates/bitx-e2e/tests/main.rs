@@ -37,6 +37,7 @@ mod build_dot_dir;
 mod build_failure_accounting;
 mod build_package_store;
 mod build_pipeline;
+mod build_reuse_capsules;
 mod build_task_cache;
 mod build_ts_extension_imports;
 mod build_types_single_copy;

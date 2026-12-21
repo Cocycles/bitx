@@ -1785,8 +1785,10 @@ enum Cmd {
         /// save the signed components locally on the bare-scope (for debugging)
         #[arg(long)]
         save_locally: bool,
-        /// accepted for legacy's command line (bitx's build directory is its own)
-        #[arg(long, hide = true)]
+        /// build in the workspace the last `--keep-workspace` sign kept, as it is (hand edits in its components,
+        /// node_modules or config included): nothing checked out, installed or rewritten, no task cache. Fails when
+        /// there's none
+        #[arg(long)]
         reuse_capsules: bool,
         /// build the specified task(s) only (comma separated): a task's name or its aspect id
         #[arg(long)]
@@ -1794,8 +1796,9 @@ enum Cmd {
         /// write the exit code to this file as `{"exitCode": N}` (Ripple reads it)
         #[arg(long, value_name = "PATH")]
         save_exit_code_file: Option<PathBuf>,
-        /// keep the build's workspace (`<scope>/tmp/sign-<id>`) for debugging
-        #[arg(long, hide = true)]
+        /// keep the build's workspace (`<scope>/tmp/sign-<id>`): to look into the build, or to edit it and rebuild
+        /// with --reuse-capsules
+        #[arg(long)]
         keep_workspace: bool,
         /// run only the tasks bitx supports natively, the rest skipped and the build recorded as failed (local
         /// benchmarking and tests; never pushed to bit.cloud)
@@ -1867,6 +1870,11 @@ enum Cmd {
         /// run every task on every component: no results reused from earlier builds (same as BITX_TASK_CACHE=0)
         #[arg(long)]
         no_cache: bool,
+        /// run the tasks in the capsules the last build left, as they are (hand edits to a dependency in their
+        /// node_modules, an env's code or a config included): no package store clone, no relink, no component files
+        /// rewritten, no task cache. Without ids: what the last build built. Fails when there's no earlier build
+        #[arg(long)]
+        reuse_capsules: bool,
     },
     /// Run an app: found and compiled natively, loading only that app
     ///
@@ -3028,14 +3036,20 @@ impl Cli {
                 Some(RippleCmd::Stop { job_id, lane, json }) => crate::ripple_view::stop(job_id.as_deref(), lane.as_deref(), json),
                 Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
             },
-            Cmd::Ci(CiCmd::Verify { no_cache }) => {
+            Cmd::Ci(CiCmd::Verify { no_cache, reuse_capsules }) => {
                 if no_cache {
                     bit_core::task_cache::disable();
                 }
+                if reuse_capsules {
+                    bit_core::build_pipeline::reuse_capsules();
+                }
                 crate::ci_cmds::verify()
             }
-            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
+            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, reuse_capsules, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
                 ci_create_scopes(create_scopes);
+                if reuse_capsules {
+                    bit_core::build_pipeline::reuse_capsules();
+                }
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None, release_mode: None, pull_title: None })
             }
@@ -3049,10 +3063,13 @@ impl Cli {
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
                 crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
-            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, no_cache, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
+            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, no_cache, reuse_capsules, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
                 ci_create_scopes(create_scopes);
                 if no_cache {
                     bit_core::task_cache::disable();
+                }
+                if reuse_capsules {
+                    bit_core::build_pipeline::reuse_capsules();
                 }
                 if [patch, minor, major, pre_release.is_some()].iter().filter(|x| **x).count() > 1 {
                     bail!("you can use only one of the following - patch, minor, major, pre-release");
@@ -3144,7 +3161,7 @@ impl Cli {
                 let opts = bit_core::from_scope::TagFromScopeOptions { push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, release, pre_id, increment_by, exact: ver, partial };
                 crate::remote_cmds::tag_from_scope(&data, &opts, save_exit_code_file.as_deref())
             }
-            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules: _, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file, report_dir } => {
+            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file, report_dir } => {
                 let opts = bit_core::sign::SignOptions {
                     lane,
                     push,
@@ -3153,14 +3170,18 @@ impl Cli {
                     original_scope,
                     tasks: tasks.map(|t| t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
                     keep_workspace,
+                    reuse_capsules,
                     partial,
                     no_modified_log: false,
                 };
                 crate::remote_cmds::sign(&ids, &opts, always_succeed, save_exit_code_file.as_deref(), legacy_output, save_report_file.as_deref(), report_dir.as_deref())
             }
-            Cmd::Build { ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose, no_cache } => {
+            Cmd::Build { ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose, no_cache, reuse_capsules } => {
                 if no_cache {
                     bit_core::task_cache::disable();
+                }
+                if reuse_capsules {
+                    bit_core::build_pipeline::reuse_capsules();
                 }
                 warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::build(&ids, dir, unmodified, tasks.as_deref(), skip_tasks.as_deref(), skip_tests, loose))
             }
@@ -4232,6 +4253,10 @@ pub enum CiCmd {
         /// run every build task on every component: no results reused from earlier builds (same as BITX_TASK_CACHE=0)
         #[arg(long)]
         no_cache: bool,
+        /// build in the capsules the last build left, as they are (hand edits included): no package store clone, no
+        /// relink, no files rewritten, no task cache. Fails when there's no earlier build
+        #[arg(long)]
+        reuse_capsules: bool,
     },
     /// Exports a feature lane when a pull request is opened or updated (lane from --lane or the git branch)
     Pr {
@@ -4253,6 +4278,10 @@ pub enum CiCmd {
         /// with --build: export even when the build fails (the failed components unbuilt)
         #[arg(long)]
         ignore_build_errors: bool,
+        /// with --build: build in the capsules the last build left, as they are (hand edits included): no package
+        /// store clone, no relink, no files rewritten, no task cache. Fails when there's no earlier build
+        #[arg(long, requires = "build")]
+        reuse_capsules: bool,
         /// fail on warnings as well as errors
         #[arg(short, long)]
         strict: bool,
@@ -4429,6 +4458,10 @@ pub enum CiCmd {
         /// BITX_TASK_CACHE=0)
         #[arg(long)]
         no_cache: bool,
+        /// with --build: build in the capsules the last build left, as they are (hand edits included): no package
+        /// store clone, no relink, no files rewritten, no task cache. Fails when there's no earlier build
+        #[arg(long, requires = "build")]
+        reuse_capsules: bool,
         /// fail on warnings as well as errors
         #[arg(short, long)]
         strict: bool,
