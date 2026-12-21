@@ -293,25 +293,33 @@ function unloadedEnvs(envs, components, expected) {
 
 /**
  * The error a build stops with when an env didn't load (`unloadedEnvs`): before any task runs, naming each env, the
- * components it would have built and why Bit couldn't load it.
+ * components it would have built and why Bit couldn't load it. `BITX_BUILD_ENV_FALLBACK=1` builds them with
+ * teambit.harmony/node instead, as legacy's build does after its warning (`unloadedEnvsWarning`).
  */
 function unloadedEnvsError(unloaded) {
   const cmd = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
-  const lines = unloaded.map(({ env, ids, reason }) => {
-    const some = ids.slice(0, 3).join(', ') + (ids.length > 3 ? `, and ${ids.length - 3} more` : '');
-    return (
-      `Bit couldn't load the env ${env} of ${ids.length} component${ids.length === 1 ? '' : 's'} (${some}): ` +
-      (reason ? reason : "it didn't register an env when it loaded")
-    );
-  });
   const error = new Error(
-    `${lines.join('\n')}\n` +
+    `${unloadedEnvsLines(unloaded).join('\n')}\n` +
       `Not built: those components would build with teambit.harmony/node's pipeline instead of their env's. ` +
-      `If the env's package is missing or out of date in node_modules, run \`${cmd} install\` and build again.`
+      `If the env's package is missing or out of date in node_modules, run \`${cmd} install\` and build again ` +
+      `(BITX_BUILD_ENV_FALLBACK=1 builds them with teambit.harmony/node anyway, as the legacy CLI does).`
   );
   // (the message is the whole story: no stack)
   error.stack = error.message;
   return error;
+}
+
+/** Each unloaded env (`unloadedEnvs`) in a line: the env, some of its components, and why. */
+function unloadedEnvsLines(unloaded) {
+  return unloaded.map(({ env, ids, reason }) => {
+    const some = ids.slice(0, 3).join(', ') + (ids.length > 3 ? `, and ${ids.length - 3} more` : '');
+    return `Bit couldn't load the env ${env} of ${ids.length} component${ids.length === 1 ? '' : 's'} (${some}): ${reason || "it didn't register an env when it loaded"}`;
+  });
+}
+
+/** With `BITX_BUILD_ENV_FALLBACK=1`: the unloaded envs said, the build going on with teambit.harmony/node for them. */
+function unloadedEnvsWarning(unloaded) {
+  for (const line of unloadedEnvsLines(unloaded)) process.stderr.write(`⚠ ${line}\n  (BITX_BUILD_ENV_FALLBACK=1: its components build with teambit.harmony/node)\n`);
 }
 
 /**
@@ -2541,7 +2549,8 @@ async function run(job) {
     taskCache = { graph: keyGraph, Network, bitDir };
   }
   const unloaded = unloadedEnvs(envs, [...components, ...compileOnly], job.envs);
-  if (unloaded.length) throw unloadedEnvsError(unloaded);
+  if (unloaded.length && process.env.BITX_BUILD_ENV_FALLBACK === '1') unloadedEnvsWarning(unloaded);
+  else if (unloaded.length) throw unloadedEnvsError(unloaded);
   linkMissingDependencies(harmony, components, job, bitDir);
   if (compileOnly.length) linkMissingDependencies(harmony, compileOnly, { ...job, capsules: job.compileOnly }, bitDir);
   // the isolator's capsules are bitx's: the network of the components asked for, from what bitx prepared (its graph
