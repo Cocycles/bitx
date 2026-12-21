@@ -33,6 +33,7 @@ mod bit_import_on_lanes_legacy;
 mod bitmap_deleted_legacy;
 mod build_cmd_legacy;
 mod build_component_versions;
+mod build_dependency_compile_cache;
 mod build_dot_dir;
 mod build_failure_accounting;
 mod build_package_store;

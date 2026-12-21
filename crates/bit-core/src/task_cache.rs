@@ -1,7 +1,8 @@
 //! Per-component results of the slow build tasks kept between builds: the compile (teambit.compilation/compiler's,
 //! with the TypeScript, Babel or MDX compiler, a passed compile only), the preview bundle (legacy's GeneratePreview),
 //! the env's linter (a teambit.defender/linter task) and its tester (teambit.defender/tester's, a passed run only),
-//! and `bitx lint`'s (the compile's and the tester's opt-in: [`compile_enabled`], [`test_enabled`]). The task still runs - the env's own compiler, bundler, linter and tester, never a stand-in - on
+//! and `bitx lint`'s (the compile's and the tester's opt-in: [`compile_enabled`], [`test_enabled`]; the compile of
+//! the dependencies outside the build, compiled only for their declarations, on: [`dependency_compile_enabled`]). The task still runs - the env's own compiler, bundler, linter and tester, never a stand-in - on
 //! what changed, and what didn't gets what the task made for the same inputs before: its result for the component
 //! and, for the compile and the preview, the files it wrote into the component's capsule (the compile's dist,
 //! declarations and build info; `artifacts/preview/…` and the link file in its dist), byte for byte. A compiler, a
@@ -14,7 +15,8 @@
 //! file but `node_modules` and the other tasks' `artifacts/`, its package.json with its dependencies' versions), the
 //! capsules of the build's components it reaches (its dependencies' dists, transitively - a dependency outside the
 //! build compiled only for its declarations among them), its aspects' config, the
-//! task, the env (its id and its code - a lookup whose env code dir the host can't find isn't cached), the packages
+//! task, the env (its id and its code - a lookup whose env code dir the host can't find isn't cached; for the compile,
+//! the workspace components' dirs its code loads too: a workspace env extending another, a transformer it imports), the packages
 //! the capsules root and each of those capsules resolve (which copy each one links: the build dedupes the root's
 //! `@types` packages over its components, so another set of components can give a capsule's compile other implicit
 //! type libraries), the workspace's install (lockfiles, the install plan: every package version, the bundler's and
@@ -99,7 +101,7 @@ const VOLATILE_ENV_PREFIXES: &[&str] = &[
     "SSH_", "ITERM_", "VSCODE_", "KITTY_", "WT_", "XPC_", "__CF", "Malloc", "__INTELLIJ_", "GNOME_TERMINAL_", "ZELLIJ", "WEZTERM_", "ALACRITTY_", "CLAUDE_", "__MISE_",
     "DIRENV_", "ACTIONS_", "CI_MERGE_REQUEST_", "CI_EXTERNAL_PULL_REQUEST_", "CI_RUNNER_", "GITLAB_USER_", "SYSTEM_PULLREQUEST_", "BUILD_REQUESTEDFOR",
     "BUILD_QUEUEDBY", "BUILDKITE_BUILD_CREATOR", "BUILDKITE_BUILD_AUTHOR", "BUILDKITE_REBUILT_FROM_", "BUILDKITE_TRIGGERED_FROM_", "BITX_TASK_CACHE",
-    "BITX_COMPILE_CACHE", "BITX_TEST_CACHE", "BITX_BUILD_OUTPUT", "RUST_",
+    "BITX_COMPILE_CACHE", "BITX_DEPENDENCY_COMPILE_CACHE", "BITX_TEST_CACHE", "BITX_BUILD_OUTPUT", "RUST_",
 ];
 /// [`VOLATILE_ENV`]'s suffixes: tokens and passwords (they rotate; what a build does with one - an install's
 /// access - doesn't change its output), and ids.
@@ -234,6 +236,20 @@ pub fn compile_enabled(ws: &Workspace) -> bool {
 /// (`BITX_TEST_CACHE=0` turns it off for a run).
 pub fn test_enabled(ws: &Workspace) -> bool {
     opted_in(ws, "BITX_TEST_CACHE", "testCache")
+}
+
+/// Whether a build reuses the compile of the dependencies outside it - the unmodified workspace components it reaches
+/// as workspace copies, compiled only for their declarations (no published package with them to take: a registry
+/// that can't be reached, a version published without them, one the build's closure keeps a copy). On with the cache
+/// ([`enabled_for`]); `BITX_DEPENDENCY_COMPILE_CACHE=0|off|false` turns it off, as does workspace.jsonc's
+/// `"teambit.workspace/workspace": { "dependencyCompileCache": false }`, or turning the compile's reuse off
+/// explicitly (`BITX_COMPILE_CACHE=0`, `"compileCache": false`).
+pub fn dependency_compile_enabled(ws: &Workspace) -> bool {
+    let off = |var: &str| std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    if !enabled_for(ws) || off("BITX_DEPENDENCY_COMPILE_CACHE") || off("BITX_COMPILE_CACHE") {
+        return false;
+    }
+    ws.config().ok().flatten().is_none_or(|c| c["teambit.workspace/workspace"]["dependencyCompileCache"] != false && c["teambit.workspace/workspace"]["compileCache"] != false)
 }
 
 /// An opt-in part of the cache: with the cache on ([`enabled_for`]), `var` when it's set, else workspace.jsonc's
@@ -959,8 +975,12 @@ pub struct BuildCache {
     /// each capsule's own `node_modules` resolved ([`resolved_digests`]), by id: the versions it gets that the root's
     /// aren't
     own_packages: HashMap<String, [String; 2]>,
-    /// the capsule files the components of a lookup were keyed on (they and the capsules they reach), by task and env
+    /// the capsule files the components of a lookup were keyed on (they and the capsules they reach), by task and
+    /// lookup (its env and its number: two lookups of an env's task - two waves of its compile, both looked up before
+    /// either is stored - each keep their own)
     inputs: HashMap<(String, String), HashMap<String, BTreeMap<String, String>>>,
+    /// the lookups so far (numbering their inputs)
+    lookups: u64,
     /// each missed component's key inputs at its lookup, by task: the capsules (it and those it reaches)
     keyed_on: HashMap<(String, String), Missed>,
 }
@@ -969,10 +989,15 @@ pub struct BuildCache {
 struct Missed {
     /// the capsules its key was computed on (it and those it reaches)
     on: BTreeSet<String>,
+    /// its lookup's inputs (`BuildCache::inputs`: the env and the lookup's number)
     env: String,
     path_independent: bool,
     /// (a task keeping files) the links in its capsule at the lookup: one made or removed since isn't kept
     links: Option<BTreeSet<String>>,
+    /// the dirs the task writes its output to in each capsule (a compiler's dist): their files, as they were at the
+    /// lookup, are in the key - a compile-only dependency's copy holds the workspace's compile there - and the task
+    /// rewriting them isn't an input changing under it
+    outputs: Vec<String>,
 }
 
 /// What a build's every entry depends on besides the workspace: Bit's runtime (`bit`: its package dir), bitx
@@ -1010,6 +1035,7 @@ impl BuildCache {
             root_packages,
             own_packages,
             inputs: HashMap::new(),
+            lookups: 0,
             keyed_on: HashMap::new(),
         }
     }
@@ -1039,7 +1065,7 @@ impl BuildCache {
         let packages = capsules.keys().map(|id| format!("@{}", id.replace('/', "."))).collect();
         let in_root = capsules.values().next().cloned();
         let (root_packages, own_packages) = Self::resolved(in_root.as_deref(), capsules.iter().map(|(id, d)| (id.clone(), d.as_path())), Path::new(""));
-        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, in_root, ws_root: PathBuf::new(), packages, root_packages, own_packages, inputs: HashMap::new(), keyed_on: HashMap::new() }
+        BuildCache { store: Some(Store::new(store.clone(), store)), base: "test".into(), capsules, in_root, ws_root: PathBuf::new(), packages, root_packages, own_packages, inputs: HashMap::new(), lookups: 0, keyed_on: HashMap::new() }
     }
 
     pub fn handle(&mut self, msg: &Value) -> Value {
@@ -1137,6 +1163,13 @@ impl BuildCache {
         let code = code_digest(Path::new(env_dir));
         let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
         d.part("env-code", code.as_bytes());
+        // the workspace components' dirs the env's code loads (a workspace env it extends, a transformer it imports):
+        // their files as the env's own
+        for dir in msg["envCodeDirs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let code = code_digest(Path::new(dir));
+            let code = if path_independent { without_workspace_path(&code, &self.ws_root) } else { code };
+            d.part("env-code-dir", code.as_bytes());
+        }
         // the packages the capsules root resolves for every capsule (`@types` deduped over the build's components)
         d.part("root-packages", self.root_packages[usize::from(path_independent)].as_bytes());
         // (path-independent: the capsules root and the workspace in the host's part - a linter's or a tester's config
@@ -1235,7 +1268,10 @@ impl BuildCache {
                 *key = Digest::default().part("component", key.as_bytes()).part("set", set.as_bytes()).hex();
             }
         }
-        self.inputs.insert((task.clone(), env.clone()), trees);
+        // (this lookup's own: `Missed::env` names it)
+        let snapshot = format!("{env}#{}", self.lookups);
+        self.lookups += 1;
+        self.inputs.insert((task.clone(), snapshot.clone()), trees);
         let records: Vec<Option<Value>> = keyed.iter().map(|(id, _, key)| store.get(&task, id, key).filter(|rec| !with_files || store.complete(&task, id, key, rec))).collect();
         let all = records.iter().all(Option::is_some);
         let mut entries = serde_json::Map::new();
@@ -1253,13 +1289,14 @@ impl BuildCache {
                     let mut on = closures.get(id).cloned().unwrap_or_default();
                     on.insert(id.clone());
                     let links = with_files.then(|| links(dir));
-                    self.keyed_on.insert((task.clone(), id.clone()), Missed { on, env: env.clone(), path_independent, links });
+                    let outputs = msg["outputDirs"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|d| !d.is_empty() && !d.starts_with('.') && !d.contains("..")).map(|d| d.trim_end_matches('/').to_string()).collect();
+                    self.keyed_on.insert((task.clone(), id.clone()), Missed { on, env: snapshot.clone(), path_independent, links, outputs });
                     entries.insert(id.clone(), json!({ "key": key, "hit": false }));
                 }
             }
         }
-        if !self.keyed_on.iter().any(|((t, _), m)| *t == task && m.env == env) {
-            self.inputs.remove(&(task.clone(), env.clone()));
+        if !self.keyed_on.iter().any(|((t, _), m)| *t == task && m.env == snapshot) {
+            self.inputs.remove(&(task.clone(), snapshot));
         }
         crate::progress::log(&format!("task cache {task}: {hits} of {total} components reused"));
         Ok(json!({ "entries": entries }))
@@ -1275,7 +1312,7 @@ impl BuildCache {
         for c in msg["components"].as_array().into_iter().flatten() {
             let (Some(id), Some(key)) = (c["id"].as_str(), c["key"].as_str()) else { continue };
             let Some(dir) = self.capsules.get(id) else { continue };
-            let Some(Missed { on, env, path_independent, links: links_before }) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
+            let Some(Missed { on, env, path_independent, links: links_before, outputs }) = self.keyed_on.remove(&(task.clone(), id.to_string())) else { continue };
             if with_files && links_before.as_ref().is_some_and(|before| *before != links(dir)) {
                 crate::progress::log(&format!("task cache {task} {id}: not stored: the task made or removed a link in its capsule"));
                 continue;
@@ -1290,10 +1327,12 @@ impl BuildCache {
             }
             // what the key was computed on must be what the task ran on: a file of its inputs that changed since the
             // lookup (still being written then, or the task's own change of an input) leaves the key unreliable -
-            // the result isn't kept. (The task's new files and other tasks' artifacts aren't inputs.)
+            // the result isn't kept. (The task's new files and other tasks' artifacts aren't inputs; nor is what it
+            // rewrites in its output dirs: their files as they were before it ran are in the key.)
+            let output = |rel: &str| outputs.iter().any(|o| rel.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('/')));
             let changed = on.iter().find_map(|n| {
                 let (before, after) = (inputs.get(n)?, now.get(n)?);
-                before.iter().find(|(rel, hash)| rel.split('/').next() != Some(ARTIFACTS_DIR) && after.get(*rel) != Some(*hash)).map(|(rel, _)| format!("{n}: {rel}"))
+                before.iter().find(|(rel, hash)| rel.split('/').next() != Some(ARTIFACTS_DIR) && !output(rel) && after.get(*rel) != Some(*hash)).map(|(rel, _)| format!("{n}: {rel}"))
             });
             if let Some(what) = changed {
                 crate::progress::log(&format!("task cache {task} {id}: not stored: an input changed while the task ran ({what})"));
@@ -1917,6 +1956,92 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A capsule holding a compile's output dir already (a compile-only dependency's copy of the workspace's
+    /// component, with the workspace's compile in its dist): the compile rewriting files there is stored when the
+    /// lookup names the dir as its output - its files as they were are in the key, so another workspace compile
+    /// misses - and a hit puts back what the compile wrote, leaving the rest as it is. Without it, it isn't stored.
+    #[test]
+    fn a_compile_rewriting_its_output_dir_is_stored_and_keyed_on_what_was_there() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-outputs-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let fresh = |workspace_dist: &str| {
+            let capsules = compile_capsules(&tmp);
+            for c in ["comp1", "comp2"] {
+                std::fs::create_dir_all(caps.join(c).join("dist")).unwrap();
+                std::fs::write(caps.join(c).join("dist/index.js"), format!("{workspace_dist} {c}")).unwrap();
+                std::fs::write(caps.join(c).join("dist/extra.js"), "the workspace's own").unwrap();
+            }
+            capsules
+        };
+        let lookup = |outputs: bool| {
+            let mut l = compile_lookup();
+            if outputs {
+                l["outputDirs"] = json!(["dist"]);
+            }
+            l
+        };
+        let compile_with = |cache: &mut BuildCache, outputs: bool| {
+            let answer = cache.handle(&lookup(outputs));
+            let missed: Vec<&str> = ["s/comp1", "s/comp2"].into_iter().filter(|id| answer["entries"][*id]["hit"] != true).collect();
+            for id in &missed {
+                let c = id.trim_start_matches("s/");
+                std::fs::write(caps.join(c).join("dist/index.js"), format!("compiled {c}")).unwrap();
+                std::fs::write(caps.join(c).join("dist/index.d.ts"), format!("declare {c}")).unwrap();
+            }
+            let components: Vec<Value> = missed.iter().map(|id| json!({ "id": id, "key": answer["entries"][*id]["key"], "result": { "rows": [{}] } })).collect();
+            let stored = if components.is_empty() { json!({}) } else { cache.handle(&json!({ "op": "store", "task": compile_lookup()["task"], "files": true, "components": components })) };
+            (answer, stored)
+        };
+
+        // without the output dir named: the compile changed an input, it isn't stored
+        let mut cache = BuildCache::for_test(tmp.join("store-plain"), fresh("workspace"));
+        let (_, stored) = compile_with(&mut cache, false);
+        assert_eq!(stored["stored"], 0, "{stored}");
+
+        let mut cache = BuildCache::for_test(tmp.join("store"), fresh("workspace"));
+        let (_, stored) = compile_with(&mut cache, true);
+        assert_eq!(stored["stored"], 2, "{stored}");
+        fresh("workspace");
+        let answer = cache.handle(&lookup(true));
+        assert!(["s/comp1", "s/comp2"].iter().all(|id| answer["entries"][*id]["hit"] == true), "{answer}");
+        assert_eq!(cache.handle(&restore_op(&answer))["restored"], json!({ "s/comp1": "done", "s/comp2": "done" }));
+        assert_eq!(std::fs::read_to_string(caps.join("comp1/dist/index.js")).unwrap(), "compiled comp1");
+        assert_eq!(std::fs::read_to_string(caps.join("comp1/dist/index.d.ts")).unwrap(), "declare comp1");
+        assert_eq!(std::fs::read_to_string(caps.join("comp1/dist/extra.js")).unwrap(), "the workspace's own");
+
+        // another workspace compile in the dist: a miss
+        fresh("recompiled");
+        let answer = cache.handle(&lookup(true));
+        assert!(["s/comp1", "s/comp2"].iter().all(|id| answer["entries"][*id]["hit"] == false), "{answer}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Two lookups of an env's task, both before either is stored (two waves of a compile looked up first, as one unit):
+    /// each keeps what its own components were keyed on - the second doesn't drop the first's - and both are stored.
+    #[test]
+    fn two_lookups_of_an_envs_task_before_their_stores_are_both_stored() {
+        let tmp = std::env::temp_dir().join(format!("bitx-task-cache-two-lookups-{}", uuid::Uuid::new_v4().simple()));
+        let caps = tmp.join("capsules");
+        let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
+        let wave = |id: &str| {
+            let mut l = compile_lookup();
+            l["components"] = json!([{ "id": id, "config": null }]);
+            l
+        };
+        let (second, first) = (cache.handle(&wave("s/comp2")), cache.handle(&wave("s/comp1")));
+        for (answer, id) in [(&second, "s/comp2"), (&first, "s/comp1")] {
+            assert_eq!(answer["entries"][id]["hit"], false, "{answer}");
+            let c = id.trim_start_matches("s/");
+            std::fs::create_dir_all(caps.join(c).join("dist")).unwrap();
+            std::fs::write(caps.join(c).join("dist/index.js"), format!("compiled {c}")).unwrap();
+        }
+        for (answer, id) in [(&second, "s/comp2"), (&first, "s/comp1")] {
+            let stored = cache.handle(&json!({ "op": "store", "task": compile_lookup()["task"], "files": true, "components": [{ "id": id, "key": answer["entries"][id]["key"], "result": { "rows": [{}] } }] }));
+            assert_eq!(stored["stored"], 1, "{id}: {stored}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// A compile-only dependency (a capsule outside the lookup, in the graph) is an input of its dependents' keys.

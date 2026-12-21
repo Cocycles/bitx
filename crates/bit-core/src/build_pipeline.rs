@@ -318,6 +318,7 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         Some(store) => root_packages(ws, root, &ws_nm, &ws_root, store, capsules),
         None => Resolution { at_root: ws_root.clone(), own_of: HashMap::new() },
     };
+    crate::progress::log(&format!("capsules root: its packages resolved at {} ms", started.elapsed().as_millis()));
     for (p, target) in at_root.iter().filter(|(p, _)| !own.contains_key(p.as_str())) {
         match store.as_ref().and_then(|s| s.locate(target)) {
             Some(copy) => crate::platform::link_dir(&copy, &nm.join(p))?,
@@ -339,6 +340,7 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         // workspace's copy holds bitx's workspace compile, without declarations: a dependent's type-check through an
         // `exports` `types` condition at dist/*.d.ts would miss its type-only exports
         let published = published_outside(ws, &bitmap, &outside, &own);
+        crate::progress::log(&format!("capsules root: {} of the {} workspace components outside the build as their published packages, at {} ms", published.len(), outside.len(), started.elapsed().as_millis()));
         // the others beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat
         // what's in node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no
         // declarations), Jest doesn't transform it - and a workspace component is resolved as source
@@ -1695,6 +1697,11 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
             }
             continue;
         }
+        // a step of the host's setup and its time: bitx's log only (what a build spends before its first task)
+        if let Some(step) = line.strip_prefix("BITX_TIME ") {
+            crate::progress::log(&format!("build host: {step}"));
+            continue;
+        }
         // a line Bit's logger persisted (legacy's "✔ (3/11) [Tester: JestTest] Completed successfully in 7s")
         let (mut line, persisted) = match line.strip_prefix("BITX_LOG ") {
             Some(l) => (l.to_string(), true),
@@ -2026,6 +2033,9 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "taskCache": crate::task_cache::enabled_for(ws),
         // compile output reused too (opt-in)
         "compileCache": crate::task_cache::compile_enabled(ws),
+        // the compile of the dependencies outside the build (unmodified workspace components compiled for their
+        // declarations) reused (on with the cache; BITX_DEPENDENCY_COMPILE_CACHE=0 turns it off)
+        "dependencyCompileCache": !compile_only.is_empty() && crate::task_cache::dependency_compile_enabled(ws),
         // test results reused too (opt-in)
         "testCache": crate::task_cache::test_enabled(ws),
     });
