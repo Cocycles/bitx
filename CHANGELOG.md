@@ -6,6 +6,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- A build reuses the compile of the dependencies outside it - unmodified workspace components (a workspace's own env
+  components among them) it compiled again on every build for their declarations when no published package with them
+  can be installed - for those whose inputs didn't change; when their project references cross envs, as one unit
+  (all of them unchanged, or all compiled). On by default with the build task cache;
+  `BITX_DEPENDENCY_COMPILE_CACHE=0` or `"dependencyCompileCache": false` under `teambit.workspace/workspace` turns it
+  off. A compile's key now has the workspace components its env's code loads (a workspace env it extends, a
+  transformer it imports): such an env's compile was never reused before.
+- bitx.log times each step a build spends before its first task (`build host: …`, `capsules root: …`).
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists

@@ -545,9 +545,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
 /// leaves the tester's and linter's out); a build pipeline that failed stops the snap/tag pipeline, so nothing built.
 fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions) -> Result<BuildReport> {
     let mut report = BuildReport::default();
+    let started = std::time::Instant::now();
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
+    crate::progress::log(&format!("capsules root prepared in {} ms", started.elapsed().as_millis()));
+    let started = std::time::Instant::now();
     let capsules = version_capsules(ws, repo, versions, &root)?;
+    crate::progress::log(&format!("{} capsules written from the versions' files in {} ms", capsules.len(), started.elapsed().as_millis()));
     let compile_only = crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
     let run = crate::build_pipeline::run(ws, &capsules, &compile_only, &root, opts)?;
