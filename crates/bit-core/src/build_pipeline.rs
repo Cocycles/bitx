@@ -2174,9 +2174,10 @@ mod tests {
         assert_eq!(tasks[0].failed().count(), 2);
     }
 
-    /// The source of a top-level `function <name>` of the build host (up to its closing brace at column 0).
+    /// The source of a top-level `function <name>` (or `async function <name>`) of the build host (up to its closing
+    /// brace at column 0).
     fn host_function(name: &str) -> String {
-        let start = HOST.find(&format!("\nfunction {name}(")).unwrap() + 1;
+        let start = HOST.find(&format!("\nfunction {name}(")).or_else(|| HOST.find(&format!("\nasync function {name}("))).unwrap() + 1;
         let end = start + HOST[start..].find("\n}\n").unwrap() + 3;
         HOST[start..end].to_string()
     }
@@ -2315,6 +2316,62 @@ console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four), errs(
             ]
         ]);
         assert_eq!(v, expected);
+    }
+
+    /// On Windows a Jest config's `moduleNameMapper` key `\.(jpg|png)$` (the defender jest-tester's base config has
+    /// one) is "absolute" to `path.isAbsolute` - a path on the current drive. It's a regex, not a pattern bitx can't
+    /// follow: the tests' key has the config's paths and the run is cached (it was uncacheable for every Windows Jest
+    /// env). A driveless path still counts as one, and so does a pattern whose first segment exists at the drive's
+    /// root, or that's under a dir, or on a share.
+    #[test]
+    fn a_windows_jest_configs_regex_keys_arent_paths_and_its_paths_still_count() {
+        let Some(node) = crate::env_host::node_binary() else { return };
+        let names = ["installCopy", "inside", "namedPathDigest", "driveRootRegex", "toolConfigInputs"];
+        let mut script = String::from("const path = require('path').win32;\nconst fs = require('fs');\nlet capsulesRootReal;\nlet lockedInstall = false;\nconst LOCKFILES = [];\nconst localPackageDirs = new Map();\nconst MAX_NAMED_DIR_FILES = 2000;\n");
+        for n in names {
+            script.push_str(&host_function(n));
+            script.push('\n');
+        }
+        script.push_str(
+            r#"
+const special = /[*?{}[\]$()|^+]/;
+const atRoot = (p) => /^([a-z]:)?\\\$Recycle\.Bin$/i.test(p);
+const options = {
+  transformIgnorePatterns: ['[/\\\\]node_modules[/\\\\].+\\.(js|ts|cjs)$', '^.+\\.module\\.(css|sass|scss)$'],
+  moduleNameMapper: { '\\.(jpg|jpeg|png|gif)$': 'C:\\env\\file-mock.js', '^.+\\.(css|sass|scss|less)$': 'C:\\env\\identity-obj-proxy.js' },
+  setupFiles: ['\\setup\\polyfill.js'],
+};
+(async () => {
+  const jest = await toolConfigInputs({ options }, undefined);
+  const glob = await toolConfigInputs({ options: { roots: ['\\src\\**\\*.js'] } }, undefined);
+  console.log(JSON.stringify({
+    jest,
+    glob: Object.keys(glob),
+    regex: driveRootRegex('\\.(jpg|png)$', special, path, atRoot),
+    slash: driveRootRegex('/.(jpg|png)$', special, path, atRoot),
+    existing: driveRootRegex('\\$Recycle.Bin\\(x)', special, path, atRoot),
+    under: driveRootRegex('\\src\\(x)', special, path, atRoot),
+    unc: driveRootRegex('\\\\server\\share\\(x)', special, path, atRoot),
+    drive: driveRootRegex('C:\\(x)', special, path, atRoot),
+    plain: driveRootRegex('\\setup.js', special, path, atRoot),
+    posix: driveRootRegex('\\.(jpg|png)$', special, require('path').posix, atRoot),
+  }));
+})();
+"#,
+        );
+        let dir = std::env::temp_dir().join(format!("bitx-jest-regex-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("check.cjs");
+        std::fs::write(&file, script).unwrap();
+        let out = std::process::Command::new(node).arg(&file).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        // the regexes left out; the files it maps to and the driveless setup file keyed (missing here)
+        assert_eq!(v["jest"], json!({ "files": { "C:\\env\\file-mock.js": "missing", "C:\\env\\identity-obj-proxy.js": "missing", "\\setup\\polyfill.js": "missing" } }), "{v}");
+        assert_eq!(v["glob"], json!(["uncacheable"]), "a driveless glob under a dir is still one bitx can't follow");
+        let flags: Vec<&Value> = ["regex", "slash", "existing", "under", "unc", "drive", "plain", "posix"].iter().map(|k| &v[*k]).collect();
+        assert_eq!(flags, [true, true, false, false, false, false, false, false].map(Value::Bool).iter().collect::<Vec<_>>(), "{v}");
     }
 
     /// A TypeScript 5 compiler (`findCapsulePathForFile`: the capsule path a file starts with) finds the capsule of a
