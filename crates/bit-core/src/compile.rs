@@ -561,9 +561,6 @@ fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
             None => return true,
         },
     };
-    if legacy_load_failure(&dir).is_some() {
-        return true;
-    }
     dir_has_get_compiler(&dir, 0)
 }
 
@@ -1081,14 +1078,10 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
         None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!(not_installed(env, version)))?,
     };
-    // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
-    // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
-    // compiler
-    if let Some(why) = legacy_load_failure(&dir) {
-        let mut p = env_profile(ws, nm, "teambit.harmony/node", "", ws_envs)?;
-        p.label = format!("{} - {env} doesn't load in Bit ({why}): its components fall back to teambit.harmony/node", p.label);
-        return Ok(p);
-    }
+    // (an old aspect env asking its Babel compiler for a build task, `babelCompiler.createTask()`, which Bit 2.2.164's
+    // compilers no longer have, is compiled with its own Babel too: bitx's runtime scripts give the compiler that
+    // method back - shimBabelCreateTask, deps_cache_guard.js - so the env loads and builds as its own, not as
+    // teambit.harmony/node's TypeScript)
     // an env file bitx can't read is still the env's: kept as unreadable, so its own compiler is asked through the
     // env host (a package with no env file at all stays unsupported, skipped as before)
     let has_env_file = env_main_file(&dir).is_some();
@@ -1100,39 +1093,6 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     });
     p.env_dir = Some(dir);
     Ok(p)
-}
-
-/// Why Bit 2.2.164 can't load an env, when it can't: an aspect-style env (a `*.main.runtime.js` provider, no
-/// `*.bit-env.js`) that asks a compiler instance for its build task (`babel.createCompiler(…).createTask()`) - a
-/// method Bit's compilers no longer have, so the provider throws and the env never loads (silently, or as
-/// NonLoadedEnv: "babelCompiler.createTask is not a function").
-fn legacy_load_failure(dir: &Path) -> Option<String> {
-    if env_main_file(dir).is_some() {
-        return None;
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("dist")).ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".main.runtime.js")).collect();
-    files.sort();
-    for f in files {
-        let Ok(src) = fs::read_to_string(&f) else { continue };
-        // `const babelCompiler = babel.createCompiler({…})` … `babelCompiler.createTask()`
-        let mut rest = src.as_str();
-        while let Some(i) = rest.find(".createTask()") {
-            let before = &rest[..i];
-            let start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0);
-            let var = &before[start..];
-            rest = &rest[i + ".createTask()".len()..];
-            if var.is_empty() {
-                continue;
-            }
-            let assigned = [format!("{var} = "), format!("{var}="), format!("{var} =")].iter().any(|a| {
-                src.match_indices(a.as_str()).any(|(k, _)| src[k..].lines().next().is_some_and(|l| l.contains("createCompiler(")))
-            });
-            if assigned {
-                return Some(format!("{var}.createTask is not a function"));
-            }
-        }
-    }
-    None
 }
 
 /// What the build's declaration step needs of each component its env compiles with TypeScript: (id, rootDir, package
@@ -1901,20 +1861,20 @@ mod tests {
     }
 
     /// An aspect-style env whose provider asks its Babel compiler for a build task (`babelCompiler.createTask()`, a
-    /// method Bit's compilers no longer have) doesn't load in Bit: its components are on teambit.harmony/node. One
-    /// that doesn't, or a modern env, loads.
+    /// method Bit 2.2.164's compilers no longer have, which bitx's runtime scripts give back) compiles with its own
+    /// Babel config, as one that doesn't ask - not with teambit.harmony/node's TypeScript.
     #[test]
-    fn envs_bit_cannot_load() {
-        let provider = |extra: &str| format!("static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}");
+    fn an_old_env_asking_for_its_babel_task_compiles_with_its_own_babel() {
+        let provider = |extra: &str| format!("const babelConfig = require('./babel.config.json');\nclass MyEnv {{\n  static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}\n}}\n");
         let dir = std::env::temp_dir().join(format!("bitx-old-env-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("dist")).unwrap();
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
-        assert_eq!(super::legacy_load_failure(&dir).as_deref(), Some("babelCompiler.createTask is not a function"));
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider("")).unwrap();
-        assert_eq!(super::legacy_load_failure(&dir), None);
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
-        std::fs::write(dir.join("dist/my.bit-env.js"), "export class MyEnv {}\n").unwrap();
-        assert_eq!(super::legacy_load_failure(&dir), None);
+        std::fs::write(dir.join("dist/babel.config.json"), r#"{ "presets": ["@babel/preset-react"] }"#).unwrap();
+        for extra in [", react.overrideCompilerTasks([babelCompiler.createTask()])", ""] {
+            std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(extra)).unwrap();
+            let profile = super::env_dir_profile(&dir, 0).unwrap();
+            let super::CompilerKind::Babel { config } = profile.kind else { panic!("{extra}: {:?}", profile.kind) };
+            assert_eq!(config, dir.join("dist/babel.config.json"), "{extra}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

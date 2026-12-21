@@ -16,7 +16,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
-const SCRIPT: &str = include_str!("env_host.js");
+// (deps_cache_guard.js appended: the Babel name resolution an old env's compiler needs, shared with the build host)
+const SCRIPT: &str = concat!(include_str!("env_host.js"), include_str!("deps_cache_guard.js"));
 
 struct Proc {
     child: Child,

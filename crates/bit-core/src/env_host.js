@@ -106,6 +106,9 @@ function babelCompiler(envDir, babelConfig, babelOptionsFrom, fallbackDir) {
   // an env passing Babel's options object rather than a config file (the aspect env's `babelTransformOptions`)
   const options = babelOptionsFrom ? { babelTransformOptions: require(babelOptionsFrom).babelConfig } : { babelConfig };
   const babel = instantiate(BabelCompiler, { ...options, shouldCopyNonSupportedFiles: false });
+  // (the names its options give that Babel can't find from the dir it runs in: from the env's package, as the build
+  // host resolves them - deps_cache_guard.js, appended)
+  if (babel && babel.transformOptions && typeof babel.transformOptions === 'object') babel.transformOptions = withEnvBabelNames(babel.transformOptions, envDir);
   cache.set(key, babel);
   return babel;
 }
