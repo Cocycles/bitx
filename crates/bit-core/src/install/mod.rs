@@ -166,6 +166,12 @@ pub struct InstallReport {
     /// tarball pins (bit.lock's, or a dependency graph's) replaced with the registry's tarball - their host couldn't
     /// be reached or no longer has it, or no integrity was recorded with them: `name@version: <pin> (<why>)`
     pub pins_dropped: Vec<String>,
+    /// entries another machine's stored dependency graph recorded (nothing of the workspace's own lock) whose recorded
+    /// tarball couldn't be fetched, and that the registry serves other bytes for: resolved again from the registry, as
+    /// a fresh install resolves them - `name@version (<why>)`
+    pub reresolved: Vec<String>,
+    /// (a pass that stopped on such entries only: `name@version` → why, for the pass that resolves them again)
+    reresolve: BTreeMap<String, String>,
     /// the version bitx chose for each peer, for the whole workspace (pnpm mode passes them on as overrides)
     pub peers_chosen: BTreeMap<String, String>,
     /// roots are off, and two apps would get different versions of a peer through components they share: the hint
@@ -236,20 +242,26 @@ fn is_local_node(id: &str) -> bool {
 /// component is linked whatever its graph says, and one that left the workspace (a lane without it, its directory gone)
 /// is resolved from the version its dependent records - the entry itself is unusable either way. Its packages entry,
 /// its edge and the edges to it go; how many references went.
-fn drop_local_entries(g: &mut Value) -> usize {
+pub(crate) fn drop_local_entries(g: &mut Value) -> usize {
+    drop_graph_entries(g, &is_local_node, true)
+}
+
+/// A stored graph without the nodes `gone` says (a node id: `name@version(peers)`): their packages entries and their
+/// edges, and with `references` the edges' neighbours naming them too; how many references went.
+pub(crate) fn drop_graph_entries(g: &mut Value, gone: &dyn Fn(&str) -> bool, references: bool) -> usize {
     let mut dropped = 0;
     if let Some(packages) = g["packages"].as_object_mut() {
         let before = packages.len();
-        packages.retain(|k, _| !is_local_node(k));
+        packages.retain(|k, _| !gone(k));
         dropped += before - packages.len();
     }
     if let Some(edges) = g["edges"].as_array_mut() {
         let before = edges.len();
-        edges.retain(|e| !e["id"].as_str().is_some_and(is_local_node) && !e["attr"]["pkgId"].as_str().is_some_and(is_local_node));
+        edges.retain(|e| !e["id"].as_str().is_some_and(gone) && !e["attr"]["pkgId"].as_str().is_some_and(gone));
         dropped += before - edges.len();
-        for nbs in edges.iter_mut().filter_map(|e| e["neighbours"].as_array_mut()) {
+        for nbs in edges.iter_mut().filter_map(|e| e["neighbours"].as_array_mut()).filter(|_| references) {
             let before = nbs.len();
-            nbs.retain(|n| !n["id"].as_str().is_some_and(is_local_node));
+            nbs.retain(|n| !n["id"].as_str().is_some_and(gone));
             dropped += before - nbs.len();
         }
     }
@@ -368,7 +380,21 @@ impl Settled {
 fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
     // (each package's tarball fetched once by the whole install - its passes and their steps - see `FetchedTarballs`)
     let _fetches = registry::install_fetches();
-    let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
+    let first_force = if force { Force::Repair } else { Force::No };
+    let mut first = install_once(ws, remote, first_force, legacy_roots, frozen, accept_registry_integrity, false, &BTreeMap::new())?;
+    // entries only another machine's stored graph recorded, whose recorded tarball couldn't be fetched (its host
+    // unreachable, or gone) and that the registry serves other bytes for - a private registry mirror's copy recorded
+    // where the component was snapped: planned again with each resolved from the registry, as a fresh install resolves
+    // it, the rest of the stored graphs as they are. That pass changed nothing (it stopped at the fetch, as any failed
+    // fetch does); the workspace's own lock is never relaxed so (its entries never get here). Every later pass of this
+    // install resolves them again too
+    let mut reresolve = BTreeMap::new();
+    if first.fetch_failed && !first.reresolve.is_empty() && !frozen {
+        reresolve = std::mem::take(&mut first.reresolve);
+        crate::progress::log(&format!("install: resolving again from the registry: {}", reresolve.keys().cloned().collect::<Vec<_>>().join(", ")));
+        first = install_once(ws, remote, first_force, legacy_roots, frozen, accept_registry_integrity, false, &reresolve)?;
+        first.reresolved = reresolve.iter().map(|(k, why)| format!("{k} ({why})")).collect();
+    }
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
     // (not after a pass that couldn't fetch: the envs it didn't get are still missing, and planning everything again
@@ -381,7 +407,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     if (first.envs_unplanned || first.aspects_unplanned) && first.seeded_from.is_none() && !frozen && !failed {
         // (planned for real: the fast path's fingerprint covers manifests and locks, not an env that just arrived;
         // the packages the first pass linked stay - relinking all of them again cost minutes on Windows)
-        let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false)?;
+        let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false, &reresolve)?;
         second.packages_downloaded += first.packages_downloaded;
         second.bytes_downloaded += first.bytes_downloaded;
         second.resolved += first.resolved;
@@ -391,7 +417,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
         second.up_to_date = false;
         // (the toolchains installed in the first pass; the second found them up to date)
         second.toolchains = first.toolchains;
-        for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped)] {
+        for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped), (&mut second.reresolved, first.reresolved)] {
             let later = std::mem::replace(all, mine);
             all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
         }
@@ -406,11 +432,11 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     // (planned for real: the first pass's fingerprint can match already, and the fast path then skips what only this
     // plan does - a component's own version where the root's doesn't fit it: a package pinning next@15 beside the
     // root's 16)
-    let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false)?;
+    let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false, &reresolve)?;
     second.seeded_from = first.seeded_from;
     second.adopted_pnpm_edits = first.adopted_pnpm_edits;
     second.pnpm_lock_written |= first.pnpm_lock_written;
-    for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped)] {
+    for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped), (&mut second.reresolved, first.reresolved)] {
         let later = std::mem::replace(all, mine);
         all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
     }
@@ -434,7 +460,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
 /// bitx's install decisions without installing: planned like `install`, stopped once the versions and peers are
 /// chosen - before node_modules, the store or bit.lock is touched (pnpm mode installs with them).
 pub fn plan(ws: &Workspace, remote: &Remote) -> Result<InstallReport> {
-    install_once(ws, remote, Force::Replan, false, false, false, true)
+    install_once(ws, remote, Force::Replan, false, false, false, true, &BTreeMap::new())
 }
 
 /// What an install pass redoes though node_modules looks current.
@@ -455,18 +481,20 @@ impl Force {
     }
 }
 
+/// `reresolve`: stored graphs' entries resolved again from the registry, not installed as recorded (`name@version` →
+/// why: see `install_passes`)
 #[allow(clippy::too_many_arguments)]
-fn install_once(ws: &Workspace, remote: &Remote, force: Force, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool, plan_only: bool) -> Result<InstallReport> {
-    install_once_with(ws, remote, force, legacy_roots, frozen, accept_registry_integrity, plan_only, false)
+fn install_once(ws: &Workspace, remote: &Remote, force: Force, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool, plan_only: bool, reresolve: &BTreeMap<String, String>) -> Result<InstallReport> {
+    install_once_with(ws, remote, force, legacy_roots, frozen, accept_registry_integrity, plan_only, false, reresolve)
 }
 
 /// `install --lockfile-only`: resolved and bit.lock written, node_modules untouched.
 pub fn install_lockfile_only(ws: &Workspace, remote: &Remote) -> Result<InstallReport> {
-    install_once_with(ws, remote, Force::Replan, false, false, false, false, true)
+    install_once_with(ws, remote, Force::Replan, false, false, false, false, true, &BTreeMap::new())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool, plan_only: bool, lockfile_only: bool) -> Result<InstallReport> {
+fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool, plan_only: bool, lockfile_only: bool, reresolve: &BTreeMap<String, String>) -> Result<InstallReport> {
     // one install at a time per workspace (an editor and a terminal, two terminals)
     let mut lock = InstallLock::acquire(&ws.root.join("node_modules"))?;
     let legacy_roots = legacy_roots || roots::configured(ws.config()?.as_ref());
@@ -689,6 +717,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             if dropped > 0 {
                 crate::progress::log(&format!("install: {}'s dependency graph: {dropped} local (file:/link:) references left out", c.id));
             }
+            // (an entry resolved again from the registry: its package and its edge go - what it records is the bytes
+            // the registry doesn't serve - the references to it stay, so its dependents still get it: at that version,
+            // described by the registry, `describe_only` below)
+            if !reresolve.is_empty() {
+                drop_graph_entries(&mut g, &|id| reresolve.contains_key(peers::split_node_id(id).0), false);
+            }
             Some((c.id.clone(), g))
         })
         .collect();
@@ -861,9 +895,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // tarballs recorded where the registry's standard path isn't theirs (pnpm leaves standard ones out): downloaded
     // from there - the stored graphs' `resolution.tarball`, then bit.lock's `tarball`
+    // (not a graph's tarball for a version bit.lock records other bytes of: that pin is the graph's integrity's, and the
+    // workspace's own lock says which bytes it installs)
+    let locked_integrity: HashMap<&str, &str> = cache_pkgs.iter().filter_map(|(id, p)| Some((peers::split_node_id(id).0, p["integrity"].as_str()?))).collect();
     let recorded_tarballs = graphs
         .iter()
-        .flat_map(|(_, g)| g["packages"].as_object().into_iter().flatten().map(|(id, p)| (id, &p["resolution"]["tarball"])))
+        .flat_map(|(_, g)| g["packages"].as_object().into_iter().flatten())
+        .filter(|(id, p)| locked_integrity.get(peers::split_node_id(id).0).is_none_or(|i| p["resolution"]["integrity"].as_str().is_none_or(|g| g == *i)))
+        .map(|(id, p)| (id, &p["resolution"]["tarball"]))
         .chain(cache_pkgs.iter().map(|(id, p)| (id, &p["tarball"])));
     for (id, t) in recorded_tarballs {
         if let (Some((name, version)), Some(t)) = (parse_node_id(peers::split_node_id(id).0), t.as_str()) {
@@ -1403,6 +1442,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // version, for its dependencies only - not a root. Else it's installed bare and Node finds whatever is hoisted in
     // its place (execa 10 for a package declaring execa ^5, mdast-util-from-markdown 0.8 for one declaring ^2)
     let mut describe_only = undescribed_dependencies(&edges, &described, &integrity, &ws_packages);
+    // ...and the stored graphs' entries resolved again (`reresolve`: their packages and edges dropped as loaded) that
+    // only a root vote names - a component's direct dependency - and nothing describes yet
+    for (name, version) in reresolve.keys().filter_map(|k| parse_node_id(k)) {
+        let id = format!("{name}@{version}");
+        let planned = root_votes.values().flat_map(|v| v.keys()).any(|n| peers::split_node_id(n).0 == id);
+        if planned && !described.contains(id.as_str()) && !integrity.contains_key(&id) && !describe_only.contains(&(name.clone(), version.clone())) {
+            describe_only.push((name, version));
+        }
+    }
     describe_only.retain(|d| !wanted.contains(d));
     wanted.extend(describe_only.iter().cloned());
     wanted.retain(|w| !(own_extras.contains(w) && aspect_rule.is_aspect(&w.0)));
@@ -3067,6 +3115,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         })
         .map(|(k, _)| k.clone())
         .collect();
+    regs.mark_seeded(graph_only.iter().map(|(n, v)| format!("{n}@{v}")));
     for ((n, v), i) in versions.iter_mut() {
         if let Some(t) = trusted.get(&format!("{n}@{v}")) {
             *i = t.clone();
@@ -3184,6 +3233,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (a workspace's install only: bitx's own installs in ~/.bitx - Bit's runtime, the default preview - must be
         // complete, and fail as they were)
         let not_there = not_there.into_inner().unwrap();
+        // every failure a stored graph's entry to resolve again (see `install_passes`): nothing changes in this pass,
+        // the next one resolves them from the registry. (Not in that pass itself: what it resolved is the registry's)
+        let to_reresolve = regs.reresolve();
+        if fetch_failed && reresolve.is_empty() && meta_failures.is_empty() && download_failed.iter().all(|f| to_reresolve.contains_key(failure_id(f))) {
+            let failed: HashSet<&str> = download_failed.iter().map(|f| failure_id(f)).collect();
+            report.reresolve = to_reresolve.into_iter().filter(|(k, _)| failed.contains(k.as_str())).collect();
+            report.failures.extend(download_failed);
+            report.fetch_failed = true;
+            return Ok(report);
+        }
         if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| not_there.contains(f)) {
             let gone: HashSet<(String, String)> = meta_failures.iter().chain(download_failed.iter()).filter_map(|f| parse_node_id(failure_id(f))).collect();
             prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
