@@ -699,7 +699,7 @@ fn package_version(dir: &Path) -> Option<String> {
 
 /// Where the build root keeps a package it fetched itself (a version the workspace's install has nowhere):
 /// `<root>/.bitx-packages/<name>@<version>`, beside the capsules, fresh every build.
-const PACKAGES_DIR: &str = ".bitx-packages";
+pub(crate) const PACKAGES_DIR: &str = ".bitx-packages";
 
 /// What [`root_packages`] decides: the capsules root's top (package → its real path: the workspace install's, or a
 /// copy the build root fetched) and each workspace component's own packages by its package name.
@@ -822,6 +822,8 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         own: Vec<(String, PathBuf)>,
         deps: Vec<(String, String)>,
         in_build: bool,
+        // the workspace components it depends on
+        uses: Vec<ComponentId>,
     }
     let comps: Vec<Comp> = report
         .components
@@ -829,7 +831,8 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
         .map(|st| {
             let package = links.get(&st.id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&st.id));
             let own = own_links(ws, &package, root_dir_of(&st.id).as_deref());
-            Comp { package, own, deps: component_deps(st, &in_workspace), in_build: build.contains(&st.id) }
+            let uses = st.issues.ordered.components.iter().filter(|c| c.id != st.id && in_workspace(&c.id)).map(|c| c.id.clone()).collect();
+            Comp { package, own, deps: component_deps(st, &in_workspace), in_build: build.contains(&st.id), uses }
         })
         .collect();
     // package → the ranges the build's components declare, in component order (legacy's indexByDepId)
@@ -915,19 +918,58 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
     }
     // (decided together: a swap stays only while every root `@types` package agrees with it - none bound to another
     // copy of it, and its copy bound to no other copy of one at the root (`@types/react-dom` peering on `@types/react`:
-    // two copies would load as implicit type libraries of every capsule). Dropping one can unsettle another: again
-    // until none is dropped)
+    // two copies would load as implicit type libraries of every capsule). A package the build's components resolve at
+    // the root whose declarations reach another copy of it (a UI library peering on `@types/react`, bound to the
+    // workspace's copy: beside the root's new one, two React type libraries in one compile - TS2786, "'X' cannot be
+    // used as a JSX component") is bound to the root's ([`TypeBindings::rebind`]), as legacy's install binds its peers
+    // to the capsules root's; a dependency only its code reaches doesn't count. A swap that can't be kept is dropped,
+    // with a warning. Dropping one can unsettle another: again until none is dropped)
+    let mut types = TypeBindings::new(store, &in_store, &fetched_dir);
+    let mut seeds: Vec<&String> = ranges.iter().map(|(n, _)| n).filter(|n| out.contains_key(n.as_str())).collect();
+    seeds.sort();
+    let kept = |p: &str, range: &str, by: &str, version_of: &mut dyn FnMut(&Path) -> Option<String>| {
+        let v = ws_root.get(p).and_then(|r| version_of(r)).unwrap_or_else(|| "?".into());
+        let line = format!("the build's components' versions of {p} dedupe to {range}, but the build root keeps the workspace's {v}: {by} is bound to it");
+        crate::progress::log(&format!("build root: {line}"));
+        eprintln!(" ⚠ {line}");
+    };
     loop {
         let mut root = out.clone();
         root.extend(swaps.iter().map(|(p, _, c)| (p.clone(), c.clone())));
-        let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c, &|r| store.locate(r)).is_some()) else {
-            out = root;
-            break;
-        };
-        let (p, range, c) = swaps.remove(i);
-        let q = disagrees(&root, &p, &c, &|r| store.locate(r)).unwrap_or_default();
-        crate::progress::log(&format!("build root: {p} stays the workspace root's ({q} is bound to another copy), though the build's components' versions dedupe to {range}"));
+        if let Some(i) = swaps.iter().position(|(p, _, c)| disagrees(&root, p, c, &|r| store.locate(r)).is_some()) {
+            let (p, range, c) = swaps.remove(i);
+            let q = disagrees(&root, &p, &c, &|r| store.locate(r)).unwrap_or_default();
+            kept(&p, &range, &q, &mut version_of);
+            continue;
+        }
+        let swapped: HashMap<&str, PathBuf> = swaps.iter().map(|(p, _, c)| (p.as_str(), c.canonical().unwrap_or_else(|_| c.clone()))).collect();
+        let mut rebinds: Vec<(String, PathBuf)> = Vec::new();
+        let mut dropped = None;
+        for seed in seeds.iter().filter(|s| !swapped.is_empty() && !swapped.contains_key(s.as_str())) {
+            let at = &root[seed.as_str()];
+            let Some(wrong) = types.disagreeing(seed, at, &swapped) else { continue };
+            match types.rebind(seed, at, &swapped) {
+                Some(o) => rebinds.push(((*seed).clone(), o)),
+                None => {
+                    dropped = Some((wrong, (*seed).clone()));
+                    break;
+                }
+            }
+        }
+        if let Some((p, by)) = dropped {
+            let i = swaps.iter().position(|(q, _, _)| *q == p).expect("a swapped package");
+            let (p, range, _) = swaps.remove(i);
+            kept(&p, &range, &by, &mut version_of);
+            continue;
+        }
+        for (name, copy) in rebinds {
+            crate::progress::log(&format!("build root: {name} ({}), bound to the build root's types", copy.display()));
+            root.insert(name, copy);
+        }
+        out = root;
+        break;
     }
+    types.at_root = out.iter().filter(|(n, _)| n.starts_with("@types/")).map(|(n, r)| (n.clone(), r.canonical().unwrap_or_else(|_| r.clone()))).collect();
     for (p, range, c) in &swaps {
         crate::progress::log(&format!("build root: {p} at {range} ({}), as the build's components' versions dedupe, not the workspace root's", c.display()));
     }
@@ -961,6 +1003,126 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
             }
         }
         own_of.insert(c.package.clone(), mine);
+    }
+    // (one copy of each type library per compile, as legacy's install of a capsule binds its packages' peers to the
+    // copy the capsule resolves - two copies of one fail on types that are the same by name only: TS2786, "Element is
+    // not assignable to ReactNode" in a dependency's sources)
+    let index: HashMap<&ComponentId, usize> = report.components.iter().enumerate().map(|(i, st)| (&st.id, i)).collect();
+    let canon = |p: &PathBuf| p.canonical().unwrap_or_else(|_| p.clone());
+    let version = |r: Option<&PathBuf>| r.and_then(|r| package_version(r)).unwrap_or_else(|| "?".into());
+    let warn = |line: String| {
+        crate::progress::log(&format!("build root: {line}"));
+        eprintln!(" ⚠ {line}");
+    };
+    // the workspace components a component's compile reaches, itself first
+    let reached = |i: usize| -> Vec<usize> {
+        let mut seen = std::collections::HashSet::from([i]);
+        let mut out = vec![i];
+        let mut k = 0;
+        while k < out.len() {
+            for u in comps[out[k]].uses.iter().filter_map(|u| index.get(u)) {
+                if seen.insert(*u) {
+                    out.push(*u);
+                }
+            }
+            k += 1;
+        }
+        out
+    };
+    // A component's own copy of an `@types` package at the root (with none there, its own is the only one) against
+    // what its compile reaches: another workspace component built with another copy of it, or a package whose
+    // declarations reach another copy. A link the install left it that it no longer declares (legacy's capsule
+    // wouldn't have it) gives way to the root's, with a warning. A copy it declares stays - its own packages are bound
+    // to it below - and another component built with another copy is reported: legacy's capsules of the two hold
+    // the two copies as well.
+    let mut stale: Vec<(usize, String, String, Option<String>)> = Vec::new();
+    for (i, c) in comps.iter().enumerate().filter(|(_, c)| c.in_build) {
+        for (p, copy) in own_of[&c.package].iter().filter(|(n, _)| n.starts_with("@types/") && out.contains_key(n.as_str())) {
+            // (declared: at a version the root's copy isn't in - its own copy for that; a link the install left it is
+            // there for no version it declares now)
+            let spec = c.deps.iter().find(|(n, _)| n == p).map(|(_, s)| s.clone());
+            let declared = spec.as_deref().is_some_and(|s| !allows(s, out.get(p).and_then(|r| package_version(r)).as_deref()));
+            let want: HashMap<&str, PathBuf> = HashMap::from([(p.as_str(), canon(copy))]);
+            let mut by: Option<(String, Option<PathBuf>)> = None;
+            for j in reached(i) {
+                let d = &comps[j];
+                let d_own = &own_of[&d.package];
+                let resolves = |n: &str| d_own.iter().find(|(m, _)| m == n).map(|(_, r)| r).or_else(|| out.get(n));
+                if j != i && d.deps.iter().any(|(n, _)| n == p) && resolves(p) != Some(copy) {
+                    by = Some((d.package.clone(), resolves(p).cloned()));
+                    break;
+                }
+                if declared && j == i {
+                    continue;
+                }
+                let bound = d.deps.iter().map(|(n, _)| n).filter(|n| *n != p && !owns(n)).find(|n| resolves(n).is_some_and(|at| types.disagreeing(n, at, &want).is_some()));
+                if let Some(n) = bound {
+                    by = Some((if j == i { n.clone() } else { format!("{} (through {n})", d.package) }, out.get(p).cloned()));
+                    break;
+                }
+            }
+            let Some((by, theirs)) = by else { continue };
+            if declared {
+                warn(format!(
+                    "{} declares {p} {} and builds with its {}, but {by}, which its compile reaches, builds with {p}@{}: two copies of a type library in one compile don't type-check together",
+                    c.package,
+                    spec.as_deref().unwrap_or("?"),
+                    version(Some(copy)),
+                    version(theirs.as_ref())
+                ));
+            } else {
+                stale.push((i, p.clone(), by, spec));
+            }
+        }
+    }
+    for (i, p, by, spec) in stale {
+        let mine = own_of.get_mut(&comps[i].package).expect("each component's own");
+        let Some(at) = mine.iter().position(|(n, _)| *n == p) else { continue };
+        let (_, own) = mine.remove(at);
+        let why = match spec {
+            Some(s) => format!("it declares {s}, which the root's allows"),
+            None => "it doesn't declare it".to_string(),
+        };
+        warn(format!(
+            "{} builds with the build root's {p}@{}, not the {} the install left it ({why}): {by}, which its compile reaches, is bound to the root's",
+            comps[i].package,
+            version(out.get(&p)),
+            version(Some(&own))
+        ));
+    }
+    // Each component's packages bound to the copies it builds with - its own `@types` packages, else the root's - as
+    // legacy's install of its capsule binds them: a package whose declarations reach another copy (its own link the
+    // install bound to the workspace's copy, a package at the root bound to the root's beside its own copy) gets a
+    // copy of its own bound to them ([`TypeBindings::rebind`]).
+    let swapped_names: Vec<String> = swaps.iter().map(|(p, _, _)| p.clone()).collect();
+    for c in comps.iter().filter(|c| c.in_build) {
+        let mine = own_of[&c.package].clone();
+        let mut want: HashMap<&str, PathBuf> = swapped_names.iter().filter_map(|p| out.get(p).map(|r| (p.as_str(), canon(r)))).collect();
+        for (n, r) in mine.iter().filter(|(n, _)| n.starts_with("@types/")) {
+            want.insert(n.as_str(), canon(r));
+        }
+        if want.is_empty() {
+            continue;
+        }
+        let mut rebound: Vec<(String, PathBuf)> = Vec::new();
+        for (n, _) in c.deps.iter().filter(|(n, _)| !owns(n) && !want.contains_key(n.as_str())) {
+            let Some(at) = mine.iter().find(|(m, _)| m == n).map(|(_, r)| r).or_else(|| out.get(n)) else { continue };
+            let Some(wrong) = types.disagreeing(n, at, &want) else { continue };
+            match types.rebind(n, at, &want) {
+                Some(copy) => rebound.push((n.clone(), copy)),
+                None => warn(format!(
+                    "{}'s {n} is bound to another copy of {wrong} than the {} it builds with, and couldn't be bound to that one: two copies of a type library in one compile don't type-check together",
+                    c.package,
+                    version(want.get(wrong.as_str()))
+                )),
+            }
+        }
+        let mine = own_of.get_mut(&c.package).expect("each component's own");
+        for (n, copy) in rebound {
+            crate::progress::log(&format!("build root: {}'s {n} ({}), bound to the types it builds with", c.package, copy.display()));
+            mine.retain(|(m, _)| *m != n);
+            mine.push((n, copy));
+        }
     }
     Resolution { at_root: out, own_of }
 }
@@ -997,6 +1159,390 @@ fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn
         let binds_q = sibling(copy, q).is_some_and(|b| !same(&b, q_at));
         binds_p || binds_q
     }).cloned()
+}
+
+/// Which copies of the type libraries a package's declarations reach, and copies of packages bound to other ones - as
+/// TypeScript follows them: from a package's declaration files, through the packages they import (its dependencies
+/// as the store links them, beside it: `.pnpm/<id>/node_modules/*`; a package the build root made or fetched, in its
+/// own `node_modules`). A dependency only its code uses isn't followed: it isn't in any compile's program. A package
+/// outside the workspace's store (Bit's runtime) isn't followed either. Each dir and package is read once.
+struct TypeBindings<'a> {
+    store: &'a crate::build_store::StoreMap,
+    in_store: &'a HashMap<String, Vec<PathBuf>>,
+    fetched_dir: &'a Path,
+    // a dir of dependency links → its packages (their real paths: the workspace's install's)
+    dirs: HashMap<PathBuf, Vec<(String, PathBuf)>>,
+    // a package (its real path) → the packages its declarations import ([`type_refs`])
+    refs: HashMap<PathBuf, std::collections::HashSet<String>>,
+    // a package → a type library → the copies of it its declarations reach
+    bound: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
+    // a package → the copies it's bound to ([`want_key`]) → its copy bound to them (None: none can be)
+    made: HashMap<PathBuf, HashMap<String, Option<PathBuf>>>,
+    // the build root's type libraries (their real paths), once decided: what a declaration TypeScript resolves up the
+    // dirs finds ([`AT_ROOT`])
+    at_root: HashMap<String, PathBuf>,
+}
+
+/// A copy [`TypeBindings::bound`] finds as the build root's (TypeScript resolving it up the dirs).
+const AT_ROOT: &str = "\0the build root's";
+
+impl<'a> TypeBindings<'a> {
+    fn new(store: &'a crate::build_store::StoreMap, in_store: &'a HashMap<String, Vec<PathBuf>>, fetched_dir: &'a Path) -> Self {
+        TypeBindings { store, in_store, fetched_dir, dirs: HashMap::new(), refs: HashMap::new(), bound: HashMap::new(), made: HashMap::new(), at_root: HashMap::new() }
+    }
+
+    /// The first of `want` (name → a copy, its real path), by name, that the declarations reached from `name` (at its
+    /// real path `at`, itself included) reach another copy of.
+    fn disagreeing(&mut self, name: &str, at: &Path, want: &HashMap<&str, PathBuf>) -> Option<String> {
+        let mut names: Vec<&&str> = want.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .find(|p| {
+                let copies = self.bound(name, at, p);
+                // (the build root's copy: the one decided, while it's being decided the one wanted)
+                copies.iter().any(|c| match c.as_os_str() == AT_ROOT {
+                    true => self.at_root.get(**p).is_some_and(|r| *r != want[**p]),
+                    false => *c != want[**p],
+                })
+            })
+            .map(|p| p.to_string())
+    }
+
+    /// The dir a package's dependencies are linked in: the store dir holding it, or a package the build root made or
+    /// fetched, its own `node_modules`.
+    fn deps_dir(&self, name: &str, real: &Path) -> Option<PathBuf> {
+        if real.starts_with(self.fetched_dir) || real.components().any(|c| c.as_os_str() == PACKAGES_DIR) {
+            return Some(real.join("node_modules"));
+        }
+        self.store.locate(real)?;
+        let dir = name.split('/').try_fold(real, |d, _| d.parent())?;
+        (dir.file_name()? == "node_modules").then(|| dir.to_path_buf())
+    }
+
+    /// The packages linked in `dir` (computed once), by their workspace install's real paths: a link to the build
+    /// store's copy is the workspace's package.
+    fn entries(&mut self, dir: &Path) -> &[(String, PathBuf)] {
+        if !self.dirs.contains_key(dir) {
+            let store = self.store;
+            let list = crate::build_store::top_level_packages(dir).into_iter().map(|(n, r)| {
+                let r = store.unlocate(&r).unwrap_or(r);
+                (n, r)
+            });
+            self.dirs.insert(dir.to_path_buf(), list.collect());
+        }
+        &self.dirs[dir]
+    }
+
+    fn refs_of(&mut self, real: &Path) -> &std::collections::HashSet<String> {
+        if !self.refs.contains_key(real) {
+            self.refs.insert(real.to_path_buf(), type_refs(real));
+        }
+        &self.refs[real]
+    }
+
+    /// The copies of the type library `p` the declarations reached from `name` (at its real path `at`) import.
+    fn bound(&mut self, name: &str, at: &Path, p: &str) -> Vec<PathBuf> {
+        if let Some(found) = self.bound.get(at).and_then(|m| m.get(p)) {
+            return found.clone();
+        }
+        let mut seen = std::collections::HashSet::from([at.to_path_buf()]);
+        let mut found: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![(name.to_string(), at.to_path_buf())];
+        while let Some((from, real)) = stack.pop() {
+            let Some(dir) = self.deps_dir(&from, &real) else { continue };
+            if self.refs_of(&real).is_empty() {
+                continue;
+            }
+            self.entries(&dir);
+            let (refs, entries) = (&self.refs[&real], &self.dirs[&dir]);
+            for (n, r) in entries.iter().filter(|(n, _)| refs.contains(n.as_str())) {
+                if n == p {
+                    if !found.contains(r) {
+                        found.push(r.clone());
+                    }
+                } else if *n != from && seen.insert(r.clone()) {
+                    stack.push((n.clone(), r.clone()));
+                }
+            }
+            // (one its declarations import without its install linking it: what TypeScript finds up the dirs - the
+            // store's hoisted copy (`.pnpm/node_modules`), else the build root's)
+            if refs.contains(p) && !entries.iter().any(|(n, _)| n == p) {
+                let hoisted = dir.parent().and_then(Path::parent).filter(|s| s.file_name().is_some_and(|f| f == crate::build_store::STORE_DIR)).map(|s| s.join("node_modules").join(p)).and_then(|h| h.canonical().ok());
+                let copy = hoisted.map(|h| self.store.unlocate(&h).unwrap_or(h)).unwrap_or_else(|| PathBuf::from(AT_ROOT));
+                if !found.contains(&copy) {
+                    found.push(copy);
+                }
+            }
+        }
+        self.bound.entry(at.to_path_buf()).or_default().insert(p.to_string(), found.clone());
+        found
+    }
+
+    /// A copy of `name` (at its real path `at`) whose declarations reach the copies of `want` only: the workspace
+    /// store's copy of its version bound to them (the install's for a component that has them), else one the build
+    /// root makes in `<root>/.bitx-packages` - the package's files, and its dependencies linked as the store has them
+    /// but for those of `want`, and the ones whose declarations reach other copies, bound to them too - as legacy's
+    /// install binds a package's peers to the copies its capsule resolves. None when it can't be made.
+    fn rebind(&mut self, name: &str, at: &Path, want: &HashMap<&str, PathBuf>) -> Option<PathBuf> {
+        let version = package_version(at)?;
+        let mut others: Vec<PathBuf> = self.in_store.get(name).into_iter().flatten().filter(|o| o.as_path() != at && package_version(o).as_deref() == Some(version.as_str())).cloned().collect();
+        others.sort();
+        if let Some(o) = others.into_iter().find(|o| self.disagreeing(name, o, want).is_none()) {
+            return Some(o);
+        }
+        let key = want_key(want);
+        if let Some(made) = self.made.get(at).and_then(|m| m.get(&key)) {
+            return made.clone();
+        }
+        // (a cycle through it links the package as it is)
+        self.made.entry(at.to_path_buf()).or_default().insert(key.clone(), None);
+        let made = self.make(name, at, &version, want);
+        if let Err(e) = &made {
+            crate::progress::log(&format!("build root: {name}@{version} couldn't be bound to the build's types ({e:#})"));
+        }
+        let made = made.ok();
+        self.made.entry(at.to_path_buf()).or_default().insert(key, made.clone());
+        made
+    }
+
+    // (only the compiles see the copy: a package only code reaches it from - another package's runtime dependency on
+    // it - still loads the store's, so at run time the two can both load; legacy's install has one copy of each)
+    fn make(&mut self, name: &str, at: &Path, version: &str, want: &HashMap<&str, PathBuf>) -> Result<PathBuf> {
+        let dir = made_dir(self.fetched_dir, name, version, &made_tag(self.fetched_dir, at, want))?;
+        crate::build_store::copy_package(at, &dir)?;
+        let from = self.deps_dir(name, at).ok_or_else(|| anyhow!("its dependencies aren't where the store links them"))?;
+        let deps: Vec<(String, PathBuf)> = self.entries(&from).iter().filter(|(d, r)| !(d == name && r == at)).cloned().collect();
+        let store = self.store;
+        let link_to = |target: &Path, link: &Path| -> Result<()> {
+            match store.locate(target) {
+                Some(copy) => crate::platform::link_dir(&copy, link),
+                None => crate::platform::link_dir_absolute(target, link),
+            }
+        };
+        let mut linked: Vec<String> = Vec::new();
+        let mut targets: Vec<(String, PathBuf)> = Vec::new();
+        for (dep, real) in deps {
+            let target = match want.get(dep.as_str()) {
+                Some(copy) => copy.clone(),
+                None if self.refs_of(at).contains(dep.as_str()) && self.disagreeing(&dep, &real, want).is_some() => self.rebind(&dep, &real, want).unwrap_or(real),
+                None => real,
+            };
+            linked.push(dep.clone());
+            targets.push((dep, target));
+        }
+        // (a type library its declarations import without depending on it - found by TypeScript up the dirs, where
+        // another copy can be - linked beside it too)
+        let refs = self.refs_of(at).clone();
+        for (p, copy) in want.iter().filter(|(p, _)| refs.contains(**p) && !linked.iter().any(|l| l == *p)) {
+            targets.push((p.to_string(), copy.clone()));
+        }
+        for (dep, target) in targets {
+            link_to(&target, &dir.join("node_modules").join(&dep))?;
+        }
+        Ok(dir.canonical()?)
+    }
+}
+
+/// What tells the build root's copies of a package apart (`tag`, see [`made_dir`]): a digest of the copy it's made
+/// from (`at`) and the copies it's bound to (`want`), by their paths in the build root - the same in every build that
+/// binds it the same (a path a task's output can name, as a compile's build info does), another for another binding.
+fn made_tag(fetched_dir: &Path, at: &Path, want: &HashMap<&str, PathBuf>) -> String {
+    // (by their text in one form: `/` for `\`, without Windows' `\\?\`, and case-insensitive there - a store path and
+    // the root can come in either form)
+    let form = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").map(str::to_string).unwrap_or(s);
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let roots: Vec<String> = fetched_dir.parent().into_iter().flat_map(|r| [form(r), form(&r.canonical().unwrap_or_else(|_| r.to_path_buf()))]).map(|r| r.trim_end_matches('/').to_string()).collect();
+    let rel = |p: &Path| {
+        let s = form(p);
+        roots.iter().find_map(|r| s.strip_prefix(r.as_str()).and_then(|rest| rest.strip_prefix('/')).map(str::to_string)).unwrap_or(s)
+    };
+    let mut parts: Vec<String> = want.iter().map(|(n, p)| format!("{n}={}", rel(p))).collect();
+    parts.sort();
+    let text = format!("{}\n{}", rel(at), parts.join("\n"));
+    crate::hash::sha1_hex(text.as_bytes())[..12].to_string()
+}
+
+/// Where the build root makes its copy of `name` at `version` bound to the build's type libraries (`tag`: which
+/// binding, [`made_tag`]): `<fetched_dir>/<name>@<version>+types<tag>`, always inside `fetched_dir` - a version that
+/// isn't a semver one (a git or `file:` dependency's package.json can say anything, `1.0.0/../../x`) is left out of
+/// the name, and a name that isn't a package name, or a tag that isn't alphanumeric, is an error.
+fn made_dir(fetched_dir: &Path, name: &str, version: &str, tag: &str) -> Result<PathBuf> {
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(anyhow!("{tag:?} isn't a copy's tag"));
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['\\', ':', '\0']);
+    let shape = match parts.as_slice() {
+        [one] => !one.starts_with('@') && valid(one),
+        [scope, one] => scope.starts_with('@') && valid(scope) && valid(one),
+        _ => false,
+    };
+    if !shape {
+        return Err(anyhow!("{name:?} isn't a package name"));
+    }
+    let version = crate::semver::Semver::parse(version).map(|_| format!("@{version}")).unwrap_or_default();
+    let dir = fetched_dir.join(format!("{name}{version}+types{tag}"));
+    let inside = dir.strip_prefix(fetched_dir).is_ok_and(|rest| rest.components().all(|c| matches!(c, std::path::Component::Normal(_))));
+    if !inside {
+        return Err(anyhow!("{} isn't inside {}", dir.display(), fetched_dir.display()));
+    }
+    Ok(dir)
+}
+
+/// `want`'s copies as a key: each name and path, by name.
+fn want_key(want: &HashMap<&str, PathBuf>) -> String {
+    let mut parts: Vec<String> = want.iter().map(|(n, p)| format!("{n}={}", p.display())).collect();
+    parts.sort();
+    parts.join("\n")
+}
+
+/// The packages a package's declaration files (`.d.ts`, `.d.mts`, `.d.cts`; its TypeScript sources too when its
+/// `types`/`typings` names a source file - not its specs or compositions) import, reference (`/// <reference types>`)
+/// or augment (`declare module`), outside its own `node_modules` and comments: each by its name and its `@types`
+/// package's (`react` and `@types/react`; `@scope/name` and `@types/scope__name`), as TypeScript resolves either.
+fn type_refs(dir: &Path) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let pj = read_package_json(dir);
+    let entry = pj["types"].as_str().or_else(|| pj["typings"].as_str()).unwrap_or_default();
+    let sources = [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| entry.ends_with(x)) && !is_declaration_file(entry);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let file = e.file_name();
+            let file = file.to_string_lossy();
+            if kind.is_dir() {
+                if file != "node_modules" && !file.starts_with('.') {
+                    stack.push(e.path());
+                }
+                continue;
+            }
+            let typed = is_declaration_file(&file) || (sources && [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| file.ends_with(x)));
+            if !kind.is_file() || !typed || [".spec.", ".test.", ".composition.", ".stories."].iter().any(|x| file.contains(x)) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+            let text = without_comments(&text);
+            for spec in module_specifiers(&text) {
+                if spec.is_empty() || spec.starts_with('.') || spec.starts_with('/') || spec.contains(':') {
+                    continue;
+                }
+                let mut parts = spec.split('/');
+                let first = parts.next().unwrap_or_default();
+                let name = match (first.starts_with('@'), parts.next()) {
+                    (true, Some(second)) => format!("{first}/{second}"),
+                    (true, None) => continue,
+                    (false, _) => first.to_string(),
+                };
+                let other = match name.strip_prefix("@types/") {
+                    Some(rest) => match rest.split_once("__") {
+                        Some((scope, n)) => format!("@{scope}/{n}"),
+                        None => rest.to_string(),
+                    },
+                    None => format!("@types/{}", name.trim_start_matches('@').replacen('/', "__", 1)),
+                };
+                out.insert(name);
+                out.insert(other);
+            }
+        }
+    }
+    out
+}
+
+fn is_declaration_file(file: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| file.ends_with(x))
+}
+
+/// TypeScript source without its comments (JSDoc's examples aren't imports), but for triple-slash directives
+/// (`/// <reference types="…" />`); strings and template literals are kept as they are.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut line_start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                out.push(c);
+                while let Some(s) = chars.next() {
+                    out.push(s);
+                    if s == '\\' {
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    } else if s == c || (s == '\n' && c != '`') {
+                        break;
+                    }
+                }
+                line_start = false;
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                let mut comment = String::from("/");
+                while let Some(&s) = chars.peek() {
+                    if s == '\n' {
+                        break;
+                    }
+                    comment.push(s);
+                    chars.next();
+                }
+                if line_start && comment.starts_with("///") {
+                    out.push_str(&comment);
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for s in chars.by_ref() {
+                    if last == '*' && s == '/' {
+                        break;
+                    }
+                    if s == '\n' {
+                        out.push('\n');
+                    }
+                    last = s;
+                }
+            }
+            _ => {
+                out.push(c);
+                if c == '\n' {
+                    line_start = true;
+                } else if !c.is_whitespace() {
+                    line_start = false;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The quoted module names in TypeScript source after `from`, `import`, `require`, `module` and `types=` (on one
+/// line): what it imports, augments or references - a loose scan, an extra name only follows one more package.
+fn module_specifiers(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for key in ["from", "import", "require", "module", "types="] {
+        let mut rest = text;
+        while let Some(i) = rest.find(key) {
+            let after = &rest[i + key.len()..];
+            let t = after.trim_start_matches([' ', '\t', '(']);
+            if let Some(q) = t.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                if let Some(end) = t[1..].find(q) {
+                    let s = &t[1..1 + end];
+                    if !s.contains('\n') {
+                        out.push(s);
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
+    out
 }
 
 /// A package the build root fetched (`dir`) given its dependencies in its own `node_modules`: for each, the newest
@@ -2697,5 +3243,69 @@ console.log(JSON.stringify({ rows, clean, unchanged, printed: printed.length, sa
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);
         let _ = child.wait();
+    }
+
+    /// The build root's copy of a package stays inside `.bitx-packages` whatever its package.json says: a version
+    /// that isn't semver (a git or `file:` dependency's `1.0.0/../../../../x`) is left out of its dir's name, and a
+    /// name that isn't a package name is refused.
+    #[test]
+    fn a_made_copys_dir_stays_inside_the_build_roots_packages() {
+        let at = std::path::Path::new("/build/.bitx-packages");
+        assert_eq!(super::made_dir(at, "@ci/ui", "1.0.0", "a2").unwrap(), at.join("@ci/ui@1.0.0+typesa2"));
+        assert_eq!(super::made_dir(at, "ui", "1.0.0-rc.1", "0f").unwrap(), at.join("ui@1.0.0-rc.1+types0f"));
+        for version in ["1.0.0/../../../../x", "../../x", "/etc", "1.0.0\\..\\..\\x", ""] {
+            let dir = super::made_dir(at, "@ci/ui", version, "b3").unwrap();
+            assert_eq!(dir, at.join("@ci/ui+typesb3"), "{version}");
+        }
+        for name in ["..", "../x", "@ci/../../x", "@ci/ui/../../x", "/abs", "@ci", "a\\..\\b", "", "x/y"] {
+            assert!(super::made_dir(at, name, "1.0.0", "c0").is_err(), "{name}");
+        }
+        for tag in ["", "../x", "a/b"] {
+            assert!(super::made_dir(at, "@ci/ui", "1.0.0", tag).is_err(), "{tag}");
+        }
+    }
+
+    /// A made copy's tag is its binding's, by the paths in the build root: the same in another build root, another
+    /// for another binding.
+    #[test]
+    fn a_made_copys_tag_is_its_bindings_wherever_the_build_root_is() {
+        let tag = |root: &str, types: &str| {
+            let root = std::path::Path::new(root);
+            let want: HashMap<&str, PathBuf> = [("@types/ci-react", root.join(format!("node_modules/.pnpm/@types+ci-react@{types}/node_modules/@types/ci-react")))].into();
+            super::made_tag(&root.join(".bitx-packages"), &root.join("node_modules/.pnpm/@ci+ui@1.0.0/node_modules/@ci/ui"), &want)
+        };
+        assert_eq!(tag("/one/root", "18.0.0"), tag("/another/root", "18.0.0"));
+        assert_ne!(tag("/one/root", "18.0.0"), tag("/one/root", "19.0.0"));
+        // a path in Windows' other forms (`\\?\`, `\`) is the same path
+        let root = std::path::Path::new("/one/root");
+        let ui = "/one/root/node_modules/.pnpm/@ci+ui@1.0.0/node_modules/@ci/ui";
+        let types = "/one/root/node_modules/.pnpm/@types+ci-react@18.0.0/node_modules/@types/ci-react";
+        let verbatim = |p: &str| PathBuf::from(format!(r"\\?\{}", p.replace('/', "\\")));
+        let want: HashMap<&str, PathBuf> = [("@types/ci-react", verbatim(types))].into();
+        assert_eq!(super::made_tag(&root.join(".bitx-packages"), &verbatim(ui), &want), tag("/one/root", "18.0.0"));
+    }
+
+    /// Declarations' imports, references and augmentations - not what their comments mention.
+    #[test]
+    fn type_refs_reads_declarations_not_comments() {
+        let dir = std::env::temp_dir().join(format!("bitx-type-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{ "name": "x", "types": "dist/index.d.ts" }"#).unwrap();
+        std::fs::write(
+            dir.join("dist/index.d.ts"),
+            "/// <reference types=\"node\" />\n/** @example import { x } from 'in-jsdoc'; */\n// import 'in-line-comment';\nimport type { A } from '@scope/a/sub';\nexport * from \"b\";\ndeclare module 'c' {}\nexport type D = import('d').D;\nexport declare const s = \"from 'in-a-string-is-kept-loosely'\";\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("dist/index.spec.d.ts"), "import 'in-a-spec';\n").unwrap();
+        std::fs::write(dir.join("dist/source.ts"), "import 'in-a-source';\n").unwrap();
+        let refs = super::type_refs(&dir);
+        for name in ["@types/node", "node", "@scope/a", "@types/scope__a", "b", "@types/b", "c", "d"] {
+            assert!(refs.contains(name), "{name}: {refs:?}");
+        }
+        for name in ["in-jsdoc", "in-line-comment", "in-a-spec", "in-a-source"] {
+            assert!(!refs.contains(name), "{name}: {refs:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -141,7 +141,7 @@ fn module_ids_are_renumbered_by_first_appearance() {
     assert_ne!(renumber_module_ids(a), renumber_module_ids(&a.replace("m.x=10", "m.x=11")));
 }
 
-fn reused(out: &str, task: &str) -> Option<String> {
+pub(crate) fn reused(out: &str, task: &str) -> Option<String> {
     let at = out.find(&format!("bitx: {task} reused its cached results for "))?;
     Some(out[at..].lines().next().unwrap().to_string())
 }
@@ -213,7 +213,7 @@ fn changing_a_file_invalidates_the_envs_preview_bundles() {
 /// A stand-in env whose build lints (a LinterTask: the run's totals decide whether a component's output is an error
 /// or a warning), logging the components each lint run gets, and writing what the task gave each component. Its
 /// results name each file at its path in the capsule, as ESLint's do.
-const LINT_ENV: &str = r#"// @ts-nocheck
+pub(crate) const LINT_ENV: &str = r#"// @ts-nocheck
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -1097,9 +1097,10 @@ fn program_files(h: &Helper, comp: &str) -> Vec<String> {
 /// gives it. TypeScript's build mode compiles an env's projects with one resolution cache: a `/// <reference
 /// types>` in a package they share (here `@types/ci-dom`, every component's automatic type) is resolved once, from
 /// the first project's type roots. `breader` declares `@types/ci-matchers@1.0.0` (its capsule's), `atwo` and `ctwo`
-/// 2.0.0 (the capsules root's too): an uncached build gives breader both versions - its own, and 2.0.0 through
-/// `@types/ci-dom` as `atwo` resolved it - while breader compiled alone would get 1.0.0 only. After an edit of
-/// breader, the cached build's program, build info, output and diagnostics are an uncached build's.
+/// 2.0.0 (the capsules root's too). The build binds breader's `@types/ci-dom` to its 1.0.0 (a copy of its own: one
+/// copy of a type library per compile), so neither build gives it 2.0.0 - an uncached build would, through a shared
+/// `@types/ci-dom` as `atwo` resolved it, and breader compiled alone wouldn't. After an edit of breader, the cached
+/// build's program, build info, output and diagnostics are an uncached build's.
 #[test]
 fn a_component_compiled_alone_sees_the_automatic_types_an_uncached_build_does() {
     let h = compile_cache_on(Helper::new_with_scope(R));
@@ -1128,14 +1129,15 @@ fn a_component_compiled_alone_sees_the_automatic_types_an_uncached_build_does() 
     let cold = h.run_with(build, &all);
     assert!(cold.ok, "{}", cold.out);
 
-    // breader uses 2.0.0's global too: whether its program has it is what an uncached build says
-    h.write("breader/index.ts", "export const read: number = ciMatchersOne + ciMatchersTwo;\n");
+    // whether breader's program has 2.0.0 too is what an uncached build says
+    h.write("breader/index.ts", "export const read: number = ciMatchersOne + 1;\n");
     let cached = h.run_with(build, &all);
     let cached_files = if cached.ok { program_files(&h, "breader") } else { vec![] };
     let cached_output = if cached.ok { compile_output(&h, "breader") } else { BTreeMap::new() };
     let uncached = h.run_with(build, &[all[0], NO_CACHE[0]]);
     let uncached_files = if uncached.ok { program_files(&h, "breader") } else { vec![] };
-    assert!(uncached.ok && uncached_files.iter().any(|f| f.contains("ci-matchers@2.0.0")), "the uncached build is the case's premise:\n{}\n{uncached_files:#?}", uncached.out);
+    let has = |v: &str| uncached_files.iter().any(|f| f.contains(&format!("ci-matchers@{v}")));
+    assert!(uncached.ok && has("1.0.0") && !has("2.0.0"), "the uncached build is the case's premise:\n{}\n{uncached_files:#?}", uncached.out);
     assert_eq!(cached.ok, uncached.ok, "cached:\n{}\nuncached:\n{}", cached.out, uncached.out);
     assert_eq!(report(&cached.out), report(&uncached.out));
     assert_eq!(cached_files, uncached_files, "breader's program in the cached build isn't an uncached build's");

@@ -125,6 +125,18 @@ workspace paths, and background work holds its lock before the next command runs
 
 ### Fixed
 
+- `build` compiles each component against one copy of each type library. A build could load two copies of
+  `@types/react` in one TypeScript program (TS2786, "Element is not assignable to ReactNode" in dependencies'
+  sources): the build root took the components' declared `@types` version while the packages it holds (a UI library
+  peering on `@types/react`) stayed bound to the workspace's copy, a component's own package stayed bound to the
+  workspace's copy, or a component kept a nested copy the install had left it while the packages it uses resolved
+  the root's. Now a package whose declarations reach another copy is bound to the copy its component builds with -
+  the install's variant of it, else a copy the build makes - as legacy's install binds peers; a dependency only a
+  package's code uses doesn't count, and one its declarations import without depending on it gets the copy linked
+  beside it. A leftover nested copy gives way to the root's, and a swap the build can't keep,
+  or a declared copy another component's types conflict with, is a warning naming the versions. The build's task
+  cache keys a package the build root fetched or made by its name, version and the type libraries it's bound to, so
+  a build binding it differently doesn't reuse another binding's test, lint or compile results.
 - Windows: a command right after one that left work running in the background (a `bitx switch`, a lean
   `bitx lane import`) could run before that work held its lock, and race its writes to the local scope; a copy of the
   workspace taken then could fail on the lock file. The command that starts background work now returns only once

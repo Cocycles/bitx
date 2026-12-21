@@ -50,6 +50,21 @@ impl StoreMap {
         real.ancestors().find_map(|a| Some(self.dir.join(self.linked.get(a)?).join(real.strip_prefix(a).ok()?)))
     }
 
+    /// The workspace install's path of a build root's copy ([`StoreMap::locate`]'s inverse; given by its real path),
+    /// if it's one: the same package, as the workspace's packages are bound to it.
+    pub fn unlocate(&self, copy: &Path) -> Option<PathBuf> {
+        let rest = match copy.strip_prefix(&self.dir) {
+            Ok(rest) => rest.to_path_buf(),
+            Err(_) => copy.strip_prefix(fs::canonicalize(&self.dir).ok()?).ok()?.to_path_buf(),
+        };
+        let mut parts = rest.components();
+        let first = parts.next()?;
+        if let Some((real, _)) = self.linked.iter().find(|(_, name)| std::ffi::OsStr::new(name.as_str()) == first.as_os_str()) {
+            return Some(real.join(parts.as_path()));
+        }
+        Some(self.ws_store.join(rest))
+    }
+
     /// A workspace component's package dir (`<ws>/node_modules/<package>`, real: bitx's link of the component, its
     /// files linked to its sources, its `dist` and `node_modules` its own) copied to `at` in the build root, its
     /// dependency links pointed into the build's store - as legacy's capsule of a dependency resolves only what its
