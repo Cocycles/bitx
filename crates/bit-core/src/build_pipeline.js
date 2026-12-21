@@ -1768,6 +1768,25 @@ function configFileInputs(config, kind, ts, capsuleDir) {
 }
 
 /**
+ * Whether a config's string `s` is a regex that Windows' `path.isAbsolute` takes for a path on the current drive (one
+ * leading `\` or `/`, no drive letter, not UNC): a Jest `moduleNameMapper` key such as `\.(jpg|png)$` - Jest's own
+ * base config has one - which read as a pattern bitx can't follow left every Jest env's tests uncached on Windows. Only
+ * when its first segment has a pattern's characters (`special`) and names nothing at the drive's root: a path on the
+ * drive is still one (and every path a config's `require.resolve` gives has its drive). `p`: the path module,
+ * `exists`: whether a path exists (a Windows one in the unit test).
+ */
+function driveRootRegex(s, special, p = path, exists = fs.existsSync) {
+  if (p.sep !== '\\' || !/^[\\/](?![\\/])/.test(s)) return false;
+  const first = s.slice(1).split(/[\\/]/)[0];
+  if (!special.test(first)) return false;
+  try {
+    return !exists(p.resolve(s.slice(0, 1 + first.length)));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The content of the files and dirs a tester's or linter's config names (`tool`: its instance) outside what its key
  * has already (the installs, the capsules root, the env's dir `envDir`): its config file (`jestConfig`,
  * `configPath`, a `config`/`mochaConfig`/`vitestConfig` path - required, as the tool does, for its values) or object
@@ -1797,6 +1816,7 @@ async function toolConfigInputs(tool, envDir) {
       let s = value;
       if (s.startsWith('<rootDir>')) s = path.join(base, s.slice('<rootDir>'.length));
       else if (/^\.\.?([\\/]|$)/.test(s)) s = path.resolve(base, s);
+      else if (driveRootRegex(s, special)) return;
       else if (!path.isAbsolute(s)) {
         // (a module name: what it resolves to, when that's a file outside what's keyed)
         if (!/^(@[\w.-]+\/)?[\w.-]+(\/[\w.-]+)*$/.test(s) || s.length > 200) return;
