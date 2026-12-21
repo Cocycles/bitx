@@ -3094,7 +3094,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
         let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
         if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
-            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed));
+            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed), None);
             for (id, c) in &dependents {
                 let bump = bit_core::api::bump(c);
                 // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)
