@@ -1340,10 +1340,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
                 println!("   {}", st.dim(&l));
             }
         } else {
-            // (Bit's runtime's install, run by bitx: every one - its output is read for a summary, not shown)
-            let shown = if bit_core::install::is_bitx_tool_install(&ws.root) { usize::MAX } else { 10 };
+            // (Bit's runtime's install, run by bitx: every one, in full - its output is read for a summary, not shown)
+            let tool = bit_core::install::is_bitx_tool_install(&ws.root);
+            let shown = if tool { usize::MAX } else { 10 };
             for f in r.failures.iter().take(shown) {
-                println!("   {}", st.red(f));
+                // (the URLs and digests behind a failure: --verbose)
+                println!("   {}", st.red(if verbose || tool { f } else { bit_core::install::registry::failure_brief(f) }));
             }
             if n > shown {
                 println!("   {}", st.dim(&format!("+ {} more", n - shown)));
@@ -1487,25 +1489,35 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     }
     after_install_steps(&ws, &st, skip_compile, true, &r.unresolved)?;
 
-    // things to look at: one section each
-    // the same peer conflicts as last time: one line (they're shown in full when they change, or --verbose)
+    // things to look at: one line each (--verbose lists what's behind it)
+    // peer conflicts: one line; the ones new since the last install (when it recorded which it saw) a row each, up to 2
     let notes_path = ws.root.join("node_modules").join(".bitx-install-notes.json");
-    let conflicts_key = {
-        let mut keys: Vec<String> = r.peer_conflicts.iter().map(|c| format!("{}@{}<{}", c.name, c.chosen, c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(","))).collect();
-        keys.sort();
-        bit_core::hash::sha1_hex(keys.join("\n").as_bytes())
-    };
-    let seen_before = std::fs::read(&notes_path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["peerConflicts"] == conflicts_key.as_str());
-    let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflicts": conflicts_key }))?);
-    // (CI: one line - a fresh checkout every run has never seen them, and would list them in full every time)
+    let conflict_keys: Vec<String> = r.peer_conflicts.iter().map(peer_conflict_key).collect();
+    let seen: Option<Vec<String>> = std::fs::read(&notes_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["peerConflictKeys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()));
+    let mut sorted_keys = conflict_keys.clone();
+    sorted_keys.sort();
+    let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflictKeys": sorted_keys }))?);
+    // (CI: a fresh checkout every run has never seen them: nothing is "new" there)
     let fresh_each_run = ci_service();
-    if !r.peer_conflicts.is_empty() && (seen_before || fresh_each_run) && !verbose {
-        let n = r.peer_conflicts.len();
-        let why = if seen_before { bit_core::cmds!("unchanged · {BIT} install --verbose") } else { bit_core::cmds!("{BIT} install --verbose lists them") };
+    if !r.peer_conflicts.is_empty() && !verbose {
+        let new: Vec<&bit_core::install::peers::Conflict> = match (&seen, fresh_each_run) {
+            (Some(seen), false) => r.peer_conflicts.iter().zip(&conflict_keys).filter(|(_, k)| !seen.contains(k)).map(|(c, _)| c).collect(),
+            _ => Vec::new(),
+        };
+        let unchanged = seen.as_ref().is_some_and(|s| new.is_empty() && s.len() == conflict_keys.len());
+        let (head, tail) = peer_conflicts_line(r.peer_conflicts.len(), new.len(), unchanged);
         // (CI: information - the same conflicts every run, never the run's to fix - not a warning)
-        let icon = notice_icon(&st, fresh_each_run);
-        println!("\n {icon} {}  {}", st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
+        println!("\n {} {}  {}", notice_icon(&st, fresh_each_run), st.bold(&head), st.dim(&tail));
+        let rows: Vec<(String, String)> = new.iter().take(2).map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, false))).collect();
+        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
+        for (pkg, who) in rows {
+            println!("   {pkg:<width$}  {}", st.dim(&who));
+        }
     } else if !r.peer_conflicts.is_empty() {
+        // --verbose: every one, with every env that asks for another version
         let n = r.peer_conflicts.len();
         println!(
             "\n {} {}  {}",
@@ -1513,14 +1525,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))),
             st.dim("the workspace uses one version; these envs ask for another")
         );
-        let shown = if verbose || n <= 6 { n } else { 5 };
-        let rows: Vec<(String, String)> = r.peer_conflicts.iter().take(shown).map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, verbose))).collect();
+        let rows: Vec<(String, String)> = r.peer_conflicts.iter().map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true))).collect();
         let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
         for (pkg, who) in rows {
             println!("   {pkg:<width$}  {}", st.dim(&who));
-        }
-        if n > shown {
-            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - shown)));
         }
     }
     // roots are off, and two apps would get different versions of a peer through shared components
@@ -1549,20 +1557,23 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         }
         let n = r.vulnerable.len();
         // (CI: information for the pull request's reviewer - a run doesn't fail or fix it - not a warning)
-        println!(
-            "\n {} {}  {}",
-            notice_icon(&st, ci_service()),
-            st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))),
-            st.dim(bit_core::cmds!("{BIT} audit for details"))
-        );
-        let shown = if verbose || by_pkg.len() <= 6 { by_pkg.len() } else { 5 };
-        let rows: Vec<(String, String)> = by_pkg.iter().take(shown).map(|(name, versions, ids)| (format!("{name} {}", versions.join(", ")), ids.join(", "))).collect();
-        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
-        for (pkg, ids) in rows {
-            println!("   {pkg:<width$}  {}", st.dim(&ids));
-        }
-        if by_pkg.len() > shown {
-            println!("   {}", st.dim(&format!("+ {} more packages  ({BIT} install --verbose)", by_pkg.len() - shown)));
+        let icon = notice_icon(&st, ci_service());
+        if verbose {
+            // every package, with its advisories' ids
+            println!("\n {icon} {}  {}", st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))), st.dim(bit_core::cmds!("{BIT} audit for details")));
+            let rows: Vec<(String, String)> = by_pkg.iter().map(|(name, versions, ids)| (format!("{name} {}", versions.join(", ")), ids.join(", "))).collect();
+            let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
+            for (pkg, ids) in rows {
+                println!("   {pkg:<width$}  {}", st.dim(&ids));
+            }
+        } else {
+            // no advisory ids (`bitx audit` lists them, with their severity and fix): a count per package, or one line
+            let (head, tail, rows) = vulnerable_lines(&by_pkg);
+            println!("\n {icon} {}  {}", st.bold(&head), st.dim(&tail));
+            let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
+            for (pkg, count) in rows {
+                println!("   {pkg:<width$}  {}", st.dim(&count));
+            }
         }
     }
     if let Some(why) = &r.osv_unavailable {
@@ -1574,7 +1585,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {pkg} {}", st.dim(&format!("{newest} → using {picked}")));
         }
     }
-    if !r.integrity_replaced.is_empty() {
+    if !r.integrity_replaced.is_empty() && !verbose {
+        let (head, tail) = integrity_replaced_line(&r.integrity_replaced);
+        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&head), st.dim(&tail));
+    } else if !r.integrity_replaced.is_empty() {
         let n = r.integrity_replaced.len();
         println!(
             "\n {} {}  {}",
@@ -1582,11 +1596,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             st.bold(&format!("accepted the registry's integrity for {n} package{}", if n == 1 { "" } else { "s" })),
             st.dim("the recorded integrity (a component's dependency graph, or the lockfile) matched no tarball the registry serves; recorded in bit.lock (review it in the diff)")
         );
-        for p in r.integrity_replaced.iter().take(if verbose { usize::MAX } else { 5 }) {
+        for p in &r.integrity_replaced {
             println!("   {p}");
-        }
-        if !verbose && n > 5 {
-            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
     if !r.pins_dropped.is_empty() {
@@ -1619,14 +1630,16 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if !r.scripts_warned.is_empty() {
         println!("\n {} {}  {}", st.yellow("⚠"), st.bold("install scripts not run (allowScripts: \"warn\")"), r.scripts_warned.join(", "));
     }
-    if !r.scripts_ignored.is_empty() {
-        let shown: Vec<&str> = r.scripts_ignored.iter().take(8).map(String::as_str).collect();
+    if !r.scripts_ignored.is_empty() && !verbose {
+        let (head, tail) = scripts_ignored_line(&r.scripts_ignored);
+        println!("\n {} {}  {}", st.dim("◌"), st.bold(&head), st.dim(&tail));
+    } else if !r.scripts_ignored.is_empty() {
+        // --verbose: every one
         println!(
-            "\n {} {}  {}{}",
+            "\n {} {}  {}",
             st.dim("◌"),
             st.bold(&format!("{} {} with install scripts not allowed to run", r.scripts_ignored.len(), plural(r.scripts_ignored.len(), "package", "packages"))),
-            shown.join(", "),
-            if r.scripts_ignored.len() > 8 { format!(" + {} more", r.scripts_ignored.len() - 8) } else { String::new() }
+            r.scripts_ignored.join(", ")
         );
         println!("   {}", st.dim(bit_core::cmds!("allow one: {BIT} install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)")));
     }
@@ -1747,6 +1760,76 @@ fn envs_not_installed_line(ws: &Workspace, comps: &[(bit_core::models::Component
     } else {
         format!("{n} {comps} installed ({shown}): their packages come from {} ({BIT} install)", registries.join(", "))
     }
+}
+
+/// A peer conflict as the install notes record it (which ones the last install saw): its package, the version chosen,
+/// and what's asked for it.
+fn peer_conflict_key(c: &bit_core::install::peers::Conflict) -> String {
+    let wanted = c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(",");
+    bit_core::hash::sha1_hex(format!("{}@{}<{wanted}", c.name, c.chosen).as_bytes())
+}
+
+/// "a, b, c, +4": the first 3, and how many more.
+fn first_three(items: &[String]) -> String {
+    let mut out: Vec<String> = items.iter().take(3).cloned().collect();
+    if items.len() > 3 {
+        out.push(format!("+{}", items.len() - 3));
+    }
+    out.join(", ")
+}
+
+/// A package spec's name ("@scope/pkg@1.0.0" → "@scope/pkg").
+fn spec_name(spec: &str) -> &str {
+    spec.rfind('@').filter(|i| *i > 0).map_or(spec, |i| &spec[..i])
+}
+
+/// The plural's "s": "" for 1.
+fn plural_s(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// The install summary's peer conflicts line (head, tail): `new` of the `n` weren't there last install, or they're
+/// `unchanged`.
+fn peer_conflicts_line(n: usize, new: usize, unchanged: bool) -> (String, String) {
+    let head = format!("{n} peer conflict{} between envs and the workspace", plural_s(n));
+    let tail = match (new, unchanged) {
+        (1.., _) => format!("{new} new · {BIT} install --verbose"),
+        (0, true) => format!("unchanged · {BIT} install --verbose"),
+        (0, false) => format!("{BIT} install --verbose"),
+    };
+    (head, tail)
+}
+
+/// The install summary's vulnerable packages (name, versions, advisory ids): up to 3 packages, a row each with its
+/// advisory count, under a head (head, tail, rows); more, one line naming the first 3. Never the advisories' ids.
+fn vulnerable_lines(by_pkg: &[(String, Vec<String>, Vec<String>)]) -> (String, String, Vec<(String, String)>) {
+    if by_pkg.len() > 3 {
+        let names: Vec<String> = by_pkg.iter().map(|(name, _, _)| name.clone()).collect();
+        return (format!("{} packages with known vulnerabilities ({})", by_pkg.len(), first_three(&names)), format!("{BIT} audit"), Vec::new());
+    }
+    let versions: usize = by_pkg.iter().map(|(_, v, _)| v.len()).sum();
+    let rows = by_pkg.iter().map(|(name, v, ids)| (format!("{name} {}", v.join(", ")), format!("{} advisor{}", ids.len(), if ids.len() == 1 { "y" } else { "ies" }))).collect();
+    (format!("{versions} new package version{} with known vulnerabilities", plural_s(versions)), format!("{BIT} audit for details"), rows)
+}
+
+/// The install summary's line for packages whose recorded integrity was replaced by the registry's (head, tail).
+fn integrity_replaced_line(specs: &[String]) -> (String, String) {
+    let n = specs.len();
+    let whose = if n == 1 { "package's" } else { "packages'" };
+    (format!("{n} {whose} locked integrity replaced by the registry's ({})", first_three(specs)), "review bit.lock".into())
+}
+
+/// The install summary's line for packages whose install scripts weren't allowed to run (head, tail): their names,
+/// each once (the versions: --verbose).
+fn scripts_ignored_line(specs: &[String]) -> (String, String) {
+    let mut names: Vec<String> = Vec::new();
+    for spec in specs {
+        let name = spec_name(spec).to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
 }
 
 /// "env-a wants ^2.0.0 · env-b wants ^1.6" - envs without their versions, each (env, range) once.
@@ -4016,5 +4099,48 @@ mod test_failure_tests {
         assert_eq!(failure_detail(&[file(Some("Cannot find module"), vec![])]), "1 spec file couldn't run: no tests ran");
         assert_eq!(failure_detail(&[file(None, vec![case("failed")]), file(Some("x"), vec![])]), "1 failed test, 1 spec file couldn't run");
         assert_eq!(failure_detail(&[]), "");
+    }
+}
+
+#[cfg(test)]
+mod install_summary_tests {
+    use super::*;
+
+    fn specs(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Peer conflicts: one line, saying how many are new since the last install, or that they're unchanged.
+    #[test]
+    fn peer_conflicts_are_one_line() {
+        assert_eq!(peer_conflicts_line(16, 0, false), ("16 peer conflicts between envs and the workspace".into(), format!("{BIT} install --verbose")));
+        assert_eq!(peer_conflicts_line(1, 0, true).1, format!("unchanged · {BIT} install --verbose"));
+        assert_eq!(peer_conflicts_line(3, 2, false).1, format!("2 new · {BIT} install --verbose"));
+    }
+
+    /// Vulnerabilities: an advisory count per package (never the ids) up to 3 packages; more, one line.
+    #[test]
+    fn vulnerabilities_are_counted_never_listed() {
+        let pkg = |n: &str, v: &str, ids: usize| (n.to_string(), vec![v.to_string()], (0..ids).map(|i| format!("GHSA-{i}")).collect::<Vec<_>>());
+        let (head, tail, rows) = vulnerable_lines(&[pkg("axios", "1.7.2", 31), pkg("eventsource", "1.0.7", 1)]);
+        assert_eq!(head, "2 new package versions with known vulnerabilities");
+        assert_eq!(tail, format!("{BIT} audit for details"));
+        assert_eq!(rows, vec![("axios 1.7.2".to_string(), "31 advisories".to_string()), ("eventsource 1.0.7".to_string(), "1 advisory".to_string())]);
+        let (head, tail, rows) = vulnerable_lines(&[pkg("a", "1", 1), pkg("b", "1", 2), pkg("c", "1", 3), pkg("d", "1", 4), pkg("e", "1", 5)]);
+        assert_eq!(head, "5 packages with known vulnerabilities (a, b, c, +2)");
+        assert_eq!(tail, format!("{BIT} audit"));
+        assert!(rows.is_empty());
+    }
+
+    /// Accepted integrity and install scripts not run: one line each, naming up to 3.
+    #[test]
+    fn integrity_and_scripts_are_one_line() {
+        assert_eq!(
+            integrity_replaced_line(&specs(&["es5-ext@0.10.64", "es6-symbol@3.1.4"])).0,
+            "2 packages' locked integrity replaced by the registry's (es5-ext@0.10.64, es6-symbol@3.1.4)"
+        );
+        assert_eq!(integrity_replaced_line(&specs(&["x@1.0.0"])).0, "1 package's locked integrity replaced by the registry's (x@1.0.0)");
+        let ignored = specs(&["@parcel/watcher@2.6.0", "core-js-pure@3.49.0", "core-js-pure@3.51.0", "core-js@2.6.12", "core-js@3.51.0", "es5-ext@0.10.64", "esbuild@0.14.29"]);
+        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, +2)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
     }
 }
