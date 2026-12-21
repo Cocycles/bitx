@@ -123,6 +123,76 @@ pub fn prepare_root(ws: &Workspace) -> Result<BuildRoot> {
     Ok(BuildRoot { dir: root.canonical()?, _lock: lock })
 }
 
+/// `--reuse-capsules` (legacy's): the builds of this process run in the capsules the last build left, as they are.
+static REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the last build ran on, in its capsules root: its capsules and compile-only capsules (`--reuse-capsules` runs
+/// on them again).
+const LAST_BUILD: &str = ".bitx-last-build.json";
+
+/// Turns `--reuse-capsules` on for this process: the builds reuse the capsules root as the last build left it (see
+/// [`reuse_root`]), with the task cache off - nothing read from it, nothing written to it.
+pub fn reuse_capsules() {
+    REUSE.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::task_cache::disable();
+}
+
+pub fn reusing() -> bool {
+    REUSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records what a build runs on (its capsules, its compile-only ones) in its capsules root, for a later
+/// `--reuse-capsules`.
+pub fn record_build(root: &Path, capsules: &[Capsule], compile_only: &[Capsule]) -> Result<()> {
+    let list = |cs: &[Capsule]| cs.iter().map(|c| json!({ "scope": c.id.scope, "name": c.id.name, "dir": c.dir, "package": c.package })).collect::<Vec<_>>();
+    std::fs::write(root.join(LAST_BUILD), serde_json::to_vec_pretty(&json!({ "capsules": list(capsules), "compileOnly": list(compile_only) }))?)?;
+    Ok(())
+}
+
+/// The components the last build of the workspace built (`--reuse-capsules` without ids builds them again). An error
+/// when there's no build to reuse.
+pub fn last_build_ids(ws: &Workspace) -> Result<Vec<ComponentId>> {
+    Ok(last_build(&capsules_root(ws))?.0.into_iter().map(|c| c.id).collect())
+}
+
+fn last_build(root: &Path) -> Result<(Vec<Capsule>, Vec<Capsule>)> {
+    let none = || anyhow!("--reuse-capsules: there's no earlier build to reuse in {} - build once without it first", root.display());
+    let v: Value = std::fs::read(root.join(LAST_BUILD)).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(none)?;
+    let list = |k: &str| -> Vec<Capsule> {
+        v[k].as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| Some(Capsule { id: ComponentId::new(c["scope"].as_str()?, c["name"].as_str()?), dir: PathBuf::from(c["dir"].as_str()?), package: c["package"].as_str()?.to_string() }))
+            .collect()
+    };
+    let (capsules, compile_only) = (list("capsules"), list("compileOnly"));
+    if capsules.is_empty() || capsules.iter().chain(&compile_only).any(|c| !c.dir.is_dir()) {
+        return Err(none());
+    }
+    Ok((capsules, compile_only))
+}
+
+/// `--reuse-capsules`: the workspace's capsules root as the last build left it - locked, nothing cleared, cloned,
+/// linked or rewritten - with the capsules of `ids` and the last build's compile-only capsules. An error when there's
+/// no earlier build, or it didn't build one of `ids`. Says which dir it reuses.
+pub fn reuse_root(ws: &Workspace, ids: &[ComponentId]) -> Result<(BuildRoot, Vec<Capsule>, Vec<Capsule>)> {
+    let root = capsules_root(ws);
+    if !root.is_dir() {
+        return Err(last_build(&root).unwrap_err());
+    }
+    let lock = lock_root(&root)?;
+    let (all, compile_only) = last_build(&root)?;
+    let missing: Vec<String> = ids.iter().filter(|id| !all.iter().any(|c| &c.id == *id)).map(|id| id.to_string()).collect();
+    if !missing.is_empty() {
+        return Err(anyhow!("--reuse-capsules: the last build didn't build {} - build {} without --reuse-capsules first", missing.join(", "), if missing.len() == 1 { "it" } else { "them" }));
+    }
+    let capsules: Vec<Capsule> = all.into_iter().filter(|c| ids.contains(&c.id)).collect();
+    let dir = root.canonical()?;
+    // (one line, kept above the live line)
+    crate::progress::step(format!("reusing the capsules in {} as the last build left them: no package store clone, no relink, no files rewritten, no task cache", dir.display()), None);
+    Ok((BuildRoot { dir, _lock: lock }, capsules, compile_only))
+}
+
 /// An exclusive lock on `<root>.lock` (flock on Unix, LockFileEx on Windows; released with the file); waits for a
 /// build holding it.
 fn lock_root(root: &Path) -> Result<std::fs::File> {
