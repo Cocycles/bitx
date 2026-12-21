@@ -2139,6 +2139,9 @@ enum Cmd {
     /// (internal) judge and cache the API verdicts `status` showed syntax's for, in the background
     #[command(hide = true, name = "__api-types-refresh")]
     InternalApiTypesRefresh,
+    /// (internal) ask the workspace's envs what they record on a snap and cache it, in the background after an install
+    #[command(hide = true, name = "__warm-env-data")]
+    InternalWarmEnvData,
     /// An IDE's request (the VS Code extension's): one call of legacy's bit-server API, without a server. Prints the
     /// JSON the server responds with; what the call prints along the way goes to stderr
     #[command(hide = true)]
@@ -3482,6 +3485,7 @@ impl Cli {
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
             Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
+            Cmd::InternalWarmEnvData => crate::remote_cmds::warm_env_data(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
                 // (the heartbeat's top-level phase; the install's own steps follow it)
@@ -3766,6 +3770,7 @@ impl Cmd {
                 | Cmd::Scope(ScopeCmd::Serve { .. })
                 | Cmd::InternalCompleteFetch { .. }
                 | Cmd::InternalApiTypesRefresh
+                | Cmd::InternalWarmEnvData
                 | Cmd::External(_)
         )
     }

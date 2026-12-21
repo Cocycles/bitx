@@ -72,6 +72,15 @@ jobs:
           path: ~/.bitx/runtime
           key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
           restore-keys: bitx-runtime-${{ runner.os }}-
+      - name: Cache the envs' build tasks
+        # what each env version records on a snap (its build tasks, dev patterns, package.json props): a few KB, asked
+        # through Bit's runtime once (~30s and more on a fresh runner) - saved by every run, restored from the latest
+        if: github.event_name != 'delete' && github.event.action != 'closed'
+        uses: actions/cache@v6
+        with:
+          path: ~/.bitx/env-data
+          key: bitx-env-data-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: bitx-env-data-${{ runner.os }}-
       - name: One annotation per error
         # setup-node's TypeScript and ESLint problem matchers would annotate the error lines of bitx's log a second
         # time; bitx annotates them itself, at the workspace's files

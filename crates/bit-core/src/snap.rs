@@ -2035,6 +2035,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             };
             s
         });
+        // an env component's answer for the components on it (its build tasks, dev patterns, package.json props...),
+        // stored on its Version so their snaps read it instead of asking the env in Bit's runtime (a fresh CI runner
+        // has nothing cached); left out when it isn't known for the env's build as installed
+        let env_stored = env_component
+            .then(|| {
+                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)));
+                let parent = envs.map(|e| e["data"][crate::env_aspects::STORED_ENV_DATA].clone()).unwrap_or(Value::Null);
+                crate::env_aspects::env_data_to_store(&ws.root, &p.s.id.to_string(), &parent)
+            })
+            .flatten();
         // an env component's env.jsonc as recorded (legacy calculateEnvManifest); one that extends another env
         // keeps the merged manifest it had
         // (resolved: what it `extends` merged in, legacy recursivelyMergeWithParentManifest)
@@ -2143,6 +2153,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 if let (Some(j), Some("teambit.envs/envs")) = (&env_jsonc, ext_id(e).as_deref()) {
                     if e["data"].is_object() {
                         e["data"]["resolvedEnvJsonc"] = j.clone();
+                    }
+                }
+                if ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT) {
+                    if let Some(d) = e["data"].as_object_mut() {
+                        // (last: what legacy records keeps its place; a base's entry not for this build goes)
+                        d.shift_remove(crate::env_aspects::STORED_ENV_DATA);
+                        if let Some(stored) = &env_stored {
+                            d.insert(crate::env_aspects::STORED_ENV_DATA.into(), stored.clone());
+                        }
                     }
                 }
             }

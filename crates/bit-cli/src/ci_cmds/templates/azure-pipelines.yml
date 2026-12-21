@@ -70,8 +70,17 @@ jobs:
     restoreKeys: |
       bitx-runtime | "$(Agent.OS)"
     path: $(Pipeline.Workspace)/.bitx-runtime
+# what each env version records on a snap (its build tasks): a few KB, asked through Bit's runtime once (~30s and more) -
+# saved by every run, restored from the latest
+- task: Cache@2
+  displayName: Cache the envs' build tasks
+  inputs:
+    key: 'bitx-env-data | "$(Agent.OS)" | "$(Build.BuildId)"'
+    restoreKeys: |
+      bitx-env-data | "$(Agent.OS)"
+    path: $(Pipeline.Workspace)/.bitx-env-data
 - script: |
-    mkdir -p "$BITX_STORE" "$BITX_RUNTIME" ~/.bitx && ln -sfn "$BITX_STORE" ~/.bitx/store && ln -sfn "$BITX_RUNTIME" ~/.bitx/runtime
+    mkdir -p "$BITX_STORE" "$BITX_RUNTIME" "$BITX_ENV_DATA_DIR" ~/.bitx && ln -sfn "$BITX_STORE" ~/.bitx/store && ln -sfn "$BITX_RUNTIME" ~/.bitx/runtime && ln -sfn "$BITX_ENV_DATA_DIR" ~/.bitx/env-data
     # Azure checks out a detached commit: a pushed branch by name, for the merge's .bitmap commit
     if [ "$BUILD_REASON" != "PullRequest" ]; then git checkout -B "${BUILD_SOURCEBRANCH#refs/heads/}"; fi
     cd "$WORKSPACE_DIR"
@@ -82,5 +91,6 @@ jobs:
     WORKSPACE_DIR: {{working-directory}}
     BITX_STORE: $(Pipeline.Workspace)/.bitx-store
     BITX_RUNTIME: $(Pipeline.Workspace)/.bitx-runtime
+    BITX_ENV_DATA_DIR: $(Pipeline.Workspace)/.bitx-env-data
     {{token-env}}: $({{token-secret}})
     SYSTEM_ACCESSTOKEN: $(System.AccessToken)

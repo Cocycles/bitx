@@ -6,6 +6,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- A snap or tag on a machine with nothing cached (a fresh CI runner) no longer starts Bit's runtime to ask an env for
+  its build tasks when the env's version already says: snapping or tagging an env component now stores its answer for
+  the components on it (their build tasks, dev patterns, package.json props) on its version, and their snaps read it.
+  An env version without it (a legacy-tagged env, an env changed since) is asked as before.
+- `bitx install` asks the workspace's envs for their build tasks in the background after it finishes (not in CI), so
+  the first snap doesn't wait for them; a snap started meanwhile waits for those answers instead of asking again.
+- `bitx ci init` (template v8) caches `~/.bitx/env-data`, the envs' answers, between runs on every CI provider.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
