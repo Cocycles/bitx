@@ -2441,7 +2441,15 @@ enum EnvCmd {
         #[arg(long)]
         services: Option<String>,
     },
-    /// Any other env command (update, …): not in bitx yet
+    /// Move the components using an env to a newer version of it (env@version; default: its latest on the remote)
+    #[command(after_help = "Examples:\n  bit env update                            every env the components use, to its latest version\n  bit env update scope.org/env '**/ui/**'   the \"ui\" namespace's components on scope.org/env, to its latest\n  bit env update scope.org/env@2.0.0        every component on scope.org/env, to 2.0.0")]
+    Update {
+        /// the env (default: every env the components use); add @version for a specific one
+        env_id: Option<String>,
+        /// the components to update (default: all)
+        pattern: Option<String>,
+    },
+    /// Any other env command: not in bitx yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -3404,6 +3412,7 @@ impl Cli {
                 EnvCmd::Replace { current, new } => crate::component_cmds::env_replace(&current, &new),
                 EnvCmd::List { json } => crate::component_cmds::envs(json),
                 EnvCmd::Get { component_name, services } => crate::script_view::env_get(&component_name, services.as_deref()),
+                EnvCmd::Update { env_id, pattern } => crate::component_cmds::env_update(env_id.as_deref(), pattern.as_deref()),
                 EnvCmd::Other(args) => bail!("bitx doesn't have \"env {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },
             Cmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),

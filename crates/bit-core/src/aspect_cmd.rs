@@ -126,7 +126,7 @@ pub fn use_aspect(ws: &Workspace, remote: &crate::remote::Remote, aspect: &str) 
 }
 
 /// An aspect's id as legacy's `stringId`: with its version when it has one.
-fn string_id((name, _, version): &(String, Value, Option<String>)) -> String {
+pub(crate) fn string_id((name, _, version): &(String, Value, Option<String>)) -> String {
     match version {
         Some(v) if !v.is_empty() => format!("{name}@{v}"),
         _ => name.clone(),
@@ -135,6 +135,11 @@ fn string_id((name, _, version): &(String, Value, Option<String>)) -> String {
 
 /// Each component's merged aspects as the workspace loads them: (id, config, version).
 fn merged_aspects(ws: &Workspace, entries: &[BitMapEntry], ids: &[ComponentId]) -> Result<Vec<Vec<(String, Value, Option<String>)>>> {
+    Ok(loaded(ws, entries, ids)?.into_iter().map(|i| i.extensions).collect())
+}
+
+/// Each component as the workspace loads it: its merged aspects and its env.
+pub(crate) fn loaded(ws: &Workspace, entries: &[BitMapEntry], ids: &[ComponentId]) -> Result<Vec<crate::fs_version::FsIssues>> {
     let repo = Repository::open(&ws.scope_path).ok();
     let ctx = WorkspaceContext::new(&ws.root, entries, ws.config()?.as_ref());
     let empty = Version { hash: String::new(), value: json!({ "extensions": [], "files": [] }) };
@@ -143,7 +148,7 @@ fn merged_aspects(ws: &Workspace, entries: &[BitMapEntry], ids: &[ComponentId]) 
             let entry = entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't in the workspace"))?;
             let model = stored_version(repo.as_ref(), id, entry.version());
             let (_, issues) = from_filesystem(&ctx, entry, &[], &Default::default(), model.as_ref().unwrap_or(&empty))?;
-            Ok(issues.extensions)
+            Ok(issues)
         })
         .collect()
 }
@@ -158,7 +163,7 @@ pub(crate) fn stored_version(repo: Option<&Repository>, id: &ComponentId, versio
 }
 
 /// The aspect's latest version on its remote scope (its head's tag, else the head).
-fn latest_on_remote(ws: &Workspace, remote: &crate::remote::Remote, id: &ComponentId) -> Option<String> {
+pub(crate) fn latest_on_remote(ws: &Workspace, remote: &crate::remote::Remote, id: &ComponentId) -> Option<String> {
     if id.scope.is_empty() {
         return None;
     }

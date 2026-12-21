@@ -97,7 +97,7 @@ fn env_id_from_model(h: &Helper, id: &str) -> String {
         .unwrap_or_else(|| panic!("no {ENVS} data in {id}: {comp}"))
 }
 
-fn env_id() -> String {
+pub(crate) fn env_id() -> String {
     format!("{R}/node-env")
 }
 
@@ -149,12 +149,12 @@ fn strip_jsonc(s: &str) -> String {
     out
 }
 
-fn workspace_jsonc(h: &Helper) -> Value {
+pub(crate) fn workspace_jsonc(h: &Helper) -> Value {
     serde_json::from_str(&strip_jsonc(&h.read("workspace.jsonc"))).unwrap()
 }
 
 /// `extensions.addExtensionToVariant(variant, ext, config, replaceExisting)`.
-fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, replace: bool) {
+pub(crate) fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, replace: bool) {
     let mut v = workspace_jsonc(h);
     if !v["teambit.workspace/variants"].is_object() {
         v["teambit.workspace/variants"] = json!({});
@@ -167,7 +167,7 @@ fn add_ext_to_variant(h: &Helper, variant: &str, ext: &str, config: Value, repla
 }
 
 /// `env.getComponentEnv(id)`: the `env` fragment of `show --json`.
-fn env_of(h: &Helper, id: &str) -> String {
+pub(crate) fn env_of(h: &Helper, id: &str) -> String {
     let show = h.json(&format!("show {id}"));
     show.as_array()
         .into_iter()
@@ -190,7 +190,7 @@ fn issue_types(h: &Helper) -> Vec<String> {
 
 /// `populateComponents(n, rewire)`: comp1 requires comp2 … requires compN (by package name when `rewire`, else
 /// relatively), plus `app.js` requiring comp1.
-fn populate(h: &Helper, n: usize, rewire: bool) {
+pub(crate) fn populate(h: &Helper, n: usize, rewire: bool) {
     if rewire {
         h.populate_in(R, n);
     } else {
@@ -489,7 +489,7 @@ fn env_root_install_fixes_the_uninstalled_version() {
 
 /// `setCustomEnv()` + compile + tag + `tag --unmodified` (0.0.2) + export, then a fresh workspace connected to the
 /// remote (default scope `default_scope`).
-fn exported_env(default_scope: &str) -> (Helper, Helper) {
+pub(crate) fn exported_env(default_scope: &str) -> (Helper, Helper) {
     let h = Helper::with_remote(R);
     set_custom_env(&h);
     h.bit("compile");
