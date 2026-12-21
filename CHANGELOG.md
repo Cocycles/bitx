@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `ci pr`, `ci run` and `ci init` name the CI lane (and the token's scope) after the one scope every component in
+  `.bitmap` is in when workspace.jsonc has no `defaultScope` or has `bitx init`'s placeholder `my-scope`, and say so,
+  instead of a `my-scope/<branch>` lane or an error. Components in several scopes still need `defaultScope` set.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
