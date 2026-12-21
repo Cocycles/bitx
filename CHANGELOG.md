@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `env update [env-id] [pattern]`: moves the components using an env to a version of it - the one given
+  (`env@1.2.3`), else its latest on the remote. Without an env, every env the components use moves to its latest; the
+  pattern defaults to all components. As in Bit, the new version goes to each component's own config (.bitmap or
+  component.json), also when variants set its env, and the env is always written with its version.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
