@@ -30,6 +30,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   those components with `teambit.harmony/node`'s pipeline, a TypeScript compile and type check with another env's
   tsconfig and types: hundreds of errors from the wrong env, or a passing build with the wrong output.
   `BITX_BUILD_ENV_FALLBACK=1` keeps that behavior.
+- `ci pr`, `ci run` and `ci init` name the CI lane (and the token's scope) after the one scope every component in
+  `.bitmap` is in when workspace.jsonc has no `defaultScope` or has `bitx init`'s placeholder `my-scope`, and say so,
+  instead of a `my-scope/<branch>` lane or an error. Components in several scopes still need `defaultScope` set.
 
 ## [0.1.0-beta.4] - 2026-12-21
 

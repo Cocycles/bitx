@@ -6,13 +6,14 @@ use bit_core::program::BIT;
 use bit_core::remote::{GlobalConfig, TOKEN_ENV};
 use bit_core::workspace::Workspace;
 
-/// The scopes on bit.cloud an export from `ws` writes to: the workspace's default scope, its components' (and their
-/// default scopes), and `extra` (a lane's scope) - without the scopes the workspace has as its own remotes (a scope
-/// directory or a scope server: no bit.cloud token needed for them).
+/// The scopes on bit.cloud an export from `ws` writes to: the workspace's default scope (`work_scope`: not bitx
+/// init's placeholder when the components say another), its components' (and their default scopes), and `extra` (a
+/// lane's scope) - without the scopes the workspace has as its own remotes (a scope directory or a scope server: no
+/// bit.cloud token needed for them).
 pub fn bit_cloud_scopes(ws: &Workspace, extra: &[&str]) -> Vec<String> {
     let mut scopes = std::collections::BTreeSet::new();
-    if let Ok(Some(s)) = ws.default_scope() {
-        scopes.insert(s);
+    if let Ok(Some(s)) = ws.work_scope() {
+        scopes.insert(s.scope().to_string());
     }
     if let Ok(bm) = ws.bitmap() {
         for e in &bm.entries {
