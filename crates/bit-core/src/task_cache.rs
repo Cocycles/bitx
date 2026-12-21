@@ -426,9 +426,9 @@ fn links(dir: &Path) -> BTreeSet<String> {
 /// (`trust_real_dirs` false: the workspace has no lockfile).
 ///
 /// A package the build root fetched or made, in its `.bitx-packages` - fetched `<name>@<version>`, or a copy made to
-/// bind a package to the build's type libraries, `<name>@<version>+types<tag>` - counts by its name and version, and
-/// a made copy by what its own `node_modules` resolves too, in turn: which copies of the type libraries it's bound to
-/// (what its tag stands for, by what it is rather than by how the build named it).
+/// bind a package to the build's type libraries, `<name>@<version>+types<tag>/node_modules/<name>` - counts by its
+/// name and version, and a made copy by what its dependencies resolve too, in turn: which copies of the type
+/// libraries it's bound to (what its tag stands for, by what it is rather than by how the build named it).
 fn resolved_packages(nm: &Path, roots: &[String], trust_real_dirs: bool) -> Vec<(String, String)> {
     resolved_packages_at(nm, roots, trust_real_dirs, 0)
 }
@@ -458,16 +458,15 @@ fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, dept
         };
         let abs = resolve(&nm.join(&name), link);
         let parts: Vec<String> = abs.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        // (by its path's parts: any form of the root - Windows' `\\?\`, `\` - and its case there. Before the
+        // `node_modules` test: a made copy is in one, `<variant>/node_modules/<name>`)
+        let packages = |p: &String| if cfg!(windows) { p.eq_ignore_ascii_case(crate::build_pipeline::PACKAGES_DIR) } else { p == crate::build_pipeline::PACKAGES_DIR };
+        if let Some(i) = parts.iter().position(packages) {
+            out.push((name, build_root_package(&abs, &parts[i + 1..], roots, trust_real_dirs, depth)));
+            continue;
+        }
         let in_store = parts.iter().any(|p| p == "node_modules");
         let local_node = parts.iter().position(|p| p == ".pnpm").and_then(|i| parts.get(i + 1)).is_some_and(|n| n.starts_with("file+") || n.starts_with("link+") || n.contains("@file+") || n.contains("@link+"));
-        if !in_store {
-            // (by its path's parts: any form of the root - Windows' `\\?\`, `\` - and its case there)
-            let packages = |p: &String| if cfg!(windows) { p.eq_ignore_ascii_case(crate::build_pipeline::PACKAGES_DIR) } else { p == crate::build_pipeline::PACKAGES_DIR };
-            if let Some(i) = parts.iter().position(packages) {
-                out.push((name, build_root_package(&abs, &parts[i + 1..], roots, trust_real_dirs, depth)));
-                continue;
-            }
-        }
         if !in_store && roots.iter().any(|r| under_root(&abs.to_string_lossy(), r)) {
             continue;
         }
@@ -481,10 +480,21 @@ fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, dept
 }
 
 /// [`resolved_packages`]' key of a package in the build root's `.bitx-packages` (`at`; `rel`: its path's parts in
-/// there): `packages:<name>@<version>` without a made copy's `+types<tag>` - its files' digest too when its name has
-/// no version (a made copy of one that isn't semver) - and what its own `node_modules` resolves, these keys in turn.
+/// there - a fetched `<name>@<version>`, a made copy `<name>@<version>+types<tag>/node_modules/<name>`):
+/// `packages:<name>@<version>` without a made copy's `+types<tag>` - its files' digest too when its name has no
+/// version (a made copy of one that isn't semver) - and what its dependencies resolve, these keys in turn (a fetched
+/// package's own `node_modules`; a made copy's beside it, but itself).
 fn build_root_package(at: &Path, rel: &[String], roots: &[String], trust_real_dirs: bool, depth: usize) -> String {
-    let joined = rel.join("/");
+    let (variant, own) = match rel.iter().position(|p| p == "node_modules") {
+        Some(i) => (&rel[..i], Some(rel[i + 1..].join("/"))),
+        None => (rel, None),
+    };
+    // (where its dependencies are: a made copy's `node_modules`, `at` up its name's parts)
+    let deps_dir = match &own {
+        Some(own) => own.split('/').try_fold(at, |d, _| d.parent()).map(Path::to_path_buf).unwrap_or_else(|| at.join("node_modules")),
+        None => at.join("node_modules"),
+    };
+    let joined = variant.join("/");
     let id = match joined.rsplit_once("+types") {
         Some((id, tag)) if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()) => id,
         _ => joined.as_str(),
@@ -497,7 +507,11 @@ fn build_root_package(at: &Path, rel: &[String], roots: &[String], trust_real_di
     // (a made copy's dependencies are store copies or other made copies, never itself: a cycle is linked as it is -
     // the bound bounds a broken tree)
     if depth < 16 {
-        let deps: Vec<String> = resolved_packages_at(&at.join("node_modules"), roots, trust_real_dirs, depth + 1).into_iter().map(|(n, t)| format!("{n} {t}")).collect();
+        let deps: Vec<String> = resolved_packages_at(&deps_dir, roots, trust_real_dirs, depth + 1)
+            .into_iter()
+            .filter(|(n, _)| own.as_deref() != Some(n.as_str()))
+            .map(|(n, t)| format!("{n} {t}"))
+            .collect();
         if !deps.is_empty() {
             key.push_str(&format!(" bound:[{}]", deps.join("; ")));
         }
@@ -1973,7 +1987,8 @@ mod tests {
     }
 
     /// A copy the build root made to bind a package to the build's type libraries (`.bitx-packages/<name>@<version>+
-    /// types<n>`) is in the keys by what it's bound to, not by the order the build made it in (`n`).
+    /// types<n>/node_modules/<name>`, its dependencies beside it) is in the keys by what it's bound to, not by the
+    /// order the build made it in (`n`).
     #[cfg(unix)]
     #[test]
     fn a_made_copy_is_in_the_keys_by_the_type_library_its_bound_to() {
@@ -1987,10 +2002,11 @@ mod tests {
         // the root's @ci/ui is a made copy bound to `types`, `n`th made
         let bind = |n: usize, types: &str| {
             let _ = std::fs::remove_dir_all(caps.join(".bitx-packages"));
-            let made = caps.join(format!(".bitx-packages/@ci/ui@1.0.0+types{n}"));
+            let nm = caps.join(format!(".bitx-packages/@ci/ui@1.0.0+types{n}/node_modules"));
+            let made = nm.join("@ci/ui");
             std::fs::create_dir_all(&made).unwrap();
             std::fs::write(made.join("package.json"), r#"{"name":"@ci/ui","version":"1.0.0"}"#).unwrap();
-            link(&made.join("node_modules/@types/ci-react"), &caps.join(format!("node_modules/.pnpm/@types+ci-react@{types}/node_modules/@types/ci-react")));
+            link(&nm.join("@types/ci-react"), &caps.join(format!("node_modules/.pnpm/@types+ci-react@{types}/node_modules/@types/ci-react")));
             link(&caps.join("node_modules/@ci/ui"), &made);
         };
         bind(0, "18.0.0");
