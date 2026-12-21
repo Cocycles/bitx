@@ -141,9 +141,10 @@ fn module_ids_are_renumbered_by_first_appearance() {
     assert_ne!(renumber_module_ids(a), renumber_module_ids(&a.replace("m.x=10", "m.x=11")));
 }
 
+/// The build's own reuse line of `task` (not the dependencies' compile's, marked `[dependency]`).
 pub(crate) fn reused(out: &str, task: &str) -> Option<String> {
-    let at = out.find(&format!("bitx: {task} reused its cached results for "))?;
-    Some(out[at..].lines().next().unwrap().to_string())
+    let start = format!("bitx: {task} reused its cached results for ");
+    out.lines().find(|l| l.starts_with(&start)).map(String::from)
 }
 
 /// [`reused`] for one env's task: `env`'s line (a task of the same name in two envs has a line for each).
