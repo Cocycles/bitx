@@ -489,7 +489,9 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
         .map(|i| i.id.to_string())
         .collect();
     if !objects && !written.is_empty() {
+        let took = Instant::now();
         let linked = bit_core::install::link(&ws, &written, None);
+        bit_core::progress::log(&format!("import: {} components linked in {:?}", written.len(), took.elapsed()));
         // (the install below links them too: only -x has nothing after it)
         if skip_install {
             linked?;

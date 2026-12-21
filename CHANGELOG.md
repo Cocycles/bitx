@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `import` writes the fetched objects and the components' files side by side instead of one after the other, and
+  reads `.bitmap` once instead of again for each component: importing a scope of ~150 components (3,400 objects,
+  2,700 files) takes about a third of the time it did on a busy machine. What it writes is unchanged.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
