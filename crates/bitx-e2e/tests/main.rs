@@ -167,6 +167,7 @@ mod install_package_root;
 mod install_peers_overrides;
 mod install_public_hoist;
 mod install_plans_once;
+mod install_portable_graphs;
 mod install_preferred_versions;
 mod install_recorded_component_versions;
 mod install_registry;

@@ -1604,6 +1604,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
+    if !r.reresolved.is_empty() {
+        let shown = if verbose { r.reresolved.len() } else { 5 };
+        let more = r.reresolved.len().saturating_sub(shown);
+        let list = r.reresolved.iter().take(shown).cloned().collect::<Vec<_>>().join("; ") + &if more > 0 { format!("; + {more} more") } else { String::new() };
+        println!("\n {} {}  {list}", st.yellow("⚠"), st.bold("resolved again from the registry, not as a component's dependency graph recorded them:"));
+    }
     if !r.resolve_skipped.is_empty() {
         println!("\n {} {}", st.yellow("◌"), st.bold("not resolved yet (unsupported spec)"));
         for s in &r.resolve_skipped {
