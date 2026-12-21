@@ -70,13 +70,13 @@ fn a_graph_integrity_the_registry_does_not_serve_is_replaced_by_the_registrys() 
     let (h, published) = tagged_with_a_foreign_graph_integrity();
     let _ = fs::remove_file(h.path("bit.lock"));
     let out = h.bit("install");
-    assert!(out.contains("accepted the registry's integrity for 1 package"), "{out}");
-    assert!(out.contains(&format!("{PKG}@1.0.0")), "{out}");
+    // one line, naming the package
+    assert!(out.contains(&format!("1 package's locked integrity replaced by the registry's ({PKG}@1.0.0)")) && out.contains("review bit.lock"), "{out}");
     assert!(h.path(&format!("node_modules/{PKG}/package.json")).exists());
     // recorded in bit.lock: the next install has nothing to accept
     assert!(h.read("bit.lock").contains(&published), "{}", h.read("bit.lock"));
     let again = h.bit("install");
-    assert!(!again.contains("accepted the registry's integrity"), "{again}");
+    assert!(!again.contains("locked integrity replaced"), "{again}");
 }
 
 #[test]
@@ -87,7 +87,15 @@ fn a_bit_lock_integrity_the_registry_does_not_serve_still_needs_the_flag() {
     assert!(lock.contains(&published), "{lock}");
     h.write("bit.lock", &lock.replace(&published, BOGUS));
     let out = h.fails("install");
-    assert!(out.contains("--accept-registry-integrity"), "{out}");
+    // said plainly, without the URLs and digests (--verbose has them)
+    assert!(
+        out.contains("integrity check failed: the locked tarball isn't the registry's; the registry's copy verifies against its published integrity; run `")
+            && out.contains(" install --accept-registry-integrity` to use the registry's (recorded in bit.lock)"),
+        "{out}"
+    );
+    assert!(!out.contains("the registry publishes"), "{out}");
+    let verbose = h.fails("install --verbose");
+    assert!(verbose.contains("the registry publishes sha512 ") && verbose.contains("got "), "{verbose}");
     let out = h.bit("install --accept-registry-integrity");
-    assert!(out.contains("accepted the registry's integrity for 1 package"), "{out}");
+    assert!(out.contains(&format!("1 package's locked integrity replaced by the registry's ({PKG}@1.0.0)")), "{out}");
 }
