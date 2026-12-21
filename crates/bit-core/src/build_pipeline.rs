@@ -1129,9 +1129,9 @@ fn root_packages(ws: &Workspace, root: &Path, ws_nm: &Path, ws_root: &HashMap<St
 
 /// A root `@types` package (of `root`, `p` at `copy` in it) that disagrees with `copy`: one whose install binds it to
 /// another copy of `p`, or one `copy`'s install binds to a copy other than the root's - their sibling in the store dir
-/// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`), or for a package the build root fetched, its own
-/// `node_modules` ([`link_fetched_deps`]), linked to the build store's copies: a path is the same package as its build
-/// store copy (`locate`, [`crate::build_store::StoreMap::locate`]).
+/// each is installed in (`.pnpm/<id>/node_modules/@types/<name>`), or for a package in the build root's
+/// `.bitx-packages`, where [`packages_deps_dir`] has them, linked to the build store's copies: a path is the same
+/// package as its build store copy (`locate`, [`crate::build_store::StoreMap::locate`]).
 fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn Fn(&Path) -> Option<PathBuf>) -> Option<String> {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     // (a package's real path and its build store copy's)
@@ -1144,10 +1144,11 @@ fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn
         let b = ids(b);
         ids(a).iter().any(|x| b.contains(x))
     };
-    let sibling = |of: &Path, name: &str| {
+    // (`of`, the package `own`: its dependency `name`)
+    let sibling = |of: &Path, own: &str, name: &str| {
         let r = real(of)?;
         if r.components().any(|c| c.as_os_str() == PACKAGES_DIR) {
-            return real(&r.join("node_modules").join(name));
+            return real(&packages_deps_dir(own, &r).join(name));
         }
         real(&r.parent()?.parent()?.join(name))
     };
@@ -1155,17 +1156,18 @@ fn disagrees(root: &HashMap<String, PathBuf>, p: &str, copy: &Path, locate: &dyn
     names.sort();
     names.into_iter().find(|q| {
         let q_at = &root[q.as_str()];
-        let binds_p = sibling(q_at, p).is_some_and(|b| !same(&b, copy));
-        let binds_q = sibling(copy, q).is_some_and(|b| !same(&b, q_at));
+        let binds_p = sibling(q_at, q, p).is_some_and(|b| !same(&b, copy));
+        let binds_q = sibling(copy, p, q).is_some_and(|b| !same(&b, q_at));
         binds_p || binds_q
     }).cloned()
 }
 
 /// Which copies of the type libraries a package's declarations reach, and copies of packages bound to other ones - as
 /// TypeScript follows them: from a package's declaration files, through the packages they import (its dependencies
-/// as the store links them, beside it: `.pnpm/<id>/node_modules/*`; a package the build root made or fetched, in its
-/// own `node_modules`). A dependency only its code uses isn't followed: it isn't in any compile's program. A package
-/// outside the workspace's store (Bit's runtime) isn't followed either. Each dir and package is read once.
+/// as the store links them, beside it: `.pnpm/<id>/node_modules/*`; a package the build root made or fetched, where
+/// [`packages_deps_dir`] has them). A dependency only its code uses isn't followed: it isn't in any compile's
+/// program. A package outside the workspace's store (Bit's runtime) isn't followed either. Each dir and package is
+/// read once.
 struct TypeBindings<'a> {
     store: &'a crate::build_store::StoreMap,
     in_store: &'a HashMap<String, Vec<PathBuf>>,
@@ -1209,11 +1211,11 @@ impl<'a> TypeBindings<'a> {
             .map(|p| p.to_string())
     }
 
-    /// The dir a package's dependencies are linked in: the store dir holding it, or a package the build root made or
-    /// fetched, its own `node_modules`.
+    /// The dir a package's dependencies are linked in: the store dir holding it, or for a package the build root made
+    /// or fetched, [`packages_deps_dir`].
     fn deps_dir(&self, name: &str, real: &Path) -> Option<PathBuf> {
         if real.starts_with(self.fetched_dir) || real.components().any(|c| c.as_os_str() == PACKAGES_DIR) {
-            return Some(real.join("node_modules"));
+            return Some(packages_deps_dir(name, real));
         }
         self.store.locate(real)?;
         let dir = name.split('/').try_fold(real, |d, _| d.parent())?;
@@ -1281,8 +1283,8 @@ impl<'a> TypeBindings<'a> {
 
     /// A copy of `name` (at its real path `at`) whose declarations reach the copies of `want` only: the workspace
     /// store's copy of its version bound to them (the install's for a component that has them), else one the build
-    /// root makes in `<root>/.bitx-packages` - the package's files, and its dependencies linked as the store has them
-    /// but for those of `want`, and the ones whose declarations reach other copies, bound to them too - as legacy's
+    /// root makes in `<root>/.bitx-packages` ([`made_dir`]) - the package's files, and its dependencies beside it as
+    /// the store has them but for those of `want`, and the ones whose declarations reach other copies, bound to them too - as legacy's
     /// install binds a package's peers to the copies its capsule resolves. None when it can't be made.
     fn rebind(&mut self, name: &str, at: &Path, want: &HashMap<&str, PathBuf>) -> Option<PathBuf> {
         let version = package_version(at)?;
@@ -1309,10 +1311,13 @@ impl<'a> TypeBindings<'a> {
     // (only the compiles see the copy: a package only code reaches it from - another package's runtime dependency on
     // it - still loads the store's, so at run time the two can both load; legacy's install has one copy of each)
     fn make(&mut self, name: &str, at: &Path, version: &str, want: &HashMap<&str, PathBuf>) -> Result<PathBuf> {
-        let dir = made_dir(self.fetched_dir, name, version, &made_tag(self.fetched_dir, at, want))?;
+        // (`<variant>/node_modules/<name>`, its dependencies linked beside it: see [`made_dir`])
+        let nm = made_dir(self.fetched_dir, name, version, &made_tag(self.fetched_dir, at, want))?.join("node_modules");
+        let dir = nm.join(name);
         crate::build_store::copy_package(at, &dir)?;
         let from = self.deps_dir(name, at).ok_or_else(|| anyhow!("its dependencies aren't where the store links them"))?;
-        let deps: Vec<(String, PathBuf)> = self.entries(&from).iter().filter(|(d, r)| !(d == name && r == at)).cloned().collect();
+        // (not itself: the copy is in its place)
+        let deps: Vec<(String, PathBuf)> = self.entries(&from).iter().filter(|(d, _)| d != name).cloned().collect();
         let store = self.store;
         let link_to = |target: &Path, link: &Path| -> Result<()> {
             match store.locate(target) {
@@ -1334,11 +1339,11 @@ impl<'a> TypeBindings<'a> {
         // (a type library its declarations import without depending on it - found by TypeScript up the dirs, where
         // another copy can be - linked beside it too)
         let refs = self.refs_of(at).clone();
-        for (p, copy) in want.iter().filter(|(p, _)| refs.contains(**p) && !linked.iter().any(|l| l == *p)) {
+        for (p, copy) in want.iter().filter(|(p, _)| **p != name && refs.contains(**p) && !linked.iter().any(|l| l == *p)) {
             targets.push((p.to_string(), copy.clone()));
         }
         for (dep, target) in targets {
-            link_to(&target, &dir.join("node_modules").join(&dep))?;
+            link_to(&target, &nm.join(&dep))?;
         }
         Ok(dir.canonical()?)
     }
@@ -1370,10 +1375,28 @@ fn made_tag(fetched_dir: &Path, at: &Path, want: &HashMap<&str, PathBuf>) -> Str
     crate::hash::sha1_hex(text.as_bytes())[..12].to_string()
 }
 
+/// The dir the dependencies of a package in the build root's `.bitx-packages` (`name` at its real path `real`) are
+/// linked in: for a copy the build root made (`<variant>/node_modules/<name>`, [`made_dir`]), the `node_modules` it is
+/// in, beside it; for a package it fetched (`<name>@<version>`), its own `node_modules` ([`link_fetched_deps`]).
+fn packages_deps_dir(name: &str, real: &Path) -> PathBuf {
+    let up = name.split('/').try_fold(real, |d, _| d.parent());
+    match up.filter(|d| d.file_name().is_some_and(|f| f == "node_modules")) {
+        Some(nm) => nm.to_path_buf(),
+        None => real.join("node_modules"),
+    }
+}
+
 /// Where the build root makes its copy of `name` at `version` bound to the build's type libraries (`tag`: which
 /// binding, [`made_tag`]): `<fetched_dir>/<name>@<version>+types<tag>`, always inside `fetched_dir` - a version that
 /// isn't a semver one (a git or `file:` dependency's package.json can say anything, `1.0.0/../../x`) is left out of
 /// the name, and a name that isn't a package name, or a tag that isn't alphanumeric, is an error.
+///
+/// The copy itself goes in that dir's `node_modules/<name>`, its dependencies linked beside it, as an install lays out
+/// a package: a package whose code imports itself by name (its compositions, its dist) resolves itself there, and
+/// Jest's haste map, which takes every `package.json` outside a `node_modules` under its rootDir (the capsules root)
+/// as a package by its name, leaves the copy out - two copies of a package (two bindings), or a copy of a component's
+/// package beside its capsule, were two haste packages of one name ("looked up in the Haste module map … several
+/// different files").
 fn made_dir(fetched_dir: &Path, name: &str, version: &str, tag: &str) -> Result<PathBuf> {
     if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(anyhow!("{tag:?} isn't a copy's tag"));
