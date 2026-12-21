@@ -139,11 +139,13 @@ fn set_bitmap_config(h: &Helper, name: &str, config: Value) {
     h.write(".bitmap", &serde_json::to_string_pretty(&bitmap).unwrap());
 }
 
-/// an env bitx resolves for a component that Bit's runtime can't load (here its code throws, as a package out of
-/// date with its dependencies does; Bit then builds the component with its default env, teambit.harmony/node) is
-/// named in a warning that says to run `bitx install`
+/// an env bitx resolves for a component that Bit's runtime can't load (here a workspace env whose code throws, as a
+/// package out of date with its dependencies does) stops the build before any task runs: Bit would leave the
+/// component on its default env, teambit.harmony/node, and run that env's pipeline on it (its TypeScript compile and
+/// type check, where the env has its own compiler) - hundreds of errors from the wrong env, or a wrong build that
+/// passes. The error names the env, its components and Bit's reason, and says to run `bitx install`.
 #[test]
-fn build_warns_about_an_env_bit_cannot_load() {
+fn build_fails_on_an_env_bit_cannot_load_naming_it_and_why() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
     h.write("node-env/index.ts", NODE_ENV_INDEX);
@@ -153,8 +155,65 @@ fn build_warns_about_an_env_bit_cannot_load() {
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit("install");
     let out = h.run("build --dir build");
-    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains(&format!("{R}/comp1")), "{}", out.out);
+    assert!(out.out.contains("a dependency of the env is missing") && out.out.contains("bitx install"), "{}", out.out);
+    // nothing ran on comp1 with the default env's pipeline
+    assert!(!out.out.contains("of env teambit.harmony/node") && !out.out.contains("TSCompiler"), "{}", out.out);
 }
+
+/// An env with its own pipeline and no TypeScript compile or type check in it (as a babel-only env has), a workspace
+/// component, builds its components with that pipeline: Bit's runtime loads the env from the workspace (its compiled
+/// package), as legacy's build does - never with teambit.harmony/node's, whose TSCompiler type-checks them with
+/// another env's tsconfig and types.
+#[test]
+fn a_workspace_env_builds_its_components_with_its_own_pipeline() {
+    let h = Helper::new_with_scope(R);
+    h.populate_in(R, 1);
+    h.write("own-env/index.ts", "export { OwnPipelineEnv } from './own-env.bit-env';\n");
+    h.write("own-env/own-env.bit-env.ts", OWN_PIPELINE_ENV);
+    h.bit("add own-env");
+    h.bit("env set own-env teambit.envs/env");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/own-env"));
+    h.bit("install");
+    let out = h.run("build --dir build comp1");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("of env {R}/own-env")) && !out.out.contains("of env teambit.harmony/node"), "{}", out.out);
+    // the build's tasks are the env's (and Bit's own): no TypeScript compile. (The env's own compile, as a dependency
+    // of the build's, runs before it with the env's env, teambit.envs/env: its lines say `[dependency]`.)
+    let tasks: Vec<&str> = out.out.lines().filter(|l| l.starts_with("✔ (") || l.starts_with("✖ (")).collect();
+    assert!(tasks.iter().any(|l| l.contains("[Own Env: Transpile]")) && !tasks.iter().any(|l| l.contains("TSCompiler")), "{}", out.out);
+}
+
+/// A harmony-style env whose pipeline is one task of its own (no compiler task).
+const OWN_PIPELINE_ENV: &str = r#"import * as fs from 'fs';
+import * as path from 'path';
+
+class Transpile {
+  readonly aspectId = 'remote-scope/own-env';
+  readonly name = 'Transpile';
+  readonly description = 'stands in for a babel compile';
+  async execute(context: any) {
+    const componentsResults = context.capsuleNetwork.seedersCapsules.map((c: any) => {
+      fs.mkdirSync(path.join(c.path, 'dist'), { recursive: true });
+      fs.copyFileSync(path.join(c.path, 'index.js'), path.join(c.path, 'dist', 'index.js'));
+      return { component: c.component };
+    });
+    return { componentsResults };
+  }
+}
+
+export class OwnPipelineEnv {
+  name = 'own-pipeline';
+  build() {
+    return { compute: () => [new Transpile()] };
+  }
+}
+
+export default new OwnPipelineEnv();
+"#;
 
 /// A package the workspace's root holds at another version than the components declare - here a deprecated, empty
 /// stub of an `@types` package the workspace's policy pins at the root, while the env gives its components the real
@@ -227,8 +286,23 @@ fn the_build_root_dedupes_the_components_ranges_as_legacy() {
 /// package: its package.json names its componentId) and a component importing an exported component it doesn't have
 /// in the workspace (`@ci/ui.button`). Without them every capsule's TypeScript compile fails on TS2307. The versions'
 /// pipeline (`snap --build`, as CI's merge builds) lays out its capsules root the same way.
+/// (comp1 stays on the default env: the env can't load here - `an_env_whose_component_dependency_bit_cannot_fetch_fails_the_build`)
 #[test]
 fn the_build_root_has_the_components_external_component_packages() {
+    let h = workspace_with_external_component_packages(false);
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+    let root = capsules_root(&h);
+    for p in ["@ci/envs.base", "@ci/ui.button"] {
+        assert_eq!(package_version(&root.join("node_modules").join(p)), "1.0.0", "{p}");
+    }
+    let out = h.run("snap --build -m first");
+    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+}
+
+/// A workspace env importing `@ci/envs.base` (a component package) and comp1 importing `@ci/ui.button`, both
+/// installed from the registry; the scopes of their components don't exist. `env_on_comp1`: comp1 on the env.
+fn workspace_with_external_component_packages(env_on_comp1: bool) -> Helper {
     let h = Helper::new_with_scope(R);
     let reg = h.npm_registry(&["@ci", "@types"]);
     reg.publish_default_env_types(&h);
@@ -244,16 +318,25 @@ fn the_build_root_has_the_components_external_component_packages() {
     set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
     h.write("comp1/index.ts", "import { button } from '@ci/ui.button';\n\nexport const label: string = button();\n");
     h.bit("add comp1");
-    h.bit(&format!("env set comp1 {R}/node-env"));
-    h.bit("install @ci/envs.base@1.0.0 @ci/ui.button@1.0.0");
-    let out = h.run("build --dir build");
-    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
-    let root = capsules_root(&h);
-    for p in ["@ci/envs.base", "@ci/ui.button"] {
-        assert_eq!(package_version(&root.join("node_modules").join(p)), "1.0.0", "{p}");
+    if env_on_comp1 {
+        h.bit(&format!("env set comp1 {R}/node-env"));
     }
-    let out = h.run("snap --build -m first");
-    assert!(out.ok && !out.out.contains("TS2307"), "{}", out.out);
+    h.bit("install @ci/envs.base@1.0.0 @ci/ui.button@1.0.0");
+    h
+}
+
+/// A workspace env that imports a component package whose component Bit's runtime can't fetch (here its scope
+/// doesn't exist; a scope it can't reach, or a version that was never exported, alike): Bit loads a workspace env
+/// after building its graph, which imports the objects of the components it depends on, and the failed import left
+/// the env unloaded without a word - its components built with teambit.harmony/node's pipeline. The build stops,
+/// naming the env and the import that failed.
+#[test]
+fn an_env_whose_component_dependency_bit_cannot_fetch_fails_the_build() {
+    let h = workspace_with_external_component_packages(true);
+    let out = h.run("build --dir build");
+    assert!(!out.ok, "{}", out.out);
+    assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("ci.envs/base"), "{}", out.out);
+    assert!(!out.out.contains("of env teambit.harmony/node"), "{}", out.out);
 }
 
 /// The workspace's capsules root (not the preview bundle's dir beside it).
