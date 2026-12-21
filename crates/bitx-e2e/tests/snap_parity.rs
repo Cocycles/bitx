@@ -120,7 +120,11 @@ fn probe_diag(h: &Helper, out: &str) -> String {
 }
 
 fn planned(h: &Helper) -> Vec<String> {
-    let v = version_of(h, "button");
+    planned_of(h, "button")
+}
+
+fn planned_of(h: &Helper, name: &str) -> Vec<String> {
+    let v = version_of(h, name);
     ext(&v, "teambit.pipelines/builder")["data"]["plannedTasks"].as_array().unwrap_or(&vec![]).iter().map(|t| t["taskName"].as_str().unwrap_or_default().to_string()).collect()
 }
 
@@ -291,6 +295,96 @@ fn the_env_probe_reads_the_workspaces_objects_and_node_modules() {
     fake_bit_runtime(&h, &["$objects", "$roots"]);
     let out = h.bit("snap --skip-build -m first");
     assert_eq!(planned(&h), ["true", "true"], "{}", probe_diag(&h, &out));
+}
+
+// ---- the env's answer stored on its Version ----
+
+/// The env [`ENV`] as a real env component (an env file), tagged with the stand-in runtime planning `tasks`: its
+/// Version stores its answer for the components on it. Returns the workspace (the env in it, installed).
+fn tagged_env_component(tasks: &[&str]) -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("custom-env/custom-env.bit-env.js", "module.exports = class CustomEnv { name = 'custom-env'; };\n");
+    h.write("custom-env/index.js", "module.exports = require('./custom-env.bit-env');\n");
+    h.bit("add custom-env");
+    h.bit("envs set custom-env teambit.harmony/empty-env");
+    h.bit("install");
+    fake_bit_runtime(&h, tasks);
+    let out = h.bit("tag --skip-build custom-env -m env");
+    let v = version_of(&h, "custom-env");
+    let stored = &ext(&v, "teambit.envs/envs")["data"]["bitxEnvData"];
+    let names: Vec<&str> = stored["plannedTasks"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert_eq!(names, tasks, "the env's Version stores its answer: {stored}\n{}", probe_diag(&h, &out));
+    assert!(stored["build"].as_str().is_some_and(|b| !b.is_empty()) && stored["v"] == 1, "{stored}");
+    h
+}
+
+/// A component on an env whose Version stores its answer, the cache empty (a fresh CI runner): the snap records the
+/// stored plan without asking the env (the stand-in now plans something else); without the env's Version in the scope
+/// (nothing stored to read), the env is asked as before.
+#[test]
+fn an_env_answer_stored_on_its_version_is_used_without_asking_the_env() {
+    let h = tagged_env_component(&["Compile", "Lint"]);
+    h.bit("export");
+    let ws = h.another_workspace("ws2", R);
+    ws.write("button/index.ts", "export const Button = () => 1;\n");
+    ws.bit("add button");
+    let text = ws.read(".bitmap");
+    let at = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[at..]).unwrap();
+    bitmap["button"]["config"] = json!({ ENV: {}, "teambit.envs/envs": { "env": format!("{R}/custom-env") } });
+    ws.write(".bitmap", &format!("{}{}", &text[..at], serde_json::to_string_pretty(&bitmap).unwrap()));
+    ws.keep(h);
+    fake_bit_runtime(&ws, &["Asked"]);
+    // the env's Version isn't in this scope: nothing stored to read, the env is asked (today's path)
+    let out = ws.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&ws), ["Asked"], "{}", probe_diag(&ws, &out));
+    // with it, and the cache empty: the stored answer, the env not asked
+    ws.bit(&format!("import {R}/custom-env --objects"));
+    fs::remove_dir_all(ws.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&ws, &["Other"]);
+    ws.write("button/index.ts", "export const Button = () => 2;\n");
+    let out = ws.bit("snap --skip-build -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&ws), ["Compile", "Lint"], "{}", probe_diag(&ws, &out));
+    assert!(!env_cache(&ws).exists(), "the env wasn't asked: {}", probe_diag(&ws, &out));
+    let log = fs::read_to_string(ws.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("env data: {ENV} read from the env's version")), "{}", probe_diag(&ws, &out));
+}
+
+/// A workspace env's stored answer serves the workspace's components while the env's build is the one it was stored
+/// for; once the env's code changes, the env is asked again.
+#[test]
+fn a_workspace_envs_stored_answer_is_used_only_for_its_build() {
+    let h = tagged_env_component(&["Compile", "Lint"]);
+    h.write("card/index.ts", "export const card = 1;\n");
+    h.bit("add card");
+    h.bit(&format!("envs set card {R}/custom-env"));
+    fs::remove_dir_all(h.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&h, &["Other"]);
+    let out = h.bit("snap --skip-build card -m first --ignore-issues NonLoadedEnv");
+    assert_eq!(planned_of(&h, "card"), ["Compile", "Lint"], "{}", probe_diag(&h, &out));
+    // the env edited (another build): its stored answer isn't for it
+    h.write("custom-env/custom-env.bit-env.js", "module.exports = class CustomEnv { name = 'custom-env'; v = 2; };\n");
+    h.write("card/index.ts", "export const card = 2;\n");
+    let out = h.bit("snap --skip-build card -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned_of(&h, "card"), ["Other"], "{}", probe_diag(&h, &out));
+}
+
+/// The install's background warm-up (`__warm-env-data`, run here in the foreground) asks the envs the workspace's
+/// components were snapped with and caches their answers: the next snap asks nothing.
+#[test]
+fn the_warm_up_caches_the_envs_answers_for_the_next_snap() {
+    let h = on_custom_env();
+    fake_bit_runtime(&h, &["Compile"]);
+    h.bit("snap --skip-build -m first");
+    fs::remove_dir_all(h.root.join("home/.bitx/env-data")).unwrap();
+    fake_bit_runtime(&h, &["Compile", "JestTest"]);
+    h.bit("__warm-env-data");
+    assert!(fs::read_to_string(env_cache(&h)).is_ok_and(|c| c.contains("JestTest")), "{}", probe_diag(&h, ""));
+    // (the env would answer otherwise now: the snap reads the warm-up's answer)
+    fake_bit_runtime(&h, &["Other"]);
+    h.write("button/index.ts", "export const Button = () => 2;\n");
+    let out = h.bit("snap --skip-build -m second --ignore-issues NonLoadedEnv");
+    assert_eq!(planned(&h), ["Compile", "JestTest"], "{}", probe_diag(&h, &out));
 }
 
 // ---- bit-app application data ----
