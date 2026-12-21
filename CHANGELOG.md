@@ -61,6 +61,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   reported as "planned without a dependency they declare").
 - `install` no longer links a published component package with what the component depended on in the workspace that
   snapped a dependent (its dev packages included): it gets what its package declares.
+- `check-types` checks a file with the root `tsconfig.json` only when that config takes it in (its `include` or
+  `files`, minus `exclude`); other files are checked as if it weren't there, as Bit's tsserver does. It reported
+  strict-mode errors on components outside the config's `include`, and missed the `esModuleInterop` ones.
 
 ### Added
 

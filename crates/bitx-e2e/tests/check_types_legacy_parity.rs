@@ -73,3 +73,36 @@ fn core_env_components_are_checked_with_legacys_options() {
     assert!(h.path("node_modules/@teambit/bit").exists());
     assert_eq!(diagnostics(&h), legacy, "after bitx install");
 }
+
+/// A root tsconfig.json (strict, esModuleInterop) whose `include` lists one component's directory: that component's
+/// files are checked with it, the other's as legacy's tsserver checks a file its nearest tsconfig.json doesn't
+/// include - in the inferred project (no strict, no esModuleInterop), not with the root config.
+#[test]
+fn a_root_tsconfig_checks_only_the_files_it_includes() {
+    let h = Helper::new();
+    for c in ["covered", "outside"] {
+        h.write(&format!("{c}/{c}.ts"), CHECKED);
+        h.write(&format!("{c}/cjs-only.d.ts"), "declare function cjsOnly(input: string): string;\nexport = cjsOnly;\n");
+        h.write(&format!("{c}/index.ts"), &format!("export * from './{c}';\n"));
+    }
+    h.bit("add covered outside");
+    h.bit("env set covered teambit.react/react");
+    h.bit("env set outside teambit.react/react");
+    h.write("tsconfig.json", r#"{ "compilerOptions": { "strict": true, "esModuleInterop": true, "target": "es2019", "module": "commonjs" }, "include": ["covered"] }"#);
+    let found = diagnostics(&h);
+    let of = |c: &str| found.iter().filter(|d| d.0.starts_with(&format!("{c}/"))).map(|d| d.3).collect::<Vec<_>>();
+    // outside the include: the inferred project's TS1259 only
+    assert_eq!(of("outside"), vec![1259], "{found:?}");
+    // inside: the root config's strict mode (implicit any's, undefined into a string), and esModuleInterop's default import
+    let covered = of("covered");
+    for code in [7006, 7031, 2322] {
+        assert!(covered.contains(&code), "TS{code} in covered: {found:?}");
+    }
+    assert!(!covered.contains(&1259), "{found:?}");
+
+    // a component the config doesn't name in `include` but in `files` is checked with it
+    h.write("tsconfig.json", r#"{ "compilerOptions": { "strict": true, "esModuleInterop": true }, "include": ["covered"], "files": ["outside/outside.ts"] }"#);
+    let found = diagnostics(&h);
+    let outside: Vec<u64> = found.iter().filter(|d| d.0 == "outside/outside.ts").map(|d| d.3).collect();
+    assert!(outside.contains(&7006) && !outside.contains(&1259), "{found:?}");
+}

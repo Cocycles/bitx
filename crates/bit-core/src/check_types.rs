@@ -44,12 +44,15 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
     let bitmap = ws.bitmap()?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
-    // project per component: its own tsconfig.json (or one above it), else its env's generated one
+    // project per file: the component's own tsconfig.json (or one above it) when it takes the file in, else its env's
+    // generated one
     let mut env_projects: Option<std::collections::BTreeMap<String, std::path::PathBuf>> = None;
     // (project, Mocha's types first): components sharing a tsconfig whose envs test with Mocha get its
     // globals ahead of Jest's (Jest's `describe` leaves `this` untyped; Bit's own aspects call this.timeout())
     let mut groups: std::collections::BTreeMap<(Option<std::path::PathBuf>, bool), Vec<String>> = Default::default();
     let mut mocha_envs: std::collections::HashMap<std::path::PathBuf, bool> = Default::default();
+    // each tsconfig.json on disk: the files it takes in (read once)
+    let mut covers: std::collections::HashMap<std::path::PathBuf, Option<TsconfigFiles>> = Default::default();
     let mut total = 0;
     for e in bitmap.entries.iter().filter(|e| ids.contains(&e.id())) {
         let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{}/", e.root_dir()))).cloned().collect();
@@ -76,9 +79,19 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
                 types.iter().any(|t| t == "mocha") && !types.iter().any(|t| t == "jest")
             })
         });
-        let project = tsconfig_above(&ws.root, &ws.root.join(e.root_dir())).or(env_project);
+        // a tsconfig.json on disk checks the files it takes in (its include/files, minus exclude); the rest are checked
+        // as if it weren't there - tsserver puts a file its nearest tsconfig.json doesn't include in an inferred project
+        let on_disk = tsconfig_above(&ws.root, &ws.root.join(e.root_dir()));
+        let covering = on_disk.as_ref().and_then(|p| covers.entry(p.clone()).or_insert_with(|| TsconfigFiles::read(p)).as_ref());
         total += files.len();
-        groups.entry((project, mocha)).or_default().extend(files);
+        for f in files {
+            let project = match (&on_disk, covering) {
+                (Some(_), Some(c)) if !c.covers(std::path::Path::new(&f)) => env_project.clone(),
+                (Some(p), _) => Some(p.clone()),
+                (None, _) => env_project.clone(),
+            };
+            groups.entry((project, mocha)).or_default().push(f);
+        }
     }
     let mut report = CheckReport { components: ids.to_vec(), files: total, diagnostics: vec![], ts_version: String::new() };
     if groups.is_empty() {
@@ -243,6 +256,126 @@ fn ts_server_dir(nm: &std::path::Path) -> Option<std::path::PathBuf> {
     found.pop().and_then(|(_, d)| d.canonical().ok())
 }
 
+/// The files a tsconfig.json takes in, as TypeScript reads its `files`, `include` and `exclude` (each from the nearest
+/// config of its `extends` chain that sets it, relative to that config): a file in `files`, or one `include` matches
+/// and `exclude` doesn't. Neither `files` nor `include`: everything under the config's directory.
+struct TsconfigFiles {
+    files: std::collections::HashSet<std::path::PathBuf>,
+    include: globset::GlobSet,
+    exclude: globset::GlobSet,
+}
+
+impl TsconfigFiles {
+    /// None when the config can't be read: it's taken to cover every file below it, as before.
+    fn read(config: &std::path::Path) -> Option<Self> {
+        type Patterns = Option<(std::path::PathBuf, Vec<String>)>;
+        let (mut files, mut include, mut exclude): (Patterns, Patterns, Patterns) = (None, None, None);
+        let mut at = config.to_path_buf();
+        // (bounded: a config that extends itself)
+        for _ in 0..16 {
+            let v = crate::workspace::jsonc::parse(&std::fs::read_to_string(&at).ok()?).ok()?;
+            let dir = at.parent()?.to_path_buf();
+            let list = |k: &str| v[k].as_array().map(|a| (dir.clone(), a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()));
+            files = files.or_else(|| list("files"));
+            include = include.or_else(|| list("include"));
+            exclude = exclude.or_else(|| list("exclude"));
+            // `extends`: a path (a package's config isn't followed); an array's last config is the nearest base
+            let base = match &v["extends"] {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(a) => a.iter().rev().find_map(|x| x.as_str().map(String::from)),
+                _ => None,
+            };
+            match base.filter(|b| b.starts_with('.') || std::path::Path::new(b).is_absolute()) {
+                Some(b) => {
+                    // (`./base` names `./base.json` when there's no such file; `tsconfig.base` keeps its own dot)
+                    let p = dir.join(&b);
+                    at = if p.is_file() {
+                        p
+                    } else {
+                        let mut with_json = p.into_os_string();
+                        with_json.push(".json");
+                        with_json.into()
+                    };
+                }
+                None => break,
+            }
+        }
+        let own_dir = config.parent()?.to_path_buf();
+        // no `files` and no `include`: everything; `files` alone: those files only
+        let include = match (&files, include) {
+            (_, Some(i)) => i,
+            (None, None) => (own_dir.clone(), vec!["**/*".to_string()]),
+            (Some(_), None) => (own_dir.clone(), vec![]),
+        };
+        let exclude = exclude.unwrap_or_else(|| (own_dir.clone(), ["node_modules", "bower_components", "jspm_packages"].map(String::from).to_vec()));
+        Some(TsconfigFiles {
+            files: files.map(|(dir, l)| l.iter().map(|f| normalize(&dir.join(f))).collect()).unwrap_or_default(),
+            include: glob_set(include, false)?,
+            exclude: glob_set(exclude, true)?,
+        })
+    }
+
+    fn covers(&self, file: &std::path::Path) -> bool {
+        let file = normalize(file);
+        let s = file.to_string_lossy().replace('\\', "/");
+        self.files.contains(&file) || (self.include.is_match(&s) && !self.exclude.is_match(&s))
+    }
+}
+
+/// A tsconfig's `include` or `exclude` patterns (relative to `dir`) as one set: a last segment without a wildcard or an
+/// extension is a directory (the files under it), and an exclude (`under`) matches what's under it too.
+fn glob_set((dir, patterns): (std::path::PathBuf, Vec<String>), under: bool) -> Option<globset::GlobSet> {
+    let mut b = globset::GlobSetBuilder::new();
+    for p in &patterns {
+        let p = p.trim_start_matches("./").trim_end_matches('/');
+        // (the directory itself literal: a `[` in a path isn't a pattern)
+        let (base, rest) = split_literal(&dir, p);
+        let base = globset::escape(base.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
+        let abs = if rest.is_empty() { base } else { format!("{base}/{rest}") };
+        let last = p.rsplit('/').next().unwrap_or(p);
+        let is_dir = !last.contains(['*', '?']) && !last.contains('.');
+        for g in std::iter::once(abs.clone()).chain((is_dir || under).then(|| format!("{abs}/**"))) {
+            b.add(globset::GlobBuilder::new(&g).literal_separator(true).build().ok()?);
+        }
+    }
+    b.build().ok()
+}
+
+/// A pattern's leading segments without a wildcard applied to `dir` (`..` included), and the rest of the pattern.
+fn split_literal(dir: &std::path::Path, pattern: &str) -> (std::path::PathBuf, String) {
+    let mut base = dir.to_path_buf();
+    let mut segments = pattern.split('/').peekable();
+    while let Some(s) = segments.peek() {
+        if s.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        match *s {
+            "" | "." => {}
+            ".." => {
+                base.pop();
+            }
+            s => base.push(s),
+        }
+        segments.next();
+    }
+    (base, segments.collect::<Vec<_>>().join("/"))
+}
+
+/// `a/./b/../c` as `a/c` (TypeScript compares the paths a config names this way).
+fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The nearest tsconfig.json from `dir` up to the workspace root.
 fn tsconfig_above(root: &std::path::Path, dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut d = Some(dir);
@@ -279,4 +412,56 @@ fn up_to_date(manifest: &std::path::Path) -> Option<(String, Vec<Value>)> {
         }
     }
     Some((v["version"].as_str().unwrap_or_default().to_string(), v["diagnostics"].as_array().cloned()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn scratch(files: &[(&str, &str)]) -> Scratch {
+        let d = std::env::temp_dir().join(format!("bitx-tsconfig-{}", uuid::Uuid::new_v4().simple()));
+        for (rel, text) in files {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        Scratch(d)
+    }
+
+    fn covered(d: &std::path::Path, config: &str, files: &[&str]) -> Vec<bool> {
+        let c = TsconfigFiles::read(&d.join(config)).expect("readable");
+        files.iter().map(|f| c.covers(&d.join(f))).collect()
+    }
+
+    #[test]
+    fn include_and_exclude_pick_the_files() {
+        let s = scratch(&[("tsconfig.json", r#"{ "compilerOptions": { "strict": true }, "include": ["a/**/*", "b"], "exclude": ["a/skip"] }"#)]);
+        assert_eq!(covered(&s.0, "tsconfig.json", &["a/x.ts", "a/deep/y.tsx", "b/z.ts", "a/skip/w.ts", "c/v.ts", "x.ts"]), [true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn no_include_takes_everything_but_node_modules_and_files_alone_only_those() {
+        let s = scratch(&[("tsconfig.json", "{ // a comment\n \"compilerOptions\": {} }"), ("f/tsconfig.json", r#"{ "files": ["./one.ts", "../two.ts"] }"#)]);
+        assert_eq!(covered(&s.0, "tsconfig.json", &["x.ts", "a/b/c.ts", "node_modules/p/index.ts"]), [true, true, false]);
+        assert_eq!(covered(&s.0, "f/tsconfig.json", &["f/one.ts", "two.ts", "f/other.ts"]), [true, true, false]);
+    }
+
+    #[test]
+    fn include_comes_from_the_extended_config_relative_to_it() {
+        let s = scratch(&[("base/tsconfig.base.json", r#"{ "include": ["../src"] }"#), ("tsconfig.json", r#"{ "extends": "./base/tsconfig.base" }"#), ("own/tsconfig.json", r#"{ "extends": "../base/tsconfig.base.json", "include": ["here"] }"#)]);
+        assert_eq!(covered(&s.0, "tsconfig.json", &["src/a.ts", "other/b.ts"]), [true, false]);
+        assert_eq!(covered(&s.0, "own/tsconfig.json", &["own/here/a.ts", "src/a.ts"]), [true, false]);
+    }
+
+    #[test]
+    fn an_unreadable_config_is_none() {
+        let s = scratch(&[("tsconfig.json", "{ not json")]);
+        assert!(TsconfigFiles::read(&s.0.join("tsconfig.json")).is_none());
+    }
 }
