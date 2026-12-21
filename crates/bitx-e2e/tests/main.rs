@@ -164,6 +164,7 @@ mod install_legacy;
 mod install_missing_dependencies_legacy;
 mod install_npm_config;
 mod install_package_root;
+mod install_peer_within_ranges;
 mod install_peers_overrides;
 mod install_public_hoist;
 mod install_plans_once;

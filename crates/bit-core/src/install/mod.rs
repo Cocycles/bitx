@@ -1268,10 +1268,32 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     };
     let env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>> = if plan_only || lockfile_only { None } else { Some(&env_store_dir) };
     let t_envs = Instant::now();
-    let (env_peers, envs_unplanned) = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
+    let EnvRootPeers { peers: env_peers, supported: env_supported, unplanned: envs_unplanned } = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
     crate::progress::log(&format!("install: envs' peers read in {} ms{}", t_envs.elapsed().as_millis(), if envs_unplanned { " (an env not in the store yet)" } else { "" }));
     report.envs_unplanned = envs_unplanned;
     let peers_new: Vec<(String, String)> = env_peers.into_iter().filter(|(n, _)| !root_wanted.iter().any(|(w, _)| w == n)).collect();
+    // a root version of an env peer outside what the envs support - and what no component declares a range for itself
+    // - goes, so the env's version is resolved: stored graphs recorded user-event 14.6.15, every env (and component)
+    // now asks for ^13.5.0. Kept, it was the only version the peer plan had, so the workspace got it, reported as a
+    // conflict - though 13.5.x satisfies everyone
+    for (name, _) in &peers_new {
+        let ranges: Vec<range::Range> = env_supported.get(name).into_iter().flatten().filter_map(|r| range::Range::parse(r)).collect();
+        let Some(votes) = root_votes.get_mut(name).filter(|_| !ranges.is_empty()) else { continue };
+        // (a range a component declares - not the peer range its env gives it, nor the version detected from what's
+        // installed (`auto`: the very version in question) - keeps the versions it allows)
+        let own: Vec<range::Range> = status_report
+            .components
+            .iter()
+            .flat_map(|st| st.issues.ordered.packages.iter())
+            .filter(|p| p.name == *name && !p.version.is_empty() && p.source != "auto" && (p.source != "env" || p.lifecycle != "peer"))
+            .filter_map(|p| range::Range::parse(&p.version))
+            .collect();
+        let keep = |v: &crate::semver::Semver| ranges.iter().all(|r| r.satisfies(v)) || own.iter().any(|r| r.satisfies(v));
+        votes.retain(|id, _| parse_node_id(peers::split_node_id(id).0).and_then(|(_, v)| crate::semver::Semver::parse(&v)).is_some_and(|v| keep(&v)));
+        if votes.is_empty() {
+            root_votes.remove(name);
+        }
+    }
     // an env peer the root has at another version only because a component's peer range resolved it (to the newest it
     // allows: react 19.3.1) before the env's env.jsonc was read - a first install, which installs the env itself - is
     // the env's version (react 19.2.4), as legacy's build capsule installs it: else react-dom, which no component
@@ -5740,7 +5762,7 @@ fn env_peers_to_root(
     ws_packages: &HashMap<String, &WsComponent>,
     root_deps: &BTreeMap<String, String>,
     env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>>,
-) -> (Vec<(String, String)>, bool) {
+) -> EnvRootPeers {
     let ids: HashSet<&ComponentId> = comps.iter().map(|c| &c.id).collect();
     // (each env with the version its components use: an env not installed yet is read from the store at it)
     // (the version status reads, else the one the component's Version records on its env's extension entry)
@@ -5752,6 +5774,7 @@ fn env_peers_to_root(
     // package → version → the envs asking for it; and the flags any env sets
     let mut versions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut singleton: HashSet<String> = HashSet::new();
+    let mut supported: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unplanned = false;
     for env in &envs {
         // (core envs are Bit's: their peers come with its runtime)
@@ -5792,6 +5815,8 @@ fn env_peers_to_root(
                 continue;
             }
             versions.entry(name.to_string()).or_default().entry(version.to_string()).or_default().insert(env.clone());
+            // (what the env supports: its supportedRange, else its version - a plain range is both)
+            supported.entry(name.to_string()).or_default().push(p["supportedRange"].as_str().filter(|r| !r.is_empty()).unwrap_or(version).to_string());
             if p["workspaceSingleton"] == true || p["override"] == true || p["overrides"] == true {
                 singleton.insert(name.to_string());
             }
@@ -5811,7 +5836,18 @@ fn env_peers_to_root(
             out.push((name, v));
         }
     }
-    (out, unplanned)
+    supported.retain(|name, _| out.iter().any(|(n, _)| n == name));
+    EnvRootPeers { peers: out, supported, unplanned }
+}
+
+/// [`env_peers_to_root`]'s result.
+struct EnvRootPeers {
+    /// (name, version) for the root
+    peers: Vec<(String, String)>,
+    /// each of those peers → what every env declaring it supports (its `supportedRange`, else its `version`)
+    supported: BTreeMap<String, Vec<String>>,
+    /// an env a component uses wasn't installed yet (its env.jsonc unread)
+    unplanned: bool,
 }
 
 /// The roots kept from recorded graphs, the most voted version of each (name → [(version, node id)]): what a
