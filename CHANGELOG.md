@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `ci init` lists the component issues the workspace already has that would fail every CI run from the first
+  (dependency cycles, relative imports between components, and the like) and, with `--ignore-existing-issues` or a yes
+  on a terminal, adds them to workspace.jsonc's `teambit.component/issues` `ignoreIssues`, saying what it added.
+  Nothing is ignored without one of them.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists

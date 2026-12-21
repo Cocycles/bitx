@@ -3044,10 +3044,10 @@ impl Cli {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
-            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode }) => {
+            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode, ignore_existing_issues }) => {
                 use crate::ci_cmds::CiProvider as P;
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
-                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
+                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode, ignore_existing_issues })
             }
             Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, no_cache, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
                 ci_create_scopes(create_scopes);
@@ -4407,6 +4407,11 @@ pub enum CiCmd {
         /// it, a CI file bitx wrote keeps its mode
         #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode, conflicts_with = "check")]
         release_mode: Option<crate::ci_cmds::ReleaseMode>,
+        /// add the component issues the workspace already has, which would fail every CI run (circular dependencies,
+        /// relative imports between components, ...), to workspace.jsonc's `teambit.component/issues` `ignoreIssues`
+        /// without asking. Init lists them either way; on a terminal it asks
+        #[arg(long, conflicts_with = "check")]
+        ignore_existing_issues: bool,
     },
     /// Tags and exports new versions after a pull request is merged, commits .bitmap, archives the PR lane
     Merge {

@@ -628,3 +628,43 @@ fn the_release_pull_request_is_opt_in() {
     m.bit("ci init --github --release-mode on-merge");
     assert!(!fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"));
 }
+
+/// Component issues the workspace already has, which would fail every run (a dependency cycle), are listed; they go
+/// into workspace.jsonc's ignoreIssues only on --ignore-existing-issues (or a yes on a terminal), said with what was
+/// added - never silently.
+#[test]
+fn existing_component_issues_are_listed_and_ignored_only_when_asked() {
+    let h = Helper::new();
+    h.populate(2);
+    h.write("comp2/index.js", "module.exports = require('@my-scope/comp1');");
+    repo_at(&h, &h.ws, "main");
+    let listed = "CircularDependencies  2 components: my-scope/comp1, my-scope/comp2";
+
+    let out = h.bit("ci init --github --dry-run");
+    assert!(out.contains(listed), "{out}");
+    assert!(out.contains("dry-run: workspace.jsonc would get with --ignore-existing-issues: \"teambit.component/issues\": { \"ignoreIssues\": [\"CircularDependencies\"] }"), "{out}");
+    assert!(!h.read("workspace.jsonc").contains("CircularDependencies"));
+
+    // no flag, no terminal: listed with the way out, nothing ignored
+    let out = h.bit("ci init --github");
+    assert!(out.contains("components already have issues that fail every CI run") && out.contains(listed), "{out}");
+    assert!(out.contains("ci init --ignore-existing-issues"), "{out}");
+    assert!(!h.read("workspace.jsonc").contains("CircularDependencies"));
+    assert!(out.contains("git add .github/workflows/bit.yml &&"), "{out}");
+
+    // the flag: added, said, and the commit step takes workspace.jsonc along (the CI file is up to date)
+    let out = h.bit("ci init --github --ignore-existing-issues");
+    assert!(out.contains(listed), "{out}");
+    assert!(out.contains("added to workspace.jsonc: \"teambit.component/issues\": { \"ignoreIssues\": [\"CircularDependencies\"] }"), "{out}");
+    assert!(out.contains("git add workspace.jsonc &&"), "{out}");
+    let config = h.read("workspace.jsonc");
+    // (added to the list the workspace already has, which stays)
+    assert!(config.contains("\"ignoreIssues\": [\"MissingManuallyConfiguredPackages\",\"CircularDependencies\"]"), "{config}");
+    // the workspace's own settings are kept as they were
+    assert!(config.contains("\"defaultScope\": \"my-scope\""), "{config}");
+
+    // ignored now: status has no blocker left, and init has nothing more to offer
+    h.bit("status --fail-on-error");
+    let out = h.bit("ci init --github");
+    assert!(!out.contains("issues that fail every CI run"), "{out}");
+}
