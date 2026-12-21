@@ -20,6 +20,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   component's env, naming the env, its components and the error Bit's loader swallowed. It used to warn and build
   those components with `teambit.harmony/node`'s pipeline, a TypeScript compile and type check with another env's
   tsconfig and types: hundreds of errors from the wrong env, or a passing build with the wrong output.
+  `BITX_BUILD_ENV_FALLBACK=1` keeps that behavior.
 
 ## [0.1.0-beta.4] - 2026-12-21
 
