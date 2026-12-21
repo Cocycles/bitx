@@ -171,7 +171,7 @@ fn sign_reuse_capsules_builds_in_the_kept_workspace_as_it_is() {
 
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --keep-workspace"));
     assert!(ok, "{out}");
-    let kept = PathBuf::from(fs::read_to_string(scope.join("tmp/sign-last")).unwrap().trim());
+    let kept = PathBuf::from(fs::read_to_string(scope.join("tmp/.bitx-last-sign")).unwrap().trim());
     assert!(kept.join(".bitmap").is_file(), "{}", kept.display());
     let source = files_under(&kept).into_keys().find(|k| k.ends_with("comp1/index.ts") && !k.contains("node_modules")).unwrap_or_else(|| panic!("no comp1/index.ts in {}", kept.display()));
     fs::write(kept.join(&source), "export const answer = (): string => 'edited-in-workspace';\n").unwrap();

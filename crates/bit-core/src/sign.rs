@@ -116,7 +116,7 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
         std::env::set_var("BITX_INSTALL_CAPSULES", "1");
     }
     let repo = Repository::open(scope_dir)?;
-    // the workspace a kept sign leaves is named in `<build root>/sign-last`: `--reuse-capsules` builds in it again
+    // the workspace a kept sign leaves is named in `<build root>/.bitx-last-sign`: `--reuse-capsules` builds in it again
     let last = build_root(scope_dir).join(LAST_SIGN);
     let ws_dir = if opts.reuse_capsules {
         let kept = std::fs::read_to_string(&last).ok().map(|s| PathBuf::from(s.trim())).filter(|d| d.join(".bitmap").is_file());
@@ -142,8 +142,9 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
     Ok(result)
 }
 
-/// The file in the build root naming the workspace the last kept sign left (see [`SignOptions::reuse_capsules`]).
-const LAST_SIGN: &str = "sign-last";
+/// The file in the build root naming the workspace the last kept sign left (see [`SignOptions::reuse_capsules`]). (not
+/// `sign-*`: that's the build workspaces' and their trash's names, which tools listing the build root look for)
+const LAST_SIGN: &str = ".bitx-last-sign";
 
 fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String], opts: &SignOptions, ws_dir: &Path, lane: Option<&crate::heads::LaneId>) -> Result<Option<SignReport>> {
     let reuse = opts.reuse_capsules;
