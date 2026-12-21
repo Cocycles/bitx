@@ -69,13 +69,13 @@ fn components(h: &Helper, extra: &str) {
 }
 
 /// `bitx build` of every component and of comp1 alone (comp2 outside the build, compiled for it): both type-check,
-/// each output returned.
+/// each output returned. (An `unloadable_env`'s components build with teambit.harmony/node: BITX_BUILD_ENV_FALLBACK.)
 fn builds(h: &Helper) -> Vec<String> {
     h.bit("compile");
     ["build --dir build", "build comp1"]
         .iter()
         .map(|line| {
-            let out = h.run(line);
+            let out = h.run_with(line, &[FALLBACK]);
             assert!(out.ok && !out.out.contains("error TS"), "{line}:\n{}", out.out);
             out.out
         })
@@ -99,6 +99,10 @@ export class NodeEnv {
   }
 }
 ";
+
+/// A build that goes on with teambit.harmony/node for the components of an env Bit can't load, as legacy's does
+/// (bitx stops by default).
+const FALLBACK: (&str, &str) = ("BITX_BUILD_ENV_FALLBACK", "1");
 
 /// An env at `dir` composing Bit's node env whose policy gives its components `@types/ci-react` at `types` (as a
 /// React env's policy gives `@types/react`), and which Bit can't load: its components build with
@@ -304,7 +308,7 @@ fn a_cached_lint_is_reused_for_the_build_roots_binding_it_ran_with_only() {
     let lint = |with: &str| {
         builds.set(builds.get() + 1);
         let dump = h.root.join(format!("dumps/{}", builds.get()));
-        let out = h.run_with(&format!("build comp1 {with}"), &[("BITX_TASK_CACHE_DUMP", &dump.to_string_lossy())]);
+        let out = h.run_with(&format!("build comp1 {with}"), &[("BITX_TASK_CACHE_DUMP", &dump.to_string_lossy()), FALLBACK]);
         assert!(out.ok && !out.out.contains("error TS") && out.out.contains("StandInLint"), "{with}:\n{}", out.out);
         let root = capsules_root(&h);
         let ui = real(&root.join("node_modules/@ci/ui"));
