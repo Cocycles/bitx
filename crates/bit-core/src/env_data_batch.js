@@ -187,6 +187,8 @@ async function main() {
 
     // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
     guardDependenciesCache(bitDir);
+    // (an old aspect env's `babelCompiler.createTask()`: it loads, so its data is its own, not NonLoadedEnv)
+    shimBabelCreateTask();
     timings.setup = since();
     const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
     const harmony = await loadBit(dir);
