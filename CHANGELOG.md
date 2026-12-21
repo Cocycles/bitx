@@ -42,6 +42,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
+  named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
+  helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
+  now read from the object the file exports (`export const X = {…}`, `export default {…}`, `X.from({…})`,
+  `new X({…})`), its own properties only, as Bit does; a file without one keeps the old lookup.
 
 ## [0.1.0-beta.5] - 2026-12-23
 
