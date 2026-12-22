@@ -43,11 +43,97 @@ pub fn publish_event(scope_path: &Path, name: &str) {
 /// How often a workspace without a .bitmap re-reads its manifests for added or removed components.
 const MANIFEST_RESCAN: Duration = Duration::from_secs(2);
 
-/// How often the component dirs are polled, besides the OS's file events.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the component dirs are polled, besides the OS's file events. (A poll of a 500-component workspace's
+/// ~7.6k entries took ~0.2 s under load: every second, ~6% of a core; every 2 s, half that, and an edit the OS's
+/// events lost is still compiled within ~2 s.)
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The dirs whose changes are no component's: a change in one is dropped, and the poll doesn't walk them.
+const SKIPPED_DIRS: &[&str] = &["node_modules", "dist", ".bit", ".git", "public", "artifacts"];
 
 fn skipped(rel: &Path) -> bool {
-    rel.components().any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "dist" | ".bit" | ".git" | "public" | "artifacts")))
+    rel.components().any(|c| c.as_os_str().to_str().is_some_and(|n| SKIPPED_DIRS.contains(&n)))
+}
+
+/// What the poll compares: a file's modification time and size.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+/// The backup poll: every POLL_INTERVAL, the stamps of what is under the watched roots - but in `SKIPPED_DIRS`, and
+/// without following links - compared with the previous poll's; a path that changed, appeared or went is sent. A
+/// component dir's node_modules alone (links into node_modules/.pnpm) was most of what notify's PollWatcher walked:
+/// following them, half a million entries a second on a 500-component workspace, ~40-70% of a core.
+struct Poller {
+    state: std::sync::Arc<std::sync::Mutex<PollState>>,
+}
+
+#[derive(Default)]
+struct PollState {
+    /// (root, recursive)
+    roots: Vec<(PathBuf, bool)>,
+    seen: std::collections::HashMap<PathBuf, Stamp>,
+}
+
+impl Poller {
+    /// Polls until it's dropped or the receiver is.
+    fn new(tx: mpsc::Sender<PathBuf>) -> Result<Poller> {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(PollState::default()));
+        let weak = std::sync::Arc::downgrade(&state);
+        std::thread::Builder::new().name("bitx watch poll".into()).spawn(move || loop {
+            std::thread::sleep(POLL_INTERVAL);
+            let Some(state) = weak.upgrade() else { break };
+            // (locked through the scan: a root added meanwhile takes its baseline after it, not inside it)
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut now = std::collections::HashMap::with_capacity(st.seen.len());
+            for (root, recursive) in &st.roots {
+                poll_scan(root, *recursive, &mut now);
+            }
+            let changed = now.iter().filter(|(p, s)| st.seen.get(*p) != Some(*s)).map(|(p, _)| p.clone());
+            let gone = st.seen.keys().filter(|p| !now.contains_key(*p)).cloned();
+            for p in changed.chain(gone).collect::<Vec<_>>() {
+                if tx.send(p).is_err() {
+                    return;
+                }
+            }
+            st.seen = now;
+        })?;
+        Ok(Poller { state })
+    }
+
+    /// Polls `root` from now on: what is there now is the baseline (no event for it).
+    fn watch(&self, root: &Path, recursive: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = std::collections::HashMap::new();
+        poll_scan(root, recursive, &mut now);
+        st.seen.extend(now);
+        st.roots.push((root.to_path_buf(), recursive));
+    }
+}
+
+/// `root` (followed if it's a link) and, if it's a dir, its entries - all the way down when `recursive` - into
+/// `into`: links aren't followed below the root, `SKIPPED_DIRS` aren't entered.
+fn poll_scan(root: &Path, recursive: bool, into: &mut std::collections::HashMap<PathBuf, Stamp>) {
+    let stamp = |m: &std::fs::Metadata| (m.modified().ok(), m.len());
+    let Ok(meta) = std::fs::metadata(root) else { return };
+    into.insert(root.to_path_buf(), stamp(&meta));
+    if !meta.is_dir() {
+        return;
+    }
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if e.file_name().to_str().is_some_and(|n| SKIPPED_DIRS.contains(&n)) {
+                continue;
+            }
+            // (DirEntry::metadata doesn't follow links)
+            let Ok(m) = e.metadata() else { continue };
+            if recursive && m.is_dir() {
+                dirs.push(path.clone());
+            }
+            into.insert(path, stamp(&m));
+        }
+    }
 }
 
 /// Watch until the process ends, calling `on_event` after each batch of changes (changes within 100 ms are one).
@@ -65,13 +151,12 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
         }
     };
     let mut watcher = notify::recommended_watcher(handler(tx.clone()))?;
+    // BITX_WATCH_POLL_ONLY=1: no OS events, the poll alone (how a watch does when FSEvents drops them: tests)
+    let os_events = std::env::var("BITX_WATCH_POLL_ONLY").map_or(true, |v| v != "1");
     // a poll of the component dirs (and .bitmap) every second backs the OS events up: FSEvents lags by tens of
-    // seconds under heavy disk load, and a change seen twice is compiled once (the compile cache). Symlinks aren't
-    // followed (notify follows them by default): a component dir's node_modules links into node_modules/.pnpm, and
-    // following them walked every linked package each second - half a million entries, ~40% of a core, on a
-    // 500-component workspace. A component's own files aren't links (a component dir that is a link is still walked)
-    let config = notify::Config::default().with_poll_interval(POLL_INTERVAL).with_follow_symlinks(false);
-    let mut poller = notify::PollWatcher::new(handler(tx), config)?;
+    // seconds under heavy disk load (legacy's watcher logs its buffer overflowing, and misses edits), and a change
+    // seen twice is compiled once (the compile cache)
+    let poller = Poller::new(tx)?;
     // each component's root dir (not the whole workspace: node_modules is huge)
     let component_dirs = |ws: &Workspace| -> Result<Vec<(String, ComponentId)>> {
         let bitmap = ws.bitmap()?;
@@ -97,7 +182,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     // macOS: one FSEvents stream on the whole workspace (node_modules' events are dropped by `skipped`): FSEvents
     // watches trees at no per-directory cost, and notify restarts its stream for every path added to it
     let one_stream = cfg!(target_os = "macos");
-    let watch_new = |dirs: &[(String, ComponentId)], watched: &mut BTreeSet<String>, watcher: &mut notify::RecommendedWatcher, poller: &mut notify::PollWatcher| -> Result<()> {
+    let watch_new = |dirs: &[(String, ComponentId)], watched: &mut BTreeSet<String>, watcher: &mut notify::RecommendedWatcher, poller: &Poller| -> Result<()> {
         for (d, _) in dirs {
             // a nested component's dir is covered by its parent's watch
             if watched.contains(d) || watched.iter().any(|w| d.starts_with(&format!("{w}/"))) {
@@ -105,31 +190,31 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
             }
             let abs = ws.root.join(d);
             if abs.is_dir() {
-                if !one_stream {
+                if !one_stream && os_events {
                     watcher.watch(&abs, RecursiveMode::Recursive)?;
                 }
-                poller.watch(&abs, RecursiveMode::Recursive)?;
+                poller.watch(&abs, true);
                 watched.insert(d.clone());
             }
         }
         Ok(())
     };
-    watch_new(&dirs, &mut watched, &mut watcher, &mut poller)?;
+    watch_new(&dirs, &mut watched, &mut watcher, &poller)?;
     // .bitmap: components added or removed (elsewhere than macOS the root itself, not recursively: node_modules is
     // huge for inotify)
     let bitmap_path = ws.root.join(".bitmap");
-    if one_stream {
+    if os_events && one_stream {
         watcher.watch(&ws.root, RecursiveMode::Recursive)?;
-    } else {
+    } else if os_events {
         let _ = watcher.watch(&ws.root, RecursiveMode::NonRecursive);
     }
     if bitmap_path.is_file() {
-        poller.watch(&bitmap_path, RecursiveMode::NonRecursive)?;
+        poller.watch(&bitmap_path, false);
     }
     // the scope's IPC events (legacy watchScopeFiles: polled, the scope dir is ignored otherwise)
     let events_dir = ws.scope_path.join("events");
     std::fs::create_dir_all(&events_dir)?;
-    poller.watch(&events_dir, RecursiveMode::NonRecursive)?;
+    poller.watch(&events_dir, false);
     let events_dir = events_dir.canonical().unwrap_or(events_dir);
     // components come from the manifests when there's no .bitmap: a new package (its package.json / Cargo.toml /
     // pyproject.toml),
@@ -148,7 +233,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     // poller takes the changed .bitmap as its baseline) - so Ready names it, and later changes come as events
     if let Ok(now) = component_dirs(ws) {
         if now != dirs {
-            let _ = watch_new(&now, &mut watched, &mut watcher, &mut poller);
+            let _ = watch_new(&now, &mut watched, &mut watcher, &poller);
             dirs = now;
         }
     }
@@ -186,7 +271,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
                     let after: BTreeSet<ComponentId> = now.iter().map(|(_, id)| id.clone()).collect();
                     let added: Vec<ComponentId> = after.difference(&before).cloned().collect();
                     let removed: Vec<ComponentId> = before.difference(&after).cloned().collect();
-                    let _ = watch_new(&now, &mut watched, &mut watcher, &mut poller);
+                    let _ = watch_new(&now, &mut watched, &mut watcher, &poller);
                     dirs = now;
                     if !added.is_empty() || !removed.is_empty() {
                         if !added.is_empty() {
@@ -251,4 +336,43 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
             on_event(Event::Compiled { ids: ids.into_iter().collect(), files, ms: t.elapsed().as_millis(), errors });
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_poll_sees_a_component_file_change_but_not_its_node_modules() {
+        let root = std::env::temp_dir().join(format!("bitx-watch-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("comp/index.ts");
+        let dep = root.join("comp/node_modules/dep/index.js");
+        std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+        std::fs::write(&file, "export const a = 1;\n").unwrap();
+        std::fs::write(&dep, "module.exports = 1;\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let poller = Poller::new(tx).unwrap();
+        poller.watch(&root.join("comp"), true);
+        assert!(!poller.state.lock().unwrap().seen.contains_key(&dep), "node_modules was walked");
+        std::fs::write(&dep, "module.exports = 2;\n").unwrap();
+        std::fs::write(&file, "export const a = 22;\n").unwrap();
+        let mut got = Vec::new();
+        let until = Instant::now() + POLL_INTERVAL * 5;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(p) => {
+                    let done = p == file;
+                    got.push(p);
+                    if done {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.contains(&file), "{got:?}");
+        assert!(!got.iter().any(|p| p.components().any(|c| c.as_os_str() == "node_modules")), "{got:?}");
+    }
 }
