@@ -128,6 +128,19 @@ fn an_already_built_version_is_skipped_unless_rebuild() {
     assert!(out.contains("were signed with build-status"), "{out}");
 }
 
+/// Legacy's `--reuse-capsules` (passed out of habit): each sign builds in a new workspace, so there's nothing to reuse -
+/// one warning line says it's ignored, and the sign goes on as without it.
+#[test]
+fn reuse_capsules_is_accepted_and_ignored_with_a_warning() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --reuse-capsules --partial --always-succeed --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    assert_eq!(out.matches("--reuse-capsules is ignored").count(), 1, "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"failed\""), "{out}");
+    assert_eq!(version(&h, &scope, &id)["buildStatus"], "failed");
+}
+
 #[test]
 fn sign_refuses_a_workspace() {
     let (h, id) = exported_unbuilt();

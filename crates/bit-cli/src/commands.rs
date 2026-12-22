@@ -1785,7 +1785,8 @@ enum Cmd {
         /// save the signed components locally on the bare-scope (for debugging)
         #[arg(long)]
         save_locally: bool,
-        /// accepted for legacy's command line (bitx's build directory is its own)
+        /// accepted for legacy's command line, and ignored with a warning: each sign builds in a new workspace, so
+        /// there are no capsules to reuse
         #[arg(long, hide = true)]
         reuse_capsules: bool,
         /// build the specified task(s) only (comma separated): a task's name or its aspect id
@@ -3144,7 +3145,11 @@ impl Cli {
                 let opts = bit_core::from_scope::TagFromScopeOptions { push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, release, pre_id, increment_by, exact: ver, partial };
                 crate::remote_cmds::tag_from_scope(&data, &opts, save_exit_code_file.as_deref())
             }
-            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules: _, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file, report_dir } => {
+            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file, report_dir } => {
+                if reuse_capsules {
+                    // (stderr: stdout is sign's report)
+                    eprintln!("⚠ --reuse-capsules is ignored: each sign builds in a new workspace, so there are no capsules to reuse");
+                }
                 let opts = bit_core::sign::SignOptions {
                     lane,
                     push,
