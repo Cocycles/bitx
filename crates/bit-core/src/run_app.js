@@ -52,7 +52,7 @@ async function main() {
   // through its slots, which picks the wrong component when only this app is loaded)
   const app = application.listApps().find((a) => a.name === appName);
   if (!app) throw new Error(await whyNotRegistered(workspace, application, id, appId, appName));
-  await workspace.setComponentPathsRegExps();
+  await setComponentPathsRegExps(workspace, bitDir);
   const component = await workspace.get(id);
   const envs = harmony.get('teambit.envs/envs');
   const env = await envs.createEnvironment([component]);
@@ -92,6 +92,34 @@ async function main() {
       child.unref();
     } catch {}
   }
+}
+
+/**
+ * The workspace components' packages, left out of the dev server's webpack snapshot (managedPaths): their dist
+ * changes while the app runs. Bit's Workspace.setComponentPathsRegExps gets their names by loading every workspace
+ * component - 11s of a 21s start on a workspace of 528 components, the whole of what bitx logged as the env getting
+ * ready. bitx passes the names instead (BITX_RUN_PACKAGES: a JSON file), and the pattern is built the way Bit
+ * builds it. Without the file or Bit's pattern helper, Bit's own method.
+ */
+async function setComponentPathsRegExps(workspace, bitDir) {
+  let packages = null;
+  let excluder = null;
+  try {
+    packages = JSON.parse(require('fs').readFileSync(process.env.BITX_RUN_PACKAGES, 'utf8'));
+    const ws = path.dirname(require.resolve('@teambit/workspace', { paths: [bitDir] }));
+    excluder = require(require.resolve('@teambit/dependencies.modules.packages-excluder', { paths: [ws] }));
+  } catch {}
+  if (!Array.isArray(packages) || !excluder || typeof excluder.generateNodeModulesPattern !== 'function' || !excluder.PatternTarget) {
+    return workspace.setComponentPathsRegExps();
+  }
+  if (!packages.length) {
+    workspace.componentPathsRegExps = [];
+    return;
+  }
+  const pm = workspace.dependencyResolver && workspace.dependencyResolver.packageManagerName;
+  const isPnpmEnabled = typeof pm === 'undefined' || pm.includes('pnpm');
+  const pattern = excluder.generateNodeModulesPattern({ packages, target: excluder.PatternTarget.WEBPACK, isPnpmEnabled });
+  workspace.componentPathsRegExps = [new RegExp(pattern)];
 }
 
 /**
