@@ -152,6 +152,13 @@ fn packages_only_stored_graphs_describe_are_laid_out_with_their_dependencies() {
     // graph describes (as its peer variant) - that node was laid out bare
     h.bit("install extra@1.0.0");
     assert_eq!(nodes_missing_declared_dependencies(&h), Vec::<String>::new());
+    // ...and every install replaying that bit.lock (the same file an earlier bitx wrote: it records no edges, the plan
+    // derives them): a fresh node_modules, and --force
+    h.remove("node_modules");
+    h.bit("install");
+    assert_eq!(nodes_missing_declared_dependencies(&h), Vec::<String>::new());
+    h.bit("install --force");
+    assert_eq!(nodes_missing_declared_dependencies(&h), Vec::<String>::new());
     // the hoisted copy is the other major: only the links next to each package give it the one it declared
     let hoisted: Value = serde_json::from_str(&h.read("node_modules/.pnpm/node_modules/schema/package.json")).unwrap();
     assert_eq!(hoisted["version"], "1.0.0", "the case needs schema 1 hoisted");
