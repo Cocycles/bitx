@@ -174,6 +174,7 @@ mod install_registry;
 mod install_registry_stall;
 mod install_repair;
 mod install_root_package_json;
+mod install_settles_once;
 mod install_up_to_date;
 mod installing_component_dependency_legacy;
 mod internalize_legacy;

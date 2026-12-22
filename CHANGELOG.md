@@ -6,6 +6,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `install` in a workspace of imported components no longer plans everything twice on every install: the other versions
+  of a workspace component that its dependents' stored graphs record (no integrity - never laid out from the store) no
+  longer wait to be read as aspects. A repeat install is "already up to date".
+- `install` leaves the workspace up to date when the registry has no such package as a dependency (404, 410): the next
+  install asks for only that package again - "already up to date" while it's still not there, said again; installed
+  once it's published - instead of planning everything to ask once more. Other answers (a version or range not there,
+  not allowed, too new for the release-age policy) still plan again.
+- `install` on a fresh machine resolves a bit.lock entry recorded without a dependency its package declares, as a warm
+  machine does: the entries' packages are fetched before they're judged (it was laid out without the dependency, and
+  reported as "planned without a dependency they declare").
+- `install` no longer links a published component package with what the component depended on in the workspace that
+  snapped a dependent (its dev packages included): it gets what its package declares.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists

@@ -1313,6 +1313,17 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     let total = started.elapsed().as_millis();
     if r.up_to_date {
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
+        // (packages the registry still has no such package as: asked again, still not installed)
+        if !r.unresolved.is_empty() {
+            let n = r.unresolved.len();
+            println!(" {} {}", st.yellow("⚠"), st.bold(&format!("{n} {} the registry still doesn't have (not installed)", if n == 1 { "package" } else { "packages" })));
+            for f in r.unresolved.iter().take(10) {
+                println!("   {f}");
+            }
+            if n > 10 {
+                println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+            }
+        }
         core_aspects_note(&st, r.core_aspects_pending, prefetch);
         // Bit's runtime before the compile and config steps: they load the envs from it (on a fresh machine - a CI
         // runner - the config step otherwise found no runtime and wrote no config files, and tests then missed the
