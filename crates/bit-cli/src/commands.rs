@@ -1786,8 +1786,8 @@ enum Cmd {
         #[arg(long)]
         save_locally: bool,
         /// build in the workspace the last `--keep-workspace` sign kept, as it is (hand edits in its components,
-        /// node_modules or config included): nothing checked out, installed or rewritten, no task cache. Fails when
-        /// there's none
+        /// node_modules or config included): nothing checked out, installed or rewritten, no task cache. When there's
+        /// none: a warning, and the sign builds in a new workspace
         #[arg(long)]
         reuse_capsules: bool,
         /// build the specified task(s) only (comma separated): a task's name or its aspect id

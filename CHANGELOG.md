@@ -44,7 +44,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   files in the build's capsules by hand (a dependency in their node_modules, an env's code, a config), then build
   again on them as they are - no package store clone, no relink, no component file rewritten, and no task cache read
   or written. It names the capsules it reuses, and fails when there's no earlier build. `sign --reuse-capsules` builds
-  in the workspace the last `sign --keep-workspace` kept.
+  in the workspace the last `sign --keep-workspace` kept; with none kept, it warns that the flag is ignored and signs
+  as without it.
 
 ## [0.1.0-beta.4] - 2026-12-21
 

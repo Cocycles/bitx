@@ -44,7 +44,8 @@ pub struct SignOptions {
     /// keep the build's workspace (for debugging, or to rebuild in it with `reuse_capsules`)
     pub keep_workspace: bool,
     /// legacy `--reuse-capsules`: build in the workspace the last `keep_workspace` sign kept, as it is - nothing checked
-    /// out, installed or rewritten (the seeders' objects are still fetched), no task cache - and keep it
+    /// out, installed or rewritten (the seeders' objects are still fetched), no task cache - and keep it. With none
+    /// kept: a warning, and signed as without it
     pub reuse_capsules: bool,
     /// run the tasks bitx supports and skip the rest, the build recorded as failed (local benchmarking and tests;
     /// never pushed to bit.cloud)
@@ -118,9 +119,17 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
     let repo = Repository::open(scope_dir)?;
     // the workspace a kept sign leaves is named in `<build root>/.bitx-last-sign`: `--reuse-capsules` builds in it again
     let last = build_root(scope_dir).join(LAST_SIGN);
-    let ws_dir = if opts.reuse_capsules {
-        let kept = std::fs::read_to_string(&last).ok().map(|s| PathBuf::from(s.trim())).filter(|d| d.join(".bitmap").is_file());
-        let dir = kept.ok_or_else(|| anyhow!("--reuse-capsules: there's no kept sign workspace to reuse in {} - sign once with --keep-workspace first", last.parent().unwrap_or(&last).display()))?;
+    let kept = opts.reuse_capsules.then(|| std::fs::read_to_string(&last).ok().map(|s| PathBuf::from(s.trim())).filter(|d| d.join(".bitmap").is_file())).flatten();
+    // no kept workspace (legacy's command line passes the flag out of habit): said in one line, and signed as without it
+    let fallback;
+    let opts = if opts.reuse_capsules && kept.is_none() {
+        eprintln!("⚠ --reuse-capsules is ignored: there's no kept sign workspace in {} to reuse (sign with --keep-workspace first), so this sign builds in a new one", last.parent().unwrap_or(&last).display());
+        fallback = SignOptions { reuse_capsules: false, ..opts.clone() };
+        &fallback
+    } else {
+        opts
+    };
+    let ws_dir = if let Some(dir) = kept {
         crate::task_cache::disable();
         // (sign draws no live line: printed as is, before its summary)
         eprintln!(" ◇ reusing the sign workspace {} as the last sign left it: nothing checked out, installed or rewritten, no task cache", dir.display());
