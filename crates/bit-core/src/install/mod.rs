@@ -146,6 +146,9 @@ pub struct InstallReport {
     pub migrated_lock: bool,
     /// Component objects rewritten without tags that were both versions and orphaned versions
     pub repaired_components: usize,
+    /// links the last install made (the root's, components' own versions) that were missing or pointed elsewhere,
+    /// linked again by an install with nothing else to do
+    pub links_restored: usize,
     /// peers (and @types) resolved to one workspace version
     pub peers: usize,
     pub peer_variants_collapsed: usize,
@@ -588,8 +591,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // own component dependency versions and the variants peering on them; fp30: the public hoist; fp31: packages only
         // a stored graph describes laid out with their dependencies; fp38 - above every fp31-fp37 an earlier build used -:
         // a peer-pinning slot links its pinned version, the root keeps the workspace's versions, env peers within their
-        // envs' ranges)
-        let mut h = String::from("fp38\n");
+        // envs' ranges; fp39: the links an install makes, recorded for this fast path to confirm - and the components' own
+        // links, laid out again)
+        let mut h = String::from("fp39\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -676,7 +680,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
     // nothing else changed
     let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report);
-    if !force.replan() && !prune_due && !env_roots_missing && state["fingerprint"] == fingerprint.as_str() && state["plan"].is_string() && links_intact(&ws.root, &nm_dir, &state) && components_linked_here(&ws.root, &nm_dir, &comps) {
+    let up_to_date = !force.replan()
+        && !prune_due
+        && !env_roots_missing
+        && state["fingerprint"] == fingerprint.as_str()
+        && state["plan"].is_string()
+        && links_intact(&ws.root, &nm_dir, &state)
+        && components_linked_here(&ws.root, &nm_dir, &comps);
+    // ...and the links it planned are there, at their targets (one deleted or repointed since is linked again)
+    let relinked = if up_to_date { relink_planned(&ws.root, &state) } else { None };
+    if let Some(relinked) = relinked {
+        report.links_restored = relinked;
         // core aspects an earlier install left waiting for Bit's runtime: linked now when it's here (never installed)
         if nm_dir.join(crate::ui::runtime::CORE_ASPECTS_PENDING).exists() {
             crate::ui::runtime::bit_core_if_installed();
@@ -3145,10 +3159,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         for c in &comps {
             h.push_str(&format!("{}@{}:{}\n", c.id, c.bitmap_version, c.root_dir));
         }
-        // a changed component's current component versions decide its own links
+        // a changed component's current component versions decide its own links - and so do the package versions its
+        // config or env declares: a version the plan already lays out for another package (its nodes the same) is
+        // still a link of its own in the component's dir when the root has another one (it was "up to date" without
+        // it). (Not a detected import's: its version is the model's - the component's version, above - or the one
+        // installed, which an install changes: hashed, the install after it would never be up to date)
         for st in &status_report.components {
             for d in &st.issues.ordered.components {
                 h.push_str(&format!("{} comp {}@{}\n", st.id, d.package_name, d.version));
+            }
+            for p in st.issues.ordered.packages.iter().filter(|p| p.source != "auto") {
+                h.push_str(&format!("{} pkg {}@{} {}\n", st.id, p.name, p.version, p.lifecycle));
             }
         }
         if legacy_roots {
@@ -3293,9 +3314,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         v["rootNodes"] = root_nodes_json.clone();
         v
     };
-    if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due {
+    let relinked = if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due { relink_planned(&ws.root, &state) } else { None };
+    if let Some(relinked) = relinked {
+        report.links_restored = relinked;
         // same layout: record the fingerprint so the next run takes the fast path
-        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots)))?)?;
+        // (nothing linked: the links the last install planned are still the plan's)
+        let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots));
+        if state["links"].is_object() {
+            recorded["links"] = state["links"].clone();
+        }
+        fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
         report.up_to_date = true;
         report.components_linked = comps.len();
         return Ok(report);
@@ -3415,6 +3443,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let pnpm = nm.join(".pnpm");
     let mut root_links = 0;
     let mut root_choice: BTreeMap<&str, &str> = BTreeMap::new();
+    // the links into the virtual store this install makes at the root and for the components' own versions: recorded
+    // with the install, for the fast path to confirm they're still there (see relink_planned)
+    let planned_links: PlannedLinks = Default::default();
     // the hoisted layout: where each `name@version` went (install scripts build every copy)
     let mut hoisted_placements: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let t2;
@@ -3759,7 +3790,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 // the package's own directory in its node: under its real name - an npm alias (`pl-b-alias`:
                 // npm:pl-dep-b) is linked at the root under the alias, to the node's `pl-dep-b`
                 let real = parse_node_id(n).map(|(real, _)| real).unwrap_or_else(|| name.clone());
-                symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(&real), &nm.join(name))?;
+                let target = pnpm.join(node_dir(n)).join("node_modules").join(&real);
+                symlink_relative(&target, &nm.join(name))?;
+                planned_links.lock().unwrap().insert(nm.join(name), target);
                 root_choice.insert(name.as_str(), n.as_str());
                 root_links += 1;
                 link_bins(&nm, name)?;
@@ -3772,7 +3805,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     continue;
                 }
                 let real = parse_node_id(n).map(|(real, _)| real).unwrap_or_else(|| name.clone());
-                symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(&real), &at)?;
+                let target = pnpm.join(node_dir(n)).join("node_modules").join(&real);
+                symlink_relative(&target, &at)?;
+                planned_links.lock().unwrap().insert(at, target);
                 root_links += 1;
                 link_free_bins(&nm, name)?;
             }
@@ -3797,6 +3832,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let (linked, pending) = link_runtime_core(&nm, &ws_packages, &root_choice, needs_runtime && !full_runtime(), forced_harmony)?;
         report.core_aspects += linked;
         report.core_aspects_pending = pending;
+        // (the root links Bit's runtime owns are its links now, not the plan's)
+        planned_links.lock().unwrap().retain(|at, _| at.strip_prefix(&nm).ok().and_then(|n| n.to_str()).is_none_or(|n| !bit_owns_root(&n.replace('\\', "/"), forced_harmony)));
     }
     report.stale_global_links = remove_global_bit_links(&nm)?;
     // links left by another install (legacy's, an older plan) whose target is gone: Node can't follow them,
@@ -3829,7 +3866,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let own_placed: std::sync::Mutex<BTreeMap<PathBuf, String>> = Default::default();
     let own_recorded = if flat { read_own_copies(&nm) } else { BTreeMap::new() };
     let own_kept: std::sync::Mutex<Vec<String>> = Default::default();
-    let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed, &own_recorded, &own_kept) } else { OwnLayout::Isolated(&pnpm) };
+    let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed, &own_recorded, &own_kept) } else { OwnLayout::Isolated(&pnpm, &planned_links) };
     // the components' folders a recorded copy can be in (not the workspace root's: its node_modules is the root's)
     let own_dirs: BTreeSet<String> = comps.iter().map(|c| c.root_dir.to_string()).filter(|d| !d.is_empty() && d != ".").collect();
     // the workspace left the hoisted layout: the copies it placed go before the isolated links are made (a copy left
@@ -4376,7 +4413,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // (nor after packages that didn't resolve: the next install plans again, and resolves them again)
     if report.failures.is_empty() && report.unresolved.is_empty() {
-        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots)))?)?;
+        let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots));
+        if !flat && !pnpm_mode {
+            recorded["links"] = planned_links_record(&ws.root, &planned_links.into_inner().unwrap());
+        }
+        fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
     }
     Ok(report)
 }
@@ -5646,7 +5687,8 @@ fn dedupe_to_root_copies(
 /// How a component's own version is laid out: linked into the virtual store (isolated), or - nodeLinker "hoisted",
 /// which has none - a real copy in the component's node_modules, as npm and Yarn nest a version other than the root's
 pub(crate) enum OwnLayout<'a> {
-    Isolated(&'a Path),
+    /// (the virtual store, and the links this install planned - recorded for the fast path, see [`relink_planned`])
+    Isolated(&'a Path, &'a PlannedLinks),
     /// (the copies this install placed, with their versions: a recorded one it didn't place again is a stale one; the
     /// record an earlier install left - what's bitx's to replace; the paths left alone, as they aren't bitx's)
     Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<BTreeMap<PathBuf, String>>, &'a BTreeMap<String, String>, &'a std::sync::Mutex<Vec<String>>),
@@ -5659,7 +5701,7 @@ fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsCompo
     let dir = ws_root.join(&c.root_dir);
     let at = dir.join("node_modules").join(name);
     let target = match layout {
-        OwnLayout::Isolated(pnpm) => pnpm.join(node_dir(node)).join("node_modules").join(name),
+        OwnLayout::Isolated(pnpm, _) => pnpm.join(node_dir(node)).join("node_modules").join(name),
         OwnLayout::Hoisted(store, versions, placed, recorded, kept) => {
             // (the component's own folder holds the copy; its linked package points at it)
             if !dir.is_dir() || bit_owns_root(name, forced_harmony) {
@@ -5705,14 +5747,28 @@ fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsCompo
         }
     };
     let target = target.as_path();
-    symlink_relative(target, &nm.join(&c.package_name).join("node_modules").join(name))?;
+    let in_package = nm.join(&c.package_name).join("node_modules").join(name);
+    symlink_relative(target, &in_package)?;
+    let planned = match layout {
+        OwnLayout::Isolated(_, planned) => Some(*planned),
+        OwnLayout::Hoisted(..) => None,
+    };
+    if let Some(p) = planned {
+        p.lock().unwrap().insert(in_package, target.to_path_buf());
+    }
     let not_a_link = fs::symlink_metadata(&at).is_ok_and(|m| !m.file_type().is_symlink());
     // (Bit's own harmony and legacy stay the root's: legacy never installs them for a component)
     if !dir.is_dir() || not_a_link || bit_owns_root(name, forced_harmony) {
+        if let Some(p) = planned {
+            p.lock().unwrap().remove(&at);
+        }
         return Ok(false);
     }
     let before = fs::read_link(&at).ok();
     symlink_relative(target, &at)?;
+    if let Some(p) = planned {
+        p.lock().unwrap().insert(at.clone(), target.to_path_buf());
+    }
     // its commands too, in the dir's `node_modules/.bin`: a package script there runs its own version's (`next build`
     // in a package pinning next 15 runs 15), where it would otherwise find the root's on PATH - as pnpm links an
     // importer's bins
@@ -5825,8 +5881,14 @@ fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, la
     if is_root_dir(c) {
         return false;
     }
-    crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
+    let in_package = nm.join(&c.package_name).join("node_modules").join(name);
+    crate::platform::remove_link(&in_package);
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
+    if let OwnLayout::Isolated(_, planned) = layout {
+        let mut p = planned.lock().unwrap();
+        p.remove(&in_package);
+        p.remove(&at);
+    }
     // (hoisted: a copy this install placed earlier, by another rule, goes now - out of the placed ones, so the record
     // drops it too; a copy an earlier install placed goes with the record, after linking)
     if let OwnLayout::Hoisted(_, _, placed, _, _) = layout {
@@ -6086,6 +6148,77 @@ pub(crate) fn age_policy(ws: &Workspace) -> Result<resolve::AgePolicy> {
 /// (`nodes`, relative to node_modules) - see [`links_intact`].
 fn install_state(root: &Path, nm: &Path, plan: &str, nodes: &BTreeSet<String>, fingerprint: String, roots: &Option<BTreeSet<&str>>) -> Value {
     json!({ "plan": plan, "packages": nodes.len(), "fingerprint": fingerprint, "roots": roots, "root": state_root(root), "nodes": laid_out_nodes(nm, nodes) })
+}
+
+/// The links into the virtual store an install makes (the link → its target): the root's, and the components' own
+/// versions (in their dirs and in their packages' node_modules).
+pub(crate) type PlannedLinks = std::sync::Mutex<BTreeMap<PathBuf, PathBuf>>;
+
+/// Where the link at `at` points, as a path (a relative target joined to the link's directory, `..` resolved without
+/// touching the file system); None: not a link.
+fn link_target(at: &Path) -> Option<PathBuf> {
+    let t = fs::read_link(at).ok()?;
+    Some(crate::build_store::normalize(&if t.is_absolute() { t } else { at.parent()?.join(t) }))
+}
+
+/// Whether the link at `at` resolves to `target`: by its recorded path (no file system walk), else - a junction's
+/// absolute target, a path through another link - by both real paths.
+fn links_to(at: &Path, target: &Path) -> bool {
+    match link_target(at) {
+        Some(t) if t == crate::build_store::normalize(target) => true,
+        Some(_) => matches!((at.canonicalize(), target.canonicalize()), (Ok(a), Ok(b)) if a == b),
+        None => false,
+    }
+}
+
+/// The planned links as the install state records them, workspace-relative (`/`-separated): only those that are in
+/// place now - a later step that removed one (a prune, the roots' layout) decided over the plan.
+fn planned_links_record(root: &Path, planned: &BTreeMap<PathBuf, PathBuf>) -> Value {
+    let rel = |p: &Path| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+    let links: Vec<(String, Value)> = planned
+        .par_iter()
+        .filter(|(at, target)| links_to(at, target))
+        .filter_map(|(at, target)| Some((rel(at)?, Value::String(rel(target)?))))
+        .collect();
+    Value::Object(links.into_iter().collect())
+}
+
+/// The fast path's check of the links the last install recorded (`state`'s `links`, see [`planned_links_record`]):
+/// each that's missing, or points elsewhere than the plan's target (deleted by hand, replaced by another tool), is
+/// linked again - with its commands, in a component's dir or the root. Something there that isn't a link (a package
+/// copied in by hand) stays, as the install leaves it. Returns how many were linked again; None when one can't be (its
+/// target is gone): the full install lays it out.
+fn relink_planned(root: &Path, state: &Value) -> Option<usize> {
+    let Some(links) = state["links"].as_object() else { return Some(0) };
+    let t = Instant::now();
+    let links: Vec<(&String, &Value)> = links.iter().collect();
+    // (only what an install records: plain workspace-relative paths, each target in the virtual store - never a path
+    // out of the workspace, whatever the file says)
+    let plain = |p: &str| Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let wrong: Vec<(PathBuf, PathBuf)> = links
+        .par_iter()
+        .filter(|(at, target)| target.as_str().is_some_and(|t| plain(t) && t.starts_with("node_modules/.pnpm/")) && plain(at) && at.contains("node_modules/"))
+        .filter_map(|(at, target)| {
+            let (at, target) = (root.join(at), root.join(target.as_str()?));
+            let is_link = fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
+            let in_place = if is_link { links_to(&at, &target) } else { fs::symlink_metadata(&at).is_ok() };
+            (!in_place).then_some((at, target))
+        })
+        .collect();
+    crate::progress::log(&format!("install: {} planned links checked ({} to link again) in {} ms", links.len(), wrong.len(), t.elapsed().as_millis()));
+    for (at, target) in &wrong {
+        if !target.join("package.json").is_file() {
+            return None;
+        }
+        symlink_relative(target, at).ok()?;
+        crate::progress::log(&format!("install: relinked {}", at.strip_prefix(root).unwrap_or(at).display()));
+        // its commands: the root's, or a component dir's own (not inside a package's node_modules)
+        let rel = at.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        if let Some((dir, name)) = rel.rsplit_once("node_modules/").filter(|(dir, _)| !dir.starts_with("node_modules/")) {
+            let _ = link_bins(&root.join(dir).join("node_modules"), name);
+        }
+    }
+    Some(wrong.len())
 }
 
 /// The workspace's directory as an install records it: its real path (a workspace reached through a link isn't moved).

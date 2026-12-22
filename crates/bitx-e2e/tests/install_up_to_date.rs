@@ -5,6 +5,8 @@
 //! - a package directory deleted from node_modules, a root's or only another package's dependency;
 //! - a workspace env's env.jsonc (its peers' versions);
 //! - the workspace moved to another directory (its component packages link the files where it was).
+//! A link the last install made that's missing or points elsewhere (a root's, a component's own version) is linked
+//! again on the fast path, without planning.
 
 use crate::common;
 
@@ -175,5 +177,61 @@ fn a_moved_workspace_links_its_components_again() {
     let target = fs::canonicalize(&link).unwrap_or_else(|e| panic!("{}: {e}\n{out}", link.display()));
     assert_eq!(target, fs::canonicalize(moved.path("comp1/index.js")).unwrap(), "{out}");
     let (out, planned) = install(&moved);
+    assert!(out.contains("already up to date") && !planned, "{out}");
+}
+
+/// The version of the package the link at `rel` resolves to (None: no link there, or it dangles).
+fn linked_version(h: &Helper, rel: &str) -> Option<String> {
+    let pj: Value = serde_json::from_str(&fs::read_to_string(h.path(&format!("{rel}/package.json"))).ok()?).ok()?;
+    pj["version"].as_str().map(String::from)
+}
+
+/// comp1 and comp2 pin @ci/a 1.0.0 (the root's), comp3 pins 1.1.0 (linked in its dir). A link the plan made that's
+/// deleted or repointed since - the component's own, its package's in node_modules, a root's - is linked again by
+/// the next install, which stays on the fast path (no planning) for it.
+#[test]
+fn a_missing_or_wrong_link_is_linked_again_on_the_fast_path() {
+    let h = Helper::new();
+    let _reg = registry(&h);
+    for c in ["comp1", "comp2", "comp3"] {
+        h.write(&format!("{c}/index.js"), "module.exports = require('@ci/a');\n");
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("deps set comp1 @ci/a@1.0.0");
+    h.bit("deps set comp2 @ci/a@1.0.0");
+    h.bit("deps set comp3 @ci/a@1.1.0");
+    h.bit("install");
+    let own = "comp3/node_modules/@ci/a";
+    let pkg_own = "node_modules/@my-scope/comp3/node_modules/@ci/a";
+    assert_eq!(linked_version(&h, own).as_deref(), Some("1.1.0"));
+    assert_eq!(linked_version(&h, pkg_own).as_deref(), Some("1.1.0"));
+    assert_eq!(linked_version(&h, "node_modules/@ci/a").as_deref(), Some("1.0.0"));
+    let (out, planned) = install(&h);
+    assert!(out.contains("already up to date") && !planned, "{out}");
+
+    // the component's own link deleted
+    unlink(&h.path(own));
+    let (out, planned) = install(&h);
+    assert_eq!(linked_version(&h, own).as_deref(), Some("1.1.0"), "{out}");
+    assert!(!planned, "{out}");
+    // ...and its package's
+    unlink(&h.path(pkg_own));
+    let (out, _) = install(&h);
+    assert_eq!(linked_version(&h, pkg_own).as_deref(), Some("1.1.0"), "{out}");
+    // repointed to the root's version
+    unlink(&h.path(own));
+    symlink(h.path("node_modules/.pnpm/@ci+a@1.0.0/node_modules/@ci/a"), h.path(own)).unwrap();
+    assert_eq!(linked_version(&h, own).as_deref(), Some("1.0.0"));
+    let (out, planned) = install(&h);
+    assert_eq!(linked_version(&h, own).as_deref(), Some("1.1.0"), "{out}");
+    assert!(!planned, "{out}");
+    // a root link repointed to another version
+    unlink(&h.path("node_modules/@ci/a"));
+    symlink(h.path("node_modules/.pnpm/@ci+a@1.1.0/node_modules/@ci/a"), h.path("node_modules/@ci/a")).unwrap();
+    let (out, planned) = install(&h);
+    assert_eq!(linked_version(&h, "node_modules/@ci/a").as_deref(), Some("1.0.0"), "{out}");
+    assert!(!planned, "{out}");
+    // nothing left to fix
+    let (out, planned) = install(&h);
     assert!(out.contains("already up to date") && !planned, "{out}");
 }

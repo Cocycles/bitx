@@ -43,6 +43,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `ci pr`, `ci run` and `ci init` name the CI lane (and the token's scope) after the one scope every component in
   `.bitmap` is in when workspace.jsonc has no `defaultScope` or has `bitx init`'s placeholder `my-scope`, and say so,
   instead of a `my-scope/<branch>` lane or an error. Components in several scopes still need `defaultScope` set.
+- `install` links a component's own version of a package in its directory when the component starts declaring a
+  version other than the root's that the install already lays out for another package (a lane switch or a manifest
+  change that leaves the packages as they were). It said "already up to date", and Node resolved the root's version.
+- `install`'s "already up to date" check confirms that the links the last install made (the root's, and components'
+  own versions in their directories and packages) still point where it put them. A link deleted or repointed since is
+  linked again, without planning the install again.
 
 ### Added
 
