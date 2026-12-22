@@ -66,8 +66,12 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     };
     let mut watcher = notify::recommended_watcher(handler(tx.clone()))?;
     // a poll of the component dirs (and .bitmap) every second backs the OS events up: FSEvents lags by tens of
-    // seconds under heavy disk load, and a change seen twice is compiled once (the compile cache)
-    let mut poller = notify::PollWatcher::new(handler(tx), notify::Config::default().with_poll_interval(POLL_INTERVAL))?;
+    // seconds under heavy disk load, and a change seen twice is compiled once (the compile cache). Symlinks aren't
+    // followed (notify follows them by default): a component dir's node_modules links into node_modules/.pnpm, and
+    // following them walked every linked package each second - half a million entries, ~40% of a core, on a
+    // 500-component workspace. A component's own files aren't links (a component dir that is a link is still walked)
+    let config = notify::Config::default().with_poll_interval(POLL_INTERVAL).with_follow_symlinks(false);
+    let mut poller = notify::PollWatcher::new(handler(tx), config)?;
     // each component's root dir (not the whole workspace: node_modules is huge)
     let component_dirs = |ws: &Workspace| -> Result<Vec<(String, ComponentId)>> {
         let bitmap = ws.bitmap()?;
