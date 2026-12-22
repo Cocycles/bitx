@@ -423,6 +423,8 @@ impl Helper {
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
+            // an install plan that breaks its invariants (a package without a dependency it declares) fails the case
+            .env("BITX_STRICT_PLAN", "1")
             // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
             .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")

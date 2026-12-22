@@ -582,8 +582,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
-        // own component dependency versions and the variants peering on them; fp30: the public hoist)
-        let mut h = String::from("fp30\n");
+        // own component dependency versions and the variants peering on them; fp30: the public hoist; fp31: packages only
+        // a stored graph describes laid out with their dependencies)
+        let mut h = String::from("fp31\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -2643,41 +2644,109 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // entry lists - a peer variant whose edges went to another version, a node only a later step named - gets it, at the
     // version recorded (its laid-out node), else it finds whatever is hoisted in its place. Peers (resolved from the
     // context), Bit's own packages, other platforms' binaries and workspace components are the plan's to decide.
+    // What a package depends on: bit.lock's entry, else what the stored graphs record for that version (a package only
+    // a graph describes: a reference an earlier step renamed - `webpack@5.106.2` where the graph has its
+    // `webpack@5.106.2(…)` variant - has none of that variant's edges), else its manifest, at a version the plan has
+    let manifests = PlanManifests::new(Store::open().ok());
+    // dependencies the plan links elsewhere or not at all, whatever a manifest declares: removed by an override, aspects
+    // (one copy per workspace) and Bit's core aspects (Bit's runtime's)
+    let override_removed: HashSet<String> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.clone()).collect();
+    let plan_decides = |name: &str| override_removed.contains(name) || aspect_rule.is_aspect(name) || crate::deps::core_aspects::is_core_aspect_package(name);
     {
-        let by_base: HashMap<&str, Vec<&String>> = nodes.iter().fold(HashMap::new(), |mut m, n| {
-            m.entry(peers::split_node_id(n).0).or_default().push(n);
-            m
-        });
-        let mut healed: Vec<(String, Vec<String>)> = Vec::new();
+        let graph_deps = recorded_graph_deps(&graphs);
+        let mut by_base: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
         for n in &nodes {
             let base = peers::split_node_id(n).0;
-            let Some(entry) = cache_pkgs.get(base) else { continue };
-            let have: HashSet<String> = edges.get(n).into_iter().flatten().filter_map(|d| pnpm_lock::link_name(&aliases, n, d)).collect();
-            let peers_of = recorded_peers.get(base);
-            let mut add: Vec<String> = Vec::new();
-            for d in entry["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str()) {
-                let d_base = peers::split_node_id(d).0;
-                let Some((name, _)) = parse_node_id(d_base) else { continue };
-                let link = entry["aliases"][d].as_str().map(String::from).unwrap_or_else(|| name.clone());
-                if have.contains(&link)
-                    || peers_of.is_some_and(|p| p.contains(&name))
-                    || ws_packages.contains_key(&name)
-                    || foreign.contains(d_base)
-                    || matches!(name.as_str(), "@teambit/legacy" | "@teambit/harmony")
-                {
-                    continue;
-                }
-                // its node: the copy with the most dependencies, then the shortest id
-                let Some(target) = by_base.get(d_base).and_then(|ids| ids.iter().max_by(|a, b| edges.get(**a).map_or(0, |e| e.len()).cmp(&edges.get(**b).map_or(0, |e| e.len())).then(b.len().cmp(&a.len())))) else { continue };
-                add.push((*target).clone());
-            }
-            if !add.is_empty() {
-                healed.push((n.clone(), add));
+            by_base.entry(base.to_string()).or_default().push(n.clone());
+            if let Some((name, _)) = parse_node_id(base) {
+                by_name.entry(name).or_default().push(n.clone());
             }
         }
-        for (n, add) in healed {
-            crate::progress::log(&format!("install: {n} was planned without {} of its dependencies ({}): linked", add.len(), add.join(", ")));
-            edges.entry(n).or_default().extend(add);
+        // the copy with the most dependencies, then the shortest id
+        let richest = |ids: &[String], edges: &BTreeMap<String, BTreeSet<String>>| -> Option<String> {
+            ids.iter().max_by(|a, b| edges.get(*a).map_or(0, |e| e.len()).cmp(&edges.get(*b).map_or(0, |e| e.len())).then(b.len().cmp(&a.len())).then(b.cmp(a))).cloned()
+        };
+        // the highest version of `name` the plan has that `spec` allows
+        let in_range = |name: &str, spec: &str, by_name: &HashMap<String, Vec<String>>, edges: &BTreeMap<String, BTreeSet<String>>| -> Option<String> {
+            let r = range::Range::parse(spec)?;
+            let version_of = |id: &str| parse_node_id(peers::split_node_id(id).0).and_then(|(_, v)| crate::semver::Semver::parse(&v));
+            let fits: Vec<String> = by_name.get(name)?.iter().filter(|id| version_of(id).is_some_and(|v| r.satisfies(&v))).cloned().collect();
+            let best = fits.iter().filter_map(|id| version_of(id)).max()?;
+            richest(&fits.into_iter().filter(|id| version_of(id).as_ref() == Some(&best)).collect::<Vec<_>>(), edges)
+        };
+        let skipped = |name: &str, peers_of: Option<&HashSet<String>>| peers_of.is_some_and(|p| p.contains(name)) || ws_packages.contains_key(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony");
+        let mut queue: Vec<String> = nodes.iter().cloned().collect();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut healed = 0usize;
+        while let Some(n) = queue.pop() {
+            if !visited.insert(n.clone()) {
+                continue;
+            }
+            let base = peers::split_node_id(&n).0.to_string();
+            let have: HashSet<String> = edges.get(&n).into_iter().flatten().filter_map(|d| pnpm_lock::link_name(&aliases, &n, d)).collect();
+            let peers_of = recorded_peers.get(&base);
+            let manifest = integrity.get(&base).and_then(|i| manifests.get(i));
+            // (link name, recorded dependency)
+            let recorded: Vec<(String, String)> = match cache_pkgs.get(&base) {
+                Some(entry) => entry["deps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d.as_str())
+                    .filter_map(|d| Some((entry["aliases"][d].as_str().map(String::from).or_else(|| parse_node_id(peers::split_node_id(d).0).map(|(n, _)| n))?, d.to_string())))
+                    .collect(),
+                None => graph_deps.get(&base).into_iter().flatten().filter_map(|d| Some((pnpm_lock::link_name(&aliases, &n, d)?, d.clone()))).collect(),
+            };
+            let from_graph = !cache_pkgs.contains_key(&base);
+            let mut add: Vec<String> = Vec::new();
+            let mut linked: HashSet<String> = have.clone();
+            for (link, d) in &recorded {
+                let d_base = peers::split_node_id(d).0;
+                let Some((name, _)) = parse_node_id(d_base) else { continue };
+                if linked.contains(link) || skipped(&name, peers_of) || foreign.contains(d_base) || (from_graph && plan_decides(&name)) {
+                    continue;
+                }
+                // its node: the recorded version's, else the version the plan has that the declared range allows, else
+                // the recorded version as a node of its own (its dependencies healed in turn)
+                let declared = manifest.as_ref().and_then(|m| m["dependencies"][link.as_str()].as_str().or_else(|| m["optionalDependencies"][link.as_str()].as_str()).map(String::from));
+                let target = by_base
+                    .get(d_base)
+                    .and_then(|ids| richest(ids, &edges))
+                    .or_else(|| declared.as_deref().and_then(|spec| in_range(&name, spec, &by_name, &edges)))
+                    .or_else(|| integrity.contains_key(d_base).then(|| d_base.to_string()));
+                let Some(target) = target.filter(|t| *t != n) else { continue };
+                if !nodes.contains(&target) {
+                    nodes.insert(target.clone());
+                    by_base.entry(d_base.to_string()).or_default().push(target.clone());
+                    by_name.entry(name.clone()).or_default().push(target.clone());
+                    queue.push(target.clone());
+                }
+                linked.insert(link.clone());
+                add.push(target);
+            }
+            // ...and what its manifest declares that nothing recorded: the version the plan has that its range allows
+            if let Some(m) = &manifest {
+                for (name, spec) in undeclared_links(m, &linked) {
+                    if skipped(&name, peers_of) || plan_decides(&name) {
+                        continue;
+                    }
+                    if let Some(target) = in_range(&name, &spec, &by_name, &edges) {
+                        linked.insert(name);
+                        add.push(target);
+                    }
+                }
+            }
+            if !add.is_empty() {
+                healed += 1;
+                if healed <= 20 {
+                    crate::progress::log(&format!("install: {n} was planned without {} of its dependencies ({}): linked", add.len(), add.join(", ")));
+                }
+                edges.entry(n.clone()).or_default().extend(add);
+            }
+        }
+        if healed > 20 {
+            crate::progress::log(&format!("install: {healed} packages were planned without some of their dependencies: linked"));
         }
     }
 
@@ -2837,6 +2906,33 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
 
+    // the plan's invariant: every package is laid out with each dependency its manifest declares (not optional, not a
+    // peer, not one the plan decides). One without it finds whatever is hoisted in its place - an old schema-utils
+    // without `validate` under webpack-dev-server. A bug in the plan: an error in debug builds and the test suite
+    // (BITX_STRICT_PLAN), a warning otherwise
+    {
+        let unresolved = |name: &str| report.unresolved.iter().chain(&report.failures).any(|f| f.starts_with(&format!("{name}@")) || f.starts_with(&format!("{name}:")));
+        let unlinked = unlinked_dependencies(&nodes, &edges, &aliases, &integrity, &manifests, &|name: &str| {
+            ws_packages.contains_key(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony") || plan_decides(name) || unresolved(name)
+        });
+        if !unlinked.is_empty() {
+            let msg = format!(
+                "{} {} planned without a dependency {} declare{} (a bitx bug, please report it): {}{}",
+                unlinked.len(),
+                if unlinked.len() == 1 { "package" } else { "packages" },
+                if unlinked.len() == 1 { "it" } else { "they" },
+                if unlinked.len() == 1 { "s" } else { "" },
+                unlinked.iter().take(5).cloned().collect::<Vec<_>>().join("; "),
+                if unlinked.len() > 5 { "; …" } else { "" }
+            );
+            crate::progress::log(&format!("install: {msg}"));
+            if strict_plan() {
+                bail!("{msg}");
+            }
+            report.config_warnings.push(msg);
+        }
+    }
+    drop(manifests);
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins, the public hoist): node_modules is laid out again
@@ -4794,6 +4890,103 @@ fn missing_dependencies(manifest: &Value, entry: &Value) -> Vec<String> {
         })
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// Planned packages' manifests, read from the store once each (None: not in the store - a plan-only or
+/// lockfile-only install, which fetches nothing).
+struct PlanManifests {
+    store: Option<Store>,
+    read: std::cell::RefCell<HashMap<String, Option<std::rc::Rc<Value>>>>,
+}
+
+impl PlanManifests {
+    fn new(store: Option<Store>) -> Self {
+        Self { store, read: Default::default() }
+    }
+
+    fn get(&self, integrity: &str) -> Option<std::rc::Rc<Value>> {
+        if let Some(m) = self.read.borrow().get(integrity) {
+            return m.clone();
+        }
+        let m = self
+            .store
+            .as_ref()
+            .filter(|st| st.has(integrity))
+            .and_then(|st| st.path_for(integrity).ok())
+            .and_then(|d| fs::read(d.join("package.json")).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(std::rc::Rc::new);
+        self.read.borrow_mut().insert(integrity.to_string(), m.clone());
+        m
+    }
+}
+
+/// What the stored graphs record each package version (`name@version`) depending on: the neighbours of its node with
+/// the most of them (a version's peer variants share their other dependencies).
+fn recorded_graph_deps(graphs: &[(ComponentId, Value)]) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, g) in graphs {
+        for e in g["edges"].as_array().into_iter().flatten() {
+            let Some(id) = e["id"].as_str().filter(|id| *id != ".") else { continue };
+            let nbs: Vec<String> = e["neighbours"].as_array().into_iter().flatten().filter_map(|n| n["id"].as_str().map(String::from)).collect();
+            let entry = out.entry(peers::split_node_id(id).0.to_string()).or_default();
+            if nbs.len() > entry.len() {
+                *entry = nbs;
+            }
+        }
+    }
+    out
+}
+
+/// The dependencies a manifest declares that aren't among `linked` (link names), as (name, range): registry ranges
+/// only (not an npm alias, a tarball, git, `file:`/`link:`/`workspace:`), neither optional nor bundled nor a peer.
+fn undeclared_links(manifest: &Value, linked: &HashSet<String>) -> Vec<(String, String)> {
+    let bundled: HashSet<&str> = ["bundleDependencies", "bundledDependencies"].iter().flat_map(|k| manifest[*k].as_array().into_iter().flatten().filter_map(|v| v.as_str())).collect();
+    manifest["dependencies"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, spec)| Some((name, spec.as_str()?)))
+        .filter(|(name, spec)| {
+            let registry = !spec.contains(':') && !spec.contains('/') && !spec.starts_with("git") && !spec.starts_with("http");
+            registry
+                && !linked.contains(name.as_str())
+                && !bundled.contains(name.as_str())
+                && manifest["optionalDependencies"][name.as_str()].is_null()
+                && manifest["peerDependencies"][name.as_str()].is_null()
+        })
+        .map(|(name, spec)| (name.clone(), spec.to_string()))
+        .collect()
+}
+
+/// Planned packages laid out without a dependency their manifest declares (see `undeclared_links`), other than those
+/// `skip` names: `node: name@range` each.
+fn unlinked_dependencies(
+    nodes: &BTreeSet<String>,
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    aliases: &HashMap<(String, String), String>,
+    integrity: &BTreeMap<String, String>,
+    manifests: &PlanManifests,
+    skip: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes {
+        let base = peers::split_node_id(n).0;
+        let Some(m) = integrity.get(base).and_then(|i| manifests.get(i)) else { continue };
+        let linked: HashSet<String> = edges.get(n).into_iter().flatten().filter_map(|d| pnpm_lock::link_name(aliases, n, d)).collect();
+        for (name, spec) in undeclared_links(&m, &linked) {
+            if !skip(&name) {
+                out.push(format!("{n}: {name}@{spec}"));
+            }
+        }
+    }
+    out
+}
+
+/// A plan that breaks its invariants fails the install (debug builds, `BITX_STRICT_PLAN=1`: the test suite), else
+/// it's a warning.
+fn strict_plan() -> bool {
+    cfg!(debug_assertions) || std::env::var("BITX_STRICT_PLAN").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 fn undescribed_dependencies(
