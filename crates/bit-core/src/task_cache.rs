@@ -204,6 +204,8 @@ pub const DEFAULT_MAX_MB: u64 = 1024;
 const HIT_FILE: &str = "hit";
 /// An entry's size in bytes (its files and its record), a file of its own written when it's stored.
 const SIZE_FILE: &str = "size";
+/// The lint store's file of each env's cost per file ([`LintCache::env_costs`]).
+const COSTS_FILE: &str = "env-costs.json";
 /// What a path-independent result has in place of the capsules root it was made in.
 const CAPSULES_ROOT: &str = "<bitx-capsules-root>";
 /// What a key part has in place of the workspace's path, when the task's output doesn't depend on it.
@@ -1465,6 +1467,33 @@ impl LintCache {
         if let Err(e) = self.store.put("lint", id, key, result, None, &[], &[], &serde_json::Map::new()) {
             crate::progress::log(&format!("lint cache {id}: not stored: {e:#}"));
         }
+    }
+
+    /// How long each env took to lint a file, in ms, the last time it linted (`<env>@<version>` → ms per file): the
+    /// slowest envs start first. A file beside the entries, not an entry (the size cap's walk skips it).
+    pub fn env_costs(&self) -> HashMap<String, f64> {
+        std::fs::read(self.costs_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// `measured` (`<env>@<version>` → ms per file) kept over the envs' earlier costs.
+    pub fn save_env_costs(&self, measured: HashMap<String, f64>) {
+        if measured.is_empty() {
+            return;
+        }
+        let mut costs = self.env_costs();
+        costs.extend(measured);
+        let file = self.costs_file();
+        // (written aside and moved into place: a run reading it meanwhile reads the old one or the new one)
+        let tmp = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let written = std::fs::create_dir_all(&self.store.root).and_then(|_| std::fs::write(&tmp, json!(costs).to_string())).and_then(|_| std::fs::rename(&tmp, &file));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            crate::progress::log(&format!("lint cache: env costs not stored: {e}"));
+        }
+    }
+
+    fn costs_file(&self) -> PathBuf {
+        self.store.root.join(COSTS_FILE)
     }
 }
 
