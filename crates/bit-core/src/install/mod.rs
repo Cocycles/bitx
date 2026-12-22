@@ -192,6 +192,27 @@ fn top_vote(votes: &BTreeMap<String, usize>) -> Option<(&String, &usize)> {
     votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
 }
 
+/// How many nodes depend on each node (`edges`: node → its dependencies).
+fn dependent_counts(edges: &BTreeMap<String, BTreeSet<String>>) -> HashMap<&str, usize> {
+    let mut out: HashMap<&str, usize> = HashMap::new();
+    for deps in edges.values() {
+        for d in deps {
+            *out.entry(d.as_str()).or_default() += 1;
+        }
+    }
+    out
+}
+
+/// Which of a name's nodes goes in the hidden hoist (`node_modules/.pnpm/node_modules/<name>`, what an undeclared
+/// `require` finds): the one most packages depend on, then the highest version - the version most of the tree uses, as
+/// pnpm's hoist (nearest the root first) picks it. Not the node id that sorts first: that was `schema-utils@2.7.0`
+/// (one old plugin's) over 4.x (webpack's and every loader's), and a package requiring it undeclared got v2's API
+/// ("validate is not a function").
+fn hoist_rank(node: &str, dependents: &HashMap<&str, usize>) -> (usize, Option<crate::semver::Semver>) {
+    let version = parse_node_id(node).and_then(|(_, v)| crate::semver::Semver::parse(&v));
+    (dependents.get(node).copied().unwrap_or(0), version)
+}
+
 /// `name@version(peer@x)(…)` → (`name`, `version`)
 /// The `name@version` a package fetch failure (`name@version: why`) is about.
 fn failure_id(f: &str) -> &str {
@@ -2741,7 +2762,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins, the public hoist): node_modules is laid out again
-        let mut h = String::from("layout 16\n");
+        let mut h = String::from("layout 17\n");
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
@@ -3317,6 +3338,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // phantom lookup walks past .pnpm/node_modules to the root's copy, so every package sees the version the
             // components get - not a second one (two @types/react in one program: "ReactNode is not assignable")
             let mut hoisted: BTreeMap<String, &String> = BTreeMap::new();
+            let dependents = dependent_counts(&edges);
             for n in &nodes {
                 if let Some((name, _)) = parse_node_id(n) {
                     // (a publicly hoisted package is at the root, as pnpm hoists a name one way only)
@@ -3328,7 +3350,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         }
                         continue;
                     }
-                    hoisted.entry(name).or_insert(n);
+                    let slot = hoisted.entry(name).or_insert(n);
+                    if hoist_rank(n, &dependents) > hoist_rank(slot, &dependents) {
+                        *slot = n;
+                    }
                 }
             }
             // ...and a package the root doesn't link though the plan chose its workspace version (a type package nothing
@@ -7476,6 +7501,37 @@ mod tests {
         assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(zod@3.0.0)(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
         assert_eq!(super::with_peer_groups("jest@29.7.0", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
         assert_eq!(node_dir(&super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own)), "jest@29.7.0_@mdx-js+react@1.6.22_@types+node@12.20.4");
+    }
+
+    /// The hidden hoist takes the version most of the tree depends on, then the highest - not the id that sorts first
+    /// (`schema-utils@2.7.0` of one old plugin over webpack's and the loaders' 4.x: "validate is not a function").
+    #[test]
+    fn the_hidden_hoist_takes_the_version_most_packages_use() {
+        let edge = |n: &str, deps: &[&str]| (n.to_string(), deps.iter().map(|d| d.to_string()).collect::<BTreeSet<String>>());
+        let edges: BTreeMap<String, BTreeSet<String>> = [
+            edge("fork-ts-checker-webpack-plugin@6.5.3", &["schema-utils@2.7.0"]),
+            edge("webpack@5.114.1", &["schema-utils@4.8.7(webpack@5.114.1)"]),
+            edge("babel-loader@9.1.3", &["schema-utils@4.8.7"]),
+            edge("terser-webpack-plugin@5.6.1", &["schema-utils@4.8.7"]),
+            edge("a@1.0.0", &["b@1.0.0", "c@10.0.0"]),
+            edge("d@1.0.0", &["c@9.0.0"]),
+        ]
+        .into_iter()
+        .collect();
+        let dependents = dependent_counts(&edges);
+        let pick = |nodes: &[&str]| -> String {
+            let mut best = nodes[0];
+            for n in nodes {
+                if hoist_rank(n, &dependents) > hoist_rank(best, &dependents) {
+                    best = n;
+                }
+            }
+            best.to_string()
+        };
+        assert_eq!(pick(&["schema-utils@2.7.0", "schema-utils@4.8.7", "schema-utils@4.8.7(webpack@5.114.1)"]), "schema-utils@4.8.7");
+        // a tie: the highest version (by semver: 10 over 9, which a string order puts first)
+        assert_eq!(pick(&["c@10.0.0", "c@9.0.0"]), "c@10.0.0");
+        assert_eq!(pick(&["c@9.0.0", "c@10.0.0"]), "c@10.0.0");
     }
 
     /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).

@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `install` puts the version most of the tree uses in the hidden hoist (`node_modules/.pnpm/node_modules`, what a
+  package's undeclared `require` finds), then the highest one, as pnpm does - not the version whose id sorts first. A
+  webpack tree hoisted `schema-utils@2.7.0`, one old plugin's, over the 4.x webpack and every loader use, and a package
+  requiring it undeclared got v2's API ("TypeError: validate is not a function"). The default preview `start` installs
+  into `~/.bitx` is installed again once with it.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists

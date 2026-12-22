@@ -23,8 +23,9 @@ pub const DEFAULT_PREVIEW: (&str, &str) = ("@teambit/rspack.dev-services.preview
 /// child")
 const DEFAULT_PREVIEW_HOST: &[&str] = &["react@19.2.7", "react-dom@19.2.7", "@mdx-js/react@3", "@teambit/mdx.ui.mdx-scope-context@1"];
 /// the default preview's install in ~/.bitx, by its package version and a revision of its host dependencies (a
-/// new revision installs anew: an install made with older host dependencies is left alone)
-const DEFAULT_PREVIEW_PROJECT: &str = "default-preview-1.0.10-2";
+/// new revision installs anew: an install made with older host dependencies is left alone). 3: laid out with the
+/// hidden hoist's version most of the tree uses (schema-utils 4, not 2.7.0)
+const DEFAULT_PREVIEW_PROJECT: &str = "default-preview-1.0.10-3";
 /// the component templates and workspace starters Bit 2.2.164's core aspects register, and what legacy's
 /// generator runs them with
 const GENERATORS: &[&str] = &[
