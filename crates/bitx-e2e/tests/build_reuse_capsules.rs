@@ -164,10 +164,11 @@ fn sign_reuse_capsules_builds_in_the_kept_workspace_as_it_is() {
     let comp: Value = serde_json::from_str(&cat[cat.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("{e}: {cat}"));
     let id = format!("{R}/comp1@{}", comp["head"].as_str().unwrap());
 
-    // nothing kept yet: nothing to reuse
+    // nothing kept yet: nothing to reuse - said, and signed in a new workspace, not kept (sign.rs covers it)
     let scope = signer(&h, "signer");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --reuse-capsules"));
-    assert!(!ok && out.contains("there's no kept sign workspace to reuse") && out.contains("--keep-workspace"), "{out}");
+    assert!(ok && out.contains("--reuse-capsules is ignored") && out.contains("--keep-workspace"), "{out}");
+    assert!(!scope.join("tmp/.bitx-last-sign").exists());
 
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --keep-workspace"));
     assert!(ok, "{out}");
