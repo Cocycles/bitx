@@ -186,20 +186,24 @@ fn linked_version(h: &Helper, rel: &str) -> Option<String> {
     pj["version"].as_str().map(String::from)
 }
 
-/// comp1 and comp2 pin @ci/a 1.0.0 (the root's), comp3 pins 1.1.0 (linked in its dir). A link the plan made that's
-/// deleted or repointed since - the component's own, its package's in node_modules, a root's - is linked again by
-/// the next install, which stays on the fast path (no planning) for it.
+/// comp1 and comp2 pin @ci/a 1.0.0 (the root's), comp3 pins 1.1.0 (linked in its dir) - and @ci/tool 2.0.0, whose
+/// command (`ci-tool`) is linked in its dir's node_modules/.bin, beside the root's 1.0.0. A link the install made
+/// that's deleted or repointed since - the component's own, its package's in node_modules, a root's, a component's
+/// command - is linked again by the next install, which stays on the fast path (no planning) for it.
 #[test]
 fn a_missing_or_wrong_link_is_linked_again_on_the_fast_path() {
     let h = Helper::new();
-    let _reg = registry(&h);
+    let reg = registry(&h);
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(&h, &Package::new("@ci/tool", v).manifest(json!({ "bin": { "ci-tool": "cli.js" } })).file("cli.js", &format!("#!/usr/bin/env node\nconsole.log('{v}');\n")));
+    }
     for c in ["comp1", "comp2", "comp3"] {
         h.write(&format!("{c}/index.js"), "module.exports = require('@ci/a');\n");
         h.bit(&format!("add {c}"));
     }
-    h.bit("deps set comp1 @ci/a@1.0.0");
-    h.bit("deps set comp2 @ci/a@1.0.0");
-    h.bit("deps set comp3 @ci/a@1.1.0");
+    h.bit("deps set comp1 @ci/a@1.0.0 @ci/tool@1.0.0");
+    h.bit("deps set comp2 @ci/a@1.0.0 @ci/tool@1.0.0");
+    h.bit("deps set comp3 @ci/a@1.1.0 @ci/tool@2.0.0");
     h.bit("install");
     let own = "comp3/node_modules/@ci/a";
     let pkg_own = "node_modules/@my-scope/comp3/node_modules/@ci/a";
@@ -231,6 +235,16 @@ fn a_missing_or_wrong_link_is_linked_again_on_the_fast_path() {
     let (out, planned) = install(&h);
     assert_eq!(linked_version(&h, "node_modules/@ci/a").as_deref(), Some("1.0.0"), "{out}");
     assert!(!planned, "{out}");
+    // a component's command deleted on its own (its package's link in place). (Windows: commands are shims, files)
+    if cfg!(unix) {
+        let bin = h.path("comp3/node_modules/.bin/ci-tool");
+        let script = fs::canonicalize(&bin).unwrap_or_else(|e| panic!("comp3 has no ci-tool command: {e}"));
+        assert!(script.to_string_lossy().contains("@ci+tool@2.0.0"), "{}", script.display());
+        unlink(&bin);
+        let (out, planned) = install(&h);
+        assert_eq!(fs::canonicalize(&bin).ok(), Some(script), "the command wasn't linked again:\n{out}");
+        assert!(!planned, "{out}");
+    }
     // nothing left to fix
     let (out, planned) = install(&h);
     assert!(out.contains("already up to date") && !planned, "{out}");

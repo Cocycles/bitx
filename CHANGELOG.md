@@ -47,8 +47,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   version other than the root's that the install already lays out for another package (a lane switch or a manifest
   change that leaves the packages as they were). It said "already up to date", and Node resolved the root's version.
 - `install`'s "already up to date" check confirms that the links the last install made (the root's, and components'
-  own versions in their directories and packages) still point where it put them. A link deleted or repointed since is
-  linked again, without planning the install again.
+  own versions in their directories and packages, and the commands in the root's and components' `node_modules/.bin`)
+  still point where it put them. A link deleted or repointed since is linked again, without planning the install again.
 
 ### Added
 
