@@ -2930,8 +2930,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // same layout: record the fingerprint so the next run takes the fast path
         // (nothing linked: the links the last install planned are still the plan's)
         let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots));
-        if state["links"].is_object() {
-            recorded["links"] = state["links"].clone();
+        for key in ["links", "bins"] {
+            if state[key].is_object() {
+                recorded[key] = state[key].clone();
+            }
         }
         fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
         report.up_to_date = true;
@@ -3997,6 +3999,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots));
         if !flat && !pnpm_mode {
             recorded["links"] = planned_links_record(&ws.root, &planned_links.into_inner().unwrap());
+            // ...and the commands linked at the root and in the components' dirs
+            let bin_dirs: Vec<PathBuf> = std::iter::once(nm.clone()).chain(comps.iter().filter(|c| !is_root_dir(c)).map(|c| ws.root.join(&c.root_dir).join("node_modules"))).collect();
+            recorded["bins"] = bin_links_record(&ws.root, &bin_dirs);
         }
         fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
     }
@@ -5658,25 +5663,46 @@ fn planned_links_record(root: &Path, planned: &BTreeMap<PathBuf, PathBuf>) -> Va
 /// each that's missing, or points elsewhere than the plan's target (deleted by hand, replaced by another tool), is
 /// linked again - with its commands, in a component's dir or the root. Something there that isn't a link (a package
 /// copied in by hand) stays, as the install leaves it. Returns how many were linked again; None when one can't be (its
-/// target is gone): the full install lays it out.
+/// target is gone): the full install lays it out. The commands the install linked (`state`'s `bins`, see
+/// [`bin_links_record`]) are checked the same way: one deleted or repointed on its own is linked again.
 fn relink_planned(root: &Path, state: &Value) -> Option<usize> {
-    let Some(links) = state["links"].as_object() else { return Some(0) };
     let t = Instant::now();
-    let links: Vec<(&String, &Value)> = links.iter().collect();
-    // (only what an install records: plain workspace-relative paths, each target in the virtual store - never a path
-    // out of the workspace, whatever the file says)
+    // (only what an install records: plain workspace-relative paths in a node_modules, each package link's target in the
+    // virtual store - never a path out of the workspace, whatever the file says)
     let plain = |p: &str| Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    let wrong: Vec<(PathBuf, PathBuf)> = links
-        .par_iter()
-        .filter(|(at, target)| target.as_str().is_some_and(|t| plain(t) && t.starts_with("node_modules/.pnpm/")) && plain(at) && at.contains("node_modules/"))
-        .filter_map(|(at, target)| {
-            let (at, target) = (root.join(at), root.join(target.as_str()?));
-            let is_link = fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink());
-            let in_place = if is_link { links_to(&at, &target) } else { fs::symlink_metadata(&at).is_ok() };
-            (!in_place).then_some((at, target))
-        })
-        .collect();
-    crate::progress::log(&format!("install: {} planned links checked ({} to link again) in {} ms", links.len(), wrong.len(), t.elapsed().as_millis()));
+    let entries = |key: &str| -> Vec<(PathBuf, PathBuf)> {
+        state[key]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(at, target)| Some((at.as_str(), target.as_str()?)))
+            .filter(|(at, target)| plain(at) && plain(target))
+            .filter(|(at, target)| match key {
+                "bins" => at.contains("node_modules/.bin/") && target.contains("node_modules/"),
+                _ => at.contains("node_modules/") && target.starts_with("node_modules/.pnpm/"),
+            })
+            .map(|(at, target)| (root.join(at), root.join(target)))
+            .collect()
+    };
+    let out_of_place = |links: Vec<(PathBuf, PathBuf)>| -> (usize, Vec<(PathBuf, PathBuf)>) {
+        let n = links.len();
+        let wrong = links
+            .into_par_iter()
+            .filter(|(at, target)| {
+                let is_link = fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink());
+                !(if is_link { links_to(at, target) } else { fs::symlink_metadata(at).is_ok() })
+            })
+            .collect();
+        (n, wrong)
+    };
+    let (n_links, wrong) = out_of_place(entries("links"));
+    let (n_bins, wrong_bins) = out_of_place(entries("bins"));
+    crate::progress::log(&format!(
+        "install: {n_links} planned links and {n_bins} commands checked ({} to link again) in {} ms",
+        wrong.len() + wrong_bins.len(),
+        t.elapsed().as_millis()
+    ));
+    let mut relinked = 0;
     for (at, target) in &wrong {
         if !target.join("package.json").is_file() {
             return None;
@@ -5688,8 +5714,42 @@ fn relink_planned(root: &Path, state: &Value) -> Option<usize> {
         if let Some((dir, name)) = rel.rsplit_once("node_modules/").filter(|(dir, _)| !dir.starts_with("node_modules/")) {
             let _ = link_bins(&root.join(dir).join("node_modules"), name);
         }
+        relinked += 1;
     }
-    Some(wrong.len())
+    // a command whose link went on its own (its package's link in place): linked again to the same script
+    for (at, target) in &wrong_bins {
+        // (already linked again with its package above)
+        if links_to(at, target) {
+            continue;
+        }
+        let (Some(bin_dir), Some(cmd)) = (at.parent(), at.file_name().and_then(|n| n.to_str())) else { return None };
+        if !target.is_file() {
+            return None;
+        }
+        crate::platform::link_bin(target, bin_dir, cmd).ok()?;
+        crate::progress::log(&format!("install: relinked {}", at.strip_prefix(root).unwrap_or(at).display()));
+        relinked += 1;
+    }
+    Some(relinked)
+}
+
+/// The commands an install linked into the root's `node_modules/.bin` and each component dir's (`dirs`: those
+/// `node_modules` folders), as the install state records them (workspace-relative link → its script): the links that
+/// resolve to a file in the workspace. (Windows' command shims are files, not links: not recorded.)
+fn bin_links_record(root: &Path, dirs: &[PathBuf]) -> Value {
+    let rel = |p: &Path| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+    let links: Vec<(String, Value)> = dirs
+        .par_iter()
+        .flat_map_iter(|nm| fs::read_dir(nm.join(".bin")).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .filter_map(|at| {
+            let target = link_target(&at)?;
+            if !target.is_file() || !target.starts_with(root) {
+                return None;
+            }
+            Some((rel(&at)?, Value::String(rel(&target)?)))
+        })
+        .collect();
+    Value::Object(links.into_iter().collect())
 }
 
 /// The workspace's directory as an install records it: its real path (a workspace reached through a link isn't moved).
