@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `install` links a component's own version of a package in its directory when the component starts declaring a
+  version other than the root's that the install already lays out for another package (a lane switch or a manifest
+  change that leaves the packages as they were). It said "already up to date", and Node resolved the root's version.
+- `install`'s "already up to date" check confirms that the links the last install made (the root's, and components'
+  own versions in their directories and packages) still point where it put them. A link deleted or repointed since is
+  linked again, without planning the install again.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
