@@ -165,3 +165,45 @@ fn packages_only_stored_graphs_describe_are_laid_out_with_their_dependencies() {
     let out = std::process::Command::new("node").arg("-e").arg("console.log(require('preview')())").current_dir(h.path("")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v2,v2v2", "{out:?}");
 }
+
+/// A bit.lock entry an earlier bitx recorded without some of the package's dependencies (`card`'s entry lists none of
+/// the `tip@0.0.3` and `classnames` its package.json declares, and no entry describes `tip@0.0.3`): a plain install
+/// resolves that package again - not only `--force` - so it's laid out with each dependency it declares, at the
+/// version it declares (not the `tip@0.0.5` another package brings), and bit.lock records them from then on.
+#[test]
+fn a_bit_lock_entry_missing_a_declared_dependency_is_resolved_again() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&[]);
+    for p in [
+        pkg("tip", "0.0.3", json!({})).file("index.js", "module.exports = 'tip 3';\n"),
+        pkg("tip", "0.0.5", json!({})).file("index.js", "module.exports = 'tip 5';\n"),
+        pkg("classnames", "2.3.1", json!({})).file("index.js", "module.exports = () => 'cn';\n"),
+        pkg("card", "0.0.67", json!({ "dependencies": { "tip": "0.0.3", "classnames": "2.3.1" } })).file("index.js", "module.exports = require('tip') + ',' + require('classnames')();\n"),
+        pkg("other", "1.0.0", json!({ "dependencies": { "tip": "0.0.5" } })).file("index.js", "module.exports = require('tip');\n"),
+    ] {
+        reg.publish(&h, &p);
+    }
+    reg.publish_default_env_types(&h);
+    reg.route_all(&h);
+    h.keep(reg);
+    h.write("comp1/index.js", "module.exports = [require('card'), require('other')];\n");
+    h.bit("add comp1");
+    h.bit("install card@0.0.67 other@1.0.0");
+    // the entry as an earlier install recorded it: none of its dependencies, and nothing else describing tip@0.0.3
+    let text = h.read("bit.lock");
+    let at = text.find('{').unwrap();
+    let mut lock: Value = serde_json::from_str(&text[at..]).unwrap();
+    lock["packages"]["resolved"]["card@0.0.67"]["deps"] = json!([]);
+    lock["packages"]["resolved"].as_object_mut().unwrap().shift_remove("tip@0.0.3");
+    lock["packages"]["resolved"].as_object_mut().unwrap().shift_remove("classnames@2.3.1");
+    h.write("bit.lock", &format!("{}{}\n", &text[..at], serde_json::to_string_pretty(&lock).unwrap()));
+    h.remove("node_modules");
+    h.bit("install");
+    assert_eq!(nodes_missing_declared_dependencies(&h), Vec::<String>::new());
+    let out = std::process::Command::new("node").arg("-e").arg("console.log(require('card'))").current_dir(h.path("")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tip 3,cn", "{out:?}");
+    let text = h.read("bit.lock");
+    let lock: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+    let deps = lock["packages"]["resolved"]["card@0.0.67"]["deps"].clone();
+    assert!(deps.as_array().is_some_and(|d| d.contains(&json!("tip@0.0.3")) && d.contains(&json!("classnames@2.3.1"))), "{deps}");
+}

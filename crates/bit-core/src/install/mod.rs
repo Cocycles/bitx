@@ -912,14 +912,19 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
         }
     }
-    // `--force`: a recorded package missing a dependency its manifest declares (a lock an earlier install wrote
-    // when that dependency didn't resolve) isn't reused - it's resolved again, its dependency with it
+    // a recorded package missing a dependency its manifest declares (a lock an earlier install wrote when that
+    // dependency didn't resolve, or an earlier bitx recorded incompletely) isn't reused - it's resolved again, its
+    // dependency with it. Else it's laid out without it, and Node finds whatever is hoisted in its place. Not the
+    // dependencies the plan decides itself (workspace components, Bit's own, ones an override removes): bit.lock never
+    // records those. (A frozen install changes no lock: the plan's invariant check reports it)
     let mut cached = cached;
-    if force == Force::Repair && !frozen {
+    if !frozen {
         if let Ok(store) = Store::open() {
-            let missing = entries_missing_dependencies(&cache_pkgs, &store);
+            let removed: HashSet<&str> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.as_str()).collect();
+            let decided = |name: &str| ws_packages.contains_key(name) || removed.contains(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony") || crate::deps::core_aspects::is_core_aspect_package(name);
+            let missing = entries_missing_dependencies(&cache_pkgs, &store, &decided);
             if !missing.is_empty() {
-                crate::progress::log(&format!("install --force: bit.lock entries missing a declared dependency, resolved again: {}", missing.join(", ")));
+                crate::progress::log(&format!("install: bit.lock entries missing a declared dependency, resolved again: {}", missing.join(", ")));
                 for id in &missing {
                     cache_pkgs.remove(id);
                     // (and not adopted back from bit.lock below)
@@ -4852,7 +4857,7 @@ fn required_peers(meta: &Value) -> Vec<(String, String)> {
 /// The recorded packages (bit.lock's `resolved` entries) whose manifest - the package's package.json in the store -
 /// declares a dependency the entry doesn't record: a registry dependency (not a git / file / link spec), neither
 /// optional nor bundled. Packages not in the store aren't judged.
-fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &Store) -> Vec<String> {
+fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &Store, decided: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     for (id, entry) in cache_pkgs {
         let Some(integrity) = entry["integrity"].as_str() else { continue };
@@ -4861,7 +4866,7 @@ fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &St
             continue;
         }
         let Some(manifest) = fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-        if !missing_dependencies(&manifest, entry).is_empty() {
+        if missing_dependencies(&manifest, entry).iter().any(|name| !decided(name)) {
             out.push(id.clone());
         }
     }
