@@ -1,7 +1,8 @@
 //! `bitx sign` (legacy `teambit.scope/sign`, what Ripple CI runs): from a bare scope, the components snapped without
-//! a build are imported and built natively (never Bit's runtime), their Versions recorded as legacy records them: the
-//! builder data, `buildStatus`, and a `modified` entry `sign. buildStatus: <status>`. A pipeline with tasks bitx
-//! doesn't run yet is refused (`--partial` builds what it can and records a failed build, never to bit.cloud).
+//! a build are imported and built (natively where their whole pipeline runs natively, else through Bit's runtime),
+//! their Versions recorded as legacy records them: the builder data, `buildStatus`, and a `modified` entry
+//! `sign. buildStatus: <status>`. `--partial` builds natively what it can, skipping the rest, and records a failed
+//! build, never to bit.cloud.
 //! Without `--save-locally` the scope keeps its Versions as they were; an already-built version is skipped unless
 //! `--rebuild`; a workspace is refused; `--save-exit-code-file` writes the exit code as Ripple reads it.
 
@@ -60,19 +61,57 @@ fn builder_data(v: &Value) -> Value {
     v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or(Value::Null)
 }
 
-/// Until every task of a pipeline runs natively, a sign refuses: it names the tasks and records nothing.
+/// A pipeline with tasks bitx doesn't run natively (here the env's preview) is built through Bit's runtime, its whole
+/// pipeline as `bitx build` runs it, and recorded as legacy's sign records it: the builder data (the pipeline report
+/// with GeneratePreview, the artifacts with their files, the aspects data), `buildStatus`, the `modified` entry.
 #[test]
-fn sign_refuses_a_pipeline_with_tasks_it_does_not_run() {
+fn sign_builds_a_pipeline_with_tasks_it_does_not_run_natively_through_bits_runtime() {
     let (h, id) = exported_unbuilt();
     let scope = signer(&h, "signer");
     let exit_file = h.root.join("exit-code.json");
-    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --save-exit-code-file {}", exit_file.display()));
-    // (the schema is extracted natively now: the preview is what bitx doesn't build yet)
-    assert!(!ok && out.contains("can't build these components natively yet") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
-    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 1 }));
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output --save-exit-code-file {}", exit_file.display()));
+    assert!(ok, "{out}");
+    assert!(!out.contains("can't build these components natively yet") && !out.contains("--partial"), "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"succeed\""), "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 0 }));
     let v = version(&h, &scope, &id);
-    assert_ne!(v["buildStatus"], "succeed", "{v}");
-    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: succeed")), "{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    for task in ["GeneratePreview", "PackComponents"] {
+        assert!(tasks.contains(&task), "{task}: {data}");
+    }
+    assert!(data["pipeline"].as_array().unwrap().iter().all(|t| t["errors"].as_array().is_none_or(|e| e.is_empty())), "{data}");
+    // the artifacts' files are objects of the scope (the package tarball among them), the pkg task's aspects data
+    let artifacts = data["artifacts"].as_array().unwrap_or_else(|| panic!("no artifacts: {data}"));
+    let pkg = artifacts.iter().find(|a| a["name"] == "package tar file").unwrap_or_else(|| panic!("no package: {data}"));
+    let tgz = pkg["files"][0]["file"].as_str().unwrap();
+    assert!(scope.join("objects").join(&tgz[..2]).join(&tgz[2..]).exists(), "{pkg}");
+    assert!(data["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.pkg/pkg" && d["data"]["pkgJson"].is_object()), "{data}");
+}
+
+/// A build through Bit's runtime that fails is recorded as legacy's sign records one: `buildStatus` failed, the
+/// pipeline report with the failed task's errors.
+#[test]
+fn a_failing_build_through_bits_runtime_records_a_failed_build() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: string = 42;\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("TS2322"), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")), "{v}");
+    let data = builder_data(&v);
+    let failed = data["pipeline"].as_array().into_iter().flatten().find(|t| t["errors"].as_array().is_some_and(|e| !e.is_empty()));
+    assert!(failed.is_some(), "the failed task in the report: {data}");
 }
 
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
@@ -560,16 +599,21 @@ fn on_getter_env() -> (Helper, String, NpmRegistry) {
 
 /// The getter-API env's pipeline is read (the React env's TypeScript compile and Jest, as Bit 2.2.164 builds it), not
 /// refused with "this.react.getBuildPipe is not a function"; what's left is the preview, which bitx doesn't build for
-/// an aspect-based env yet. The refusal is printed once, under `--log` too.
+/// an aspect-based env yet - so the component is built through Bit's runtime, which can't load this env (its scope,
+/// `ci.envs`, is nowhere: the env is only a package on the case's registry). That error is printed once, under `--log`
+/// too, naming what sent the component there, and the Version keeps no build.
 #[test]
 fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
     let (h, id, _reg) = on_getter_env();
     let scope = signer(&h, "signer");
-    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info"));
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info --save-locally"));
     assert!(!ok, "{out}");
     assert!(!out.contains("can't be read") && !out.contains("getBuildPipe"), "the env's pipeline isn't read:\n{out}");
     assert!(out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
-    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign can't build")).count(), 1, "the error is printed once:\n{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign builds these components through Bit's runtime")).count(), 1, "the error is printed once:\n{out}");
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
     // --partial runs the env's pipeline: its tester is the React env's Jest
     let report = h.root.join("report.json");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));

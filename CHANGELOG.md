@@ -47,6 +47,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the same install laid out one package twice, and the number of packages changed with no change to the workspace. A
   variant's peers are now always in pnpm's sorted order, and an env's peers are read in name order. A workspace
   installed before is planned again once.
+- `sign` (and `update-dependencies` / `_tag`) no longer refuses components whose pipelines have tasks bitx doesn't run
+  natively (an env's preview, an app's `build_application`, an env's custom tasks): it builds them through Bit's
+  runtime, their whole pipeline as `bitx build` and `ci merge --build` run it, and records the build on each version as
+  legacy's sign does: the pipeline report, artifacts and aspects data, a failed build's too. Components whose whole
+  pipeline is native are still built natively; `--partial` still builds natively only, skipping the rest.
 - Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
   their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
   provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors
