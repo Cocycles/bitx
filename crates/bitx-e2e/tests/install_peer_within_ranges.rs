@@ -202,3 +202,120 @@ fn a_workspace_envs_peer_is_within_what_its_requesters_ask_for() {
         assert!(!why.contains("is outside what these ask for"), "{peer}:\n{why}");
     }
 }
+
+// ---------------------------------------------------------------- rootComponents: env peers come from the env's root
+
+const DR: &str = "teambit.dependencies/dependency-resolver";
+
+/// workspace.jsonc's dependency-resolver, edited (the file without its comments: `//` lines and `/* */` blocks).
+fn edit_dr(h: &Helper, f: impl FnOnce(&mut Value)) {
+    let src = h.read("workspace.jsonc");
+    let mut plain = String::new();
+    let mut rest = src.as_str();
+    while let Some(i) = rest.find("/*") {
+        plain.push_str(&rest[..i]);
+        rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+    }
+    plain.push_str(rest);
+    let plain: String = plain.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let mut v: Value = serde_json::from_str(&plain).unwrap();
+    f(&mut v[DR]);
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+}
+
+/// The version of `pkg` a component's code gets: its folder's node_modules, else the root's.
+fn seen_by(h: &Helper, comp: &str, pkg: &str) -> String {
+    let own = format!("{comp}/node_modules/{pkg}");
+    let root = format!("node_modules/{pkg}");
+    version_at(h, if h.path(&own).exists() { &own } else { &root })
+}
+
+/// The steps every case checks: a first install, after a snap, one resolving again, and one without bit.lock.
+fn install_steps(h: &Helper, check: impl Fn(&str, &str)) {
+    for (step, line) in [("first", "install --verbose"), ("snapped", "install"), ("re-resolved", "install --accept-registry-integrity"), ("no bit.lock", "install --accept-registry-integrity")] {
+        match step {
+            "snapped" => {
+                h.bit("snap --skip-build -m first");
+            }
+            "no bit.lock" => {
+                h.remove("bit.lock");
+                h.remove("node_modules");
+            }
+            _ => {}
+        }
+        let out = h.bit(line);
+        check(step, &out);
+    }
+}
+
+/// A rootComponents workspace whose policy pins the peer at `^14.6.1` while an env peers `^13.5.0` (legacy installs each
+/// env's root with its own peers - install.main.runtime `_getEnvManifests` - and the workspace policy at the workspace
+/// root only): comp1, on the env, gets 13.5.0 in its own node_modules; comp2, on a core env, the policy's 14.6.15 at
+/// the root - and no peer conflict is reported (each gets what it asks for). Before: 14.6.15 for both, comp1's spec
+/// written for 13 failing, reported as a conflict.
+#[test]
+fn an_env_peer_beside_a_conflicting_policy_range_comes_from_the_envs_root() {
+    for peer in [json!({ "name": PEER, "version": "^13.5.0", "supportedRange": "^13.5.0" }), json!({ "name": PEER, "version": "13.5.0", "supportedRange": "^13.5.0" })] {
+        let h = Helper::new();
+        let reg = registry(&h);
+        publish_env(&h, &reg, peer.clone());
+        h.keep(reg);
+        edit_dr(&h, |dr| {
+            dr["rootComponents"] = json!(true);
+            dr["policy"]["dependencies"][PEER] = json!("^14.6.1");
+        });
+        h.bit("install @ci/envs.test-env@1.0.0");
+        for c in ["comp1", "comp2"] {
+            h.write(&format!("{c}/index.js"), "module.exports = 1;\n");
+            h.write(&format!("{c}/index.spec.js"), &format!("require('{PEER}');\n"));
+            h.bit(&format!("add {c}"));
+        }
+        h.bit("env set comp1 ci.envs/test-env@1.0.0");
+        h.bit("env set comp2 teambit.harmony/node");
+        install_steps(&h, |step, out| {
+            assert_eq!(version_at(&h, &format!("node_modules/{PEER}")), "14.6.15", "{peer} ({step}): the policy's at the root:\n{out}");
+            assert_eq!(seen_by(&h, "comp1", PEER), "13.5.0", "{peer} ({step}): comp1, on the env:\n{out}");
+            assert_eq!(seen_by(&h, "comp2", PEER), "14.6.15", "{peer} ({step}): comp2, on a core env:\n{out}");
+            assert!(!out.contains("peer conflict"), "{peer} ({step}):\n{out}");
+        });
+    }
+}
+
+const LIB: &str = "@ci/ui-lib";
+
+/// Envs disagreeing on a peer in a rootComponents workspace (a react-like library: env A at ~19.2.0 supporting ^18.3 ||
+/// ^19.2, env B at ^18.0.0 supporting ^17 || ^18, as a stock env does): each env's components get their env's version -
+/// A's 19.2.8, B's 18.3.1 - not the one workspace version for all (before: 19.2.8 for B's components too, outside
+/// B's range, reported as a conflict).
+#[test]
+fn envs_disagreeing_on_a_peer_give_each_its_components_its_version() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["18.3.1", "19.2.8"] {
+        reg.publish(&h, &Package::new(LIB, v));
+    }
+    let env = |name: &str, peer: Value| {
+        let env_jsonc = json!({ "policy": { "peers": [peer] } });
+        Package::new(&format!("@ci/envs.{name}"), "1.0.0")
+            .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": name, "version": "1.0.0" } }))
+            .file("dist/index.js", "\"use strict\";\nmodule.exports = {};\n")
+            .file("env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap())
+    };
+    reg.publish(&h, &env("env-a", json!({ "name": LIB, "version": "~19.2.0", "supportedRange": "^18.3.0 || ^19.2.0" })));
+    reg.publish(&h, &env("env-b", json!({ "name": LIB, "version": "^18.0.0", "supportedRange": "^17.0.0 || ^18.0.0" })));
+    h.keep(reg);
+    edit_dr(&h, |dr| dr["rootComponents"] = json!(true));
+    h.bit("install @ci/envs.env-a@1.0.0 @ci/envs.env-b@1.0.0");
+    for (c, env) in [("comp1", "env-a"), ("comp2", "env-a"), ("comp3", "env-b")] {
+        h.write(&format!("{c}/index.js"), &format!("module.exports = require('{LIB}');\n"));
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} ci.envs/{env}@1.0.0"));
+    }
+    install_steps(&h, |step, out| {
+        for c in ["comp1", "comp2"] {
+            assert_eq!(seen_by(&h, c, LIB), "19.2.8", "({step}) {c}, on env-a:\n{out}");
+        }
+        assert_eq!(seen_by(&h, "comp3", LIB), "18.3.1", "({step}) comp3, on env-b:\n{out}");
+        assert!(!out.contains("peer conflict"), "({step}):\n{out}");
+    });
+}
