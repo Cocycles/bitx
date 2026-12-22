@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bit_core::import::{import as do_import, ImportOptions};
+use bit_core::install::peers::Conflict;
 use bit_core::remote::Remote;
 use bit_core::workspace::init::{init as do_init, InitOptions};
 use bit_core::workspace::Workspace;
@@ -1323,6 +1324,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             runtime_for_workspace(&st, &ws);
         }
         after_install_steps(&ws, &st, skip_compile, false, &r.unresolved)?;
+        // (--verbose: the peer conflicts the last full install recorded - this one planned nothing, and the line that
+        // sent the user here promised the list)
+        if verbose {
+            if let Some(notes) = PeerNotes::read(&ws) {
+                print_peer_lines(&st, &peer_conflict_lines(&notes.conflicts, &policy_pins(&ws), PeerMode::Verbose));
+            }
+        }
         prune_after_install(&st, &ws);
         return Ok(());
     }
@@ -1491,48 +1499,24 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     }
     after_install_steps(&ws, &st, skip_compile, true, &r.unresolved)?;
 
-    // things to look at: one line each (--verbose lists what's behind it)
-    // peer conflicts: one line; the ones new since the last install (when it recorded which it saw) a row each, up to 2
-    let notes_path = ws.root.join("node_modules").join(".bitx-install-notes.json");
-    let conflict_keys: Vec<String> = r.peer_conflicts.iter().map(peer_conflict_key).collect();
-    let seen: Option<Vec<String>> = std::fs::read(&notes_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["peerConflictKeys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect()));
-    let mut sorted_keys = conflict_keys.clone();
-    sorted_keys.sort();
-    let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflictKeys": sorted_keys }))?);
-    // (CI: a fresh checkout every run has never seen them: nothing is "new" there)
+    // things to look at: one section each
+    // peer conflicts: the same as last time, one line (in full when they change, or --verbose); recorded in full for
+    // a later `install --verbose` that finds the workspace up to date
+    let notes = PeerNotes::read(&ws);
+    let seen_before = notes.as_ref().is_some_and(|n| n.key == peer_conflicts_key(&r.peer_conflicts));
+    PeerNotes::write(&ws, &r.peer_conflicts);
+    // (CI: one line - a fresh checkout every run has never seen them, and would list them in full every time)
     let fresh_each_run = ci_service();
-    if !r.peer_conflicts.is_empty() && !verbose {
-        let new: Vec<&bit_core::install::peers::Conflict> = match (&seen, fresh_each_run) {
-            (Some(seen), false) => r.peer_conflicts.iter().zip(&conflict_keys).filter(|(_, k)| !seen.contains(k)).map(|(c, _)| c).collect(),
-            _ => Vec::new(),
-        };
-        let unchanged = seen.as_ref().is_some_and(|s| new.is_empty() && s.len() == conflict_keys.len());
-        let (head, tail) = peer_conflicts_line(r.peer_conflicts.len(), new.len(), unchanged);
-        // (CI: information - the same conflicts every run, never the run's to fix - not a warning)
-        println!("\n {} {}  {}", notice_icon(&st, fresh_each_run), st.bold(&head), st.dim(&tail));
-        let rows: Vec<(String, String)> = new.iter().take(2).map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, false))).collect();
-        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
-        for (pkg, who) in rows {
-            println!("   {pkg:<width$}  {}", st.dim(&who));
-        }
-    } else if !r.peer_conflicts.is_empty() {
-        // --verbose: every one, with every env that asks for another version
-        let n = r.peer_conflicts.len();
-        println!(
-            "\n {} {}  {}",
-            st.yellow("⚠"),
-            st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))),
-            st.dim("the workspace uses one version; these envs ask for another")
-        );
-        let rows: Vec<(String, String)> = r.peer_conflicts.iter().map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true))).collect();
-        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
-        for (pkg, who) in rows {
-            println!("   {pkg:<width$}  {}", st.dim(&who));
-        }
-    }
+    let mode = if verbose {
+        PeerMode::Verbose
+    } else if seen_before {
+        PeerMode::Unchanged
+    } else if fresh_each_run {
+        PeerMode::Ci
+    } else {
+        PeerMode::New
+    };
+    print_peer_lines(&st, &peer_conflict_lines(&r.peer_conflicts, &policy_pins(&ws), mode));
     // roots are off, and two apps would get different versions of a peer through shared components
     if let Some(hint) = &r.roots_hint {
         println!("\n {} {}", st.yellow("⚠"), hint);
@@ -1837,20 +1821,89 @@ fn envs_not_installed_line(ws: &Workspace, comps: &[(bit_core::models::Component
     }
 }
 
-/// A peer conflict as the install notes record it (which ones the last install saw): its package, the version chosen,
-/// and what's asked for it.
-fn peer_conflict_key(c: &bit_core::install::peers::Conflict) -> String {
-    let wanted = c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(",");
-    bit_core::hash::sha1_hex(format!("{}@{}<{wanted}", c.name, c.chosen).as_bytes())
+/// The peer conflicts an install found, as `node_modules/.bitx-install-notes.json` records them: their key (the same
+/// conflicts as last time: one line) and each in full (`install --verbose` on an up-to-date workspace lists them).
+struct PeerNotes {
+    key: String,
+    conflicts: Vec<Conflict>,
+}
+
+impl PeerNotes {
+    fn path(ws: &Workspace) -> std::path::PathBuf {
+        ws.root.join("node_modules").join(".bitx-install-notes.json")
+    }
+
+    /// (an older bitx's notes have the key only: no conflicts to list)
+    fn read(ws: &Workspace) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(Self::path(ws)).ok()?).ok()?;
+        Some(Self::from_json(&v))
+    }
+
+    fn from_json(v: &serde_json::Value) -> Self {
+        let conflicts = v["peerConflictDetails"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let unsatisfied = c["unsatisfied"].as_array()?.iter().filter_map(|u| Some((u[0].as_str()?.to_string(), u[1].as_str()?.to_string()))).collect();
+                Some(Conflict { name: c["name"].as_str()?.to_string(), chosen: c["chosen"].as_str()?.to_string(), unsatisfied })
+            })
+            .collect();
+        Self { key: v["peerConflicts"].as_str().unwrap_or_default().to_string(), conflicts }
+    }
+
+    fn to_json(conflicts: &[Conflict]) -> serde_json::Value {
+        let details: Vec<serde_json::Value> = conflicts.iter().map(|c| serde_json::json!({ "name": c.name, "chosen": c.chosen, "unsatisfied": c.unsatisfied })).collect();
+        serde_json::json!({ "peerConflicts": peer_conflicts_key(conflicts), "peerConflictDetails": details })
+    }
+
+    fn write(ws: &Workspace, conflicts: &[Conflict]) {
+        if let Ok(bytes) = serde_json::to_vec(&Self::to_json(conflicts)) {
+            let _ = std::fs::write(Self::path(ws), bytes);
+        }
+    }
+}
+
+/// The key of a set of peer conflicts (the same as an older bitx recorded: its notes still match).
+fn peer_conflicts_key(conflicts: &[Conflict]) -> String {
+    let mut keys: Vec<String> = conflicts.iter().map(|c| format!("{}@{}<{}", c.name, c.chosen, c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(","))).collect();
+    keys.sort();
+    bit_core::hash::sha1_hex(keys.join("\n").as_bytes())
+}
+
+/// A conflict over an `@types/*` package: declarations only, nothing at runtime breaks over it.
+fn type_only(c: &Conflict) -> bool {
+    c.name.starts_with("@types/")
+}
+
+/// workspace.jsonc's dependency policy: package → range (what a conflict's fix names).
+fn policy_pins(ws: &Workspace) -> std::collections::HashMap<String, String> {
+    let mut pins = std::collections::HashMap::new();
+    if let Ok(Some(cfg)) = ws.config() {
+        let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
+        for key in ["peerDependencies", "dependencies", "devDependencies"] {
+            for (name, range) in policy[key].as_object().into_iter().flatten() {
+                if let Some(r) = range.as_str().or(range["version"].as_str()) {
+                    pins.entry(name.clone()).or_insert_with(|| r.to_string());
+                }
+            }
+        }
+    }
+    pins
+}
+
+/// "a, b, +2": the first `n`, and how many more.
+fn first_n(items: &[String], n: usize) -> String {
+    let mut out: Vec<String> = items.iter().take(n).cloned().collect();
+    if items.len() > n {
+        out.push(format!("+{}", items.len() - n));
+    }
+    out.join(", ")
 }
 
 /// "a, b, c, +4": the first 3, and how many more.
 fn first_three(items: &[String]) -> String {
-    let mut out: Vec<String> = items.iter().take(3).cloned().collect();
-    if items.len() > 3 {
-        out.push(format!("+{}", items.len() - 3));
-    }
-    out.join(", ")
+    first_n(items, 3)
 }
 
 /// A package spec's name ("@scope/pkg@1.0.0" → "@scope/pkg").
@@ -1861,18 +1914,6 @@ fn spec_name(spec: &str) -> &str {
 /// The plural's "s": "" for 1.
 fn plural_s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
-}
-
-/// The install summary's peer conflicts line (head, tail): `new` of the `n` weren't there last install, or they're
-/// `unchanged`.
-fn peer_conflicts_line(n: usize, new: usize, unchanged: bool) -> (String, String) {
-    let head = format!("{n} peer conflict{} between envs and the workspace", plural_s(n));
-    let tail = match (new, unchanged) {
-        (1.., _) => format!("{new} new · {BIT} install --verbose"),
-        (0, true) => format!("unchanged · {BIT} install --verbose"),
-        (0, false) => format!("{BIT} install --verbose"),
-    };
-    (head, tail)
 }
 
 /// The install summary's vulnerable packages (name, versions, advisory ids): up to 3 packages, a row each with its
@@ -1905,6 +1946,128 @@ fn scripts_ignored_line(specs: &[String]) -> (String, String) {
         }
     }
     (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
+}
+
+/// What to change for a runtime peer conflict: workspace.jsonc's policy line (changed to, or pinned at, what the envs
+/// want), or - when only components want another version - that it's their published range that's the outlier.
+fn peer_conflict_fix(c: &Conflict, pin: Option<&str>) -> String {
+    let mut env_ranges: Vec<String> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
+    let mut workspace_unmet = false;
+    for (who, range) in &c.unsatisfied {
+        if who == "workspace.jsonc" {
+            workspace_unmet = true;
+        } else if who.starts_with("env ") {
+            if !env_ranges.contains(range) {
+                env_ranges.push(range.clone());
+            }
+        } else {
+            let label = format!("{who}'s published range {range}");
+            if !components.contains(&label) {
+                components.push(label);
+            }
+        }
+    }
+    let name = &c.name;
+    let envs = env_ranges.join(", ");
+    let mut fix = match (workspace_unmet, env_ranges.len(), pin) {
+        (true, _, Some(p)) => format!("workspace.jsonc's \"{name}\": \"{p}\" isn't met by {} - change the pin to a range {} satisfies, or drop it", c.chosen, c.chosen),
+        (_, 0, _) => String::new(),
+        (_, 1, Some(p)) => format!("workspace.jsonc: \"{name}\": \"{p}\" → \"{envs}\""),
+        (_, _, Some(p)) => format!("workspace.jsonc: \"{name}\": \"{p}\" → a range that fits {envs}"),
+        (_, 1, None) => format!("workspace.jsonc policy: add \"{name}\": \"{envs}\""),
+        (_, _, None) => format!("workspace.jsonc policy: add \"{name}\" at a range that fits {envs}"),
+    };
+    if !components.is_empty() {
+        let outlier = format!("the outlier is {} - update {}", first_n(&components, 2), if components.len() == 1 { "that component's dependency" } else { "those components' dependencies" });
+        fix = if fix.is_empty() { outlier } else { format!("{fix} · {outlier}") };
+    }
+    fix
+}
+
+/// How the install summary shows its peer conflicts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PeerMode {
+    /// new ones: up to 5 rows, each with its fix
+    New,
+    /// the same as last install: one line
+    Unchanged,
+    /// CI: one line, a notice (the same every run, never the run's to fix)
+    Ci,
+    /// every one, with every env version and its fix; the type-only ones listed too
+    Verbose,
+}
+
+/// A line of the peer conflicts section, unstyled: what it is decides its style.
+#[derive(Debug, PartialEq)]
+enum PeerLine {
+    /// a warning's head (runtime conflicts): text, note
+    Warn(String, String),
+    /// a quiet head (type-only mismatches, or CI): text, note
+    Quiet(String, String),
+    /// a conflict: package and version, who wants what
+    Row(String, String),
+    /// a conflict's fix
+    Fix(String),
+    /// "+ N more"
+    More(String),
+}
+
+/// The peer conflicts section: runtime conflicts under a ⚠ whose count is the conflicts it lists (all of them with
+/// --verbose); `@types/*` ones as a quiet note, listed only with --verbose. Type-only conflicts alone: no ⚠.
+fn peer_conflict_lines(conflicts: &[Conflict], pins: &std::collections::HashMap<String, String>, mode: PeerMode) -> Vec<PeerLine> {
+    let (types, runtime): (Vec<&Conflict>, Vec<&Conflict>) = conflicts.iter().partition(|c| type_only(c));
+    let verbose = mode == PeerMode::Verbose;
+    let mut out = Vec::new();
+    let n = runtime.len();
+    if n > 0 {
+        let head = format!("{n} peer conflict{}", if n == 1 { "" } else { "s" });
+        match mode {
+            PeerMode::Unchanged => out.push(PeerLine::Warn(head, format!("unchanged · {BIT} install --verbose"))),
+            PeerMode::Ci => out.push(PeerLine::Quiet(head, format!("{BIT} install --verbose lists them"))),
+            PeerMode::New | PeerMode::Verbose => {
+                out.push(PeerLine::Warn(head, "the workspace uses one version; envs or components ask for another".into()));
+                let shown = if verbose || n <= 6 { n } else { 5 };
+                for c in runtime.iter().take(shown) {
+                    out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, verbose)));
+                    let fix = peer_conflict_fix(c, pins.get(&c.name).map(String::as_str));
+                    if !fix.is_empty() {
+                        out.push(PeerLine::Fix(fix));
+                    }
+                }
+                if n > shown {
+                    out.push(PeerLine::More(format!("+ {} more  ({BIT} install --verbose)", n - shown)));
+                }
+            }
+        }
+    }
+    let m = types.len();
+    if m > 0 {
+        let head = format!("{m} type-only peer mismatch{}", if m == 1 { "" } else { "es" });
+        if verbose {
+            out.push(PeerLine::Quiet(head, "@types packages: declarations only, nothing breaks at runtime".into()));
+            for c in &types {
+                out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true)));
+            }
+        } else {
+            out.push(PeerLine::Quiet(head, format!("nothing breaks at runtime · {BIT} install --verbose")));
+        }
+    }
+    out
+}
+
+fn print_peer_lines(st: &Style, lines: &[PeerLine]) {
+    // (the rows under each head aligned: their package column as wide as its widest)
+    let width = lines.iter().filter_map(|l| if let PeerLine::Row(p, _) = l { Some(p.chars().count()) } else { None }).max().unwrap_or(0);
+    for l in lines {
+        match l {
+            PeerLine::Warn(head, note) => println!("\n {} {}  {}", st.yellow("⚠"), st.bold(head), st.dim(note)),
+            PeerLine::Quiet(head, note) => println!("\n {} {}  {}", st.dim("◌"), st.bold(head), st.dim(note)),
+            PeerLine::Row(pkg, who) => println!("   {pkg:<width$}  {}", st.dim(who)),
+            PeerLine::Fix(fix) => println!("   {:<width$}  {}", "", st.dim(&format!("fix: {fix}"))),
+            PeerLine::More(more) => println!("   {}", st.dim(more)),
+        }
+    }
 }
 
 /// "env-a wants ^2.0.0, ^3.0.0 · env-b wants ^1.6" - each env once (without its version unless `verbose`: its versions
@@ -4140,6 +4303,91 @@ mod test_failure_tests {
         assert_eq!(wanted_by(&rows, false), "a/x wants ^1 · b/y wants ^1 · +1");
     }
 
+    fn conflict(name: &str, chosen: &str, wanted: &[(&str, &str)]) -> Conflict {
+        Conflict { name: name.into(), chosen: chosen.into(), unsatisfied: wanted.iter().map(|(w, r)| (w.to_string(), r.to_string())).collect() }
+    }
+
+    fn heads(lines: &[PeerLine]) -> Vec<String> {
+        lines.iter().filter_map(|l| match l { PeerLine::Warn(h, _) => Some(format!("⚠ {h}")), PeerLine::Quiet(h, _) => Some(format!("◌ {h}")), _ => None }).collect()
+    }
+
+    fn rows(lines: &[PeerLine]) -> usize {
+        lines.iter().filter(|l| matches!(l, PeerLine::Row(..))).count()
+    }
+
+    /// The ⚠ counts the runtime conflicts - every mode the same number, and the list under it (--verbose, or 6 or
+    /// fewer) that many rows; the `@types/*` ones are counted apart, never in it.
+    #[test]
+    fn the_peer_conflict_count_is_the_list_it_heads() {
+        let mut cs: Vec<Conflict> = (0..8).map(|i| conflict(&format!("pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])).collect();
+        cs.extend((0..11).map(|i| conflict(&format!("@types/pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])));
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci, PeerMode::Verbose] {
+            let lines = peer_conflict_lines(&cs, &pins, mode);
+            let h = heads(&lines);
+            assert_eq!(h.len(), 2, "{mode:?}: {lines:?}");
+            assert!(h[0].ends_with("8 peer conflicts") && h[1] == "◌ 11 type-only peer mismatches", "{mode:?}: {h:?}");
+        }
+        let verbose = peer_conflict_lines(&cs, &pins, PeerMode::Verbose);
+        assert_eq!(rows(&verbose), 8 + 11);
+        let new = peer_conflict_lines(&cs, &pins, PeerMode::New);
+        assert_eq!(rows(&new), 5);
+        assert!(new.contains(&PeerLine::More(format!("+ 3 more  ({BIT} install --verbose)"))), "{new:?}");
+        // (6 or fewer: all of them, the count and the rows the same)
+        assert_eq!(rows(&peer_conflict_lines(&cs[..6], &pins, PeerMode::New)), 6);
+        assert_eq!(rows(&peer_conflict_lines(&cs, &pins, PeerMode::Unchanged)), 0);
+    }
+
+    /// Conflicts only over `@types/*` packages: a quiet note, listed with --verbose only - no ⚠ at all.
+    #[test]
+    fn type_only_peer_conflicts_are_a_quiet_note() {
+        assert!(type_only(&conflict("@types/react", "19.0.0", &[])) && !type_only(&conflict("react", "19.0.0", &[])) && !type_only(&conflict("@testing-library/react", "16.0.0", &[])));
+        let cs = [conflict("@types/node", "12.20.4", &[("env acme.envs/react@1.0.0", "^20.12.10")]), conflict("@types/react", "19.0.0", &[("@testing-library/react@16.0.0", "^18.0.0")])];
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci, PeerMode::Verbose] {
+            let lines = peer_conflict_lines(&cs, &pins, mode);
+            assert!(!lines.iter().any(|l| matches!(l, PeerLine::Warn(..))), "{mode:?}: {lines:?}");
+            assert_eq!(heads(&lines), vec!["◌ 2 type-only peer mismatches".to_string()]);
+            assert_eq!(rows(&lines), if mode == PeerMode::Verbose { 2 } else { 0 });
+        }
+        assert!(peer_conflict_lines(&[], &pins, PeerMode::Verbose).is_empty());
+    }
+
+    /// Each runtime conflict's fix: workspace.jsonc's policy line, or the component whose published range is the outlier.
+    #[test]
+    fn runtime_peer_conflicts_name_their_fix() {
+        let env = |r: &str| conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", r), ("env acme.envs/react@1.1.0", r)]);
+        assert_eq!(peer_conflict_fix(&env("^18.0.0"), Some("^19.0.0")), "workspace.jsonc: \"react\": \"^19.0.0\" → \"^18.0.0\"");
+        assert_eq!(peer_conflict_fix(&env("^18.0.0"), None), "workspace.jsonc policy: add \"react\": \"^18.0.0\"");
+        let two = conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", "^17.0.0"), ("env acme.envs/node@1.0.0", "^18.0.0")]);
+        assert_eq!(peer_conflict_fix(&two, Some("^19.0.0")), "workspace.jsonc: \"react\": \"^19.0.0\" → a range that fits ^17.0.0, ^18.0.0");
+        let comp = conflict("@testing-library/jest-dom", "6.5.0", &[("acme.design/navigation/navbar", "5.16.2")]);
+        assert_eq!(peer_conflict_fix(&comp, None), "the outlier is acme.design/navigation/navbar's published range 5.16.2 - update that component's dependency");
+        let pinned = conflict("react", "18.2.0", &[("workspace.jsonc", "^19.0.0")]);
+        assert_eq!(peer_conflict_fix(&pinned, Some("^19.0.0")), "workspace.jsonc's \"react\": \"^19.0.0\" isn't met by 18.2.0 - change the pin to a range 18.2.0 satisfies, or drop it");
+        // (in the section: under its row)
+        let lines = peer_conflict_lines(&[env("^18.0.0")], &std::collections::HashMap::from([("react".to_string(), "^19.0.0".to_string())]), PeerMode::New);
+        assert_eq!(lines[1], PeerLine::Row("react 19.0.0".into(), "acme.envs/react wants ^18.0.0".into()));
+        assert_eq!(lines[2], PeerLine::Fix("workspace.jsonc: \"react\": \"^19.0.0\" → \"^18.0.0\"".into()));
+    }
+
+    /// The install notes keep each conflict in full: `install --verbose` on an up-to-date workspace (the fast path,
+    /// which plans nothing) lists what the last install found, as that install's --verbose would have. An older
+    /// bitx's notes (the key only) still match, with nothing to list.
+    #[test]
+    fn up_to_date_verbose_lists_the_recorded_peer_conflicts() {
+        let cs = vec![conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", "^18.0.0")]), conflict("@types/react", "19.0.0", &[("env acme.envs/react@1.0.0", "^18.0.0")])];
+        let notes = PeerNotes::from_json(&serde_json::from_slice(&serde_json::to_vec(&PeerNotes::to_json(&cs)).unwrap()).unwrap());
+        assert_eq!(notes.conflicts, cs);
+        assert_eq!(notes.key, peer_conflicts_key(&cs));
+        let pins = std::collections::HashMap::new();
+        assert_eq!(peer_conflict_lines(&notes.conflicts, &pins, PeerMode::Verbose), peer_conflict_lines(&cs, &pins, PeerMode::Verbose));
+        assert_eq!(rows(&peer_conflict_lines(&notes.conflicts, &pins, PeerMode::Verbose)), 2);
+        let old = PeerNotes::from_json(&serde_json::json!({ "peerConflicts": peer_conflicts_key(&cs) }));
+        assert_eq!(old.key, peer_conflicts_key(&cs));
+        assert!(old.conflicts.is_empty());
+    }
+
     /// The compile row for components on envs with no env file: the envs each once, no command (none fixes it).
     #[test]
     fn the_no_env_file_row_names_the_envs_without_a_command() {
@@ -4229,12 +4477,28 @@ mod install_summary_tests {
         s.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Peer conflicts: one line, saying how many are new since the last install, or that they're unchanged.
+    /// Peer conflicts in a normal install (new or unchanged, not --verbose, not CI): exactly one ⚠ line, the runtime
+    /// conflicts' count; the `@types/*` ones a quiet note.
     #[test]
-    fn peer_conflicts_are_one_line() {
-        assert_eq!(peer_conflicts_line(16, 0, false), ("16 peer conflicts between envs and the workspace".into(), format!("{BIT} install --verbose")));
-        assert_eq!(peer_conflicts_line(1, 0, true).1, format!("unchanged · {BIT} install --verbose"));
-        assert_eq!(peer_conflicts_line(3, 2, false).1, format!("2 new · {BIT} install --verbose"));
+    fn peer_conflicts_are_one_warning_line() {
+        let c = |name: &str| Conflict { name: name.into(), chosen: "2.0.0".into(), unsatisfied: vec![("env acme.envs/react@1.0.0".into(), "^1.0.0".into())] };
+        let cs = vec![c("react"), c("react-dom"), c("@types/react"), c("@types/node")];
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged] {
+            let lines = peer_conflict_lines(&cs, &pins, mode);
+            let warns: Vec<&String> = lines.iter().filter_map(|l| if let PeerLine::Warn(h, _) = l { Some(h) } else { None }).collect();
+            assert_eq!(warns, vec!["2 peer conflicts"], "{mode:?}: {lines:?}");
+        }
+    }
+
+    /// The install notes an earlier bitx wrote with a key per conflict (`peerConflictKeys`) read without an error: no
+    /// key that matches, nothing to list.
+    #[test]
+    fn older_per_conflict_install_notes_are_read() {
+        let old = PeerNotes::from_json(&serde_json::json!({ "peerConflictKeys": ["0123abcd", "4567ef01"] }));
+        assert!(old.key.is_empty());
+        assert!(old.conflicts.is_empty());
+        assert_ne!(old.key, peer_conflicts_key(&[Conflict { name: "react".into(), chosen: "19.0.0".into(), unsatisfied: Vec::new() }]));
     }
 
     /// Vulnerabilities: an advisory count per package (never the ids) up to 3 packages; more, one line.
