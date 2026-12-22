@@ -282,40 +282,62 @@ fn an_env_peer_beside_a_conflicting_policy_range_comes_from_the_envs_root() {
 }
 
 const LIB: &str = "@ci/ui-lib";
+const DOM: &str = "@ci/ui-dom";
+const TESTING: &str = "@ci/ui-testing";
 
-/// Envs disagreeing on a peer in a rootComponents workspace (a react-like library: env A at ~19.2.0 supporting ^18.3 ||
-/// ^19.2, env B at ^18.0.0 supporting ^17 || ^18, as a stock env does): each env's components get their env's version -
-/// A's 19.2.8, B's 18.3.1 - not the one workspace version for all (before: 19.2.8 for B's components too, outside
-/// B's range, reported as a conflict).
+/// What `pkg` resolves to at runtime from `comp`'s directory (Node's resolution, through every link).
+fn runtime(h: &Helper, comp: &str, pkg: &str) -> String {
+    let out = std::process::Command::new("node").current_dir(h.path(comp)).args(["-p", &format!("JSON.stringify(require('{pkg}'))")]).output().unwrap();
+    assert!(out.status.success(), "{comp}: require('{pkg}'): {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Envs disagreeing on a react-like stack in a rootComponents workspace - a library and its dom renderer (react,
+/// react-dom), env A at ~19.2.0 supporting ^18.3 || ^19.2, env B at ^18.0.0 supporting ^17 || ^18, as a stock env does -
+/// and a testing library both envs give their components (`dev`), peering on the library and the renderer (as
+/// `@testing-library/react` peers on react and react-dom). The components import the library, and the testing
+/// library in their specs - never the renderer. Each env's components get their env's whole peer set, as legacy's env
+/// roots give it: A's 19.2.8 for both, B's 18.3.1 for both, also as the testing library sees them at runtime (one
+/// stack: react 18 with react-dom 19 is "Cannot read properties of undefined"). Each env's root links its peers.
 #[test]
 fn envs_disagreeing_on_a_peer_give_each_its_components_its_version() {
     let h = Helper::new();
     let reg = h.npm_registry(&["@ci"]);
     for v in ["18.3.1", "19.2.8"] {
         reg.publish(&h, &Package::new(LIB, v));
+        reg.publish(&h, &Package::new(DOM, v).manifest(json!({ "peerDependencies": { LIB: v } })));
     }
-    let env = |name: &str, peer: Value| {
-        let env_jsonc = json!({ "policy": { "peers": [peer] } });
+    let testing_js = format!("module.exports = {{ lib: require('{LIB}/package.json').version, dom: require('{DOM}/package.json').version }};\n");
+    reg.publish(&h, &Package::new(TESTING, "1.0.0").manifest(json!({ "peerDependencies": { LIB: ">=17", DOM: ">=17" } })).file("index.js", &testing_js));
+    let env = |name: &str, version: &str, supported: &str| {
+        let peer = |n: &str| json!({ "name": n, "version": version, "supportedRange": supported });
+        let env_jsonc = json!({ "policy": { "peers": [peer(LIB), peer(DOM)], "dev": [{ "name": TESTING, "version": "^1.0.0" }] } });
         Package::new(&format!("@ci/envs.{name}"), "1.0.0")
             .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": name, "version": "1.0.0" } }))
             .file("dist/index.js", "\"use strict\";\nmodule.exports = {};\n")
             .file("env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap())
     };
-    reg.publish(&h, &env("env-a", json!({ "name": LIB, "version": "~19.2.0", "supportedRange": "^18.3.0 || ^19.2.0" })));
-    reg.publish(&h, &env("env-b", json!({ "name": LIB, "version": "^18.0.0", "supportedRange": "^17.0.0 || ^18.0.0" })));
+    reg.publish(&h, &env("env-a", "~19.2.0", "^18.3.0 || ^19.2.0"));
+    reg.publish(&h, &env("env-b", "^18.0.0", "^17.0.0 || ^18.0.0"));
     h.keep(reg);
     edit_dr(&h, |dr| dr["rootComponents"] = json!(true));
     h.bit("install @ci/envs.env-a@1.0.0 @ci/envs.env-b@1.0.0");
     for (c, env) in [("comp1", "env-a"), ("comp2", "env-a"), ("comp3", "env-b")] {
         h.write(&format!("{c}/index.js"), &format!("module.exports = require('{LIB}');\n"));
+        h.write(&format!("{c}/index.spec.js"), &format!("require('{TESTING}');\n"));
         h.bit(&format!("add {c}"));
         h.bit(&format!("env set {c} ci.envs/{env}@1.0.0"));
     }
     install_steps(&h, |step, out| {
-        for c in ["comp1", "comp2"] {
-            assert_eq!(seen_by(&h, c, LIB), "19.2.8", "({step}) {c}, on env-a:\n{out}");
+        for (c, want) in [("comp1", "19.2.8"), ("comp2", "19.2.8"), ("comp3", "18.3.1")] {
+            assert_eq!(seen_by(&h, c, LIB), want, "({step}) {c}:\n{out}");
+            assert_eq!(runtime(&h, c, TESTING), format!("{{\"lib\":\"{want}\",\"dom\":\"{want}\"}}"), "({step}) {c}: the testing library's stack:\n{out}");
         }
-        assert_eq!(seen_by(&h, "comp3", LIB), "18.3.1", "({step}) comp3, on env-b:\n{out}");
+        for (root, want) in [("ci.envs_env-a@1.0.0", "19.2.8"), ("ci.envs_env-b@1.0.0", "18.3.1")] {
+            for pkg in [LIB, DOM] {
+                assert_eq!(version_at(&h, &format!("node_modules/.bit_roots/{root}/node_modules/{pkg}")), want, "({step}) {root}'s {pkg}:\n{out}");
+            }
+        }
         assert!(!out.contains("peer conflict"), "({step}):\n{out}");
     });
 }
