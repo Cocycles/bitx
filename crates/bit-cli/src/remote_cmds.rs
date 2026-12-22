@@ -1697,6 +1697,8 @@ fn repaired_components_line(n: usize) -> String {
 fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block: bool, unresolved: &[String]) -> Result<()> {
     let label = |l: &str| st.dim(&format!("{l:<10}"));
     let mut rows: Vec<String> = Vec::new();
+    // the envs the compile row said bitx can't load (no env file): the config rows don't say it again
+    let mut no_env_file_said: Vec<String> = Vec::new();
     // compile first: the workspace's own envs are loaded from their build to write their config files
     if !skip_compile {
         let prog = crate::progress_view::Progress::start("compile");
@@ -1710,9 +1712,15 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
             if missing > 0 {
                 rows.push(format!("   {} {}", label(""), st.yellow(&envs_not_installed_line(ws, &r.env_not_installed, unresolved))));
             }
-            let other = r.unsupported.len().saturating_sub(missing);
+            let no_env_file: Vec<_> = bit_core::compile::envs_without_env_file(&r.unsupported).into_iter().filter(|(id, _)| !r.env_not_installed.iter().any(|(m, _)| m == id)).collect();
+            if !no_env_file.is_empty() {
+                let (line, envs) = no_env_file_line(&no_env_file);
+                rows.push(format!("   {} {}", label(""), st.yellow(&line)));
+                no_env_file_said = envs;
+            }
+            let other = r.unsupported.len().saturating_sub(missing + no_env_file.len());
             if other > 0 {
-                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{other} need a compiler bitx doesn't have natively yet ({BIT} compile)"))));
+                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{other} need a compiler bitx doesn't have natively yet ({BIT} compile lists them)"))));
             }
             if !r.errors.is_empty() {
                 rows.push(format!("   {} {}", label(""), st.red(&format!("{} failed to compile ({BIT} compile)", r.errors.len()))));
@@ -1730,7 +1738,8 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
                     rows.push(format!("   {} {}", label(""), st.dim(&format!("{} you wrote left as they are ({BIT} ws-config write --force overrides them)", r.skipped.len()))));
                 }
                 // core envs' writers aren't supported: known, shown by `bitx ws-config`, not on every install
-                for (env, why) in r.envs_failed.iter().filter(|(_, w)| w != bit_core::ws_config::CORE_ENV_NOTE) {
+                // (nor the envs with no env file the compile row named)
+                for (env, why) in r.envs_failed.iter().filter(|(e, w)| w != bit_core::ws_config::CORE_ENV_NOTE && !(w == bit_core::compile::NO_ENV_FILE_NOTE && no_env_file_said.contains(e))) {
                     rows.push(format!("   {} {}", label(""), st.dim(&format!("{env}: {why}"))));
                 }
             }
@@ -1786,6 +1795,22 @@ pub fn warm_env_data() -> Result<()> {
         Err(why) => bit_core::progress::log(&format!("env data: warm-up skipped: {why}")),
     }
     Ok(())
+}
+
+/// "22 not compiled: their envs (a, b) are aspect-based envs with no env file, which bitx can't load natively yet" -
+/// the components the compile left without a compiler because their env's package has no env file (no command
+/// changes that, so none is named), and those envs (sorted, each once).
+fn no_env_file_line(comps: &[(bit_core::models::ComponentId, String)]) -> (String, Vec<String>) {
+    let mut envs: Vec<String> = comps.iter().map(|(_, e)| e.clone()).collect();
+    envs.sort();
+    envs.dedup();
+    let shown = if envs.len() > 3 { format!("{}, +{} more", envs[..3].join(", "), envs.len() - 3) } else { envs.join(", ") };
+    let line = if envs.len() == 1 {
+        format!("{} not compiled: {} env {shown} is {}", comps.len(), if comps.len() == 1 { "its" } else { "their" }, bit_core::compile::NO_ENV_FILE_NOTE)
+    } else {
+        format!("{} not compiled: their envs ({shown}) are {}", comps.len(), bit_core::compile::NO_ENV_FILE_NOTE.replacen("an aspect-based env", "aspect-based envs", 1))
+    };
+    (line, envs)
 }
 
 /// "134 components' envs aren't installed (bitdev.node/node-env, …): their packages weren't found in <registry>" -
@@ -1882,19 +1907,23 @@ fn scripts_ignored_line(specs: &[String]) -> (String, String) {
     (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
 }
 
-/// "env-a wants ^2.0.0 · env-b wants ^1.6" - envs without their versions, each (env, range) once.
+/// "env-a wants ^2.0.0, ^3.0.0 · env-b wants ^1.6" - each env once (without its version unless `verbose`: its versions
+/// can want different ranges), with each range it wants once.
 fn wanted_by(unsatisfied: &[(String, String)], verbose: bool) -> String {
-    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<(String, Vec<String>)> = Vec::new();
     for (who, range) in unsatisfied {
         // "env x@1" and "x" are the same env
         let who = who.strip_prefix("env ").unwrap_or(who);
-        let who = if verbose { who.to_string() } else { who.split('@').next().unwrap_or(who).to_string() };
-        if !seen.iter().any(|(w, r)| *w == who && r == range) {
-            seen.push((who, range.clone()));
+        // (the version after the last `@` - not a scoped package's own `@`: the `@types/X` rule's `@scope/x@1.2.3`)
+        let who = if verbose { who.to_string() } else { who.rsplit_once('@').filter(|(name, _)| !name.is_empty()).map_or(who, |(name, _)| name).to_string() };
+        match seen.iter_mut().find(|(w, _)| *w == who) {
+            Some((_, ranges)) if !ranges.contains(range) => ranges.push(range.clone()),
+            Some(_) => {}
+            None => seen.push((who, vec![range.clone()])),
         }
     }
     let per = if verbose { usize::MAX } else { 2 };
-    let mut out: Vec<String> = seen.iter().take(per).map(|(w, r)| format!("{w} wants {r}")).collect();
+    let mut out: Vec<String> = seen.iter().take(per).map(|(w, r)| format!("{w} wants {}", r.join(", "))).collect();
     if seen.len() > per {
         out.push(format!("+{}", seen.len() - per));
     }
@@ -4094,6 +4123,33 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
 #[cfg(test)]
 mod test_failure_tests {
     use super::*;
+
+    /// A peer conflict's row: each env once with every range its versions want, and the `@types/X` rule's scoped
+    /// package by its name - never an empty one (its own `@` taken for a version's).
+    #[test]
+    fn peer_conflict_rows_name_each_env_once() {
+        let u = |w: &str, r: &str| (w.to_string(), r.to_string());
+        let rows = [u("env teambit.cloud/envs/cloud-react@0.1.12", "^20.12.10"), u("env teambit.cloud/envs/cloud-react@0.1.14", "^22.13.14"), u("env teambit.cloud/envs/cloud-react@0.1.15", "^22.13.14"), u("env teambit.node/node@1.0.1", "^20.12.10")];
+        assert_eq!(wanted_by(&rows, false), "teambit.cloud/envs/cloud-react wants ^20.12.10, ^22.13.14 · teambit.node/node wants ^20.12.10");
+        let rows = [u("env teambit.design/ui/icon-button@1.1.30", "^6.0.0"), u("@testing-library/jest-dom@6.5.0", "^6.0.0")];
+        assert_eq!(wanted_by(&rows, false), "teambit.design/ui/icon-button wants ^6.0.0 · @testing-library/jest-dom wants ^6.0.0");
+        assert_eq!(wanted_by(&[u("workspace.jsonc", "^18.0.0")], false), "workspace.jsonc wants ^18.0.0");
+        // (verbose: each env version on its own)
+        assert_eq!(wanted_by(&rows[1..], true), "@testing-library/jest-dom@6.5.0 wants ^6.0.0");
+        let rows = [u("env a/x@1", "^1"), u("env b/y@1", "^1"), u("env c/z@1", "^1")];
+        assert_eq!(wanted_by(&rows, false), "a/x wants ^1 · b/y wants ^1 · +1");
+    }
+
+    /// The compile row for components on envs with no env file: the envs each once, no command (none fixes it).
+    #[test]
+    fn the_no_env_file_row_names_the_envs_without_a_command() {
+        let c = |n: &str, env: &str| (bit_core::models::ComponentId::new("acme.design", n), env.to_string());
+        let (line, envs) = no_env_file_line(&[c("a", "acme.envs/react"), c("b", "acme.envs/mdx"), c("c", "acme.envs/react")]);
+        assert_eq!(line, "3 not compiled: their envs (acme.envs/mdx, acme.envs/react) are aspect-based envs with no env file, which bitx can't load natively yet");
+        assert_eq!(envs, vec!["acme.envs/mdx".to_string(), "acme.envs/react".to_string()]);
+        let (line, _) = no_env_file_line(&[c("a", "acme.envs/react")]);
+        assert_eq!(line, "1 not compiled: its env acme.envs/react is an aspect-based env with no env file, which bitx can't load natively yet");
+    }
 
     /// The closing line of a build with core env or package-script components counts them, never only the time.
     #[test]
