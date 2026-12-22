@@ -1023,6 +1023,37 @@ fn not_installed_suffix() -> String {
     format!(" is not installed (run {BIT} install)")
 }
 
+/// What's said of an env whose package is built but has no env file (`*.bit-env.js`): an older aspect-based env bitx
+/// can't load natively yet - no command changes that.
+pub const NO_ENV_FILE_NOTE: &str = "an aspect-based env with no env file, which bitx can't load natively yet";
+
+/// Whether the env package in `dir` is built (a `dist`) but has no env file: an older aspect-based env bitx can't load
+/// ([`NO_ENV_FILE_NOTE`]), not a workspace env waiting for its compile (no `dist` yet).
+pub fn built_without_env_file(dir: &Path) -> bool {
+    dir.join("dist").is_dir() && env_main_file(dir).is_none()
+}
+
+/// The components of `unsupported` (component, why) left without a compiler because their env's package is built with
+/// no env file ([`built_without_env_file`]), each with that env's id (its package's `componentId`, else its package
+/// name).
+pub fn envs_without_env_file(unsupported: &[(ComponentId, String)]) -> Vec<(ComponentId, String)> {
+    unsupported
+        .iter()
+        .filter_map(|(id, why)| {
+            let dir = Path::new(why.strip_prefix("no env file in ")?);
+            if !built_without_env_file(dir) {
+                return None;
+            }
+            let pkg: Value = serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()?;
+            let env = match (pkg["componentId"]["scope"].as_str(), pkg["componentId"]["name"].as_str()) {
+                (Some(scope), Some(name)) => format!("{scope}/{name}"),
+                _ => pkg["name"].as_str()?.to_string(),
+            };
+            Some((id.clone(), env))
+        })
+        .collect()
+}
+
 /// The components of `unsupported` (component, why) left without a compiler by an env that isn't installed, each with
 /// that env's id (no version): the components on it, and those on a workspace env that has no env file - not built,
 /// as its own env is one that isn't installed - and so on down such a chain.
@@ -2154,6 +2185,29 @@ pub(crate) fn walkdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod env_not_installed_tests {
     use super::*;
+
+    /// A built env package with no env file (an older aspect-based env) is named by its componentId; one without its
+    /// build (a workspace env not compiled yet) and one with an env file aren't.
+    #[test]
+    fn components_on_a_built_env_without_an_env_file() {
+        let base = std::env::temp_dir().join(format!("bitx-no-env-file-{}", uuid::Uuid::new_v4().simple()));
+        let old = base.join("old-env");
+        fs::create_dir_all(old.join("dist")).unwrap();
+        fs::write(old.join("dist/old.main.runtime.js"), "").unwrap();
+        fs::write(old.join("package.json"), r#"{ "name": "@acme/envs.old", "componentId": { "scope": "acme.envs", "name": "old" } }"#).unwrap();
+        let unbuilt = base.join("unbuilt-env");
+        fs::create_dir_all(&unbuilt).unwrap();
+        fs::write(unbuilt.join("package.json"), r#"{ "name": "@acme/envs.unbuilt" }"#).unwrap();
+        let modern = base.join("modern-env");
+        fs::create_dir_all(modern.join("dist")).unwrap();
+        fs::write(modern.join("dist/modern.bit-env.js"), "").unwrap();
+        assert!(built_without_env_file(&old) && !built_without_env_file(&unbuilt) && !built_without_env_file(&modern));
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let why = |d: &Path| format!("no env file in {}", d.display());
+        let unsupported = vec![(id("acme.design/a"), why(&old)), (id("acme.design/b"), why(&unbuilt)), (id("acme.design/c"), "a Vue compiler".to_string())];
+        assert_eq!(envs_without_env_file(&unsupported), vec![(id("acme.design/a"), "acme.envs/old".to_string())]);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     /// Components with no compiler because an env isn't installed: on it, and on a workspace env that couldn't be
     /// built because its own env is that one (its package has no env file) - attributed to the missing env; any
