@@ -103,7 +103,7 @@ fn installs_everything_outside_a_workspace_then_does_nothing() {
     }
     let rt = runtime_project(&h);
     assert!(rt.join(".bitx-complete").exists() && rt.join("node_modules/@teambit/bit/package.json").exists());
-    assert!(h.root.join("home/.bitx/runtime/default-preview-1.0.10-2/node_modules/react/package.json").exists());
+    assert!(h.root.join("home/.bitx/runtime/default-preview-1.0.10-3/node_modules/react/package.json").exists());
     let generators: Vec<String> = fs::read_dir(h.root.join("home/.bitx/runtime")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("generators-") && !n.ends_with(".lock")).collect();
     assert_eq!(generators.len(), 1, "{generators:?}");
     assert!(fs::read_dir(&dir).unwrap().next().is_none(), "the command wrote where it ran");
@@ -160,7 +160,7 @@ fn a_company_registry_still_installs_the_preview_and_templates_from_bit_cloud() 
     let env = [("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_BIT_REGISTRY_URL", cloud_url.as_str())];
     let r = install_runtime(&h, &outside(&h), &env);
     assert_eq!(r["installed"], true, "{r:#}");
-    let preview = rt.join("default-preview-1.0.10-2");
+    let preview = rt.join("default-preview-1.0.10-3");
     assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
     let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
     assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
@@ -189,7 +189,7 @@ fn the_preview_and_templates_fall_back_to_the_company_registry_or_stay_on_it() {
         }
         let r = install_runtime(&h, &outside(&h), &env);
         assert_eq!(r["installed"], true, "{r:#}");
-        let preview = rt.join("default-preview-1.0.10-2");
+        let preview = rt.join("default-preview-1.0.10-3");
         assert!(preview.join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
         let generators = fs::read_dir(&rt).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("generators-") && p.is_dir()).unwrap();
         assert!(generators.join("node_modules/@bitdev/react.generators.react-templates/package.json").exists());
@@ -260,7 +260,7 @@ fn an_unscoped_token_never_goes_to_bit_cloud() {
     let r = install_runtime(&h, &outside(&h), &env);
     assert_eq!(r["installed"], true, "{r:#}");
     assert!(rt.join(format!("bit-{BIT}/node_modules/@teambit/bit/package.json")).exists());
-    assert!(rt.join("default-preview-1.0.10-2/node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
+    assert!(rt.join("default-preview-1.0.10-3/node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists());
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty(), "bit.cloud's stand-in was never asked");
     assert!(seen.iter().all(|a| !a.contains(secret)), "the company's token went to bit.cloud's registry: {seen:?}");
