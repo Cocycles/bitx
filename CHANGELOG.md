@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `~/.bitx/logs/bitx.log` has the warnings and errors of bitx's Node hosts: the build host (an env Bit couldn't load),
+  the env host, and `start`'s preview dev servers - their bundlers' compile errors, a preview that failed or an env with
+  no preview server of its own, an uncaught exception with its stack. It also has a compile's errors, one line per env.
+  Each is a message with the host's name, redacted, at most 2 KB and 20 lines, and at most 40 per host. A repeated
+  message is logged once. A host that prints no warning adds nothing. The preview servers' output still goes to
+  `node_modules/.cache/bitx/start.log`, and the env host's still goes to the terminal.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists

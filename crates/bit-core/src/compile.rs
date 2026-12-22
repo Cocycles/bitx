@@ -3,7 +3,7 @@
 //! (`compiler()` → TypescriptCompiler + tsconfig chain / Babel / MDX), like legacy's TypescriptCompiler
 //! `transpileFile` (one file at a time, no type check) and BabelCompiler.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::program::BIT;
 use crate::platform::Canonical;
 use std::fs;
@@ -152,6 +152,8 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
+    // (each component's env, for its compile error in bitx.log)
+    let env_of: HashMap<String, String> = targets.iter().map(|t| (t.id.to_string(), t.env.as_ref().map(|(e, v)| format!("{e}@{v}")).unwrap_or_else(|| "no env".into()))).collect();
     // manifest mode: a package with its own build script builds itself (bitx build runs it) - its output is its
     // own dist/, linked as it is; compiling it here would put an env's output in its place
     let (targets, own_build): (Vec<Target>, Vec<Target>) = if ws.is_manifest_mode() {
@@ -402,6 +404,10 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     if report.compiled > 0 && targets.iter().any(|t| env_main_file(&nm.join(&t.package_name)).is_some()) {
         host.restart();
     }
+    // (this pass's: the envs' own pass logged its)
+    for line in compile_error_lines(&report.errors, &env_of) {
+        crate::progress::log_file(&line);
+    }
     if let Some(first) = envs_first {
         report.compiled += first.compiled;
         report.up_to_date += first.up_to_date;
@@ -452,6 +458,43 @@ fn envs_workspace_closure(ws: &Workspace, targets: &[Target], all_dirs: &[String
         }
     }
     seen.into_iter().collect()
+}
+
+/// A compile's errors for bitx.log, one line per env (`env_of`: component id → env): how many failed, and the first few
+/// with their error's first line. One the process logged before as it is (a watch compiling the same broken file
+/// again) isn't logged again.
+fn compile_error_lines(errors: &[(ComponentId, String)], env_of: &HashMap<String, String>) -> Vec<String> {
+    static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let lines = group_compile_errors(errors, env_of);
+    let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+    let logged = logged.get_or_insert_with(HashSet::new);
+    lines.into_iter().filter(|l| logged.insert(l.clone())).collect()
+}
+
+/// How many components of a compile error list it names in full, per env.
+const COMPILE_ERRORS_NAMED: usize = 5;
+
+fn group_compile_errors(errors: &[(ComponentId, String)], env_of: &HashMap<String, String>) -> Vec<String> {
+    let mut by_env: BTreeMap<&str, Vec<&(ComponentId, String)>> = BTreeMap::new();
+    for e in errors {
+        let env = env_of.get(&e.0.to_string()).map(String::as_str).unwrap_or("unknown env");
+        by_env.entry(env).or_default().push(e);
+    }
+    by_env
+        .into_iter()
+        .map(|(env, list)| {
+            let n = list.len();
+            let mut line = format!("compile: {n} component{} with {env} failed to compile", if n == 1 { "" } else { "s" });
+            for (id, why) in list.iter().take(COMPILE_ERRORS_NAMED) {
+                let first = why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
+                line.push_str(&format!("\n  {id}: {}", crate::progress::clip(first, 300)));
+            }
+            if n > COMPILE_ERRORS_NAMED {
+                line.push_str(&format!("\n  … and {} more", n - COMPILE_ERRORS_NAMED));
+            }
+            line
+        })
+        .collect()
 }
 
 const LAST: &str = ".bitx-compile-last.json";
@@ -1845,6 +1888,32 @@ fn split_package(spec: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    /// A compile's errors in bitx.log: one line per env, the first few components with their error's first line.
+    #[test]
+    fn compile_errors_are_logged_per_env() {
+        let id = |s: &str| crate::models::ComponentId::parse(s).0;
+        let mut errors = vec![(id("acme.ui/button"), "\n  SyntaxError: Unexpected token (3:4)\n    at parse".to_string()), (id("acme.docs/intro"), "mdx: bad attribute".to_string())];
+        for i in 0..6 {
+            errors.push((id(&format!("acme.ui/c{i}")), format!("error {i}")));
+        }
+        let mut env_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        env_of.insert(errors[0].0.to_string(), "teambit.react/react-env@1.0.132".into());
+        env_of.insert(errors[1].0.to_string(), "teambit.mdx/mdx-env@2.0.83".into());
+        for e in &errors[2..] {
+            env_of.insert(e.0.to_string(), "teambit.react/react-env@1.0.132".into());
+        }
+        let lines = super::group_compile_errors(&errors, &env_of);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], format!("compile: 1 component with teambit.mdx/mdx-env@2.0.83 failed to compile\n  {}: mdx: bad attribute", errors[1].0));
+        assert!(lines[1].starts_with(&format!("compile: 7 components with teambit.react/react-env@1.0.132 failed to compile\n  {}: SyntaxError: Unexpected token (3:4)\n", errors[0].0)), "{}", lines[1]);
+        assert!(lines[1].ends_with("\n  … and 2 more"), "{}", lines[1]);
+        // a watch compiling the same broken file again: logged once
+        let once = super::compile_error_lines(&errors[..1], &env_of);
+        assert_eq!(once.len(), 1);
+        assert!(super::compile_error_lines(&errors[..1], &env_of).is_empty());
+        assert!(super::group_compile_errors(&[], &env_of).is_empty());
+    }
+
     /// An env handing TypescriptCompiler its own TypeScript compiles with that one (resolved from its env file), one
     /// that doesn't with the compiler package's - as legacy's TypescriptCompiler takes `options.typescript ?? ts`.
     #[test]
