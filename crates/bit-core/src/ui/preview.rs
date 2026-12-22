@@ -166,15 +166,11 @@ fn pre_job(main: &str, dir: &Path, default: bool) -> Value {
 /// A dev server's Node process for `pre` (`pre_job`): it loads the env, then waits for its job on stdin. Its output
 /// goes to start's log.
 fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<Child> {
-    let log = root.join("node_modules/.cache/bitx/start.log");
-    let stderr = match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        Ok(f) => Stdio::from(f),
-        Err(_) => Stdio::null(),
-    };
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(root.join("node_modules/.cache/bitx/start.log")).ok();
     let mut cmd = crate::env_host::node_command(node);
     // (its own group: its workers go with it, see `children`)
     crate::children::own_tree(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .arg("--max-old-space-size=4096")
         .arg(script)
         .arg("serve")
@@ -184,11 +180,23 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
         // its job, then bitx's word that files changed (see `compiled`)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr)
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", node.display()))?;
     // stopped with bitx, however bitx ends (a closed terminal, a kill): see `children`
     crate::children::register_tree(&child);
+    if let Some(err) = child.stderr.take() {
+        let name = if pre["isDefault"].as_bool() == Some(true) { "default preview".to_string() } else { format!("preview {}", pre["id"].as_str().unwrap_or("?")) };
+        std::thread::spawn(move || {
+            let mut log = log;
+            crate::diag::host::HostLog::tee(name, err, |bytes| {
+                if let Some(f) = log.as_mut() {
+                    use std::io::Write;
+                    let _ = f.write_all(bytes);
+                }
+            })
+        });
+    }
     Ok(child)
 }
 
@@ -358,6 +366,8 @@ impl Previews {
             if let Some(err) = a["error"].as_str() {
                 if !err.starts_with("Error: no *.bit-env.js") && err != "no preview" {
                     super::console::get().detail(&format!("{id} has no preview server: {err}"));
+                    // (its components go to the default preview, or have none: why, in bitx.log)
+                    crate::progress::log_file(&format!("preview: {id} has no preview server of its own: {}", crate::progress::clip(&err, crate::diag::host::MAX_MESSAGE)));
                 }
                 why.insert(id.to_string(), err.lines().next().unwrap_or(err).to_string());
                 continue;
@@ -743,6 +753,7 @@ impl Previews {
                             let err = ev["error"].as_str().unwrap_or("failed").to_string();
                             super::console::get().server(&name, super::console::State::Failed(err.lines().next().unwrap_or("failed").to_string()));
                             super::console::get().detail(&err);
+                            crate::progress::log_file(&format!("preview {name}: failed: {}", crate::progress::clip(&err, crate::diag::host::MAX_MESSAGE)));
                             let mut st = server.state.lock().unwrap();
                             st.failed = Some(err);
                             server.changed.notify_all();
