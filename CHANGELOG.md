@@ -6,8 +6,34 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.5] - 2026-12-23
+
+Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without
+loading every component, `import` writes objects and files side by side, `check-types` shares one program across
+directory tsconfigs, and `tag` skips dependents whose dependencies only added exports. `bitx run` and `bitx start` idle
+at a fraction of the CPU. `install` plans faster and the same way every time, keeps env peers within their envs'
+ranges, re-checks the links it made before saying "already up to date", and prints a shorter summary. The first
+`start` after an install no longer waits on every env. Builds stop with the reason when an env can't load, and
+`--reuse-capsules` arrives on `build`, `sign` and `ci`.
+
+### Known issues
+
+- An env's custom build tasks (and an env's preview or an app's `build_application`) don't run in `bitx sign` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
 ### Changed
 
+- `lint` lints the envs side by side in several env hosts instead of one env after another.
+- `run` passes Bit the workspace's component package names instead of loading every workspace component to get them:
+  the app starts about 3x sooner on a workspace of 528 components.
+- `run` and `start` use much less CPU while idle: bitx's backup file poll skips `node_modules` and doesn't follow
+  links, and a dev server that watches by polling leaves the package store (`node_modules/.pnpm`, Bit's runtime) out
+  of its watch. The workspace's component packages and sources are watched as before.
+- `tag` doesn't compare the dependents of a component whose changed dependencies only added exports.
+- `install` prints a concise summary, with the detail behind `--verbose`: one line for envs bitx can't load, held-back
+  versions once, and peer conflicts grouped per env.
 - The first `bitx start` after a `bitx install` no longer waits to ask every env how it previews (seconds per env:
   about 15 s on a workspace with 179 components and 5 envs, against under a second after). The answers are kept when
   the install resolved the same packages, and the install's background step asks the envs when it resolved others;
@@ -41,6 +67,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `install` never asks a registry for a `file:` or `link:` version.
+- `install` keeps the dependencies of packages only a stored dependency graph describes.
+- Stored dependency graphs are portable between machines, and a seeded mirror pin resolves again.
+- `build`: the package copies made since 0.1.0-beta.4 no longer break Jest (a haste module collision) or a component's
+  imports of its own package.
+- `compile` loads env compilers without Bit's core aspects: no false "failed to compile" on the first import.
 - `install` plans the same packages every time. Under `rootComponents`, the variant of a package that a component's env
   peers give it could be named with its peers in either order (`x(@types/node@22)(jsdom@24)` or
   `x(jsdom@24)(@types/node@22)`), depending on the order the env's peers were read in, which changed from run to run:
@@ -2280,7 +2312,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...HEAD
+[0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.1...v0.1.0-beta.2
