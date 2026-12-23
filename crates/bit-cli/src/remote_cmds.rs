@@ -2749,9 +2749,11 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // that changed itself
     // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
     let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = api.iter().flatten().filter(|(_, c)| bit_core::api::bump(c) != "patch").map(|(id, _)| id.clone()).collect();
+    // (with the changed components' own changes: a dependent whose changed dependencies only added exports or kept
+    // their API isn't compared - none of its types can have changed through them)
     let (dependents, dependents_pass) = match (opts.persist || opts.skip_auto_tag || api_error.is_some() || api_changed.is_empty(), api.as_ref()) {
-        (false, Some(_)) => {
-            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed));
+        (false, Some(a)) => {
+            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed), types.as_ref().map(|t| (a, t)));
             (d, Some(p))
         }
         _ => (Default::default(), None),
