@@ -326,6 +326,16 @@ pub fn init(opts: InitOptions) -> Result<()> {
     if ctx.guessed {
         println!(" {} no remote names the default branch: the file says \"{}\" - edit it if that's wrong", st.yellow("⚠"), ctx.default_branch);
     }
+    // the scope CI names its lanes in, when workspace.jsonc doesn't set it (or its components are in several scopes)
+    match ws.work_scope() {
+        Ok(Some(s)) => {
+            if let Some(note) = s.note() {
+                println!(" {} {note}", st.yellow("⚠"));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => println!(" {} {e:#}", st.yellow("⚠")),
+    }
     let found = scan::findings(&files, rel)?;
     if opts.check {
         let composed = compose(provider, existing.as_deref(), &ctx, true);
@@ -678,7 +688,7 @@ fn print_diff(st: &Style, rel: &str, old: &str, new: &str) {
 /// What only a person can do: the bit.cloud token as a secret, the host token's permissions, the required status. A
 /// block bitx wrote before (`set_up`) had them done: only the commit, when the file changed.
 fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, how: Steps) {
-    let scope = ws.default_scope().ok().flatten().unwrap_or_else(|| "<your scope>".into());
+    let scope = ws.work_scope().ok().flatten().map(|s| s.scope().to_string()).unwrap_or_else(|| "<your scope>".into());
     let db = &ctx.default_branch;
     let rel = provider.rel();
     let secret = &ctx.token.secret;
