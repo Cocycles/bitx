@@ -75,8 +75,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A crate, a Python project or a Java module in a `.bitmap` workspace gets its core env (it had none, so its
   version recorded no env).
 - A crate snapped in a Cargo workspace with no `Cargo.lock` (a new one, or a library repository that commits none)
-  records its dependency graph: the snap generates the lock cargo would (offline first). Before, its version had
-  none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
+  records its dependency graph: the snap resolves the lock cargo would (offline first) and leaves the repository as
+  it was. Before, its version had none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
   joins the importing workspace's Cargo build too.
 - A local build's report names a crate's, a Python project's or a Java module's env (`cocycles.envs/java@1.0.0`)
   instead of "(no env)".

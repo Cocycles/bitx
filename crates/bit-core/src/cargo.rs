@@ -627,20 +627,35 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A Cargo workspace with no `Cargo.lock` yet (a new one, or a library repository that commits none - Tokio): the
-/// lock cargo resolves, written where any cargo build writes it, so a snap records each crate's graph. Offline first
-/// (what's in cargo's cache), else resolved from the registry; nothing when cargo can't.
-fn ensure_lock(root: &Path) {
-    if root.join("Cargo.lock").exists() || !root.join("Cargo.toml").is_file() {
-        return;
+/// The workspace's `Cargo.lock`. A Cargo workspace with none (a new one, or a library repository that commits none -
+/// Tokio): the lock cargo resolves, so a snap records each crate's graph - generated, read and removed again, the
+/// repository left as it was (a library that commits no lock never gets one in a commit). Offline first (what's in
+/// cargo's cache), else resolved from the registry; once per workspace per process; none when cargo can't.
+fn lock_text(root: &Path) -> Option<String> {
+    let file = root.join("Cargo.lock");
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        return Some(text);
     }
-    for args in [&["generate-lockfile", "--offline"][..], &["generate-lockfile"][..]] {
-        let ok = Command::new("cargo").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-        if ok {
-            crate::progress::log(&format!("cargo: generated Cargo.lock ({})", args.join(" ")));
-            return;
-        }
+    if !root.join("Cargo.toml").is_file() {
+        return None;
     }
+    static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    let mut cache = GENERATED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            for args in [&["generate-lockfile", "--offline"][..], &["generate-lockfile"][..]] {
+                let ok = Command::new("cargo").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                let text = std::fs::read_to_string(&file).ok();
+                let _ = std::fs::remove_file(&file);
+                if ok && text.is_some() {
+                    crate::progress::log(&format!("cargo: resolved a Cargo.lock for the snap ({}), not kept", args.join(" ")));
+                    return text;
+                }
+            }
+            None
+        })
+        .clone()
 }
 
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
@@ -649,8 +664,7 @@ fn ensure_lock(root: &Path) {
 /// dev and build dependencies and platform-specific ones annotated from its Cargo.toml). None without a Cargo.lock.
 pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
     use serde_json::json;
-    ensure_lock(root);
-    let lock: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).ok()?).ok()?;
+    let lock: toml::Value = toml::from_str(&lock_text(root)?).ok()?;
     let packages = lock.get("package")?.as_array()?;
     let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in packages {
