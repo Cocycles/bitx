@@ -1642,6 +1642,10 @@ impl Downloader {
 
     /// The registry's `dist.integrity` for `name@version` (for graph entries recorded without one).
     pub fn dist_integrity(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
+        // a workspace directory (`file:<dir>`, `link:<dir>`) isn't a version any registry has
+        if super::is_local_version(version) {
+            bail!("{name}@{version} is a local directory, not a published version: it's linked from the workspace, never fetched from a registry");
+        }
         if let Some(i) = regs.scope_packages().integrity(name, version)? {
             return Ok(i);
         }

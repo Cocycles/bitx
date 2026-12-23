@@ -220,6 +220,42 @@ pub fn parse_node_id(id: &str) -> Option<(String, String)> {
     Some((name.to_string(), ver.to_string()))
 }
 
+/// A version that names a directory, not a published package (`file:<dir>`, `link:<dir>`, `workspace:…`): a
+/// workspace component as pnpm links or injects it. Never a version to ask a registry for.
+pub fn is_local_version(version: &str) -> bool {
+    ["file:", "link:", "workspace:"].iter().any(|p| version.starts_with(p))
+}
+
+/// Whether a node id (`name@version(peers)`) is a [local version](is_local_version)'s.
+fn is_local_node(id: &str) -> bool {
+    parse_node_id(id).is_some_and(|(_, v)| is_local_version(&v))
+}
+
+/// A stored dependency graph without its local entries (`pkg@file:<dir>(…)`): a component dependency an older Bit
+/// saved as the directory it was linked from instead of its version (legacy's `dropOrphanFilePkgs`). A workspace
+/// component is linked whatever its graph says, and one that left the workspace (a lane without it, its directory gone)
+/// is resolved from the version its dependent records - the entry itself is unusable either way. Its packages entry,
+/// its edge and the edges to it go; how many references went.
+fn drop_local_entries(g: &mut Value) -> usize {
+    let mut dropped = 0;
+    if let Some(packages) = g["packages"].as_object_mut() {
+        let before = packages.len();
+        packages.retain(|k, _| !is_local_node(k));
+        dropped += before - packages.len();
+    }
+    if let Some(edges) = g["edges"].as_array_mut() {
+        let before = edges.len();
+        edges.retain(|e| !e["id"].as_str().is_some_and(is_local_node) && !e["attr"]["pkgId"].as_str().is_some_and(is_local_node));
+        dropped += before - edges.len();
+        for nbs in edges.iter_mut().filter_map(|e| e["neighbours"].as_array_mut()) {
+            let before = nbs.len();
+            nbs.retain(|n| !n["id"].as_str().is_some_and(is_local_node));
+            dropped += before - nbs.len();
+        }
+    }
+    dropped
+}
+
 /// Directory name of a node in `node_modules/.pnpm`: pnpm's `depPathToFilename` (@pnpm/dependency-path) at Bit's
 /// virtual store limit (120, 60 on Windows: @teambit/dependencies.pnpm.dep-path), so a node's directory is the one a
 /// legacy install of the same lockfile key creates. Peers become `_`-joined (`a@1(b@2(c@3))(d@4)` → `a@1_b@2_c@3__d@4`),
@@ -647,7 +683,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .filter_map(|c| {
             let g = c.version.as_ref()?.value["dependenciesGraphRef"].as_str()?.to_string();
             let obj = repo.load(&g).ok().flatten()?;
-            Some((c.id.clone(), obj.json_value().ok()?))
+            let mut g = obj.json_value().ok()?;
+            // (a component dependency an older Bit recorded as `file:<dir>`: never a registry version)
+            let dropped = drop_local_entries(&mut g);
+            if dropped > 0 {
+                crate::progress::log(&format!("install: {}'s dependency graph: {dropped} local (file:/link:) references left out", c.id));
+            }
+            Some((c.id.clone(), g))
         })
         .collect();
     crate::progress::log(&format!("install: {} stored dependency graphs loaded", graphs.len()));
@@ -755,6 +797,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     };
     if seeded {
         report.seeded_from = Some(pnpm_lock::PNPM_LOCK);
+    }
+    // (a workspace directory an older lock recorded as a package, `pkg@file:<dir>`: linked, or resolved again once the
+    // component left the workspace - never looked up on a registry)
+    let mut cached = cached;
+    if let Some(resolved) = cached["resolved"].as_object_mut() {
+        resolved.retain(|id, _| !is_local_node(id));
+    }
+    if let Some(roots) = cached["roots"].as_object_mut() {
+        roots.retain(|_, id| !id.as_str().is_some_and(is_local_node));
     }
     // a version 1 bit.lock didn't record npm aliases (`"string-width-cjs": "npm:string-width@^4"`): when an
     // installed package uses one, resolve again once, keeping the locked versions wherever ranges allow
@@ -7671,6 +7722,29 @@ mod tests {
             assert_eq!(node_dir("JSONStream@1.3.5"), "JSONStream@1.3.5_fb8f73c374dcf7070ffed90b688edabd");
         }
         assert_eq!(crate::platform::relative(Path::new("/w/node_modules/.pnpm/x/node_modules"), Path::new("/w/node_modules/.pnpm/y/node_modules/z")), PathBuf::from("../../y/node_modules/z"));
+    }
+
+    /// A stored graph's `file:` component dependency (an older Bit's) goes - its package, its edge, the edges to it;
+    /// registry versions stay.
+    #[test]
+    fn a_graph_loses_its_local_entries() {
+        let mut g = json!({
+            "packages": {
+                "@acme/ws.templates.component@file:ws/templates/component": { "component": { "name": "templates/component", "scope": "acme.ws" } },
+                "react@19.0.0": { "resolution": { "integrity": "sha512-r" } },
+            },
+            "edges": [
+                { "id": "@acme/ws.templates.component@file:ws/templates/component(react@19.0.0)", "neighbours": [{ "id": "react@19.0.0" }], "attr": { "pkgId": "@acme/ws.templates.component@file:ws/templates/component" } },
+                { "id": "@acme/ws.linked@1.0.0", "neighbours": [{ "id": "@acme/ws.other@link:ws/other" }, { "id": "react@19.0.0" }] },
+                { "id": ".", "neighbours": [{ "id": "@acme/ws.templates.component@file:ws/templates/component(react@19.0.0)" }, { "id": "react@19.0.0" }] },
+            ],
+        });
+        assert_eq!(drop_local_entries(&mut g), 4);
+        assert_eq!(g["packages"], json!({ "react@19.0.0": { "resolution": { "integrity": "sha512-r" } } }));
+        assert_eq!(g["edges"], json!([{ "id": "@acme/ws.linked@1.0.0", "neighbours": [{ "id": "react@19.0.0" }] }, { "id": ".", "neighbours": [{ "id": "react@19.0.0" }] }]));
+        assert_eq!(drop_local_entries(&mut g), 0);
+        assert!(is_local_version("file:ws/a") && is_local_version("link:../a") && is_local_version("workspace:*"));
+        assert!(!is_local_version("1.0.0") && !is_local_version("0.0.0-6e507bfb"));
     }
 
     /// Two copies of one version (vitest-tester recorded with two peer contexts), as many root votes each: the root links
