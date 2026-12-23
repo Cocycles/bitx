@@ -31,6 +31,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   looks the bit.lock entries up in the store side by side, and judges each package range many components declare once
   when resolving peers and choosing what to resolve. On a workspace with about 7,000 packages, re-planning is back to
   beta.4's speed.
+- `install` no longer prints "N type-only peer mismatches - nothing breaks at runtime": there's nothing to do about
+  them. `install --verbose` still lists them.
 
 ### Fixed
 
