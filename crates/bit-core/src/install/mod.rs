@@ -846,6 +846,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // dependency, the plan's invariant check then calling it a bitx bug. The install fetches them anyway (not a plan-only
     // or lockfile-only install, which fetches nothing: judged from what the store has)
     let mut cached = cached;
+    // (the packages' manifests, read once for the pass: these entries' and the plan's heal below read the same ones)
+    let manifests = PlanManifests::new(Store::open().ok());
     if !frozen {
         if let Ok(store) = Store::open() {
             if !plan_only && !lockfile_only {
@@ -853,7 +855,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let removed: HashSet<&str> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.as_str()).collect();
             let decided = |name: &str| ws_packages.contains_key(name) || removed.contains(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony") || crate::deps::core_aspects::is_core_aspect_package(name);
-            let missing = entries_missing_dependencies(&cache_pkgs, &store, &decided);
+            let missing = entries_missing_dependencies(&cache_pkgs, &manifests, &decided);
             if !missing.is_empty() {
                 crate::progress::log(&format!("install: bit.lock entries missing a declared dependency, resolved again: {}", missing.join(", ")));
                 for id in &missing {
@@ -2574,7 +2576,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // What a package depends on: bit.lock's entry, else what the stored graphs record for that version (a package only
     // a graph describes: a reference an earlier step renamed - `webpack@5.106.2` where the graph has its
     // `webpack@5.106.2(…)` variant - has none of that variant's edges), else its manifest, at a version the plan has
-    let manifests = PlanManifests::new(Store::open().ok());
+    // (the planned packages' manifests read side by side first - most already read for the bit.lock entries' check)
+    manifests.preload(nodes.iter().filter_map(|n| integrity.get(peers::split_node_id(n).0)).map(String::as_str));
     // dependencies the plan links elsewhere or not at all, whatever a manifest declares: removed by an override, aspects
     // (one copy per workspace) and Bit's core aspects (Bit's runtime's)
     let override_removed: HashSet<String> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.clone()).collect();
@@ -4805,15 +4808,11 @@ fn required_peers(meta: &Value) -> Vec<(String, String)> {
 /// The recorded packages (bit.lock's `resolved` entries) whose manifest - the package's package.json in the store -
 /// declares a dependency the entry doesn't record: a registry dependency (not a git / file / link spec), neither
 /// optional nor bundled. Packages not in the store aren't judged.
-fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &Store, decided: &dyn Fn(&str) -> bool) -> Vec<String> {
+fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, manifests: &PlanManifests, decided: &dyn Fn(&str) -> bool) -> Vec<String> {
+    manifests.preload(cache_pkgs.values().filter_map(|e| e["integrity"].as_str()));
     let mut out = Vec::new();
     for (id, entry) in cache_pkgs {
-        let Some(integrity) = entry["integrity"].as_str() else { continue };
-        let Ok(dir) = store.path_for(integrity) else { continue };
-        if !dir.join(".complete").exists() {
-            continue;
-        }
-        let Some(manifest) = fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let Some(manifest) = entry["integrity"].as_str().and_then(|i| manifests.known(i)) else { continue };
         if missing_dependencies(&manifest, entry).iter().any(|name| !decided(name)) {
             out.push(id.clone());
         }
@@ -4825,8 +4824,9 @@ fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &St
 /// packages built for this platform; a tarball URL's or a git repository's are left to the install). One that can't be
 /// fetched is the fetch step's to report: left unjudged here.
 fn fetch_locked_into_store(regs: &Registries, store: &Store, cache_pkgs: &BTreeMap<String, Value>, accept_registry_integrity: bool) {
+    // (looked up in the store side by side: a stat per bit.lock entry, thousands of them)
     let wanted: Vec<(String, String, &str)> = cache_pkgs
-        .iter()
+        .par_iter()
         .filter(|(_, p)| platform_supported(p))
         .filter_map(|(id, p)| {
             let (name, version) = parse_node_id(peers::split_node_id(id).0)?;
@@ -4874,11 +4874,12 @@ fn missing_dependencies(manifest: &Value, entry: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Planned packages' manifests, read from the store once each (None: not in the store - a plan-only or
+/// Packages' manifests, read from the store once each for the whole install pass - the bit.lock entries' check and the
+/// plan's heal and invariant check read the same thousands of them (None: not in the store - a plan-only or
 /// lockfile-only install, which fetches nothing).
 struct PlanManifests {
     store: Option<Store>,
-    read: std::cell::RefCell<HashMap<String, Option<std::rc::Rc<Value>>>>,
+    read: std::sync::Mutex<HashMap<String, Option<std::sync::Arc<Value>>>>,
 }
 
 impl PlanManifests {
@@ -4886,19 +4887,34 @@ impl PlanManifests {
         Self { store, read: Default::default() }
     }
 
-    fn get(&self, integrity: &str) -> Option<std::rc::Rc<Value>> {
-        if let Some(m) = self.read.borrow().get(integrity) {
+    fn read_one(store: &Store, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        let dir = store.path_for(integrity).ok().filter(|d| d.join(".complete").exists())?;
+        fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(std::sync::Arc::new)
+    }
+
+    /// The manifests of `integrities` not read yet, read side by side (one at a time, thousands of them took seconds).
+    /// Only those found are kept: one not in the store yet can be fetched by a later step, and is looked up again then.
+    fn preload<'a>(&self, integrities: impl IntoIterator<Item = &'a str>) {
+        let Some(store) = self.store.as_ref() else { return };
+        let todo: HashSet<&str> = {
+            let read = self.read.lock().unwrap();
+            integrities.into_iter().filter(|i| !read.contains_key(*i)).collect()
+        };
+        let found: Vec<(String, std::sync::Arc<Value>)> = todo.into_par_iter().filter_map(|i| Some((i.to_string(), Self::read_one(store, i)?))).collect();
+        self.read.lock().unwrap().extend(found.into_iter().map(|(i, m)| (i, Some(m))));
+    }
+
+    /// The manifest as read so far (by [`PlanManifests::preload`] or [`PlanManifests::get`]), without reading it.
+    fn known(&self, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        self.read.lock().unwrap().get(integrity).cloned().flatten()
+    }
+
+    fn get(&self, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        if let Some(m) = self.read.lock().unwrap().get(integrity) {
             return m.clone();
         }
-        let m = self
-            .store
-            .as_ref()
-            .filter(|st| st.has(integrity))
-            .and_then(|st| st.path_for(integrity).ok())
-            .and_then(|d| fs::read(d.join("package.json")).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .map(std::rc::Rc::new);
-        self.read.borrow_mut().insert(integrity.to_string(), m.clone());
+        let m = self.store.as_ref().and_then(|st| Self::read_one(st, integrity));
+        self.read.lock().unwrap().insert(integrity.to_string(), m.clone());
         m
     }
 }
