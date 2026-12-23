@@ -61,6 +61,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   reported as "planned without a dependency they declare").
 - `install` no longer links a published component package with what the component depended on in the workspace that
   snapped a dependent (its dev packages included): it gets what its package declares.
+- `check-types` checks a file with the root `tsconfig.json` only when that config takes it in (its `include` or
+  `files`, minus `exclude`) or an included file imports it; other files are checked as if it weren't there, as Bit's
+  tsserver does. It reported strict-mode errors on components outside the config's `include`, and missed the
+  `esModuleInterop` ones. Such a file is checked as in tsserver's inferred project: its types and `react` come from its
+  nearest node_modules, and it doesn't see another loose file's global declarations or Bit's generated global types.
+- `check-types` is faster in workspaces with Bit's directory tsconfigs: the directories whose tsconfig only extends
+  their env's share one TypeScript program (a 90-component workspace: 6 programs instead of 50).
 
 ### Added
 
