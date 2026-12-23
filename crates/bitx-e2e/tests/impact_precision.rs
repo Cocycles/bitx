@@ -206,6 +206,27 @@ fn a_type_guard_and_a_computed_member_are_not_changes_through_the_changed_class(
     assert!(v["typescript"]["uncompared"].is_null() && !v.to_string().contains("Symbol_key"), "{v}");
 }
 
+/// TanStack's shape: a client class's generic method takes a wider type (`NoInfer<T>` → a `DistributiveNoInfer<T>` of
+/// its own), which TypeScript can only compare by identity across the versions - a review. `hydrate(client, options)`
+/// and `HydrateOptions` name the class without changing: never "breaking through `Client`" - at most a review.
+#[test]
+fn a_widening_seen_through_a_referencing_type_is_not_breaking() {
+    let Some(h) = library(module_path!()) else { return };
+    // (the class deep inside the options: `HydrateOptions` → `defaultOptions` → `queries` → `queryFn` → its context)
+    h.write("src/client.ts", "export type Updater<T> = T | ((old: T | undefined) => T);\nexport class Client {\n  private cache = new Map<string, unknown>();\n  set<T>(key: string, updater: NoInfer<Updater<T>>): T | undefined {\n    this.cache.set(key, updater);\n    return undefined;\n  }\n}\nexport interface FnContext {\n  client: Client;\n  signal: AbortSignal;\n}\nexport type QueryFn = (context: FnContext) => unknown;\nexport interface QueryOptions {\n  queryFn?: QueryFn;\n  retry?: number;\n}\nexport interface HydrateOptions {\n  defaultOptions?: { queries?: QueryOptions };\n}\nexport function hydrate(state: unknown, options?: HydrateOptions): void {\n  void state;\n  void options;\n}\n");
+    h.write("src/index.ts", &format!("{}export * from './client';\n", h.read("src/index.ts")));
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "client"]);
+    h.write("src/client.ts", &h.read("src/client.ts").replace("export class Client", "export type DistributiveNoInfer<T> = T extends unknown ? NoInfer<T> : never;\nexport class Client").replace("NoInfer<Updater<T>>", "DistributiveNoInfer<Updater<T>>"));
+    let v = h.json("impact --base HEAD --offline");
+    let changes: Vec<(&str, &str)> = v["apiChanges"].as_object().unwrap().values().flat_map(|l| l.as_array().unwrap()).map(|c| (c["name"].as_str().unwrap(), c["verdict"].as_str().unwrap())).collect();
+    assert_eq!(v["typescript"]["ran"], true, "{v}");
+    assert!(changes.iter().any(|(n, _)| n.starts_with("Client")), "{v}");
+    assert!(!changes.iter().any(|(_, verdict)| *verdict == "breaking"), "{v}");
+    // (`Client.set` is equivalent: what names `Client` didn't change)
+    assert!(!changes.iter().any(|(n, _)| *n == "hydrate" || *n == "HydrateOptions"), "{v}");
+}
+
 /// A plain clone of an unscoped package (`rxjs`): named by its package, not the default scope's id
 /// (`my-scope/rxjs`), and with no other package in the repository, said so - not "0 components use it"
 #[test]

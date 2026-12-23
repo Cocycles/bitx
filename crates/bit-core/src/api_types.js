@@ -428,7 +428,9 @@ function judge(ts, item, program) {
       if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) return t.types.some((x) => isAny(x, depth + 1));
       return checker.getSignaturesOfType(t, ts.SignatureKind.Call).some((sig) => isAny(checker.getReturnTypeOfSignature(sig), depth + 1) || sig.parameters.some((p) => isAny(typeOfProp(p), depth + 1)));
     };
-    const unknown = isAny(o) || isAny(n);
+    // (deeper than that, `any` where the two differ: one side's type unresolved - `{initialData: any}` against the
+    // type the other resolved - is no verdict either)
+    const unknown = isAny(o) || isAny(n) || anyWhereDiffers(ot, nt);
     if (unknown && ot !== nt) {
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `type changed, with \`any\` in it: assignability can't judge it (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
@@ -634,6 +636,22 @@ function splitMember(name) {
 
 function short(t) {
   return t.length > 80 ? `${t.slice(0, 77)}…` : t;
+}
+
+// whether `any` is in what differs between two types' texts (their common start and end cut, at word boundaries)
+function anyWhereDiffers(a, b) {
+  if (a === b) return false;
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const word = /[\w$]/;
+  while (p > 0 && word.test(a[p - 1])) p--;
+  while (s > 0 && word.test(a[a.length - s])) s--;
+  // (not `keyof any`: a key type, not an unresolved one)
+  const any = /(^|[^\w$.])any(?![\w$])/;
+  const has = (t) => any.test(t.replace(/\bkeyof\s+any\b/g, 'PropertyKey'));
+  return has(a.slice(p, a.length - s)) || has(b.slice(p, b.length - s));
 }
 
 // `old → new` for a reason: long ones cut around the part that differs (two long types sharing their start read the
