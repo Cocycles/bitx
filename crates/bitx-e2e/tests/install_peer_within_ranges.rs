@@ -341,3 +341,132 @@ fn envs_disagreeing_on_a_peer_give_each_its_components_its_version() {
         assert!(!out.contains("peer conflict"), "({step}):\n{out}");
     });
 }
+
+const TSC: &str = "@ci/tsc";
+const TSC_UTILS: &str = "@ci/tsc-utils";
+const CORE: &str = "@ci/core";
+const CORE_PLUGIN: &str = "@ci/core-plugin";
+const TRANSFORM: &str = "@ci/transform";
+const LOADER: &str = "@ci/loader";
+
+/// Every `.pnpm` slot whose name pins a peer of the case's (`@ci/a@1.0.0_@ci+b@2.0.0`): the version its link to that
+/// peer resolves to, where it differs from the pinned one.
+fn mislinked_slots(h: &Helper) -> Vec<String> {
+    let store = h.path("node_modules/.pnpm");
+    let mut bad = Vec::new();
+    for slot in std::fs::read_dir(&store).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()) {
+        for pinned in slot.split('_').skip(1) {
+            let Some(at) = pinned.rfind('@').filter(|i| *i > 0) else { continue };
+            let (name, version) = (pinned[..at].replace('+', "/"), &pinned[at + 1..]);
+            if !name.starts_with("@ci/") || name.starts_with("@ci/envs.") {
+                continue;
+            }
+            let link = store.join(&slot).join("node_modules").join(&name).join("package.json");
+            let Ok(pj) = std::fs::read_to_string(&link) else { continue };
+            let linked = serde_json::from_str::<Value>(&pj).unwrap()["version"].as_str().unwrap_or_default().to_string();
+            if linked != version {
+                bad.push(format!("{slot}: pins {name}@{version}, links {linked}"));
+            }
+        }
+    }
+    bad.sort();
+    bad
+}
+
+/// A rootComponents workspace whose policy pins a compiler at 5.0.0 and a core at 7.28.0, a component on another env
+/// declaring a loader at 13.0.0, and an env peering the newer compiler 6.0.0, the older core ~7.26.0 and the loader at
+/// ^16.0.0 - typescript, @babel/core and sass-loader in an env beside Bit's own policy and components. Its components use a
+/// utility peering on the compiler (ts-api-utils) and a transform depending on the core itself, with a plugin peering on
+/// it (@jest/transform). Installed over the tree each install leaves: a slot whose name pins a peer version links exactly
+/// that version (the utility's `_@ci+tsc@5.0.0` slot never links the env's 6.0.0; the transform's own core is what its
+/// plugin gets - no slot named after the env's core linking 7.28.0), and the workspace root keeps the policy's versions
+/// and the components' loader, not an env root's. The env's components still get its versions.
+#[test]
+fn an_env_roots_newer_peer_leaves_pinned_slots_and_the_policys_root_versions_alone() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    for (name, versions) in [(TSC, ["5.0.0", "6.0.0"]), (CORE, ["7.26.0", "7.28.0"]), (LOADER, ["13.0.0", "16.0.0"])] {
+        for v in versions {
+            reg.publish(&h, &Package::new(name, v));
+        }
+    }
+    let utils_js = format!("module.exports = require('{TSC}/package.json').version;\n");
+    reg.publish(&h, &Package::new(TSC_UTILS, "1.0.0").manifest(json!({ "peerDependencies": { TSC: ">=4.0.0" } })).file("index.js", &utils_js));
+    reg.publish(&h, &Package::new(CORE_PLUGIN, "1.0.0").manifest(json!({ "peerDependencies": { CORE: "^7.0.0" } })));
+    let transform_js = format!("module.exports = require('{CORE}/package.json').version;\n");
+    reg.publish(&h, &Package::new(TRANSFORM, "1.0.0").manifest(json!({ "dependencies": { CORE: "^7.28.0", CORE_PLUGIN: "^1.0.0" } })).file("index.js", &transform_js));
+    let env = |name: &str, peers: Value, dev: Value| {
+        let env_jsonc = json!({ "policy": { "peers": peers, "dev": dev } });
+        Package::new(&format!("@ci/envs.{name}"), "1.0.0")
+            .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": name, "version": "1.0.0" } }))
+            .file("dist/index.js", "\"use strict\";\nmodule.exports = {};\n")
+            .file("env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap())
+    };
+    let peer = |n: &str, v: &str, s: &str| json!({ "name": n, "version": v, "supportedRange": s });
+    reg.publish(
+        &h,
+        &env(
+            "env-new",
+            json!([peer(TSC, "6.0.0", "^6.0.0"), peer(CORE, "~7.26.0", "^7.26.0"), peer(LOADER, "^16.0.0", "^16.0.0")]),
+            json!([{ "name": TSC_UTILS, "version": "^1.0.0" }, { "name": TRANSFORM, "version": "^1.0.0" }]),
+        ),
+    );
+    reg.publish(&h, &env("env-old", json!([]), json!([])));
+    h.keep(reg);
+    edit_dr(&h, |dr| {
+        dr["rootComponents"] = json!(true);
+        for (name, v) in [(TSC, "5.0.0"), (CORE, "7.28.0"), (TSC_UTILS, "^1.0.0"), (TRANSFORM, "^1.0.0")] {
+            dr["policy"]["dependencies"][name] = json!(v);
+        }
+    });
+    h.bit("install @ci/envs.env-new@1.0.0 @ci/envs.env-old@1.0.0");
+    for (c, env) in [("comp1", "env-new"), ("comp2", "env-old")] {
+        h.write(&format!("{c}/index.js"), &format!("module.exports = require('{LOADER}');\n"));
+        h.write(&format!("{c}/index.spec.js"), &format!("require('{TSC_UTILS}');\nrequire('{TRANSFORM}');\n"));
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} ci.envs/{env}@1.0.0"));
+    }
+    h.bit(&format!("deps set comp2 {LOADER}@13.0.0"));
+    let steps = [
+        ("first", "install --verbose"),
+        ("again", "install"),
+        ("snapped", "install"),
+        ("re-resolved", "install --accept-registry-integrity"),
+        ("over the tree, no bit.lock", "install --accept-registry-integrity"),
+        ("no bit.lock", "install --accept-registry-integrity"),
+    ];
+    for (step, line) in steps {
+        match step {
+            "snapped" => {
+                h.bit("snap --skip-build -m first");
+            }
+            "over the tree, no bit.lock" => h.remove("bit.lock"),
+            "no bit.lock" => {
+                h.remove("bit.lock");
+                h.remove("node_modules");
+            }
+            _ => {}
+        }
+        let out = h.bit(line);
+        assert_eq!(mislinked_slots(&h), Vec::<String>::new(), "({step}) slots linking another version than their name pins:\n{out}");
+        for (name, want) in [(TSC, "5.0.0"), (CORE, "7.28.0"), (LOADER, "13.0.0")] {
+            assert_eq!(version_at(&h, &format!("node_modules/{name}")), want, "({step}) the root's {name}: the policy's:\n{out}");
+        }
+        // (the env's peers nobody imports - the compiler, the core - are laid out for its root only before a snap
+        // records the components' graphs: a known gap, not this case's)
+        let unsnapped = matches!(step, "first" | "again");
+        for (name, want) in [(TSC, "6.0.0"), (CORE, "7.26.0"), (LOADER, "16.0.0")].into_iter().filter(|(n, _)| unsnapped || *n == LOADER) {
+            let rel = format!("node_modules/.bit_roots/ci.envs_env-new@1.0.0/node_modules/{name}");
+            let got = if h.path(&rel).exists() { version_at(&h, &rel) } else { "none".to_string() };
+            assert_eq!(got, want, "({step}) env-new's root's {name}:\n{out}");
+        }
+        assert_eq!(seen_by(&h, "comp1", LOADER), "16.0.0", "({step}) comp1's loader: its env's:\n{out}");
+        assert_eq!(seen_by(&h, "comp2", LOADER), "13.0.0", "({step}) comp2's loader:\n{out}");
+        // (the utility comp1 uses, built against its env's compiler)
+        if unsnapped {
+            assert_eq!(runtime(&h, "comp1", TSC_UTILS), "\"6.0.0\"", "({step}) comp1's utility's compiler:\n{out}");
+        }
+        // (the transform's own core, ^7.28.0 - not the env's)
+        assert_eq!(runtime(&h, "comp1", TRANSFORM), "\"7.28.0\"", "({step}) the transform's core:\n{out}");
+    }
+}
