@@ -2029,7 +2029,7 @@ enum PeerLine {
 }
 
 /// The peer conflicts section: runtime conflicts under a ⚠ whose count is the conflicts it lists (all of them with
-/// --verbose); `@types/*` ones as a quiet note, listed only with --verbose. Type-only conflicts alone: no ⚠.
+/// --verbose); `@types/*` ones only with --verbose, as a quiet note listing them. Type-only conflicts alone: no ⚠.
 fn peer_conflict_lines(conflicts: &[Conflict], pins: &std::collections::HashMap<String, String>, mode: PeerMode) -> Vec<PeerLine> {
     let (types, runtime): (Vec<&Conflict>, Vec<&Conflict>) = conflicts.iter().partition(|c| type_only(c));
     let verbose = mode == PeerMode::Verbose;
@@ -2056,16 +2056,14 @@ fn peer_conflict_lines(conflicts: &[Conflict], pins: &std::collections::HashMap<
             }
         }
     }
+    // (type-only mismatches: --verbose only - nothing breaks and there's nothing to act on, so a note about them
+    // elsewhere only confuses)
     let m = types.len();
-    if m > 0 {
+    if m > 0 && verbose {
         let head = format!("{m} type-only peer mismatch{}", if m == 1 { "" } else { "es" });
-        if verbose {
-            out.push(PeerLine::Quiet(head, "@types packages: declarations only, nothing breaks at runtime".into()));
-            for c in &types {
-                out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true)));
-            }
-        } else {
-            out.push(PeerLine::Quiet(head, format!("nothing breaks at runtime · {BIT} install --verbose")));
+        out.push(PeerLine::Quiet(head, "@types packages: declarations only, nothing breaks at runtime".into()));
+        for c in &types {
+            out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true)));
         }
     }
     out
@@ -4331,18 +4329,19 @@ mod test_failure_tests {
     }
 
     /// The ⚠ counts the runtime conflicts - every mode the same number, and the list under it (--verbose, or 6 or
-    /// fewer) that many rows; the `@types/*` ones are counted apart, never in it.
+    /// fewer) that many rows; the `@types/*` ones are counted apart, never in it (and shown with --verbose only).
     #[test]
     fn the_peer_conflict_count_is_the_list_it_heads() {
         let mut cs: Vec<Conflict> = (0..8).map(|i| conflict(&format!("pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])).collect();
         cs.extend((0..11).map(|i| conflict(&format!("@types/pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])));
         let pins = std::collections::HashMap::new();
-        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci, PeerMode::Verbose] {
-            let lines = peer_conflict_lines(&cs, &pins, mode);
-            let h = heads(&lines);
-            assert_eq!(h.len(), 2, "{mode:?}: {lines:?}");
-            assert!(h[0].ends_with("8 peer conflicts") && h[1] == "◌ 11 type-only peer mismatches", "{mode:?}: {h:?}");
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci] {
+            let h = heads(&peer_conflict_lines(&cs, &pins, mode));
+            assert_eq!(h.len(), 1, "{mode:?}: {h:?}");
+            assert!(h[0].ends_with("8 peer conflicts"), "{mode:?}: {h:?}");
         }
+        let h = heads(&peer_conflict_lines(&cs, &pins, PeerMode::Verbose));
+        assert!(h.len() == 2 && h[0].ends_with("8 peer conflicts") && h[1] == "◌ 11 type-only peer mismatches", "{h:?}");
         let verbose = peer_conflict_lines(&cs, &pins, PeerMode::Verbose);
         assert_eq!(rows(&verbose), 8 + 11);
         let new = peer_conflict_lines(&cs, &pins, PeerMode::New);
@@ -4353,18 +4352,21 @@ mod test_failure_tests {
         assert_eq!(rows(&peer_conflict_lines(&cs, &pins, PeerMode::Unchanged)), 0);
     }
 
-    /// Conflicts only over `@types/*` packages: a quiet note, listed with --verbose only - no ⚠ at all.
+    /// Conflicts only over `@types/*` packages: nothing to act on - no ⚠ at all, and nothing printed but with
+    /// --verbose, where a quiet note lists them.
     #[test]
     fn type_only_peer_conflicts_are_a_quiet_note() {
         assert!(type_only(&conflict("@types/react", "19.0.0", &[])) && !type_only(&conflict("react", "19.0.0", &[])) && !type_only(&conflict("@testing-library/react", "16.0.0", &[])));
         let cs = [conflict("@types/node", "12.20.4", &[("env acme.envs/react@1.0.0", "^20.12.10")]), conflict("@types/react", "19.0.0", &[("@testing-library/react@16.0.0", "^18.0.0")])];
         let pins = std::collections::HashMap::new();
-        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci, PeerMode::Verbose] {
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci] {
             let lines = peer_conflict_lines(&cs, &pins, mode);
-            assert!(!lines.iter().any(|l| matches!(l, PeerLine::Warn(..))), "{mode:?}: {lines:?}");
-            assert_eq!(heads(&lines), vec!["◌ 2 type-only peer mismatches".to_string()]);
-            assert_eq!(rows(&lines), if mode == PeerMode::Verbose { 2 } else { 0 });
+            assert!(lines.is_empty(), "{mode:?}: {lines:?}");
         }
+        let lines = peer_conflict_lines(&cs, &pins, PeerMode::Verbose);
+        assert!(!lines.iter().any(|l| matches!(l, PeerLine::Warn(..))), "{lines:?}");
+        assert_eq!(heads(&lines), vec!["◌ 2 type-only peer mismatches".to_string()]);
+        assert_eq!(rows(&lines), 2);
         assert!(peer_conflict_lines(&[], &pins, PeerMode::Verbose).is_empty());
     }
 

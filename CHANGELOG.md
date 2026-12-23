@@ -24,9 +24,24 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `import` writes the fetched objects and the components' files side by side instead of one after the other, and
   reads `.bitmap` once instead of again for each component: importing a scope of ~150 components (3,400 objects,
   2,700 files) takes about a third of the time it did on a busy machine. What it writes is unchanged.
+- `install` sweeps the components' broken links and commands (left by packages it removed) side by side, not one
+  component at a time: faster linking on a large workspace under `rootComponents`.
+- `install` plans faster on a large workspace again: it reads each package's manifest from the store once per pass, side
+  by side (the bit.lock entries' check and the plan's own check read the same thousands of manifests one at a time),
+  looks the bit.lock entries up in the store side by side, and judges each package range many components declare once
+  when resolving peers and choosing what to resolve. On a workspace with about 7,000 packages, re-planning is back to
+  beta.4's speed.
+- `install` no longer prints "N type-only peer mismatches - nothing breaks at runtime": there's nothing to do about
+  them. `install --verbose` still lists them.
 
 ### Fixed
 
+- `install` plans the same packages every time. Under `rootComponents`, the variant of a package that a component's env
+  peers give it could be named with its peers in either order (`x(@types/node@22)(jsdom@24)` or
+  `x(jsdom@24)(@types/node@22)`), depending on the order the env's peers were read in, which changed from run to run:
+  the same install laid out one package twice, and the number of packages changed with no change to the workspace. A
+  variant's peers are now always in pnpm's sorted order, and an env's peers are read in name order. A workspace
+  installed before is planned again once.
 - Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
   their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
   provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors

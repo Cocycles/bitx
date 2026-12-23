@@ -470,3 +470,91 @@ fn an_env_roots_newer_peer_leaves_pinned_slots_and_the_policys_root_versions_alo
         assert_eq!(runtime(&h, "comp1", TRANSFORM), "\"7.28.0\"", "({step}) the transform's core:\n{out}");
     }
 }
+
+const PEER_A: &str = "@ci/peer-a";
+const PEER_Z: &str = "@ci/zz-peer";
+const INNER: &str = "@ci/inner";
+const WRAP: &str = "@ci/wrap";
+const Z_USER: &str = "@ci/zz-user";
+
+/// The planned packages: the `.pnpm` slots, by name.
+fn slots(h: &Helper) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(h.path("node_modules/.pnpm")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    all.sort();
+    all
+}
+
+/// The case's `.pnpm` slots whose peer groups aren't in pnpm's order (sorted).
+fn unsorted_slots(h: &Helper) -> Vec<String> {
+    slots(h)
+        .into_iter()
+        .filter(|slot| slot.starts_with("@ci+") && !slot.starts_with("@ci+envs."))
+        .filter(|slot| slot.split('_').skip(1).collect::<Vec<_>>().windows(2).any(|w| w[0] > w[1]))
+        .collect()
+}
+
+/// An env whose peer set has two peers - `@ci/peer-a` ^1 beside the policy's ^2, and `@ci/zz-peer` ^1, the policy's
+/// too - and a package its components use (`@ci/wrap`, peering on zz-peer) whose dependency peers on peer-a. The root's
+/// wrapper names zz-peer (`@ci+wrap@1.0.0_@ci+zz-peer@1.0.0`: another package brings zz-peer 2.0.0 too); in the env's
+/// components' context it's a variant naming peer-a as well, its peer groups in pnpm's sorted order
+/// (`@ci+wrap@1.0.0_@ci+peer-a@1.0.0_@ci+zz-peer@1.0.0`), and installs from scratch plan the same packages and write the
+/// same bit.lock every time. Before: the variant's new group went after the one it had (`_@ci+zz-peer@1.0.0_@ci+peer-a@1.0.0`),
+/// so its name depended on the id the walk started from, and the env's peers were walked in a HashMap's order, which
+/// changes from run to run: on a large workspace the same install planned a package once as
+/// `x(@types/node@22)(jsdom@24)` and once as `x(jsdom@24)(@types/node@22)` - two copies of one package - and the number
+/// of packages changed from one install to the next.
+#[test]
+fn an_env_with_several_peers_plans_the_same_variants_every_time() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(&h, &Package::new(PEER_A, v));
+    }
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(&h, &Package::new(PEER_Z, v));
+    }
+    // (another version of zz-peer in the workspace: the wrapper's slots name the one they peer on)
+    reg.publish(&h, &Package::new(Z_USER, "1.0.0").manifest(json!({ "dependencies": { PEER_Z: "2.0.0", WRAP: "1.0.0" } })));
+    let inner_js = format!("module.exports = require('{PEER_A}/package.json').version;\n");
+    reg.publish(&h, &Package::new(INNER, "1.0.0").manifest(json!({ "peerDependencies": { PEER_A: ">=1.0.0" } })).file("index.js", &inner_js));
+    let wrap_js = format!("module.exports = require('{INNER}');\n");
+    reg.publish(&h, &Package::new(WRAP, "1.0.0").manifest(json!({ "dependencies": { INNER: "1.0.0" }, "peerDependencies": { PEER_Z: "^1.0.0" } })).file("index.js", &wrap_js));
+    let peer = |n: &str| json!({ "name": n, "version": "^1.0.0", "supportedRange": "^1.0.0" });
+    let env_jsonc = json!({ "policy": { "peers": [peer(PEER_A), peer(PEER_Z)], "dev": [{ "name": WRAP, "version": "^1.0.0" }] } });
+    reg.publish(
+        &h,
+        &Package::new("@ci/envs.multi-peer", "1.0.0")
+            .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": "multi-peer", "version": "1.0.0" } }))
+            .file("dist/index.js", "\"use strict\";\nmodule.exports = {};\n")
+            .file("env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap()),
+    );
+    h.keep(reg);
+    edit_dr(&h, |dr| {
+        dr["rootComponents"] = json!(true);
+        for (name, v) in [(PEER_A, "^2.0.0"), (PEER_Z, "^1.0.0"), (Z_USER, "^1.0.0")] {
+            dr["policy"]["dependencies"][name] = json!(v);
+        }
+    });
+    h.bit("install @ci/envs.multi-peer@1.0.0");
+    for (c, env) in [("comp1", "ci.envs/multi-peer@1.0.0"), ("comp2", "teambit.harmony/node")] {
+        h.write(&format!("{c}/index.js"), "module.exports = 1;\n");
+        h.write(&format!("{c}/index.spec.js"), &format!("require('{WRAP}');\n"));
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} {env}"));
+    }
+    let out = h.bit("install --verbose");
+    let (first_slots, first_lock) = (slots(&h), h.read("bit.lock"));
+    assert!(first_slots.iter().any(|s| s == "@ci+wrap@1.0.0_@ci+peer-a@1.0.0_@ci+zz-peer@1.0.0"), "comp1's wrapper, naming its env's peer-a:\n{first_slots:#?}\n{out}");
+    assert_eq!(unsorted_slots(&h), Vec::<String>::new(), "slots whose peer groups aren't sorted:\n{out}");
+    // (comp1's wrapper is built against its env's peer-a)
+    assert_eq!(runtime(&h, "comp1", WRAP), "\"1.0.0\"", "{out}");
+    for run in 1..=4 {
+        h.remove("node_modules");
+        h.remove("bit.lock");
+        let out = h.bit("install");
+        assert_eq!(slots(&h), first_slots, "(install {run} from scratch) other packages planned:\n{out}");
+        assert_eq!(h.read("bit.lock"), first_lock, "(install {run} from scratch) another bit.lock:\n{out}");
+    }
+    let again = h.bit("install");
+    assert!(again.contains("already up to date"), "{again}");
+}

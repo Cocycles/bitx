@@ -593,8 +593,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // a peer-pinning slot links its pinned version, the root keeps the workspace's versions, env peers within their
         // envs' ranges; fp39: the links an install makes, recorded for this fast path to confirm - and the components' own
         // links, laid out again; fp40: bit.lock entries judged with their packages fetched, so one recorded incomplete on a
-        // fresh machine is resolved again)
-        let mut h = String::from("fp40\n");
+        // fresh machine is resolved again; fp41: a component's env peers walked in name order and a variant's peer
+        // groups in pnpm's sorted order - an install planned with fp40 may have laid out one package twice, as two
+        // variants naming the same peers in another order, so it's planned again)
+        let mut h = String::from("fp41\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -975,6 +977,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // dependency, the plan's invariant check then calling it a bitx bug. The install fetches them anyway (not a plan-only
     // or lockfile-only install, which fetches nothing: judged from what the store has)
     let mut cached = cached;
+    // (the packages' manifests, read once for the pass: these entries' and the plan's heal below read the same ones)
+    let manifests = PlanManifests::new(Store::open().ok());
     if !frozen {
         if let Ok(store) = Store::open() {
             if !plan_only && !lockfile_only {
@@ -982,7 +986,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let removed: HashSet<&str> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.as_str()).collect();
             let decided = |name: &str| ws_packages.contains_key(name) || removed.contains(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony") || crate::deps::core_aspects::is_core_aspect_package(name);
-            let missing = entries_missing_dependencies(&cache_pkgs, &store, &decided);
+            let missing = entries_missing_dependencies(&cache_pkgs, &manifests, &decided);
             if !missing.is_empty() {
                 crate::progress::log(&format!("install: bit.lock entries missing a declared dependency, resolved again: {}", missing.join(", ")));
                 for id in &missing {
@@ -2228,8 +2232,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // 12.20.4, the workspace's 22.10.5): the newest version the range allows stays, for its node_modules
     // (and each peer its env's root gives it, EnvRoots::peer_set: the env's react-dom 18 beside the workspace's 19)
     let env_sets = status_report.components.iter().flat_map(|st| env_rooted.peer_set(st).into_iter().filter_map(move |(n, v)| Some((st.id.clone(), n, v.clone(), range::Range::parse(&v)?))));
-    for (_, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
+    let mut exc_seen: HashSet<(String, String)> = HashSet::new();
+    for (_, name, raw, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
         if aspect_rule.is_aspect(&name) {
+            continue;
+        }
+        if !exc_seen.insert((name.clone(), raw)) {
             continue;
         }
         if peer_plan.chosen.get(&name).and_then(|v| crate::semver::Semver::parse(v)).is_none_or(|v| r.satisfies(&v)) {
@@ -2571,14 +2579,23 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let env_sets = status_report.components.iter().filter(|st| ids.contains(&st.id)).flat_map(|st| {
             env_rooted.peer_set(st).into_iter().filter(|(n, _)| !ws_packages.contains_key(n)).filter_map(move |(n, v)| Some((st.id.clone(), n, v.clone(), range::Range::parse(&v)?)))
         });
-        for (cid, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
+        let mut versions_of: HashMap<String, Vec<(crate::semver::Semver, String)>> = HashMap::new();
+        for id in edges.keys() {
+            if let Some((n, v)) = parse_node_id(peers::split_node_id(id).0) {
+                if let Some(s) = crate::semver::Semver::parse(&v) {
+                    versions_of.entry(n).or_default().push((s, v));
+                }
+            }
+        }
+        let mut starts_seen: HashSet<(String, String)> = HashSet::new();
+        for (cid, name, raw, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
             if aspect_rule.is_aspect(&name) && aspect_rule.app_pins(&cid, &name).is_none() {
                 continue;
             }
-            let newest = edges
-                .keys()
-                .filter_map(|id| parse_node_id(peers::split_node_id(id).0).filter(|(n, _)| *n == name).and_then(|(_, v)| crate::semver::Semver::parse(&v).filter(|s| r.satisfies(s)).map(|s| (s, v))))
-                .max_by(|a, b| a.0.cmp(&b.0));
+            if !starts_seen.insert((name.clone(), raw)) {
+                continue;
+            }
+            let newest = versions_of.get(&name).into_iter().flatten().filter(|(s, _)| r.satisfies(s)).map(|(s, v)| (s.clone(), v.clone())).max_by(|a, b| a.0.cmp(&b.0));
             if let Some((_, v)) = newest {
                 bases.insert(format!("{name}@{v}"));
             }
@@ -2823,7 +2840,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // What a package depends on: bit.lock's entry, else what the stored graphs record for that version (a package only
     // a graph describes: a reference an earlier step renamed - `webpack@5.106.2` where the graph has its
     // `webpack@5.106.2(…)` variant - has none of that variant's edges), else its manifest, at a version the plan has
-    let manifests = PlanManifests::new(Store::open().ok());
+    // (the planned packages' manifests read side by side first - most already read for the bit.lock entries' check)
+    manifests.preload(nodes.iter().filter_map(|n| integrity.get(peers::split_node_id(n).0)).map(String::as_str));
     // dependencies the plan links elsewhere or not at all, whatever a manifest declares: removed by an override, aspects
     // (one copy per workspace) and Bit's core aspects (Bit's runtime's)
     let override_removed: HashSet<String> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.clone()).collect();
@@ -3864,9 +3882,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let root_dirs: Vec<String> = comps.iter().map(|c| c.root_dir.clone()).collect();
     // legacy's per-component node_modules (in the component's dir): its links outlive the packages a later
     // install removed, and a broken one there shadows nothing but still reads as the component's own copy
-    for dir in &root_dirs {
-        remove_dangling_links(&ws.root.join(dir).join("node_modules"))?;
-    }
+    // (each dir once, side by side: two stats per link, tens of thousands of them under rootComponents)
+    root_dirs.iter().collect::<BTreeSet<_>>().into_par_iter().try_for_each(|dir| remove_dangling_links(&ws.root.join(dir).join("node_modules")).map(|_| ()))?;
     // components not snapped yet, or snapped without their package.json changes recorded (an older bitx): the env's
     // changes come from the env itself
     let env_pkg: HashMap<ComponentId, Value> = comps
@@ -3917,9 +3934,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .flat_map(|st| env_rooted.entries(st).into_iter().filter_map(move |(n, v)| Some(((st.id.clone(), n), range::Range::parse(&v)?))))
         .collect();
     // links an earlier install made there whose package this one pruned: Node can't follow them
-    for c in &comps {
-        remove_dangling_links(&nm.join(&c.package_name).join("node_modules"))?;
-    }
+    comps.iter().map(|c| &c.package_name).collect::<BTreeSet<_>>().into_par_iter().try_for_each(|p| remove_dangling_links(&nm.join(p).join("node_modules")).map(|_| ()))?;
     // a version a component gets on its own: the node resolved in its context (see own_starts)
     let own_node = |base: &str| own_starts.get(base).map(|id| follow(id.clone())).filter(|id| nodes.contains(id));
     let mut nested = 0usize;
@@ -4223,10 +4238,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     report.nested_links = nested;
     report.components_linked = comps.len();
     // a component's own bins whose package went (its own version unlinked, pruned, or an earlier install's that this
-    // plan doesn't have): left there, the command fails instead of falling through to the root's
-    for c in &comps {
-        remove_dangling_bins(&ws.root.join(&c.root_dir).join("node_modules").join(".bin"));
-    }
+    // plan doesn't have): left there, the command fails instead of falling through to the root's (each dir once, side
+    // by side)
+    comps.iter().map(|c| &c.root_dir).collect::<BTreeSet<_>>().into_par_iter().for_each(|dir| remove_dangling_bins(&ws.root.join(dir).join("node_modules").join(".bin")));
     // legacy's root components: opt-in; a default install removes any (bitx start's preview entries stay - a running
     // dev server watches them) and says when they'd help
     {
@@ -5160,15 +5174,11 @@ fn required_peers(meta: &Value) -> Vec<(String, String)> {
 /// The recorded packages (bit.lock's `resolved` entries) whose manifest - the package's package.json in the store -
 /// declares a dependency the entry doesn't record: a registry dependency (not a git / file / link spec), neither
 /// optional nor bundled. Packages not in the store aren't judged.
-fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &Store, decided: &dyn Fn(&str) -> bool) -> Vec<String> {
+fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, manifests: &PlanManifests, decided: &dyn Fn(&str) -> bool) -> Vec<String> {
+    manifests.preload(cache_pkgs.values().filter_map(|e| e["integrity"].as_str()));
     let mut out = Vec::new();
     for (id, entry) in cache_pkgs {
-        let Some(integrity) = entry["integrity"].as_str() else { continue };
-        let Ok(dir) = store.path_for(integrity) else { continue };
-        if !dir.join(".complete").exists() {
-            continue;
-        }
-        let Some(manifest) = fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let Some(manifest) = entry["integrity"].as_str().and_then(|i| manifests.known(i)) else { continue };
         if missing_dependencies(&manifest, entry).iter().any(|name| !decided(name)) {
             out.push(id.clone());
         }
@@ -5180,8 +5190,9 @@ fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &St
 /// packages built for this platform; a tarball URL's or a git repository's are left to the install). One that can't be
 /// fetched is the fetch step's to report: left unjudged here.
 fn fetch_locked_into_store(regs: &Registries, store: &Store, cache_pkgs: &BTreeMap<String, Value>, accept_registry_integrity: bool) {
+    // (looked up in the store side by side: a stat per bit.lock entry, thousands of them)
     let wanted: Vec<(String, String, &str)> = cache_pkgs
-        .iter()
+        .par_iter()
         .filter(|(_, p)| platform_supported(p))
         .filter_map(|(id, p)| {
             let (name, version) = parse_node_id(peers::split_node_id(id).0)?;
@@ -5229,11 +5240,12 @@ fn missing_dependencies(manifest: &Value, entry: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Planned packages' manifests, read from the store once each (None: not in the store - a plan-only or
+/// Packages' manifests, read from the store once each for the whole install pass - the bit.lock entries' check and the
+/// plan's heal and invariant check read the same thousands of them (None: not in the store - a plan-only or
 /// lockfile-only install, which fetches nothing).
 struct PlanManifests {
     store: Option<Store>,
-    read: std::cell::RefCell<HashMap<String, Option<std::rc::Rc<Value>>>>,
+    read: std::sync::Mutex<HashMap<String, Option<std::sync::Arc<Value>>>>,
 }
 
 impl PlanManifests {
@@ -5241,19 +5253,34 @@ impl PlanManifests {
         Self { store, read: Default::default() }
     }
 
-    fn get(&self, integrity: &str) -> Option<std::rc::Rc<Value>> {
-        if let Some(m) = self.read.borrow().get(integrity) {
+    fn read_one(store: &Store, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        let dir = store.path_for(integrity).ok().filter(|d| d.join(".complete").exists())?;
+        fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(std::sync::Arc::new)
+    }
+
+    /// The manifests of `integrities` not read yet, read side by side (one at a time, thousands of them took seconds).
+    /// Only those found are kept: one not in the store yet can be fetched by a later step, and is looked up again then.
+    fn preload<'a>(&self, integrities: impl IntoIterator<Item = &'a str>) {
+        let Some(store) = self.store.as_ref() else { return };
+        let todo: HashSet<&str> = {
+            let read = self.read.lock().unwrap();
+            integrities.into_iter().filter(|i| !read.contains_key(*i)).collect()
+        };
+        let found: Vec<(String, std::sync::Arc<Value>)> = todo.into_par_iter().filter_map(|i| Some((i.to_string(), Self::read_one(store, i)?))).collect();
+        self.read.lock().unwrap().extend(found.into_iter().map(|(i, m)| (i, Some(m))));
+    }
+
+    /// The manifest as read so far (by [`PlanManifests::preload`] or [`PlanManifests::get`]), without reading it.
+    fn known(&self, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        self.read.lock().unwrap().get(integrity).cloned().flatten()
+    }
+
+    fn get(&self, integrity: &str) -> Option<std::sync::Arc<Value>> {
+        if let Some(m) = self.read.lock().unwrap().get(integrity) {
             return m.clone();
         }
-        let m = self
-            .store
-            .as_ref()
-            .filter(|st| st.has(integrity))
-            .and_then(|st| st.path_for(integrity).ok())
-            .and_then(|d| fs::read(d.join("package.json")).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .map(std::rc::Rc::new);
-        self.read.borrow_mut().insert(integrity.to_string(), m.clone());
+        let m = self.store.as_ref().and_then(|st| Self::read_one(st, integrity));
+        self.read.lock().unwrap().insert(integrity.to_string(), m.clone());
         m
     }
 }
@@ -5646,23 +5673,25 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 
 /// Remove broken symlinks at node_modules' top level and in its @scope dirs.
 fn remove_dangling_links(nm: &Path) -> Result<usize> {
-    let mut removed = 0;
     let Ok(rd) = fs::read_dir(nm) else { return Ok(0) };
+    let mut entries: Vec<PathBuf> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
-        let entries: Vec<PathBuf> =
-            if name.starts_with('@') { fs::read_dir(e.path()).map(|r| r.flatten().map(|x| x.path()).collect()).unwrap_or_default() } else { vec![e.path()] };
-        for p in entries {
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata(&p).is_err() {
-                crate::platform::remove_symlink(&p)?;
-                removed += 1;
-            }
+        if name.starts_with('@') {
+            entries.extend(fs::read_dir(e.path()).into_iter().flatten().flatten().map(|x| x.path()));
+        } else {
+            entries.push(e.path());
         }
     }
-    Ok(removed)
+    // (checked side by side: two stats each, a root's thousands of links)
+    let dangling: Vec<PathBuf> = entries.into_par_iter().filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata(p).is_err()).collect();
+    for p in &dangling {
+        crate::platform::remove_symlink(p)?;
+    }
+    Ok(dangling.len())
 }
 
 /// A `.pnpm` node's `node_modules`: the dependency links whose names `wanted` doesn't have go (the package's own
@@ -7031,14 +7060,18 @@ fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> 
         .collect()
 }
 
-/// `id` with `peers` (name → version) appended to its peer groups, each name once: a group it already has for one of
+/// `id` with `peers` (name → version) added to its peer groups, each name once: a group it already has for one of
 /// those names gives way (`jest@29.7.0(@types/node@12.20.4)` with @mdx-js/react and @types/node →
-/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names).
+/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names). The
+/// groups are sorted, as pnpm sorts a suffix's peers (and optional_peers names its variants): the same peers name the
+/// same variant whatever the id it started from - `x(@types/node@22)` given @babel/core and `x(@babel/core@7)` given
+/// @types/node are both `x(@babel/core@7)(@types/node@22)`, one node, not two.
 fn with_peer_groups(id: &str, peers: &BTreeMap<String, String>) -> String {
     let (base, groups) = peers::split_node_id(id);
     let kept = groups.into_iter().filter(|g| parse_node_id(peers::split_node_id(g).0).is_none_or(|(n, _)| !peers.contains_key(&n))).map(String::from);
+    let sorted: BTreeSet<String> = kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))).collect();
     let mut out = base.to_string();
-    for g in kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))) {
+    for g in sorted {
         out.push_str(&format!("({g})"));
     }
     out
@@ -7077,12 +7110,15 @@ fn from_env_root(p: &crate::fs_version::OrderedPackageDep, env_roots: bool) -> b
 struct EnvRoots {
     on: bool,
     /// the component's env (status' `env@version`) → its env.jsonc peers' `version`s that are ranges (not `+`/`-`);
-    /// None: not installed yet (nor in bit.lock's store entries) - unread
-    versions: HashMap<String, Option<HashMap<String, String>>>,
+    /// None: not installed yet (nor in bit.lock's store entries) - unread. Ordered maps: a component's peer set
+    /// ([`EnvRoots::peer_set`]) is walked in its order, and the variants that walk names depend on that order (a
+    /// HashMap's changes from run to run: the same install planned `x(@types/node@22)(@babel/core@7)` once and
+    /// `x(@babel/core@7)(@types/node@22)` the next, two nodes for one package)
+    versions: BTreeMap<String, Option<BTreeMap<String, String>>>,
 }
 
 /// An env.jsonc policy's peers at their `version`, where it's a range (not `+`/`-`): name → version.
-fn env_peer_versions(policy: &Value) -> HashMap<String, String> {
+fn env_peer_versions(policy: &Value) -> BTreeMap<String, String> {
     policy["peers"]
         .as_array()
         .into_iter()
@@ -7095,7 +7131,7 @@ fn env_peer_versions(policy: &Value) -> HashMap<String, String> {
 impl EnvRoots {
     fn read(ws: &Workspace, report: &crate::status::StatusReport) -> Result<EnvRoots> {
         let on = !pnpm_lock::enabled(ws.config()?.as_ref()) && ws.config()?.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["rootComponents"] == true);
-        let mut versions: HashMap<String, Option<HashMap<String, String>>> = HashMap::new();
+        let mut versions: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
         if on {
             let nm = ws.root.join("node_modules");
             let integrity = lock_integrity(ws);
@@ -7107,7 +7143,7 @@ impl EnvRoots {
                 }
                 // (an env that's there without an env.jsonc - one configured in code - gives no peers this way: read,
                 // with none; only one not installed yet is unread)
-                let peers = env_peer_policy(ws, &nm, id, ver, &integrity).map(|p| env_peer_versions(&p)).or_else(|| env_package_present(ws, &nm, id, ver, &integrity).then(HashMap::new));
+                let peers = env_peer_policy(ws, &nm, id, ver, &integrity).map(|p| env_peer_versions(&p)).or_else(|| env_package_present(ws, &nm, id, ver, &integrity).then(BTreeMap::new));
                 versions.insert(env.to_string(), peers);
             }
         }
@@ -7327,10 +7363,22 @@ fn wanted_packages(
     // a component's own range no root version and nothing installed satisfies (the root holds another major a
     // stored graph voted for): resolved for it, linked in its node_modules
     let mut extras: BTreeSet<(String, String)> = BTreeSet::new();
+    // (the known versions by name, read once: a large workspace has thousands of known ids and of components' ranges -
+    // and many components declaring the same range, judged once)
+    let mut known_versions: HashMap<String, Vec<String>> = HashMap::new();
+    for id in known {
+        if let Some((n, v)) = parse_node_id(id) {
+            known_versions.entry(n).or_default().push(v);
+        }
+    }
+    let mut judged: HashSet<(String, String)> = HashSet::new();
     for (_, name, raw, r) in own_ranges(report, comps, ws_packages, root_deps, env_rooted) {
-        let fits = |id: &str| parse_node_id(id).is_some_and(|(n, v)| n == name && crate::semver::Semver::parse(&v).is_some_and(|v| r.satisfies(&v)));
         let Some(votes) = root_votes.get(&name) else { continue };
-        if votes.keys().any(|id| fits(id)) || known.iter().any(|id| fits(id)) {
+        if !judged.insert((name.clone(), raw.clone())) {
+            continue;
+        }
+        let fits = |v: &str| crate::semver::Semver::parse(v).is_some_and(|v| r.satisfies(&v));
+        if votes.keys().any(|id| parse_node_id(id).is_some_and(|(n, v)| n == name && fits(&v))) || known_versions.get(&name).is_some_and(|vs| vs.iter().any(|v| fits(v))) {
             continue;
         }
         extras.insert((name.clone(), raw));
@@ -7393,7 +7441,7 @@ fn wanted_packages(
             // against merge-button@0.0.31 when its Version records 0.0.33)
             if root_votes.contains_key(&c.package_name) || wanted.get(&c.package_name).is_some_and(|v| *v != version) {
                 let installed = |id: &&String| parse_node_id(peers::split_node_id(id).0).is_some_and(|(n, v)| n == c.package_name && v == version);
-                if !known.iter().any(installed) && !root_votes.get(&c.package_name).is_some_and(|votes| votes.keys().any(|id| installed(&id))) {
+                if !known_versions.get(&c.package_name).is_some_and(|vs| vs.contains(&version)) && !root_votes.get(&c.package_name).is_some_and(|votes| votes.keys().any(|id| installed(&id))) {
                     extras.insert((c.package_name.clone(), version));
                 }
                 continue;
@@ -8501,9 +8549,14 @@ mod tests {
     fn with_peer_groups_names_each_peer_once() {
         let own: BTreeMap<String, String> = [("@mdx-js/react", "1.6.22"), ("@types/node", "12.20.4")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
         assert_eq!(super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
-        // (another version of one of them gives way too; other groups keep their place)
-        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(zod@3.0.0)(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (another version of one of them gives way too; other groups stay, every group in pnpm's sorted order)
+        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)(zod@3.0.0)");
         assert_eq!(super::with_peer_groups("jest@29.7.0", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (the same peers name the same variant, whichever of them the id started with)
+        let babel: BTreeMap<String, String> = [("@babel/core".to_string(), "7.29.0".to_string())].into();
+        let types: BTreeMap<String, String> = [("@types/node".to_string(), "22.13.14".to_string())].into();
+        assert_eq!(super::with_peer_groups("cov@4.1.12(@types/node@22.13.14)", &babel), super::with_peer_groups("cov@4.1.12(@babel/core@7.29.0)", &types));
+        assert_eq!(super::with_peer_groups("cov@4.1.12(@types/node@22.13.14)", &babel), "cov@4.1.12(@babel/core@7.29.0)(@types/node@22.13.14)");
         assert_eq!(node_dir(&super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own)), "jest@29.7.0_@mdx-js+react@1.6.22_@types+node@12.20.4");
     }
 
