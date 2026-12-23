@@ -345,6 +345,43 @@ mod tests {
         assert_eq!(r["ok"], true);
     }
 
+    /// An env's Babel compiler whose build task's base (`@teambit/compilation.compiler-task`) requires a Bit core aspect
+    /// that isn't linked (an import's install on a machine without Bit's runtime): the compiler still loads and
+    /// transpiles. A missing package that isn't a core aspect still fails the compile.
+    #[test]
+    fn a_compiler_whose_task_needs_an_unlinked_core_aspect_still_transpiles() {
+        let base = std::env::temp_dir().join(format!("bitx-env-host-core-aspect-{}", uuid::Uuid::new_v4().simple()));
+        let env = base.join("env");
+        let write = |rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let task = |missing: &str| {
+            write("env/node_modules/@teambit/compilation.compiler-task/package.json", r#"{ "name": "@teambit/compilation.compiler-task", "main": "dist/index.js" }"#);
+            write("env/node_modules/@teambit/compilation.compiler-task/dist/index.js", &format!("require('{missing}');\nexports.CompilerTask = class {{}};\n"));
+        };
+        write("env/package.json", r#"{ "name": "env" }"#);
+        write("env/node_modules/@teambit/compilation.babel-compiler/package.json", r#"{ "name": "@teambit/compilation.babel-compiler", "main": "dist/index.js" }"#);
+        // (as the real package: the compiler, then its task on compiler-task)
+        write("env/node_modules/@teambit/compilation.babel-compiler/dist/index.js", "exports.BabelCompiler = require('./babel-compiler').BabelCompiler;\nexports.BabelTask = require('./babel-task').BabelTask;\n");
+        write("env/node_modules/@teambit/compilation.babel-compiler/dist/babel-task.js", "const { CompilerTask } = require('@teambit/compilation.compiler-task');\nexports.BabelTask = { create: () => CompilerTask.from({}) };\n");
+        write(
+            "env/node_modules/@teambit/compilation.babel-compiler/dist/babel-compiler.js",
+            "exports.BabelCompiler = class { static create() { return new this(); } isFileSupported() { return true; } transpileFile(c, o) { return [{ outputText: c.toUpperCase(), outputPath: o.filePath.replace(/\\.ts$/, '.js') }]; } };\n",
+        );
+        let job = || serde_json::json!({ "type": "babel", "envDir": env, "babelConfig": base.join("babel.config.js"), "file": "a.ts", "componentDir": base, "content": "export const a = 1;" });
+        // (a core aspect no Bit runtime has either: the same with or without one on this machine)
+        task("@teambit/bitx-no-such-core-aspect");
+        let r = EnvHost::new().call(job()).unwrap();
+        assert_eq!(r["outputs"][0]["path"], "a.js", "{r}");
+        assert_eq!(r["outputs"][0]["text"], "EXPORT CONST A = 1;", "{r}");
+        task("@teambit/toolbox.no-such-package");
+        let e = EnvHost::new().call(job()).unwrap_err().to_string();
+        assert!(e.contains("@teambit/toolbox.no-such-package"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn core_aspect_links_into_a_missing_bit_install_are_found() {
         let base = std::env::temp_dir().join(format!("bitx-global-links-{}", std::process::id()));
