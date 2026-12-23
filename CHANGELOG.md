@@ -21,6 +21,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx install` asks the workspace's envs for their build tasks in the background after it finishes (not in CI), so
   the first snap doesn't wait for them; a snap started meanwhile waits for those answers instead of asking again.
 - `bitx ci init` (template v8) caches `~/.bitx/env-data`, the envs' answers, between runs on every CI provider.
+- `import` writes the fetched objects and the components' files side by side instead of one after the other, and
+  reads `.bitmap` once instead of again for each component: importing a scope of ~150 components (3,400 objects,
+  2,700 files) takes about a third of the time it did on a busy machine. What it writes is unchanged.
 
 ### Fixed
 
