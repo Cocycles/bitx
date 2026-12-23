@@ -33,6 +33,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `ci pr`, `ci run` and `ci init` name the CI lane (and the token's scope) after the one scope every component in
   `.bitmap` is in when workspace.jsonc has no `defaultScope` or has `bitx init`'s placeholder `my-scope`, and say so,
   instead of a `my-scope/<branch>` lane or an error. Components in several scopes still need `defaultScope` set.
+- `check-types` checks a file with the root `tsconfig.json` only when that config takes it in (its `include` or
+  `files`, minus `exclude`) or an included file imports it; other files are checked as if it weren't there, as Bit's
+  tsserver does. It reported strict-mode errors on components outside the config's `include`, and missed the
+  `esModuleInterop` ones. Such a file is checked as in tsserver's inferred project: its types and `react` come from its
+  nearest node_modules, and it doesn't see another loose file's global declarations or Bit's generated global types.
 
 ### Added
 
