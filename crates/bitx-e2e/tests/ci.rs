@@ -127,6 +127,29 @@ fn ci_pr_keep_lane_reuses_the_remote_lane() {
 }
 
 #[test]
+fn ci_pr_names_the_lane_in_the_bitmaps_scope_when_the_default_scope_is_the_placeholder() {
+    let h = repo();
+    // bitx init's placeholder (not one of the workspace's remotes); every component in .bitmap is in R
+    let config = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &config.replace(&format!("\"defaultScope\": \"{R}\""), "\"defaultScope\": \"my-scope\""));
+    assert!(h.read("workspace.jsonc").contains("\"defaultScope\": \"my-scope\""));
+    git(&h, &["commit", "-q", "-am", "placeholder scope"]);
+    git(&h, &["checkout", "-q", "-b", "feature/scoped"]);
+    change(&h, "scoped");
+    git(&h, &["commit", "-q", "-am", "feat: scoped"]);
+    let out = h.bit("ci pr");
+    assert!(out.contains("defaultScope \"my-scope\" is a placeholder: using ci-scope"), "{out}");
+    assert!(out.contains("lane ci-scope/feature-scoped"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["feature-scoped"], "{out}");
+    // the config itself is left as it is
+    assert!(h.read("workspace.jsonc").contains("\"defaultScope\": \"my-scope\""));
+
+    // ci init says which scope the lanes go to
+    let out = h.bit("ci init --github --dry-run");
+    assert!(out.contains("is a placeholder: using ci-scope"), "{out}");
+}
+
+#[test]
 fn ci_merge_tags_exports_commits_the_bitmap_and_archives_the_lane() {
     let h = repo();
     git(&h, &["checkout", "-q", "-b", "feature/x"]);
