@@ -48,6 +48,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   tsserver does. It reported strict-mode errors on components outside the config's `include`, and missed the
   `esModuleInterop` ones. Such a file is checked as in tsserver's inferred project: its types and `react` come from its
   nearest node_modules, and it doesn't see another loose file's global declarations or Bit's generated global types.
+- `install` links a component's own version of a package in its directory when the component starts declaring a
+  version other than the root's that the install already lays out for another package (a lane switch or a manifest
+  change that leaves the packages as they were). It said "already up to date", and Node resolved the root's version.
+- `install`'s "already up to date" check confirms that the links the last install made (the root's, and components'
+  own versions in their directories and packages, and the commands in the root's and components' `node_modules/.bin`)
+  still point where it put them. A link deleted or repointed since is linked again, without planning the install again.
 
 ### Added
 
