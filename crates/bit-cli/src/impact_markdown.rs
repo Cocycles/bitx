@@ -470,7 +470,8 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
     let breaks = c.uses.iter().any(|u| u.verdict == "breaks");
     let mixed = breaks && c.uses.iter().any(|u| u.verdict != "breaks");
     let (mark, verb) = if breaks { ("🔴", "Breaks") } else { ("⚠️", "May break") };
-    let mut md = format!("{failed}{mark} **{verb} {name}** · {}\n\n", plural(c.uses.len(), "use"));
+    let tier = if breaks && c.confidence == bit_core::consumers::INFERRED_FROM_JS { " (inferred from JavaScript)" } else { "" };
+    let mut md = format!("{failed}{mark} **{verb} {name}**{tier} · {}\n\n", plural(c.uses.len(), "use"));
     const LOCATIONS: usize = 5;
     let items: Vec<String> = groups
         .into_iter()
@@ -701,7 +702,7 @@ mod tests {
     }
 
     fn use_(file: &str, line: usize, export: &str, verdict: &str, note: &str) -> Use {
-        Use { file: file.into(), line, package: "@acme/shop.price".into(), export: export.into(), verdict: verdict.into(), note: note.into() }
+        Use { file: file.into(), line, package: "@acme/shop.price".into(), export: export.into(), verdict: verdict.into(), note: note.into(), confidence: bit_core::consumers::TYPE_CHECKED.into() }
     }
 
     #[test]

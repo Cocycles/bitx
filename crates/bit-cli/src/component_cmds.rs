@@ -1571,8 +1571,10 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let reviews = c.uses.iter().filter(|u| u.verdict != "breaks").count();
         let files_of = |v: &str| c.uses.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
         let to_review = if reviews > 0 { format!(" · {} to review", plural(reviews, "use")) } else { String::new() };
+        // what a "breaks" rests on, when it isn't typed code TypeScript checked
+        let tier = if c.confidence == bit_core::consumers::INFERRED_FROM_JS { " (inferred from JavaScript)" } else { "" };
         let verdict = match c.verdict() {
-            "breaks" => st.red(&format!("breaks · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
+            "breaks" => st.red(&format!("breaks{tier} · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
             _ if c.imports_nothing() => st.dim("doesn't import what changed"),
@@ -1591,13 +1593,21 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         match &c.typescript {
             // (through the repo's own files too: more than import the packages - both said, so neither reads as wrong)
             Some(t) if t.ran => {
-                println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() })));
+                let js = if t.checked_js > 0 { format!(" · {} of them plain JavaScript, its types inferred", t.checked_js) } else { String::new() };
+                println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{js}{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() })));
                 if !t.unreached.is_empty() {
                     println!("   {} {}", st.yellow("⚠"), st.dim(&format!("TypeScript couldn't reach the changed code of {} from here (its imports find another copy): those uses are syntax only", t.unreached.join(", "))));
                 }
             }
             Some(_) => {}
             None => {}
+        }
+        if let Some(t) = &c.types_from {
+            println!("   {}", st.dim(&format!("declarations from {t}")));
+        }
+        // (a package whose verdict isn't wholly type-checked: its source repository is)
+        if let (Some(src), true) = (&c.source, c.confidence != bit_core::consumers::TYPE_CHECKED) {
+            println!("   {}", st.dim(&format!("its source: {src} · --repo {src} for a type-checked verdict")));
         }
         // one line per file and change, with every line it's on (`pay.ts:1,3`; a long list cut short)
         let mut grouped: Vec<(Vec<usize>, &bit_core::consumers::Use)> = Vec::new();

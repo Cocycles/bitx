@@ -26,7 +26,19 @@ pub struct Use {
     pub verdict: String,
     /// why, in this use's terms: "`PaymentError` was removed", "passes 1 argument, `attempts` is now required"
     pub note: String,
+    /// what the verdict rests on: `type-checked` (TypeScript on typed code: .ts, .d.ts), `inferred-from-js`
+    /// (TypeScript on plain JavaScript, its types inferred - type arguments erased) or `syntax-only` (no type check:
+    /// never a "breaks")
+    pub confidence: String,
 }
+
+/// TypeScript checked typed code (.ts, .tsx, .d.ts): the only confidence a public count of breaks rests on
+pub const TYPE_CHECKED: &str = "type-checked";
+/// TypeScript checked plain JavaScript, its types inferred: type arguments are erased (`new Observable<void>` is
+/// `new Observable`), so only what doesn't depend on one is a "breaks"
+pub const INFERRED_FROM_JS: &str = "inferred-from-js";
+/// No type check: what syntax saw, never a "breaks" (it can't tell a call's receiver, nor a type argument)
+pub const SYNTAX_ONLY: &str = "syntax-only";
 
 /// What the changes do to one consumer
 #[derive(Debug, Clone, Default, Serialize)]
@@ -57,9 +69,23 @@ pub struct ConsumerReport {
     /// are then syntax's)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typescript: Option<ConsumerTypes>,
+    /// (a package) its source repository, from its package.json: `--repo` it for a verdict wholly type-checked
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// (a package without declarations of its own) the `@types/<name>@<version>` its declarations came from
+    #[serde(rename = "typesFrom", skip_serializing_if = "Option::is_none")]
+    pub types_from: Option<String>,
     /// how many changed packages it was checked for (0: not said)
     #[serde(skip)]
     pub packages: usize,
+    /// what the verdict rests on - the weakest of its uses' (`Use::confidence`), or for a safe one, the check it
+    /// passed: a public count of breaks takes only `type-checked`
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub confidence: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The TypeScript pass over a consumer's code
@@ -70,6 +96,9 @@ pub struct ConsumerTypes {
     pub version: String,
     /// files whose imports reach a change, type-checked (against the new code, and those with errors against the old)
     pub checked: usize,
+    /// of those, plain JavaScript: checked as JavaScript, its types inferred
+    #[serde(rename = "checkedJs", skip_serializing_if = "is_zero")]
+    pub checked_js: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
     /// changed packages whose code TypeScript couldn't reach from the consumer (its imports found another copy): their
@@ -106,6 +135,29 @@ impl ConsumerReport {
     /// Whether none of the consumer's files imports a changed package: neither syntax nor TypeScript found one
     pub fn imports_nothing(&self) -> bool {
         self.files_using == 0 && self.typescript.as_ref().is_none_or(|t| t.checked == 0)
+    }
+
+    /// What the verdict rests on: the weakest confidence among the uses that make it, else (safe) the check the code
+    /// passed - TypeScript's on typed code, on JavaScript, or none
+    fn settle_confidence(&mut self) {
+        let rank = |c: &str| match c {
+            TYPE_CHECKED => 2,
+            INFERRED_FROM_JS => 1,
+            _ => 0,
+        };
+        let verdict = self.verdict();
+        let making: Vec<&str> = self.uses.iter().filter(|u| u.verdict == verdict || (verdict == "review" && u.verdict == REEXPORTS)).map(|u| u.confidence.as_str()).collect();
+        self.confidence = if self.error.is_some() {
+            String::new()
+        } else if let Some(weakest) = making.iter().min_by_key(|c| rank(c)) {
+            weakest.to_string()
+        } else {
+            match &self.typescript {
+                Some(t) if t.ran && t.unreached.is_empty() && t.checked_js == 0 => TYPE_CHECKED.into(),
+                Some(t) if t.ran && t.unreached.is_empty() => INFERRED_FROM_JS.into(),
+                _ => SYNTAX_ONLY.into(),
+            }
+        };
     }
 
     /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
@@ -415,6 +467,10 @@ pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
 
 /// `bitx impact --package <name>[@version]`: what `targets` do to a published npm package - its tarball from the
 /// registry (as the workspace resolves registries), read whole: a package's code is often its build output
+///
+/// Its types decide what a verdict rests on: its own declarations (.d.ts, a `types`/`typings` entry) are
+/// type-checked, else a matching `@types/<name>`'s; its JavaScript is checked as JavaScript (`INFERRED_FROM_JS`).
+/// Its `repository`, when the verdict isn't wholly type-checked, is named: `--repo` it for one that is.
 pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerReport {
     let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "package".into(), error: Some(e), ..Default::default() };
     // `name`, `name@version`, `@scope/name@version`
@@ -422,42 +478,83 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (spec.to_string(), None),
     };
-    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
-    let dl = crate::install::registry::Downloader::new();
-    let registry = regs.registry_for(&name);
-    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-    let meta = match dl.get_json(&regs, &registry, &url) {
-        Ok(m) => m,
-        Err(e) => return fail(format!("{e:#}")),
+    let (dir, version) = match fetch_package(ws_root, &name, wanted.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
     };
-    let version = match wanted {
-        Some(v) if meta["versions"][v.as_str()].is_object() => v,
-        Some(tag) => match meta["dist-tags"][tag.as_str()].as_str() {
-            Some(v) => v.to_string(),
-            None => return fail(format!("{name} has no version or tag {tag}")),
-        },
-        None => match meta["dist-tags"]["latest"].as_str() {
-            Some(v) => v.to_string(),
-            None => return fail(format!("{name} has no latest version")),
-        },
-    };
-    let Some(integrity) = meta["versions"][version.as_str()]["dist"]["integrity"].as_str().map(String::from) else {
-        return fail(format!("{name}@{version} has no integrity in the registry"));
-    };
-    let store = match crate::install::registry::Store::open() {
-        Ok(s) => s,
-        Err(e) => return fail(format!("{e:#}")),
-    };
-    if !store.has(&integrity) {
-        if let Err(e) = dl.fetch_into_store(&regs, &store, &name, &version, &integrity, true) {
-            return fail(format!("{e:#}"));
+    let mut report = ConsumerReport { kind: "package".into(), ..check_tree(&dir, &format!("{name}@{version}"), targets, true) };
+    let pj: serde_json::Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    report.source = repository_url(&pj);
+    // no declarations of its own: DefinitelyTyped's for its major version, type-checked the same way
+    if !has_declarations(&dir, &pj) && !name.starts_with("@types/") {
+        let types_name = format!("@types/{}", name.trim_start_matches('@').replacen('/', "__", 1));
+        let major = version.split('.').next().unwrap_or("");
+        if let Ok((types_dir, types_version)) = fetch_package(ws_root, &types_name, Some(&format!("^{major}"))).or_else(|_| fetch_package(ws_root, &types_name, None)) {
+            let t = check_tree(&types_dir, &format!("{types_name}@{types_version}"), targets, true);
+            report.uses.extend(t.uses.into_iter().map(|u| Use { file: format!("{types_name}/{}", u.file), ..u }));
+            report.files_using += t.files_using;
+            report.files_safe += t.files_safe;
+            report.types_from = Some(format!("{types_name}@{types_version}"));
+            report.settle_confidence();
         }
     }
-    let dir = match store.path_for(&integrity) {
-        Ok(d) => d,
-        Err(e) => return fail(format!("{e:#}")),
+    report
+}
+
+/// Whether a package has declarations of its own: a `types`/`typings` entry, or a .d.ts anywhere in it
+fn has_declarations(dir: &Path, pj: &serde_json::Value) -> bool {
+    if pj["types"].is_string() || pj["typings"].is_string() {
+        return true;
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files, true, &mut Vec::new());
+    files.iter().any(|f| {
+        let s = f.to_string_lossy();
+        s.ends_with(".d.ts") || s.ends_with(".d.mts") || s.ends_with(".d.cts")
+    })
+}
+
+/// A package.json's `repository` as a URL to clone (`git+https://github.com/o/r.git`, `github:o/r`, `o/r`, an
+/// object's `url`)
+fn repository_url(pj: &serde_json::Value) -> Option<String> {
+    let raw = pj["repository"].as_str().or_else(|| pj["repository"]["url"].as_str())?.trim();
+    let url = raw.trim_start_matches("git+").trim_end_matches(".git");
+    let url = if let Some(r) = url.strip_prefix("github:") {
+        format!("https://github.com/{r}")
+    } else if !url.contains(':') && url.split('/').count() == 2 {
+        format!("https://github.com/{url}")
+    } else {
+        url.replacen("git://", "https://", 1).replacen("ssh://git@", "https://", 1)
     };
-    ConsumerReport { kind: "package".into(), ..check_tree(&dir, &format!("{name}@{version}"), targets, true) }
+    Some(url).filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+}
+
+/// A published package's tarball in bitx's store (fetched once, as the workspace resolves registries): its directory
+/// and version - `wanted` a version, a dist-tag, or a range (`^4`: its highest match), else `latest`
+fn fetch_package(ws_root: &Path, name: &str, wanted: Option<&str>) -> Result<(PathBuf, String), String> {
+    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
+    let dl = crate::install::registry::Downloader::new();
+    let registry = regs.registry_for(name);
+    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+    let meta = dl.get_json(&regs, &registry, &url).map_err(|e| format!("{e:#}"))?;
+    let version = match wanted {
+        Some(v) if meta["versions"][v].is_object() => v.to_string(),
+        Some(tag) => match meta["dist-tags"][tag].as_str() {
+            Some(v) => v.to_string(),
+            None => {
+                let range = crate::install::range::Range::parse(tag).ok_or_else(|| format!("{name} has no version or tag {tag}"))?;
+                range.max_satisfying(meta["versions"].as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str)).map(String::from).ok_or_else(|| format!("{name} has no version or tag {tag}"))?
+            }
+        },
+        None => meta["dist-tags"]["latest"].as_str().map(String::from).ok_or_else(|| format!("{name} has no latest version"))?,
+    };
+    let integrity = meta["versions"][version.as_str()]["dist"]["integrity"].as_str().map(String::from).ok_or_else(|| format!("{name}@{version} has no integrity in the registry"))?;
+    let store = crate::install::registry::Store::open().map_err(|e| format!("{e:#}"))?;
+    if !store.has(&integrity) {
+        dl.fetch_into_store(&regs, &store, name, &version, &integrity, true).map_err(|e| format!("{e:#}"))?;
+    }
+    let dir = store.path_for(&integrity).map_err(|e| format!("{e:#}"))?;
+    Ok((dir, version))
 }
 
 /// A use's verdict for a re-export: the file passes the change on (what imports it from there feels it) and itself
@@ -519,8 +616,9 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     }
     // TypeScript: what of the code whose imports reach a change no longer compiles, use by use - the files it checked
     // take its verdicts (a change's value still read where syntax saw it, a re-export still passing a change on)
+    // (a package too: its declarations type-checked, its JavaScript checked as JavaScript - `diag_use`)
     let mut typed: Vec<Use> = Vec::new();
-    if let Some(j) = targets.judge.as_ref().filter(|j| !whole && !j.overlays.is_empty()) {
+    if let Some(j) = targets.judge.as_ref().filter(|j| !j.overlays.is_empty()) {
         let started = std::time::Instant::now();
         match run_judge(j, dir, &files) {
             Ok(out) => {
@@ -533,11 +631,9 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
                         uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review" || unreached(&u.package));
                     }
                 }
-                for d in &out.diags {
-                    let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
-                    typed.push(Use { file: d.file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: "breaks".into(), note: format!("{what}{} (TS{})", d.msg, d.code) });
-                }
-                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
+                typed.extend(out.diags.iter().map(diag_use));
+                let checked_js = checked.iter().filter(|f| !is_typed_file(f)).count();
+                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), checked_js, skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
             }
             Err(e) => {
                 crate::progress::log(&format!("impact {label}: TypeScript didn't judge it: {e}"));
@@ -553,7 +649,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
             u.note = format!("can't tell without a type check: {}", u.note);
         }
     }
-    // TypeScript's errors: breaks, confirmed
+    // TypeScript's errors: typed code's breaks, confirmed; plain JavaScript's by what they rest on
     for u in typed {
         let list = per_file.entry(u.file.clone()).or_default();
         if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
@@ -568,6 +664,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         uses.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.export.cmp(&b.0.export)));
         report.uses.extend(uses.into_iter().map(|(u, _)| u));
     }
+    report.settle_confidence();
     report
 }
 
@@ -598,6 +695,30 @@ struct JudgeDiag {
     spec: String,
     #[serde(default)]
     export: String,
+    /// (plain JavaScript) whether the error rests on a type JavaScript erased: a generic's type argument, a
+    /// contextual type, an `unknown`/`any` inferred where typed code had a type
+    #[serde(default)]
+    erased: bool,
+}
+
+/// TypeScript's errors in plain JavaScript that don't depend on a type argument: an export or module that's gone
+/// (2305, 2307, 2614, 2724), a member gone from a known class or module (2339, 2551), a call to a non-generic
+/// function passing fewer arguments than it now requires (2554, 2555) - the worker says when the type involved was
+/// erased (`JudgeDiag::erased`)
+const JS_ROBUST: &[u32] = &[2305, 2307, 2614, 2724, 2339, 2551, 2554, 2555];
+
+/// A TypeScript error in a consumer's file, as a use: typed code's is a type-checked "breaks"; plain JavaScript's only
+/// when it doesn't rest on an erased type (else a review: likely, not confirmed)
+fn diag_use(d: &JudgeDiag) -> Use {
+    let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
+    let (verdict, confidence, note) = if is_typed_file(&d.file) {
+        ("breaks", TYPE_CHECKED, format!("{what}{} (TS{})", d.msg, d.code))
+    } else if JS_ROBUST.contains(&d.code) && !d.erased {
+        ("breaks", INFERRED_FROM_JS, format!("{what}{} (TS{}, plain JavaScript)", d.msg, d.code))
+    } else {
+        ("review", INFERRED_FROM_JS, format!("likely, not confirmed (no types: plain JavaScript erases type arguments): {what}{} (TS{})", d.msg, d.code))
+    };
+    Use { file: d.file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: verdict.into(), note, confidence: confidence.into() }
 }
 
 const CONSUMER_TYPES_SCRIPT: &str = include_str!("consumers_types.js");
@@ -606,7 +727,8 @@ const CONSUMER_TYPES_SCRIPT: &str = include_str!("consumers_types.js");
 /// workspace now and with the changed components' old sources (`consumers_types.js`).
 fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, String> {
     use std::io::Write;
-    let ts_files: Vec<&PathBuf> = files.iter().filter(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| f.to_string_lossy().ends_with(x))).collect();
+    // (typed code type-checked; plain JavaScript checked as JavaScript, its verdicts by confidence: `diag_use`)
+    let ts_files: Vec<&PathBuf> = files.iter().filter(|f| is_code_file(&f.to_string_lossy())).collect();
     if ts_files.is_empty() {
         return Ok(JudgeOut::default());
     }
@@ -1396,7 +1518,7 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
             out.push((u, value));
         }
     };
-    let use_of = |spec: &str, export: &str, line: usize, verdict: &str, note: String| Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: verdict.to_string(), note };
+    let use_of = |spec: &str, export: &str, line: usize, verdict: &str, note: String| Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: verdict.to_string(), note, confidence: SYNTAX_ONLY.to_string() };
     // the bindings standing for an export of `spec`: local names (and `ns.Export` through a namespace)
     let names_of = |spec: &str, export: &str| -> Vec<String> {
         let mut v: Vec<String> = s.bindings.iter().filter(|(_, b)| b.spec == spec && b.export.as_deref() == Some(export)).map(|(n, _)| n.clone()).collect();

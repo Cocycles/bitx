@@ -140,6 +140,49 @@ fn a_failed_type_check_says_so_and_breaks_nothing() {
     assert!(lines[2].trim_start().starts_with("review") && !repo.contains('✖'), "{out}");
 }
 
+/// `--package` of published packages using the library, with `first` removed and `next(value)` now required. One is
+/// plain JavaScript: TypeScript checks it as JavaScript against the library's source, its verdicts
+/// "inferred-from-js" - an import of the removed `first` still breaks, but `next()` on a `Stream` whose type argument
+/// JavaScript erased (`new Stream(x)`, `T` inferred) is a review: likely, not confirmed. One ships declarations: what
+/// they reference is type-checked.
+#[test]
+fn a_package_without_types_is_inferred_and_only_type_independent_breaks_are_breaks() {
+    let Some(h) = library(module_path!()) else { return };
+    let reg = h.npm_registry(&["@use"]);
+    let js = common::Package::new("@use/js-app", "1.0.0")
+        .manifest(json!({ "dependencies": { "@acme/stream": "^7.0.0" }, "repository": { "type": "git", "url": "git+https://github.com/use/js-app.git" } }))
+        .file("index.js", "import { first } from '@acme/stream';\n\nexport const head = (s) => first(s);\n")
+        .file("lib/reset.js", "import { Stream } from '@acme/stream';\n\nexport function reset(x) {\n  const s = new Stream(x);\n  s.next();\n  return s;\n}\n");
+    reg.publish(&h, &js);
+    let typed = common::Package::new("@use/typed-app", "1.0.0")
+        .manifest(json!({ "types": "index.d.ts", "dependencies": { "@acme/stream": "^7.0.0" } }))
+        .file("index.js", "export const head = (s) => s.value;\n")
+        .file("index.d.ts", "import { first } from '@acme/stream';\nexport declare const head: typeof first;\n");
+    reg.publish(&h, &typed);
+    required_next(&h);
+    h.write("src/index.ts", &h.read("src/index.ts").replace("export function first<T>(s: Stream<T>): T {\n  return s.value;\n}\n", ""));
+
+    let v = h.json("impact --base HEAD --offline --package @use/js-app");
+    let c = consumer(&v);
+    assert_eq!(c["typescript"]["ran"], true, "{c}");
+    let uses = c["uses"].as_array().unwrap();
+    let at = |file: &str| uses.iter().find(|u| u["file"] == file && u["verdict"] != "safe").unwrap_or_else(|| panic!("no finding in {file}: {c}"));
+    let import = at("index.js");
+    assert_eq!((import["verdict"].as_str(), import["confidence"].as_str()), (Some("breaks"), Some("inferred-from-js")), "{c}");
+    let next = at("lib/reset.js");
+    assert_eq!((next["verdict"].as_str(), next["line"].as_u64()), (Some("review"), Some(5)), "{c}");
+    assert!(next["note"].as_str().unwrap().contains("likely, not confirmed"), "{c}");
+    assert!(!uses.iter().any(|u| u["verdict"] == "breaks" && u["confidence"] == "type-checked"), "{c}");
+    assert_eq!(c["source"], "https://github.com/use/js-app", "{c}");
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --package @use/js-app"));
+    assert!(out.contains("inferred from JavaScript") && out.contains("--repo https://github.com/use/js-app"), "{out}");
+
+    let v = h.json("impact --base HEAD --offline --package @use/typed-app");
+    let c = consumer(&v);
+    let d = c["uses"].as_array().unwrap().iter().find(|u| u["file"] == "index.d.ts" && u["verdict"] != "safe").unwrap_or_else(|| panic!("{c}"));
+    assert_eq!((d["verdict"].as_str(), d["confidence"].as_str()), (Some("breaks"), Some("type-checked")), "{c}");
+}
+
 /// A consumer on TypeScript 7 (the native compiler: its package has no compiler API - "Cannot read properties of
 /// undefined (reading 'ES2022')"): the workspace's TypeScript judges it, and the break is found
 #[test]

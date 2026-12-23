@@ -44,6 +44,8 @@ function loadTypeScript(roots) {
 }
 
 const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const TYPED = /\.(ts|tsx|mts|cts)$/;
+const DECL = /\.d\.(ts|mts|cts)$/;
 const realCache = new Map();
 function real(p) {
   let r = realCache.get(p);
@@ -142,7 +144,11 @@ function run(ts, req) {
   for (const f of req.files) {
     const rf = real(f);
     given.set(rf, f);
-    const opts = fixed(optionsFor(rf) || defaults);
+    let opts = fixed(optionsFor(rf) || defaults);
+    // plain JavaScript (a published package's build output) checked as JavaScript - its types inferred; a declaration
+    // file checked at all (`skipLibCheck` skips every one)
+    if (!TYPED.test(rf)) opts = { ...opts, allowJs: true, checkJs: true };
+    if (DECL.test(rf)) opts = { ...opts, skipLibCheck: false };
     const key = JSON.stringify(opts, Object.keys(opts).sort());
     if (!groups.has(key)) groups.set(key, { options: opts, files: [] });
     groups.get(key).files.push(rf);
@@ -337,17 +343,61 @@ function run(ts, req) {
           continue;
         }
         const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
+        const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
         out.diags.push({
           file: given.get(f) || f,
           line: d.file.getLineAndCharacterOfPosition(d.start).line + 1,
           code: d.code,
-          msg: ts.flattenDiagnosticMessageText(d.messageText, ' ').slice(0, 300),
+          msg: msg.slice(0, 300),
           spec,
           export: exp,
+          erased: !TYPED.test(f) && erased(d.file, d.start, d.code, checker),
         });
       }
     }
     out.ms.before = (out.ms.before || 0) + Date.now() - t;
+  }
+
+  // Whether an error in plain JavaScript rests on a type JavaScript erased - a generic's type argument
+  // (`new Observable<void>` is `new Observable`: its `T` is `unknown`, and `subscriber.next()` misses an argument
+  // typed code never had to pass), a contextual type, an `unknown`/`any` inferred where typed code had one. An export
+  // or module that's gone doesn't; a member gone from a type that names nothing inferred doesn't; a call short of an
+  // argument doesn't when no parameter of the function it calls is typed by a type parameter.
+  function erased(sf, pos, code, checker) {
+    if ([2305, 2307, 2614, 2724].includes(code)) return false;
+    const inferred = (s) => /\b(unknown|any)\b/.test(s);
+    let n = nodeAt(sf, pos);
+    try {
+      if (code === 2339 || code === 2551) {
+        while (n && n !== sf && !ts.isPropertyAccessExpression(n)) n = n.parent;
+        if (!n || n === sf) return true;
+        const t = checker.getTypeAtLocation(n.expression);
+        return !t || hasTypeParameter(t, 0) || !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || inferred(checker.typeToString(t));
+      }
+      if (code === 2554 || code === 2555) {
+        while (n && n !== sf && !ts.isCallExpression(n) && !ts.isNewExpression(n)) n = n.parent;
+        if (!n || n === sf) return true;
+        const sig = checker.getResolvedSignature(n);
+        const decl = sig && sig.declaration;
+        if (!decl || !decl.parameters) return true;
+        const generic = checker.getSignatureFromDeclaration(decl);
+        if (!generic) return true;
+        if (generic.typeParameters && generic.typeParameters.length) return true;
+        return generic.parameters.some((p) => hasTypeParameter(checker.getTypeOfSymbolAtLocation(p, decl), 0));
+      }
+    } catch {
+      return true;
+    }
+    return true;
+  }
+
+  // a type parameter in a type - the type itself, a union's or intersection's member, a type argument
+  function hasTypeParameter(t, depth) {
+    if (!t || depth > 3) return false;
+    if (t.flags & ts.TypeFlags.TypeParameter) return true;
+    if (t.types && t.types.some((x) => hasTypeParameter(x, depth + 1))) return true;
+    const args = t.aliasTypeArguments || t.resolvedTypeArguments || [];
+    return args.some((x) => hasTypeParameter(x, depth + 1));
   }
 
   // what the error is a use of: the nearest import (from a module that reaches a change) named around it - the
