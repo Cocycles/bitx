@@ -42,7 +42,12 @@ fn signer(h: &Helper, name: &str) -> PathBuf {
 
 /// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
 fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
+    bitx_home(&h.root.join("home"), dir, line)
+}
+
+/// [`bitx`] with HOME at `home`.
+fn bitx_home(home: &Path, dir: &Path, line: &str) -> (bool, String) {
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", home).env("USERPROFILE", home).env("LOCALAPPDATA", home.join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
     (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
@@ -112,6 +117,158 @@ fn a_failing_build_through_bits_runtime_records_a_failed_build() {
     let data = builder_data(&v);
     let failed = data["pipeline"].as_array().into_iter().flatten().find(|t| t["errors"].as_array().is_some_and(|e| !e.is_empty()));
     assert!(failed.is_some(), "the failed task in the report: {data}");
+}
+
+/// An aspect component registering the app type `local-app`, whose apps' build writes a local file only (nothing
+/// deployed or pushed): its main runtime registers the type with the application aspect.
+const LOCAL_APP_TYPE_MAIN: &str = r#"const fs = require('fs');
+const path = require('path');
+const { MainRuntime } = require('@teambit/cli');
+const { ApplicationAspect } = require('@teambit/application');
+const { LocalAppTypeAspect } = require('./local-app-type.aspect');
+
+class LocalAppType {
+  constructor() {
+    this.name = 'local-app';
+  }
+  createApp(options) {
+    return new LocalApp(options);
+  }
+}
+
+class LocalApp {
+  constructor(options) {
+    this.name = options.name;
+  }
+  async run() {
+    return { port: 0 };
+  }
+  async build(context) {
+    const out = path.join(context.capsule.path, context.artifactsDir, this.name);
+    fs.mkdirSync(out, { recursive: true });
+    fs.writeFileSync(path.join(out, 'index.html'), `<h1>${this.name}</h1>\n`);
+    return { metadata: { built: this.name } };
+  }
+}
+
+class LocalAppTypeMain {
+  static async provider([application]) {
+    application.registerAppType(new LocalAppType());
+    return new LocalAppTypeMain();
+  }
+}
+LocalAppTypeMain.runtime = MainRuntime;
+LocalAppTypeMain.dependencies = [ApplicationAspect];
+LocalAppTypeAspect.addRuntime(LocalAppTypeMain);
+exports.LocalAppTypeMain = LocalAppTypeMain;
+"#;
+
+/// The aspect `apptype` (its main runtime `main`: [`LOCAL_APP_TYPE_MAIN`]) tagged with its build and exported, and the
+/// app `my-app` (`my-app.local-app.js`, the aspect among its own aspects - nothing in workspace.jsonc) snapped without
+/// its build and exported: (the case, the app's `id@hash`).
+fn exported_unbuilt_app_of_an_aspects_type(main: &str) -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    h.write("apptype/index.js", "const { LocalAppTypeAspect } = require('./local-app-type.aspect');\nexports.LocalAppTypeAspect = LocalAppTypeAspect;\nexports.default = LocalAppTypeAspect;\n");
+    h.write("apptype/local-app-type.aspect.js", &format!("const {{ Aspect }} = require('@teambit/harmony');\nexports.LocalAppTypeAspect = Aspect.create({{ id: '{R}/apptype' }});\n"));
+    h.write("apptype/local-app-type.main.runtime.js", main);
+    h.bit("add apptype");
+    // (Bit's runtime's own harmony: one copy of it)
+    h.bit("install @teambit/harmony@0.4.12");
+    h.bit("tag apptype -m app-type");
+    h.bit("export");
+    h.write("my-app/my-app.local-app.js", "module.exports = { name: 'my-app' };\nmodule.exports.default = module.exports;\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.local-app.js');\n");
+    h.bit("add my-app");
+    let text = h.read(".bitmap");
+    let start = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[start..]).unwrap();
+    bitmap["my-app"]["config"] = json!({ format!("{R}/apptype@0.0.1"): {} });
+    h.write(".bitmap", &format!("{}{}\n", &text[..start], serde_json::to_string_pretty(&bitmap).unwrap()));
+    h.bit("snap my-app --skip-build -m app");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/my-app"))["head"].as_str().unwrap().to_string();
+    (h, format!("{R}/my-app@{head}"))
+}
+
+/// An app whose type a non-core aspect registers (one of the component's own aspects): the sign loads the component's
+/// aspects before it builds, as legacy's does, so build_application builds the app - its `app-build-<name>` artifact
+/// with the app's files, the application aspect's data, the task in the pipeline report.
+#[test]
+fn an_app_of_an_aspects_type_is_built_by_the_sign() {
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type(LOCAL_APP_TYPE_MAIN);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"build_application"), "{data}");
+    let app = data["artifacts"].as_array().into_iter().flatten().find(|a| a["name"] == "app-build-my-app").unwrap_or_else(|| panic!("no app build artifact: {data}"));
+    assert!(app["files"].as_array().unwrap().iter().any(|f| f["relativePath"].as_str().unwrap().ends_with("my-app/index.html")), "{app}");
+    assert!(data["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.harmony/application"), "{data}");
+}
+
+/// The aspect registering the app's type can't be loaded (its main runtime throws): the sign fails naming it, and
+/// records no build - never a `succeed` without the app's build.
+#[test]
+fn an_app_whose_types_aspect_cant_load_fails_the_sign() {
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type("throw new Error('the app type aspect is broken');\n");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains(&format!("couldn't load the aspects of {R}/my-app")) && out.contains(&format!("{R}/apptype@0.0.1")), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
+}
+
+/// The aspect loads but registers no app type (here: never, its registration behind a variable nothing sets), while
+/// the app's Version records the app: build_application builds nothing for it, and the sign fails saying so - the
+/// version is never recorded `succeed` without its app's build.
+#[test]
+fn an_app_build_application_builds_nothing_for_fails_the_sign() {
+    let main = LOCAL_APP_TYPE_MAIN.replace("    application.registerAppType(new LocalAppType());", "    if (process.env.BITX_E2E_NEVER_SET) application.registerAppType(new LocalAppType());");
+    let (h, id) = exported_unbuilt_app_of_an_aspects_type(&main);
+    let app = cat(&h, &h.ws, &format!("cat-component {id}"));
+    let recorded = app["extensions"].as_array().unwrap().iter().any(|e| e["name"] == "teambit.harmony/application" && e["data"]["appName"] == "my-app");
+    assert!(recorded, "the snap records the app: {app}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx_home(&canonical_home(&h), &scope, &format!("sign {id} --save-locally --legacy-output"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("build_application built nothing for the app \"my-app\""), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+}
+
+/// A dependency's package the install can't resolve (here: a component version tagged without its build, so its scope
+/// has no package for it) stops the sign at the install, naming it - not a build failing late on its imports. With
+/// `--partial` (build what it can) the sign goes on, as before.
+#[test]
+fn an_unresolved_package_stops_the_sign_at_the_install() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let id = format!("{R}/comp2@0.0.1");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(!ok, "{out}");
+    assert!(out.contains("left 1 package unresolved") && out.contains("@remote-scope/comp1"), "{out}");
+    assert!(!out.contains("TS2307"), "stopped before the build: {out}");
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed"));
+    assert!(ok && !out.contains("unresolved - the build can't run"), "{out}");
+}
+
+/// The case's HOME by its real path: Bit links the core aspects into its aspect capsules (under HOME) by relative
+/// paths computed from HOME as given - through a symlinked temp dir (macOS's /var → /private/var) they'd miss.
+fn canonical_home(h: &Helper) -> PathBuf {
+    fs::canonicalize(h.root.join("home")).unwrap()
 }
 
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded

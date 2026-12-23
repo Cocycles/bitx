@@ -52,6 +52,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   runtime, their whole pipeline as `bitx build` and `ci merge --build` run it, and records the build on each version as
   legacy's sign does: the pipeline report, artifacts and aspects data, a failed build's too. Components whose whole
   pipeline is native are still built natively; `--partial` still builds natively only, skipping the rest.
+- `sign` loads the components' own aspects before it builds them through Bit's runtime, as legacy's sign does, so an
+  app whose type a non-core aspect registers is built (`app-build-<name>` artifact, application data). An aspect that
+  can't be loaded, or an app build_application builds nothing for, fails the sign instead of recording `succeed`.
+- `sign` stops at the install when packages can't be resolved, listing them, instead of failing later in the build
+  (`--partial` goes on, as before).
 - Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
   their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
   provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors

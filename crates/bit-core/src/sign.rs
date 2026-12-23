@@ -316,6 +316,21 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     if installed.fetch_failed {
         bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));
     }
+    // packages the install couldn't resolve (a component dependency's version with no package, a package not
+    // published): the build would fail late on each import of theirs (TS2307), or build against nothing - the sign
+    // stops here, naming them. (`--partial` builds what it can: they're reported, as before)
+    if !installed.unresolved.is_empty() && !opts.partial {
+        let mut names = installed.unresolved.clone();
+        names.sort();
+        names.dedup();
+        const SHOWN: usize = 50;
+        let more = names.len().saturating_sub(SHOWN);
+        let mut lines: Vec<String> = names.iter().take(SHOWN).map(|n| format!("  {n}")).collect();
+        if more > 0 {
+            lines.push(format!("  … and {more} more"));
+        }
+        bail!("installing the components' dependencies left {} package{} unresolved - the build can't run without them:\n{}", names.len(), plural(names.len()), lines.join("\n"));
+    }
     let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
     phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
     // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
@@ -448,11 +463,15 @@ fn runtime_build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
         if group.is_empty() {
             continue;
         }
-        let pipeline = crate::build_pipeline::PipelineOptions { deploy: Some(deploy), ..Default::default() };
+        // (the components' own aspects loaded first, as legacy's sign loads them: an app type an aspect of theirs
+        // registers, which the sign's workspace doesn't configure)
+        let pipeline = crate::build_pipeline::PipelineOptions { deploy: Some(deploy), load_component_aspects: true, ..Default::default() };
         let r = crate::local_build::sign_pipeline(ws, &group, &pipeline).with_context(|| {
             let lines: Vec<String> = unsupported.iter().filter(|(id, _)| group.iter().any(|(g, _)| g == id)).map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
             format!("{BIT} sign builds these components through Bit's runtime (their pipelines have tasks it doesn't run natively), and that build couldn't run:\n{}", lines.join("\n"))
         })?;
+        let mut r = r;
+        apps_not_built(repo, &group, &mut r)?;
         out.built.extend(r.built);
         out.failed.extend(r.failed);
         out.warnings.extend(r.warnings);
@@ -460,6 +479,35 @@ fn runtime_build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
         out.tasks.extend(r.tasks);
     }
     Ok(out)
+}
+
+/// An app (its Version records the app: `teambit.harmony/application`'s `appName`) that build_application ran for and
+/// didn't build - no result of the task names it: its app type wasn't registered - fails its build, the task's row
+/// saying why. Recorded as built, the version would have no app build and a `succeed` status.
+fn apps_not_built(repo: &Repository, versions: &[(ComponentId, String)], r: &mut crate::local_build::BuildReport) -> Result<()> {
+    const APPLICATION: &str = "teambit.harmony/application";
+    for (id, hash) in versions {
+        let Some(v) = Version::load(repo, hash)? else { continue };
+        let Some(app) = v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(APPLICATION)).map(|e| e["data"].clone()).filter(|d| d["appName"].is_string()) else {
+            continue;
+        };
+        if r.failed.iter().any(|(f, _)| f == id) {
+            continue;
+        }
+        let Some(task) = r.tasks.iter_mut().find(|t| t.aspect == APPLICATION && t.name == "build_application" && t.skipped.is_none()) else { continue };
+        if task.components.iter().any(|(c, _)| c == id) {
+            continue;
+        }
+        let why = format!(
+            "build_application built nothing for the app \"{}\" (type \"{}\"): Bit's runtime has no such app type - the aspect registering it wasn't loaded",
+            app["appName"].as_str().unwrap_or_default(),
+            app["type"].as_str().unwrap_or("?")
+        );
+        task.components.push((id.clone(), vec![why.clone()]));
+        r.built.retain(|(b, _)| b != id);
+        r.failed.push((id.clone(), format!("{APPLICATION}:build_application: {why}")));
+    }
+    Ok(())
 }
 
 /// The tasks of each component's build pipeline that bitx doesn't run natively: the env's own pipeline (read from the
