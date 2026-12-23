@@ -521,8 +521,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
-        // own component dependency versions and the variants peering on them; fp30: the public hoist)
-        let mut h = String::from("fp30\n");
+        // own component dependency versions and the variants peering on them; fp30: the public hoist; fp37 - above every
+        // fp31-fp36 an earlier build used -: a peer-pinning slot links its pinned version, the root keeps the
+        // workspace's versions, env peers within their envs' ranges)
+        let mut h = String::from("fp37\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
