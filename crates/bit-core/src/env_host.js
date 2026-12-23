@@ -1075,3 +1075,9 @@ rl.on('line', (line) => {
     }
   });
 });
+// bitx closes the input when it has every answer it asked for: end once the jobs read are done. An env's linter or
+// compiler leaves handles open (timers, watchers, workers), so waiting for the event loop to drain kept every host
+// alive until bitx killed it 5 s later - on the run's critical path for the last host.
+rl.on('close', () => {
+  queue.then(() => process.exit(0));
+});

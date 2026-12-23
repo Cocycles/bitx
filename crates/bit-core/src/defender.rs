@@ -165,6 +165,32 @@ fn batch_size(n: usize, hosts: usize) -> usize {
     n.div_ceil(hosts.max(1)).clamp(MIN_BATCH, BATCH)
 }
 
+/// An env's components (`files`: each one's file count) in `count` batches of at most `max`, balanced by files: the
+/// biggest component first, each into the batch with the fewest files that has room. Contiguous chunks kept
+/// neighbouring components together: one large component's neighbours made its batch take 2 to 3 times as long as
+/// the others while their hosts sat idle. Each batch keeps its components in their original order; the batches are in
+/// the order of their first component, none empty.
+fn balanced_batches(files: &[usize], count: usize, max: usize) -> Vec<Vec<usize>> {
+    let max = max.max(files.len().div_ceil(count.max(1)));
+    let mut batches: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new()); count.min(files.len())];
+    let mut by_size: Vec<usize> = (0..files.len()).collect();
+    by_size.sort_by(|&a, &b| files[b].cmp(&files[a]).then(a.cmp(&b)));
+    for i in by_size {
+        let (total, batch) = batches.iter_mut().filter(|(_, b)| b.len() < max).min_by_key(|(t, b)| (*t, b.len())).expect("the batches hold every component");
+        *total += files[i];
+        batch.push(i);
+    }
+    let mut batches: Vec<Vec<usize>> = batches
+        .into_iter()
+        .map(|(_, mut b)| {
+            b.sort_unstable();
+            b
+        })
+        .collect();
+    batches.sort_by_key(|b| b[0]);
+    batches
+}
+
 /// The machine's memory in bytes (None: unknown, as on Windows)
 fn physical_memory() -> Option<u64> {
     #[cfg(unix)]
@@ -243,7 +269,10 @@ fn run_jobs(plans: &[EnvPlan], jobs: &[Job], order: Vec<usize>, tool: &Tool, hos
                     on_answer(j, &a);
                     answers[j].push(a);
                 }
-                Event::Done(j, d) => took[j] = d,
+                Event::Done(j, d) => {
+                    crate::progress::log(&format!("defender: batch {j} of {} ({} components, {} files) took {} ms", plans[jobs[j].env].env_id, jobs[j].ids.len(), jobs[j].files, d.as_millis()));
+                    took[j] = d;
+                }
             }
         }
     });
@@ -416,18 +445,26 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         // in batches: a type-aware linter loads a TypeScript program over every file it gets, and an env's whole set
         // of components at once can outgrow Node's heap (legacy runs out of memory on bit-cloud)
         let first_job = jobs.len();
-        for batch in comps.chunks(batch_size(comps.len(), hosts)) {
+        let mut listed = Vec::with_capacity(comps.len());
+        for (id, root_dir) in comps {
+            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{root_dir}/"))).cloned().collect();
+            let files = crate::workspace::files::component_files(&ignore, &root_dir, &nested)?;
+            listed.push((id, root_dir, files));
+        }
+        let sizes: Vec<usize> = listed.iter().map(|(_, _, f)| f.len()).collect();
+        let mut listed: Vec<Option<_>> = listed.into_iter().map(Some).collect();
+        // as many batches as chunks of batch_size would make, balanced by files, each up to BATCH components
+        for batch in balanced_batches(&sizes, sizes.len().div_ceil(batch_size(sizes.len(), hosts)), BATCH) {
             let mut job = Job { env: plans.len(), ids: Vec::new(), components: Vec::new(), files: 0 };
-            for (id, root_dir) in batch {
-                let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{root_dir}/"))).cloned().collect();
-                let files = crate::workspace::files::component_files(&ignore, root_dir, &nested)?;
+            for i in batch {
+                let (id, root_dir, files) = listed[i].take().expect("a component in one batch");
                 job.files += files.len();
-                job.ids.push(id.clone());
                 job.components.push(json!({
                     "id": id.to_string(),
                     "dir": root_dir,
                     "files": files.iter().map(|f| json!({ "path": f.abs, "relative": f.relative_path })).collect::<Vec<_>>(),
                 }));
+                job.ids.push(id);
             }
             jobs.push(job);
         }
@@ -626,6 +663,20 @@ mod tests {
         assert_eq!(batch_size(20, 8), 8);
         assert_eq!(batch_size(3, 8), 8);
         assert_eq!(batch_size(1000, 8), 40);
+    }
+
+    /// as many batches as contiguous chunks would make, balanced by files: a large component gets a batch of its own
+    /// instead of carrying its neighbours; each batch in the components' order, the batches by their first component
+    #[test]
+    fn batches_are_balanced_by_files() {
+        // 12 components, one large: chunks of 6 would put it with 5 neighbours (85 files and 30)
+        let files = [60, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5];
+        assert_eq!(balanced_batches(&files, 2, 40), vec![vec![0], (1..12).collect::<Vec<_>>()]);
+        // at most `max` in a batch, even when the files would put more there
+        assert_eq!(balanced_batches(&files, 2, 8), vec![vec![0, 9, 10, 11], (1..9).collect::<Vec<_>>()]);
+        // equal sizes: spread evenly, in order
+        assert_eq!(balanced_batches(&[1; 6], 3, 40), vec![vec![0, 3], vec![1, 4], vec![2, 5]]);
+        assert!(balanced_batches(&[], 0, 40).is_empty());
     }
 
     fn plan(env_id: &str, jobs: std::ops::Range<usize>) -> EnvPlan {
