@@ -1741,6 +1741,48 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
     for r in rows {
         println!("{r}");
     }
+    // the envs asked what they record on a snap, behind the install (the workspace's envs compiled by now): the first
+    // snap finds their answers instead of starting Bit's runtime to ask them
+    spawn_env_data_warm_up(ws);
+    Ok(())
+}
+
+/// Starts `bitx __warm-env-data` detached in the workspace, when background work may run: not in CI (no process left
+/// behind a CI step - there, the envs' answers stored on their versions and the CI cache of ~/.bitx/env-data cover
+/// it), not under `BITX_NO_BACKGROUND=1`, not read-only, not on Windows (as the API verdicts' refresh). Never fails
+/// the install: a spawn that fails is logged.
+fn spawn_env_data_warm_up(ws: &Workspace) {
+    if !crate::api_refresh::SUPPORTED || bit_core::ci_format::detect_from(|k| std::env::var(k).ok(), true).is_some() || std::env::var("BITX_NO_BACKGROUND").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0") || bit_core::read_only::on() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__warm-env-data").current_dir(&ws.root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    bit_core::program::pass_to(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // its own process group: a ctrl-c in the terminal doesn't stop it
+        cmd.process_group(0);
+    }
+    match cmd.spawn() {
+        Ok(child) => bit_core::progress::log(&format!("install: the envs' build tasks asked in the background (pid {})", child.id())),
+        Err(e) => bit_core::progress::log(&format!("install: the envs' background warm-up couldn't start: {e}")),
+    }
+}
+
+/// `bitx __warm-env-data`: the workspace's envs not known yet asked and their answers cached, at a low priority
+/// (bit_core::env_aspects::warm_up). Prints nothing (its output goes nowhere); what it did is in the log.
+pub fn warm_env_data() -> Result<()> {
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    #[cfg(unix)]
+    unsafe {
+        libc::nice(10);
+    }
+    match bit_core::env_aspects::warm_up(&ws.root) {
+        Ok(n) => bit_core::progress::log(&format!("env data: warm-up done: {n} env(s) answered")),
+        Err(why) => bit_core::progress::log(&format!("env data: warm-up skipped: {why}")),
+    }
     Ok(())
 }
 

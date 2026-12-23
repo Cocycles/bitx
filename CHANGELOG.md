@@ -14,6 +14,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   Each is a message with the host's name, redacted, at most 2 KB and 20 lines, and at most 40 per host. A repeated
   message is logged once. A host that prints no warning adds nothing. The preview servers' output still goes to
   `node_modules/.cache/bitx/start.log`, and the env host's still goes to the terminal.
+- A snap or tag on a machine with nothing cached (a fresh CI runner) no longer starts Bit's runtime to ask an env for
+  its build tasks when the env's version already says: snapping or tagging an env component now stores its answer for
+  the components on it (their build tasks, dev patterns, package.json props) on its version, and their snaps read it.
+  An env version without it (a legacy-tagged env, an env changed since) is asked as before.
+- `bitx install` asks the workspace's envs for their build tasks in the background after it finishes (not in CI), so
+  the first snap doesn't wait for them; a snap started meanwhile waits for those answers instead of asking again.
+- `bitx ci init` (template v8) caches `~/.bitx/env-data`, the envs' answers, between runs on every CI provider.
 
 ### Fixed
 

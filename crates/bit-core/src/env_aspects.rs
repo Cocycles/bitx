@@ -534,16 +534,112 @@ fn mark_stopped(key: &str, why: String) {
     FAILED.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string(), why);
 }
 
-/// The env's cached answer. An error recorded by an older bitx (which cached failures) isn't an answer: it's
-/// dropped, so the env is asked again.
+/// The env's answer: cached on this machine, else stored on the env's own Version ([`stored`]). An error recorded by
+/// an older bitx (which cached failures) isn't an answer: it's dropped, so the env is asked again.
 fn cached(root: &Path, key: &str) -> Option<Value> {
     let path = env_cache(key);
-    let data: Value = serde_json::from_str(&from_cache(root, &std::fs::read_to_string(&path).ok()?)).ok()?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return stored(root, key),
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&from_cache(root, &text)) else { return stored(root, key) };
     if data.get("error").is_some() {
         let _ = std::fs::remove_file(&path);
-        return None;
+        return stored(root, key);
     }
     Some(data)
+}
+
+/// The key in an env component's envs data (`teambit.envs/envs`) under which a snap stores the env's answer for the
+/// components on it: what the env records on their snaps (`aspects`, `plannedTasks`, as the probe answers them, the
+/// workspace's paths as placeholders) and the env build it was asked at (`build`, the hash in a workspace env's cache
+/// key). A snap of a component on that env version then reads it instead of starting Bit's runtime to ask the env
+/// (~30s on a machine whose cache is empty: every fresh CI runner). Legacy keeps extension data it doesn't know as it
+/// is, and recomputes the envs data when it snaps the env itself.
+pub const STORED_ENV_DATA: &str = "bitxEnvData";
+
+/// The format of [`STORED_ENV_DATA`]: a reader skips any other.
+const STORED_ENV_DATA_FORMAT: u64 = 1;
+
+/// `(id, version, build)` of a cache key: `id@version` (an exported env), `id@version#build` (a workspace env).
+fn split_key(key: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (rest, build) = match key.split_once('#') {
+        Some((r, b)) => (r, Some(b)),
+        None => (key, None),
+    };
+    let (id, version) = rest.rsplit_once('@')?;
+    (!id.is_empty() && !version.is_empty()).then_some((id, version, build))
+}
+
+/// The answer stored on the env's Version at the key's version ([`STORED_ENV_DATA`]), read from the workspace's
+/// scope: for a workspace env only when it was stored for the build the key names (the env's code as installed now).
+/// Kept for the process; never written to the cache on disk, which holds what envs answered on this machine.
+/// `BITX_STORED_ENV_DATA=off`: not read (the env is asked, as before).
+fn stored(root: &Path, key: &str) -> Option<Value> {
+    type Stored = std::collections::HashMap<(std::path::PathBuf, String), Option<Value>>;
+    static STORED: std::sync::Mutex<Option<Stored>> = std::sync::Mutex::new(None);
+    if std::env::var("BITX_STORED_ENV_DATA").is_ok_and(|v| v == "off" || v == "0") {
+        return None;
+    }
+    let memo = (root.to_path_buf(), key.to_string());
+    if let Some(known) = STORED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&memo).cloned()) {
+        return known;
+    }
+    let found = read_stored(root, key);
+    if found.is_some() {
+        crate::progress::log(&format!("env data: {key} read from the env's version (not asked)"));
+    }
+    STORED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(memo, found.clone());
+    found
+}
+
+fn read_stored(root: &Path, key: &str) -> Option<Value> {
+    let (id, version, build) = split_key(key)?;
+    let ws = crate::workspace::Workspace::find(root).ok()?;
+    let repo = Repository::open(&ws.scope_path).ok()?;
+    let cid = ComponentId::parse_scoped(id).0;
+    let model = crate::models::ModelComponent::load(&repo, &cid).ok()??;
+    // a workspace env is probed at its exported head on main (a lane snap of it isn't loadable outside the lane), but
+    // its build may be the one .bitmap's version stored: that one too - the build is what must match
+    let mut versions = vec![version.to_string()];
+    if build.is_some() {
+        if let Some(v) = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.id() == cid).map(|e| e.version().to_string())).filter(|v| !v.is_empty() && v != version) {
+            versions.push(v);
+        }
+    }
+    versions.iter().find_map(|version| {
+        let v = Version::load(&repo, &model.resolve(version)?).ok()??;
+        let envs = v.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT))?;
+        stored_answer(root, &envs["data"][STORED_ENV_DATA], build)
+    })
+}
+
+/// An answer from a [`STORED_ENV_DATA`] entry, for `build` (a workspace env's) when given.
+fn stored_answer(root: &Path, entry: &Value, build: Option<&str>) -> Option<Value> {
+    if entry["v"].as_u64() != Some(STORED_ENV_DATA_FORMAT) || !entry["aspects"].is_object() || !entry["plannedTasks"].as_array().is_some_and(|t| !t.is_empty()) {
+        return None;
+    }
+    if build.is_some_and(|b| entry["build"].as_str() != Some(b)) {
+        return None;
+    }
+    let data = json!({ "aspects": entry["aspects"], "plannedTasks": entry["plannedTasks"] });
+    serde_json::from_str(&from_cache(root, &data.to_string())).ok()
+}
+
+/// What a snap of the workspace env `env` (its id) stores on its new Version ([`STORED_ENV_DATA`]): the env's answer
+/// for its build as installed now, when it's known (it answered, here or on the Version it was snapped from), else
+/// `parent`'s entry (the Version snapped from) when that was stored for the same build. None: nothing to store.
+pub fn env_data_to_store(root: &Path, env: &str, parent: &Value) -> Option<Value> {
+    let key = env_key(root, env, true)?;
+    let build = split_key(&key)?.2?;
+    match cached(root, &key).filter(|d| d["aspects"].is_object() && d["plannedTasks"].as_array().is_some_and(|t| !t.is_empty())) {
+        Some(data) => {
+            let text = to_cache(root, &json!({ "aspects": data["aspects"], "plannedTasks": data["plannedTasks"] }));
+            let data: Value = serde_json::from_str(&text).ok()?;
+            Some(json!({ "v": STORED_ENV_DATA_FORMAT, "build": build, "aspects": data["aspects"], "plannedTasks": data["plannedTasks"] }))
+        }
+        None => (parent["v"].as_u64() == Some(STORED_ENV_DATA_FORMAT) && parent["build"].as_str() == Some(build)).then(|| parent.clone()),
+    }
 }
 
 /// The workspace's scope objects: a probe loads the envs' components from them, as the workspace would, instead of
@@ -723,6 +819,10 @@ pub fn prewarm(root: &Path, envs: &[(String, bool, String)]) -> Vec<(String, Str
         let mut seen = std::collections::HashSet::new();
         asked.iter().filter_map(|(env, key)| Some((env.clone(), failed(key)?))).filter(|(env, _)| seen.insert(env.clone())).collect()
     };
+    // the install's background warm-up asking this workspace's envs now: its answers are waited for, not asked twice
+    if !jobs.is_empty() && wait_for_warm_up(root) {
+        jobs.retain(|j| j["key"].as_str().is_some_and(|k| cached(root, k).is_none()));
+    }
     if jobs.is_empty() {
         return failures(&asked);
     }
@@ -775,6 +875,90 @@ pub fn prewarm(root: &Path, envs: &[(String, bool, String)]) -> Vec<(String, Str
 
 /// Probe processes asking a snap's envs (each a Bit runtime, asking its share of the envs in turn).
 const PROBE_PROCESSES: usize = 2;
+
+/// Set in the process running [`warm_up`]: its own probes don't wait for its lock.
+static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a snap waits for the install's warm-up to answer before asking the envs itself.
+const WARM_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The lock a workspace's warm-up holds while it asks the envs (`~/.bitx/env-probes/warm-<workspace>.lock`).
+fn warm_up_lock(root: &Path) -> std::path::PathBuf {
+    let real = crate::platform::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::platform::bitx_dir().join("env-probes").join(format!("warm-{}.lock", &crate::hash::sha1_hex(real.to_string_lossy().as_bytes())[..12]))
+}
+
+/// Waits (up to [`WARM_UP_WAIT`]) while the install's warm-up of this workspace runs. Whether it waited at all.
+fn wait_for_warm_up(root: &Path) -> bool {
+    if WARMING.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let path = warm_up_lock(root);
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&path) else { return false };
+    match f.try_lock() {
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => false,
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let t = std::time::Instant::now();
+            crate::progress::phase("waiting for the install's warm-up asking the envs for their build tasks", 0);
+            let _ = crate::diag::lock::flock_with(&f, &path, "the envs' warm-up", Some(WARM_UP_WAIT), false, || {});
+            crate::progress::log(&format!("env data: waited {:?} for the install's warm-up", t.elapsed()));
+            true
+        }
+    }
+}
+
+/// The envs the workspace's components were last snapped with that aren't known yet (not cached, not stored on the
+/// env's version): (env, whether it's a workspace component, a main file), as [`prewarm`] takes them. Read from
+/// `.bitmap` and the scope only - a warm-up runs beside other commands.
+pub fn envs_to_warm(root: &Path) -> Vec<(String, bool, String)> {
+    let Ok(ws) = crate::workspace::Workspace::find(root) else { return Vec::new() };
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    let Ok(repo) = Repository::open(&ws.scope_path) else { return Vec::new() };
+    let in_ws: std::collections::HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in &bitmap.entries {
+        let id = e.id();
+        if e.version().is_empty() {
+            continue;
+        }
+        let Some(model) = crate::models::ModelComponent::load(&repo, &id).ok().flatten() else { continue };
+        let Some(v) = model.resolve(e.version()).and_then(|h| Version::load(&repo, &h).ok().flatten()) else { continue };
+        let Some(env) = crate::snap::env_of(&v.value) else { continue };
+        let bare = env.split('@').next().unwrap_or(&env).to_string();
+        let workspace = in_ws.contains(&bare);
+        // (a workspace env: asked as installed, whatever version its components recorded)
+        let env = if workspace { bare } else { env };
+        if crate::env_policy::is_core_env(&env) || !seen.insert(env.clone()) || is_cached(root, &env, workspace) {
+            continue;
+        }
+        out.push((env, workspace, e.main_file().to_string()));
+    }
+    out
+}
+
+/// The install's background step (`__warm-env-data`): asks the workspace's envs not known yet, so the first snap
+/// finds their answers cached instead of asking them (~30s and more on a fresh machine). Holds the workspace's
+/// warm-up lock meanwhile - a snap waits for it rather than asking the same envs again; another warm-up of the same
+/// workspace already running is left to it. Best effort: what fails is logged, and asked again by the snap.
+pub fn warm_up(root: &Path) -> Result<usize, String> {
+    WARMING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = warm_up_lock(root);
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if f.try_lock().is_err() {
+        return Err("another warm-up of this workspace is running".into());
+    }
+    crate::diag::lock::write_pid(&f);
+    let envs = envs_to_warm(root);
+    if envs.is_empty() {
+        return Ok(0);
+    }
+    let t = std::time::Instant::now();
+    let failures = prewarm(root, &envs);
+    crate::progress::log(&format!("env data: warm-up asked {} env(s) in {:?}; {} failed{}", envs.len(), t.elapsed(), failures.len(), failures.iter().map(|(e, why)| format!("\n  {e}: {why}")).collect::<String>()));
+    Ok(envs.len() - failures.len())
+}
 
 /// A probe workspace directory under `base` that only this probe uses: `<name>`, held by a lock file created
 /// exclusively next to it (`<name>.lock`, removed by the caller after the probe), else - another bitx process probes
@@ -1837,6 +2021,42 @@ pub fn planned_from_pipeline(pipeline: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod cache_path_tests {
     use super::*;
+
+    #[test]
+    fn cache_keys_split_into_id_version_and_build() {
+        assert_eq!(split_key("acme.envs/react@1.2.3"), Some(("acme.envs/react", "1.2.3", None)));
+        assert_eq!(split_key("acme.envs/react@0.0.4#3446e8034837"), Some(("acme.envs/react", "0.0.4", Some("3446e8034837"))));
+        assert_eq!(split_key("acme.envs/react"), None);
+        assert_eq!(split_key("@1.0.0"), None);
+    }
+
+    /// A stored answer is read for the build it was stored for (any, for an exported env's key), in its format only,
+    /// with a plan; its placeholders become the reading workspace's paths.
+    #[test]
+    fn a_stored_answer_is_read_only_for_its_build_and_format() {
+        let root = std::env::temp_dir().join(format!("bitx-env-stored-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = json!({
+            "v": STORED_ENV_DATA_FORMAT,
+            "build": "abc",
+            "aspects": { PKG_ASPECT: { "packageJsonModification": { "types": "<bitx:workspace>/types.d.ts" } } },
+            "plannedTasks": [{ "taskId": "acme.envs/react", "taskName": "Compile", "taskDescription": "" }],
+        });
+        let a = stored_answer(&root, &entry, Some("abc")).unwrap();
+        assert_eq!(a["plannedTasks"][0]["taskName"], "Compile");
+        let [_, given] = ws_forms(&root);
+        assert_eq!(a["aspects"][PKG_ASPECT]["packageJsonModification"]["types"].as_str().unwrap(), format!("{}/types.d.ts", given.replace("\\\\", "\\")));
+        assert!(stored_answer(&root, &entry, None).is_some(), "an exported env's version is the build");
+        assert!(stored_answer(&root, &entry, Some("other")).is_none(), "another build of a workspace env");
+        let mut other_format = entry.clone();
+        other_format["v"] = json!(2);
+        assert!(stored_answer(&root, &other_format, Some("abc")).is_none());
+        let mut no_plan = entry.clone();
+        no_plan["plannedTasks"] = json!([]);
+        assert!(stored_answer(&root, &no_plan, Some("abc")).is_none());
+        assert!(stored_answer(&root, &Value::Null, None).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// One env's answer serves any copy of the workspace: its root's paths are stored as placeholders and come back
     /// as the reading workspace's; a sibling directory whose name starts with the root's isn't the workspace.
