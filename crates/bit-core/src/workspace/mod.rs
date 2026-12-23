@@ -119,7 +119,7 @@ impl Workspace {
             // again when written: bitmap_files)
             let ws_config = self.config().ok().flatten();
             for e in bitmap.entries.iter_mut() {
-                let new = e.version().is_empty() && e.scope().is_empty();
+                let new = e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id());
                 if !new || e.config().is_some_and(|c| c.contains_key(crate::fs_version::ENVS_ASPECT)) {
                     continue;
                 }

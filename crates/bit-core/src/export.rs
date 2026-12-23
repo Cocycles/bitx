@@ -319,12 +319,7 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     }
     // the envs these versions record: (component, env id, its version - none for a version recorded before core envs
     // had versions)
-    // (every version exported, not only the first: a later one may record a later env - per env, the highest)
-    let later = |a: &Option<String>, b: &Option<String>| match (a.as_deref().and_then(crate::semver::Semver::parse), b.as_deref().and_then(crate::semver::Semver::parse)) {
-        (Some(x), Some(y)) => x > y,
-        (Some(_), None) => true,
-        _ => false,
-    };
+    // (every version exported, not only the first: each env version recorded has to be on its scope)
     let mut needed: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for p in plans {
         for h in &p.versions {
@@ -333,10 +328,8 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
                 Some((i, v)) => (i.to_string(), Some(v.to_string())),
                 None => (env.clone(), None),
             };
-            match needed.iter_mut().find(|(c, i, _)| *c == p.id && *i == id) {
-                Some(n) if later(&ver, &n.2) => n.2 = ver,
-                Some(_) => {}
-                None => needed.push((p.id.clone(), id, ver)),
+            if !needed.iter().any(|(c, i, v)| *c == p.id && *i == id && *v == ver) {
+                needed.push((p.id.clone(), id, ver));
             }
         }
     }
@@ -345,25 +338,22 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     }
     // the env components this export carries, with their tags
     let exported: Vec<(String, Vec<String>)> = plans.iter().map(|p| (p.id.to_string(), p.versions.iter().filter_map(|h| p.model.tag_of(h)).collect())).collect();
-    let at_least = |have: &str, want: &str| match (crate::semver::Semver::parse(have), crate::semver::Semver::parse(want)) {
-        (Some(h), Some(w)) => h >= w,
-        _ => have == want,
-    };
-    // each env scope listed once
-    let mut listed: std::collections::HashMap<String, Result<Vec<(ComponentId, bool, String)>, String>> = std::collections::HashMap::new();
+    // an env's tags on its scope: its Component object, fetched (only read, never written to the local scope) - the
+    // very version recorded has to be there, not merely a later head (a snap's hash says nothing of versions)
+    let mut on_remote: std::collections::HashMap<String, Result<Option<Vec<String>>, String>> = std::collections::HashMap::new();
     let mut held: Vec<String> = Vec::new();
     let mut why: Option<String> = None;
     for (comp, env, ver) in &needed {
-        let in_export = exported.iter().any(|(id, tags)| id == env && ver.as_ref().is_none_or(|v| tags.iter().any(|t| at_least(t, v))));
-        if in_export {
+        let has = |tags: &[String]| ver.as_ref().is_none_or(|v| tags.iter().any(|t| t == v));
+        if exported.iter().any(|(id, tags)| id == env && has(tags)) {
             continue;
         }
-        let (scope, name) = env.split_once('/').unwrap_or((env.as_str(), ""));
-        let list = listed.entry(scope.to_string()).or_insert_with(|| remote.list_with_versions(scope, None).map_err(|e| format!("{e:#}")));
-        let on_scope = match list {
-            Ok(l) => l.iter().any(|(id, _, latest)| id.name == name && ver.as_ref().is_none_or(|v| at_least(latest, v))),
+        let tags = on_remote.entry(env.clone()).or_insert_with(|| remote_tags(remote, env));
+        let on_scope = match tags {
+            Ok(Some(t)) => has(t),
+            Ok(None) => false,
             Err(e) => {
-                why.get_or_insert_with(|| format!("{scope}: {e}"));
+                why.get_or_insert_with(|| format!("{}: {e}", env.split('/').next().unwrap_or(env)));
                 false
             }
         };
@@ -379,6 +369,17 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
         held.join("\n  "),
         why.map(|w| format!("({w})\n  ")).unwrap_or_default()
     )
+}
+
+/// The tags a component has on its scope (`env`: `scope/name`): None when the scope doesn't have it.
+fn remote_tags(remote: &crate::remote::Remote, env: &str) -> Result<Option<Vec<String>>, String> {
+    let (scope, name) = env.split_once('/').unwrap_or((env, ""));
+    let hash = ComponentId::new(scope, name).object_hash();
+    let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
+    let got = remote.fetch(scope, std::slice::from_ref(&hash), opts).map_err(|e| format!("{e:#}"))?;
+    let Some(f) = got.iter().find(|f| f.object.kind == crate::object::ObjectType::Component) else { return Ok(None) };
+    let model = crate::models::ModelComponent::from_raw(&f.object).map_err(|e| format!("{e:#}"))?;
+    Ok(Some(model.tags().into_iter().map(|(t, _)| t).collect()))
 }
 
 pub fn export(ws: &Workspace, remote: &crate::remote::Remote, dry_run: bool) -> Result<ExportReport> {

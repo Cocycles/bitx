@@ -221,7 +221,9 @@ pub fn build(
                     // (a crate, a Python project, a Java module: its own package - the name users install it by, where
                     // its manifest says it's published - not an npm name derived from its id)
                     let dir = ctx.root.join(entry.root_dir());
-                    let native = crate::core_envs::for_dir(&ctx.root, &dir).and_then(|env| env.package(&ctx.root, &dir));
+                    // (a core env's own component: its Bit name, `@cocycles/envs.rust`, never its crate's - it isn't
+                    // published to any ecosystem)
+                    let native = if crate::core_envs::is_env_component(&id) { None } else { crate::core_envs::for_dir(&ctx.root, &dir).and_then(|env| env.package(&ctx.root, &dir)) };
                     let pkg_name = match &native {
                         Some(p) => p["name"].clone(),
                         None => pkg_name,

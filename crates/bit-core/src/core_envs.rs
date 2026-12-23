@@ -231,11 +231,6 @@ pub fn newer_than_this_bitx(env: &str) -> Option<String> {
     (want > have).then(|| format!("recorded with {env}, newer than this bitx's ({id}@{}): upgrade bitx to build it with the env it recorded", d.version))
 }
 
-/// The env config a core env's component gets when it has none configured: its env at the version this bitx has
-/// (`cocycles.envs/python@1.0.0` and the envs aspect naming it) - only while it was never versioned (`new`). A
-/// versioned one keeps the env and version it recorded (an old crate its Node env): upgrading bitx never changes how
-/// a version builds, nor marks a component modified. `dir`: the component's, absolute. (The env's own entry carries
-/// `__env`, as manifest discovery's implied envs do: left out when the component configures an env.)
 /// Whether something besides the component's own config gives the component at `rel` (workspace-relative) its env:
 /// its component.json, or a workspace variant aimed at it - what the implied core env must not override.
 pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Value>, id: &crate::models::ComponentId, rel: &str) -> bool {
@@ -244,6 +239,18 @@ pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Valu
     in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
 }
 
+/// Whether `id` is one of the core envs' own components (`cocycles.envs/rust`, the contract `cocycles.envs/env`): no
+/// implied core env for those - an env isn't its own env (Bit Cloud refuses a version that records itself as its env,
+/// and the contract and the Rust env would be each other's) - they keep the env a crate had before core envs.
+pub fn is_env_component(id: &crate::models::ComponentId) -> bool {
+    crate::env_policy::is_bitx_env(&id.to_string())
+}
+
+/// The env config a core env's component gets when it has none configured: its env at the version this bitx has
+/// (`cocycles.envs/python@1.0.0` and the envs aspect naming it) - only while it was never versioned (`new`). A
+/// versioned one keeps the env and version it recorded (an old crate its Node env): upgrading bitx never changes how
+/// a version builds, nor marks a component modified. `dir`: the component's, absolute. (The env's own entry carries
+/// `__env`, as manifest discovery's implied envs do: left out when the component configures an env.)
 pub fn implied_env_config(root: &Path, dir: &Path, new: bool) -> Vec<(String, serde_json::Value)> {
     if !new {
         return Vec::new();

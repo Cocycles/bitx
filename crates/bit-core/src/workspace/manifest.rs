@@ -1563,6 +1563,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     for d in &discovered {
         let Some(e) = entries.get_mut(&d.path) else { continue };
         let new = e.value["version"].as_str().is_none_or(|v| v.is_empty()) && e.value["scope"].as_str().is_none_or(|v| v.is_empty());
+        let new = new && !crate::core_envs::is_env_component(&e.id());
         let implied = implied_config(root, d, ws_config, new);
         if implied.is_empty() {
             continue;
@@ -1623,7 +1624,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         let implied: Vec<(String, Value)> = discovered
             .iter()
             .find(|d| d.path == e.root_dir())
-            .map(|d| implied_config(root, d, ws_config, e.version().is_empty() && e.scope().is_empty()))
+            .map(|d| implied_config(root, d, ws_config, e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id())))
             .unwrap_or_default()
             .into_iter()
             .map(|(k, mut v)| {

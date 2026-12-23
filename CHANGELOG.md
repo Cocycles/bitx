@@ -14,7 +14,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`cocycles.envs/python@1.0.0`) - unless its component.json or a workspace variant aimed at it sets another - and keeps it: a versioned component keeps the env it recorded, so a bitx upgrade
   never changes how a version builds nor marks it modified (crates tagged before stay on their Node env). Its dev
   files are its env's (`tests/test_*.py`, `src/test/**`), not JavaScript's, and the env is never a package to install.
-- `export` of components on a core env checks that the env is on its scope at the recorded version or later (through
+  The env components themselves record no core env (an env isn't its own), and their package is their Bit name
+  (`@cocycles/envs.python`), never their crate's. Language components need bitx; the classic CLI doesn't support them.
+- `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
 - `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the

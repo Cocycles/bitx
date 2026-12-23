@@ -46,6 +46,11 @@ fn copy_dir(from: &Path, to: &Path) {
 /// The env components released into the case's `cocycles.envs` scope, as the bitx repository does: its env crates,
 /// each tagged at the version its crate declares, and exported.
 fn release_envs(h: &Helper) {
+    release_envs_at(h, &env_version);
+}
+
+/// bitx's env crates tagged at `ver(<lang>)` into `cocycles.envs`, exported: the workspace they're tagged in.
+fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
     let e = h.another_workspace("envs", "cocycles.envs");
     e.remove(".bitmap");
     for c in ["env", "python", "java", "rust"] {
@@ -53,25 +58,50 @@ fn release_envs(h: &Helper) {
     }
     e.write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"envs/env\", \"envs/python\", \"envs/java\", \"envs/rust\"]\n\n[workspace.package]\nedition = \"2021\"\nlicense = \"Apache-2.0\"\n");
     // (their ids, as the bitx repository's bit.lock pins them)
-    e.write("bit.lock", "{\n  \"lockfileVersion\": 1,\n  \"components\": {\n    \"envs/java\": { \"id\": \"cocycles.envs/java\", \"version\": \"\" },\n    \"envs/python\": { \"id\": \"cocycles.envs/python\", \"version\": \"\" },\n    \"envs/rust\": { \"id\": \"cocycles.envs/rust\", \"version\": \"\" }\n  }\n}\n");
+    e.write("bit.lock", "{\n  \"lockfileVersion\": 1,\n  \"components\": {\n    \"envs/env\": { \"id\": \"cocycles.envs/env\", \"version\": \"\" },\n    \"envs/java\": { \"id\": \"cocycles.envs/java\", \"version\": \"\" },\n    \"envs/python\": { \"id\": \"cocycles.envs/python\", \"version\": \"\" },\n    \"envs/rust\": { \"id\": \"cocycles.envs/rust\", \"version\": \"\" }\n  }\n}\n");
     git(&e, &["init", "-q"]);
     git(&e, &["add", "-A"]);
     git(&e, &["commit", "-qm", "envs"]);
-    let at = |lang: &str| format!("cocycles.envs/{lang}@{}", env_version(lang));
-    e.bit(&format!("tag {} {} {} bitx-env --skip-build -m envs", at("python"), at("java"), at("rust")));
-    // (the env crates are crates: on the rust env, which goes in this same export)
+    let at = |lang: &str| format!("cocycles.envs/{lang}@{}", ver(lang));
+    e.bit(&format!("tag {} {} {} {} --skip-build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    for c in ["env", "python", "java", "rust"] {
+        let v = head_version(&e, &format!("cocycles.envs/{c}"));
+        // an env isn't its own env (nor the contract the rust env's, and the rust env the contract's: a cycle) - a
+        // version recording itself is one Bit Cloud refuses
+        let env = envs_aspect_env(&v);
+        assert!(!env.starts_with("cocycles.envs/"), "cocycles.envs/{c} records {env} as its env");
+        let flattened: Vec<String> = v["flattenedDependencies"].as_array().into_iter().flatten().map(|d| format!("{}/{}", d["scope"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or(""))).collect();
+        assert!(!flattened.contains(&format!("cocycles.envs/{c}")), "cocycles.envs/{c} depends on itself: {flattened:?}");
+        if c == "env" {
+            assert!(!flattened.iter().any(|f| f.starts_with("cocycles.envs/")), "the contract depends on no env: {flattened:?}");
+        }
+        // its package is its Bit name, as every component's - never its crate's, never published to crates.io
+        let dr = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+        assert_eq!(dr["data"]["packageName"], format!("@cocycles/envs.{c}"), "cocycles.envs/{c}'s package name");
+        assert!(dr["data"]["package"].is_null(), "cocycles.envs/{c} records no crate package: {}", dr["data"]["package"]);
+    }
     e.bit("export");
+    e
 }
 
-/// The env a component's head version records: `cocycles.envs/python@1.0.0`.
-fn recorded_env(h: &Helper, id: &str) -> String {
+/// A component's head Version object.
+fn head_version(h: &Helper, id: &str) -> Value {
     let out = h.bit(&format!("cat-component {id}"));
     let comp: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
     let head = comp["head"].as_str().unwrap().to_string();
     let out = h.bit(&format!("cat-object {head}"));
-    let v: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
+    serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap()
+}
+
+fn envs_aspect_env(v: &Value) -> String {
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs").and_then(|e| e["data"]["id"].as_str()).unwrap_or_default().to_string()
+}
+
+/// The env a component's head version records: `cocycles.envs/python@1.0.0`.
+fn recorded_env(h: &Helper, id: &str) -> String {
+    let v = head_version(h, id);
     let exts = v["extensions"].as_array().unwrap();
-    let env = exts.iter().find(|e| e["name"] == "teambit.envs/envs").unwrap()["data"]["id"].as_str().unwrap().to_string();
+    let env = envs_aspect_env(&v);
     let ver = exts.iter().find_map(|e| {
         let x = &e["extensionId"];
         (format!("{}/{}", x["scope"].as_str()?, x["name"].as_str()?) == env).then(|| x["version"].as_str().map(String::from)).flatten()
@@ -132,6 +162,31 @@ fn core_env_apps_through_local_scopes() {
         let out = b.bit(&format!("run {app}"));
         assert!(out.contains("Hello, world!"), "bitx run {app} in the importing workspace:\n{out}");
     }
+}
+
+/// The very env version a component records has to be on the env's scope: an older tag of it doesn't do, nor a head
+/// that's a snap (its hash names no version).
+#[test]
+fn the_env_version_recorded_has_to_be_on_its_scope() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    h.bit("create python-app shop-cli");
+    h.bit("tag --skip-build -m first");
+    let e = release_envs_at(&h, &|_| "0.0.1".to_string());
+    e.write("envs/python/README.md", "a later snap\n");
+    e.bit("snap cocycles.envs/python --skip-build -m later");
+    e.bit("export");
+    let out = h.fails("export");
+    assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
+    // the version tagged, then a snap on top: the tag is on the scope - the export goes
+    e.bit(&format!("tag cocycles.envs/python@{} --skip-build -m release", env_version("python")));
+    e.write("envs/python/README.md", "a snap after the release\n");
+    e.bit("snap cocycles.envs/python --skip-build -m after");
+    e.bit("export");
+    h.bit("export");
 }
 
 /// A component never versioned gets its core env unless something configures another for it: a variant aimed at it
