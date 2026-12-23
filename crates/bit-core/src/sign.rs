@@ -41,8 +41,12 @@ pub struct SignOptions {
     pub original_scope: bool,
     /// only these tasks (legacy `--tasks`)
     pub tasks: Vec<String>,
-    /// keep the build's workspace (for debugging)
+    /// keep the build's workspace (for debugging, or to rebuild in it with `reuse_capsules`)
     pub keep_workspace: bool,
+    /// legacy `--reuse-capsules`: build in the workspace the last `keep_workspace` sign kept, as it is - nothing checked
+    /// out, installed or rewritten (the seeders' objects are still fetched), no task cache - and keep it. With none
+    /// kept: a warning, and signed as without it
+    pub reuse_capsules: bool,
     /// run the tasks bitx supports and skip the rest, the build recorded as failed (local benchmarking and tests;
     /// never pushed to bit.cloud)
     pub partial: bool,
@@ -113,20 +117,47 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
         std::env::set_var("BITX_INSTALL_CAPSULES", "1");
     }
     let repo = Repository::open(scope_dir)?;
-    let ws_dir = build_root(scope_dir).join(format!("sign-{}", uuid::Uuid::new_v4().simple()));
+    // the workspace a kept sign leaves is named in `<build root>/.bitx-last-sign`: `--reuse-capsules` builds in it again
+    let last = build_root(scope_dir).join(LAST_SIGN);
+    let kept = opts.reuse_capsules.then(|| std::fs::read_to_string(&last).ok().map(|s| PathBuf::from(s.trim())).filter(|d| d.join(".bitmap").is_file())).flatten();
+    // no kept workspace (legacy's command line passes the flag out of habit): said in one line, and signed as without it
+    let fallback;
+    let opts = if opts.reuse_capsules && kept.is_none() {
+        eprintln!("⚠ --reuse-capsules is ignored: there's no kept sign workspace in {} to reuse (sign with --keep-workspace first), so this sign builds in a new one", last.parent().unwrap_or(&last).display());
+        fallback = SignOptions { reuse_capsules: false, ..opts.clone() };
+        &fallback
+    } else {
+        opts
+    };
+    let ws_dir = if let Some(dir) = kept {
+        crate::task_cache::disable();
+        // (sign draws no live line: printed as is, before its summary)
+        eprintln!(" ◇ reusing the sign workspace {} as the last sign left it: nothing checked out, installed or rewritten, no task cache", dir.display());
+        dir
+    } else {
+        build_root(scope_dir).join(format!("sign-{}", uuid::Uuid::new_v4().simple()))
+    };
+    let keep = opts.keep_workspace || opts.reuse_capsules;
     let result = sign_in(scope_dir, &repo, remote, ids, opts, &ws_dir, lane.as_ref());
-    if !opts.keep_workspace {
+    if !keep {
         discard(&ws_dir);
+    } else if !opts.reuse_capsules {
+        let _ = std::fs::write(&last, ws_dir.to_string_lossy().as_bytes());
     }
     let mut result = result?;
     if let Some(r) = result.as_mut() {
-        r.workspace = opts.keep_workspace.then(|| ws_dir.clone());
+        r.workspace = keep.then(|| ws_dir.clone());
     }
     Ok(result)
 }
 
+/// The file in the build root naming the workspace the last kept sign left (see [`SignOptions::reuse_capsules`]). (not
+/// `sign-*`: that's the build workspaces' and their trash's names, which tools listing the build root look for)
+const LAST_SIGN: &str = ".bitx-last-sign";
+
 fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String], opts: &SignOptions, ws_dir: &Path, lane: Option<&crate::heads::LaneId>) -> Result<Option<SignReport>> {
-    let ws = build_workspace(scope_dir, ws_dir)?;
+    let reuse = opts.reuse_capsules;
+    let ws = if reuse { Workspace::find(ws_dir)? } else { build_workspace(scope_dir, ws_dir)? };
     // 1. the seeders' objects, into the bare scope (the workspace's local scope)
     let mut phases: Vec<(String, u128, String)> = Vec::new();
     let t_import = std::time::Instant::now();
@@ -204,8 +235,17 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     let as_in_repository = !java_files.is_empty();
     let write = crate::import::ImportOptions { override_local: true, path_per_id, as_in_repository, ..Default::default() };
-    crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
-    if !java_files.is_empty() {
+    if reuse {
+        // (the kept workspace's files as they are: each component to build must be checked out there already)
+        let bitmap = ws.bitmap()?;
+        let missing: Vec<String> = versions.iter().filter(|(id, _, _)| !bitmap.entries.iter().any(|e| e.id() == *id)).map(|(id, _, _)| id.to_string()).collect();
+        if !missing.is_empty() {
+            bail!("--reuse-capsules: the kept sign workspace {} doesn't have {} - sign without --reuse-capsules first", ws.root.display(), missing.join(", "));
+        }
+    } else {
+        crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
+    }
+    if !java_files.is_empty() && !reuse {
         let tree = ws.root.join(JAVA_TREE);
         crate::java::lay_out_root(&tree, &java_files)?;
         // (the workspace-root component carries the repository's bitx files: not the build's)
@@ -254,14 +294,15 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
             *version = pinned.clone();
         }
     }
-    if !peers.is_empty() {
+    if !peers.is_empty() && !reuse {
         add_root_policy(&ws, &peers)?;
     }
     // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and
     // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
     // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
     // (core env components aren't installed here: their build installs them from each version's graph)
-    let installed = if only_core {
+    // (`--reuse-capsules`: node_modules as the kept workspace has it, hand edits included)
+    let installed = if only_core || reuse {
         crate::install::InstallReport::default()
     } else {
         crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
