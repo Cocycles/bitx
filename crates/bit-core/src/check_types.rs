@@ -56,6 +56,7 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
     let mut mocha_envs: std::collections::HashMap<std::path::PathBuf, bool> = Default::default();
     // each tsconfig.json on disk: the files it takes in (read once)
     let mut covers: std::collections::HashMap<std::path::PathBuf, Option<TsconfigFiles>> = Default::default();
+    let mut aliases: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf> = Default::default();
     let mut total = 0;
     for e in bitmap.entries.iter().filter(|e| ids.contains(&e.id())) {
         let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&format!("{}/", e.root_dir()))).cloned().collect();
@@ -84,7 +85,9 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
         });
         // a tsconfig.json on disk checks the files it takes in (its include/files, minus exclude); the rest are checked
         // as if it weren't there - tsserver puts a file its nearest tsconfig.json doesn't include in an inferred project
-        let on_disk = tsconfig_above(&ws.root, &ws.root.join(e.root_dir()));
+        // (a config that only extends another - Bit's directory tsconfigs extending their env's - is that one: the
+        // directories sharing it share one program, as their tsserver projects hold the same files with the same options)
+        let on_disk = tsconfig_above(&ws.root, &ws.root.join(e.root_dir())).map(|p| aliases.entry(p.clone()).or_insert_with(|| pure_extends(&p).unwrap_or(p)).clone());
         let covering = on_disk.as_ref().and_then(|p| covers.entry(p.clone()).or_insert_with(|| TsconfigFiles::read(p)).as_ref());
         total += files.len();
         for f in files {
@@ -358,7 +361,8 @@ impl TsconfigFiles {
         // (bounded: a config that extends itself)
         for _ in 0..16 {
             let v = crate::workspace::jsonc::parse(&std::fs::read_to_string(&at).ok()?).ok()?;
-            let dir = at.parent()?.to_path_buf();
+            // (normalized: an `extends` of `./../../x` leaves `..` segments a pattern's own `..` can't pop)
+            let dir = normalize(at.parent()?);
             let list = |k: &str| v[k].as_array().map(|a| (dir.clone(), a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()));
             files = files.or_else(|| list("files"));
             include = include.or_else(|| list("include"));
@@ -384,7 +388,7 @@ impl TsconfigFiles {
                 None => break,
             }
         }
-        let own_dir = config.parent()?.to_path_buf();
+        let own_dir = normalize(config.parent()?);
         // no `files` and no `include`: everything; `files` alone: those files only
         let include = match (&files, include) {
             (_, Some(i)) => i,
@@ -458,6 +462,24 @@ fn normalize(p: &std::path::Path) -> std::path::PathBuf {
         }
     }
     out
+}
+
+/// The config `config` extends when that's all it does (`extends` a relative path, at most an empty
+/// `compilerOptions`): its program is the base's - the base's options, and its `include` relative to the base.
+fn pure_extends(config: &std::path::Path) -> Option<std::path::PathBuf> {
+    let v = crate::workspace::jsonc::parse(&std::fs::read_to_string(config).ok()?).ok()?;
+    let o = v.as_object()?;
+    let only_extends = o.iter().all(|(k, x)| k == "extends" || (k == "compilerOptions" && x.as_object().is_some_and(|m| m.is_empty())));
+    let base = o.get("extends")?.as_str().filter(|b| b.starts_with('.') && only_extends)?;
+    let p = config.parent()?.join(base);
+    let p = if p.is_file() {
+        p
+    } else {
+        let mut with_json = p.into_os_string();
+        with_json.push(".json");
+        std::path::PathBuf::from(with_json)
+    };
+    p.is_file().then(|| normalize(&p))
 }
 
 /// The nearest tsconfig.json from `dir` up to the workspace root.
@@ -571,6 +593,17 @@ mod tests {
         let s = scratch(&[("base/tsconfig.base.json", r#"{ "include": ["../src"] }"#), ("tsconfig.json", r#"{ "extends": "./base/tsconfig.base" }"#), ("own/tsconfig.json", r#"{ "extends": "../base/tsconfig.base.json", "include": ["here"] }"#)]);
         assert_eq!(covered(&s.0, "tsconfig.json", &["src/a.ts", "other/b.ts"]), [true, false]);
         assert_eq!(covered(&s.0, "own/tsconfig.json", &["own/here/a.ts", "src/a.ts"]), [true, false]);
+    }
+
+    /// Bit's directory tsconfigs: `"extends": "./../../node_modules/.cache/<env's>.json"`, whose include names the
+    /// components relative to node_modules/.cache (`../../dir/comp/**/*`).
+    #[test]
+    fn an_extends_through_dot_dot_segments_resolves_the_include_from_the_base() {
+        let s = scratch(&[
+            ("node_modules/.cache/tsconfig.bit.env.json", r#"{ "include": ["../../dir/comp/**/*"], "exclude": ["../../dir/comp/dist", "../../dir/comp/**/*.cjs"] }"#),
+            ("dir/comp/tsconfig.json", r#"{ "extends": "./../../node_modules/.cache/tsconfig.bit.env.json" }"#),
+        ]);
+        assert_eq!(covered(&s.0, "dir/comp/tsconfig.json", &["dir/comp/index.ts", "dir/comp/dist/index.d.ts", "dir/comp/x.cjs", "dir/other/a.ts"]), [true, false, false, false]);
     }
 
     #[test]
