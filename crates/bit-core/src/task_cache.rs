@@ -425,15 +425,11 @@ fn links(dir: &Path) -> BTreeSet<String> {
 /// copy isn't a version's) count by their files. A real dir counts by its files too when nothing pins its version
 /// (`trust_real_dirs` false: the workspace has no lockfile).
 ///
-/// A package the build root fetched or made, in its `.bitx-packages` - fetched `<name>@<version>`, or a copy made to
-/// bind a package to the build's type libraries, `<name>@<version>+types<tag>` - counts by its name and version, and
-/// a made copy by what its own `node_modules` resolves too, in turn: which copies of the type libraries it's bound to
-/// (what its tag stands for, by what it is rather than by how the build named it).
+/// A node the build made in its store (a package fetched for it, a copy bound to the build's type libraries) is a
+/// store node like the install's: by its path, whose name is its pnpm id - its version and the versions its peers and
+/// rebound dependencies are bound to - or that name's hashed form by what it holds (build_pipeline's `made_node`),
+/// the same in every build that binds it the same.
 fn resolved_packages(nm: &Path, roots: &[String], trust_real_dirs: bool) -> Vec<(String, String)> {
-    resolved_packages_at(nm, roots, trust_real_dirs, 0)
-}
-
-fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, depth: usize) -> Vec<(String, String)> {
     let content = |dir: &Path| tree_digest(&tree(dir), None);
     let resolve = |at: &Path, target: &str| -> PathBuf {
         let joined = at.parent().unwrap_or(at).join(target);
@@ -460,14 +456,6 @@ fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, dept
         let parts: Vec<String> = abs.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
         let in_store = parts.iter().any(|p| p == "node_modules");
         let local_node = parts.iter().position(|p| p == ".pnpm").and_then(|i| parts.get(i + 1)).is_some_and(|n| n.starts_with("file+") || n.starts_with("link+") || n.contains("@file+") || n.contains("@link+"));
-        if !in_store {
-            // (by its path's parts: any form of the root - Windows' `\\?\`, `\` - and its case there)
-            let packages = |p: &String| if cfg!(windows) { p.eq_ignore_ascii_case(crate::build_pipeline::PACKAGES_DIR) } else { p == crate::build_pipeline::PACKAGES_DIR };
-            if let Some(i) = parts.iter().position(packages) {
-                out.push((name, build_root_package(&abs, &parts[i + 1..], roots, trust_real_dirs, depth)));
-                continue;
-            }
-        }
         if !in_store && roots.iter().any(|r| under_root(&abs.to_string_lossy(), r)) {
             continue;
         }
@@ -478,31 +466,6 @@ fn resolved_packages_at(nm: &Path, roots: &[String], trust_real_dirs: bool, dept
         }
     }
     out
-}
-
-/// [`resolved_packages`]' key of a package in the build root's `.bitx-packages` (`at`; `rel`: its path's parts in
-/// there): `packages:<name>@<version>` without a made copy's `+types<tag>` - its files' digest too when its name has
-/// no version (a made copy of one that isn't semver) - and what its own `node_modules` resolves, these keys in turn.
-fn build_root_package(at: &Path, rel: &[String], roots: &[String], trust_real_dirs: bool, depth: usize) -> String {
-    let joined = rel.join("/");
-    let id = match joined.rsplit_once("+types") {
-        Some((id, tag)) if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()) => id,
-        _ => joined.as_str(),
-    };
-    let versioned = id.rsplit('/').next().is_some_and(|last| last.find('@').is_some_and(|i| i > 0));
-    let mut key = format!("packages:{id}");
-    if !versioned {
-        key.push_str(&format!(" files:{}", tree_digest(&tree(at), None)));
-    }
-    // (a made copy's dependencies are store copies or other made copies, never itself: a cycle is linked as it is -
-    // the bound bounds a broken tree)
-    if depth < 16 {
-        let deps: Vec<String> = resolved_packages_at(&at.join("node_modules"), roots, trust_real_dirs, depth + 1).into_iter().map(|(n, t)| format!("{n} {t}")).collect();
-        if !deps.is_empty() {
-            key.push_str(&format!(" bound:[{}]", deps.join("; ")));
-        }
-    }
-    key
 }
 
 /// Whether the path `p` is the dir `root` or under it, whichever separator either has and with Windows' verbatim
@@ -1972,8 +1935,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// A copy the build root made to bind a package to the build's type libraries (`.bitx-packages/<name>@<version>+
-    /// types<n>`) is in the keys by what it's bound to, not by the order the build made it in (`n`).
+    /// A copy the build made in its store to bind a package to the build's type libraries (a peer variant,
+    /// `.pnpm/<name>@<version>_<peer>@<version>/node_modules/<name>`) is in the keys by its node, which names what it's
+    /// bound to; made again the same, it hits.
     #[cfg(unix)]
     #[test]
     fn a_made_copy_is_in_the_keys_by_the_type_library_its_bound_to() {
@@ -1984,29 +1948,30 @@ mod tests {
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(to, at).unwrap();
         };
-        // the root's @ci/ui is a made copy bound to `types`, `n`th made
-        let bind = |n: usize, types: &str| {
-            let _ = std::fs::remove_dir_all(caps.join(".bitx-packages"));
-            let made = caps.join(format!(".bitx-packages/@ci/ui@1.0.0+types{n}"));
+        // the root's @ci/ui is a copy made in the build store, bound to `types`
+        let bind = |types: &str| {
+            let node = format!("@ci+ui@1.0.0_@types+ci-react@{types}");
+            let _ = std::fs::remove_dir_all(caps.join("node_modules/.pnpm").join(&node));
+            let made = caps.join("node_modules/.pnpm").join(&node).join("node_modules/@ci/ui");
             std::fs::create_dir_all(&made).unwrap();
             std::fs::write(made.join("package.json"), r#"{"name":"@ci/ui","version":"1.0.0"}"#).unwrap();
-            link(&made.join("node_modules/@types/ci-react"), &caps.join(format!("node_modules/.pnpm/@types+ci-react@{types}/node_modules/@types/ci-react")));
-            link(&caps.join("node_modules/@ci/ui"), &made);
+            link(&made.parent().unwrap().parent().unwrap().join("@types/ci-react"), Path::new(&format!("../../../@types+ci-react@{types}/node_modules/@types/ci-react")));
+            link(&caps.join("node_modules/@ci/ui"), Path::new(&format!("../.pnpm/{node}/node_modules/@ci/ui")));
         };
-        bind(0, "18.0.0");
+        bind("18.0.0");
         let mut cache = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
         compile(&mut cache, &caps, "compiled");
         let hits = |answer: &Value| ["s/comp1", "s/comp2"].map(|id| answer["entries"][id]["hit"] == true);
 
-        bind(0, "19.0.0");
+        bind("19.0.0");
         let mut other = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
         let answer = other.handle(&compile_lookup());
         assert_eq!(hits(&answer), [false, false], "the made copy bound to another type library: {answer}");
 
-        bind(3, "18.0.0");
+        bind("18.0.0");
         let mut again = BuildCache::for_test(tmp.join("store"), compile_capsules(&tmp));
         let answer = again.handle(&compile_lookup());
-        assert_eq!(hits(&answer), [true, true], "the first binding, made in another order: {answer}");
+        assert_eq!(hits(&answer), [true, true], "the first binding, made again: {answer}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

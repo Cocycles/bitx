@@ -16,8 +16,9 @@ const R: &str = "remote-scope";
 
 /// `@types/ci-react` 17.0.0, 18.0.0 and 19.0.0 (each copy's `Element` branded by its own `unique symbol`: two copies don't
 /// type-check together; 18's `Only18` an API 19 doesn't have); `@ci/ui` 1.0.0 and 2.0.0, a UI library whose `ui()`
-/// returns `ci-react`'s `Element`, peering on it; and `@ci/tool`, whose code uses `@ci/ui` but whose declarations
-/// don't.
+/// returns `ci-react`'s `Element`, peering on it; `@ci/ui3`, the same finding `ci-react` up the dirs; `@ci/self`, the
+/// same importing itself by name, re-exported by `@ci/wrap`; and `@ci/tool`, whose code uses `@ci/ui` but whose
+/// declarations don't.
 fn registry(h: &Helper) {
     let reg = h.npm_registry(&["@types", "@ci"]);
     reg.publish_default_env_types(h);
@@ -47,6 +48,23 @@ fn registry(h: &Helper) {
             .manifest(json!({ "types": "index.d.ts" }))
             .file("index.d.ts", "import type { Element } from 'ci-react';\nexport declare function ui(): Element;\n")
             .file("index.js", "exports.ui = () => ({});\n"),
+    );
+    // (`@ci/self`'s code imports itself by name, as a package's compositions or dist can; its declarations find
+    // `ci-react` up the dirs, as `@ci/ui3`'s. `@ci/wrap` re-exports it: `@ci/self` is no root package)
+    reg.publish(
+        h,
+        &Package::new("@ci/self", "1.0.0")
+            .manifest(json!({ "types": "index.d.ts" }))
+            .file("index.d.ts", "import type { Element } from 'ci-react';\nexport declare function self(): Element;\n")
+            .file("index.js", "exports.self = () => require('@ci/self/impl').impl();\n")
+            .file("impl.js", "exports.impl = () => ({ from: 'impl' });\n"),
+    );
+    reg.publish(
+        h,
+        &Package::new("@ci/wrap", "1.0.0")
+            .manifest(json!({ "types": "index.d.ts", "dependencies": { "@ci/self": "1.0.0" } }))
+            .file("index.d.ts", "export { self } from '@ci/self';\n")
+            .file("index.js", "exports.self = require('@ci/self').self;\n"),
     );
     reg.publish(
         h,
@@ -210,7 +228,7 @@ fn a_dependency_only_a_packages_code_uses_doesnt_hold_the_build_roots_type_libra
     }
     let root = capsules_root(&h).join("node_modules");
     assert_eq!(package_version(&root.join("@types/ci-react")), "18.0.0");
-    assert!(!real(&root.join("@ci/tool")).to_string_lossy().contains(".bitx-packages"));
+    assert!(made_node(&real(&root.join("@ci/tool"))).is_none());
 }
 
 /// comp3 pins `@ci/ui` 2.0.0 - its own copy, bound by the install to the workspace root's `@types/ci-react` 19.0.0 -
@@ -263,7 +281,85 @@ fn a_package_finding_its_type_library_up_the_dirs_gets_the_components_copy() {
     let root = capsules_root(&h);
     assert_eq!(package_version(&root.join("node_modules/@types/ci-react")), "19.0.0");
     let own = root.join("comp1/node_modules/@ci/ui3");
-    assert_eq!(package_version(&real(&own.join("node_modules/@types/ci-react"))), "18.0.0");
+    assert_eq!(package_version(&bound_types(&own)), "18.0.0");
+}
+
+/// comp1 (18.0.0) and comp4 (17.0.0) each get a copy of `@ci/ui3` bound to their type library, while comp2 and comp3
+/// keep the root at 19.0.0 - two copies of one package the build made. Jest's haste map (its rootDir is the capsules
+/// root) takes every package.json outside a `node_modules` as a package by its name: with the copies in
+/// `.bitx-packages/<variant>/package.json` (0.1.0-beta.4), `@ci/ui3` had two, and comp1's spec importing it failed
+/// ("looked up in the Haste module map … several different files"). As peer variants in the build store
+/// (`node_modules/.pnpm/@ci+ui3@1.0.0_@types+ci-react@18.0.0/node_modules/@ci/ui3`, as pnpm names them), the haste
+/// map leaves them out, as an install's packages.
+#[test]
+fn jest_runs_beside_two_copies_of_a_package_the_build_root_made() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    for c in ["comp1", "comp4"] {
+        h.write(&format!("{c}/index.ts"), "import type { Element } from 'ci-react';\nimport { ui } from '@ci/ui3';\n\nexport const e: Element = ui();\n");
+    }
+    h.write("comp1/comp1.spec.ts", &format!("{JEST_GLOBALS}import {{ ui }} from '@ci/ui3';\n\ndescribe('comp1', () => {{\n  it('loads its copy of a package', () => {{\n    expect(typeof ui).toBe('function');\n  }});\n}});\n"));
+    for c in ["comp2", "comp3"] {
+        h.write(&format!("{c}/index.ts"), "import type { Element } from 'ci-react';\n\nexport type E = Element;\n");
+    }
+    for c in ["comp1", "comp2", "comp3", "comp4"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install @types/ci-react@19.0.0 @ci/ui3@1.0.0");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("deps set comp2 @types/ci-react@19.0.0");
+    h.bit("deps set comp3 @types/ci-react@19.0.0");
+    h.bit("deps set comp4 @types/ci-react@17.0.0");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("error TS") && !out.out.contains("Haste module map"), "{}", out.out);
+    assert!(jest_has(&out.out, "✓ loads its copy of a package"), "{}", out.out);
+    let root = capsules_root(&h);
+    let copies: Vec<PathBuf> = ["comp1", "comp4"].iter().map(|c| real(&root.join(format!("{c}/node_modules/@ci/ui3")))).collect();
+    assert_ne!(copies[0], copies[1], "a copy for each binding");
+    for (copy, types) in copies.iter().zip(["18.0.0", "17.0.0"]) {
+        assert_eq!(made_node(copy).as_deref(), Some(format!("@ci+ui3@1.0.0_@types+ci-react@{types}").as_str()), "a peer variant the build made: {}", copy.display());
+        assert!(copy.starts_with(real(&root.join("node_modules/.pnpm"))), "in the build store: {}", copy.display());
+        assert_eq!(package_version(&bound_types(copy)), types);
+    }
+    assert!(!root.join(".bitx-packages").exists());
+}
+
+/// comp1 declares `@types/ci-react` 18.0.0 while comp2 and comp3 keep the root at 19.0.0; comp1 uses `@ci/wrap`, whose
+/// `@ci/self` finds `ci-react` up the dirs: the build root makes comp1 copies of both, bound to 18.0.0. `@ci/self`'s
+/// code imports itself by name (as a component's composition imports its own package): a copy in
+/// `.bitx-packages/<variant>/` (0.1.0-beta.4) had no `node_modules/@ci/self` up its dirs ("Cannot find module
+/// '@ci/self/impl'" in comp1's spec; "Can't resolve" in a preview's bundle, which resolves the same way). As a peer
+/// variant in the build store (`.pnpm/<variant>/node_modules/@ci/self`), it finds itself, as in an install; `@ci/wrap`'s
+/// variant is named by its rebound dependency's, nested, as pnpm names a transitive peer.
+#[test]
+fn a_copy_the_build_root_made_imports_itself_by_name() {
+    let h = Helper::new_with_scope(R);
+    registry(&h);
+    h.write("comp1/index.ts", "import type { Element } from 'ci-react';\nimport { self } from '@ci/wrap';\n\nexport const e: Element = self();\n");
+    h.write("comp1/comp1.spec.ts", &format!("{JEST_GLOBALS}import {{ self }} from '@ci/wrap';\n\ndescribe('comp1', () => {{\n  it('loads a package importing itself', () => {{\n    expect(self()).toEqual({{ from: 'impl' }});\n  }});\n}});\n"));
+    for c in ["comp2", "comp3"] {
+        h.write(&format!("{c}/index.ts"), "import type { Element } from 'ci-react';\n\nexport type E = Element;\n");
+    }
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install @types/ci-react@19.0.0 @ci/wrap@1.0.0");
+    h.bit("deps set comp1 @types/ci-react@18.0.0");
+    h.bit("deps set comp2 @types/ci-react@19.0.0");
+    h.bit("deps set comp3 @types/ci-react@19.0.0");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build --dir build");
+    assert!(out.ok && !out.out.contains("error TS") && !out.out.contains("Cannot find module"), "{}", out.out);
+    assert!(jest_has(&out.out, "✓ loads a package importing itself"), "{}", out.out);
+    let root = capsules_root(&h);
+    let wrap = real(&root.join("comp1/node_modules/@ci/wrap"));
+    assert_eq!(made_node(&wrap).as_deref(), Some("@ci+wrap@1.0.0_@ci+self@1.0.0_@types+ci-react@18.0.0_"), "{}", wrap.display());
+    let own = wrap.parent().unwrap().parent().unwrap().join("@ci/self");
+    assert_eq!(made_node(&real(&own)).as_deref(), Some("@ci+self@1.0.0_@types+ci-react@18.0.0"), "{}", own.display());
+    assert_eq!(package_version(&bound_types(&own)), "18.0.0");
 }
 
 /// comp1 lints in its env's build (bit-core's task_cache keeps the results); comp3 and comp5 re-export `@ci/ui` on an
@@ -308,7 +404,7 @@ fn a_cached_lint_is_reused_for_the_build_roots_binding_it_ran_with_only() {
         assert!(out.ok && !out.out.contains("error TS") && out.out.contains("StandInLint"), "{with}:\n{}", out.out);
         let root = capsules_root(&h);
         let ui = real(&root.join("node_modules/@ci/ui"));
-        assert!(ui.components().any(|c| c.as_os_str() == ".bitx-packages"), "{with}: the root's @ci/ui is a copy the build made: {}", ui.display());
+        assert!(made_node(&ui).is_some(), "{with}: the root's @ci/ui is a copy the build made: {}", ui.display());
         let slug = format!("{}_node_modules-", root.file_name().unwrap().to_string_lossy());
         let packages = fs::read_dir(&dump).unwrap().flatten().find(|e| e.file_name().to_string_lossy().contains(&slug)).map(|e| fs::read_to_string(e.path()).unwrap()).expect("the build root's packages in the keys");
         (crate::build_task_cache::reused(&out.out, "StandInLint"), package_version(&bound_types(&root.join("node_modules/@ci/ui"))), packages)
@@ -326,6 +422,9 @@ fn a_cached_lint_is_reused_for_the_build_roots_binding_it_ran_with_only() {
     assert_eq!(key, key18, "another build binding it to 18.0.0");
 }
 
+/// Jest's globals for a spec's compile (the registry here has no `@types/jest`).
+const JEST_GLOBALS: &str = "declare const describe: any, it: any, expect: any;\n";
+
 /// The workspace's capsules root (not the preview bundle's dir beside it).
 fn capsules_root(h: &Helper) -> PathBuf {
     let capsules = ["home/Library/Caches", "home/AppData/Local"].iter().map(|b| h.root.join(b).join("bitx/capsules")).find(|d| d.is_dir()).expect("no capsules root");
@@ -338,12 +437,19 @@ fn package_version(dir: &Path) -> String {
     serde_json::from_str::<Value>(&fs::read_to_string(&pj).unwrap_or_else(|e| panic!("{}: {e}", pj.display()))).unwrap()["version"].as_str().unwrap().to_string()
 }
 
+/// The build store node of a scoped package at its real path `at` (`.pnpm/<node>/node_modules/@scope/name`), when the
+/// build made it (marked `.bitx-made`; the install's nodes aren't).
+fn made_node(at: &Path) -> Option<String> {
+    let node = at.parent()?.parent()?.parent()?;
+    (node.parent()?.file_name()? == ".pnpm" && node.join(".bitx-made").is_file()).then(|| node.file_name().unwrap().to_string_lossy().to_string())
+}
+
 fn real(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// The `@types/ci-react` a scoped package at `dir` is bound to: the one in its own `node_modules` (a copy the build
-/// root made), else the one beside it in its store dir.
+/// The `@types/ci-react` a scoped package at `dir` is bound to: the one in its own `node_modules` (a package the build
+/// root fetched), else the one beside it (in its store dir, or in the `node_modules` of a copy the build root made).
 fn bound_types(dir: &Path) -> PathBuf {
     let at = real(dir);
     let own = at.join("node_modules/@types/ci-react");
