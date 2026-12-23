@@ -13,13 +13,22 @@ const { createRequire } = require('module');
 const fs = require('fs');
 const path = require('path');
 
+// TypeScript's compiler API: `typescript` 7 is the native compiler, whose package exports its version only (no
+// `createProgram`, no `ScriptTarget` - "Cannot read properties of undefined (reading 'ES2022')"), so a root whose
+// `typescript` is 7 gives way to its JavaScript compiler installed beside it (`@typescript/typescript6`), then to the
+// next root's
+const TS_API = ['typescript', '@typescript/typescript6', 'typescript6'];
 function loadTypeScript(roots) {
   let last;
   for (const root of roots) {
-    try {
-      return createRequire(path.join(root, 'package.json'))('typescript');
-    } catch (e) {
-      last = e;
+    for (const name of TS_API) {
+      try {
+        const ts = createRequire(path.join(root, 'package.json'))(name);
+        if (ts && typeof ts.createProgram === 'function') return ts;
+        if (name === 'typescript') last = new Error(`${root}'s typescript ${(ts && ts.version) || ''} has no compiler API (TypeScript 7 is native)`);
+      } catch (e) {
+        if (name === 'typescript') last = e;
+      }
     }
   }
   for (const root of roots) {
@@ -142,13 +151,17 @@ function run(ts, req) {
   const sourceCache = new Map();
   const unreached = new Set();
   const out = { version: ts.version, checked: [], diags: [], ms: {} };
-  for (const [k, g] of groups) judgeGroup(g, k);
+  for (const g of groups.values()) judgeGroup(g);
   out.unreached = [...unreached].sort();
   out.ms.total = Date.now() - t0;
   return out;
 
-  function makeHost(options, before, edges, gkey) {
+  function makeHost(options, before, edges) {
     const host = ts.createCompilerHost(options, true);
+    // a file parses (and binds) the same in every program with these options: one copy across the consumer's
+    // tsconfig groups, not one per group - a repository with dozens of tsconfigs (nest) held @types/node dozens of
+    // times over and ran out of memory
+    const parseKey = [options.target, options.module, options.jsx, !!options.allowJs, !!options.checkJs, !!(options.strict || options.alwaysStrict), options.moduleDetection, !!options.verbatimModuleSyntax, !!options.experimentalDecorators].join('|');
     const fileExists = (p) => {
       if (before) {
         const o = overlaid(p);
@@ -173,7 +186,8 @@ function run(ts, req) {
         return undefined;
       }
       const format = typeof languageVersion === 'object' ? languageVersion.impliedNodeFormat : undefined;
-      const key = `${gkey}\u0000${fileName}\u0000${format}`;
+      // (an old source has a slot of its own: the next group's new program doesn't parse the new one again)
+      const key = `${parseKey}\u0000${before && overlaid(fileName) !== undefined ? 'old' : ''}\u0000${fileName}\u0000${format}`;
       const hit = sourceCache.get(key);
       if (hit && hit.text === text) return hit.sf;
       const sf = ts.createSourceFile(fileName, text, languageVersion, true);
@@ -250,12 +264,12 @@ function run(ts, req) {
     return host;
   }
 
-  function judgeGroup(g, gkey) {
+  function judgeGroup(g) {
     const edges = new Map();
     let t = Date.now();
     // the files whose imports reach a changed component, through any number of others: their imports read without
     // parsing (and not into installed packages), so only those files go into the programs
-    const host = makeHost(g.options, false, edges, gkey);
+    const host = makeHost(g.options, false, edges);
     const seen = new Set();
     const queue = [...g.files];
     const ESM = ts.ModuleKind.ESNext;
@@ -306,7 +320,7 @@ function run(ts, req) {
     if (!now.size) return;
     // the files with errors now, against the old sources: an error both have isn't the change's
     t = Date.now();
-    const before = ts.createProgram(candidates, g.options, makeHost(g.options, true, new Map(), gkey));
+    const before = ts.createProgram(candidates, g.options, makeHost(g.options, true, new Map()));
     const checker = after.getTypeChecker();
     for (const [f, ds] of now) {
       const sf = before.getSourceFile(f);

@@ -108,3 +108,50 @@ fn the_changed_library_resolves_to_its_source_not_a_nested_older_copy() {
     let c = consumer(&v);
     assert_eq!(findings(c), [("src/empty.ts".to_string(), 4, "breaks".to_string())], "{c}");
 }
+
+/// `next(value?: T)` → `next(value: T)` with the app's `s.next()` in a file of its own: the setup of the cases below
+fn required_next(h: &Helper) {
+    h.write("src/index.ts", &h.read("src/index.ts").replace("next(value?: T)", "next(value: T)"));
+    write(&h.root.join("app/src/empty.ts"), "import { Stream } from '@acme/stream';\n\nexport function reset(s: Stream<number>) {\n  s.next();\n}\n");
+}
+
+/// A consumer's TypeScript that fails as the worker runs it (an incompatible build, a crash): the failure is said
+/// first, and what syntax saw - `s.next()` passing no argument, whatever `s` is - is a review it can't tell, never a
+/// "breaks"
+#[test]
+fn a_failed_type_check_says_so_and_breaks_nothing() {
+    let Some(h) = library(module_path!()) else { return };
+    required_next(&h);
+    let fake = h.root.join("app/node_modules/typescript");
+    write(&fake.join("package.json"), &json!({ "name": "typescript", "version": "5.0.0-broken", "main": "index.js" }).to_string());
+    write(&fake.join("index.js"), "module.exports = { version: '5.0.0-broken', createProgram() { throw new Error('boom'); } };\n");
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    let c = consumer(&v);
+    assert_eq!(c["typescript"]["ran"], false, "{c}");
+    let f = findings(c);
+    assert!(!f.iter().any(|(_, _, v)| v == "breaks"), "{c}");
+    assert!(f.contains(&("src/empty.ts".to_string(), 4, "review".to_string())), "{c}");
+    let note = c["uses"].as_array().unwrap().iter().find(|u| u["file"] == "src/empty.ts").unwrap()["note"].as_str().unwrap().to_string();
+    assert!(note.starts_with("can't tell without a type check"), "{note}");
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
+    let repo = &out[out.find("REPO").unwrap()..];
+    let lines: Vec<&str> = repo.lines().collect();
+    assert!(lines[1].contains("TypeScript didn't run") && lines[1].contains("can't tell"), "{out}");
+    assert!(lines[2].trim_start().starts_with("review") && !repo.contains('✖'), "{out}");
+}
+
+/// A consumer on TypeScript 7 (the native compiler: its package has no compiler API - "Cannot read properties of
+/// undefined (reading 'ES2022')"): the workspace's TypeScript judges it, and the break is found
+#[test]
+fn a_consumer_on_native_typescript_is_judged_with_the_workspaces() {
+    let Some(h) = library(module_path!()) else { return };
+    required_next(&h);
+    let native = h.root.join("app/node_modules/typescript");
+    write(&native.join("package.json"), &json!({ "name": "typescript", "version": "7.0.0", "main": "lib/version.cjs" }).to_string());
+    write(&native.join("lib/version.cjs"), "module.exports = { version: '7.0.0' };\n");
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    let c = consumer(&v);
+    assert_eq!(c["typescript"]["ran"], true, "{c}");
+    assert!(c["typescript"]["version"].as_str().unwrap().starts_with("5."), "{c}");
+    assert_eq!(findings(c), [("src/empty.ts".to_string(), 4, "breaks".to_string())], "{c}");
+}

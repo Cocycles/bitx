@@ -1580,6 +1580,10 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         };
         let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
         section(&c.kind, String::new(), c.target.clone());
+        // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
+        if let Some(t) = c.typescript.as_ref().filter(|t| !t.ran) {
+            println!("   {} {}", st.yellow("⚠"), st.yellow(&format!("TypeScript didn't run: {} · syntax only: can't tell what breaks", typescript_why(t.skipped.as_deref().unwrap_or_default()))));
+        }
         println!("   {verdict}{safe}");
         if let Some(e) = &c.error {
             println!("   {} {e}", st.yellow("⚠"));
@@ -1592,7 +1596,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                     println!("   {} {}", st.yellow("⚠"), st.dim(&format!("TypeScript couldn't reach the changed code of {} from here (its imports find another copy): those uses are syntax only", t.unreached.join(", "))));
                 }
             }
-            Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
+            Some(_) => {}
             None => {}
         }
         // one line per file and change, with every line it's on (`pay.ts:1,3`; a long list cut short)

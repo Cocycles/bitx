@@ -11,15 +11,18 @@ const { createRequire } = require('module');
 const fs = require('fs');
 const path = require('path');
 
+// (`typescript` 7 is the native compiler: its package exports no compiler API - its JavaScript one beside it is used)
 function loadTypeScript(root) {
   const fromRoot = createRequire(path.join(root, 'package.json'));
-  try {
-    return fromRoot('typescript');
-  } catch {
-    const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
-    const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
-    return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
+  for (const name of ['typescript', '@typescript/typescript6', 'typescript6']) {
+    try {
+      const ts = fromRoot(name);
+      if (ts && typeof ts.createProgram === 'function') return ts;
+    } catch {}
   }
+  const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
+  const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
+  return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
 }
 
 let input = '';

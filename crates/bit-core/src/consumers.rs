@@ -482,6 +482,16 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     let mut unreadable_dirs = Vec::new();
     collect(dir, &mut files, whole, &mut unreadable_dirs);
     files.sort();
+    // (a repository's JavaScript beside its TypeScript source - `router.js` next to `router.ts` - is its build output:
+    // the source is what's judged, not a second copy of each use)
+    if !whole {
+        let typed: std::collections::HashSet<PathBuf> = files.iter().filter(|f| is_typed_file(&f.to_string_lossy()) && !f.to_string_lossy().contains(".d.")).map(|f| f.with_extension("")).collect();
+        files.retain(|f| {
+            let s = f.to_string_lossy();
+            let stem = if s.ends_with(".d.ts") { PathBuf::from(s.trim_end_matches(".d.ts")) } else { f.with_extension("") };
+            !((!is_typed_file(&s) || s.ends_with(".d.ts")) && typed.contains(&stem))
+        });
+    }
     // (a directory that couldn't be read: "safe" would rest on part of the tree - listed as unreadable)
     report.unreadable.extend(unreadable_dirs.iter().map(|d| format!("{}/", rel(dir, d))));
     // each file importing a changed package, with syntax's uses (and whether each is a changed value's: TypeScript
@@ -509,6 +519,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     }
     // TypeScript: what of the code whose imports reach a change no longer compiles, use by use - the files it checked
     // take its verdicts (a change's value still read where syntax saw it, a re-export still passing a change on)
+    let mut typed: Vec<Use> = Vec::new();
     if let Some(j) = targets.judge.as_ref().filter(|j| !whole && !j.overlays.is_empty()) {
         let started = std::time::Instant::now();
         match run_judge(j, dir, &files) {
@@ -523,20 +534,30 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
                     }
                 }
                 for d in &out.diags {
-                    let file = d.file.clone();
                     let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
-                    let u = Use { file: file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: "breaks".into(), note: format!("{what}{} (TS{})", d.msg, d.code) };
-                    let list = per_file.entry(file).or_default();
-                    if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
-                        list.push((u, false));
-                    }
+                    typed.push(Use { file: d.file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: "breaks".into(), note: format!("{what}{} (TS{})", d.msg, d.code) });
                 }
                 report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
             }
             Err(e) => {
-                crate::progress::log(&format!("impact --repo {label}: TypeScript didn't judge it: {e}"));
+                crate::progress::log(&format!("impact {label}: TypeScript didn't judge it: {e}"));
                 report.typescript = Some(ConsumerTypes { skipped: Some(e), ms: started.elapsed().as_millis() as u64, ..Default::default() });
             }
+        }
+    }
+    // what no type check confirmed can't be a "breaks": syntax can't tell a call's receiver (`.next()` on an iterator,
+    // on a `Subject<void>`) nor a type argument - a review, saying why
+    for uses in per_file.values_mut() {
+        for (u, _) in uses.iter_mut().filter(|(u, _)| u.verdict == "breaks") {
+            u.verdict = "review".into();
+            u.note = format!("can't tell without a type check: {}", u.note);
+        }
+    }
+    // TypeScript's errors: breaks, confirmed
+    for u in typed {
+        let list = per_file.entry(u.file.clone()).or_default();
+        if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
+            list.push((u, false));
         }
     }
     report.files_using = per_file.len();
@@ -620,7 +641,9 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     let _ = writer.join();
     let _ = std::fs::remove_file(&script);
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("TypeScript failed").to_string());
+        let err = String::from_utf8_lossy(&out.stderr);
+        crate::progress::log(&format!("impact --repo: the TypeScript worker exited with {}: {err}", out.status));
+        return Err(worker_failure(&err, out.status.code()));
     }
     let mut r: JudgeOut = serde_json::from_slice(&out.stdout).map_err(|e| format!("TypeScript's answer couldn't be read: {e}"))?;
     if let Some(e) = &r.error {
@@ -634,6 +657,27 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     }
     crate::progress::log(&format!("impact --repo: TypeScript {} checked {} of {} files ({} errors from the changes): {}", r.version, r.checked.len(), ts_files.len(), r.diags.len(), r.ms));
     Ok(r)
+}
+
+/// Why the TypeScript worker died, in a reader's terms: Node's own fatal line (`FATAL ERROR: … heap out of memory`,
+/// `RangeError: Maximum call stack size exceeded`), not the last line of a native stack trace (`start [/usr/lib/dyld]`)
+fn worker_failure(stderr: &str, code: Option<i32>) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let fatal = lines.iter().find(|l| l.contains("FATAL ERROR") || l.contains("out of memory") || l.contains("Maximum call stack"));
+    let error = lines.iter().find(|l| l.starts_with("Error") || l.starts_with("TypeError") || l.starts_with("RangeError") || l.contains("Error: "));
+    match fatal.or(error) {
+        Some(l) if l.contains("heap") || l.contains("out of memory") => format!("the TypeScript worker ran out of memory ({l})"),
+        Some(l) => format!("the TypeScript worker crashed: {l}"),
+        None => match code {
+            Some(c) => format!("the TypeScript worker exited with code {c}"),
+            None => "the TypeScript worker was killed by a signal".to_string(),
+        },
+    }
+}
+
+/// TypeScript source or declarations - typed code, as opposed to plain JavaScript
+fn is_typed_file(f: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| f.ends_with(x))
 }
 
 fn rel(root: &Path, f: &Path) -> String {
@@ -1890,6 +1934,16 @@ mod tests {
         let u = judged(vec![c], src, "a.ts");
         let lines: Vec<usize> = u.iter().filter(|x| x.2 == "breaks").map(|x| x.0).collect();
         assert_eq!(lines, [2, 3, 4, 5], "{u:?}");
+    }
+
+    /// a worker that died says why in Node's words - not the last frame of a native stack trace
+    #[test]
+    fn a_crashed_worker_says_why() {
+        let oom = "<--- Last few GCs --->\nFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\n----- Native stack trace -----\n 1: 0x1001 node::Abort()\n135: 0x18d9f3e00 start [/usr/lib/dyld]\n";
+        assert!(worker_failure(oom, None).starts_with("the TypeScript worker ran out of memory (FATAL ERROR"), "{}", worker_failure(oom, None));
+        let thrown = "/tmp/w.js:120\n    target: ts.ScriptTarget.ES2022,\nTypeError: Cannot read properties of undefined (reading 'ES2022')\n    at run (/tmp/w.js:120:29)\n";
+        assert_eq!(worker_failure(thrown, Some(1)), "the TypeScript worker crashed: TypeError: Cannot read properties of undefined (reading 'ES2022')");
+        assert_eq!(worker_failure("", Some(3)), "the TypeScript worker exited with code 3");
     }
 
     #[test]

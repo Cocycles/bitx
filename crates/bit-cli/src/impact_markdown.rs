@@ -446,14 +446,17 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
     if let Some(e) = &c.error {
         return format!("⚠️ **{name}** couldn't be read: {}\n\n", text(e));
     }
+    // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
+    let failed = c.typescript.as_ref().filter(|t| !t.ran).map(|t| format!("> ⚠️ TypeScript didn't run ({}): syntax only, can't tell what breaks\n\n", text(&crate::component_cmds::typescript_why(t.skipped.as_deref().unwrap_or("unknown"))))).unwrap_or_default();
     if c.uses.is_empty() {
-        return if c.imports_nothing() {
+        let line = if c.imports_nothing() {
             format!("✅ **{name}** doesn't import what changed\n\n")
         } else {
             // (TypeScript's files when syntax saw no import: a package reached under another name)
             let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
             format!("✅ **{name}** is safe: {} {}, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") }, c.the_packages())
         };
+        return format!("{failed}{line}");
     }
     // the repository once, with its worst verdict and every use; then one line per reason, what breaks first
     let mut groups: Vec<(&str, &str, &str, Vec<&Use>)> = Vec::new();
@@ -467,7 +470,7 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
     let breaks = c.uses.iter().any(|u| u.verdict == "breaks");
     let mixed = breaks && c.uses.iter().any(|u| u.verdict != "breaks");
     let (mark, verb) = if breaks { ("🔴", "Breaks") } else { ("⚠️", "May break") };
-    let mut md = format!("{mark} **{verb} {name}** · {}\n\n", plural(c.uses.len(), "use"));
+    let mut md = format!("{failed}{mark} **{verb} {name}** · {}\n\n", plural(c.uses.len(), "use"));
     const LOCATIONS: usize = 5;
     let items: Vec<String> = groups
         .into_iter()
