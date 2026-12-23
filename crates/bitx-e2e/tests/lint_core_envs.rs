@@ -86,3 +86,31 @@ fn formats_an_mdx_env_component_with_the_react_envs_formatter() {
     h.bit("format");
     assert_eq!(h.read("comp1/index.js"), "module.exports = () => 1;\n");
 }
+
+/// components of several envs linted in env hosts side by side (`BITX_LINT_JOBS`): the same report as one host linting
+/// them in turn: every component's result, in the components' order, with the same totals
+#[test]
+fn lints_several_envs_side_by_side_with_the_same_report_as_one_host() {
+    let h = Helper::new();
+    h.populate(4);
+    for (i, env) in [(1, "teambit.mdx/mdx"), (2, "teambit.html/html"), (3, "teambit.harmony/aspect"), (4, "teambit.react/react")] {
+        h.write(&format!("comp{i}/index.js"), &format!("module.exports = () => undefinedVariable{i};\n"));
+        h.bit(&format!("envs set comp{i} {env}"));
+    }
+    // (a cache of its own for each run: each lints every component)
+    let caches = std::env::temp_dir().join(format!("bitx-lint-side-by-side-{}", std::process::id()));
+    let lint = |jobs: &str| -> Value {
+        let cache = caches.join(jobs);
+        let r = h.run_with("lint --json", &[("BITX_LINT_JOBS", jobs), ("BITX_TASK_CACHE_DIR", cache.to_str().unwrap())]);
+        assert!(!r.ok, "lint errors fail the command:\n{}", r.out);
+        let out: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap_or_else(|| panic!("no JSON:\n{}", r.out))..]).unwrap();
+        out["lintResults"].clone()
+    };
+    let (one, side_by_side) = (lint("1"), lint("4"));
+    let names: Vec<&str> = side_by_side["results"].as_array().unwrap().iter().map(|r| r["componentId"]["_legacy"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["comp1", "comp2", "comp3", "comp4"], "{side_by_side}");
+    assert!(side_by_side["totalErrorCount"].as_u64().unwrap() >= 4, "{side_by_side}");
+    assert!(side_by_side["errors"].as_array().unwrap().is_empty(), "{side_by_side}");
+    let _ = std::fs::remove_dir_all(&caches);
+    assert_eq!(one, side_by_side);
+}
