@@ -184,11 +184,22 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
     cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string());
-    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // (its own process group, stopped with bitx however bitx ends - what the env's code started too)
     crate::children::own_tree(&mut cmd);
-    let child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
+    let mut child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
     crate::children::register_tree(&child);
+    // what the env's code prints goes on to the terminal as it did, and its warnings and errors into bitx.log
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            crate::diag::host::HostLog::tee("env host", err, |bytes| {
+                use std::io::Write;
+                let mut e = std::io::stderr().lock();
+                let _ = e.write_all(bytes);
+                let _ = e.flush();
+            })
+        });
+    }
     let tracked = crate::diag::proc::track(&cmd, child.id());
     crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
     Ok(start(child, script, tracked))
