@@ -593,8 +593,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // a peer-pinning slot links its pinned version, the root keeps the workspace's versions, env peers within their
         // envs' ranges; fp39: the links an install makes, recorded for this fast path to confirm - and the components' own
         // links, laid out again; fp40: bit.lock entries judged with their packages fetched, so one recorded incomplete on a
-        // fresh machine is resolved again)
-        let mut h = String::from("fp40\n");
+        // fresh machine is resolved again; fp41: a component's env peers walked in name order and a variant's peer
+        // groups in pnpm's sorted order - an install planned with fp40 may have laid out one package twice, as two
+        // variants naming the same peers in another order, so it's planned again)
+        let mut h = String::from("fp41\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -2230,8 +2232,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // 12.20.4, the workspace's 22.10.5): the newest version the range allows stays, for its node_modules
     // (and each peer its env's root gives it, EnvRoots::peer_set: the env's react-dom 18 beside the workspace's 19)
     let env_sets = status_report.components.iter().flat_map(|st| env_rooted.peer_set(st).into_iter().filter_map(move |(n, v)| Some((st.id.clone(), n, v.clone(), range::Range::parse(&v)?))));
-    for (_, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
+    let mut exc_seen: HashSet<(String, String)> = HashSet::new();
+    for (_, name, raw, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
         if aspect_rule.is_aspect(&name) {
+            continue;
+        }
+        if !exc_seen.insert((name.clone(), raw)) {
             continue;
         }
         if peer_plan.chosen.get(&name).and_then(|v| crate::semver::Semver::parse(v)).is_none_or(|v| r.satisfies(&v)) {
@@ -2573,14 +2579,23 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let env_sets = status_report.components.iter().filter(|st| ids.contains(&st.id)).flat_map(|st| {
             env_rooted.peer_set(st).into_iter().filter(|(n, _)| !ws_packages.contains_key(n)).filter_map(move |(n, v)| Some((st.id.clone(), n, v.clone(), range::Range::parse(&v)?)))
         });
-        for (cid, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
+        let mut versions_of: HashMap<String, Vec<(crate::semver::Semver, String)>> = HashMap::new();
+        for id in edges.keys() {
+            if let Some((n, v)) = parse_node_id(peers::split_node_id(id).0) {
+                if let Some(s) = crate::semver::Semver::parse(&v) {
+                    versions_of.entry(n).or_default().push((s, v));
+                }
+            }
+        }
+        let mut starts_seen: HashSet<(String, String)> = HashSet::new();
+        for (cid, name, raw, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps, env_rooted).into_iter().chain(env_sets) {
             if aspect_rule.is_aspect(&name) && aspect_rule.app_pins(&cid, &name).is_none() {
                 continue;
             }
-            let newest = edges
-                .keys()
-                .filter_map(|id| parse_node_id(peers::split_node_id(id).0).filter(|(n, _)| *n == name).and_then(|(_, v)| crate::semver::Semver::parse(&v).filter(|s| r.satisfies(s)).map(|s| (s, v))))
-                .max_by(|a, b| a.0.cmp(&b.0));
+            if !starts_seen.insert((name.clone(), raw)) {
+                continue;
+            }
+            let newest = versions_of.get(&name).into_iter().flatten().filter(|(s, _)| r.satisfies(s)).map(|(s, v)| (s.clone(), v.clone())).max_by(|a, b| a.0.cmp(&b.0));
             if let Some((_, v)) = newest {
                 bases.insert(format!("{name}@{v}"));
             }
@@ -7045,14 +7060,18 @@ fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> 
         .collect()
 }
 
-/// `id` with `peers` (name → version) appended to its peer groups, each name once: a group it already has for one of
+/// `id` with `peers` (name → version) added to its peer groups, each name once: a group it already has for one of
 /// those names gives way (`jest@29.7.0(@types/node@12.20.4)` with @mdx-js/react and @types/node →
-/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names).
+/// `jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)`, never @types/node twice, which pnpm never names). The
+/// groups are sorted, as pnpm sorts a suffix's peers (and optional_peers names its variants): the same peers name the
+/// same variant whatever the id it started from - `x(@types/node@22)` given @babel/core and `x(@babel/core@7)` given
+/// @types/node are both `x(@babel/core@7)(@types/node@22)`, one node, not two.
 fn with_peer_groups(id: &str, peers: &BTreeMap<String, String>) -> String {
     let (base, groups) = peers::split_node_id(id);
     let kept = groups.into_iter().filter(|g| parse_node_id(peers::split_node_id(g).0).is_none_or(|(n, _)| !peers.contains_key(&n))).map(String::from);
+    let sorted: BTreeSet<String> = kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))).collect();
     let mut out = base.to_string();
-    for g in kept.chain(peers.iter().map(|(q, v)| format!("{q}@{v}"))) {
+    for g in sorted {
         out.push_str(&format!("({g})"));
     }
     out
@@ -7091,12 +7110,15 @@ fn from_env_root(p: &crate::fs_version::OrderedPackageDep, env_roots: bool) -> b
 struct EnvRoots {
     on: bool,
     /// the component's env (status' `env@version`) → its env.jsonc peers' `version`s that are ranges (not `+`/`-`);
-    /// None: not installed yet (nor in bit.lock's store entries) - unread
-    versions: HashMap<String, Option<HashMap<String, String>>>,
+    /// None: not installed yet (nor in bit.lock's store entries) - unread. Ordered maps: a component's peer set
+    /// ([`EnvRoots::peer_set`]) is walked in its order, and the variants that walk names depend on that order (a
+    /// HashMap's changes from run to run: the same install planned `x(@types/node@22)(@babel/core@7)` once and
+    /// `x(@babel/core@7)(@types/node@22)` the next, two nodes for one package)
+    versions: BTreeMap<String, Option<BTreeMap<String, String>>>,
 }
 
 /// An env.jsonc policy's peers at their `version`, where it's a range (not `+`/`-`): name → version.
-fn env_peer_versions(policy: &Value) -> HashMap<String, String> {
+fn env_peer_versions(policy: &Value) -> BTreeMap<String, String> {
     policy["peers"]
         .as_array()
         .into_iter()
@@ -7109,7 +7131,7 @@ fn env_peer_versions(policy: &Value) -> HashMap<String, String> {
 impl EnvRoots {
     fn read(ws: &Workspace, report: &crate::status::StatusReport) -> Result<EnvRoots> {
         let on = !pnpm_lock::enabled(ws.config()?.as_ref()) && ws.config()?.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["rootComponents"] == true);
-        let mut versions: HashMap<String, Option<HashMap<String, String>>> = HashMap::new();
+        let mut versions: BTreeMap<String, Option<BTreeMap<String, String>>> = BTreeMap::new();
         if on {
             let nm = ws.root.join("node_modules");
             let integrity = lock_integrity(ws);
@@ -7121,7 +7143,7 @@ impl EnvRoots {
                 }
                 // (an env that's there without an env.jsonc - one configured in code - gives no peers this way: read,
                 // with none; only one not installed yet is unread)
-                let peers = env_peer_policy(ws, &nm, id, ver, &integrity).map(|p| env_peer_versions(&p)).or_else(|| env_package_present(ws, &nm, id, ver, &integrity).then(HashMap::new));
+                let peers = env_peer_policy(ws, &nm, id, ver, &integrity).map(|p| env_peer_versions(&p)).or_else(|| env_package_present(ws, &nm, id, ver, &integrity).then(BTreeMap::new));
                 versions.insert(env.to_string(), peers);
             }
         }
@@ -7341,10 +7363,22 @@ fn wanted_packages(
     // a component's own range no root version and nothing installed satisfies (the root holds another major a
     // stored graph voted for): resolved for it, linked in its node_modules
     let mut extras: BTreeSet<(String, String)> = BTreeSet::new();
+    // (the known versions by name, read once: a large workspace has thousands of known ids and of components' ranges -
+    // and many components declaring the same range, judged once)
+    let mut known_versions: HashMap<String, Vec<String>> = HashMap::new();
+    for id in known {
+        if let Some((n, v)) = parse_node_id(id) {
+            known_versions.entry(n).or_default().push(v);
+        }
+    }
+    let mut judged: HashSet<(String, String)> = HashSet::new();
     for (_, name, raw, r) in own_ranges(report, comps, ws_packages, root_deps, env_rooted) {
-        let fits = |id: &str| parse_node_id(id).is_some_and(|(n, v)| n == name && crate::semver::Semver::parse(&v).is_some_and(|v| r.satisfies(&v)));
         let Some(votes) = root_votes.get(&name) else { continue };
-        if votes.keys().any(|id| fits(id)) || known.iter().any(|id| fits(id)) {
+        if !judged.insert((name.clone(), raw.clone())) {
+            continue;
+        }
+        let fits = |v: &str| crate::semver::Semver::parse(v).is_some_and(|v| r.satisfies(&v));
+        if votes.keys().any(|id| parse_node_id(id).is_some_and(|(n, v)| n == name && fits(&v))) || known_versions.get(&name).is_some_and(|vs| vs.iter().any(|v| fits(v))) {
             continue;
         }
         extras.insert((name.clone(), raw));
@@ -7407,7 +7441,7 @@ fn wanted_packages(
             // against merge-button@0.0.31 when its Version records 0.0.33)
             if root_votes.contains_key(&c.package_name) || wanted.get(&c.package_name).is_some_and(|v| *v != version) {
                 let installed = |id: &&String| parse_node_id(peers::split_node_id(id).0).is_some_and(|(n, v)| n == c.package_name && v == version);
-                if !known.iter().any(installed) && !root_votes.get(&c.package_name).is_some_and(|votes| votes.keys().any(|id| installed(&id))) {
+                if !known_versions.get(&c.package_name).is_some_and(|vs| vs.contains(&version)) && !root_votes.get(&c.package_name).is_some_and(|votes| votes.keys().any(|id| installed(&id))) {
                     extras.insert((c.package_name.clone(), version));
                 }
                 continue;
@@ -8515,9 +8549,14 @@ mod tests {
     fn with_peer_groups_names_each_peer_once() {
         let own: BTreeMap<String, String> = [("@mdx-js/react", "1.6.22"), ("@types/node", "12.20.4")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
         assert_eq!(super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
-        // (another version of one of them gives way too; other groups keep their place)
-        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(zod@3.0.0)(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (another version of one of them gives way too; other groups stay, every group in pnpm's sorted order)
+        assert_eq!(super::with_peer_groups("jest@29.7.0(zod@3.0.0)(@types/node@22.10.5)", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)(zod@3.0.0)");
         assert_eq!(super::with_peer_groups("jest@29.7.0", &own), "jest@29.7.0(@mdx-js/react@1.6.22)(@types/node@12.20.4)");
+        // (the same peers name the same variant, whichever of them the id started with)
+        let babel: BTreeMap<String, String> = [("@babel/core".to_string(), "7.29.0".to_string())].into();
+        let types: BTreeMap<String, String> = [("@types/node".to_string(), "22.13.14".to_string())].into();
+        assert_eq!(super::with_peer_groups("cov@4.1.12(@types/node@22.13.14)", &babel), super::with_peer_groups("cov@4.1.12(@babel/core@7.29.0)", &types));
+        assert_eq!(super::with_peer_groups("cov@4.1.12(@types/node@22.13.14)", &babel), "cov@4.1.12(@babel/core@7.29.0)(@types/node@22.13.14)");
         assert_eq!(node_dir(&super::with_peer_groups("jest@29.7.0(@types/node@12.20.4)", &own)), "jest@29.7.0_@mdx-js+react@1.6.22_@types+node@12.20.4");
     }
 
