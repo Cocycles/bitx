@@ -1531,7 +1531,12 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let since = r.base.clone().unwrap_or_else(|| "the last version".into());
         let unchanged_note = if unchanged > 0 && r.base.is_some() { format!(" · {} with no public API change", plural(unchanged, "component")) } else { String::new() };
         section("api changes", n.to_string(), format!("since {since}{unchanged_note}"));
-        for (id, changes) in &r.api_changes {
+        // (without --details: the components whose only changes are inferred types with `any` - an app's `default`
+        // export reading `() => any` before - one line for all of them, after the others)
+        let any_only = |changes: &Vec<bit_core::api::ApiChange>| !details && changes.iter().all(|c| review_cause(c).is_some_and(|k| k.starts_with("inferred types")));
+        let any_only_ids: Vec<&String> = r.api_changes.iter().filter(|(_, l)| any_only(l)).map(|(id, _)| id).collect();
+        let any_only_ids = if any_only_ids.len() > 1 { any_only_ids } else { Vec::new() };
+        for (id, changes) in r.api_changes.iter().filter(|(id, _)| !any_only_ids.contains(id)) {
             // the component's verdict: its worst change and the version bump it calls for
             let verdict = match bit_core::api::bump(changes) {
                 "major" => st.red("breaking · major"),
@@ -1553,8 +1558,33 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                     _ => format!("{}{}", st.dim("compatible"), st.dim(&reason)),
                 }
             };
-            for c in sorted.iter().take(if details { usize::MAX } else { 12 }) {
+            // (without --details: the reviews TypeScript couldn't judge for one cause - through one declaration, or an
+            // inferred type with `any` where the versions differ - one line per cause, naming the exports)
+            let mut shown: Vec<Result<&bit_core::api::ApiChange, (String, Vec<&bit_core::api::ApiChange>)>> = Vec::new();
+            for c in &sorted {
+                match review_cause(c).filter(|_| !details) {
+                    Some(cause) => match shown.iter_mut().find_map(|s| s.as_mut().err().filter(|(k, _)| *k == cause)) {
+                        Some((_, list)) => list.push(c),
+                        None => shown.push(Err((cause, vec![c]))),
+                    },
+                    None => shown.push(Ok(c)),
+                }
+            }
+            let shown: Vec<_> = shown.into_iter().map(|s| match s {
+                Err((_, list)) if list.len() == 1 => Ok(list[0]),
+                s => s,
+            }).collect();
+            for s in shown.iter().take(if details { usize::MAX } else { 12 }) {
                 let line = |s: &Option<String>| fit(&s.as_deref().unwrap_or_default().replace('\n', " "), (term / 2).max(30));
+                let c = match s {
+                    Ok(c) => *c,
+                    Err((cause, list)) => {
+                        let names: Vec<&str> = list.iter().take(4).map(|c| c.name.as_str()).collect();
+                        let more = if list.len() > names.len() { format!(" +{}", list.len() - names.len()) } else { String::new() };
+                        println!("     {} {} {}  {}{}", st.yellow("~"), list.len(), cause, st.yellow("review"), st.dim(&format!(" · TypeScript couldn't judge them: {}{more}", names.join(", "))));
+                        continue;
+                    }
+                };
                 match c.change.as_str() {
                     "removed" => println!("     {} {}  {}  {}", st.red("−"), c.name, tag(c), st.dim(&line(&c.before))),
                     // (the same text, another type - through a declaration it names: its declaration once)
@@ -1563,9 +1593,17 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                     _ => println!("     {} {}  {}", st.green("+"), c.name, tag(c)),
                 }
             }
-            if !details && changes.len() > 12 {
-                println!("     {}", st.dim(&format!("+{} more · {BIT} impact{} --details", changes.len() - 12, r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
+            if !details && shown.len() > 12 {
+                let hidden: usize = shown.iter().skip(12).map(|s| s.as_ref().map_or_else(|(_, l)| l.len(), |_| 1)).sum();
+                println!("     {}", st.dim(&format!("+{hidden} more · {BIT} impact{} --details", r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
             }
+        }
+        if !any_only_ids.is_empty() {
+            let n: usize = any_only_ids.iter().filter_map(|id| r.api_changes.get(*id)).map(Vec::len).sum();
+            let names: Vec<String> = any_only_ids.iter().take(4).map(|id| in_org(id)).collect();
+            let more = if any_only_ids.len() > names.len() { format!(" +{}", any_only_ids.len() - names.len()) } else { String::new() };
+            println!("   {}  {}", st.cyan(&format!("{} more {unit}s", any_only_ids.len())), st.yellow("review · major if it breaks callers, else minor"));
+            println!("     {} {} inferred types with `any` where the versions differ  {}{}", st.yellow("~"), n, st.yellow("review"), st.dim(&format!(" · TypeScript couldn't judge them: {}{more}", names.join(", "))));
         }
         // what the verdicts rest on
         let reviews = r.api_changes.values().flatten().filter(|c| c.verdict == bit_core::api::REVIEW).count();
@@ -1926,6 +1964,21 @@ fn signature_delta(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
     (added, removed)
 }
 
+/// What a review TypeScript couldn't judge comes from, for `impact`'s text to list such reviews one line per cause:
+/// `exports through \`X\`` (an export whose text didn't change, seen through a declaration it names) or `inferred types
+/// with \`any\`` (one version's type unresolved). None for any other change.
+fn review_cause(c: &bit_core::api::ApiChange) -> Option<String> {
+    if c.verdict != bit_core::api::REVIEW {
+        return None;
+    }
+    let reason = c.reason.as_deref()?;
+    let reason = reason.split_once(": ").filter(|(l, _)| *l == "internal API").map(|(_, r)| r).unwrap_or(reason);
+    if let Some((via, _)) = reason.strip_prefix("through `").and_then(|r| r.split_once("`: ")) {
+        return Some(format!("exports through `{via}`"));
+    }
+    reason.contains("with `any` in it").then(|| "inferred types with `any` where the versions differ".to_string())
+}
+
 /// The exports left to inference that weren't compared: a change behind them can't be seen, so it's said
 /// (`⚠ 2 exports with inferred types not compared: acme/lib (total, sum) · the workspace isn't installed`)
 pub(crate) fn uncompared_note(st: &Style, t: &bit_core::api::TypesPass) -> Option<String> {
@@ -1980,5 +2033,25 @@ pub(crate) fn typescript_why(w: &str) -> String {
         "Node.js isn't installed".into()
     } else {
         w.lines().next().unwrap_or(w).to_string()
+    }
+}
+
+#[cfg(test)]
+mod review_cause_tests {
+    use super::review_cause;
+    use bit_core::api::ApiChange;
+
+    fn change(verdict: &str, reason: &str) -> ApiChange {
+        ApiChange { name: "X".into(), kind: "type".into(), change: "changed".into(), before: None, after: None, verdict: verdict.into(), reason: Some(reason.into()), probe: false }
+    }
+
+    /// the reviews TypeScript couldn't judge, by cause: through a declaration, or `any` where the versions differ
+    #[test]
+    fn reviews_group_by_what_they_come_from() {
+        assert_eq!(review_cause(&change("review", "through `QueryClient`: type changed, with `any` in it: assignability can't judge it")).as_deref(), Some("exports through `QueryClient`"));
+        assert_eq!(review_cause(&change("review", "internal API: through `Client`: narrower")).as_deref(), Some("exports through `Client`"));
+        assert_eq!(review_cause(&change("review", "inferred type: type changed, with `any` in it: assignability can't judge it")).as_deref(), Some("inferred types with `any` where the versions differ"));
+        assert_eq!(review_cause(&change("breaking", "through `QueryClient`: narrower")), None);
+        assert_eq!(review_cause(&change("review", "parameter `updater` type changed")), None);
     }
 }
