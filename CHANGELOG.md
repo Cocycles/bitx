@@ -24,6 +24,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `import` writes the fetched objects and the components' files side by side instead of one after the other, and
   reads `.bitmap` once instead of again for each component: importing a scope of ~150 components (3,400 objects,
   2,700 files) takes about a third of the time it did on a busy machine. What it writes is unchanged.
+- `install` sweeps the components' broken links and commands (left by packages it removed) side by side, not one
+  component at a time: faster linking on a large workspace under `rootComponents`.
 
 ### Fixed
 

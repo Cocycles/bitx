@@ -3867,9 +3867,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let root_dirs: Vec<String> = comps.iter().map(|c| c.root_dir.clone()).collect();
     // legacy's per-component node_modules (in the component's dir): its links outlive the packages a later
     // install removed, and a broken one there shadows nothing but still reads as the component's own copy
-    for dir in &root_dirs {
-        remove_dangling_links(&ws.root.join(dir).join("node_modules"))?;
-    }
+    // (each dir once, side by side: two stats per link, tens of thousands of them under rootComponents)
+    root_dirs.iter().collect::<BTreeSet<_>>().into_par_iter().try_for_each(|dir| remove_dangling_links(&ws.root.join(dir).join("node_modules")).map(|_| ()))?;
     // components not snapped yet, or snapped without their package.json changes recorded (an older bitx): the env's
     // changes come from the env itself
     let env_pkg: HashMap<ComponentId, Value> = comps
@@ -3920,9 +3919,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .flat_map(|st| env_rooted.entries(st).into_iter().filter_map(move |(n, v)| Some(((st.id.clone(), n), range::Range::parse(&v)?))))
         .collect();
     // links an earlier install made there whose package this one pruned: Node can't follow them
-    for c in &comps {
-        remove_dangling_links(&nm.join(&c.package_name).join("node_modules"))?;
-    }
+    comps.iter().map(|c| &c.package_name).collect::<BTreeSet<_>>().into_par_iter().try_for_each(|p| remove_dangling_links(&nm.join(p).join("node_modules")).map(|_| ()))?;
     // a version a component gets on its own: the node resolved in its context (see own_starts)
     let own_node = |base: &str| own_starts.get(base).map(|id| follow(id.clone())).filter(|id| nodes.contains(id));
     let mut nested = 0usize;
@@ -4226,10 +4223,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     report.nested_links = nested;
     report.components_linked = comps.len();
     // a component's own bins whose package went (its own version unlinked, pruned, or an earlier install's that this
-    // plan doesn't have): left there, the command fails instead of falling through to the root's
-    for c in &comps {
-        remove_dangling_bins(&ws.root.join(&c.root_dir).join("node_modules").join(".bin"));
-    }
+    // plan doesn't have): left there, the command fails instead of falling through to the root's (each dir once, side
+    // by side)
+    comps.iter().map(|c| &c.root_dir).collect::<BTreeSet<_>>().into_par_iter().for_each(|dir| remove_dangling_bins(&ws.root.join(dir).join("node_modules").join(".bin")));
     // legacy's root components: opt-in; a default install removes any (bitx start's preview entries stay - a running
     // dev server watches them) and says when they'd help
     {
@@ -5662,23 +5658,25 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 
 /// Remove broken symlinks at node_modules' top level and in its @scope dirs.
 fn remove_dangling_links(nm: &Path) -> Result<usize> {
-    let mut removed = 0;
     let Ok(rd) = fs::read_dir(nm) else { return Ok(0) };
+    let mut entries: Vec<PathBuf> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
-        let entries: Vec<PathBuf> =
-            if name.starts_with('@') { fs::read_dir(e.path()).map(|r| r.flatten().map(|x| x.path()).collect()).unwrap_or_default() } else { vec![e.path()] };
-        for p in entries {
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata(&p).is_err() {
-                crate::platform::remove_symlink(&p)?;
-                removed += 1;
-            }
+        if name.starts_with('@') {
+            entries.extend(fs::read_dir(e.path()).into_iter().flatten().flatten().map(|x| x.path()));
+        } else {
+            entries.push(e.path());
         }
     }
-    Ok(removed)
+    // (checked side by side: two stats each, a root's thousands of links)
+    let dangling: Vec<PathBuf> = entries.into_par_iter().filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata(p).is_err()).collect();
+    for p in &dangling {
+        crate::platform::remove_symlink(p)?;
+    }
+    Ok(dangling.len())
 }
 
 /// A `.pnpm` node's `node_modules`: the dependency links whose names `wanted` doesn't have go (the package's own
