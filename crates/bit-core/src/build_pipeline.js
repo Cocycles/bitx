@@ -1475,30 +1475,8 @@ function installCopy(file) {
   return !localPackageDirs.get(dir);
 }
 
-/**
- * The file Babel loads for a plugin or preset named `name` (`type`: `plugin` or `preset`) in options whose dirname
- * is `from` (the dir Bit runs in, for the options a compiler passes it), resolved as Babel does: a path as it is,
- * `module:x` as `x`, else its standardized name only (`@babel/x` → `@babel/plugin-x`, `@scope/x` →
- * `@scope/babel-plugin-x`, `@scope` → `@scope/babel-plugin`, `x` → `babel-plugin-x`). Undefined when it doesn't
- * resolve.
- */
-function resolveBabelName(name, type, from) {
-  let id = name;
-  if (path.isAbsolute(name) || /^\.\.?([\\/]|$)/.test(name)) id = path.resolve(from, name);
-  else if (name.startsWith('module:')) id = name.slice('module:'.length);
-  else {
-    const m = name.match(/^(@[^/]+)(?:\/(.+))?$/);
-    if (m && m[1] === '@babel' && m[2]) id = m[2].startsWith(`${type}-`) ? name : `@babel/${type}-${m[2]}`;
-    else if (m && m[2]) id = m[2].startsWith(`babel-${type}`) ? name : `${m[1]}/babel-${type}-${m[2]}`;
-    else if (m) id = `${m[1]}/babel-${type}`;
-    else id = name.startsWith(`babel-${type}-`) ? name : `babel-${type}-${name}`;
-  }
-  try {
-    return fs.realpathSync(require.resolve(id, { paths: [from] }));
-  } catch {
-    return undefined;
-  }
-}
+// (resolveBabelName, the file Babel loads for a plugin or preset name: in deps_cache_guard.js, appended - the env host
+// resolves an old env's names with it too)
 
 /**
  * Why Babel options (`options`, their dirname `from`) can make a compile's output depend on code its key doesn't
@@ -1875,6 +1853,30 @@ async function toolConfigInputs(tool, envDir) {
     return { uncacheable: (e && e.message) || String(e) };
   }
   return { files };
+}
+
+/**
+ * A compile task's Babel compilers (it, or a MultiCompiler's) with the plugin and preset names Babel can't find from
+ * the dir it runs in resolved from their env's package (`withEnvBabelNames`; `context`: the env's build context, whose
+ * env runtime has the env's dir), as an old aspect env's options object needs. Done before the task cache keys the
+ * compiler: its key (the options, `compilerKind`) and `babelNamesUncacheable` see the files Babel loads.
+ */
+function resolveEnvBabelNames(compiler, context) {
+  let envDir;
+  try {
+    envDir = context.envRuntime.envAspectDefinition.aspectPath;
+  } catch {}
+  const walk = (c, depth) => {
+    if (!c || typeof c !== 'object' || depth > 4) return;
+    const kind = c.constructor && c.constructor.name;
+    if (kind === 'MultiCompiler') (Array.isArray(c.compilers) ? c.compilers : []).forEach((child) => walk(child, depth + 1));
+    else if (kind === 'BabelCompiler' && c.transformOptions && typeof c.transformOptions === 'object') {
+      try {
+        c.transformOptions = withEnvBabelNames(c.transformOptions, envDir);
+      } catch {}
+    }
+  };
+  walk(compiler, 0);
 }
 
 /**
@@ -2387,6 +2389,8 @@ async function run(job) {
   } catch {}
   // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
   guardDependenciesCache(bitDir);
+  // (old aspect envs' `babelCompiler.createTask()`: they load, and build with their own compiler task)
+  shimBabelCreateTask();
   const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
   const harmony = await loadBit(job.workspaceDir);
   const workspace = harmony.get('teambit.workspace/workspace');
@@ -2477,6 +2481,8 @@ async function run(job) {
       })),
     });
     this.tasksQueue.forEach(({ task, env }, i) => {
+      // (before anything keys or runs it)
+      if (task.aspectId === COMPILER) resolveEnvBabelNames(task.compilerInstance, envOf(env));
       const native = answer.native && answer.native[i];
       planned.set(task, !!native);
       if (!native) return copyNonSupportedFiles(task);

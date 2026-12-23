@@ -15,6 +15,7 @@ async function main() {
   process.chdir(wsRoot);
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  shimBabelCreateTask();
   skipCompileCascade(bitDir);
   const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
   const harmony = await loadBit(wsRoot);

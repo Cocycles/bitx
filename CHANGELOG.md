@@ -6,6 +6,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
+  their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
+  provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors
+  such as React used as a UMD global or a missing `lib`, and `bitx compile` followed on purpose. bitx now gives the
+  compiler `createTask` back wherever it loads envs through Bit's runtime (build, env data, `env get`, `run`), so the
+  env loads and its own Babel task runs. The Babel plugins and presets such an env names in its options object (which
+  Babel resolves from the workspace root) resolve from the env's own package, then from pnpm's hidden hoist, when the
+  root doesn't have them; a name the root resolves is left as it is.
+
 ## [0.1.0-beta.4] - 2026-12-21
 
 Fixes found on large customer workspaces since beta.3: `snap --detach-head` keeps dependents' heads, `deps get` lists
