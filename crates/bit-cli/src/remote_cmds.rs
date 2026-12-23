@@ -1782,17 +1782,29 @@ fn spawn_env_data_warm_up(ws: &Workspace) {
 }
 
 /// `bitx __warm-env-data`: the workspace's envs not known yet asked and their answers cached, at a low priority
-/// (bit_core::env_aspects::warm_up). Prints nothing (its output goes nowhere); what it did is in the log.
+/// (bit_core::env_aspects::warm_up), and how they preview (bit_core::ui::preview::warm_probes: `bitx start` asks it
+/// before it serves). Prints nothing (its output goes nowhere); what it did is in the log.
 pub fn warm_env_data() -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     #[cfg(unix)]
     unsafe {
         libc::nice(10);
     }
+    // beside it, what `bitx start` asks the envs before it serves (how each previews): an install that resolved
+    // other packages leaves no answer, and asking them all was most of the next start's wait
+    let root = ws.root.clone();
+    let previews = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        match Workspace::find(&root).and_then(bit_core::ui::preview::warm_probes) {
+            Ok(n) => bit_core::progress::log(&format!("preview: warm-up done: {n} preview server(s) planned in {} ms", t.elapsed().as_millis())),
+            Err(e) => bit_core::progress::log(&format!("preview: warm-up skipped: {e:#}")),
+        }
+    });
     match bit_core::env_aspects::warm_up(&ws.root) {
         Ok(n) => bit_core::progress::log(&format!("env data: warm-up done: {n} env(s) answered")),
         Err(why) => bit_core::progress::log(&format!("env data: warm-up skipped: {why}")),
     }
+    let _ = previews.join();
     Ok(())
 }
 
