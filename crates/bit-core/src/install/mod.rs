@@ -589,11 +589,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
         // own component dependency versions and the variants peering on them; fp30: the public hoist; fp31: packages only
-        // a stored graph describes laid out with their dependencies; fp32: the links an install makes, recorded for this
-        // fast path to confirm - and the components' own links, laid out again; fp36 - above every fp32-fp35 an earlier
-        // build used -: bit.lock entries judged with their packages fetched, so one recorded incomplete on a fresh machine
-        // is resolved again)
-        let mut h = String::from("fp36\n");
+        // a stored graph describes laid out with their dependencies; fp38 - above every fp31-fp37 an earlier build used -:
+        // a peer-pinning slot links its pinned version, the root keeps the workspace's versions, env peers within their
+        // envs' ranges; fp39: the links an install makes, recorded for this fast path to confirm - and the components' own
+        // links, laid out again; fp40: bit.lock entries judged with their packages fetched, so one recorded incomplete on a
+        // fresh machine is resolved again)
+        let mut h = String::from("fp40\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
