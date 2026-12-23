@@ -354,16 +354,56 @@ fn old_sources_at(dir: &Path, rev: &str) -> Option<BTreeMap<String, String>> {
         let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).stderr(std::process::Stdio::null()).output().ok()?;
         o.status.success().then_some(o.stdout)
     };
-    let list = git(&["ls-tree", "-r", "-z", "--name-only", rev, "--", "."])?;
-    let mut out = BTreeMap::new();
-    for rel in list.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()) {
-        if !is_code_file(&rel) || rel.split('/').any(|s| s == "node_modules") {
+    // each blob's id and path, then every blob read by one `git cat-file --batch` (not a `git show` a file: a library
+    // repository's thousands of files took half a minute)
+    let list = git(&["ls-tree", "-r", "-z", rev, "--", "."])?;
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for entry in list.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()) {
+        // `<mode> blob <id>\t<path>`
+        let Some((meta, rel)) = entry.split_once('\t') else { continue };
+        let mut parts = meta.split(' ');
+        let (_, kind, id) = (parts.next(), parts.next(), parts.next());
+        if kind != Some("blob") || !is_code_file(rel) || rel.split('/').any(|s| s == "node_modules") {
             continue;
         }
-        let body = git(&["show", &format!("{rev}:./{rel}")])?;
-        out.insert(rel, String::from_utf8_lossy(&body).into_owned());
+        if let Some(id) = id {
+            wanted.push((id.to_string(), rel.to_string()));
+        }
     }
-    (!out.is_empty()).then_some(out)
+    if wanted.is_empty() {
+        return None;
+    }
+    let bodies = cat_blobs(dir, wanted.iter().map(|(id, _)| id.as_str())).filter(|b| b.len() == wanted.len())?;
+    Some(wanted.into_iter().map(|(_, rel)| rel).zip(bodies).collect())
+}
+
+/// The text of each git blob `ids` names, in order, read by one `git cat-file --batch`; None when one can't be read
+fn cat_blobs<'a>(dir: &Path, ids: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+    use std::io::{BufRead, Read, Write};
+    let input: String = ids.map(|id| format!("{id}\n")).collect();
+    let mut child = std::process::Command::new("git").arg("-C").arg(dir).args(["cat-file", "--batch"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    // (written from another thread: git answers as it reads, and a full pipe both ways would stall)
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut reader = std::io::BufReader::new(child.stdout.take()?);
+    let mut out = Vec::new();
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if reader.read_line(&mut header).ok()? == 0 {
+            break;
+        }
+        // `<id> blob <size>`, the body, then a newline - or `<id> missing`
+        let size: usize = header.trim_end().rsplit(' ').next()?.parse().ok()?;
+        let mut body = vec![0u8; size + 1];
+        reader.read_exact(&mut body).ok()?;
+        body.pop();
+        out.push(String::from_utf8_lossy(&body).into_owned());
+    }
+    let _ = writer.join();
+    child.wait().ok()?.success().then_some(out)
 }
 
 /// Whether a component's code files now differ from `old` (one edited, added or removed).
