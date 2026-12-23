@@ -254,6 +254,7 @@ mod no_files_legacy;
 mod node_gyp_legacy;
 mod node_linker_legacy;
 mod node_preload;
+mod old_aspect_env_babel;
 mod optional_dependencies_legacy;
 mod out_of_sync_componets_legacy;
 mod out_of_sync_legacy;

@@ -16,6 +16,7 @@ async function main() {
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  shimBabelCreateTask();
   skipCompileCascade(bitDir);
   const t0 = Date.now();
   process.stderr.write(`bitx: loading Bit's framework and ${appName}…\n`);
