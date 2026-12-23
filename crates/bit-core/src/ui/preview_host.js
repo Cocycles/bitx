@@ -26,12 +26,13 @@ class Logger {
     process.stderr.write(`[${this.name}] ${a.map(String).join(' ')}\n`);
   }
   info(...a) { this.log(...a); }
-  warn(...a) { this.log(...a); }
-  error(...a) { this.log(...a); }
+  // (a level bitx's log picks out: warnings and errors go into bitx.log too)
+  warn(...a) { this.log('warn:', ...a); }
+  error(...a) { this.log('error:', ...a); }
   console(...a) { this.log(...a); }
   consoleSuccess(...a) { this.log(...a); }
-  consoleFailure(...a) { this.log(...a); }
-  consoleWarning(...a) { this.log(...a); }
+  consoleFailure(...a) { this.log('error:', ...a); }
+  consoleWarning(...a) { this.log('warn:', ...a); }
   debug() {}
   trace() {}
   setStatusLine() {}
@@ -387,7 +388,9 @@ function loadEnv(dir, isDefault) {
 function envContext(id, pub) {
   const logger = (name) => {
     const log = (...a) => process.stderr.write(`[${name}] ${a.map(String).join(' ')}\n`);
-    return { info: log, warn: log, error: log, debug: () => {}, trace: () => {}, console: log, consoleSuccess: log, consoleFailure: log, consoleWarning: log, setStatusLine: () => {}, clearStatusLine: () => {}, off: () => {}, on: () => {}, createLongProcessLogger: () => ({ logProgress: () => {}, end: () => {} }) };
+    const warn = (...a) => log('warn:', ...a);
+    const error = (...a) => log('error:', ...a);
+    return { info: log, warn, error, debug: () => {}, trace: () => {}, console: log, consoleSuccess: log, consoleFailure: error, consoleWarning: warn, setStatusLine: () => {}, clearStatusLine: () => {}, off: () => {}, on: () => {}, createLongProcessLogger: () => ({ logProgress: () => {}, end: () => {} }) };
   };
   // node_modules paths webpack may treat as immutable: everything but the workspace's component packages
   // (Bit's generateNodeModulesPattern for webpack, pnpm layout) - the job's when asked (a dev server's job comes

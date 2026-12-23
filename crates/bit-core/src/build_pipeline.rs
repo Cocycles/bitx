@@ -1785,8 +1785,13 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
     // whether a task of the running pipeline failed or threw: legacy's builder ends every pipeline with "Succeeded"
     let mut pipeline_failed = false;
     let mut statuses = Statuses::default();
+    // its warnings and errors (an env Bit couldn't load, an uncaught exception's stack) in bitx.log too
+    let host_log = crate::diag::host::HostLog::new("build host");
     for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
         activity.lock().unwrap().saw(&line);
+        if !line.starts_with("BITX_STATUS ") {
+            host_log.line(line.strip_prefix("BITX_LOG ").unwrap_or(&line));
+        }
         // Bit's status line (its loader's text): the live line only
         if let Some(status) = line.strip_prefix("BITX_STATUS ") {
             if !echo {
