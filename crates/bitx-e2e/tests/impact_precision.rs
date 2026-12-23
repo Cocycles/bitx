@@ -186,6 +186,26 @@ fn a_package_without_types_is_inferred_and_only_type_independent_breaks_are_brea
     assert_eq!((d["verdict"].as_str(), d["confidence"].as_str()), (Some("breaks"), Some("type-checked")), "{c}");
 }
 
+/// rxjs's shape: a class with a protected member (TypeScript compares it by identity across the two versions), a type
+/// guard returning it (`isStream(x): x is Stream<unknown>`), and a method under a computed key that isn't a literal
+/// (`[key]` of a `string | symbol`). Only `next` changed: the guard isn't "breaking through `Stream`" with the same
+/// text on both sides, and the computed member isn't an export "not compared" - TypeScript gives it no member.
+#[test]
+fn a_type_guard_and_a_computed_member_are_not_changes_through_the_changed_class() {
+    let Some(h) = library(module_path!()) else { return };
+    h.write("src/key.ts", "export const key: string | symbol = typeof Symbol === 'function' ? Symbol('key') : '@@key';\n");
+    let src = h.read("src/index.ts").replace("export class Stream<T> {\n", "import { key as Symbol_key } from './key';\nexport class Stream<T> {\n  protected closed = false;\n  [Symbol_key]() {\n    return this;\n  }\n");
+    h.write("src/index.ts", &format!("{src}export function isStream(x: any): x is Stream<unknown> {{\n  return x instanceof Stream;\n}}\n"));
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "guard"]);
+    required_next(&h);
+    let v = h.json("impact --base HEAD --offline");
+    let changes: Vec<(&str, &str)> = v["apiChanges"].as_object().unwrap().values().flat_map(|l| l.as_array().unwrap()).map(|c| (c["name"].as_str().unwrap(), c["verdict"].as_str().unwrap())).collect();
+    assert_eq!(changes, [("Stream.next", "breaking")], "{v}");
+    assert_eq!(v["typescript"]["ran"], true, "{v}");
+    assert!(v["typescript"]["uncompared"].is_null() && !v.to_string().contains("Symbol_key"), "{v}");
+}
+
 /// A consumer on TypeScript 7 (the native compiler: its package has no compiler API - "Cannot read properties of
 /// undefined (reading 'ES2022')"): the workspace's TypeScript judges it, and the break is found
 #[test]
