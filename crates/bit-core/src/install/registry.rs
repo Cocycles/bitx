@@ -1734,7 +1734,10 @@ fn integrity_mismatch_message(failed: &str, published: &str) -> String {
     let prefix = &hex[..12.min(hex.len())];
     // (`verify` says the digest of the bytes it got: the registry's copy is its published tarball when they agree)
     let registry_copy_verifies = !prefix.is_empty() && failed.contains(&format!("got {prefix}…"));
-    let what = match (http_status(failed), registry_copy_verifies) {
+    // (the locked tarball's own answer is the first of the attempts: a 404 from another registry asked after it - the
+    // workspace's default one - says nothing about the locked tarball, which may have been served and not verified)
+    let locked = failed.split("; ").next().unwrap_or(failed);
+    let what = match (http_status(locked), registry_copy_verifies) {
         (Some(s @ (404 | 410)), true) => format!("the locked tarball is gone ({s}); the registry's copy verifies against its published integrity"),
         (_, true) => "the locked tarball isn't the registry's; the registry's copy verifies against its published integrity".to_string(),
         _ => "the locked integrity matches no tarball the registry serves".to_string(),
@@ -2213,6 +2216,9 @@ mod retry_tests {
         assert!(!brief.contains("https://") && !brief.contains(&prefix), "{brief}");
         assert!(m.contains("https://cdn/x.tgz") && m.contains(&format!("the registry publishes sha512 {prefix}…")), "{m}");
         assert!(!not_found(&anyhow!("{m}")));
+        // the locked tarball served (and not verified), then another registry's 404: not "gone"
+        let served = format!("integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes) (from http://r/npm); http://d/npm: http://d/npm/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found");
+        assert!(failure_brief(&integrity_mismatch_message(&served, &published)).starts_with("integrity check failed: the locked tarball isn't the registry's; "));
         // another tarball, not the registry's published one either: no claim about the registry's copy
         let other = "https://r/x/-/x-1.0.0.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got bbbbbbbbbbbb…, 10 bytes)";
         assert!(failure_brief(&integrity_mismatch_message(other, &published)).starts_with("integrity check failed: the locked integrity matches no tarball the registry serves; run "));
