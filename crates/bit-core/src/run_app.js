@@ -18,6 +18,7 @@ async function main() {
   guardDependenciesCache(bitDir);
   shimBabelCreateTask();
   skipCompileCascade(bitDir);
+  skipStoreInPollingWatch();
   const t0 = Date.now();
   process.stderr.write(`bitx: loading Bit's framework and ${appName}…\n`);
   const took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -120,6 +121,46 @@ async function setComponentPathsRegExps(workspace, bitDir) {
   const isPnpmEnabled = typeof pm === 'undefined' || pm.includes('pnpm');
   const pattern = excluder.generateNodeModulesPattern({ packages, target: excluder.PatternTarget.WEBPACK, isPnpmEnabled });
   workspace.componentPathsRegExps = [new RegExp(pattern)];
+}
+
+/**
+ * The app's dev server watching by polling (@teambit/webpack.webpack-dev-server's dev config sets
+ * `watchOptions.poll: true`) stats every module it built every few seconds - most of them in the package store
+ * (node_modules/.pnpm, Bit's runtime in ~/.bitx/runtime), which doesn't change while the app runs: ~55% of a core
+ * idle on a 528-component workspace. A polling watch leaves the store out (`watchOptions.ignored`); the workspace's
+ * component packages (node_modules/<package>, the .bit_roots copies) and sources are polled as before. Every
+ * webpack the app loads: its Compiler's watch (webpack-dev-middleware passes the config's watchOptions there).
+ */
+function skipStoreInPollingWatch() {
+  const patched = new WeakSet();
+  const load = Module._load;
+  Module._load = function () {
+    const exported = load.apply(this, arguments);
+    const proto = exported && typeof exported === 'function' && exported.Compiler && exported.Compiler.prototype;
+    if (proto && typeof proto.watch === 'function' && !patched.has(proto)) {
+      patched.add(proto);
+      const watch = proto.watch;
+      proto.watch = function (watchOptions, handler) {
+        return watch.call(this, watchOptionsSkippingStore(watchOptions), handler);
+      };
+    }
+    return exported;
+  };
+}
+
+// (preview_host.js has the same, for bitx start's dev servers)
+const STORE = /[\\/]node_modules[\\/]\.pnpm[\\/]|[\\/]\.bitx[\\/]runtime[\\/]/;
+const STORE_GLOBS = ['**/node_modules/.pnpm/**', '**/.bitx/runtime/**'];
+function watchOptionsSkippingStore(o) {
+  if (!o || !o.poll) return o;
+  const ig = o.ignored;
+  let ignored;
+  if (ig === undefined || ig === null || (Array.isArray(ig) && !ig.length)) ignored = STORE;
+  else if (ig instanceof RegExp) ignored = new RegExp(`(?:${ig.source})|(?:${STORE.source})`, ig.flags.replace(/[gy]/g, ''));
+  else if (typeof ig === 'string' || (Array.isArray(ig) && ig.every((g) => typeof g === 'string'))) ignored = [].concat(ig, STORE_GLOBS);
+  // (a function or a mix: the env's own, left as it is)
+  else return o;
+  return Object.assign({}, o, { ignored });
 }
 
 /**
