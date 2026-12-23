@@ -590,8 +590,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // bump when the plan or layout logic changes: installs made before it are planned again (fp29: components'
         // own component dependency versions and the variants peering on them; fp30: the public hoist; fp31: packages only
         // a stored graph describes laid out with their dependencies; fp32: the links an install makes, recorded for this
-        // fast path to confirm - and the components' own links, laid out again)
-        let mut h = String::from("fp32\n");
+        // fast path to confirm - and the components' own links, laid out again; fp36 - above every fp32-fp35 an earlier
+        // build used -: bit.lock entries judged with their packages fetched, so one recorded incomplete on a fresh machine
+        // is resolved again)
+        let mut h = String::from("fp36\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -678,13 +680,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
     // nothing else changed
     let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report);
+    // packages the install that recorded this state couldn't resolve: still up to date while the registry still says
+    // it doesn't have them (asked again, once each - one published since is installed by planning again)
+    let recorded_unresolved: Vec<String> = state["unresolved"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(String::from)).collect();
     let up_to_date = !force.replan()
         && !prune_due
         && !env_roots_missing
         && state["fingerprint"] == fingerprint.as_str()
         && state["plan"].is_string()
         && links_intact(&ws.root, &nm_dir, &state)
-        && components_linked_here(&ws.root, &nm_dir, &comps);
+        && components_linked_here(&ws.root, &nm_dir, &comps)
+        && still_unpublished(&ws.root, &recorded_unresolved);
     // ...and the links it planned are there, at their targets (one deleted or repointed since is linked again)
     let relinked = if up_to_date { relink_planned(&ws.root, &state) } else { None };
     if let Some(relinked) = relinked {
@@ -700,6 +706,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         report.components_linked = comps.len();
         report.packages = state["packages"].as_u64().unwrap_or(0) as usize;
         report.plan_ms = t0.elapsed().as_millis();
+        // (what the registry still doesn't have: said again)
+        report.unresolved = recorded_unresolved;
         return Ok(report);
     }
 
@@ -942,9 +950,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // dependency with it. Else it's laid out without it, and Node finds whatever is hoisted in its place. Not the
     // dependencies the plan decides itself (workspace components, Bit's own, ones an override removes): bit.lock never
     // records those. (A frozen install changes no lock: the plan's invariant check reports it)
+    // The entries' packages are fetched into the store first, to read what they declare: on a fresh machine (a CI runner,
+    // a new clone) none is there yet, and an entry no manifest judged was reused as it was - laid out without the
+    // dependency, the plan's invariant check then calling it a bitx bug. The install fetches them anyway (not a plan-only
+    // or lockfile-only install, which fetches nothing: judged from what the store has)
     let mut cached = cached;
     if !frozen {
         if let Ok(store) = Store::open() {
+            if !plan_only && !lockfile_only {
+                fetch_locked_into_store(&regs, &store, &cache_pkgs, accept_registry_integrity);
+            }
             let removed: HashSet<&str> = overrides.iter().filter(|o| matches!(o.target, overrides::Target::Remove)).map(|o| o.dep.name.as_str()).collect();
             let decided = |name: &str| ws_packages.contains_key(name) || removed.contains(name) || matches!(name, "@teambit/legacy" | "@teambit/harmony") || crate::deps::core_aspects::is_core_aspect_package(name);
             let missing = entries_missing_dependencies(&cache_pkgs, &store, &decided);
@@ -3218,13 +3233,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let relinked = if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due { relink_planned(&ws.root, &state) } else { None };
     if let Some(relinked) = relinked {
         report.links_restored = relinked;
-        // same layout: record the fingerprint so the next run takes the fast path
+        // same layout: record the fingerprint so the next run takes the fast path (with what the registry couldn't
+        // resolve, for it to ask again)
         // (nothing linked: the links the last install planned are still the plan's)
         let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots));
         for key in ["links", "bins"] {
             if state[key].is_object() {
                 recorded[key] = state[key].clone();
             }
+        }
+        if !report.unresolved.is_empty() {
+            recorded["unresolved"] = json!(report.unresolved);
         }
         fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
         report.up_to_date = true;
@@ -4314,8 +4333,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             report.pnpm_lock_written = pnpm_lock::write(&ws.root, &lock)?;
         }
     }
-    // (nor after packages that didn't resolve: the next install plans again, and resolves them again)
-    if report.failures.is_empty() && report.unresolved.is_empty() {
+    // (nor after packages that didn't resolve - the next install plans again, and resolves them again -, unless the
+    // registry said it has no such package at all (404, 410): recorded, and the next install, with nothing else changed,
+    // only asks for those again - up to date while they're still not there. A workspace depending on an unpublished
+    // package planned everything on every install to get the same answer, never up to date)
+    if report.failures.is_empty() && report.unresolved.iter().all(|f| unpublished_package(f).is_some()) {
         let mut recorded = state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots));
         if !flat && !pnpm_mode {
             recorded["links"] = planned_links_record(&ws.root, &planned_links.into_inner().unwrap());
@@ -4323,9 +4345,37 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let bin_dirs: Vec<PathBuf> = std::iter::once(nm.clone()).chain(comps.iter().filter(|c| !is_root_dir(c)).map(|c| ws.root.join(&c.root_dir).join("node_modules"))).collect();
             recorded["bins"] = bin_links_record(&ws.root, &bin_dirs);
         }
+        if !report.unresolved.is_empty() {
+            recorded["unresolved"] = json!(report.unresolved);
+        }
         fs::write(&state_path, serde_json::to_string_pretty(&recorded)?)?;
     }
     Ok(report)
+}
+
+/// The package an `unresolved` entry says the registry has no such package as (`name: <url> responded with HTTP 404`,
+/// or 410): its metadata, not a version's or a range's, and not a 404 that may be missing credentials.
+fn unpublished_package(failure: &str) -> Option<&str> {
+    let (name, why) = failure.split_once(": ")?;
+    let bare = !name.is_empty() && name.get(1..).is_some_and(|rest| !rest.contains('@'));
+    let status = why.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3));
+    (bare && matches!(status, Some("404" | "410")) && !why.contains("missing credentials")).then_some(name)
+}
+
+/// Whether every package an install recorded as unpublished (`recorded`: its `unresolved` entries) still is: its
+/// metadata asked for again, once each, side by side, and answered 404 or 410. Any other entry, an answer, or no
+/// answer, and it isn't (the install plans again).
+fn still_unpublished(root: &Path, recorded: &[String]) -> bool {
+    if recorded.is_empty() {
+        return true;
+    }
+    let Some(names) = recorded.iter().map(|f| unpublished_package(f)).collect::<Option<Vec<&str>>>() else { return false };
+    let regs = Registries::load(root, crate::remote::GlobalConfig::load().token());
+    let dl = Downloader::new();
+    names.par_iter().all(|name| match dl.metadata_tries(&regs, name, false, 1, std::time::Duration::from_secs(20)) {
+        Ok(_) => false,
+        Err(e) => matches!(registry::http_status(&format!("{e:#}")), Some(404 | 410)),
+    })
 }
 
 /// What legacy's install builds its pnpm manifests from (see `legacy_manifests`): each component's dependency list
@@ -5028,6 +5078,35 @@ fn entries_missing_dependencies(cache_pkgs: &BTreeMap<String, Value>, store: &St
     out
 }
 
+/// The recorded packages (bit.lock's `resolved` entries) not in the store yet, fetched into it side by side (registry
+/// packages built for this platform; a tarball URL's or a git repository's are left to the install). One that can't be
+/// fetched is the fetch step's to report: left unjudged here.
+fn fetch_locked_into_store(regs: &Registries, store: &Store, cache_pkgs: &BTreeMap<String, Value>, accept_registry_integrity: bool) {
+    let wanted: Vec<(String, String, &str)> = cache_pkgs
+        .iter()
+        .filter(|(_, p)| platform_supported(p))
+        .filter_map(|(id, p)| {
+            let (name, version) = parse_node_id(peers::split_node_id(id).0)?;
+            let i = p["integrity"].as_str()?;
+            (!remote::is_remote_version(&version) && !store.has(i)).then_some((name, version, i))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(regs.network().tarball_concurrency()).build() else { return };
+    crate::progress::phase("downloading packages", wanted.len());
+    let downloader = Downloader::new();
+    let t = Instant::now();
+    pool.install(|| {
+        wanted.par_iter().for_each(|(name, version, i)| {
+            let _ = downloader.fetch_into_store(regs, store, name, version, i, accept_registry_integrity);
+            crate::progress::tick();
+        })
+    });
+    crate::progress::log(&format!("install: {} bit.lock packages fetched to read their manifests in {} ms", wanted.len(), t.elapsed().as_millis()));
+}
+
 /// The dependencies `manifest` declares that a bit.lock `entry` (its `deps`, by name or `aliases`) doesn't record.
 fn missing_dependencies(manifest: &Value, entry: &Value) -> Vec<String> {
     let aliases = &entry["aliases"];
@@ -5086,8 +5165,11 @@ impl PlanManifests {
 fn recorded_graph_deps(graphs: &[(ComponentId, Value)]) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     for (_, g) in graphs {
+        // (not a workspace component as the graph injected it - `component: {name, scope}`, no resolution: what it
+        // depended on in the workspace that snapped it, dev packages included, isn't what its published package declares)
+        let injected = |id: &str| [id, peers::split_node_id(id).0].iter().any(|k| g["packages"][*k]["component"].is_object());
         for e in g["edges"].as_array().into_iter().flatten() {
-            let Some(id) = e["id"].as_str().filter(|id| *id != ".") else { continue };
+            let Some(id) = e["id"].as_str().filter(|id| *id != "." && !injected(id)) else { continue };
             let nbs: Vec<String> = e["neighbours"].as_array().into_iter().flatten().filter_map(|n| n["id"].as_str().map(String::from)).collect();
             let entry = out.entry(peers::split_node_id(id).0.to_string()).or_default();
             if nbs.len() > entry.len() {
@@ -8298,6 +8380,20 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_registry_says_it_doesnt_have() {
+        use super::unpublished_package as unpublished;
+        assert_eq!(unpublished("@s/gone: https://registry.example/@s%2Fgone responded with HTTP 404 Not Found"), Some("@s/gone"));
+        assert_eq!(unpublished("gone: https://registry.example/gone responded with HTTP 410 Gone"), Some("gone"));
+        // (a version's or a range's answer, not allowed, credentials, time: the next install asks again)
+        assert_eq!(unpublished("@s/old@1.0.0: https://registry.example/@s/old/-/old-1.0.0.tgz responded with HTTP 404 Not Found"), None);
+        assert_eq!(unpublished("@s/x@^9.0.0: no published version satisfies it"), None);
+        assert_eq!(unpublished("@s/private: https://registry.example/@s%2Fprivate responded with HTTP 401 Unauthorized"), None);
+        assert_eq!(unpublished("@s/private: https://registry.example/@s%2Fprivate responded with HTTP 403 Forbidden"), None);
+        assert_eq!(unpublished("@s/b: x responded with HTTP 404 Not Found; y: z (an Artifactory-style registry answers 404 to a request it isn't authorised for: this may be missing credentials for h)"), None);
+        assert_eq!(unpublished("x@^2.0.0: only versions published in the last 24 hours satisfy it (newest: 2.0.0). to accept it, pin it exactly (x@2.0.0) or add x to minimumReleaseAgeExclude"), None);
+    }
+
     #[test]
     fn with_peer_groups_names_each_peer_once() {
         let own: BTreeMap<String, String> = [("@mdx-js/react", "1.6.22"), ("@types/node", "12.20.4")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
