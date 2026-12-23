@@ -143,9 +143,14 @@ fn load(ws: &Workspace) -> Result<Context> {
         let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(env_id).0);
         let dir = crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
         let Some(main) = dir.as_deref().and_then(crate::compile::env_main_file) else {
-            // installed but without its build: a workspace env not compiled yet
-            let why = if dir.is_some() { crate::cmds!("not built yet (run {BIT} compile)") } else { crate::cmds!("not installed (run {BIT} install)") };
-            envs_failed.push((env_id.clone(), why.into()));
+            // installed and built with no env file: an older aspect-based env (no command helps); installed without its
+            // build: a workspace env not compiled yet
+            let why = match dir.as_deref() {
+                Some(d) if crate::compile::built_without_env_file(d) => crate::compile::NO_ENV_FILE_NOTE.to_string(),
+                Some(_) => crate::cmds!("not built yet (run {BIT} compile)").to_string(),
+                None => crate::cmds!("not installed (run {BIT} install)").to_string(),
+            };
+            envs_failed.push((env_id.clone(), why));
             continue;
         };
         let r = match host.call(json!({ "type": "ws-writers", "envId": env_id, "envMain": main })) {
