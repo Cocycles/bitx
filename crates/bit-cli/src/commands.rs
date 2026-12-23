@@ -543,7 +543,7 @@ enum Cmd {
         /// fail instead of resolving anything new or changing bit.lock (for CI)
         #[arg(long)]
         frozen: bool,
-        /// list every peer conflict
+        /// the summary in full: every peer conflict, advisory id, package and failure detail
         #[arg(short, long)]
         verbose: bool,
         /// a package whose recorded integrity matches no tarball the registry serves: verify it against the
