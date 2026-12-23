@@ -654,6 +654,18 @@ pub fn variant_aspect_config(workspace_config: &Value, id: &ComponentId, root_di
 /// `*` (everything, least specific), `{glob}` matched against the component name without its scope
 /// (`*` within one namespace level, `**` across: `{*/**}` = names with a namespace), or a directory the
 /// rootDir is inside of.
+/// Whether workspace.jsonc's variants configure an env for the component at `root_dir` - one aimed at it, not the
+/// catch-all `*` (which sets the JavaScript default and never meant a crate or a Python project): the envs aspect, or
+/// an env configured by its own id (legacy's findFirstEnv: a key that's one of Bit's core envs).
+pub(crate) fn variant_sets_env(workspace_config: &Value, id: &ComponentId, root_dir: &str) -> bool {
+    let Some(variants) = workspace_config["teambit.workspace/variants"].as_object() else { return false };
+    variants.iter().any(|(pattern, cfg)| {
+        pattern.trim() != "*"
+            && variant_specificity(pattern, id, root_dir).is_some()
+            && cfg.as_object().is_some_and(|c| c.keys().any(|k| k == ENVS_ASPECT || crate::env_policy::is_core_env(k)))
+    })
+}
+
 fn variant_specificity(pattern: &str, id: &ComponentId, root_dir: &str) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut excluded = false;

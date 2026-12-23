@@ -133,3 +133,48 @@ fn core_env_apps_through_local_scopes() {
         assert!(out.contains("Hello, world!"), "bitx run {app} in the importing workspace:\n{out}");
     }
 }
+
+/// A component never versioned gets its core env unless something configures another for it: a variant aimed at it
+/// keeps its env; the catch-all `*` (the JavaScript default) doesn't override a Python project's core env.
+#[test]
+fn a_variant_aimed_at_a_component_keeps_its_env() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    let ws = h.read("workspace.jsonc");
+    let variants = "\"teambit.workspace/variants\": {\n    \"*\": { \"teambit.envs/envs\": { \"env\": \"teambit.react/react\" } },\n    \"my-scope/money\": { \"teambit.envs/envs\": { \"env\": \"teambit.harmony/node\" } }\n  },\n  ";
+    let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+    h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+    let list = h.json("list");
+    let env = |name: &str| list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with(&format!("/{name}")))).map(|c| c["env"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert_eq!(env("money"), "teambit.harmony/node", "{list}");
+    assert_eq!(env("bills"), "cocycles.envs/python", "{list}");
+    assert!(!h.read(".bitmap").contains("cocycles.envs"), "the implied env isn't written to .bitmap");
+}
+
+/// A workspace whose Cargo.toml is a member of an enclosing Cargo workspace (bitx's workspace in `repo/tools`): no lock
+/// is resolved for its snap - the repository's committed Cargo.lock stays as it is.
+#[test]
+fn a_snap_never_rewrites_an_enclosing_cargo_workspace_lock() {
+    if !has("cargo") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    let name = h.ws.file_name().unwrap().to_string_lossy().to_string();
+    let outer = h.root.clone();
+    std::fs::write(outer.join("Cargo.toml"), format!("[workspace]\nresolver = \"2\"\nmembers = [\"{name}\"]\n")).unwrap();
+    let sentinel = "# committed by the repository\nversion = 4\n";
+    std::fs::write(outer.join("Cargo.lock"), sentinel).unwrap();
+    h.write("Cargo.toml", "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("src/lib.rs", "pub fn f() {}\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    h.bit("tag --skip-build -m first");
+    assert_eq!(std::fs::read_to_string(outer.join("Cargo.lock")).unwrap(), sentinel, "the enclosing workspace's lock is untouched");
+    assert!(!h.path("Cargo.lock").exists());
+}

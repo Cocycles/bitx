@@ -319,15 +319,25 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     }
     // the envs these versions record: (component, env id, its version - none for a version recorded before core envs
     // had versions)
+    // (every version exported, not only the first: a later one may record a later env - per env, the highest)
+    let later = |a: &Option<String>, b: &Option<String>| match (a.as_deref().and_then(crate::semver::Semver::parse), b.as_deref().and_then(crate::semver::Semver::parse)) {
+        (Some(x), Some(y)) => x > y,
+        (Some(_), None) => true,
+        _ => false,
+    };
     let mut needed: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for p in plans {
-        let env = p.versions.iter().find_map(|h| crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)));
-        if let Some(env) = env {
+        for h in &p.versions {
+            let Some(env) = crate::models::Version::load(repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value)).filter(|e| crate::env_policy::is_bitx_env(e)) else { continue };
             let (id, ver) = match env.split_once('@') {
                 Some((i, v)) => (i.to_string(), Some(v.to_string())),
                 None => (env.clone(), None),
             };
-            needed.push((p.id.clone(), id, ver));
+            match needed.iter_mut().find(|(c, i, _)| *c == p.id && *i == id) {
+                Some(n) if later(&ver, &n.2) => n.2 = ver,
+                Some(_) => {}
+                None => needed.push((p.id.clone(), id, ver)),
+            }
         }
     }
     if needed.is_empty() {
@@ -344,7 +354,7 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     let mut held: Vec<String> = Vec::new();
     let mut why: Option<String> = None;
     for (comp, env, ver) in &needed {
-        let in_export = exported.iter().any(|(id, tags)| id == env && ver.as_ref().is_none_or(|v| tags.iter().any(|t| t == v)));
+        let in_export = exported.iter().any(|(id, tags)| id == env && ver.as_ref().is_none_or(|v| tags.iter().any(|t| at_least(t, v))));
         if in_export {
             continue;
         }

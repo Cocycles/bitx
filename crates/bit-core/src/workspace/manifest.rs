@@ -1159,7 +1159,9 @@ fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>, new: b
     // a crate, a Python project, a Java module never versioned: its core env, built into bitx, at this bitx's version
     // (core_envs::implied_env_config). A versioned one is configured as before: a Python project or a Java module its
     // core env, a crate what it recorded before bitx had core envs - its version's env stays as it was
-    let implied_core = if new { core_t.map(|_| crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
+    // (not over an env its component.json or a variant aimed at it sets: as before core envs had versions, then)
+    let elsewhere = || crate::core_envs::env_configured_elsewhere(root, ws_config, &crate::models::ComponentId::new(d.scope.as_deref().unwrap_or_default(), &d.name), &d.path);
+    let implied_core = if new && core_t.is_some() && !elsewhere() { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
     let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo).map(crate::core_envs::env_id);
     let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
     out.extend(implied_core.unwrap_or_default());

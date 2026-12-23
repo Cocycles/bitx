@@ -114,11 +114,16 @@ impl Workspace {
             manifest::synthesize(&self.root, &self.scope_path, &default_scope, config.as_ref())?
         } else {
             let mut bitmap = BitMap::load(&self.root.join(BITMAP))?;
-            // a crate's, a Python project's, a Java module's component never versioned, configuring no env: its core
-            // env (as manifest discovery implies it; left out again when written: bitmap_files)
+            // a crate's, a Python project's, a Java module's component never versioned, configuring no env (nor its
+            // component.json, nor a variant aimed at it): its core env (as manifest discovery implies it; left out
+            // again when written: bitmap_files)
+            let ws_config = self.config().ok().flatten();
             for e in bitmap.entries.iter_mut() {
                 let new = e.version().is_empty() && e.scope().is_empty();
                 if !new || e.config().is_some_and(|c| c.contains_key(crate::fs_version::ENVS_ASPECT)) {
+                    continue;
+                }
+                if crate::core_envs::env_configured_elsewhere(&self.root, ws_config.as_ref(), &e.id(), e.root_dir()) {
                     continue;
                 }
                 let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);

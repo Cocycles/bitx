@@ -633,10 +633,20 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
 /// cargo's cache), else resolved from the registry; once per workspace per process; none when cargo can't.
 fn lock_text(root: &Path) -> Option<String> {
     let file = root.join("Cargo.lock");
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        return Some(text);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => return Some(text),
+        // (one that's there but unreadable is the user's: never regenerated and removed)
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+        Err(_) => {}
     }
     if !root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    // only a Cargo workspace rooted here: a member of an enclosing one (bitx's workspace in `repo/tools`) has its lock
+    // there - resolving would rewrite the repository's committed Cargo.lock
+    let located = Command::new("cargo").args(["locate-project", "--workspace", "--message-format", "plain"]).current_dir(root).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    let here = root.join("Cargo.toml").canonicalize().ok();
+    if located.and_then(|l| l.canonicalize().ok()) != here || here.is_none() {
         return None;
     }
     static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>> = std::sync::OnceLock::new();

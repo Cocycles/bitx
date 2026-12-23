@@ -236,6 +236,14 @@ pub fn newer_than_this_bitx(env: &str) -> Option<String> {
 /// versioned one keeps the env and version it recorded (an old crate its Node env): upgrading bitx never changes how
 /// a version builds, nor marks a component modified. `dir`: the component's, absolute. (The env's own entry carries
 /// `__env`, as manifest discovery's implied envs do: left out when the component configures an env.)
+/// Whether something besides the component's own config gives the component at `rel` (workspace-relative) its env:
+/// its component.json, or a workspace variant aimed at it - what the implied core env must not override.
+pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Value>, id: &crate::models::ComponentId, rel: &str) -> bool {
+    let component_json = std::fs::read_to_string(root.join(rel).join("component.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::fs_version::ENVS_ASPECT || crate::env_policy::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
+    in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
+}
+
 pub fn implied_env_config(root: &Path, dir: &Path, new: bool) -> Vec<(String, serde_json::Value)> {
     if !new {
         return Vec::new();

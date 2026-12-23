@@ -37,8 +37,12 @@ pub fn for_new_component(
     if let Some(readme) = readme_defaults(bare, main_file) {
         return readme;
     }
+    // bitx's core envs: from their descriptor, with the schema aspect's data legacy records whatever the env (no pkg
+    // props: no JavaScript package, as before they had descriptors)
     if let Some(d) = crate::core_envs::descriptor_of(bare) {
-        return core_env_data(d);
+        let mut data = core_env_data(d);
+        insert_in_order(&mut data, SCHEMA_ASPECT, schema_data(root));
+        return data;
     }
     let (same, other) = from_sibling(repo, components, own, env, bare);
     // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the

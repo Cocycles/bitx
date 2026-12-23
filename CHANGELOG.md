@@ -11,7 +11,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
   (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
   tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
-  (`cocycles.envs/python@1.0.0`) and keeps it: a versioned component keeps the env it recorded, so a bitx upgrade
+  (`cocycles.envs/python@1.0.0`) - unless its component.json or a workspace variant aimed at it sets another - and keeps it: a versioned component keeps the env it recorded, so a bitx upgrade
   never changes how a version builds nor marks it modified (crates tagged before stay on their Node env). Its dev
   files are its env's (`tests/test_*.py`, `src/test/**`), not JavaScript's, and the env is never a package to install.
 - `export` of components on a core env checks that the env is on its scope at the recorded version or later (through
