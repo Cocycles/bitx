@@ -100,8 +100,15 @@ pub struct Registries {
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
     /// `name@version` → the URL recorded on another host that couldn't serve its tarball, the registry's standing in
-    /// (see `Downloader::fetch_into_store`): only the recorded integrity is accepted from the registry
-    stood_in: std::sync::Mutex<HashMap<String, String>>,
+    /// (see `Downloader::fetch_into_store`), and how that host failed: only the recorded integrity is accepted from the
+    /// registry
+    stood_in: std::sync::Mutex<HashMap<String, (String, String)>>,
+    /// `name@version`s this install takes from another machine's stored dependency graph, not from the workspace's own
+    /// lock (see [`Registries::mark_seeded`])
+    seeded: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// seeded `name@version`s whose recorded tarball couldn't be fetched and that the registry serves other bytes for:
+    /// resolved again by the install (`name@version` → why), never installed against the recorded pin
+    reresolve: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// `name@version` → the tarball pin bit.lock (or a dependency graph) recorded that this install replaced with the
     /// registry's, and why: reported, so a dropped pin is reviewed in bit.lock's diff, never silent
     pins_dropped: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -212,6 +219,8 @@ impl Registries {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
             fetched: current_install_fetches(),
             packuments: current_install_packuments(),
@@ -434,6 +443,19 @@ impl Registries {
     /// The tarball pins this install replaced with the registry's (`name@version: <pin> (<why>)`), sorted.
     pub fn pins_dropped(&self) -> Vec<String> {
         self.pins_dropped.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect()
+    }
+
+    /// The `name@version`s this install takes from another machine's stored dependency graph alone (nothing of the
+    /// workspace's own - bit.lock, pnpm-lock.yaml - records them): one whose recorded tarball can't be fetched and that
+    /// the registry serves other bytes for is resolved again (see [`Registries::reresolve`]), where one from the
+    /// workspace's own lock fails.
+    pub fn mark_seeded(&self, keys: impl IntoIterator<Item = String>) {
+        self.seeded.lock().unwrap().extend(keys);
+    }
+
+    /// The seeded `name@version`s to resolve again from the registry, each with why.
+    pub fn reresolve(&self) -> std::collections::BTreeMap<String, String> {
+        self.reresolve.lock().unwrap().clone()
     }
 
     /// `name@version`'s integrity came from the registry (none was recorded with its pin): a tarball pinned on another
@@ -1337,9 +1359,16 @@ impl Downloader {
                 // (the registry standing in for a tarball recorded on another host: only the recorded integrity will do
                 // - other bytes under the name and version are another package, a private one's public namesake as
                 // like as not, never accepted in its place)
-                let pinned = regs.stood_in.lock().unwrap().get(&format!("{name}@{version}")).cloned();
-                if let Some(pinned) = pinned {
+                let key = format!("{name}@{version}");
+                let pinned = regs.stood_in.lock().unwrap().get(&key).cloned();
+                if let Some((pinned, why)) = pinned {
                     let host = super::npm_config::host_of(&pinned).unwrap_or_default();
+                    // (an entry another machine's stored graph recorded - nothing of this workspace's vouches for it: not
+                    // installed against its pin either, but resolved again from the registry, as a fresh install
+                    // resolves it - see `install::install_passes`. The workspace's own lock stays strict)
+                    if regs.seeded.lock().unwrap().contains(&key) {
+                        regs.reresolve.lock().unwrap().insert(key, format!("{why}, and {registry} serves another tarball under its name and version"));
+                    }
                     return Err(anyhow!(
                         "{e:#}: the recorded tarball's host ({host}) didn't serve it, and {registry} serves another tarball under its name and version ({published}) - not installed in its place"
                     ));
@@ -1375,7 +1404,7 @@ impl Downloader {
     fn stand_in(&self, regs: &Registries, store: &Store, registry: &str, name: &str, version: &str, integrity: &str, pinned: &str, why: &str, e: anyhow::Error, below_http: bool) -> Result<usize> {
         let key = format!("{name}@{version}");
         // (only the recorded integrity is accepted from the registry from now on: see the integrity branch)
-        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| pinned.to_string());
+        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| (pinned.to_string(), why.to_string()));
         let alt = self
             .dist_tarball(regs, registry, name, version)
             .filter(|u| u != pinned)
@@ -2311,6 +2340,8 @@ mod retry_tests {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            seeded: Default::default(),
+            reresolve: Default::default(),
             pins_dropped: Default::default(),
             fetched: Default::default(),
             packuments: Default::default(),
