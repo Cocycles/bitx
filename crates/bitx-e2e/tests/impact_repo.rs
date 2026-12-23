@@ -86,7 +86,7 @@ fn json_has_each_use() {
     let v = h.json("impact --base HEAD --offline --repo ../app");
     let c = &v["consumers"][0];
     assert_eq!(c["target"], "../app");
-    let uses: Vec<(String, u64, String)> = c["uses"].as_array().unwrap().iter().map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["export"].as_str().unwrap().to_string())).collect();
+    let uses: Vec<(String, u64, String)> = c["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] != "safe").map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["export"].as_str().unwrap().to_string())).collect();
     assert_eq!(uses, [("src/pay.ts".into(), 1, "PaymentError".into()), ("src/pay.ts".into(), 3, "PaymentError".into()), ("src/pay.ts".into(), 4, "retryPayment".into())]);
     assert_eq!(c["filesUsing"], 3);
     assert_eq!(c["filesSafe"], 2);

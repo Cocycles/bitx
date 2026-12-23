@@ -107,6 +107,9 @@ fn the_changed_library_resolves_to_its_source_not_a_nested_older_copy() {
     let v = h.json("impact --base HEAD --offline --repo ../app");
     let c = consumer(&v);
     assert_eq!(findings(c), [("src/empty.ts".to_string(), 4, "breaks".to_string())], "{c}");
+    // the file passing a value uses `next` safely: listed with its line, type-checked (who uses a change, in JSON)
+    let safe: Vec<(&str, u64, &str)> = c["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] == "safe").map(|u| (u["file"].as_str().unwrap(), u["line"].as_u64().unwrap(), u["confidence"].as_str().unwrap())).collect();
+    assert!(safe.contains(&("src/read.ts", 6, "type-checked")), "{c}");
 }
 
 /// `next(value?: T)` → `next(value: T)` with the app's `s.next()` in a file of its own: the setup of the cases below
@@ -131,7 +134,7 @@ fn a_failed_type_check_says_so_and_breaks_nothing() {
     let f = findings(c);
     assert!(!f.iter().any(|(_, _, v)| v == "breaks"), "{c}");
     assert!(f.contains(&("src/empty.ts".to_string(), 4, "review".to_string())), "{c}");
-    let note = c["uses"].as_array().unwrap().iter().find(|u| u["file"] == "src/empty.ts").unwrap()["note"].as_str().unwrap().to_string();
+    let note = c["uses"].as_array().unwrap().iter().find(|u| u["file"] == "src/empty.ts" && u["verdict"] != "safe").unwrap()["note"].as_str().unwrap().to_string();
     assert!(note.starts_with("can't tell without a type check"), "{note}");
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
     let repo = &out[out.find("REPO").unwrap()..];

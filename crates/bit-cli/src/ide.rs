@@ -762,7 +762,7 @@ fn api_impact(options: &Value) -> Result<Value> {
     for dependent in scanned {
         let Some(de) = by_id.get(dependent) else { continue };
         let ddir = comp_dir(&ws, de);
-        for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses {
+        for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses.into_iter().filter(|u| u.verdict != bit_core::consumers::SAFE) {
             let Some(id) = owner_of(&u.package) else { continue };
             uses.entry(id).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
         }

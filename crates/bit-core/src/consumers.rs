@@ -39,6 +39,9 @@ pub const TYPE_CHECKED: &str = "type-checked";
 pub const INFERRED_FROM_JS: &str = "inferred-from-js";
 /// No type check: what syntax saw, never a "breaks" (it can't tell a call's receiver, nor a type argument)
 pub const SYNTAX_ONLY: &str = "syntax-only";
+/// A use's verdict where the code touches what changed and nothing there breaks: listed, so who uses a changed export
+/// can be told (not a finding: `ConsumerReport::findings`)
+pub const SAFE: &str = "safe";
 
 /// What the changes do to one consumer
 #[derive(Debug, Clone, Default, Serialize)]
@@ -135,6 +138,11 @@ impl ConsumerReport {
     /// Whether none of the consumer's files imports a changed package: neither syntax nor TypeScript found one
     pub fn imports_nothing(&self) -> bool {
         self.files_using == 0 && self.typescript.as_ref().is_none_or(|t| t.checked == 0)
+    }
+
+    /// The uses to act on - what breaks, what to review, what re-exports a change - not those listed as safe
+    pub fn findings(&self) -> impl Iterator<Item = &Use> {
+        self.uses.iter().filter(|u| u.verdict != SAFE)
     }
 
     /// What the verdict rests on: the weakest confidence among the uses that make it, else (safe) the check the code
@@ -594,6 +602,8 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     // each file importing a changed package, with syntax's uses (and whether each is a changed value's: TypeScript
     // can't see that one)
     let mut per_file: BTreeMap<String, Vec<(Use, bool)>> = BTreeMap::new();
+    // where each file touches what changed (listed as safe uses where nothing there breaks)
+    let mut touched: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for f in &files {
         let Ok(src) = std::fs::read_to_string(f) else {
             report.unreadable.push(rel(dir, f));
@@ -603,13 +613,14 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         if !targets.changes.keys().any(|spec| src.contains(spec.as_str())) {
             continue;
         }
-        match scan(f, &src, &targets.changes) {
-            Some((imports, uses)) => {
+        match scan_file(f, &src, &targets.changes) {
+            Some((imports, uses, touches)) => {
                 if imports == 0 {
                     continue;
                 }
                 let file = rel(dir, f);
                 per_file.insert(file.clone(), uses.into_iter().map(|(u, v)| (Use { file: file.clone(), ..u }, v)).collect());
+                touched.insert(file.clone(), touches.into_iter().map(|u| Use { file: file.clone(), ..u }).collect());
             }
             None => report.unreadable.push(rel(dir, f)),
         }
@@ -618,6 +629,8 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     // take its verdicts (a change's value still read where syntax saw it, a re-export still passing a change on)
     // (a package too: its declarations type-checked, its JavaScript checked as JavaScript - `diag_use`)
     let mut typed: Vec<Use> = Vec::new();
+    // the files TypeScript checked whole (none of their packages unreached): their safe uses are as sure as that check
+    let mut checked_files: BTreeSet<String> = BTreeSet::new();
     if let Some(j) = targets.judge.as_ref().filter(|j| !j.overlays.is_empty()) {
         let started = std::time::Instant::now();
         match run_judge(j, dir, &files) {
@@ -633,6 +646,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
                 }
                 typed.extend(out.diags.iter().map(diag_use));
                 let checked_js = checked.iter().filter(|f| !is_typed_file(f)).count();
+                checked_files = checked.iter().filter(|f| !touched.get(*f).is_some_and(|t| t.iter().any(|u| unreached(&u.package)))).cloned().collect();
                 report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), checked_js, skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
             }
             Err(e) => {
@@ -657,9 +671,22 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         }
     }
     report.files_using = per_file.len();
-    for (_, mut uses) in per_file {
+    for (file, mut uses) in per_file {
         if uses.is_empty() {
             report.files_safe += 1;
+        }
+        // where the file touches what changed and nothing there breaks: a safe use, as sure as the check it passed
+        let confidence = if !checked_files.contains(&file) {
+            SYNTAX_ONLY
+        } else if is_typed_file(&file) {
+            TYPE_CHECKED
+        } else {
+            INFERRED_FROM_JS
+        };
+        for t in touched.remove(&file).unwrap_or_default() {
+            if !uses.iter().any(|(u, _)| u.line == t.line && u.export == t.export) {
+                uses.push((Use { confidence: confidence.into(), ..t }, false));
+            }
         }
         uses.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.export.cmp(&b.0.export)));
         report.uses.extend(uses.into_iter().map(|(u, _)| u));
@@ -1357,7 +1384,14 @@ impl Visit for Scan<'_> {
 
 /// One file: how many imports of a changed package it has, and its uses of what changed (each marked when it's a
 /// changed value's: compiling doesn't settle that one). None when it doesn't parse.
+#[cfg(test)]
 fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Option<(usize, Vec<(Use, bool)>)> {
+    scan_file(path, src, targets).map(|(n, u, _)| (n, u))
+}
+
+/// `scan`, and where the file touches what changed at all (`touches`): a changed export (or its owner) imported, a
+/// changed member called - the uses listed as safe when nothing there breaks
+fn scan_file(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Option<(usize, Vec<(Use, bool)>, Vec<Use>)> {
     let name = path.to_string_lossy().to_string();
     let syntax = if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") {
         Syntax::Typescript(TsSyntax { decorators: true, dts: name.ends_with(".d.ts"), ..Default::default() })
@@ -1405,7 +1439,36 @@ fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Op
             s.member_calls.push((m, l, n));
         }
     }
-    Some((s.imports, judge(&s)))
+    Some((s.imports, judge(&s), touches(&s)))
+}
+
+/// Where a file touches what changed: each changed export (or a changed member's owner) it imports, and each call of
+/// a changed member's name - as `safe` uses, kept where no finding is (`check_tree`)
+fn touches(s: &Scan) -> Vec<Use> {
+    let mut out: Vec<Use> = Vec::new();
+    let mut push = |spec: &str, export: &str, line: usize, note: String| {
+        if !out.iter().any(|u| u.line == line && u.export == export) {
+            out.push(Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: SAFE.into(), note, confidence: SYNTAX_ONLY.into() });
+        }
+    };
+    for (spec, changes) in s.targets {
+        for c in changes {
+            let (owner, member) = match c.name.split_once('.') {
+                Some((o, m)) => (o, Some(m)),
+                None => (c.name.as_str(), None),
+            };
+            for (_, _, l, _) in s.imported.iter().filter(|(sp, e, _, reexport)| sp == spec && e == owner && !reexport) {
+                push(spec, &c.name, *l, format!("imports `{owner}`"));
+            }
+            let Some(m) = member else { continue };
+            for (_, l, n) in s.member_calls.iter().filter(|(mm, _, _)| mm == m) {
+                let args = if *n == usize::MAX { String::new() } else { format!(", {n} argument{}", if *n == 1 { "" } else { "s" }) };
+                push(spec, &c.name, *l, format!("calls `.{m}(…)`{args}"));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.line.cmp(&b.line).then(a.export.cmp(&b.export)));
+    out
 }
 
 /// "passes 2 arguments: <reason>" (a spread's count isn't known: the reason alone)

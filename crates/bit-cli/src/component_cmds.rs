@@ -1567,9 +1567,11 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     }
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
-        let breaks: Vec<&bit_core::consumers::Use> = c.uses.iter().filter(|u| u.verdict == "breaks").collect();
-        let reviews = c.uses.iter().filter(|u| u.verdict != "breaks").count();
-        let files_of = |v: &str| c.uses.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+        // (the uses listed as safe are JSON's: who uses a changed export)
+        let findings: Vec<&bit_core::consumers::Use> = c.findings().collect();
+        let breaks: Vec<&bit_core::consumers::Use> = findings.iter().copied().filter(|u| u.verdict == "breaks").collect();
+        let reviews = findings.iter().filter(|u| u.verdict != "breaks").count();
+        let files_of = |v: &str| findings.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
         let to_review = if reviews > 0 { format!(" · {} to review", plural(reviews, "use")) } else { String::new() };
         // what a "breaks" rests on, when it isn't typed code TypeScript checked
         let tier = if c.confidence == bit_core::consumers::INFERRED_FROM_JS { " (inferred from JavaScript)" } else { "" };
@@ -1580,7 +1582,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
+        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if findings.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
         section(&c.kind, String::new(), c.target.clone());
         // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
         if let Some(t) = c.typescript.as_ref().filter(|t| !t.ran) {
@@ -1611,7 +1613,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         }
         // one line per file and change, with every line it's on (`pay.ts:1,3`; a long list cut short)
         let mut grouped: Vec<(Vec<usize>, &bit_core::consumers::Use)> = Vec::new();
-        for u in &c.uses {
+        for u in findings.iter().copied() {
             match grouped.iter_mut().find(|(_, g)| g.file == u.file && g.export == u.export && g.verdict == u.verdict && g.note == u.note) {
                 Some(g) => g.0.push(u.line),
                 None => grouped.push((vec![u.line], u)),

@@ -94,9 +94,9 @@ fn consumer(v: &Value) -> &Value {
     &v["consumers"][0]
 }
 
-/// (file, line, verdict) of each use
+/// (file, line, verdict) of each use to act on (not those listed as safe)
 fn uses(c: &Value) -> Vec<(String, u64, String)> {
-    c["uses"].as_array().unwrap().iter().map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["verdict"].as_str().unwrap().to_string())).collect()
+    c["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] != "safe").map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["verdict"].as_str().unwrap().to_string())).collect()
 }
 
 /// `knead(flour: Grams)` → `knead(flour: 500 | 1000)`: the call passing 250 breaks - not "safe" because it passes
