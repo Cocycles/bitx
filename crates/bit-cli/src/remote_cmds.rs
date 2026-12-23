@@ -1315,6 +1315,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     lifecycle_lines(&st, &r.lifecycle);
     let total = started.elapsed().as_millis();
     if r.up_to_date {
+        if r.links_restored > 0 {
+            let n = r.links_restored;
+            println!(" {} {}", st.green("✓"), st.bold(&format!("restored {n} missing or changed link{}", if n == 1 { "" } else { "s" })));
+        }
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
         core_aspects_note(&st, r.core_aspects_pending, prefetch);
         // Bit's runtime before the compile and config steps: they load the envs from it (on a fresh machine - a CI
