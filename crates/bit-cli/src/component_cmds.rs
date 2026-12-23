@@ -1467,7 +1467,22 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     let top = if details { usize::MAX } else { 8 };
     let org = r.lane_scope.split_once('.').map(|(o, _)| o.to_string()).unwrap_or_else(|| r.lane_scope.clone());
     // `teambit.dot-cloud/bit-cloud` → `dot-cloud/bit-cloud`: the organization is in the section title
-    let in_org = |id: &str| id.split('@').next().unwrap_or(id).strip_prefix(&format!("{org}.")).map(String::from).unwrap_or_else(|| id.split('@').next().unwrap_or(id).to_string());
+    // a repository of packages (no .bitmap): an unscoped package's id is only the default scope's (`my-scope/rxjs`) -
+    // named by its package instead
+    let manifest_mode = ws.is_manifest_mode();
+    let packages: std::collections::HashMap<String, String> = if manifest_mode {
+        ws.bitmap().map(|b| b.entries.iter().filter_map(|e| bit_core::impact::package_name(&ws.root.join(e.root_dir())).filter(|n| !n.starts_with('@')).map(|n| (e.id().to_string(), n))).collect()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let in_org = |id: &str| {
+        let bare = id.split('@').next().unwrap_or(id);
+        if let Some(p) = packages.get(bare) {
+            return p.clone();
+        }
+        bare.strip_prefix(&format!("{org}.")).map(String::from).unwrap_or_else(|| bare.to_string())
+    };
+    let unit = if manifest_mode { "package" } else { "component" };
     let in_scope = |id: &str| id.split('@').next().unwrap_or(id).split_once('/').map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string());
     // like status's sections: TITLE count  hint
     let section = |title: &str, count: String, hint: String| {
@@ -1487,7 +1502,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // the summary line: total, then where
     let others: usize = r.accounts.iter().map(|a| a.count).sum();
     let across: usize = r.scopes.iter().map(|s| s.count).sum();
-    let mut chips = vec![format!("{} {}", st.bold(&r.total.to_string()), if r.total == 1 { "component uses it" } else if r.seeds.len() == 1 { "components use it" } else { "components use them" })];
+    let mut chips = vec![format!("{} {}", st.bold(&r.total.to_string()), if r.total == 1 { format!("{unit} uses it") } else if r.seeds.len() == 1 { format!("{unit}s use it") } else { format!("{unit}s use them") })];
     if !r.components.is_empty() {
         chips.push(format!("{} in {}", st.bold(&r.components.len().to_string()), r.lane_scope));
     }
@@ -1501,7 +1516,9 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // the changes' own dependents among themselves: changing together, so checked together
     let within_n: usize = r.within.values().map(|v| v.len()).sum();
     if r.total == 0 {
-        println!("\n {}", st.dim(if within_n > 0 { "nothing outside these changes uses them, but they use each other (below)" } else { "nothing outside these changes uses them" }));
+        // (a repository with this one package: nothing else here to use it - `--repo` names repositories that do)
+        let alone = manifest_mode && r.seeds.len() == 1 && ws.bitmap().map(|b| b.entries.len() == 1).unwrap_or(false);
+        println!("\n {}", st.dim(if alone { "no other package in this repository (--repo <path> checks a repository that uses it)" } else if within_n > 0 { "nothing outside these changes uses them, but they use each other (below)" } else { "nothing outside these changes uses them" }));
     }
 
     // --base: what changed in each component's public API since the revision (removed first: what can break callers)

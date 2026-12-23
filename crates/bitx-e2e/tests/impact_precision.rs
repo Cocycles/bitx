@@ -206,6 +206,23 @@ fn a_type_guard_and_a_computed_member_are_not_changes_through_the_changed_class(
     assert!(v["typescript"]["uncompared"].is_null() && !v.to_string().contains("Symbol_key"), "{v}");
 }
 
+/// A plain clone of an unscoped package (`rxjs`): named by its package, not the default scope's id
+/// (`my-scope/rxjs`), and with no other package in the repository, said so - not "0 components use it"
+#[test]
+fn a_cloned_package_is_named_by_its_package() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "streamlib", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.write("index.ts", "export function first(n: number): number {\n  return n;\n}\n");
+    git(&h.ws, &["init", "-q"]);
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "init"]);
+    h.write("index.ts", "export function first(n: number, m: number): number {\n  return n + m;\n}\n");
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline"));
+    assert!(out.lines().next().unwrap().trim_end().ends_with("· streamlib") || out.contains("impact · streamlib "), "{out}");
+    assert!(out.contains("0 packages use it") && out.contains("no other package in this repository") && !out.contains("my-scope/"), "{out}");
+}
+
 /// A consumer on TypeScript 7 (the native compiler: its package has no compiler API - "Cannot read properties of
 /// undefined (reading 'ES2022')"): the workspace's TypeScript judges it, and the break is found
 #[test]
