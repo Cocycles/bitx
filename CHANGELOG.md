@@ -8,6 +8,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- The first `bitx start` after a `bitx install` no longer waits to ask every env how it previews (seconds per env:
+  about 15 s on a workspace with 179 components and 5 envs, against under a second after). The answers are kept when
+  the install resolved the same packages, and the install's background step asks the envs when it resolved others;
+  a start meanwhile waits for those answers instead of asking again. `bitx.log` has each step of start's loading,
+  with its time.
 - `~/.bitx/logs/bitx.log` has the warnings and errors of bitx's Node hosts: the build host (an env Bit couldn't load),
   the env host, and `start`'s preview dev servers - their bundlers' compile errors, a preview that failed or an env with
   no preview server of its own, an uncaught exception with its stack. It also has a compile's errors, one line per env.
