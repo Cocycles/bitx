@@ -19,6 +19,10 @@
 //! export alongside: it is reported, and replaced on `--migrate` (or a yes on a terminal), kept on `--keep-existing`
 //! with a warning, and an error otherwise.
 //!
+//! Component issues the workspace already has that would fail every run from the first (a dependency cycle, relative
+//! imports between components: `CODE_ISSUES`) are listed, and added to workspace.jsonc's `ignoreIssues` on
+//! `--ignore-existing-issues` or a yes on a terminal - said with what was added, never silently.
+//!
 //! Like `bitx ci sync --init` (bit_core::ci_sync::init) the templates are files (`templates/`, in `#@ part` sections)
 //! with the repository's default branch and the workspace's directory filled in.
 
@@ -107,6 +111,9 @@ pub struct InitOptions {
     /// `--release-mode`: how merges release (None: as the existing block says, else on merge - the release pull request
     /// is opted into)
     pub release_mode: Option<super::ReleaseMode>,
+    /// `--ignore-existing-issues`: add the components' existing issues that would fail every CI run to workspace.jsonc's
+    /// `ignoreIssues` without asking
+    pub ignore_existing_issues: bool,
 }
 
 /// What detection settled: the provider and why, or why it couldn't.
@@ -367,6 +374,9 @@ pub fn init(opts: InitOptions) -> Result<()> {
     // for then - a reminder of the secret instead of its steps (whether it's set isn't something bitx can read)
     let set_up = existing.as_deref().is_some_and(|t| t.lines().any(managed::is_start) && t.contains(ctx.token.secret.as_str()));
     let release_switched = existing.as_deref().is_some_and(|t| asks_release_pr(t) != ctx.release_pr);
+    // the components' issues that would fail every run from the first: listed, and added to ignoreIssues when asked
+    // (not when the hand-edited block stops init below: it writes nothing then)
+    let config = if edited && !opts.force && changed { None } else { offer_ignore_issues(&st, &ws, &opts, interactive, ctx.ws_dir.as_deref(), &mut std::io::stdin().lock())? };
     if !changed && edits.iter().all(|(r, _)| r == rel) {
         if edited {
             // (not compared with the template: it's the hand-edited block that's kept, not an up-to-date one)
@@ -374,7 +384,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
         } else {
             println!(" {} {rel} is up to date", st.green("✓"));
         }
-        print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed: false, release_switched });
+        print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed: false, release_switched, config });
         return Ok(());
     }
     if edited && !opts.force && changed {
@@ -444,17 +454,19 @@ pub fn init(opts: InitOptions) -> Result<()> {
             print_diff(&st, rel, old, &composed.text);
         }
     }
-    print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed, release_switched });
+    print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed, release_switched, config });
     Ok(())
 }
 
 /// What `print_steps` says: `set_up`, the file had bitx's block with the same secret (the one-time steps are done);
-/// `changed`, the file was written (it's to commit); `release_switched`, how merges release changed.
-#[derive(Clone, Copy)]
+/// `changed`, the file was written (it's to commit); `release_switched`, how merges release changed; `config`,
+/// workspace.jsonc's path from the repository root when init added ignoreIssues to it (it's to commit too).
+#[derive(Clone)]
 struct Steps {
     set_up: bool,
     changed: bool,
     release_switched: bool,
+    config: Option<String>,
 }
 
 /// The file bitx's blocks make of a provider's file (None: a new file, from the template's preamble).
@@ -579,6 +591,82 @@ fn confirm(input: &mut dyn std::io::BufRead, question: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
+/// The component issues `ci verify` (and every snap and tag) stops on that are the code's own. A CI runner installs
+/// before it checks, so what an install settles (missing packages, an env that isn't loaded) isn't offered, nor what
+/// only a local workspace has (a merge's conflicts, untracked files, removed dependencies).
+const CODE_ISSUES: [&str; 6] = ["CircularDependencies", "RelativeComponentsAuthored", "ImportNonMainFiles", "SelfReference", "MissingDependenciesOnFs", "UndeclaredDependencies"];
+
+/// The components' issues of [`CODE_ISSUES`]'s kinds, each with the components that have it, in that order (an issue
+/// an ignoreIssues already lifts isn't in the report).
+fn code_issues(report: &bit_core::status::StatusReport) -> Vec<(&'static str, Vec<String>)> {
+    let mut found: Vec<(&'static str, Vec<String>)> = CODE_ISSUES.iter().map(|t| (*t, Vec::new())).collect();
+    for c in &report.components {
+        for (t, _) in c.issue_list() {
+            if let Some((_, ids)) = found.iter_mut().find(|(k, _)| *k == t) {
+                ids.push(c.id.to_string());
+            }
+        }
+    }
+    found.retain(|(_, ids)| !ids.is_empty());
+    found
+}
+
+/// Lists the components' existing issues that would fail every CI run from the first and, on
+/// `--ignore-existing-issues` or a yes on a terminal, adds them to workspace.jsonc's `teambit.component/issues`
+/// `ignoreIssues`, saying what it added. Nothing is ignored without one of them. Some(workspace.jsonc's path from the
+/// repository root) when it was written.
+fn offer_ignore_issues(st: &Style, ws: &Workspace, opts: &InitOptions, interactive: bool, ws_dir: Option<&str>, input: &mut dyn std::io::BufRead) -> Result<Option<String>> {
+    let report = match bit_core::status::status(ws) {
+        Ok(r) => r,
+        Err(e) => {
+            println!(" {} couldn't check the components for issues CI would fail on: {}", st.yellow("⚠"), format!("{e:#}").lines().next().unwrap_or_default());
+            return Ok(None);
+        }
+    };
+    let found = code_issues(&report);
+    if found.is_empty() {
+        return Ok(None);
+    }
+    println!(" {} components already have issues that fail every CI run (ci verify, snap and tag stop on them):", st.yellow("⚠"));
+    for (t, ids) in &found {
+        const SHOWN: usize = 5;
+        let more = if ids.len() > SHOWN { format!(" and {} more", ids.len() - SHOWN) } else { String::new() };
+        let count = format!("{} component{}", ids.len(), if ids.len() == 1 { "" } else { "s" });
+        println!("     {}  {}", st.bold(t), st.dim(&format!("{count}: {}{more}", ids.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", "))));
+    }
+    let names: Vec<&str> = found.iter().map(|(t, _)| *t).collect();
+    let quoted = names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+    let entry = format!("\"teambit.component/issues\": {{ \"ignoreIssues\": [{quoted}] }}");
+    if opts.dry_run {
+        let how = if opts.ignore_existing_issues { "" } else { " with --ignore-existing-issues" };
+        println!(" {} dry-run: workspace.jsonc would get{how}: {entry}", st.yellow("◌"));
+        return Ok(None);
+    }
+    let yes = opts.ignore_existing_issues || (interactive && confirm(input, "ignore them in workspace.jsonc, so CI can pass until they're fixed?")?);
+    if !yes {
+        println!("   {}", st.dim(&format!("CI fails on them until they're fixed. To ignore them meanwhile: {BIT} ci init --ignore-existing-issues (adds {entry} to workspace.jsonc)")));
+        return Ok(None);
+    }
+    let path = ws.root.join(bit_core::workspace::WORKSPACE_JSONC);
+    let src = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+        Err(e) => return Err(e.into()),
+    };
+    let config = bit_core::workspace::jsonc::parse(&src)?;
+    let mut list: Vec<String> = config["teambit.component/issues"]["ignoreIssues"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    for n in &names {
+        if !list.iter().any(|l| l == n) {
+            list.push(n.to_string());
+        }
+    }
+    let out = bit_core::workspace::jsonc::set_value(&src, &["teambit.component/issues", "ignoreIssues"], &serde_json::json!(list))?;
+    std::fs::write(&path, out)?;
+    println!(" {} added to workspace.jsonc: {entry}", st.green("✓"));
+    println!("   {}", st.dim(&format!("{} no longer fail CI for any component (new ones too): remove them from ignoreIssues once they're fixed", names.join(", "))));
+    Ok(Some(ws_dir.map(|d| format!("{d}/workspace.jsonc")).unwrap_or_else(|| "workspace.jsonc".into())))
+}
+
 /// `--check`: the target's block (None: no provider settled, so none anywhere) against what bitx would write now,
 /// and the second exporters. An error (a non-zero exit) when missing, outdated or duplicated; a hand-edited block
 /// is only reported.
@@ -691,6 +779,12 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
     let scope = ws.work_scope().ok().flatten().map(|s| s.scope().to_string()).unwrap_or_else(|| "<your scope>".into());
     let db = &ctx.default_branch;
     let rel = provider.rel();
+    // the files to commit: the CI file, and workspace.jsonc when init added ignoreIssues to it
+    let add = match &how.config {
+        Some(c) if how.set_up && !how.changed => c.clone(),
+        Some(c) => format!("{rel} {c}"),
+        None => rel.to_string(),
+    };
     let secret = &ctx.token.secret;
     let scopes = super::token::bit_cloud_scopes(ws, &[]);
     let scopes = if scopes.is_empty() { vec![scope.clone()] } else { scopes };
@@ -704,7 +798,7 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
             format!("Add the CI/CD variable BIT_CI_PUSH_TOKEN (masked): a project access token with write_repository, for the .bitmap commit to {db} (Maintainer if {db} is protected)."),
             format!("Make the \"{p}\" status count: Settings → Merge requests → \"Pipelines must succeed\".", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged merge requests."),
-            format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
+            format!("Commit and push it: git add {add} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::Azure => vec![
             format!("Create the pipeline from {rel}: Pipelines → New pipeline → your repository → Existing Azure Pipelines YAML file."),
@@ -713,7 +807,7 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
             "The YAML maps System.AccessToken into the step (a classic pipeline: enable \"Allow scripts to access the OAuth token\" on the agent job).".into(),
             format!("Run it for pull requests: Project settings → Repositories → Policies → branch {db} → Build validation → this pipeline; then Status checks → add \"bitx-ci/{p}\" as required (it shows up after the first pull request's run).", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged pull requests."),
-            format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
+            format!("Commit and push it: git add {add} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::Bitbucket => vec![
             "Enable Pipelines: Repository settings → Pipelines → Settings → Enable Pipelines.".into(),
@@ -722,7 +816,7 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
             format!("Pipelines push the .bitmap commit to {db} with the clone's own credentials: let them through any branch restriction on {db}."),
             format!("Make the \"{p}\" build required: Repository settings → Branch restrictions → {db} → Merge checks → minimum successful builds.", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged pull requests."),
-            format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
+            format!("Commit and push it: git add {add} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::GitHub => vec![
             match &ctx.github_repo {
@@ -731,7 +825,7 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
             },
             format!("Make the \"{p}\" check required: Settings → Branches → branch protection of {db} → Require status checks → \"{p}\" (it shows up after the first pull request's run).", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged and closed pull requests."),
-            format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
+            format!("Commit and push it: git add {add} && git commit -m 'ci: Bit' && git push"),
         ],
     };
     // how merges release: on merge unless asked otherwise (the release pull request is opt-in)
@@ -750,8 +844,8 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
         if how.release_switched && !release.is_empty() {
             left.push(release);
         }
-        if how.changed {
-            left.push(format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"));
+        if how.changed || how.config.is_some() {
+            left.push(format!("Commit and push it: git add {add} && git commit -m 'ci: Bit' && git push"));
         }
         // (under the one "Next steps" heading above, with the secret's reminder below)
         for (i, s) in left.iter().enumerate() {
