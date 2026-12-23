@@ -1381,10 +1381,7 @@ impl Downloader {
                     ));
                 }
                 if !accept_published {
-                    return Err(anyhow!(
-                        "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
-                         {BIT} install --accept-registry-integrity accepts it and records it in bit.lock"
-                    ));
+                    return Err(anyhow!("{}", integrity_mismatch_message(&format!("{e:#}"), &published)));
                 }
                 let n = self
                     .fetch_from(regs, store, &registry, &regs.tarball_for(name, version).0, &published)
@@ -1718,6 +1715,36 @@ impl Default for Downloader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Where an install failure's message turns to the detail behind it (URLs, digests): `bitx install --verbose` prints
+/// it, the summary prints what's before it ([`failure_brief`]).
+pub const FAILURE_DETAIL: &str = " · detail: ";
+
+/// An install failure's message without its detail (see [`FAILURE_DETAIL`]).
+pub fn failure_brief(failure: &str) -> &str {
+    failure.split(FAILURE_DETAIL).next().unwrap_or(failure)
+}
+
+/// A recorded integrity no tarball the registry serves matches, said plainly: the locked tarball gone (404/410) with
+/// the registry's copy verifying against its `published` integrity, or else the registry serving another tarball - and
+/// the flag that accepts it. `failed`: the fetch's failure (URLs and digest prefixes), kept as the detail.
+fn integrity_mismatch_message(failed: &str, published: &str) -> String {
+    let (algo, hex) = integrity_digest(published).unwrap_or(("sha512", String::new()));
+    let prefix = &hex[..12.min(hex.len())];
+    // (`verify` says the digest of the bytes it got: the registry's copy is its published tarball when they agree)
+    let registry_copy_verifies = !prefix.is_empty() && failed.contains(&format!("got {prefix}…"));
+    // (the locked tarball's own answer is the first of the attempts: a 404 from another registry asked after it - the
+    // workspace's default one - says nothing about the locked tarball, which may have been served and not verified)
+    let locked = failed.split("; ").next().unwrap_or(failed);
+    let what = match (http_status(locked), registry_copy_verifies) {
+        (Some(s @ (404 | 410)), true) => format!("the locked tarball is gone ({s}); the registry's copy verifies against its published integrity"),
+        (_, true) => "the locked tarball isn't the registry's; the registry's copy verifies against its published integrity".to_string(),
+        _ => "the locked integrity matches no tarball the registry serves".to_string(),
+    };
+    format!(
+        "integrity check failed: {what}; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock){FAILURE_DETAIL}{failed}; the registry publishes {algo} {prefix}…"
+    )
 }
 
 pub(crate) fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
@@ -2168,6 +2195,35 @@ mod retry_tests {
         assert_eq!(packument_of_tarball(&bit_registry(), &bit).as_deref(), Some(format!("{}/@acme%2Futils", bit_registry()).as_str()));
         assert_eq!(packument_of_tarball("https://r/npm/", "https://r/npm/left-pad/-/left-pad-1.3.0.tgz").as_deref(), Some("https://r/npm/left-pad"));
         assert_eq!(packument_of_tarball("https://r/npm", "https://other/npm/left-pad/-/left-pad-1.3.0.tgz"), None);
+    }
+
+    /// A recorded integrity no tarball matches: said plainly (the locked tarball gone, the registry's copy verifying
+    /// against its published integrity), with the flag; the URLs and digests after the detail marker only. Still an
+    /// integrity failure, never "not found".
+    #[test]
+    fn an_integrity_mismatch_is_said_plainly_with_the_detail_after_it() {
+        use base64::Engine;
+        let digest: Vec<u8> = (0u8..64).collect();
+        let published = format!("sha512-{}", base64::engine::general_purpose::STANDARD.encode(&digest));
+        let prefix: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        let gone = format!("https://r/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found; https://cdn/x.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes)");
+        let m = integrity_mismatch_message(&gone, &published);
+        let brief = failure_brief(&m);
+        assert_eq!(
+            brief,
+            format!("integrity check failed: the locked tarball is gone (404); the registry's copy verifies against its published integrity; run `{BIT} install --accept-registry-integrity` to use the registry's (recorded in bit.lock)")
+        );
+        assert!(!brief.contains("https://") && !brief.contains(&prefix), "{brief}");
+        assert!(m.contains("https://cdn/x.tgz") && m.contains(&format!("the registry publishes sha512 {prefix}…")), "{m}");
+        assert!(!not_found(&anyhow!("{m}")));
+        // the locked tarball served (and not verified), then another registry's 404: not "gone"
+        let served = format!("integrity check failed (expected sha512 aaaaaaaaaaaa…, got {prefix}…, 10 bytes) (from http://r/npm); http://d/npm: http://d/npm/x/-/x-1.0.0.tgz responded with HTTP 404 Not Found");
+        assert!(failure_brief(&integrity_mismatch_message(&served, &published)).starts_with("integrity check failed: the locked tarball isn't the registry's; "));
+        // another tarball, not the registry's published one either: no claim about the registry's copy
+        let other = "https://r/x/-/x-1.0.0.tgz: integrity check failed (expected sha512 aaaaaaaaaaaa…, got bbbbbbbbbbbb…, 10 bytes)";
+        assert!(failure_brief(&integrity_mismatch_message(other, &published)).starts_with("integrity check failed: the locked integrity matches no tarball the registry serves; run "));
+        // a failure without detail is its own brief
+        assert_eq!(failure_brief("x@1.0.0: https://r/x responded with HTTP 404 Not Found"), "x@1.0.0: https://r/x responded with HTTP 404 Not Found");
     }
 
     /// Left out as not found: the registry's 404 for the request, or what a [`Decided`] failure settled - decided by the
