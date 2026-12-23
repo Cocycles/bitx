@@ -1586,7 +1586,12 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         }
         match &c.typescript {
             // (through the repo's own files too: more than import the packages - both said, so neither reads as wrong)
-            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() }))),
+            Some(t) if t.ran => {
+                println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() })));
+                if !t.unreached.is_empty() {
+                    println!("   {} {}", st.yellow("⚠"), st.dim(&format!("TypeScript couldn't reach the changed code of {} from here (its imports find another copy): those uses are syntax only", t.unreached.join(", "))));
+                }
+            }
             Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
             None => {}
         }

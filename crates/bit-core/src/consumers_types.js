@@ -72,7 +72,10 @@ function run(ts, req) {
   const t0 = Date.now();
   const wsRoot = real(req.wsRoot);
   const overlays = req.overlays.map((o) => ({ dir: real(o.dir), files: new Map(Object.entries(o.files)) }));
-  const packages = req.packages.map(([name, dir, main]) => ({ name, dir: real(dir), main: main && path.join(real(dir), main) }));
+  const packages = req.packages.map(([name, dir, main, subpaths]) => ({ name, dir: real(dir), main: main && path.join(real(dir), main), subpaths: new Map(Object.entries(subpaths || {}).map(([s, f]) => [s, path.join(real(dir), f)])) }));
+  // a path inside a node_modules folder below `dir`: an installed package, never the code at `dir` itself (a library
+  // repository's own node_modules holds older copies of it, installed for its tooling)
+  const installedBelow = (p, dir) => under(p, dir) && p.slice(dir.length).split(/[\\/]/).includes('node_modules');
   // the old source of a path in a changed component: its text, null (not a file then), or undefined (not overlaid)
   const overlaid = (p) => {
     if (!CODE.test(p)) return undefined;
@@ -82,6 +85,7 @@ function run(ts, req) {
         const rp = real(p);
         if (under(rp, o.dir)) r = rp;
       }
+      if (r !== undefined && installedBelow(r, o.dir)) r = undefined;
       if (r !== undefined) {
         const rel = path.relative(o.dir, r).split(path.sep).join('/');
         return o.files.has(rel) ? o.files.get(rel) : null;
@@ -89,7 +93,7 @@ function run(ts, req) {
     }
     return undefined;
   };
-  const inOverlay = (p) => overlays.some((o) => under(p, o.dir));
+  const inOverlay = (p) => overlays.some((o) => under(p, o.dir) && !installedBelow(p, o.dir));
 
   // the consumer's files by their compiler options: the nearest tsconfig.json up to its root
   const root = real(req.root);
@@ -136,8 +140,10 @@ function run(ts, req) {
   }
 
   const sourceCache = new Map();
+  const unreached = new Set();
   const out = { version: ts.version, checked: [], diags: [], ms: {} };
   for (const [k, g] of groups) judgeGroup(g, k);
+  out.unreached = [...unreached].sort();
   out.ms.total = Date.now() - t0;
   return out;
 
@@ -192,23 +198,31 @@ function run(ts, req) {
       let r = ts.resolveModuleName(name, containingFile, options, resolutionHost, cache, redirected, mode);
       const pkg = name.startsWith('.') ? undefined : workspacePackage(name);
       if (pkg) {
+        // the workspace's own code: under its root, not build output, and not an installed copy in a node_modules
+        // below it (an unbuilt library repository's node_modules often holds an older release of the library itself,
+        // for its tooling - resolving to it judged a consumer against the wrong version)
+        const ours = (f) => f && under(f, wsRoot) && !installedBelow(f, wsRoot) && !intoBuildOf(f, pkg);
         const got = r.resolvedModule && real(r.resolvedModule.resolvedFileName);
-        const intoBuild = got && intoBuildOf(got, pkg);
-        if (!got || !under(got, wsRoot) || intoBuild) {
+        if (!ours(got)) {
           let alt = ts.resolveModuleName(name, path.join(wsRoot, '__bitx_consumer__.ts'), options, resolutionHost, undefined, undefined, mode);
           const altFile = alt.resolvedModule && real(alt.resolvedModule.resolvedFileName);
-          if (!altFile || !under(altFile, wsRoot) || intoBuildOf(altFile, pkg)) {
+          if (!ours(altFile)) {
             alt = undefined;
-            if (name === pkg.name && pkg.main && fileExists(pkg.main)) {
-              alt = { resolvedModule: { resolvedFileName: pkg.main, extension: extensionOf(pkg.main), isExternalLibraryImport: false } };
+            const sub = name === pkg.name ? '.' : name.slice(pkg.name.length + 1);
+            const file = sub === '.' ? pkg.main : pkg.subpaths.get(sub);
+            if (file && fileExists(file)) {
+              alt = { resolvedModule: { resolvedFileName: file, extension: extensionOf(file), isExternalLibraryImport: false } };
             } else {
-              const sub = name === pkg.name ? '.' : './' + name.slice(pkg.name.length + 1);
-              const a = ts.resolveModuleName(sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
-              if (a.resolvedModule) alt = a;
+              const a = ts.resolveModuleName(sub === '.' ? '.' : './' + sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
+              if (a.resolvedModule && ours(real(a.resolvedModule.resolvedFileName))) alt = a;
             }
           }
           if (alt && alt.resolvedModule) {
             r = { ...alt, resolvedModule: { ...alt.resolvedModule, isExternalLibraryImport: false } };
+          } else {
+            // (the changed code couldn't be reached from the consumer: what it imports is another copy, and both
+            // programs read that one - said, not taken for "nothing breaks")
+            unreached.add(name);
           }
         }
       }

@@ -1,0 +1,110 @@
+//! `bitx impact --repo` / `--package` says "breaks" only where a type check confirms it. Each case recreates a
+//! pattern a field test of popular npm releases found reported as broken when it wasn't (a library repository's own
+//! node_modules holding an older copy of the library, ...); `scripts/impact-precision.sh` runs the real repositories.
+
+use crate::common;
+
+use common::Helper;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+}
+
+fn link(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(from, to).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(from, to).unwrap();
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// TypeScript 5 for the case, else None (the case says SKIPPED, or fails on CI)
+fn typescript(case: &str) -> Option<PathBuf> {
+    let ts = common::typescript_5_package();
+    if ts.is_none() {
+        common::skipped_without_typescript(case);
+    }
+    ts
+}
+
+/// A library repository like rxjs's: one package at its root (`@acme/stream`, its manifest naming build output that
+/// an unbuilt clone doesn't have - `dist/`), its source in `src/` with a subpath `./ops`, committed; `../app` imports
+/// `first` and `map` from it, compiled with `strict`.
+fn library(case: &str) -> Option<Helper> {
+    let ts = typescript(case)?;
+    let h = Helper::new();
+    h.remove(".bitmap");
+    let manifest = json!({
+        "name": "@acme/stream",
+        "version": "7.0.0",
+        "main": "./dist/cjs/index.js",
+        "types": "./dist/types/index.d.ts",
+        "exports": {
+            ".": { "types": "./dist/types/index.d.ts", "default": "./dist/cjs/index.js" },
+            "./ops": { "types": "./dist/types/ops/index.d.ts", "default": "./dist/cjs/ops/index.js" }
+        }
+    });
+    h.write("package.json", &manifest.to_string());
+    h.write("src/index.ts", "export class Stream<T> {\n  constructor(public value: T) {}\n  next(value?: T): void {\n    this.value = value as T;\n  }\n}\nexport function first<T>(s: Stream<T>): T {\n  return s.value;\n}\n");
+    h.write("src/ops/index.ts", "import { Stream } from '../index';\nexport function map<T, R>(s: Stream<T>, f: (v: T) => R): Stream<R> {\n  return new Stream(f(s.value));\n}\n");
+    link(&ts, &h.ws.join("node_modules/typescript"));
+    std::fs::write(h.ws.join(".gitignore"), "node_modules\n").unwrap();
+    git(&h.ws, &["init", "-q"]);
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-qm", "init"]);
+    let app = h.root.join("app");
+    write(&app.join("tsconfig.json"), &json!({ "compilerOptions": { "strict": true, "target": "es2022", "module": "esnext", "moduleResolution": "bundler" } }).to_string());
+    write(&app.join("src/read.ts"), "import { Stream, first } from '@acme/stream';\nimport { map } from '@acme/stream/ops';\n\nexport const n: number = first(map(new Stream('a'), (s) => s.length));\nexport function push(s: Stream<number>) {\n  s.next(1);\n}\n");
+    Some(h)
+}
+
+fn consumer(v: &Value) -> &Value {
+    &v["consumers"][0]
+}
+
+/// (file, line, verdict) of each use that isn't a safe one
+fn findings(c: &Value) -> Vec<(String, u64, String)> {
+    c["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] != "safe").map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["verdict"].as_str().unwrap().to_string())).collect()
+}
+
+/// The library repository's own node_modules holds an older release of the library (installed for its tooling),
+/// without `first` or the `./ops` subpath: TypeScript reads the repository's source - never that copy - so the app is
+/// safe (no "no exported member `first`"), and a real break - `next(value)` now required - is still found on its line.
+#[test]
+fn the_changed_library_resolves_to_its_source_not_a_nested_older_copy() {
+    let Some(h) = library(module_path!()) else { return };
+    let old = h.ws.join("node_modules/@acme/stream");
+    write(&old.join("package.json"), &json!({ "name": "@acme/stream", "version": "6.0.0", "types": "index.d.ts" }).to_string());
+    write(&old.join("index.d.ts"), "export declare class Stream<T> {\n  value: T;\n  constructor(value: T);\n}\n");
+    // no API change: safe, type-checked
+    h.write("src/index.ts", &h.read("src/index.ts").replace("this.value = value as T;", "this.value = value as T; // set"));
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    let c = consumer(&v);
+    assert_eq!(c["typescript"]["ran"], true, "{c}");
+    assert!(c["typescript"]["unreached"].is_null(), "{c}");
+    assert_eq!(findings(c), Vec::<(String, u64, String)>::new(), "{c}");
+    assert!(!c.to_string().contains("no exported member"), "{c}");
+    // `next(value?: T)` → `next(value: T)`: the app passes it - still safe; a call passing nothing breaks
+    h.write("src/index.ts", &h.read("src/index.ts").replace("next(value?: T)", "next(value: T)"));
+    write(&h.root.join("app/src/empty.ts"), "import { Stream } from '@acme/stream';\n\nexport function reset(s: Stream<number>) {\n  s.next();\n}\n");
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    let c = consumer(&v);
+    assert_eq!(findings(c), [("src/empty.ts".to_string(), 4, "breaks".to_string())], "{c}");
+}

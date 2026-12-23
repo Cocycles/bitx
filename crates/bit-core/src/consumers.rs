@@ -72,6 +72,10 @@ pub struct ConsumerTypes {
     pub checked: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// changed packages whose code TypeScript couldn't reach from the consumer (its imports found another copy): their
+    /// uses are syntax's
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<String>,
     pub ms: u64,
 }
 
@@ -141,12 +145,22 @@ impl Targets {
     }
 }
 
-/// What TypeScript reads to judge a consumer: the workspace's packages (name, directory, main file) and, for each
-/// changed component, its old code files (relative path → text) - read in place of the new ones.
+/// What TypeScript reads to judge a consumer: the workspace's packages and, for each changed component, its old code
+/// files (relative path → text) - read in place of the new ones.
 struct Judge {
     ws_root: PathBuf,
-    packages: Vec<(String, PathBuf, String)>,
+    packages: Vec<JudgePackage>,
     overlays: Vec<(PathBuf, BTreeMap<String, String>)>,
+}
+
+/// A workspace package as TypeScript resolves it from a consumer: its name, directory, main file, and each `exports`
+/// subpath's source file (`./operators` → `src/operators/index.ts`) - an unbuilt repository's manifest names build
+/// output that isn't there, and a consumer's import must reach the source, never another copy of the package
+struct JudgePackage {
+    name: String,
+    dir: PathBuf,
+    main: String,
+    subpaths: Vec<(String, String)>,
 }
 
 /// `api_changes` (by component id) as `Targets`: each component's package name (its package.json `name` in a
@@ -165,14 +179,17 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
         Err(e) => return Targets { error: Some(format!("the workspace's .bitmap couldn't be read, so the changed packages' names aren't known: {e:#}")), ..Default::default() },
     };
     let mut out = Targets::default();
-    let mut packages: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut packages: Vec<JudgePackage> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
     for e in &bitmap.entries {
         let id = e.id().to_string();
         match package_name(&ws.root, e) {
             Ok(n) => {
                 if !e.is_workspace_root() {
-                    packages.push((n.clone(), ws.root.join(e.root_dir()), e.main_file().to_string()));
+                    let dir = ws.root.join(e.root_dir());
+                    let pj: serde_json::Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+                    let subpaths = crate::workspace::manifest::npm_subpath_entries(&dir, &pj).into_iter().map(|(sub, file)| (sub.trim_start_matches("./").to_string(), file)).collect();
+                    packages.push(JudgePackage { name: n.clone(), main: e.main_file().to_string(), dir, subpaths });
                 }
                 names.insert(id, n);
             }
@@ -497,10 +514,12 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         match run_judge(j, dir, &files) {
             Ok(out) => {
                 let checked: BTreeSet<String> = out.checked.iter().cloned().collect();
-                // (what syntax judged breaking is TypeScript's to say; a change syntax left to review stays one)
+                let unreached = |spec: &str| out.unreached.iter().any(|u| spec == u || spec.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('/')));
+                // (what syntax judged breaking is TypeScript's to say; a change syntax left to review stays one - and a
+                // package TypeScript couldn't reach the changed code of stays syntax's)
                 for (file, uses) in per_file.iter_mut() {
                     if checked.contains(file) {
-                        uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review");
+                        uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review" || unreached(&u.package));
                     }
                 }
                 for d in &out.diags {
@@ -512,7 +531,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
                         list.push((u, false));
                     }
                 }
-                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, ms: started.elapsed().as_millis() as u64 });
+                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
             }
             Err(e) => {
                 crate::progress::log(&format!("impact --repo {label}: TypeScript didn't judge it: {e}"));
@@ -540,6 +559,8 @@ struct JudgeOut {
     checked: Vec<String>,
     #[serde(default)]
     diags: Vec<JudgeDiag>,
+    #[serde(default)]
+    unreached: Vec<String>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -578,7 +599,7 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
         "wsRoot": ws_root,
         "outside": !root.starts_with(&ws_root),
         "files": ts_files.iter().map(|f| abs(f)).collect::<Vec<_>>(),
-        "packages": j.packages.iter().map(|(n, d, m)| serde_json::json!([n, d, m])).collect::<Vec<_>>(),
+        "packages": j.packages.iter().map(|p| serde_json::json!([p.name, p.dir, p.main, p.subpaths.iter().cloned().collect::<BTreeMap<_, _>>()])).collect::<Vec<_>>(),
         "overlays": j.overlays.iter().map(|(d, files)| serde_json::json!({ "dir": abs(d), "files": files })).collect::<Vec<_>>(),
     });
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
