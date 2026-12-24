@@ -3540,13 +3540,22 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     };
     // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
     // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
+    // (and a Java build's workspace-root component - the root pom or Gradle settings, the build logic its modules
+    // share - has nothing of its own to build: its modules' builds build with it, and no env pipeline (Bit's
+    // runtime) loads for it)
+    let java_root = |e: &bit_core::workspace::BitMapEntry| bit_core::workspace::manifest::is_java_root(&ws.root, e.root_dir());
     let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
         js.into_iter().partition(|e| {
-            std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
+            !java_root(e)
+                && std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
         })
     } else {
         (js, Vec::new())
     };
+    let (roots, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = unbuilt.into_iter().partition(|e| java_root(e));
+    for e in roots {
+        println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to build in {}: the Java build's root, built with its modules", e.name())));
+    }
     if !unbuilt.is_empty() {
         let names: Vec<&str> = unbuilt.iter().map(|e| e.root_dir()).collect();
         let shown = if names.len() > 4 { format!("{} and {} more", names[..4].join(", "), names.len() - 4) } else { names.join(", ") };

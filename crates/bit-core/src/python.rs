@@ -616,11 +616,11 @@ fn run(cmd: &mut Command, cwd: &Path, what: &str) -> Result<bool> {
 }
 
 /// What decides the venv's contents: the projects, their manifests, the workspace's root manifest and lock, and
-/// which installer.
+/// which installer (`v2`: the `test` / `tests` groups installed too).
 fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
     let mut dirs = dirs.to_vec();
     dirs.sort();
-    let mut buf = format!("v1 uv={with_uv}\n");
+    let mut buf = format!("v2 uv={with_uv}\n");
     for f in [PYPROJECT, "uv.lock"].iter().map(|f| root.join(f)).chain(dirs.iter().map(|d| root.join(d).join(PYPROJECT))) {
         buf.push_str(&f.to_string_lossy());
         buf.push('\n');
@@ -629,14 +629,15 @@ fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
     crate::hash::sha1_hex(buf.as_bytes())
 }
 
-/// What a project develops with, as `uv sync` installs it: its `dev` dependency group, and its `dev` / `test` /
-/// `tests` extras (optional dependencies).
-fn dev_dependencies(dir: &Path) -> (Vec<&'static str>, bool) {
-    let Some(v) = read_pyproject(dir) else { return (Vec::new(), false) };
-    let extras = v.get("project").and_then(|p| p.get("optional-dependencies")).and_then(|o| o.as_table());
-    let extras: Vec<&'static str> = ["dev", "test", "tests"].into_iter().filter(|e| extras.is_some_and(|t| t.contains_key(*e))).collect();
-    let group = v.get("dependency-groups").and_then(|g| g.get("dev")).is_some();
-    (extras, group)
+/// What a project develops and tests with: its `dev` / `test` / `tests` dependency groups (`uv sync` installs `dev`;
+/// many projects keep pytest in a `tests` group) and extras (optional dependencies) - (extras, groups).
+fn dev_dependencies(dir: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+    let Some(v) = read_pyproject(dir) else { return (Vec::new(), Vec::new()) };
+    let named = |t: Option<&toml::Value>| -> Vec<&'static str> {
+        let t = t.and_then(|t| t.as_table());
+        ["dev", "test", "tests"].into_iter().filter(|e| t.is_some_and(|t| t.contains_key(*e))).collect()
+    };
+    (named(v.get("project").and_then(|p| p.get("optional-dependencies"))), named(v.get("dependency-groups")))
 }
 
 /// pip installs dependency groups (`--group`) from 25.1
@@ -662,10 +663,10 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
     let editables = |cmd: &mut Command, groups: bool| {
         for d in dirs {
             let path = if d == "." { ".".to_string() } else { format!("./{d}") };
-            let (extras, group) = dev_dependencies(&root.join(d));
+            let (extras, dev_groups) = dev_dependencies(&root.join(d));
             cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
-            if group && groups {
-                cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:dev"));
+            for g in dev_groups.iter().filter(|_| groups) {
+                cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:{g}"));
             }
         }
     };
@@ -1192,7 +1193,7 @@ pub fn pytest(root: &Path) -> Result<PathBuf> {
     let python = python(root)?;
     let ok = Command::new(&python).args(["-c", "import pytest"]).current_dir(root).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !ok {
-        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev` dependency group, or optional dependencies), then {BIT} install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
+        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev`, `test` or `tests` dependency group or extra), then {BIT} install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
     }
     Ok(python)
 }
@@ -1244,6 +1245,15 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bitx-python-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn what_a_project_tests_with_comes_from_its_dev_and_test_groups_and_extras() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"cli\"\n\n[project.optional-dependencies]\ntest = [\"pytest\"]\nfast = [\"uvloop\"]\n\n[dependency-groups]\ndev = [\"ruff\"]\ntests = [\"pytest\"]\ndocs = [\"sphinx\"]\n").unwrap();
+        assert_eq!(dev_dependencies(&d), (vec!["test"], vec!["dev", "tests"]));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"cli\"\n").unwrap();
+        assert_eq!(dev_dependencies(&d), (vec![], vec![]));
     }
 
     #[test]

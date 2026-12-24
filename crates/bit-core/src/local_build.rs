@@ -1818,7 +1818,7 @@ fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
     if env.tests_off(dir) {
         return Vec::new();
     }
-    let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+    let set = crate::fs_version::strict_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .build()
         .flatten()

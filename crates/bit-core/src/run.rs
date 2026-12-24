@@ -60,7 +60,19 @@ fn run_core(ws: &Workspace, app: &App, t: crate::toolchain::Toolchain, port: Opt
         Toolchain::Python => {
             let v = crate::python::read_pyproject(&dir).ok_or_else(|| anyhow!("{}: no pyproject.toml", app.id))?;
             let script = v.get("project").and_then(|p| p.get("scripts")).and_then(|s| s.as_table()).and_then(|s| s.iter().next()).map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()));
-            let (name, target) = script.ok_or_else(|| anyhow!("{}: its pyproject.toml has no [project.scripts] entry to run", app.id))?;
+            let Some((name, target)) = script else {
+                // a web service without a script: its framework's own server, as its docs run it
+                let args = framework_server(&dir, port).ok_or_else(|| anyhow!("{}: its pyproject.toml has no [project.scripts] entry to run, and no Flask, FastAPI or Django app it serves", app.id))?;
+                if matches!(crate::python::install(&ws.root, std::slice::from_ref(&app.root_dir), false)?, crate::toolchain::Installed::Failed) {
+                    bail!("{}: installing it into the workspace's .venv failed (the installer's output above)", app.id);
+                }
+                let mut c = std::process::Command::new(crate::python::python(&ws.root)?);
+                c.args(&args).current_dir(&dir);
+                if let Some(p) = port {
+                    c.env("PORT", p.to_string());
+                }
+                return run_foreground(&mut c, &app.name);
+            };
             match crate::tools::find(Tool::Uv) {
                 Some(uv) => {
                     let mut c = std::process::Command::new(uv);
@@ -86,6 +98,30 @@ fn run_core(ws: &Workspace, app: &App, t: crate::toolchain::Toolchain, port: Opt
         cmd.env("PORT", p.to_string());
     }
     run_foreground(&mut cmd, &app.name)
+}
+
+/// The interpreter's arguments serving a Python web service that declares no script, by its framework: Flask's
+/// `flask --app <package> run`, FastAPI's `fastapi run` (it finds `main.py`, `app.py`, `app/main.py`…), Django's
+/// `manage.py runserver`. None when it uses none of them.
+fn framework_server(dir: &std::path::Path, port: Option<u16>) -> Option<Vec<String>> {
+    let deps = crate::python::requirement_names(dir);
+    let uses = |n: &str| deps.iter().any(|d| d == n);
+    let port_args = |flag: &str| port.map(|p| vec![flag.to_string(), p.to_string()]).unwrap_or_default();
+    let mut args: Vec<String>;
+    if dir.join("manage.py").is_file() && uses("django") {
+        args = vec!["manage.py".into(), "runserver".into()];
+        args.extend(port.map(|p| p.to_string()));
+    } else if uses("fastapi") {
+        args = vec!["-m".into(), "fastapi".into(), "run".into()];
+        args.extend(port_args("--port"));
+    } else if uses("flask") {
+        let module = crate::python::top_level_modules(dir).into_iter().next()?;
+        args = vec!["-m".into(), "flask".into(), "--app".into(), module, "run".into()];
+        args.extend(port_args("--port"));
+    } else {
+        return None;
+    }
+    Some(args)
 }
 
 fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>) -> Result<i32> {
@@ -268,6 +304,26 @@ mod tests {
     fn write(p: &Path, s: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn a_python_service_without_a_script_runs_its_frameworks_server() {
+        let root = std::env::temp_dir().join(format!("bitx-run-framework-{}", uuid::Uuid::new_v4().simple()));
+        let flask = root.join("blog");
+        write(&flask.join("pyproject.toml"), "[project]\nname = \"blog\"\ndependencies = [\"flask>=3\"]\n");
+        write(&flask.join("blog/__init__.py"), "def create_app(): ...\n");
+        assert_eq!(super::framework_server(&flask, Some(5100)).unwrap(), ["-m", "flask", "--app", "blog", "run", "--port", "5100"]);
+        let api = root.join("api");
+        write(&api.join("pyproject.toml"), "[project]\nname = \"api\"\ndependencies = [\"fastapi[standard]<1.0\"]\n");
+        assert_eq!(super::framework_server(&api, None).unwrap(), ["-m", "fastapi", "run"]);
+        let site = root.join("site");
+        write(&site.join("pyproject.toml"), "[project]\nname = \"site\"\ndependencies = [\"Django\"]\n");
+        write(&site.join("manage.py"), "");
+        assert_eq!(super::framework_server(&site, Some(8001)).unwrap(), ["manage.py", "runserver", "8001"]);
+        let lib = root.join("lib");
+        write(&lib.join("pyproject.toml"), "[project]\nname = \"lib\"\ndependencies = [\"httpx\"]\n");
+        assert_eq!(super::framework_server(&lib, None), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// An aspect Bit loads from its scope capsules (no dependencies installed there) resolves at the workspace's

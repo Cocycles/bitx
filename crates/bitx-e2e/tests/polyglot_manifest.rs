@@ -647,3 +647,86 @@ fn a_crate_records_the_registries_its_manifest_publishes_to() {
     let (t, _) = head_graph(&h, "my-scope/tool");
     assert_eq!(dr(&t)["publish"], false, "{t}");
 }
+
+fn has_pytest() -> bool {
+    common::python().args(["-c", "import pytest"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// A single-project repository: the Python project is the workspace's root. Its files are its own (not bitx's
+/// workspace.jsonc and bit.lock), and compile byte-compiles it like any other project.
+#[test]
+fn a_root_python_project_compiles_and_bitxs_own_files_dont_modify_it() {
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("pyproject.toml", "[project]\nname = \"acme-cli\"\nversion = \"1.0.0\"\n");
+    h.write("src/acme_cli/__init__.py", "def main() -> int:\n    return 0\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    // (workspace.jsonc changed, bit.lock written: bitx's files, not the project's)
+    enable_languages(&h);
+    let v = h.status();
+    let changed = Command::new("git").args(["status", "--porcelain"]).current_dir(&h.ws).output().unwrap();
+    assert_eq!(unit(&v["units"], "my-scope/acme-cli")["modified"], false, "{v}\n{}", String::from_utf8_lossy(&changed.stdout));
+    let out = h.run("compile");
+    assert!(out.ok && out.out.contains("python -m compileall") && out.out.contains("compiled 1"), "{}", out.out);
+    h.write("src/acme_cli/__init__.py", "def main() -> int\n    return 0\n");
+    let out = h.run("compile");
+    assert!(!out.ok && out.out.contains("my-scope/acme-cli"), "{}", out.out);
+}
+
+/// Each project's tests run from its own folder, as its own `pytest` runs them (what its code reads relative to it),
+/// and a file in a folder named like a test file (`tests/test_apps/app.py`) isn't a test file.
+#[test]
+fn pytest_runs_each_project_from_its_own_folder() {
+    if !has_python() || !has_pytest() {
+        eprintln!("skipped: no Python with pytest on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"languages\": [\"python\", \"java\"],", "\"languages\": [\"python\", \"java\"],\n    \"components\": [\"services/*\"],", 1));
+    h.write("pyproject.toml", "[project]\nname = \"acme-lib\"\nversion = \"1.0.0\"\n");
+    h.write("src/acme_lib/__init__.py", "X = 1\n");
+    h.write("tests/test_lib.py", "def test_lib():\n    assert True\n");
+    // an app a test loads, in a folder named like a test file: pytest would fail to collect it
+    h.write("tests/test_apps/app.py", "raise ImportError('not a test')\n");
+    h.write("services/api/pyproject.toml", "[project]\nname = \"api\"\nversion = \"0.1.0\"\n");
+    h.write("services/api/api/__init__.py", "");
+    h.write("services/api/settings.txt", "ok\n");
+    h.write("services/api/tests/test_api.py", "def test_reads_its_settings():\n    assert open('settings.txt').read() == 'ok\\n'\n");
+    // pytest from the machine's Python (no install here)
+    let out = h.run("test -u");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("2 Python projects") && out.out.contains("2 test files"), "{}", out.out);
+}
+
+/// A Maven build's root component (its root pom, shared by its modules) has nothing of its own to build: no env
+/// pipeline, and no Bit runtime, for it.
+#[test]
+fn a_java_builds_root_component_builds_nothing() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>money</module>\n  </modules>\n</project>\n");
+    h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>\n  <artifactId>money</artifactId>\n</project>\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {}\n");
+    let out = h.run("build my-scope/shop");
+    assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
+    assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+}

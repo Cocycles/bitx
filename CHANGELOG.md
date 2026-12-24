@@ -6,6 +6,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- Python, Java and Rust components in real repositories:
+  - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
+    crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
+    into itself, deeper each time, and kept its own `[workspace]` table (a second workspace root). It now takes the
+    crate's own files, as `cargo package` does, and is a member of the workspace its build lays out.
+  - `bitx build` and `ci verify` no longer load Bit's runtime (a 2 GB download on a fresh machine) for a Maven or
+    Gradle build's root component. It has nothing of its own to build: its modules' builds build with it.
+  - `bitx compile` compiles a Python project, crate or Java module at the workspace's root (a single-project
+    repository's), which it skipped.
+  - `bitx test` runs each Python project's tests from the project's own folder, as `pytest` there does: tests and
+    code reading files relative to it (a settings file) failed when run from the workspace's root. A file under a
+    folder named like a test file (`tests/test_apps/app.py`) is no longer taken for a test file, in Python and Java,
+    and a project at the workspace's root no longer runs the tests of a project in a folder under it as its own.
+  - `bitx install` installs a Python project's `test` and `tests` dependency groups, as it did its `dev` group and
+    `dev` / `test` / `tests` extras: pytest kept in a `tests` group wasn't installed, and `bitx test` didn't run.
+  - `bitx run` runs a Python web service that declares no script with its framework's own server: Flask's
+    `flask --app <package> run`, FastAPI's `fastapi run`, Django's `manage.py runserver`.
+  - A Python library that also ships a command (`[project.scripts]`), and says it's a library by its classifiers
+    (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
+  - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
+    `node_modules` no longer show the component at the workspace's root as modified.
+
 ## [0.1.0-beta.5] - 2026-12-23
 
 Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without

@@ -409,11 +409,18 @@ impl CoreEnv for Python {
             return run_repo_command(&ws.root, &cmd);
         }
         let python = crate::python::pytest(&ws.root)?;
-        let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
-        let status = crate::test_runner::exec(
-            std::process::Command::new(python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root),
-        )?;
-        Ok(status.success())
+        // each project's tests from its own folder, as its own `pytest` runs them: what its code and tests read
+        // relative to the working directory (a settings file `../.env`, fixtures) is found
+        let mut ok = true;
+        for (dir, specs) in components {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            let specs: Vec<&str> = specs.iter().map(|s| s.strip_prefix(prefix.as_str()).unwrap_or(s)).collect();
+            let status = crate::test_runner::exec(
+                std::process::Command::new(&python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(ws.root.join(dir)),
+            )?;
+            ok &= status.success();
+        }
+        Ok(ok)
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {

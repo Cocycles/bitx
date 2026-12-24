@@ -383,6 +383,13 @@ pub fn lay_out_from_tree(root: &Path, dirs: &[String], out: &Path) -> Result<Lai
         copy_package(&root.join(dir), &cap)?;
         let resolved = resolved_manifest(root, &root.join(dir)).unwrap_or(std::fs::read_to_string(root.join(dir).join("Cargo.toml"))?);
         let mut m: toml::Table = toml::from_str(&resolved)?;
+        // (a crate at the root of its Cargo workspace is a member of the laid-out one: its own workspace table would
+        // be a second root, and its [patch] / [profile] are the laid-out workspace's below)
+        if dir == "." {
+            for k in ["workspace", "patch", "profile"] {
+                m.remove(k);
+            }
+        }
         let point = |t: &mut toml::Table| {
             for (key, spec) in t.iter_mut() {
                 let Some(spec) = spec.as_table_mut() else { continue };
@@ -606,17 +613,42 @@ fn normalize(p: &Path, root: &Path) -> Option<String> {
 }
 
 
-/// The package's own files (no build output).
+/// The package's own files (no build output), as `cargo package` takes them: not a folder holding another package
+/// (a crate at the root of a Cargo workspace has the other crates below it), nor `.git`, `node_modules` or the
+/// output folder itself (a root crate's build lays it out inside the repository).
 fn copy_package(src: &Path, dest: &Path) -> Result<()> {
-    for entry in ignore::WalkBuilder::new(src).hidden(false).git_ignore(true).build().flatten() {
+    // (the output folder needn't exist yet: its parent's real path)
+    let dest_abs = match (dest.parent().map(crate::platform::Canonical::canonical), dest.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => dest.to_path_buf(),
+    };
+    let walk = ignore::WalkBuilder::new(src)
+        .hidden(false)
+        .git_ignore(true)
+        .filter_entry(move |e| {
+            if e.depth() == 0 || !e.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
+            let name = e.file_name();
+            if name == ".git" || name == "node_modules" || (e.depth() == 1 && name == "target") || e.path().join("Cargo.toml").is_file() {
+                return false;
+            }
+            !crate::platform::Canonical::canonical(e.path()).is_ok_and(|p| dest_abs.starts_with(&p) || p.starts_with(&dest_abs))
+        })
+        .build();
+    for entry in walk.flatten() {
         let p = entry.path();
         let rel = p.strip_prefix(src).unwrap();
-        if rel.as_os_str().is_empty() || rel.starts_with("target") {
+        if rel.as_os_str().is_empty() {
             continue;
         }
         let out = dest.join(rel);
+        // (folders made for the files in them: one holding only another crate isn't made)
         if entry.file_type().is_some_and(|t| t.is_dir()) {
-            std::fs::create_dir_all(&out)?;
+            continue;
+        } else if entry.path_is_symlink() && !p.is_file() {
+            // (a link to a folder - a packaging recipe pointing at another - or to nothing: no source of the crate's)
+            continue;
         } else {
             if let Some(d) = out.parent() {
                 std::fs::create_dir_all(d)?;
@@ -751,6 +783,36 @@ mod tests {
         assert_eq!(v["dependencies"]["util"]["path"].as_str(), Some("../util"), "{out}");
         assert_eq!(v["dependencies"]["serde"].as_str(), Some("1"), "{out}");
         assert_eq!(v["lints"]["rust"]["unsafe_code"].as_str(), Some("warn"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_root_crate_lays_out_without_the_other_crates_or_its_own_output() {
+        // a binary crate at the root of a Cargo workspace, its build output laid out inside the repository
+        let d = std::env::temp_dir().join(format!("bitx-cargo-root-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("crates/core/src")).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\n[dependencies]\ncore = { path = \"crates/core\" }\n\n[workspace]\nmembers = [\"crates/core\"]\n").unwrap();
+        std::fs::write(d.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(d.join("tests/cli.rs"), "#[test]\nfn t() {}\n").unwrap();
+        std::fs::write(d.join("crates/core/Cargo.toml"), "[package]\nname = \"core\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(d.join("crates/core/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        // a link to a folder (a packaging recipe pointing at another)
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("crates", d.join("Formula")).unwrap();
+        let out = d.join("node_modules/.cache/bitx/build/.cargo-workspace");
+        super::lay_out_from_tree(&d, &[".".to_string()], &out).unwrap();
+        // twice: the first layout is under the repository now, and isn't copied into the second
+        super::lay_out_from_tree(&d, &[".".to_string()], &out).unwrap();
+        assert!(out.join("app/src/main.rs").is_file());
+        assert!(out.join("app/tests/cli.rs").is_file());
+        assert!(!out.join("app/node_modules").exists());
+        assert!(!out.join("app/crates").exists(), "the other crate is laid out on its own");
+        assert!(out.join("core/src/lib.rs").is_file());
+        let m: toml::Table = toml::from_str(&std::fs::read_to_string(out.join("app/Cargo.toml")).unwrap()).unwrap();
+        assert_eq!(m["dependencies"]["core"]["path"].as_str(), Some("../core"));
+        assert!(!m.contains_key("workspace"), "a member of the laid-out workspace, not a second root");
         let _ = std::fs::remove_dir_all(&d);
     }
 
