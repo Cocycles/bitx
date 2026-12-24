@@ -11,15 +11,18 @@ const { createRequire } = require('module');
 const fs = require('fs');
 const path = require('path');
 
+// (`typescript` 7 is the native compiler: its package exports no compiler API - its JavaScript one beside it is used)
 function loadTypeScript(root) {
   const fromRoot = createRequire(path.join(root, 'package.json'));
-  try {
-    return fromRoot('typescript');
-  } catch {
-    const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
-    const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
-    return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
+  for (const name of ['typescript', '@typescript/typescript6', 'typescript6']) {
+    try {
+      const ts = fromRoot(name);
+      if (ts && typeof ts.createProgram === 'function') return ts;
+    } catch {}
   }
+  const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
+  const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
+  return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
 }
 
 let input = '';
@@ -144,6 +147,12 @@ function judge(ts, item, program) {
         if (prop) break;
       }
     }
+    // a computed name (`[Symbol.iterator]`): TypeScript names the member by its key (`__@iterator@12`) - found by the
+    // name it's written with
+    if (!prop && instance && member.startsWith('[')) {
+      const written = (p) => (p.declarations || []).some((d) => d.name && ts.isComputedPropertyName(d.name) && d.name.getText().replace(/\s+/g, '') === member.replace(/\s+/g, ''));
+      prop = checker.getPropertiesOfType(instance).find(written) || (isValue(sym) ? checker.getPropertiesOfType(checker.getTypeOfSymbolAtLocation(sym, side.sf)).find(written) : undefined);
+    }
     return { type: prop ? checker.getTypeOfSymbolAtLocation(prop, side.sf) : null, prop: prop || null };
   };
   // whether an export is a class, or a value that constructs instances (what has members `new` gives)
@@ -204,6 +213,9 @@ function judge(ts, item, program) {
     }
     for (const sig of [...checker.getSignaturesOfType(t, ts.SignatureKind.Call), ...checker.getSignaturesOfType(t, ts.SignatureKind.Construct)]) {
       parts.push(checker.getReturnTypeOfSignature(sig));
+      // (a type guard's type too: `obj is Observable<unknown>` returns a boolean)
+      const predicate = checker.getTypePredicateOfSignature && checker.getTypePredicateOfSignature(sig);
+      if (predicate && predicate.type) parts.push(predicate.type);
       for (const p of sig.parameters) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
     }
     return parts.some((x) => walkTreeTypes(x, seen, depth + 1));
@@ -317,7 +329,7 @@ function judge(ts, item, program) {
         for (let i = 0; i < otp.length; i++) {
           const [oc0, nc0] = [checker.getBaseConstraintOfType(otp[i]), checker.getBaseConstraintOfType(ntp[i])];
           if (!oc0 || !nc0 || namesTreeTypes(oc0) || namesTreeTypes(nc0)) continue;
-          if (!checker.isTypeAssignableTo(oc0, nc0)) return `type parameter \`${String(ntp[i].symbol ? ntp[i].symbol.escapedName : i + 1)}\`: its constraint narrowed: ${short(shown(oc0))} → ${short(shown(nc0))}`;
+          if (!checker.isTypeAssignableTo(oc0, nc0)) return `type parameter \`${String(ntp[i].symbol ? ntp[i].symbol.escapedName : i + 1)}\`: its constraint narrowed: ${pair(shown(oc0), shown(nc0))}`;
         }
       }
       const count = Math.min(os.parameters.length, ns.parameters.length);
@@ -367,6 +379,15 @@ function judge(ts, item, program) {
       }
       continue;
     }
+    // a member whose computed name's key isn't a literal or a unique symbol (`[Symbol_observable]` of a
+    // `string | symbol`): TypeScript gives the class no such member in either version - nothing typed code can reach
+    if (!o && !n && change.change !== 'removed' && change.name.includes('.') && change.parentKind && splitMember(change.name)[1].startsWith('[')) {
+      const ownerOf = (side) => resolve(side.map.get(splitMember(change.name)[0]));
+      if (ownerOf(before) && ownerOf(after)) {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: 'not a member TypeScript sees: its computed key isn\'t a literal or unique symbol (TypeScript)' });
+        continue;
+      }
+    }
     if (!o || !n) continue;
     const [om, nm] = [memberOf(before, change).prop, memberOf(after, change).prop];
     // an enum member's value: its literal type prints by name (`TimeUnit.MINUTES`) in both versions, whatever its
@@ -407,9 +428,11 @@ function judge(ts, item, program) {
       if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) return t.types.some((x) => isAny(x, depth + 1));
       return checker.getSignaturesOfType(t, ts.SignatureKind.Call).some((sig) => isAny(checker.getReturnTypeOfSignature(sig), depth + 1) || sig.parameters.some((p) => isAny(typeOfProp(p), depth + 1)));
     };
-    const unknown = isAny(o) || isAny(n);
+    // (deeper than that, `any` where the two differ: one side's type unresolved - `{initialData: any}` against the
+    // type the other resolved - is no verdict either)
+    const unknown = isAny(o) || isAny(n) || anyWhereDiffers(ot, nt);
     if (unknown && ot !== nt) {
-      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `type changed, with \`any\` in it: assignability can't judge it (TypeScript): ${short(ot)} → ${short(nt)}`, before: short(ot), after: short(nt) });
+      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `type changed, with \`any\` in it: assignability can't judge it (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
     // a member gone, or a member's type narrowed where it's set: breaking, whatever assignability says - and checked
@@ -433,7 +456,7 @@ function judge(ts, item, program) {
     }
     // it doesn't fit, but the comparison crossed types compared by identity: not a verdict
     if (!fits && (namesTreeTypes(o) || namesTreeTypes(n))) {
-      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${short(ot)} → ${short(nt)}`, before: short(ot), after: short(nt) });
+      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `TypeScript compares the types it names by identity across the two versions (enums, classes, unique symbols, type parameters): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
     // an interface consumers implement and hand to the package (a plugin, callback object, adapter, options object):
@@ -451,12 +474,12 @@ function judge(ts, item, program) {
         if (nRet.flags & ts.TypeFlags.Void || checker.isTypeAssignableTo(oRet, nRet)) {
           out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `what implementations of \`${owner}\` receive changed, what they return still fits (TypeScript)`, before: short(ot), after: short(nt) });
         } else {
-          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${short(text(oRet))} → ${short(text(nRet))}`, before: short(ot), after: short(nt) });
+          out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\`: what it returns must now be narrower (TypeScript): ${pair(text(oRet), text(nRet))}`, before: short(ot), after: short(nt) });
         }
       } else if (takes) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: `implementations of \`${owner}\` still fit (TypeScript)`, before: short(ot), after: short(nt) });
       } else {
-        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\` (TypeScript): ${short(ot)} → ${short(nt)}`, before: short(ot), after: short(nt) });
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `breaks code that implements \`${owner}\` (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       }
       continue;
     }
@@ -474,7 +497,7 @@ function judge(ts, item, program) {
     // a type they write against
     const literal = (t) => /^"[^"]*"$|^'[^']*'$|^-?\d[\d.]*$/.test(t);
     if (literal(ot) && literal(nt) && (change.kind === 'variable' || change.parentKind === 'class')) {
-      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `a constant's value changed (TypeScript): ${short(ot)} → ${short(nt)}`, before: short(ot), after: short(nt) });
+      out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `a constant's value changed (TypeScript): ${pair(ot, nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
     const shape = change.kind === 'type' || change.kind === 'interface' || (['property', 'method', 'getter', 'setter'].includes(change.kind) && (change.parentKind === 'interface' || change.parentKind === 'type'));
@@ -491,19 +514,19 @@ function judge(ts, item, program) {
       // consumers both create values of a shape and read them
       if (fits && readOnly) [verdict, reason] = ['compatible', `narrower (TypeScript): only this package implements \`${member[0]}\`, code outside reads it`];
       // (code outside only reads it: more values than it handles)
-      else if (widened && readOnly) [verdict, reason] = ['breaking', `wider (TypeScript): only this package implements \`${member[0]}\`, code outside reading it may get values it doesn't handle: ${short(ot)} → ${short(nt)}`];
+      else if (widened && readOnly) [verdict, reason] = ['breaking', `wider (TypeScript): only this package implements \`${member[0]}\`, code outside reading it may get values it doesn't handle: ${pair(ot, nt)}`];
       // (a value code outside created - an object literal, JSX props, an argument - that the new type rejects: a
       // literal dropped from a union, a member now required)
-      else if (fits) [verdict, reason] = ['breaking', `narrower (TypeScript): code reading it is fine, code creating it no longer fits: ${short(ot)} → ${short(nt)}`];
+      else if (fits) [verdict, reason] = ['breaking', `narrower (TypeScript): code reading it is fine, code creating it no longer fits: ${pair(ot, nt)}`];
       // (code creating it - object literals, JSX props, arguments - still compiles: new values to pass)
       else if (widened) [verdict, reason] = ['feature', 'wider (TypeScript): code creating it is fine; code reading it may get more than it handles'];
-      else [verdict, reason] = ['breaking', `type changed incompatibly (TypeScript): ${short(ot)} → ${short(nt)}`];
+      else [verdict, reason] = ['breaking', `type changed incompatibly (TypeScript): ${pair(ot, nt)}`];
     } else if (fits) {
       [verdict, reason] = ['feature', 'the new type fits everywhere the old one was used (TypeScript)'];
     } else if (widened && readValue) {
       [verdict, reason] = ['review', 'wider (TypeScript): code reading it may get values it didn\'t before'];
     } else {
-      [verdict, reason] = ['breaking', `the new type doesn't fit where the old one was used (TypeScript): ${short(ot)} → ${short(nt)}`];
+      [verdict, reason] = ['breaking', `the new type doesn't fit where the old one was used (TypeScript): ${pair(ot, nt)}`];
     }
     // (by its full name: a subpath's change is `<subpath>:<export>`; the types TypeScript resolved, for a change
     // whose source reads the same - a type left to inference)
@@ -613,4 +636,37 @@ function splitMember(name) {
 
 function short(t) {
   return t.length > 80 ? `${t.slice(0, 77)}…` : t;
+}
+
+// whether `any` is in what differs between two types' texts (their common start and end cut, at word boundaries)
+function anyWhereDiffers(a, b) {
+  if (a === b) return false;
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const word = /[\w$]/;
+  while (p > 0 && word.test(a[p - 1])) p--;
+  while (s > 0 && word.test(a[a.length - s])) s--;
+  // (not `keyof any`: a key type, not an unresolved one)
+  const any = /(^|[^\w$.])any(?![\w$])/;
+  const has = (t) => any.test(t.replace(/\bkeyof\s+any\b/g, 'PropertyKey'));
+  return has(a.slice(p, a.length - s)) || has(b.slice(p, b.length - s));
+}
+
+// `old → new` for a reason: long ones cut around the part that differs (two long types sharing their start read the
+// same cut at 80 characters), and one that reads the same said so - never the same text on both sides
+function pair(a, b) {
+  if (a === b) return `${short(a)} (reads the same: a type it names changed)`;
+  if (a.length <= 80 && b.length <= 80) return `${a} → ${b}`;
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const cut = (t) => {
+    const from = Math.max(0, p - 20);
+    const to = Math.min(t.length, t.length - s + 20);
+    return short(`${from > 0 ? '…' : ''}${t.slice(from, to)}${to < t.length ? '…' : ''}`);
+  };
+  return `${cut(a)} → ${cut(b)}`;
 }

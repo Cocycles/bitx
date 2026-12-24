@@ -129,7 +129,17 @@ fn uses(h: &Helper) -> Vec<(u64, String, String, String)> {
 #[test]
 fn only_what_tsc_rejects_breaks() {
     let h = workspace();
-    let u = uses(&h);
+    // (no TypeScript here: what syntax would call broken is a review it can't tell - never a "breaks" - so its
+    // precision is read from those)
+    let raw = uses(&h);
+    assert!(!raw.iter().any(|x| x.2 == "breaks"), "{raw:#?}");
+    let u: Vec<(u64, String, String, String)> = raw
+        .into_iter()
+        .map(|(l, e, v, n)| match n.strip_prefix("can't tell without a type check: ") {
+            Some(rest) if v == "review" => (l, e, "breaks".to_string(), rest.to_string()),
+            _ => (l, e, v, n),
+        })
+        .collect();
     let breaks: Vec<(u64, String, String)> = u.iter().filter(|x| x.2 == "breaks").map(|x| (x.0, x.1.clone(), x.3.clone())).collect();
     // `z.any({…})` passes the removed parameter; `.strict('…')` too; `ZodObject<…, 'strict', unknown>` passes 3 type
     // arguments to a type that takes 2 - and nothing else breaks

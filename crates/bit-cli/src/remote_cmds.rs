@@ -1403,7 +1403,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.prune_deferred > 0 {
         cleanup.push(format!("{} no longer needed, kept while an app runs ({BIT} run): restart it to use the new versions", thousands(r.prune_deferred)));
     }
-    if r.skipped_other_platforms > 0 {
+    // (packages built for other operating systems or CPUs: skipped as pnpm skips them, nothing to act on: --verbose)
+    if verbose && r.skipped_other_platforms > 0 {
         cleanup.push(format!("{} skipped (native builds for other platforms)", thousands(r.skipped_other_platforms)));
     }
     let label = |l: &str| st.dim(&format!("{l:<10}"));
@@ -2754,6 +2755,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
         tasks: Vec::new(),
         loose: opts.loose,
         script_tested: Vec::new(),
+        load_component_aspects: false,
     });
     let r = run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, env_tasks: Default::default() }, explicit)?;
     if explicit && !r.failed.is_empty() {
@@ -3629,7 +3631,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     if !js.is_empty() {
         header();
         let ids: Vec<bit_core::models::ComponentId> = js.iter().map(|e| e.id()).collect();
-        let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose, script_tested: script_tested.to_vec() };
+        let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose, script_tested: script_tested.to_vec(), load_component_aspects: false };
         // the live line (Bit's progress: loading the envs, building, testing …) until the tasks' results
         let prog = crate::progress_view::Progress::start("build");
         let report = build_pipeline_in(&ws, &out, &ids, &opts);

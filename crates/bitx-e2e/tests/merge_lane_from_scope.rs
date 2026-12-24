@@ -418,8 +418,8 @@ fn main_to_lane_diverged_snaps_the_dependents_on_the_lane() {
     }
 }
 
-/// `--build` builds the merge snaps (as sign does, `--partial`: what bitx builds natively); a build that fails leaves no
-/// merge snap, reports legacy's merge-snap error and exports nothing
+/// `--build` builds the merge snaps as sign does: `--partial`, what bitx builds natively; without it, a pipeline bitx
+/// doesn't run natively through Bit's runtime
 #[test]
 fn main_to_lane_diverged_build() {
     let h = Helper::with_remote(R);
@@ -448,13 +448,46 @@ fn main_to_lane_diverged_build() {
     assert!(builder["data"]["pipeline"].is_array(), "{builder}");
     let content = String::from_utf8(Command::new(bin()).args(["cat-object", v["files"][0]["file"].as_str().unwrap(), "--scope", &b.display().to_string()]).current_dir(&b).env("HOME", h.root.join("home")).output().unwrap().stdout).unwrap();
     assert_eq!(content, "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
-    // without --partial, the env's pipeline isn't fully native here: the build fails, the merge snap isn't kept
+    // without --partial, the env's pipeline isn't fully native here (its preview): the merge snap is built through Bit's
+    // runtime, its whole pipeline and the snap pipeline, and exported built
     let b2 = bare(&h, "bare-merge-2");
     let (ok, out) = run_in(&h, &b2, &["_merge-lane", "main", &lane, "--build", "--push"], &[]);
     assert!(ok, "{out}");
-    assert!(out.contains("the following error was thrown while snapping the components:"), "{out}");
+    assert!(!out.contains("the following error was thrown while snapping the components:") && out.contains("successfully exported"), "{out}");
+    let head = lane_head_in(&h, &h.root.join(R), &lane, "comp1");
+    assert_ne!(head, on_lane);
+    let v = object_in(&h, &h.root.join(R), &head);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    let builder = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").unwrap();
+    let tasks: Vec<&str> = builder["data"]["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"GeneratePreview") && tasks.contains(&"PackComponents"), "{builder}");
+}
+
+/// A `--build` whose build fails (here: the merged file's type error, through Bit's runtime) leaves no merge snap,
+/// reports legacy's merge-snap error and exports nothing
+#[test]
+fn main_to_lane_diverged_build_failure_keeps_no_merge_snap() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("add comp1");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const one: number = 'one'; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("snap --skip-build");
+    let on_lane = head_of_lane(&h, "dev", "comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
+    h.bit("tag");
+    h.bit("export");
+    let lane = format!("{R}/dev");
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = run_in(&h, &b, &["_merge-lane", "main", &lane, "--build", "--push"], &[]);
+    assert!(ok, "{out}");
+    assert!(out.contains("the following error was thrown while snapping the components:") && out.contains("TS2322"), "{out}");
     assert!(!out.contains("successfully exported"), "{out}");
-    assert_eq!(lane_head_in(&h, &b2, &lane, "comp1"), on_lane);
+    assert_eq!(lane_head_in(&h, &b, &lane, "comp1"), on_lane);
     assert_eq!(lane_head_in(&h, &h.root.join(R), &lane, "comp1"), on_lane);
 }
 
