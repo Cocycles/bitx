@@ -81,3 +81,43 @@ fn checkout_without_a_conflict_updates_the_binary_file() {
     let modified = h.status()["modifiedComponents"].to_string();
     assert!(!modified.contains("comp1"), "{modified}");
 }
+
+/// A binary file changed on both sides of a lane merge (git merge-file refuses it: legacy's binaryConflict): a
+/// conflict - never a line merge spliced into the bytes. Manual leaves the lane's file as is; theirs takes main's.
+fn binary_changed_on_both_sides() -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 1);
+    fs::write(h.path("comp1/icon.png"), png(1)).unwrap();
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    fs::write(h.path("comp1/icon.png"), png(2)).unwrap();
+    h.bit("snap");
+    h.bit("export");
+    settle();
+    h.bit("switch main -x");
+    settle();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("snap");
+    h.bit("export");
+    settle();
+    h.bit("switch dev -x");
+    settle();
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2));
+    h
+}
+
+#[test]
+fn a_lane_merge_of_a_binary_changed_on_both_sides_is_a_conflict() {
+    let h = binary_changed_on_both_sides();
+    let r = h.run(&format!("lane merge {R}/main --manual -x"));
+    assert!(r.out.contains("conflict"), "{}", r.out);
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2), "the lane's binary file is left as is");
+}
+
+#[test]
+fn a_lane_merge_of_a_binary_changed_on_both_sides_takes_theirs() {
+    let h = binary_changed_on_both_sides();
+    h.bit(&format!("lane merge {R}/main --auto-merge-resolve theirs -x"));
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3));
+}

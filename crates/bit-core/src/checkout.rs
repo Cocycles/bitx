@@ -1335,15 +1335,16 @@ fn plan_files(
             Some(t) => Some(load(t)?),
             None => None,
         };
+        let base_content = match (&ours, &theirs, b) {
+            (Some(_), Some(_), Some(b)) => load(b)?,
+            _ => Vec::new(),
+        };
         let resolved: Option<Vec<u8>> = match (&ours, &theirs) {
-            // binary on either side: no line merge - the workspace's file is left as is (legacy's binaryConflict, not
-            // a conflict: nothing stops the checkout and no markers are written into it)
-            (Some(o), Some(t)) if crate::workspace::files::is_binary(o) || crate::workspace::files::is_binary(t) => Some(o.clone()),
+            // binary by git merge-file's rule (a NUL in the first 8000 bytes of base, ours or theirs): no line merge -
+            // the workspace's file is left as is (legacy's binaryConflict, not a conflict: nothing stops the checkout
+            // and no markers are written into it)
+            (Some(o), Some(t)) if crate::merge::binary_for_merge(&base_content, o, t) => Some(o.clone()),
             (Some(o), Some(t)) => {
-                let base_content = match b {
-                    Some(b) => load(b)?,
-                    None => Vec::new(),
-                };
                 match crate::merge::merge_text(&base_content, o, t, &labels.0, &labels.1) {
                     Ok(m) => {
                         plan.merged.push(p.clone());
@@ -1383,6 +1384,25 @@ fn plan_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// git merge-file's binary rule (buffer_is_binary): a NUL in the first 8000 bytes of any of the three.
+    #[test]
+    fn binary_for_merge_is_gits_rule() {
+        use crate::merge::binary_for_merge;
+        let text = b"a\r\nb\n".to_vec();
+        assert!(!binary_for_merge(&text, &text, &text));
+        let nul_at = |i: usize| {
+            let mut b = vec![b'a'; 9000];
+            b[i] = 0;
+            b
+        };
+        assert!(binary_for_merge(&nul_at(7999), &text, &text));
+        assert!(binary_for_merge(&text, &nul_at(0), &text));
+        assert!(binary_for_merge(&text, &text, &nul_at(10)));
+        assert!(!binary_for_merge(&nul_at(8000), &text, &text));
+        // a PDF without a NUL that early is text to git (isbinaryfile's `%PDF-` check is for line endings only)
+        assert!(!binary_for_merge(b"%PDF-1.6\r\n", &text, &text));
+    }
 
     #[test]
     fn parses_targets() {

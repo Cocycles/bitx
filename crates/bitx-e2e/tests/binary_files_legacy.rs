@@ -114,3 +114,61 @@ fn a_pdf_with_crlf_round_trips_byte_for_byte() {
     let st = b.status();
     assert!(st["modifiedComponents"].as_array().is_none_or(|a| a.is_empty()), "{st}");
 }
+
+/// Upgrading from a bitx that normalized such a PDF's line endings (before isbinaryfile's `%PDF-` check): its Version
+/// holds the normalized file's hash, and its stat cache maps the intact file on disk to that hash. The cache is from
+/// the old hashing (format v2), so it's dropped and the file rehashed: status shows the component as modified - tag
+/// it again to store the file intact - instead of serving the old hash until the file's mtime changes.
+#[test]
+fn an_old_hashing_stat_cache_is_dropped_so_the_damaged_version_shows_modified() {
+    let h = Helper::with_remote(R);
+    h.write("bar/index.js", FOO_FIXTURE);
+    h.write("bar/media/.keep", "");
+    h.remove("bar/media/.keep");
+    // what the old bitx stored for it: every CR / CRLF byte pair made LF, as bytes
+    let pdf = tricky_pdf();
+    let mut old = Vec::new();
+    let mut i = 0;
+    while i < pdf.len() {
+        if pdf[i] == b'\r' {
+            old.push(b'\n');
+            if pdf.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+        } else {
+            old.push(pdf[i]);
+        }
+        i += 1;
+    }
+    let old_hash = sha1_bytes(&old);
+    fs::write(h.path("bar/media/logo.ai"), &old).unwrap();
+    h.bit("add bar -m index.js -i bar/foo");
+    h.bit("tag");
+    fs::write(h.path("bar/media/logo.ai"), &pdf).unwrap();
+    let scope = if h.path(".bit").is_dir() { h.path(".bit") } else { h.path(".git/bit") };
+    let cache = scope.join("cache/nbit/stat-cache");
+    let meta = fs::metadata(h.path("bar/media/logo.ai")).unwrap();
+    let ns = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i128;
+    #[cfg(unix)]
+    let (ctime, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128, meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (ctime, ino) = (0i128, 0u64);
+    let written = ns(std::time::SystemTime::now()) + 60_000_000_000;
+    let warm = |header: &str| {
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let entry = format!("{}\t{ctime}\t{}\t{ino}\t{old_hash}\tbar/media/logo.ai\n", ns(meta.modified().unwrap()), meta.len());
+        fs::write(&cache, format!("{header}\n{written}\n{entry}")).unwrap();
+    };
+    let modified = |h: &Helper| h.status()["modifiedComponents"].as_array().is_some_and(|a| a.iter().any(|c| c.to_string().contains("bar/foo")));
+    // (the cache is read: one in the current format, holding the same entry, would be served)
+    warm(STAT_CACHE_HEADER);
+    assert!(!modified(&h), "a current-format cache entry is served");
+    warm("nbit-stat-cache v2");
+    assert!(modified(&h), "the old-hashing cache is dropped and the intact file rehashed");
+}
+
+/// The stat cache's current header (bit-core's `stat_cache::HEADER`).
+const STAT_CACHE_HEADER: &str = "nbit-stat-cache v3";

@@ -13,11 +13,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- A binary file whose first 512 bytes look like text - a PDF or an Illustrator `.ai` with its NULs further in - no
-  longer has its line endings rewritten when it's tagged, so it comes back from an import byte for byte. bitx now tells
-  binary files from text exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count), so
-  both store the same files with the same hashes. A component already tagged with such a file shows as modified once:
-  tag it again to store the file intact.
+- A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
+  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
+  so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
+  component tagged with one shows as modified once (tag it again):
+  - files that now count as binary keep their CRLF/CR line endings: PDFs, and valid UTF-8 text with CRLF that is more
+    than 10% "suspicious" bytes in its first 512 (about a dozen emoji, or control bytes such as ESC);
+  - text that isn't valid UTF-8 but still reads as text, with CRLF/CR line endings (a Latin-1 CSV with a few accented
+    letters, say), gets its invalid bytes replaced with U+FFFD, as Bit has always done. That's kept for parity with
+    legacy: both CLIs share scopes, so their hashes must match.
+  The stat cache from an older bitx is dropped, so this shows right after the upgrade.
+- Artifact files (compiled output, previews, schemas, packages) are stored with LF line endings, as Bit stores them;
+  binaries stay as they are.
+- `bitx merge` and lane merges no longer line-merge a binary file changed on both sides: it's a conflict, as in Bit,
+  that leaves the file as it is (or takes the side `--auto-merge-resolve` picks). Checkout uses git's rule (a NUL in
+  the first 8000 bytes of any side) to decide which files are binary, like `git merge-file`, which Bit calls.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates

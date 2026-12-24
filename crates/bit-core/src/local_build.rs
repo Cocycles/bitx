@@ -664,11 +664,12 @@ fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId,
 fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &crate::build_pipeline::ComponentBuild, built: bool) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let mut artifacts = Vec::new();
+    // artifact files are stored as legacy's toSourceAsLinuxEOL stores them: text with LF line endings, binaries as is
     for a in &b.artifacts {
         let mut files = Vec::new();
         for rel in &a.files {
             let bytes = std::fs::read(a.root.join(rel)).with_context(|| format!("reading the artifact file {rel}"))?;
-            let obj = RawObject::source(bytes);
+            let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes));
             files.push(json!({ "relativePath": rel, "file": obj.hash }));
             repo.write(&obj)?;
         }
@@ -1141,7 +1142,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     let tar_name = format!("package-tar/{}-{version}.tgz", name.trim_start_matches('@').replace('/', "-"));
     // the objects first, then the Version that references them (a failed build: no package)
     let tar_hash = if pack_it {
-        let tar_obj = RawObject::source(tarball(&entries)?);
+        let tar_obj = RawObject::source(crate::workspace::files::normalize_eol(tarball(&entries)?));
         repo.write(&tar_obj)?;
         Some(tar_obj.hash)
     } else {
@@ -1154,14 +1155,14 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     for c in &compilers {
         let mut files = Vec::new();
         for (rel, bytes) in dist.iter().filter(|(rel, _)| compilers.len() == 1 || c.declarations_only() == is_declaration(rel)) {
-            let obj = RawObject::source(bytes.clone());
+            let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes.clone()));
             files.push(json!({ "relativePath": format!("dist/{rel}"), "file": obj.hash }));
             repo.write(&obj)?;
         }
         artifacts.push(json!({ "name": c.artifact, "generatedBy": c.generated_by, "storage": "default", "task": { "id": COMPILER.0, "name": c.task }, "files": files }));
     }
     if let Some(bytes) = schema {
-        let obj = RawObject::source(bytes.to_vec());
+        let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes.to_vec()));
         let (aspect, task) = crate::build_pipeline::SCHEMA_TASK;
         let (artifact, path) = crate::build_pipeline::SCHEMA_ARTIFACT;
         artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] }));
@@ -1170,7 +1171,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     if let Some(files) = preview.filter(|f| !f.is_empty()) {
         let mut list = Vec::new();
         for (rel, bytes) in files {
-            let obj = RawObject::source(bytes.clone());
+            let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes.clone()));
             list.push(json!({ "relativePath": rel, "file": obj.hash }));
             repo.write(&obj)?;
         }
@@ -1423,6 +1424,47 @@ fn output_tail(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline's artifact files are stored as legacy stores them (toSourceAsLinuxEOL): a CRLF `.js` with LF line
+    /// endings, a binary byte for byte - so the artifacts' objects and hashes are legacy's.
+    #[test]
+    fn stored_artifacts_have_lf_line_endings_like_legacy() {
+        let tmp = std::env::temp_dir().join(format!("bitx-artifacts-eol-{}", uuid::Uuid::new_v4().simple()));
+        let scope = tmp.join("scope");
+        std::fs::create_dir_all(scope.join("objects")).unwrap();
+        let repo = Repository::open(&scope).unwrap();
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let v = json!({ "files": [], "extensions": [] });
+        repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v).unwrap().compress().unwrap()).unwrap();
+        let root = tmp.join("capsule");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        let js = b"\"use strict\";\r\nexports.a = 1;\r\n".to_vec();
+        let bin = b"\x89PNG\r\n\x1a\n\x00\x00\r\n".to_vec();
+        std::fs::write(root.join("dist/index.js"), &js).unwrap();
+        std::fs::write(root.join("dist/logo.png"), &bin).unwrap();
+        let b = crate::build_pipeline::ComponentBuild {
+            artifacts: vec![crate::build_pipeline::Artifact {
+                object: json!({ "name": "dist", "generatedBy": "teambit.compilation/compiler" }),
+                root: root.clone(),
+                files: vec!["dist/index.js".into(), "dist/logo.png".into()],
+            }],
+            ..Default::default()
+        };
+        store_pipeline_build(&repo, &ComponentId::new("s", "c"), hash, &b, true).unwrap();
+        let v = Version::load(&repo, hash).unwrap().unwrap();
+        let builder = v.value["extensions"].as_array().unwrap().iter().find(|e| ext_id(e).as_deref() == Some(BUILDER)).unwrap().clone();
+        let stored = |rel: &str| {
+            let f = builder["data"]["artifacts"][0]["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == rel).unwrap().clone();
+            let h = f["file"].as_str().unwrap().to_string();
+            let body = repo.load(&h).unwrap().unwrap().body;
+            (h, body)
+        };
+        let (h, body) = stored("dist/index.js");
+        assert_eq!(body, b"\"use strict\";\nexports.a = 1;\n");
+        assert_eq!(h, crate::hash::sha1_hex(&body));
+        assert_eq!(stored("dist/logo.png").1, bin);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.
     #[test]
@@ -1725,7 +1767,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let mut files = Vec::new();
             for e in std::fs::read_dir(&art_dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
                 let rel = e.file_name().to_string_lossy().to_string();
-                let obj = RawObject::source(std::fs::read(e.path())?);
+                let obj = RawObject::source(crate::workspace::files::normalize_eol(std::fs::read(e.path())?));
                 files.push(json!({ "relativePath": format!("{build_how}/{rel}"), "file": obj.hash }));
                 repo.write(&obj)?;
             }

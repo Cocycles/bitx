@@ -538,9 +538,42 @@ mod tests {
     }
 
     #[test]
-    fn text_hashes_are_unchanged() {
-        // valid UTF-8 text normalizes exactly as before this port
+    fn ordinary_text_normalizes_as_before_but_not_all_valid_utf8() {
+        // ordinary source text (ASCII, 2- and 3-byte UTF-8) normalizes as before this port, so its hashes don't change
         let src = "export const a = 1;\r\n// é — 日本語\r\nexport const b = 2;\r".repeat(30);
         assert_eq!(normalize_eol(src.clone().into_bytes()), src.replace("\r\n", "\n").replace('\r', "\n").into_bytes());
+        // but valid UTF-8 can read as binary, as in legacy, and then keeps its CRLF (a new hash against an older bitx):
+        // 4-byte UTF-8 counts as 4 suspicious bytes - a dozen emoji in 512 bytes are more than 10%...
+        let few = format!("{}{}\r\nend\r\n", "x".repeat(400), "😀".repeat(6));
+        assert_eq!(normalize_eol(few.clone().into_bytes()), few.replace("\r\n", "\n").into_bytes());
+        let many = format!("{}{}\r\nend\r\n", "x".repeat(400), "😀".repeat(12));
+        assert_eq!(normalize_eol(many.clone().into_bytes()), many.into_bytes());
+        // ...and so are C0 control bytes other than 7-14 (ESC included): 11 in 100
+        let ctl = format!("{}{}\r\n", "a".repeat(87), "\x1b".repeat(11));
+        assert_eq!(normalize_eol(ctl.clone().into_bytes()), ctl.into_bytes());
+        let ctl = format!("{}{}\r\n", "a".repeat(88), "\x1b".repeat(10));
+        assert_eq!(normalize_eol(ctl.clone().into_bytes()), ctl.replace("\r\n", "\n").into_bytes());
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Parity with legacy, enforced: testdata/isbinaryfile-4.0.6.json holds inputs and what the real isbinaryfile 4.0.6
+    /// (`isBinaryFileSync`) and legacy's `eol.lf` made of them (`out`: null when unchanged) - BOMs, `%PDF-`, NULs and
+    /// UTF-8 sequences at the 512-byte boundary, the 10% threshold, emoji, control bytes, invalid UTF-8 and random
+    /// buffers. To regenerate it (or extend the cases), from that directory:
+    /// `node gen-isbinaryfile-fixture.cjs <legacy Bit's node_modules/isbinaryfile> > isbinaryfile-4.0.6.json`.
+    #[test]
+    fn matches_isbinaryfile_and_legacy_eol_lf() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("testdata/isbinaryfile-4.0.6.json")).unwrap();
+        assert!(cases.len() >= 300);
+        for c in &cases {
+            let name = c["name"].as_str().unwrap();
+            let input = unhex(c["in"].as_str().unwrap());
+            assert_eq!(is_binary(&input), c["binary"].as_bool().unwrap(), "is_binary: {name}");
+            let expected = c["out"].as_str().map(unhex).unwrap_or_else(|| input.clone());
+            assert_eq!(normalize_eol(input), expected, "normalize_eol: {name}");
+        }
     }
 }
