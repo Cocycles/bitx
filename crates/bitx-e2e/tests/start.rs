@@ -104,12 +104,18 @@ fn dechunk(mut body: &str) -> String {
 /// process (a parallel test, a dev server binding port 0) may take it before bitx binds it: bitx then exits saying
 /// it's in use, and another port is tried.
 fn start(h: &Helper) -> Start {
+    start_with(h, &[], |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string())
+}
+
+/// `bitx start` with extra flags, returning once `ready` holds.
+fn start_with(h: &Helper, extra: &[&str], ready: impl Fn(&Start) -> bool) -> Start {
     for attempt in 1..=5 {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let log = h.root.join(format!("start-{port}.log"));
         let child = Command::new(bin())
             .current_dir(&h.ws)
             .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
+            .args(extra)
             .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
             .env("CI", "1")
             .env("BITX_BIT_CLOUD", "off")
@@ -121,7 +127,7 @@ fn start(h: &Helper) -> Start {
         let mut s = Start { child, port, log };
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
-            if s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string() {
+            if ready(&s) {
                 return s;
             }
             if s.child.try_wait().ok().flatten().is_some() {
@@ -236,6 +242,37 @@ fn a_new_env_with_a_known_dev_env_joins_its_server() {
     // planned at runtime, it shares env-a's server (same dev env id)
     s.wait_for(30, "env-c planned into env-a's server", |s| s.console().contains("new env"));
     assert_eq!(s.server_of("my-scope/comp-c"), Some(url_a));
+}
+
+/// `start --next` serves bitx's own workspace UI from the binary: the app's page (also for a client-side route), its
+/// hashed bundle, and its API following the workspace. A shipped build (BITX_REQUIRE_UI, CI) must carry the app; a
+/// local `cargo build` without it (no Node) skips.
+#[test]
+fn start_next_serves_the_workspace_ui_from_the_binary() {
+    let h = Helper::new();
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    const NO_UI: &str = "built without its workspace UI";
+    let s = start_with(&h, &["--next"], |s| s.console().contains(NO_UI) || s.request("GET", "/api/next/workspace", "").is_some_and(|b| b.contains("\"name\"")));
+    if s.console().contains(NO_UI) {
+        assert!(std::env::var("BITX_REQUIRE_UI").map_or(true, |v| v.is_empty() || v == "0"), "BITX_REQUIRE_UI is set but this bitx has no workspace UI");
+        eprintln!("skipped: this bitx was built without its workspace UI (scripts/build-ui.sh)");
+        return;
+    }
+    let page = s.request("GET", "/", "").unwrap_or_default();
+    assert!(page.contains("<div id=\"root\">"), "no app page at /:\n{page}\nconsole:\n{}", s.console());
+    assert_eq!(s.request("GET", "/u/my-scope/comp1", "").unwrap_or_default(), page, "a client-side route gets the app's page");
+    let js = page.split("src=\"").nth(1).and_then(|r| r.split('"').next()).expect("the page's bundle");
+    assert!(js.starts_with("/assets/main-") && js.ends_with(".js"), "bundle {js}");
+    assert!(s.request("GET", js, "").unwrap_or_default().len() > 10_000, "the bundle {js} is served");
+    let ids = |s: &Start| -> Vec<String> {
+        let v: Value = serde_json::from_str(&s.request("GET", "/api/next/components", "").unwrap_or_default()).unwrap_or(Value::Null);
+        v.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(String::from)).collect()
+    };
+    s.wait_for(30, "comp1 in the app's components", |s| ids(s).iter().any(|i| i.ends_with("comp1")));
+    h.write("comp2/index.js", "module.exports = 2;\n");
+    h.bit("add comp2");
+    s.wait_for(30, "comp2 in the app's components", |s| ids(s).iter().any(|i| i.ends_with("comp2")));
 }
 
 #[test]

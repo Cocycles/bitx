@@ -28,6 +28,18 @@ pub fn whoami() -> Result<Option<String>> {
     Ok(me.or_else(|| cfg.get(NAME_KEY)))
 }
 
+/// The logged-in user as bit.cloud shows them (username, display name, picture), for the workspace UI; with no
+/// answer from bit.cloud, the username saved at login alone. None without a token. Never includes the token.
+pub fn me() -> Option<serde_json::Value> {
+    let cfg = GlobalConfig::load();
+    cfg.token()?;
+    let me = crate::impact::symphony("query GET_ME { me { username displayName image } }", json!({}))
+        .ok()
+        .map(|d| d["me"].clone())
+        .filter(|m| m["username"].is_string());
+    me.or_else(|| cfg.get(NAME_KEY).map(|u| json!({ "username": u, "displayName": null, "image": null })))
+}
+
 /// Removes the token from wherever it is (the OS store and the config file; the legacy CLI's login, read as a fallback,
 /// is ignored from then on), this machine's signing key, and the
 /// saved username.

@@ -1055,10 +1055,12 @@ impl ProbeCache {
         ProbeCache { file, install, entries, changed: false }
     }
 
-    /// `env` in `dir`, as its built env file is now (none: always asked - its error says why)
+    /// `env` in `dir`, as its built env file is now - else, for an env without one (written as a Bit aspect, or
+    /// not built), as its package.json is: what it answers (most often why it has no preview) changes with that
     fn key(env: &str, dir: &Path) -> Option<String> {
         let dist = dir.join("dist");
-        let file = std::fs::read_dir(&dist).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bit-env.js") || n.ends_with(".bit-env.cjs")))?;
+        let built = std::fs::read_dir(&dist).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bit-env.js") || n.ends_with(".bit-env.cjs"))));
+        let file = built.unwrap_or_else(|| dir.join("package.json"));
         Some(format!("{env}|{}|{}", dir.display(), stamp(&file)?))
     }
 
@@ -1066,9 +1068,11 @@ impl ProbeCache {
         self.entries.get(&Self::key(env, dir)?).cloned()
     }
 
-    /// an answer worth keeping: an env's preview, or its having none (a failure may pass: asked again)
+    /// an answer worth keeping: an env's preview, its having none, or a failure its install decides - a module it
+    /// can't find stays missing until an install, which the cache key follows. A timeout or a crash may pass: asked
+    /// again.
     fn put(&mut self, answer: &Value, dir: &Path) {
-        let (Some(env), true) = (answer["id"].as_str(), answer["devEnvId"].is_string() || answer["error"] == "no preview") else { return };
+        let (Some(env), true) = (answer["id"].as_str(), answer["devEnvId"].is_string() || answer["error"] == "no preview" || answer["error"].as_str().is_some_and(settled_failure)) else { return };
         if let Some(k) = Self::key(env, dir) {
             self.insert(k, answer.clone());
         }
@@ -1090,6 +1094,12 @@ impl ProbeCache {
             let _ = crate::platform::write_replacing(&self.file, &bytes);
         }
     }
+}
+
+/// A probe failure that asking again won't change while the install and the env stay the same: a module the env
+/// requires isn't installed (an env written as a Bit aspect needs Bit's runtime), or it has no built env file
+fn settled_failure(err: &str) -> bool {
+    err.starts_with("Error: Cannot find module") || err.starts_with("Error: no *.bit-env.js")
 }
 
 /// The name of `env`'s dev-server caches: the env id with what a directory name can't hold as `_`
@@ -1387,6 +1397,15 @@ mod tests {
         std::fs::write(&graph, r#"{"roots":{"a":"a@1.1.0"},"nodes":{"b@2.0.0":[],"a@1.1.0":["c@3.0.0","b@2.0.0"]}}"#).unwrap();
         assert!(ProbeCache::load(&root).get("my.scope/env@1.0.0", &env).is_none(), "another resolution asks again");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A module an env can't find is kept (an install changes the key); a timeout isn't
+    #[test]
+    fn keeps_failures_the_install_decides() {
+        assert!(settled_failure("Error: Cannot find module '@teambit/builder'\nRequire stack: ..."));
+        assert!(settled_failure("Error: no *.bit-env.js in dist"));
+        assert!(!settled_failure("timed out after 60s"));
+        assert!(!settled_failure("Error: ENOMEM"));
     }
 
     /// The probe lock is the workspace's: held by one (the install's background warm-up), taken by the next only

@@ -564,6 +564,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Workspace-relative dirs of the crate's path dependencies.
+/// Workspace-relative dirs of the path dependencies of the crate at `dir` (workspace-relative); empty when it isn't
+/// a crate.
+pub fn path_dep_dirs(root: &Path, dir: &str) -> Vec<String> {
+    let Ok(src) = std::fs::read_to_string(root.join(dir).join("Cargo.toml")) else { return Vec::new() };
+    let Ok(manifest) = src.parse::<toml::Table>() else { return Vec::new() };
+    path_deps(&manifest, root, dir)
+}
+
 fn path_deps(manifest: &toml::Table, root: &Path, dir: &str) -> Vec<String> {
     let mut out = Vec::new();
     for section in dep_sections(manifest) {

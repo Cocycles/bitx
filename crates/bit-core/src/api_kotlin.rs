@@ -529,7 +529,7 @@ fn items_of(out: Out, file_rel: &str) -> Vec<ApiItem> {
             .members
             .iter()
             .zip(ks)
-            .map(|(m, key)| ApiMember { signature: signature(&key, m), name: key, kind: m.kind.into(), is_static: m.is_static, internal: false, from: None, release: None })
+            .map(|(m, key)| ApiMember { signature: signature(&key, m), name: key, kind: m.kind.into(), is_static: m.is_static, internal: false, from: None, release: None, doc: None })
             .collect();
         items.push(ApiItem { name: d.name, kind: d.kind.into(), signature: d.header.clone(), file: file_rel.into(), summary: d.header, members, consumer_implemented: d.kind == "interface", ..Default::default() });
     }

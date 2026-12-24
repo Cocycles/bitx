@@ -10,6 +10,7 @@ pub mod gql;
 pub mod graph;
 pub mod lanes;
 pub mod model;
+pub mod next;
 pub mod preview;
 pub mod runtime;
 pub mod schema;
@@ -32,7 +33,7 @@ pub struct Ui {
     /// the prebuilt UI: workspace.html, static/…
     pub public: PathBuf,
     /// subscription connections: each gets every event
-    subscribers: Mutex<Vec<mpsc::Sender<Event>>>,
+    pub(crate) subscribers: Mutex<Vec<mpsc::Sender<Event>>>,
     pub cloud: cloud::Cloud,
     logged: Mutex<std::collections::HashSet<String>>,
     /// API schemas bitx extracted (component, version, files → schema)
@@ -40,6 +41,8 @@ pub struct Ui {
     /// the envs' preview servers (planned at start - a new env's when a component on it is added - each started
     /// on its first request)
     pub previews: std::sync::OnceLock<preview::Previews>,
+    /// bitx's own UI (`--next`, built into the binary) instead of the prebuilt legacy one
+    pub next: bool,
 }
 
 #[derive(Clone)]
@@ -48,13 +51,16 @@ pub enum Event {
     ComponentAdded(String),
     /// scope/name and the version it had
     ComponentRemoved(String, String),
+    /// the previews are planned (`--next` plans them after the URL): which unit previews where is known now
+    PreviewsPlanned,
 }
 
 impl Ui {
-    pub fn new(ws: Workspace) -> Result<Ui> {
-        let public = runtime::ui_bundle(&ws.root)?;
+    pub fn new(ws: Workspace, next: bool) -> Result<Ui> {
+        // (bitx's own UI is in the binary: nothing to fetch)
+        let public = if next { PathBuf::new() } else { runtime::ui_bundle(&ws.root)? };
         let model = model::Model::load(ws)?;
-        Ok(Ui { model, public, subscribers: Mutex::new(Vec::new()), cloud: cloud::Cloud::default(), logged: Mutex::new(Default::default()), schemas: Mutex::new(Default::default()), previews: std::sync::OnceLock::new() })
+        Ok(Ui { model, public, subscribers: Mutex::new(Vec::new()), cloud: cloud::Cloud::default(), logged: Mutex::new(Default::default()), schemas: Mutex::new(Default::default()), previews: std::sync::OnceLock::new(), next })
     }
 
     /// where an env's preview is served
@@ -118,9 +124,28 @@ impl Ui {
     }
 }
 
-/// A preview frame while its server starts: waits, then loads the preview (the hash - the component - is kept)
-const STARTING: &str = r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#9ca3af;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;font-size:13px">Starting preview…<script>
-(function poll(){fetch("/__bitx/preview-status?path="+encodeURIComponent("__PATH__"),{cache:"no-store"}).then(function(r){return r.text()}).then(function(t){if(t==="ready")location.reload();else if(t.indexOf("failed")===0)document.body.textContent="This preview couldn't start ("+t.slice(8)+")";else setTimeout(poll,400)}).catch(function(){setTimeout(poll,1000)})})();
+/// A preview frame while its server starts: a skeleton of the page to come, the env and the time so far; then
+/// it loads the preview (the hash - the component - is kept). `data-bitx-starting` tells a host it isn't the
+/// preview yet; the theme is the workspace UI's (same origin), else the system's.
+const STARTING: &str = r#"<!doctype html><html data-bitx-starting><head><meta charset="utf-8"><style>
+:root{--bg:#fff;--fg:#16132c;--fg2:#6c6788;--sk:#efedf7;--sk2:#e4e1f2;--ac:#6c5ce7;--red:#dc2626}
+:root.dark{--bg:#060414;--fg:#f2f0ff;--fg2:#8e89b5;--sk:#171439;--sk2:#221e4c;--ac:#8b7bff;--red:#ff6b7a}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);font:13px/1.5 system-ui,-apple-system,sans-serif;color:var(--fg2)}
+.bar{position:fixed;top:0;left:0;right:0;height:2px;overflow:hidden}.bar i{position:absolute;inset:0;width:40%;background:linear-gradient(90deg,transparent,var(--ac),transparent);animation:slide 1.3s ease-in-out infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
+.sk{padding:28px;display:grid;gap:14px;max-width:880px}.sk div{border-radius:8px;background:linear-gradient(90deg,var(--sk),var(--sk2),var(--sk));background-size:200% 100%;animation:sh 1.6s linear infinite}
+@keyframes sh{from{background-position:200% 0}to{background-position:-200% 0}}
+.card{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;padding:18px 22px;border-radius:12px;background:var(--bg);box-shadow:0 0 0 1px var(--sk2),0 12px 40px -16px rgba(0,0,0,.35);min-width:240px}
+.card b{display:block;color:var(--fg);font-weight:600;font-size:13.5px;margin-bottom:2px}.card code{font:11.5px ui-monospace,Menlo,monospace}
+.card .t{font:11px ui-monospace,Menlo,monospace;opacity:.8;margin-top:6px}.failed .card b{color:var(--red)}.failed .bar,.failed .sk{display:none}
+@media (max-width:420px),(max-height:260px){.card{display:none}}
+</style><script>try{var t=localStorage.getItem("bitx.theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");if(t==="dark")document.documentElement.className="dark"}catch(e){}</script></head>
+<body><div class="bar"><i></i></div><div class="sk"><div style="height:30px;width:45%"></div><div style="height:12px;width:80%"></div><div style="height:12px;width:65%"></div><div style="height:180px;margin-top:10px"></div><div style="height:12px;width:70%"></div><div style="height:12px;width:50%"></div></div>
+<div class="card"><b id="h">Starting the preview server</b><code id="env"></code><div class="t" id="t">compiling the env's bundle</div></div>
+<script>
+(function(){var path="__PATH__",env=path.replace(/^\/preview\//,"").replace(/\/$/,"").split("@")[0].split("/").pop(),t0=Date.now();document.getElementById("env").textContent=env;
+var tick=setInterval(function(){var s=Math.round((Date.now()-t0)/1000);document.getElementById("t").textContent="compiling the env's bundle · "+s+"s"},1000);
+(function poll(){fetch("/__bitx/preview-status?path="+encodeURIComponent(path),{cache:"no-store"}).then(function(r){return r.text()}).then(function(t){if(t==="ready")location.reload();else if(t.indexOf("failed")===0){clearInterval(tick);document.body.className="failed";document.getElementById("h").textContent="This preview server couldn't start";document.getElementById("t").textContent=t.slice(8)+" · details in the terminal";document.documentElement.removeAttribute("data-bitx-starting");document.documentElement.setAttribute("data-bitx-failed","")}else setTimeout(poll,400)}).catch(function(){setTimeout(poll,1000)})})();})();
 </script></body></html>"#;
 
 /// Start preview server `i` on its own thread (it compiles for seconds; nothing waits on it)
@@ -202,6 +227,11 @@ impl server::App for App {
 
     fn http(&self, req: &Request) -> Response {
         let ui = &self.0;
+        if ui.next {
+            if let Some(res) = next::http(ui, req) {
+                return res;
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/graphql") => match serde_json::from_slice::<Value>(&req.body) {
                 Ok(body) => Response::json(&ui.graphql(&body)),
@@ -234,7 +264,7 @@ impl server::App for App {
                     None if p.rsplit('/').next().unwrap_or("").contains('.') && !p.ends_with(".html") => {
                         Response::new(503, "text/plain; charset=utf-8", "the preview server is starting").with_header("Retry-After", "1")
                     }
-                    None => Response::new(200, "text/html; charset=utf-8", STARTING.replace("__PATH__", &p.replace('"', ""))).with_header("Cache-Control", "no-store"),
+                    None => Response::new(200, "text/html; charset=utf-8", STARTING.replace("__PATH__", &p.replace(['"', '<', '\\'], ""))).with_header("Cache-Control", "no-store"),
                 }
             }
             // built previews from the scope (components without a running preview server)
@@ -256,6 +286,9 @@ impl server::App for App {
     }
 
     fn websocket(&self, path: &str, mut socket: tungstenite::WebSocket<TcpStream>) {
+        if self.0.next && path == "/api/next/events" {
+            return next::events(&self.0, socket);
+        }
         if path != "/subscriptions" && path != "/graphql" {
             let _ = socket.close(None);
             return;
@@ -295,6 +328,18 @@ fn components_changed(watching: &Arc<Ui>, added: Vec<crate::models::ComponentId>
         let key = format!("{}/{}", id.scope, id.name);
         let version = before.find(&key).map(|c| c.version.clone()).unwrap_or_default();
         watching.publish(Event::ComponentRemoved(key, version));
+    }
+}
+
+/// The workspace's state changed with no component added, removed or edited (a snap, an export, a lane switch): the
+/// model reloaded and every component reported changed - its version, status or what's staged may differ.
+fn workspace_changed(ui: &Arc<Ui>) {
+    let Ok(snap) = ui.model.reload() else { return };
+    if let Some(p) = ui.previews.get() {
+        p.refresh(&snap);
+    }
+    for c in &snap.comps {
+        ui.publish(Event::ComponentChanged(c.key()));
     }
 }
 
@@ -381,6 +426,7 @@ fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
         Event::ComponentChanged(id) => ("componentChanged", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
         Event::ComponentAdded(id) => ("componentAdded", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
         Event::ComponentRemoved(id, version) => ("componentRemoved", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: Some(version.clone()) }),
+        Event::PreviewsPlanned => return None,
     };
     if !query.contains(field) {
         return None;
@@ -393,7 +439,10 @@ fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
 
 /// Serve the workspace UI; `on_url` gets the address once it's listening.
 /// `ready`: called once, right before the first line is printed (a caller's progress line ends there).
-pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url: impl FnMut(&str)) -> Result<()> {
+pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(), on_url: impl FnMut(&str)) -> Result<()> {
+    if next && !next::available() {
+        anyhow::bail!("this bitx was built without its workspace UI (ui/workspace-ui): build the app (npm run build there), then bitx");
+    }
     let t0 = std::time::Instant::now();
     // what the dev servers print, and details the terminal doesn't need
     let log = ws.root.join("node_modules/.cache/bitx/start.log");
@@ -410,11 +459,40 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
         crate::progress::log_file(&format!("start: {what} in {} ms", step.elapsed().as_millis()));
         step = std::time::Instant::now();
     };
-    let ui = Arc::new(Ui::new(ws)?);
+    let ui = Arc::new(Ui::new(ws, next)?);
     took("loaded the model");
     let listener = server::bind(port)?;
     let addr = listener.local_addr()?;
     let snap = ui.model.snapshot();
+    // bitx's own UI shows the workspace without a preview: the URL now, the previews planned behind it (asking each
+    // env how it previews is most of a start's wait - a minute on a workspace of many envs). Until then a preview
+    // shows its starting page; the app refetches when they're planned.
+    if next {
+        let n = snap.comps.len();
+        ready();
+        crate::progress::log_file(&format!("start: serving {n} components at {addr} after {:.1}s, the previews planned next", t0.elapsed().as_secs_f64()));
+        crate::diag::heartbeat_stop();
+        console.line(&format!(" {} {} {}", console.bold(crate::cmds!("{BIT} start")), console.dim("·"), console.dim(&format!("{} · {n} component{} · {:.1}s", snap.name, if n == 1 { "" } else { "s" }, t0.elapsed().as_secs_f64()))));
+        let url = format!("http://localhost:{}", addr.port());
+        console.line(&format!(" {} {}", console.green("✓"), console.cyan(&url)));
+        let planner = ui.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let snap = planner.model.snapshot();
+            let previews = preview::Previews::plan(&planner.model.ws.root, &snap);
+            let warm = previews.to_warm(&snap);
+            previews.claim_prewarmed(&warm);
+            crate::progress::log_file(&format!("start: planned the previews in {} ms (after the URL)", t.elapsed().as_millis()));
+            let warm_set: std::collections::HashSet<usize> = warm.iter().copied().collect();
+            console::get().servers(previews.listing(&snap).into_iter().map(|(i, name, comps)| (name, comps, if warm_set.contains(&i) { console::State::Compiling(std::time::Instant::now()) } else { console::State::Lazy })).collect());
+            let _ = planner.previews.set(previews);
+            for i in warm {
+                start_preview(&planner, i);
+            }
+            planner.publish(Event::PreviewsPlanned);
+        });
+        return watch_and_serve(ui, listener, on_url, url);
+    }
     let previews = preview::Previews::plan(&ui.model.ws.root, &snap);
     took("planned the previews");
     let warm = previews.to_warm(&snap);
@@ -446,6 +524,12 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
     for i in warm {
         start_preview(&ui, i);
     }
+    watch_and_serve(ui, listener, on_url, url)
+}
+
+/// Follows the workspace (a change recompiles its components, refreshes them in the model and tells the UI), then
+/// serves until stopped.
+fn watch_and_serve(ui: Arc<Ui>, listener: std::net::TcpListener, mut on_url: impl FnMut(&str), url: String) -> Result<()> {
     // live: a change recompiles its components, refreshes them in the model and tells the UI
     let watching = ui.clone();
     std::thread::spawn(move || {
@@ -482,6 +566,14 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
                 }
             } else if let crate::watch::Event::Components { added, removed } = e {
                 components_changed(&watching, added, removed);
+            } else if matches!(e, crate::watch::Event::Bitmap) {
+                // a snap, tag, lane switch or merge: versions and statuses changed, no file did
+                workspace_changed(&watching);
+            } else if let crate::watch::Event::Ipc { name, .. } = e {
+                // an export (or an install) elsewhere: what's staged, exported or installed changed
+                if name == "onPostExport" || name == "onPostInstall" {
+                    workspace_changed(&watching);
+                }
             }
         });
         // never silently: without the watcher the UI stops following changes

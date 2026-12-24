@@ -1,0 +1,17 @@
+/* Element defaults: the reset, the page, type and scrollbars - plain elements only, no classes. Component styles live
+   in each component's .module.css; ../styles.css holds the global classes not moved to modules yet. */
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { font: 14px/1.5 var(--sans); background: var(--bg); color: var(--fg); -webkit-font-smoothing: antialiased; letter-spacing: -0.005em; }
+a { color: inherit; text-decoration: none; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+code, kbd { font-family: var(--mono); font-size: 12px; }
+h1, h2, h3 { letter-spacing: -0.025em; margin: 0; }
+h3 { font-size: 15px; margin: 24px 0 8px; }
+::selection { background: var(--violet-bg); }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--bg3); border-radius: 10px; border: 2px solid var(--bg); }
+/* a framed page declares no colour scheme (and a new frame starts blank): one that differs from its frame element's
+   gets an opaque canvas, white under the dark app until it loads. `normal` matches them, so the canvas stays
+   transparent from the first paint and what is behind the frame shows. */
+iframe { color-scheme: normal; }

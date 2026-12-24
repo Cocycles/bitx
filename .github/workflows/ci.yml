@@ -51,11 +51,19 @@ jobs:
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # the workspace UI (`start --next`): type-checked and built, then embedded by every build below
+      - name: workspace UI
+        shell: bash
+        run: scripts/build-ui.sh --check-types
       # the crates' own tests (the end-to-end suite runs in the e2e job, against the built binary)
       - name: unit tests
         run: cargo test --release --workspace --exclude bitx-e2e
+        env:
+          BITX_REQUIRE_UI: 1
       - name: build bitx
         run: cargo build --release
+        env:
+          BITX_REQUIRE_UI: 1
       - name: build the developers' debug commands
         run: cargo check --release -p bit-cli --features dev-tools
 
@@ -141,7 +149,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build bitx and the suite's test binaries
         shell: bash
+        env:
+          BITX_REQUIRE_UI: 1
         run: |
+          scripts/build-ui.sh
           cargo build --release -p bit-cli
           BITX_E2E_BIN=unused E2E_PACK=dist/e2e ./scripts/e2e.sh
           cp "target/release/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )" dist/e2e/
@@ -170,6 +181,8 @@ jobs:
     continue-on-error: ${{ matrix.os == 'windows-latest' && github.event_name != 'schedule' }}
     env:
       BITX_BIT_CLOUD: "off"
+      # (the binary carries the workspace UI: `start --next`'s case checks it, not skips)
+      BITX_REQUIRE_UI: 1
     steps:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)

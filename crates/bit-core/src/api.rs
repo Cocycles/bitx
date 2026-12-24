@@ -56,6 +56,10 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
+    /// its doc comment's text (`/** … */`, the leading `*`s gone, tags kept): what it's for, for whoever reads the
+    /// API. Never compared - a reworded comment isn't an API change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,6 +79,9 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// its doc comment's text, as an item's (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -827,6 +834,7 @@ impl Extractor {
                         let local = item.name.clone();
                         let mut item = with_overloads(item, overloads, &local);
                         item.release = item.release.or_else(|| tag_at(&tags, e.span.lo));
+                        item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                         push(&mut out, item);
                     }
                 }
@@ -848,6 +856,7 @@ impl Extractor {
                         }
                     };
                     item.release = tag_at(&tags, e.span.lo);
+                    item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                     push(&mut out, with_overloads(item, &overloads, "default"));
                 }
                 ModuleDecl::ExportDefaultExpr(e) => {
@@ -1255,12 +1264,32 @@ fn is_code(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
 }
 
-/// The TSDoc release tag (`@internal`, `@alpha`, `@beta`, `@experimental`) of each declaration whose doc comment
-/// has one, by where the declaration starts.
-type Tags = HashMap<swc_common::BytePos, &'static str>;
+/// Each declaration's doc comment, by where the declaration starts: its TSDoc release tag (`@internal`, `@alpha`,
+/// `@beta`, `@experimental`) and its text.
+type Tags = HashMap<swc_common::BytePos, DocComment>;
+
+#[derive(Debug, Clone, Default)]
+struct DocComment {
+    release: Option<&'static str>,
+    text: Option<String>,
+}
 
 fn tag_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
-    tags.get(&pos).map(|t| t.to_string())
+    tags.get(&pos).and_then(|d| d.release).map(|t| t.to_string())
+}
+
+fn doc_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
+    tags.get(&pos).and_then(|d| d.text.clone())
+}
+
+/// A `/** … */` comment's text: each line without its leading `*`, the common indentation gone, blank edges trimmed.
+fn doc_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim_start()).map(|l| l.strip_prefix('*').unwrap_or(l)).collect();
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let text: Vec<&str> = lines.iter().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() }).map(|l| l.trim_end()).collect();
+    let text = text.join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// A doc comment's release tag: `@internal`, `@alpha`, `@beta` or `@experimental` as a whole word.
@@ -1291,7 +1320,8 @@ fn parse_module(path: &Path) -> Result<(Module, Tags)> {
         .iter()
         .filter_map(|(pos, cs)| {
             let doc = cs.iter().rev().find(|c| c.kind == swc_common::comments::CommentKind::Block && c.text.starts_with('*'))?;
-            release_tag(&doc.text).map(|t| (*pos, t))
+            // (`/**` leaves a leading `*` in the comment's text)
+            Some((*pos, DocComment { release: release_tag(&doc.text), text: doc_text(&doc.text[1..]) }))
         })
         .collect();
     Ok((module, tags))
@@ -1393,6 +1423,7 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                     let local = i.name.clone();
                     let mut i = with_overloads(i, &overloads, &local);
                     i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
+                    i.doc = i.doc.or_else(|| doc_at(tags, e.span.lo));
                     // (an interface and the const of its name: the interface is what a base names)
                     match out.get_mut(&local) {
                         Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
@@ -1446,7 +1477,8 @@ fn code<N: swc_ecma_codegen::Node>(node: &N) -> String {
 fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     use swc_common::Spanned;
     let release = tag_at(tags, decl.span().lo);
-    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), ..Default::default() };
+    let doc = doc_at(tags, decl.span().lo);
+    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
             let mut f = f.clone();
@@ -1777,6 +1809,8 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
             _ => {}
         }
         mark_release(&mut out[before..], tag_at(tags, m.span().lo));
+        let doc = doc_at(tags, m.span().lo);
+        out[before..].iter_mut().for_each(|x| x.doc = doc.clone());
     }
     out
 }
@@ -1819,6 +1853,7 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
         .zip(body.iter())
         .map(|(mut m, el)| {
             mark_release(std::slice::from_mut(&mut m), tag_at(tags, el.span().lo));
+            m.doc = doc_at(tags, el.span().lo);
             m
         })
         .collect()

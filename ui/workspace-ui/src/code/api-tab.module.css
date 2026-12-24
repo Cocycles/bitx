@@ -1,0 +1,40 @@
+/* The API tab: doc comments read as prose, a class's members as a list of rows instead of a declaration wall. */
+
+/* a doc comment */
+.doc { margin: 8px 0 2px; font-size: 13.5px; line-height: 1.6; color: var(--fg2); max-width: 760px; }
+.doc p { margin: 0 0 8px; }
+.doc p:last-child { margin-bottom: 0; }
+.doc code { font: 12px var(--mono); padding: 1px 5px; border-radius: 5px; background: var(--bg2); color: var(--fg); }
+.docCompact { margin: 8px 0 0; font-size: 13px; }
+.deprecated { margin-bottom: 8px; padding: 6px 10px; border-radius: 8px; font-size: 12.5px; color: var(--t-peach); background: rgba(255,169,77,.1); box-shadow: inset 0 0 0 1px rgba(255,169,77,.3); }
+.params { margin: 8px 0 0; display: grid; gap: 4px; }
+.params > div { display: grid; grid-template-columns: minmax(90px, max-content) 1fr; gap: 12px; align-items: baseline; }
+.params dt { font: 12px var(--mono); color: var(--violet2); }
+.params dd { margin: 0; font-size: 12.5px; }
+.example { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--bg2); }
+
+/* a class's members */
+.members { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.group { border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+.groupHead { width: 100%; display: flex; align-items: baseline; gap: 8px; padding: 8px 12px; text-align: left; background: var(--bg2); }
+.groupHead b { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+.caret { width: 10px; font-size: 10px; color: var(--fg3); }
+.count { font: 11px var(--mono); color: var(--fg3); }
+.hint { font-size: 12px; color: var(--fg3); }
+.documented { margin-left: auto; font-size: 11.5px; color: var(--fg4); }
+.rows { display: flex; flex-direction: column; }
+.row { border-top: 1px solid var(--line); }
+.rowOpen { background: var(--bg1); }
+.rowHead { width: 100%; display: flex; align-items: baseline; gap: 10px; padding: 7px 12px 7px 30px; text-align: left; min-width: 0; }
+.rowHead:hover { background: var(--bg2); }
+.rowSig { flex: 0 1 auto; min-width: 0; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px var(--mono); }
+.memberName { color: var(--fg); font-weight: 600; }
+.memberRest { color: var(--fg3); }
+.brief { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--fg2); }
+.noDoc { flex: 1; font-size: 12px; color: var(--fg4); font-style: italic; }
+.release { font-size: 10.5px; padding: 0 6px; }
+.from { font: 11px var(--mono); color: var(--fg4); white-space: nowrap; }
+.rowBody { padding: 0 14px 12px 30px; }
+.rowBody :global(.sig-block) { margin-top: 2px; }
+.noDocLong { margin-top: 8px; font-size: 12.5px; color: var(--fg3); }
+.noDocLong code { font: 11.5px var(--mono); }

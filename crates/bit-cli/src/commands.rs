@@ -432,6 +432,9 @@ enum Cmd {
         /// don't compile changed components first
         #[arg(long)]
         skip_compilation: bool,
+        /// bitx's new workspace UI (preview)
+        #[arg(long)]
+        next: bool,
         // legacy bit start's options, accepted for scripts that pass them (the prebuilt UI needs none)
         #[arg(short, long, hide = true)]
         dev: bool,
@@ -3684,9 +3687,9 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, .. } => {
+            Cmd::Start { port, no_browser, skip_compilation, next, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::start_native(port, no_browser, skip_compilation)
+                crate::workspace_cmds::start_native(port, no_browser, skip_compilation, next)
             }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {
