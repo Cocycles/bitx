@@ -33,6 +33,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `env set <component> cocycles.envs/<lang>` (and `env replace` to it) on a versioned Python project, Java module or
+  crate keeps the env configured, so the next tag records it, instead of the .bitmap write dropping it as the
+  implied env of a never-versioned component and leaving the component on the env its version recorded.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

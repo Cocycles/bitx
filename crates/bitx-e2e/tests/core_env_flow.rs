@@ -412,7 +412,8 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
 }
 
 /// A component whose env changes in a tag records the new env's data, never the old core env's badge: off the Python
-/// env to Node, Node's type and icon, no Python name or description.
+/// env to Node (Node's type and icon, no Python name or description), and back to Python - by `env set`, then again by
+/// `env replace` - which stays configured on the versioned component and is what its next tag records.
 #[test]
 fn an_env_change_records_the_new_envs_badge() {
     if !has("python3") {
@@ -422,11 +423,25 @@ fn an_env_change_records_the_new_envs_badge() {
     h.bit("create python-lib money");
     h.bit("tag --skip-build -m first");
     assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["type"], "python");
-    h.bit("env set my-scope/money teambit.harmony/node");
-    h.bit("tag --skip-build --ignore-issues * -m node");
-    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
-    assert_eq!(envs["id"], "teambit.harmony/node", "{envs}");
-    assert_eq!(envs["type"], "node", "{envs}");
-    assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/nodejs.svg", "{envs}");
-    assert!(envs.get("name").is_none() && envs.get("description").is_none(), "{envs}");
+    for back in ["env set my-scope/money cocycles.envs/python", "env replace teambit.harmony/node cocycles.envs/python"] {
+        h.bit("env set my-scope/money teambit.harmony/node");
+        h.bit("tag --skip-build --ignore-issues * -m node");
+        let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+        assert_eq!(envs["id"], "teambit.harmony/node", "{envs}");
+        assert_eq!(envs["type"], "node", "{envs}");
+        assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/nodejs.svg", "{envs}");
+        assert!(envs.get("name").is_none() && envs.get("description").is_none(), "{envs}");
+        h.bit(back);
+        let list = h.json("list");
+        assert_eq!(list[0]["env"], "cocycles.envs/python", "{back}: {list}");
+        let status = h.bit("status");
+        assert!(status.contains("changed") || status.contains("modified"), "{back}: the env change is a change to tag: {status}");
+        h.bit("tag --skip-build --ignore-issues * -m back");
+        let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+        assert_eq!((envs["id"].as_str(), envs["type"].as_str(), envs["name"].as_str()), (Some("cocycles.envs/python"), Some("python"), Some("Python")), "{back}: {envs}");
+        assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/python.svg", "{envs}");
+        assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{back}: {status}");
+    }
 }
