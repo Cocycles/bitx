@@ -165,6 +165,9 @@ impl ComponentStatus {
         if self.issues.merge_config_conflict {
             out.push(("MergeConfigHasConflict", vec![]));
         }
+        if let Some(env) = &self.issues.env_without_version {
+            out.push(("ExternalEnvWithoutVersion", vec![env.clone()]));
+        }
         if let Some(env) = &self.env_not_loaded {
             out.push(("NonLoadedEnv", vec![env.clone()]));
         }
@@ -1150,7 +1153,8 @@ fn component_status(
             .collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
         let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
-        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
+        // (an env without a version is that issue, not a failed load - legacy reports ExternalEnvWithoutVersion alone)
+        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build && st.issues.env_without_version.is_none()).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)
@@ -1411,6 +1415,7 @@ pub fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
         "DuplicateComponentAndPackage" => ("tracked component added as a package", "either remove the package from the workspace.jsonc (bit uninstall) or remove the component (bit remove)"),
         "MergeConfigHasConflict" => ("merge-conflict file has unresolved conflicts", "edit the merge-conflict file in the workspace root and resolve the conflicts"),
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
+        "ExternalEnvWithoutVersion" => ("failed loading env - external env without a version", "run \"bit env set <component> <env>\": it pins the env at its latest version (or name one: <env>@<version>)"),
         "RemovedDependencies" | "RemovedEnv" | "DeprecatedDependencies" | "PinnedDependencies" | "SelfReference" => issue_text(t),
         "ImportFromDirectory" => ("relative import from a directory", "change the import statement to a specific file"),
         _ => return None,

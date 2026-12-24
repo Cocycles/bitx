@@ -2191,6 +2191,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 ));
             }
         }
+        // a component id without a version (a custom env or aspect configured without one): bit.cloud refuses such a
+        // Version only after queuing its export, holding the scope's queue - so it's never written (nothing is, yet)
+        let unversioned = crate::models::unversioned_component_ids(&v);
+        if !unversioned.is_empty() {
+            bail!("{}", unversioned_ids_message(&p.s.id, &unversioned, "nothing was snapped"));
+        }
         txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);
 
         // .bitmap points at the snap (or tag); the lane head moves
@@ -3909,6 +3915,17 @@ mod version_order_tests {
     }
 }
 
+/// A Version of `id` recording component ids without a version ([`crate::models::unversioned_component_ids`]): which,
+/// and how to pin them (`outcome`: what didn't happen).
+pub(crate) fn unversioned_ids_message(id: &ComponentId, unversioned: &[String], outcome: &str) -> String {
+    let aspect = unversioned.iter().find_map(|u| u.strip_prefix("aspect ")).unwrap_or("<env>");
+    format!(
+        "{id} records {} without a version: {}. bit.cloud can't store a version like that, {outcome}.\n  Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`.",
+        if unversioned.len() == 1 { "a component id" } else { "component ids" },
+        unversioned.join(", ")
+    )
+}
+
 #[allow(dead_code)]
 fn ensure(cond: bool, msg: &str) -> Result<()> {
     if !cond {
@@ -3935,7 +3952,7 @@ pub(crate) fn blocking_issues_message(blocked: &[(ComponentId, Vec<(&'static str
             let description = if description == "issue" { *t } else { description };
             let noun = match *t {
                 "MissingPackagesDependenciesOnFs" | "MissingManuallyConfiguredPackages" => "packages",
-                "NonLoadedEnv" | "MultipleEnvs" | "RemovedEnv" => "envs",
+                "NonLoadedEnv" | "ExternalEnvWithoutVersion" | "MultipleEnvs" | "RemovedEnv" => "envs",
                 _ => "",
             };
             match data.len() {

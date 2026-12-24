@@ -503,7 +503,7 @@ fn exported_env(default_scope: &str) -> (Helper, Helper) {
 /// custom env › custom env installed as a package › setting up the external env without a version › should show a
 /// descriptive error when tagging the component.
 #[test]
-#[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env; then tag is not blocked by ExternalEnvWithoutVersion"]
+#[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env while it isn't installed; the tag is refused, but by the Version check (\"records a component id without a version\"), not legacy's ExternalEnvWithoutVersion"]
 fn external_env_without_version_tag_error() {
     let (_h, w) = exported_env(R);
     populate(&w, 1, true);
@@ -732,4 +732,91 @@ fn core_env_then_custom_env_no_multiple_envs() {
     w.bit(&format!("envs set comp1 {}", env_id()));
     w.bit("status");
     assert!(!issue_types(&w).contains(&"MultipleEnvs".to_string()), "{}", w.status());
+}
+
+// ---------------------------------------------------------------- bitx: an external env without a version
+
+/// The exported env set on comp2 (pinned at its latest, 0.0.2, and installed - as another component of a workspace
+/// has it) and comp1 tagged on the core node env, then comp1's env configured by `configure` without a version.
+fn env_configured_without_version(configure: impl FnOnce(&Helper)) -> (Helper, Helper) {
+    let (h, w) = exported_env(R);
+    populate(&w, 2, true);
+    w.bit("tag -m first");
+    w.bit(&format!("envs set comp2 {}", env_id()));
+    configure(&w);
+    w.bit("install");
+    (h, w)
+}
+
+/// The version comp1's latest Version records on the env's own extension entry (None: no entry, or no version).
+fn recorded_env_version(w: &Helper) -> Option<String> {
+    let comp = w.json("cat-component comp1@latest");
+    comp["extensions"].as_array().into_iter().flatten().find(|e| e["extensionId"]["name"] == "node-env").and_then(|e| e["extensionId"]["version"].as_str().map(String::from))
+}
+
+/// An env "upgraded" by dropping its version from .bitmap's key (`"remote-scope/node-env": {}`): the snap is refused
+/// with legacy's ExternalEnvWithoutVersion - the Version would record the env without a version, which bit.cloud
+/// refuses only after it queued the export (holding the scope's export queue). `envs set` pins it, and the snap
+/// records the version.
+#[test]
+fn an_env_key_without_a_version_blocks_the_snap() {
+    let (_h, w) = env_configured_without_version(|w| {
+        let mut b = w.bitmap();
+        b["comp1"]["config"] = json!({ ENVS: { "env": env_id() }, env_id(): {} });
+        w.write(".bitmap", &serde_json::to_string_pretty(&b).unwrap());
+    });
+    assert!(issue_types(&w).contains(&"ExternalEnvWithoutVersion".to_string()), "{}", w.status());
+    let out = w.fails("snap -m upgrade");
+    assert!(out.contains("failed loading env - external env without a version") && out.contains(&env_id()), "{out}");
+    w.bit(&format!("envs set comp1 {}", env_id()));
+    w.bit("snap -m upgrade");
+    assert_eq!(recorded_env_version(&w).as_deref(), Some("0.0.2"));
+}
+
+/// The same env set by the variants' envs aspect alone (`"env": "remote-scope/node-env"`, no version anywhere).
+#[test]
+fn a_variants_env_without_a_version_blocks_the_snap() {
+    let (_h, w) = env_configured_without_version(|w| add_ext_to_variant(w, "comp1", ENVS, json!({ "env": env_id() }), false));
+    let out = w.fails("snap -m upgrade");
+    assert!(out.contains("failed loading env - external env without a version") && out.contains(&env_id()), "{out}");
+}
+
+/// A Version recording its env without a version (as bitx 0.1.0-beta.5's snap wrote it) is refused by export before
+/// anything is sent: the remote never gets it (bit.cloud would queue it, then fail persisting it, holding the scope).
+#[test]
+fn export_refuses_a_version_with_an_env_without_a_version() {
+    let (_h, w) = exported_env(R);
+    populate(&w, 1, true);
+    w.bit(&format!("envs set comp1 {}", env_id()));
+    w.bit("install");
+    w.bit("snap -m first");
+    let hash = w.bitmap()["comp1"]["version"].as_str().unwrap().to_string();
+    edit_local_object(&w, &hash, |v| {
+        let e = v["extensions"].as_array_mut().unwrap().iter_mut().find(|e| e["extensionId"]["name"] == "node-env").expect("the env's entry");
+        e["extensionId"]["version"] = Value::Null;
+    });
+    let out = w.fails("export");
+    assert!(out.contains("records a component id without a version: aspect remote-scope/node-env") && out.contains("nothing was exported"), "{out}");
+    assert!(out.contains(&format!("reset {R}/comp1")), "{out}");
+    let remote = w.root.join(R);
+    let sent = [remote.join("objects"), remote.join(".bit").join("objects")].iter().any(|d| d.join(&hash[..2]).join(&hash[2..]).exists());
+    assert!(!sent, "the version reached the remote");
+}
+
+/// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
+fn edit_local_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
+    use std::io::{Read, Write};
+    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
+    let nul = raw.iter().position(|b| *b == 0).unwrap();
+    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
+    let mut value: Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    fs::write(&path, enc.finish().unwrap()).unwrap();
 }

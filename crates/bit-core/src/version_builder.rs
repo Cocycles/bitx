@@ -500,6 +500,8 @@ fn env_dependency(ctx: &WorkspaceContext, issues: &FsIssues, env: Option<&str>) 
         .iter()
         .find(|(k, _, _)| k == env)
         .and_then(|(_, _, v)| v.clone())
+        // (the version the envs aspect's `env` names, with no entry of the env's own: `"env": "org.envs/my-env@1.0.0"`)
+        .or_else(|| issues.env.as_deref().and_then(|e| e.split_once('@')).filter(|(b, _)| *b == env).map(|(_, v)| v.to_string()))
         .or_else(|| ctx.components.get(&cid).map(|(v, _)| v.clone()))
         .unwrap_or_default();
     let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).filter(|v| !v.is_empty()).unwrap_or(ver);

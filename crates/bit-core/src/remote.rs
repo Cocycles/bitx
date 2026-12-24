@@ -1211,7 +1211,7 @@ impl Remote {
                 let current = all_text.split("current export-id in queue is \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("another export").to_string();
                 // the scope: the failed one, else the message's `scope "<name>". error: …`
                 let scope = failed.first().cloned().or_else(|| all_text.split("scope \"").nth(1).and_then(|s| s.split('"').next()).map(String::from)).unwrap_or_else(|| "the scope".into());
-                return Err(anyhow::Error::new(ExportQueued { scope, current, waited: None, ci: false, pending: Vec::new() }));
+                return Err(anyhow::Error::new(ExportQueued { scope, current, waited: None, ci: false, pending: Vec::new(), own_failed: None }));
             }
             // refused for the token (bit.cloud's "please make sure that your logged in to bit.cloud"): which token
             // was sent and what to do about it, bit.cloud's own words kept
@@ -1229,7 +1229,13 @@ impl Remote {
             } else if let Some(m) = end["message"].as_str().or(data["message"].as_str()) {
                 msg.push_str(&format!(": {m}"));
             }
-            msg.push_str(&format!("\n  ({stored} components stored; nothing is recorded locally, so {BIT} export can be run again)"));
+            // a version bit.cloud refused as invalid (legacy's VersionInvalid: "unable to save Version …", bit.cloud's
+            // "retrying won't help"): the same export fails the same way - and may leave the scope's queue held
+            if is_invalid_version_refusal(&all_text) {
+                msg.push_str(&format!("\n  ({stored} components stored.) bit.cloud refused a version as invalid: exporting again sends the same version and fails the same way.\n  Fix it first: `{BIT} reset <component>` undoes the local snap; fix what the error names, snap and export again. If an export then says the scope is busy with an earlier export, ask bit.cloud support to release that export."));
+            } else {
+                msg.push_str(&format!("\n  ({stored} components stored; nothing is recorded locally, so {BIT} export can be run again)"));
+            }
             bail!("{msg}");
         }
         crate::progress::step("bit.cloud stored the export", Some(started.elapsed()));
@@ -1368,6 +1374,9 @@ pub struct ExportQueued {
     /// what bit.cloud shows once it completed the queued export (`org.s/comp@1.2.3`, or `lane org.s/name`): a CI job
     /// re-run before that would make new versions (their hashes aren't the queued ones') that conflict with it
     pub pending: Vec<String>,
+    /// the export holding the scope is one this workspace sent, which failed at bit.cloud: its failure as bitx
+    /// reported it. It won't complete (and neither will one queued behind it until bit.cloud support releases it)
+    pub own_failed: Option<String>,
 }
 
 /// How long an export may hold a scope before bit.cloud's queue counts as stuck (a normal export takes a minute or
@@ -1403,6 +1412,14 @@ impl std::fmt::Display for ExportQueued {
         let (scope, current) = (&self.scope, &self.current);
         let age = self.holding_for().map(|d| format!(", started {} ago", rough_duration(d))).unwrap_or_default();
         let waited = self.waited.map(|(d, n)| format!("bitx waited {} for it to clear, sending the export {n} time{}.", rough_duration(d), if n == 1 { "" } else { "s" }));
+        // the export holding the scope is this workspace's own earlier one, which bit.cloud failed to store: it won't
+        // complete, nor will this one behind it - waiting or exporting again doesn't help
+        if let Some(failure) = &self.own_failed {
+            let failure = failure.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+            writeln!(f, "bit.cloud queued this export behind export {current}{age} - this workspace's own earlier export to {scope}, which bit.cloud failed to store:")?;
+            writeln!(f, "  {failure}")?;
+            return write!(f, "  That export won't complete, and {scope} stays busy (for every export to it) until bit.cloud support releases export {current}: ask them to.\n  Exporting again doesn't help: fix what failed first (a version bit.cloud refused: `{BIT} reset <component>`, fix it, snap), then `{BIT} export` once the scope is released.");
+        }
         if self.ci {
             // (the first line is the pull request's one-line reason: the wait and the advice on the next)
             writeln!(f, "bit.cloud is busy with another export of {scope} (export {current}{age}): this export is queued behind it.")?;
@@ -1583,6 +1600,13 @@ fn parse_object_tar(reader: impl Read, scope: &str, require_framing: bool) -> Re
 fn is_auth_refusal(text: &str) -> bool {
     let t = text.to_lowercase();
     ["logged in", "not authenticated", "unauthenticated", "unauthorized", "invalid token", "token is invalid", "token has expired", "permission denied", "access denied"].iter().any(|m| t.contains(m))
+}
+
+/// bit.cloud's words for an export it refused because a version is invalid (legacy's VersionInvalid, "unable to save
+/// Version object …", and bit.cloud's own "retrying won't help"): not a passing failure - the same export fails again.
+fn is_invalid_version_refusal(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["unable to save version", "retrying won't help", "does not have a version"].iter().any(|m| t.contains(m))
 }
 
 /// The scopes of an export's `<scope>/<hash>` entries, sorted, each once.
@@ -2255,6 +2279,8 @@ mod push_retry_tests {
         let remote = remote_at(format!("http://{addr}"));
         let err = remote.push_hub(&[("org.s/abc".into(), b"obj".to_vec())], None).unwrap_err().to_string();
         assert!(err.contains("failed scopes: org.s") && err.contains("org.s: unable to save Version object: the policy version is not a valid semver"), "{err}");
+        // (an invalid version fails the same way again: not "can be run again")
+        assert!(err.contains("exporting again sends the same version and fails the same way") && !err.contains("can be run again"), "{err}");
         server.join().unwrap();
     }
 
@@ -2351,7 +2377,7 @@ mod push_retry_tests {
     #[test]
     fn a_queued_export_says_how_long_the_scope_is_held_and_what_to_do() {
         let id = |ago: u64| format!("{}-1", (std::time::SystemTime::now() - Duration::from_secs(ago)).duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
-        let q = |ago: u64, ci: bool| ExportQueued { scope: "org.s".into(), current: id(ago), waited: ci.then_some((Duration::from_secs(300), 4)), ci, pending: vec!["org.s/a@1.0.1".into()] };
+        let q = |ago: u64, ci: bool| ExportQueued { scope: "org.s".into(), current: id(ago), waited: ci.then_some((Duration::from_secs(300), 4)), ci, pending: vec!["org.s/a@1.0.1".into()], own_failed: None };
         assert!(q(60, false).holding_for().is_some_and(|d| d >= Duration::from_secs(60) && d < Duration::from_secs(70)));
         assert!(!q(60, false).stuck() && q(20 * 60, false).stuck());
         assert!(ExportQueued { current: "another export".into(), ..q(0, false) }.holding_for().is_none());
@@ -2364,6 +2390,10 @@ mod push_retry_tests {
         assert!(!t.contains("lane fetch"), "{t}");
         let t = q(3 * 3600, true).to_string();
         assert!(t.contains("started 3h 00m ago") && t.contains("Ask bit.cloud support to release export") && t.contains("Re-run this job once bit.cloud shows org.s/a@1.0.1"), "{t}");
+        // queued behind this workspace's own earlier export that bit.cloud failed to store: it won't complete
+        let own = ExportQueued { own_failed: Some("bit.cloud didn't complete the export (failed scopes: org.s):\n  org.s: Persist failed: unable to save Version abc".into()), ..q(81, false) }.to_string();
+        assert!(own.starts_with("bit.cloud queued this export behind export ") && own.contains("started 81s ago - this workspace's own earlier export to org.s, which bit.cloud failed to store"), "{own}");
+        assert!(own.contains("org.s: Persist failed: unable to save Version abc") && own.contains("until bit.cloud support releases export") && !own.contains("will complete yours"), "{own}");
         let many = ExportQueued { pending: (1..=6).map(|i| format!("org.s/c{i}@1.0.0")).collect(), ..q(60, true) }.to_string();
         assert!(many.contains("bit.cloud shows org.s/c1@1.0.0, org.s/c2@1.0.0, org.s/c3@1.0.0 and 3 more"), "{many}");
         assert_eq!(rough_duration(Duration::from_secs(45)), "45s");
