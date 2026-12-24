@@ -1,4 +1,5 @@
 // The workspace's units as a tree (scope → namespaces → units), always beside the page, as in the legacy UI.
+import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { Unit } from '../api';
 import { Link, unitPath } from './router';
@@ -145,6 +146,9 @@ export function Sidebar({ units, active }: { units: Unit[]; active?: string }) {
   );
 }
 
+/** the x of the guide line under a folder's chevron at `depth` (its padding 10 + depth*14, the chevron 12 wide) */
+const GUIDE = (depth: number) => 16 + depth * 14;
+
 function Branch({ node, depth, active, isOpen, toggle }: { node: Node; depth: number; active?: string; isOpen: (p: string) => boolean; toggle: (p: string) => void }) {
   const dirs = [...node.children.values()].sort((a, b) => a.name.localeCompare(b.name));
   return (
@@ -161,12 +165,17 @@ function Branch({ node, depth, active, isOpen, toggle }: { node: Node; depth: nu
               {changed === 'code' ? <span className="dot modified" /> : changed ? <span className="dot ring" /> : null}
               <span className="side-count">{count(d)}</span>
             </button>
-            {open && <Branch node={d} depth={depth + 1} active={active} isOpen={isOpen} toggle={toggle} />}
+            {open && (
+              // a guide line under the folder's chevron down its open children
+              <div className="side-kids" style={{ '--guide': `${GUIDE(depth)}px` } as React.CSSProperties}>
+                <Branch node={d} depth={depth + 1} active={active} isOpen={isOpen} toggle={toggle} />
+              </div>
+            )}
           </div>
         );
       })}
       {node.units.map((u) => (
-        <Link key={u.id} to={unitPath(u.id)} className={`side-unit${u.id === active ? ' on' : ''}`} style={{ paddingLeft: 24 + depth * 14 }} title={u.id}>
+        <Link key={u.id} to={unitPath(u.id)} className={`side-unit${u.id === active ? ' on' : ''}`} style={{ paddingLeft: 24 + depth * 14, '--guide': `${GUIDE(depth - 1)}px` } as React.CSSProperties} title={u.id}>
           <EnvIcon icon={u.envIcon} env={u.env} size={13} />
           <span className="side-name">{u.name.split('/').pop()}</span>
           {u.status.issues.length > 0 ? <span className="dot issue" title={u.status.issues.join(', ')} /> : u.status.new ? <span className="dot new" title="new" /> : u.status.change === 'code' ? <span className="dot modified" title="code changed" /> : u.status.modified ? <span className="dot ring" title={u.status.change === 'deps' ? 'dependencies updated' : 'config changed'} /> : u.status.staged > 0 ? <span className="dot staged" title="to export" /> : null}

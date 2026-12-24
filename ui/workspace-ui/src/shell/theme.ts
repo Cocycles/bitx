@@ -34,12 +34,18 @@ matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
   }
 });
 
+const subscribe = (cb: () => void) => {
+  listeners.add(cb);
+  return () => void listeners.delete(cb);
+};
+
+/** the theme in effect (re-renders when it changes) */
 export function useTheme(): Theme {
-  return useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb);
-      return () => void listeners.delete(cb);
-    },
-    currentTheme,
-  );
+  return useSyncExternalStore(subscribe, currentTheme);
+}
+
+/** what the user picked (re-renders on a new pick even when the theme in effect stays the same: system → dark on a
+ *  dark system) */
+export function useThemeChoice(): Theme | 'system' {
+  return useSyncExternalStore(subscribe, themeChoice);
 }

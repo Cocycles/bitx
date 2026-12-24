@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, useLive, type WorkspaceInfo } from '../api';
 import { initials } from './identity';
 import { CheckIcon, CopyIcon, ExternalIcon, LaneIcon, MonitorIcon, MoonIcon, SunIcon } from './icons';
-import { setTheme, themeChoice, useTheme } from './theme';
+import { setTheme, useThemeChoice } from './theme';
 
 const KEYS: [string, string][] = [
   ['⌘K', 'Search units and pages'],
@@ -17,8 +17,7 @@ export function UserMenu({ info }: { info?: WorkspaceInfo }) {
   const me = useLive(api.me, []);
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  useTheme(); // re-render on a theme change
-  const choice = themeChoice();
+  const choice = useThemeChoice();
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
