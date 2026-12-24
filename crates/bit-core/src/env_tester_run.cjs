@@ -115,10 +115,15 @@ async function main() {
     release: false,
   };
   const tests = await tester.test(testerContext);
-  // `bitx test --json`: the tester's own Tests, as legacy's test --json prints them (componentId as a string)
+  // `bitx test --json` (and sign's recorded results): the tester's own Tests, as legacy's test --json prints them
+  // (componentId as a string) - a report too: a value that doesn't serialize or a failed write never fails the run
   if (process.env.BITX_TEST_LEGACY_JSON) {
-    const components = ((tests && tests.components) || []).map((c) => ({ ...c, componentId: String(c.componentId) }));
-    require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components }));
+    try {
+      const components = ((tests && tests.components) || []).map((c) => ({ ...c, componentId: String(c.componentId) }));
+      require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components }));
+    } catch (e) {
+      process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
+    }
   }
   // (the results are a report: writing them never changes the run's outcome)
   if (process.env.BITX_TEST_RESULTS) {
