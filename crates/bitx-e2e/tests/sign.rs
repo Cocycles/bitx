@@ -1016,6 +1016,87 @@ fn exported_unbuilt_maven() -> (Helper, String) {
     (h, format!("{R}/billing@{head}"))
 }
 
+/// A Maven build whose modules take their version from the parent pom (1.0.0), billing depending on money at
+/// `${project.version}`: tagged (0.0.1 each, a `.bitmap` workspace) and exported unbuilt.
+fn exported_inheriting_maven() -> Helper {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let props = "<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>";
+    let parent = "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>";
+    h.write("pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging>{props}<modules><module>money</module><module>billing</module></modules></project>\n"));
+    h.write("money/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>money</artifactId></project>\n"));
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100; }\n}\n");
+    h.write("billing/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>billing</artifactId><dependencies><dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>${{project.version}}</version></dependency></dependencies></project>\n"));
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    h
+}
+
+/// The jar files of a version's `jar` artifact.
+fn jar_files(v: &Value) -> Vec<String> {
+    let data = builder_data(v);
+    data["artifacts"].as_array().into_iter().flatten().filter(|a| a["name"] == "jar").flat_map(|a| a["files"].as_array().cloned().unwrap_or_default()).filter_map(|f| f["relativePath"].as_str().map(String::from)).collect()
+}
+
+/// A module that takes its version from its parent pom builds a jar of its own tagged version - in sign and in a local
+/// `--build`, tagged with its sibling or apart from it - its poms rewritten only in the build's copy.
+#[test]
+fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.1 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.1"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.1.jar".to_string()], "{out}");
+    // billing alone moves on (a partial move: money and the parent stay)
+    let pom = h.read("billing/pom.xml");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    let out = h.bit("tag billing -m second --build");
+    assert_eq!(h.read("billing/pom.xml"), pom, "the workspace's pom stays:\n{out}");
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+    export_without_envs(&h);
+    let scope = signer(&h, "signer2");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.2 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+}
+
+/// A Maven module snapped on a lane whose reactor sibling it depends on isn't on it: sign lays the sibling out at its
+/// main version, and Maven's reactor builds them together.
+#[test]
+fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"lane \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    assert_eq!(jar_files(&v).len(), 1, "{out}");
+}
+
 #[test]
 fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
     if !tool_available("mvn") {

@@ -90,7 +90,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         // (their own dependencies are in the walk above already: the nested import doesn't look again - with their
         // dev dependencies it would bring every project their tests use)
         ALONG.with(|a| a.set(true));
-        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, ..Default::default() });
+        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, lane_snaps: opts.lane_snaps, ..Default::default() });
         ALONG.with(|a| a.set(false));
         let more = more?;
         notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));

@@ -1050,8 +1050,9 @@ fn wrapper_distribution(root: &Path) -> Option<String> {
 
 /// The Gradle the build's wrapper properties pin, when the repository's wrapper script isn't there (an imported
 /// build, one sign lays out): that distribution's `gradle` in Gradle's user home, where any wrapper run put it, else
-/// a wrapper made for that distribution by the installed Gradle (`gradle wrapper --gradle-distribution-url`, as
-/// `gradle wrapper` makes one) and its script. None without wrapper properties or a way to that version: the
+/// the script of a wrapper the installed Gradle makes for that distribution (`gradle wrapper
+/// --gradle-distribution-url`) in bitx's cache, outside the workspace - it downloads the distribution into Gradle's
+/// user home as any wrapper does, and runs it on the build in its working directory. None without wrapper properties or a way to that version: the
 /// installed Gradle builds it then.
 fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
     let url = wrapper_distribution(root)?;
@@ -1067,15 +1068,25 @@ fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
             return Some(g);
         }
     }
-    let installed = crate::platform::which("gradle")?;
     let sum = std::fs::read_to_string(root.join(GRADLE_WRAPPER_PROPERTIES)).ok().and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("distributionSha256Sum")?.trim_start().strip_prefix('=').map(|v| v.trim().to_string())));
+    // (made in bitx's own cache, one per distribution - never in the workspace: the script runs Gradle on the build in
+    // its working directory, the workspace)
+    use sha2::Digest;
+    let key: String = sha2::Sha256::digest(format!("{url}\n{}", sum.as_deref().unwrap_or("")).as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let dir = crate::platform::bitx_dir().join("cache").join("gradle-wrapper").join(format!("{home_dir}-{key}"));
+    let script = dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    if script.is_file() && dir.join("gradle/wrapper/gradle-wrapper.jar").is_file() {
+        return Some(script);
+    }
+    let installed = crate::platform::which("gradle")?;
+    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::write(dir.join("settings.gradle.kts"), "rootProject.name = \"bitx-gradle-wrapper\"\n").ok()?;
     let mut c = Command::new(installed);
-    c.current_dir(root).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
+    c.current_dir(&dir).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
     if let Some(s) = &sum {
         c.args(["--gradle-distribution-sha256-sum", s]);
     }
     let made = c.output().ok().is_some_and(|o| o.status.success());
-    let script = root.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
     (made && script.is_file()).then_some(script)
 }
 
@@ -1286,6 +1297,120 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
         }
     }
     Ok(copied > 0)
+}
+
+/// A Maven build's poms as its components' versions have them, where they don't already (`versions`: each component's
+/// folder in the build at `root` and its version; a snap's hash isn't a Maven version and is left out): each module's
+/// own `<version>` (added when it inherited another), its `<parent><version>` when the parent is one of them, and the
+/// `<version>` of its dependencies on them (`${project.version}` too) - so a module tagged apart from the parent it takes
+/// its version from builds a jar of its tagged version. (pom path relative to `root`, its content) for each pom that
+/// changes; empty when every pom has its versions already.
+pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String, String)> {
+    // (every module's pom is edited - one snapped too, its dependencies on the others - but only a version is given)
+    let dirs: Vec<String> = versions.iter().map(|(d, _)| normalize(d)).collect();
+    let versions: Vec<(String, String)> = versions.iter().filter(|(_, v)| crate::semver::Semver::parse(v).is_some()).map(|(d, v)| (normalize(d), v.clone())).collect();
+    // every module's artifactId and the version it ends up with (its component's, else what its pom gives it now)
+    let final_of: Vec<(String, String, String)> = dirs
+        .iter()
+        .filter_map(|d| {
+            let pom = read_pom(&root.join(d))?;
+            let v = versions.iter().find(|(x, _)| x == d).map(|(_, v)| v.clone()).or_else(|| module_version(root, &root.join(d)))?;
+            Some((d.clone(), pom.artifact_id?, v))
+        })
+        .collect();
+    let version_of_artifact = |a: &str| final_of.iter().find(|(_, x, _)| x == a).map(|(_, _, v)| v.clone());
+    let mut out = Vec::new();
+    for (dir, _, target) in &final_of {
+        let rel = if dir == "." || dir.is_empty() { POM.to_string() } else { format!("{dir}/{POM}") };
+        let Ok(src) = std::fs::read_to_string(root.join(&rel)) else { continue };
+        let Ok(doc) = roxmltree::Document::parse(&src) else { continue };
+        let project = doc.root_element();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let parent = child(project, "parent");
+        let parent_target = parent.and_then(|p| text_of(child(p, "artifactId"))).and_then(|a| version_of_artifact(&a));
+        if let (Some(t), Some(sp)) = (&parent_target, spanned(parent.and_then(|p| child(p, "version")), &src)) {
+            if sp.value != *t {
+                edits.push((sp.span.0, sp.span.1, t.clone()));
+            }
+        }
+        match spanned(child(project, "version"), &src) {
+            Some(sp) if sp.value != *target => edits.push((sp.span.0, sp.span.1, target.clone())),
+            Some(_) => {}
+            None => {
+                let inherited = parent_target.clone().or_else(|| text_of(parent.and_then(|p| child(p, "version"))));
+                if inherited.as_deref() != Some(target.as_str()) {
+                    // (after its artifactId: where a pom has its version)
+                    let Some(at) = child(project, "artifactId").map(|n| n.range().end) else { continue };
+                    edits.push((at, at, format!("<version>{target}</version>")));
+                }
+            }
+        }
+        for d in deps_of(Some(project)).into_iter().chain(deps_of(child(project, "dependencyManagement"))) {
+            let Some(t) = text_of(child(d, "artifactId")).and_then(|a| version_of_artifact(&a)) else { continue };
+            if let Some(sp) = spanned(child(d, "version"), &src) {
+                // (`${project.version}`: this module's version, the same when the two end up together)
+                let now = if matches!(sp.value.as_str(), "${project.version}" | "${version}") { target.clone() } else { sp.value.clone() };
+                if now != t {
+                    edits.push((sp.span.0, sp.span.1, t));
+                }
+            }
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        edits.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut text = src.clone();
+        for (a, b, t) in edits {
+            text.replace_range(a..b, &t);
+        }
+        out.push((rel, text));
+    }
+    out
+}
+
+/// [`jar`] of a Maven module with its build's poms at its components' versions ([`maven_overlay`]): when they
+/// differ, built in a copy of the build at `scratch` with the poms rewritten there - the build's own tree is never
+/// touched. Otherwise, or for Gradle, [`jar`] in place.
+pub fn jar_versioned(root: &Path, dir: &str, out: &Path, versions: &[(String, String)], scratch: &Path) -> Result<bool> {
+    if root_tool(root) != Some(BuildTool::Maven) {
+        return jar(root, dir, out);
+    }
+    let overlay = maven_overlay(root, versions);
+    if overlay.is_empty() {
+        return jar(root, dir, out);
+    }
+    let _ = std::fs::remove_dir_all(scratch);
+    copy_build_tree(root, scratch)?;
+    for (rel, text) in &overlay {
+        std::fs::write(scratch.join(rel), text)?;
+    }
+    jar(scratch, dir, out)
+}
+
+/// The build's tree for a build in a copy: its files but its outputs, VCS data and bitx's own folders.
+fn copy_build_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), "target" | "build" | ".git" | "node_modules" | ".bit" | ".bitx-core-build" | ".gradle" | ".idea") {
+            continue;
+        }
+        let ft = e.file_type()?;
+        let dest = to.join(&name);
+        if ft.is_dir() {
+            copy_build_tree(&e.path(), &dest)?;
+        } else if ft.is_file() {
+            std::fs::copy(e.path(), &dest)?;
+        } else if ft.is_symlink() {
+            if let Ok(t) = std::fs::read_link(e.path()) {
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(t, &dest);
+                #[cfg(not(unix))]
+                let _ = t;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The builds Gradle settings include (`includeBuild("build-logic")`, `includeBuild 'plugins'`), by their paths.
@@ -2746,6 +2871,32 @@ include 'groovy',
         assert_eq!(gradle_tasks(&d, &dirs, "jar"), vec![":moshi:jar", ":moshi:japicmp:jar", ":other:jar"]);
         std::fs::write(d.join("build.gradle.kts"), "project(\":tax\") {\n  group = \"t\"\n}\ntasks.register(\"all\") { from(project(\":moshi\").tasks.named(\"jar\")) }\n").unwrap();
         assert_eq!(gradle_projects_named(&d), vec!["tax", "acme/moshi_1"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_maven_overlay_gives_each_module_its_components_version() {
+        let d = std::env::temp_dir().join(format!("bitx-maven-overlay-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        std::fs::write(d.join(POM), "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules></project>").unwrap();
+        std::fs::write(d.join("a").join(POM), format!("<project>{parent}<artifactId>a</artifactId></project>")).unwrap();
+        std::fs::write(d.join("b").join(POM), format!("<project>{parent}<artifactId>b</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>${{project.version}}</version></dependency></dependencies></project>")).unwrap();
+        // the poms at their versions already: nothing
+        assert!(maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.0".into()), ("b".into(), "1.0.0".into())]).is_empty());
+        // b tagged apart (1.0.1), a snapped (a hash: its pom's version stays)
+        let o = maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "0123456789abcdef0123456789abcdef01234567".into()), ("b".into(), "1.0.1".into())]);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(o[0].0, "b/pom.xml");
+        assert!(o[0].1.contains("<artifactId>b</artifactId><version>1.0.1</version>") && o[0].1.contains("<artifactId>a</artifactId><version>1.0.0</version>"), "{}", o[0].1);
+        // the root a component of its own, a module snapped
+        let o = maven_overlay(&d, &[("a".into(), "0123456789abcdef0123456789abcdef01234567".into()), (".".into(), "0.0.1".into())]);
+        assert!(o.iter().any(|(p, t)| p == "pom.xml" && t.contains("<artifactId>root</artifactId><version>0.0.1</version>")), "{o:?}");
+        // the parent moved too: its children's <parent><version>
+        let o = maven_overlay(&d, &[(".".into(), "2.0.0".into()), ("a".into(), "2.0.0".into()), ("b".into(), "2.0.0".into())]);
+        let a = &o.iter().find(|(p, _)| p == "a/pom.xml").unwrap().1;
+        assert!(a.contains("<version>2.0.0</version></parent>") && !a.contains("<artifactId>a</artifactId><version>"), "{a}");
         std::fs::remove_dir_all(&d).ok();
     }
 

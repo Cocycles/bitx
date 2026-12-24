@@ -236,7 +236,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         }
     }
     let as_in_repository = !java_files.is_empty();
-    let write = crate::import::ImportOptions { override_local: true, path_per_id, as_in_repository, ..Default::default() };
+    let write = crate::import::ImportOptions { override_local: true, path_per_id, as_in_repository, lane_snaps: lane.is_some(), ..Default::default() };
     if reuse {
         // (the kept workspace's files as they are: each component to build must be checked out there already)
         let bitmap = ws.bitmap()?;

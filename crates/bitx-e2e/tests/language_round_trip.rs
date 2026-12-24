@@ -249,8 +249,13 @@ fn imported_nested_gradle_projects_build_by_their_project_paths() {
     assert!(out.contains("moshi/japicmp"), "{out}");
     export(&h);
     let (b, out) = import_fresh(&h, &["moshi", "moshi/japicmp"]);
+    // laid out as the build has them: the parent at its folder, the nested project inside it
+    assert!(b.path(&format!("{R}/moshi/build.gradle.kts")).is_file() && b.path(&format!("{R}/moshi/japicmp/build.gradle.kts")).is_file(), "{out}");
+    assert!(!b.path(&format!("{R}/moshi_1")).exists(), "the parent isn't moved off for its nested project:\n{out}");
     let settings = b.read("settings.gradle.kts");
     assert!(settings.contains("include(\":moshi:japicmp\")") && settings.contains("include(\":moshi\")"), "{settings}\n{out}");
+    assert!(settings.contains(&format!("project(\":moshi\").projectDir = file(\"{R}/moshi\")")), "{settings}");
+    assert_clean(&b, &out);
     assert!(b.path("gradle/wrapper/gradle-wrapper.properties").is_file(), "the wrapper's Gradle version comes along:\n{out}");
     if !has("gradle") {
         eprintln!("skipped the build: no gradle on this machine");
@@ -263,11 +268,47 @@ fn imported_nested_gradle_projects_build_by_their_project_paths() {
     assert!(r.ok && !r.out.contains("not found") && !r.out.contains("failed"), "{}", r.out);
     let r = b.run_with("test -u", &env);
     assert!(r.ok && !r.out.contains("not found"), "{}", r.out);
-    let japicmp = std::fs::read_dir(&b.ws).unwrap().flatten().find_map(|e| {
-        let d = e.path().join("moshi/japicmp/build/test-results/test");
-        d.is_dir().then_some(d)
-    });
-    assert!(japicmp.is_some() || b.path(&format!("{R}/moshi/japicmp/build/test-results/test")).is_dir(), "the nested project's tests ran:\n{}", r.out);
+    assert!(b.path(&format!("{R}/moshi/japicmp/build/test-results/test")).is_dir(), "the nested project's tests ran:\n{}", r.out);
+}
+
+/// A Gradle build with the wrapper's properties and no wrapper script (as an import leaves it): bitx runs the Gradle
+/// they pin through a wrapper it makes in its own cache, never in the workspace - git status stays as it was. (The
+/// distribution served from a local zip of the machine's own copy: no download.)
+#[test]
+fn the_wrapper_pinned_gradle_runs_without_writing_into_the_workspace() {
+    let home = std::path::PathBuf::from(std::env::var("GRADLE_USER_HOME").unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap_or_default())));
+    let have = std::fs::read_dir(home.join("wrapper/dists/gradle-9.5.1-bin")).into_iter().flatten().flatten().map(|e| e.path().join("gradle-9.5.1")).find(|d| d.join("bin/gradle").is_file());
+    let (Some(dist), true, true) = (have, has("gradle"), has("zip")) else {
+        eprintln!("skipped: no gradle, zip or Gradle 9.5.1 distribution on this machine");
+        return;
+    };
+    let h = repository(&[
+        ("settings.gradle.kts", "rootProject.name = \"acme\"\ninclude(\":money\")\n"),
+        ("build.gradle.kts", "subprojects {\n  apply(plugin = \"java-library\")\n  version = \"1.0.0\"\n}\n"),
+        ("money/build.gradle.kts", "\n"),
+        ("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static int cents(int d) { return d * 100; }\n}\n"),
+        (".gitignore", "build\n.gradle\n"),
+    ]);
+    // the distribution as a zip of the machine's copy, outside the workspace
+    let zips = h.root.join("dists");
+    std::fs::create_dir_all(&zips).unwrap();
+    let zip = zips.join("gradle-9.5.1-bin.zip");
+    let made = Command::new("zip").args(["-qr", zip.to_str().unwrap(), "gradle-9.5.1"]).current_dir(dist.parent().unwrap()).status().unwrap();
+    assert!(made.success());
+    h.write("gradle/wrapper/gradle-wrapper.properties", &format!("distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=file\\:{}\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", zip.display()));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "wrapper properties"]);
+    let status = |h: &Helper| String::from_utf8_lossy(&Command::new("git").args(["status", "--porcelain", "--ignored"]).current_dir(&h.ws).output().unwrap().stdout).to_string();
+    let before = status(&h);
+    // (a Gradle user home of the case's own: the pinned version isn't there, the wrapper unpacks it)
+    let gradle_home = h.root.join("gradle-home");
+    let r = h.run_with("compile", &[("GRADLE_USER_HOME", gradle_home.to_str().unwrap())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(std::fs::read_dir(gradle_home.join("wrapper/dists/gradle-9.5.1-bin")).is_ok_and(|mut d| d.next().is_some()), "the pinned Gradle ran:\n{}", r.out);
+    assert!(!h.path("gradlew").exists() && !h.path("gradle/wrapper/gradle-wrapper.jar").exists(), "{}", r.out);
+    let after = status(&h);
+    let new: Vec<&str> = after.lines().filter(|l| !before.lines().any(|b| b == *l)).filter(|l| !l.contains("build/") && !l.contains(".gradle/")).collect();
+    assert!(new.is_empty(), "the workspace changed: {new:?}\n{}", r.out);
 }
 
 /// A single-project Gradle library (its root is its one project): a tag writes its version where it has it - its build

@@ -58,6 +58,9 @@ pub struct ImportOptions {
     /// the components are laid out as they are in their repository, under the root build their graphs recorded (a
     /// sign): their builds aren't joined to this workspace's
     pub as_in_repository: bool,
+    /// a lane-only component asked at its snap is written though it has no main head (sign's checkout of a lane's
+    /// seeders); a workspace's import of one refuses it, as legacy does
+    pub lane_snaps: bool,
 }
 
 /// Patterns → the matching ids from each scope's component list (legacy's getRemoteCompIdsByWildcards, where `*`
@@ -381,6 +384,8 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     // the default dirs of the components this run writes new, made unique and non-nested as one batch (legacy's
     // fixDirsIfEqual + fixDirsIfNested over all the component writers): with "bar" and "bar/foo" both imported,
     // "bar" moves to "bar_1" whichever is written first
+    // (parents whose nested components sit inside them as in their own repository: never moved off for them)
+    let mut source_nested: std::collections::HashSet<ComponentId> = std::collections::HashSet::new();
     let batch_dirs: HashMap<ComponentId, String> = if opts.objects_only {
         HashMap::new()
     } else {
@@ -394,7 +399,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 planned.push((id.clone(), component_dir(&default_dir, id)));
             }
         }
+        let orig = planned.clone();
         resolve_dirs(&mut planned, &existing);
+        keep_source_nesting(&repo, &by_scope, &orig, &mut planned, &existing, &mut source_nested);
         planned.into_iter().collect()
     };
     // the components' files, index entries and remote refs, written after the loop all at once ([`PendingWrites`]):
@@ -423,7 +430,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             let lane_head = ws_lane.as_ref().and_then(|l| l.components.get(&id).cloned()).or_else(|| remote_lane_heads.get(&id).cloned());
             // (a lane-only component asked at its snap - what `bitx sign --lane` checks out - has no main head: the
             // snap asked is the one written, main's ref left alone)
-            let asked_snap = version.as_deref().filter(|v| crate::hash::is_hash(v)).and_then(|v| model.resolve(v)).filter(|_| lane_head.is_none() && model.head().is_none() && model.latest_tag().is_none());
+            let asked_snap = version.as_deref().filter(|v| crate::hash::is_hash(v)).and_then(|v| model.resolve(v)).filter(|_| opts.lane_snaps && lane_head.is_none() && model.head().is_none() && model.latest_tag().is_none());
             let Some(head) = lane_head.clone().or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).or_else(|| asked_snap.clone()) else {
                 // fetching main heads (checkout, switch): a lane-only component has none, that's fine
                 if opts.objects_only {
@@ -522,7 +529,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                     }
                     let dir = batch_dirs.get(&id).cloned().unwrap_or(dir);
                     let mut planned = vec![(id.clone(), dir)];
-                    resolve_dirs(&mut planned, &existing);
+                    if !source_nested.contains(&id) {
+                        resolve_dirs(&mut planned, &existing);
+                    }
                     let dir = planned.remove(0).1;
                     // --write-to-empty-dir: `<dir>_1`, `<dir>_2`… until one is empty (or absent) and no component's
                     let occupied = |d: &str| existing.iter().any(|e| e == d) || pending.has_dir(d) || fs::read_dir(ws.root.join(d)).is_ok_and(|mut x| x.next().is_some());
@@ -1142,6 +1151,56 @@ fn increment_path(p: &str, all: &[String]) -> String {
             return candidate;
         }
         n += 1;
+    }
+}
+
+/// The folder a component's version recorded it in, in its own repository: its bitx graph's root package's `dir` (a
+/// Java module's). None without one.
+fn recorded_dir(repo: &Repository, id: &ComponentId, version: &Option<String>) -> Option<String> {
+    let model = ModelComponent::load(repo, id).ok()??;
+    let hash = match version {
+        Some(v) => model.resolve(v)?,
+        None => model.head().or_else(|| model.latest_tag().map(|(_, h)| h))?,
+    };
+    let v = Version::load(repo, &hash).ok()??;
+    let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+    if g["schemaVersion"] != "bitx/1" {
+        return None;
+    }
+    let root = g["root"].as_str()?;
+    g["packages"][root]["dir"].as_str().map(|d| crate::core_envs::normalize(d))
+}
+
+/// After [`resolve_dirs`]: a parent moved off its folder (`moshi` → `moshi_1`) only because components nested in it
+/// take folders inside (`moshi/japicmp`) gets its folder back when its own repository had them so - each nested one at
+/// the same path under the parent's folder there as here (a Gradle project and its subprojects): the import lays them
+/// out as their build has them, and their project paths and settings match it. Such parents and their nested ones go
+/// into `kept`: placed where planned, never moved off each other.
+fn keep_source_nesting(repo: &Repository, by_scope: &BTreeMap<String, Vec<(ComponentId, Option<String>)>>, orig: &[(ComponentId, String)], planned: &mut [(ComponentId, String)], existing: &[String], kept: &mut std::collections::HashSet<ComponentId>) {
+    let version_of = |id: &ComponentId| by_scope.values().flatten().find(|(i, _)| i == id).map(|(_, v)| v.clone()).unwrap_or(None);
+    let mut recorded: HashMap<ComponentId, Option<String>> = HashMap::new();
+    let mut rec = |id: &ComponentId| recorded.entry(id.clone()).or_insert_with(|| recorded_dir(repo, id, &version_of(id))).clone();
+    for i in 0..planned.len() {
+        let (id, o) = &orig[i];
+        if planned[i].1 == *o || existing.iter().any(|e| e == o || e.starts_with(&format!("{o}/"))) {
+            continue;
+        }
+        let children: Vec<usize> = (0..orig.len()).filter(|&j| j != i && orig[j].1.starts_with(&format!("{o}/"))).collect();
+        if children.is_empty() || children.iter().any(|&j| planned[j].1 != orig[j].1) {
+            continue;
+        }
+        let Some(parent_src) = rec(id) else { continue };
+        let nested_as_there = children.iter().all(|&j| {
+            let rest = &orig[j].1[o.len() + 1..];
+            let want = if parent_src == "." { rest.to_string() } else { format!("{parent_src}/{rest}") };
+            rec(&orig[j].0).is_some_and(|d| d == want)
+        });
+        if nested_as_there {
+            planned[i].1 = o.clone();
+            kept.insert(id.clone());
+            // (and the nested ones stay inside it, written after it or before)
+            kept.extend(children.iter().map(|&j| orig[j].0.clone()));
+        }
     }
 }
 
