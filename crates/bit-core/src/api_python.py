@@ -67,6 +67,78 @@ def params(args, method):
     return ", ".join(out)
 
 
+def doc_of(node):
+    try:
+        d = ast.get_docstring(node)
+    except Exception:
+        d = None
+    return d.strip() if d else None
+
+
+def param_list(args, method):
+    """The parameters as declared, for the API reference: [{name, type, default, optional, rest}]."""
+    out = []
+    positional = list(args.posonlyargs) + list(args.args)
+    if method and positional and positional[0].arg in ("self", "cls"):
+        positional = positional[1:]
+    defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+    for a, d in zip(positional, defaults):
+        out.append(param(a, d))
+    if args.vararg is not None:
+        out.append(dict(param(args.vararg, None), name="*" + args.vararg.arg, rest=True))
+    for a, d in zip(args.kwonlyargs, args.kw_defaults):
+        out.append(param(a, d))
+    if args.kwarg is not None:
+        out.append(dict(param(args.kwarg, None), name="**" + args.kwarg.arg, rest=True))
+    return out
+
+
+def param(a, default):
+    p = {"name": a.arg}
+    ann = text(a.annotation)
+    if ann:
+        p["type"] = ann
+    if default is not None:
+        p["default"] = text(default)
+        p["optional"] = True
+    return p
+
+
+def reference(node, declaration=None, params=None, ty=None):
+    """What the API reference shows: the doc comment, the declaration as written, its line, parameters, type."""
+    r = {}
+    d = doc_of(node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None
+    if d:
+        r["doc"] = d
+    if declaration:
+        r["declaration"] = declaration
+    if getattr(node, "lineno", None):
+        r["line"] = node.lineno
+    if params:
+        r["params"] = params
+    if ty:
+        r["type"] = ty
+    decs = ["@" + text(d) for d in getattr(node, "decorator_list", [])]
+    if decs:
+        r["decorators"] = decs
+    return r
+
+
+def def_declaration(node, name=None, method=False):
+    """`async def name(a: int, *, b: str = 'x') -> R` as written (the receiver kept: it's Python's own form)."""
+    try:
+        args = ast.unparse(node.args)
+    except Exception:
+        args = ""
+    ret = text(node.returns)
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    return "%s%s(%s)%s" % (prefix, name or node.name, args, " -> " + ret if ret else "")
+
+
+def func_reference(node, method=False):
+    return reference(node, def_declaration(node, method=method), param_list(node.args, method), text(node.returns))
+
+
 def func_sig(name, node, method=False):
     ret = text(node.returns)
     return "%s(%s)%s" % (name, params(node.args, method), ": " + ret if ret else "")
@@ -96,13 +168,13 @@ def class_item(node, name, path):
             decs = decorators(s)
             internal = s.name.startswith("_") and not (s.name.startswith("__") and s.name.endswith("__"))
             if s.name == "__init__":
-                members.append({"name": "constructor", "kind": "constructor", "signature": func_sig("constructor", s, method=True)})
+                members.append({"name": "constructor", "kind": "constructor", "signature": func_sig("constructor", s, method=True), "reference": func_reference(s, method=True)})
                 continue
             if s.name.startswith("__") and s.name.endswith("__") and s.name not in ("__call__", "__iter__", "__enter__", "__exit__", "__aenter__", "__aexit__", "__getitem__", "__len__", "__contains__"):
                 continue
             if "property" in decs or "cached_property" in decs:
                 ret = text(s.returns)
-                members.append({"name": s.name, "kind": "getter", "signature": s.name + (": " + ret if ret else ""), "internal": internal})
+                members.append({"name": s.name, "kind": "getter", "signature": s.name + (": " + ret if ret else ""), "internal": internal, "reference": reference(s, "@property\n" + def_declaration(s), None, ret)})
                 continue
             if any(d.endswith(".setter") for d in (text(d) for d in s.decorator_list)):
                 continue
@@ -110,26 +182,30 @@ def class_item(node, name, path):
             optional = contract and "abstractmethod" not in decs
             shown = s.name + ("?" if optional else "")
             static = "staticmethod" in decs or "classmethod" in decs
-            members.append({"name": s.name, "kind": "method", "signature": func_sig(shown, s, method=not ("staticmethod" in decs)), "is_static": static, "internal": internal})
+            decl = "".join("@%s\n" % d for d in decs if d in ("staticmethod", "classmethod", "abstractmethod")) + def_declaration(s)
+            members.append({"name": s.name, "kind": "method", "signature": func_sig(shown, s, method=not ("staticmethod" in decs)), "is_static": static, "internal": internal, "reference": dict(func_reference(s, method=not ("staticmethod" in decs)), declaration=decl)})
         elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
             n = s.target.id
             ann = text(s.annotation)
+            ref = reference(s, text(s), None, ann)
             if ann.startswith("ClassVar"):
-                members.append({"name": n, "kind": "property", "signature": n + ": " + ann, "is_static": True, "internal": n.startswith("_")})
+                members.append({"name": n, "kind": "property", "signature": n + ": " + ann, "is_static": True, "internal": n.startswith("_"), "reference": ref})
                 continue
-            members.append({"name": n, "kind": "property", "signature": n + (": " + ann if ann else ""), "internal": n.startswith("_")})
-            fields.append((n, ann, s.value is not None))
+            members.append({"name": n, "kind": "property", "signature": n + (": " + ann if ann else ""), "internal": n.startswith("_"), "reference": ref})
+            fields.append((n, ann, s.value is not None, text(s.value) if s.value is not None else None))
         elif isinstance(s, ast.Assign) and is_enum:
             for t in s.targets:
                 if isinstance(t, ast.Name):
-                    members.append({"name": t.id, "kind": "property", "signature": "%s = %s" % (t.id, text(s.value))})
+                    members.append({"name": t.id, "kind": "property", "signature": "%s = %s" % (t.id, text(s.value)), "reference": reference(s, None, None, None)})
     # a dataclass's generated __init__: its fields, in order (a default makes one optional)
     if dataclass and not any(m["kind"] == "constructor" for m in members):
-        ps = ", ".join(n + ("?" if has_default else "") + (": " + ann if ann else "") for n, ann, has_default in fields if not ann.startswith("ClassVar"))
-        members.append({"name": "constructor", "kind": "constructor", "signature": "constructor(%s)" % ps})
+        ps = ", ".join(n + ("?" if has_default else "") + (": " + ann if ann else "") for n, ann, has_default, _ in fields if not ann.startswith("ClassVar"))
+        dc_params = [dict({"name": n}, **({"type": ann} if ann else {}), **({"default": value, "optional": True} if has_default else {})) for n, ann, has_default, value in fields if not ann.startswith("ClassVar")]
+        members.append({"name": "constructor", "kind": "constructor", "signature": "constructor(%s)" % ps, "reference": {"params": dc_params, "declaration": "def __init__(self%s)" % "".join(", " + p["name"] + (": " + p["type"] if "type" in p else "") + (" = " + p["default"] if "default" in p else "") for p in dc_params)} if dc_params else {}})
     kind = "enum" if is_enum else "interface" if contract else "class"
     sig = "class %s%s" % (name, "(" + ", ".join(bases) + ")" if bases else "")
-    return {"name": name, "kind": kind, "signature": sig, "file": rel(path), "summary": sig, "members": members, "consumer_implemented": contract}
+    decl = "".join("@%s\n" % text(d) for d in node.decorator_list) + sig
+    return {"name": name, "kind": kind, "signature": sig, "file": rel(path), "summary": sig, "members": members, "consumer_implemented": contract, "reference": reference(node, decl)}
 
 
 def module_file(base_dir, module, level):
@@ -157,7 +233,7 @@ def module_api(path, depth=0):
     for s in tree.body:
         if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
             sig = func_sig(s.name, s)
-            defs[s.name] = {"name": s.name, "kind": "function", "signature": sig, "file": rel(path), "summary": sig}
+            defs[s.name] = {"name": s.name, "kind": "function", "signature": sig, "file": rel(path), "summary": sig, "reference": func_reference(s)}
         elif isinstance(s, ast.ClassDef):
             defs[s.name] = class_item(s, s.name, path)
         elif isinstance(s, (ast.Assign, ast.AnnAssign)):
@@ -173,7 +249,7 @@ def module_api(path, depth=0):
                     continue
                 ann = text(s.annotation) if isinstance(s, ast.AnnAssign) else literal_type(s.value)
                 sig = t.id + (": " + ann if ann else "")
-                defs[t.id] = {"name": t.id, "kind": "variable", "signature": sig, "file": rel(path), "summary": sig}
+                defs[t.id] = {"name": t.id, "kind": "variable", "signature": sig, "file": rel(path), "summary": sig, "reference": reference(s, text(s) if isinstance(s, ast.AnnAssign) else None, None, ann)}
         elif isinstance(s, ast.ImportFrom):
             if s.level == 0:
                 for a in s.names:

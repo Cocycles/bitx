@@ -56,6 +56,10 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
+    /// what the API reference shows beyond what's compared (its doc comment, its declaration as written): the core
+    /// envs' readers fill it in, never part of a verdict
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,6 +79,58 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// what the API reference shows beyond what's compared (`ApiItem::reference`)
+    #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
+    pub reference: ApiReference,
+}
+
+/// An item's or member's API reference: what Bit Cloud's API tab shows (the schema artifact, `api_schema`), read
+/// with the rest by the language's own reader - nothing here is compared or decides a verdict.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiReference {
+    /// its doc comment as text (a docstring, a Javadoc, `///` lines), markup and comment markers stripped
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// the declaration as the language writes it (`def fmt(amount: int, *, sep: str = '.') -> str`, `public static
+    /// String fmt(int amount)`) where `signature` is bitx's comparison form; none: `signature` is already it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<String>,
+    /// the line it's declared on in `file` (1-based)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// a function's, method's or constructor's parameters as declared
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ApiParam>,
+    /// a function's return type, a field's or variable's type, as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its decorators or annotations as written (`@dataclass`, `@Override`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
+}
+
+impl ApiReference {
+    pub fn is_empty(&self) -> bool {
+        *self == ApiReference::default()
+    }
+}
+
+/// One declared parameter (`ApiReference::params`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiParam {
+    pub name: String,
+    /// its type as written (none: not written)
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub ty: Option<String>,
+    /// its default value as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// callers may leave it out (a default, a keyword-only one with a default)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    /// `*args`, `**kwargs`, `T... rest`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
