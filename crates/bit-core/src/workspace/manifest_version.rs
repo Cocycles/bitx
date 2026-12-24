@@ -279,8 +279,7 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
         if let Some((old, span)) = pyproject_version(&src) {
             // (one that isn't semver, or PEP 440 said in it - dagster's `1!0+dev` placeholder its release sets, pinned
             // by its other projects as it is - stays: bitx's version is recorded, not written)
-            let said = crate::pep440::to_semver(&old).unwrap_or_else(|| old.clone());
-            if said != version && crate::semver::Semver::parse(&said).is_some() {
+            if !same_python_version(&old, &version) && crate::semver::Semver::parse(&crate::pep440::to_semver(&old).unwrap_or_else(|| old.clone())).is_some() {
                 edits.set(&pyproject_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
             }
             continue;
@@ -293,9 +292,12 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
                 let Some(file_src) = edits.load(&path) else { continue };
                 let edited = if assign {
                     match crate::python::assigned_version_span(&file_src) {
-                        Some((a, b)) if file_src[a..b] != version => format!("{}{version}{}", &file_src[..a], &file_src[b..]),
+                        // (compared as semver: `1.0rc1` stays when the tag is `1.0.0-rc.1`)
+                        Some((a, b)) if !same_python_version(&file_src[a..b], &version) => format!("{}{version}{}", &file_src[..a], &file_src[b..]),
                         _ => continue,
                     }
+                } else if same_python_version(file_src.trim(), &version) {
+                    continue;
                 } else {
                     format!("{version}\n")
                 };
@@ -316,6 +318,11 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A Python version as written (PEP 440: `1.0rc1`) and a tag's semver (`1.0.0-rc.1`) name the same version
+fn same_python_version(written: &str, version: &str) -> bool {
+    written == version || crate::pep440::to_semver(written).as_deref() == Some(version)
 }
 
 /// Java modules: a Maven module's own `<version>` (one inherited from its parent stays the parent's), a Gradle
@@ -737,6 +744,16 @@ mod tests {
         // still matching: unchanged
         let projects: HashMap<String, Semver> = [("acme-money".to_string(), sv("1.2.0"))].into();
         assert_eq!(python_dep_reqs("[project]\ndependencies = [\"acme-money==1.2\", \"acme-money~=1.1\"]\n", &projects), "[project]\ndependencies = [\"acme-money==1.2\", \"acme-money~=1.1\"]\n");
+    }
+
+    #[test]
+    fn a_pep440_version_and_its_semver_are_the_same_version() {
+        // (a dynamic `__version__ = "1.0rc1"` isn't rewritten as `1.0.0-rc.1` by a tag that keeps it)
+        assert!(same_python_version("1.0rc1", "1.0.0-rc.1"));
+        assert!(same_python_version("9.0.0.dev", "9.0.0-dev"));
+        assert!(same_python_version("1.2.0", "1.2.0"));
+        assert!(!same_python_version("1.0rc1", "1.0.0"));
+        assert!(!same_python_version("1!0+dev", "0.0.0"));
     }
 
     #[test]

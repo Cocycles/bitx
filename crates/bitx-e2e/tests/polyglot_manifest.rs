@@ -134,6 +134,30 @@ fn a_pep440_pre_release_version_is_tagged_from_not_from_scratch() {
 }
 
 #[test]
+#[cfg(unix)]
+fn a_python_api_read_past_its_time_limit_is_not_compared_as_an_empty_one() {
+    use std::os::unix::fs::PermissionsExt;
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = mixed_workspace();
+    // the workspace's interpreter hangs reading the edited API (`-I -B <reader> <dir> <entry>`), reads the one before
+    // as it is, and runs anything else
+    h.write(".venv/bin/python", "#!/bin/sh\ncase \"$*\" in *api-python.py*) grep -q 'def parse' \"$4/$5\" && exec sleep 30;; esac\nexec python3 \"$@\"\n");
+    std::fs::set_permissions(h.path(".venv/bin/python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.write("py/money/src/acme_money/__init__.py", "def parse(s: str) -> int:\n    return int(s)\n");
+    let out = h.run_with("api --diff --syntax --base HEAD", &[("BITX_PYTHON_API_TIMEOUT", "1")]).out;
+    // said, and nothing read as removed (an empty API compared would remove `fmt`)
+    assert!(out.contains("my-scope/acme-money") && out.contains("its API wasn't read: reading it took over 1s"), "{out}");
+    assert!(!out.contains("removed") && !out.contains("breaking"), "{out}");
+    // impact (what ci pr reports) likewise
+    let out = h.run_with("impact --base HEAD --offline", &[("BITX_PYTHON_API_TIMEOUT", "1")]).out;
+    assert!(out.contains("its API wasn't read: reading it took over 1s"), "{out}");
+    assert!(!out.contains("removed") && !out.contains("breaking"), "{out}");
+}
+
+#[test]
 fn a_python_projects_generated_files_are_not_its_files() {
     let h = mixed_workspace();
     // what an editable install and running it leave behind, with no .gitignore to say so

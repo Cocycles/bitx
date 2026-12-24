@@ -16,8 +16,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
   import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
   second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
-  minute, it stops and says so, and `tag` asks for the release type (`--patch`, `--minor`, `--major`) rather than
-  reading the API as empty.
+  minute, it stops and says so: `tag` asks for the release type (`--patch`, `--minor`, `--major`), and `impact` and
+  `api --diff` say the API wasn't compared, rather than reading it as empty.
 - Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
   is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
   `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`

@@ -12,8 +12,13 @@
 //! - written in any case and with PEP 440's optional separators (`1.0-RC_1`, `v1.0`): normalized first
 //!
 //! Not mapped (None): an epoch (`1!2.0`) and a release of more than three parts (`1.2.3.4`) - no semver says them.
-//! Ordering: a release follows its pre-releases and dev releases, as in PEP 440; among a release's pre-releases
-//! semver orders `alpha` < `beta` < `dev` < `rc` (PEP 440 puts dev releases first).
+//! Ordering: a release follows its pre-releases and dev releases, and releases order as in PEP 440. Two orders
+//! differ, and can't be kept with the names above: semver orders pre-release words alphabetically, so a release's
+//! dev release (`1.0.dev1` → `1.0.0-dev.1`) sorts after its alphas and betas and before its candidates (PEP 440: before
+//! them all); and a longer pre-release sorts after its prefix, so a pre-release's dev release (`1.0a1.dev2` →
+//! `1.0.0-alpha.1.dev.2`) sorts after it (PEP 440: before). Keeping them would mean names like `0dev` or renumbered
+//! pre-releases no one writes; versions are compared across releases (a tag's base and its scope's versions), where
+//! the order holds.
 
 /// `v` (a PEP 440 version) as semver; None when it isn't PEP 440 or can't be said in semver.
 pub fn to_semver(v: &str) -> Option<String> {
@@ -178,6 +183,13 @@ mod tests {
             }
             assert!(w[0] < w[1], "{} < {}", w[0], w[1]);
         }
+        // the two orders that differ from PEP 440's (see the module's notes): a release's dev release after its
+        // betas, a pre-release's dev release after the pre-release
+        let v = |s: &str| Semver::parse(&m(s).unwrap()).unwrap();
+        assert!(v("1.0b1") < v("1.0.dev1") && v("1.0.dev1") < v("1.0rc1"));
+        assert!(v("1.0a1.dev2") > v("1.0a1") && v("1.0a1.dev2") < v("1.0a2"));
+        // both still before the release, and after the one before it
+        assert!(v("1.0.dev1") < v("1.0") && v("1.0a1.dev2") < v("1.0") && v("0.9") < v("1.0.dev1"));
         let post = Semver::parse(&m("2.0.post1").unwrap()).unwrap();
         assert_eq!(post, Semver::parse("2.0.0").unwrap());
         assert_eq!(post.inc("patch", None).unwrap().to_string(), "2.0.1");
