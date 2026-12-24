@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5). Installs made before are planned again.
+
 ## [0.1.0-beta.5] - 2026-12-23
 
 Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without

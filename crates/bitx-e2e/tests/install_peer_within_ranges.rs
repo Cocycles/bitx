@@ -558,3 +558,147 @@ fn an_env_with_several_peers_plans_the_same_variants_every_time() {
     let again = h.bit("install");
     assert!(again.contains("already up to date"), "{again}");
 }
+
+const NODE_TYPES: &str = "@ci/node-types";
+const BUNDLER: &str = "@ci/bundler";
+const MINIFIER: &str = "@ci/minifier";
+const CSS: &str = "@ci/css";
+const POSTCSS: &str = "@ci/postcss";
+const CSS_LOADER: &str = "@ci/css-loader";
+
+/// Every stored dependency graph in `objects_dir` (a scope's `objects`) whose edges name the node `from`, with that
+/// node named `to` instead (its edge and the references to it; its package entry stays) - the object's header length
+/// updated, its hash and path kept; how many.
+fn rename_graph_node(objects_dir: &std::path::Path, from: &str, to: &str) -> usize {
+    use std::io::{Read, Write};
+    let mut n = 0;
+    for f in std::fs::read_dir(objects_dir).unwrap().flatten().flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten()) {
+        let mut plain = Vec::new();
+        if flate2::read::ZlibDecoder::new(std::fs::File::open(f.path()).unwrap()).read_to_end(&mut plain).is_err() {
+            continue;
+        }
+        let Some(nul) = plain.iter().position(|b| *b == 0) else { continue };
+        let header = String::from_utf8_lossy(&plain[..nul]).to_string();
+        let Ok(mut graph) = serde_json::from_slice::<Value>(&plain[nul + 1..]) else { continue };
+        let mut renamed = false;
+        for e in graph.get_mut("edges").and_then(|e| e.as_array_mut()).into_iter().flatten() {
+            if e["id"] == from {
+                e["id"] = json!(to);
+                e["attr"]["pkgId"] = json!(from);
+                renamed = true;
+            }
+            for nb in e["neighbours"].as_array_mut().into_iter().flatten().filter(|nb| nb["id"] == from) {
+                nb["id"] = json!(to);
+                renamed = true;
+            }
+        }
+        if !renamed {
+            continue;
+        }
+        let body = graph.to_string();
+        let mut out = format!("{} {}\0", header.rsplit_once(' ').unwrap().0, body.len()).into_bytes();
+        out.extend_from_slice(body.as_bytes());
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&out).unwrap();
+        std::fs::write(f.path(), e.finish().unwrap()).unwrap();
+        n += 1;
+    }
+    n
+}
+
+/// An env (rootComponents) peering older versions of packages the policy has newer ones of (type definitions and a
+/// CSS minifier's engine: `@types/node` 18 beside 22, cssnano's 6 beside 7) and giving its components a bundler and a
+/// CSS loader (webpack, css-loader). The bundler peers on the types optionally and depends on a minifier
+/// (terser-webpack-plugin) that peers on the bundler and, optionally, on the engine and on a CSS processor (postcss);
+/// the loader peers on the bundler and depends on the CSS processor itself, at 2.1.0. comp1 is snapped on the env - its
+/// stored graph records variants of its context (`@ci/minifier@1.0.0(@ci/css@1.0.0)`), and the loader as a graph legacy
+/// recorded names it, its peer's own peers nested in its group (`@ci/css-loader@1.0.0(@ci/bundler@1.0.0(@ci/postcss@2.0.0))`)
+/// - then moves to a core env. The installs after resolve those variants in other contexts, and every slot links the
+/// versions its name pins, nested ones too. Before: a variant reached in one context kept the id its graph recorded
+/// while its optional peer resolved to another version (`@ci+minifier@1.0.0_@ci+css@1.0.0` linking the engine 1.1.0,
+/// as a large workspace's vite named after `@types/node` 18 linked 22), and one whose peer was laid out as another
+/// variant kept the group it had (`@ci+css-loader@1.0.0_@ci+bundler@1.0.0_@ci+postcss@2.0.0_` linking the bundler built
+/// with the processor 2.1.0, as css-loader's slot named after postcss 8.4 in webpack's group linked the webpack built
+/// with 8.5).
+#[test]
+fn a_variants_peer_groups_name_the_versions_it_links() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    for (name, versions) in [(NODE_TYPES, ["1.0.0", "2.0.0"]), (CSS, ["1.0.0", "1.1.0"]), (POSTCSS, ["2.0.0", "2.1.0"])] {
+        for v in versions {
+            reg.publish(&h, &Package::new(name, v));
+        }
+    }
+    let optional = json!({ "optional": true });
+    reg.publish(
+        &h,
+        &Package::new(MINIFIER, "1.0.0").manifest(json!({
+            "peerDependencies": { BUNDLER: "^1.0.0", CSS: "^1.0.0", POSTCSS: "^2.0.0" },
+            "peerDependenciesMeta": { CSS: optional, POSTCSS: optional }
+        })),
+    );
+    reg.publish(
+        &h,
+        &Package::new(BUNDLER, "1.0.0").manifest(json!({ "dependencies": { MINIFIER: "1.0.0" }, "peerDependencies": { NODE_TYPES: "*" }, "peerDependenciesMeta": { NODE_TYPES: optional } })),
+    );
+    reg.publish(&h, &Package::new(CSS_LOADER, "1.0.0").manifest(json!({ "dependencies": { POSTCSS: "2.1.0" }, "peerDependencies": { BUNDLER: "^1.0.0" } })));
+    let peer = |n: &str, v: &str| json!({ "name": n, "version": v, "supportedRange": format!("^{v}") });
+    let env_jsonc = json!({
+        "policy": {
+            "peers": [peer(NODE_TYPES, "1.0.0"), peer(CSS, "1.0.0")],
+            "dev": [{ "name": BUNDLER, "version": "^1.0.0" }, { "name": CSS_LOADER, "version": "^1.0.0" }]
+        }
+    });
+    reg.publish(
+        &h,
+        &Package::new("@ci/envs.old-tools", "1.0.0")
+            .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": "old-tools", "version": "1.0.0" } }))
+            .file("dist/index.js", "\"use strict\";\nmodule.exports = {};\n")
+            .file("env.jsonc", &serde_json::to_string_pretty(&env_jsonc).unwrap()),
+    );
+    h.keep(reg);
+    edit_dr(&h, |dr| {
+        dr["rootComponents"] = json!(true);
+        for (name, v) in [(NODE_TYPES, "2.0.0"), (CSS, "1.1.0"), (BUNDLER, "^1.0.0")] {
+            dr["policy"]["dependencies"][name] = json!(v);
+        }
+    });
+    h.bit("install @ci/envs.old-tools@1.0.0");
+    // (the loader only comp1's: the root has no copy of it to dedupe the legacy-named one into)
+    for (c, env, uses) in [("comp1", "ci.envs/old-tools@1.0.0", vec![BUNDLER, CSS_LOADER, NODE_TYPES, CSS]), ("comp2", "teambit.harmony/node", vec![BUNDLER, NODE_TYPES, CSS])] {
+        h.write(&format!("{c}/index.js"), "module.exports = 1;\n");
+        h.write(&format!("{c}/index.spec.js"), &uses.iter().map(|p| format!("require('{p}');\n")).collect::<String>());
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} {env}"));
+    }
+    let steps = [
+        ("first", "install --verbose"),
+        ("snapped", "install"),
+        ("moved", "install"),
+        ("again", "install"),
+        ("re-resolved", "install --accept-registry-integrity"),
+        ("no bit.lock", "install --accept-registry-integrity"),
+    ];
+    for (step, line) in steps {
+        match step {
+            "snapped" => {
+                h.bit("snap --skip-build -m first");
+                // (the loader as legacy's graph names it: its peer with that peer's own peers, nested)
+                let (bitx_id, legacy_id) = (format!("{CSS_LOADER}@1.0.0"), format!("{CSS_LOADER}@1.0.0({BUNDLER}@1.0.0({POSTCSS}@2.0.0))"));
+                assert!(rename_graph_node(&h.path(".bit/objects"), &bitx_id, &legacy_id) > 0, "no stored graph records {bitx_id}");
+            }
+            "moved" => {
+                h.bit("env set comp1 teambit.harmony/node");
+            }
+            "no bit.lock" => {
+                h.remove("bit.lock");
+                h.remove("node_modules");
+            }
+            _ => {}
+        }
+        let out = h.bit(line);
+        assert_eq!(mislinked_slots(&h), Vec::<String>::new(), "({step}) slots linking another version than their name pins:\n{out}");
+    }
+    let again = h.bit("install");
+    assert!(again.contains("already up to date"), "{again}");
+}

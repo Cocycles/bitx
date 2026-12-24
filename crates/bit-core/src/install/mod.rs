@@ -595,8 +595,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // links, laid out again; fp40: bit.lock entries judged with their packages fetched, so one recorded incomplete on a
         // fresh machine is resolved again; fp41: a component's env peers walked in name order and a variant's peer
         // groups in pnpm's sorted order - an install planned with fp40 may have laid out one package twice, as two
-        // variants naming the same peers in another order, so it's planned again)
-        let mut h = String::from("fp41\n");
+        // variants naming the same peers in another order, so it's planned again; fp42: a variant's peer groups name the
+        // versions it links after optional peers are resolved - an install planned with fp41 may have laid out a slot
+        // named after one version of a peer that links another, so it's planned again)
+        let mut h = String::from("fp42\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides

@@ -231,14 +231,36 @@ impl Pass<'_> {
             let id = if contexts[n.orig.as_str()] == 1 && !self.rewired(v) { n.orig.clone() } else { self.variant_id(v) };
             id_of.insert(v, id);
         }
+        // ...and its peer groups name the versions it links: a node kept under its original id (one context) whose
+        // optional peer this context resolved to another version (`vite@8(@types/node@18)` given the root's
+        // @types/node 22), or whose peer is laid out as another variant here (`css-loader(webpack@5(postcss@8.4))`
+        // linking the `webpack@5(postcss@8.5)` this context made), would name one version in its directory and link
+        // another. Renamed until no group changes: a renamed peer renames the ids that nest it
+        for _ in 0..8 {
+            let mut changed = false;
+            for &v in &reach {
+                let deps: Vec<&String> = self.nodes[v].deps.iter().map(|d| &id_of[d]).collect();
+                let id = &id_of[&v];
+                let followed = groups_following(id, &deps);
+                if followed != *id {
+                    id_of.insert(v, followed);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut out = Resolved::default();
         for &v in &reach {
             let id = &id_of[&v];
-            // (two contexts named alike - peers resolved to variants of one package - are one node: the first)
-            if out.edges.contains_key(id) {
+            // (two contexts named alike - peers resolved to variants of one package, or one renamed to the versions it
+            // links - are one node: the one with the most dependencies, then the first - never a copy without a peer
+            // the other links)
+            let deps: BTreeSet<String> = self.nodes[v].deps.iter().map(|d| id_of[d].clone()).filter(|d| d != id).collect();
+            if out.edges.get(id).is_some_and(|have| have.len() >= deps.len()) {
                 continue;
             }
-            let deps: BTreeSet<String> = self.nodes[v].deps.iter().map(|d| id_of[d].clone()).filter(|d| d != id).collect();
             out.edges.insert(id.clone(), deps);
         }
         for (orig, v) in start_of {
@@ -267,6 +289,37 @@ impl Pass<'_> {
         }
         format!("{base}{}", set.iter().map(|g| format!("({g})")).collect::<String>())
     }
+}
+
+/// `id` with each peer group following the dependency of that name it links ([`group_following`]); groups naming
+/// nothing it links (an optional peer nothing above provides) stay as they are.
+fn groups_following(id: &str, deps: &[&String]) -> String {
+    let (base, groups) = split_node_id(id);
+    let mut out = base.to_string();
+    for g in groups {
+        let name = Pass::name(g);
+        let linked = deps.iter().find(|d| Pass::name(d) == name);
+        out.push('(');
+        out.push_str(&linked.map_or_else(|| g.to_string(), |d| group_following(g, d)));
+        out.push(')');
+    }
+    out
+}
+
+/// A peer group (`webpack@5.106.2(postcss@8.4.19)`) as the node it names (`webpack@5.106.2(postcss@8.5.14)(…)`):
+/// the node's version, and each nested group the node has too at the node's - the group's other nested groups and its
+/// order kept, so a group that already agrees is unchanged.
+fn group_following(group: &str, node: &str) -> String {
+    let (gbase, nested) = split_node_id(group);
+    let (nbase, node_groups) = split_node_id(node);
+    let mut out = if Pass::name(gbase) == Pass::name(nbase) { nbase.to_string() } else { gbase.to_string() };
+    for h in nested {
+        let name = Pass::name(h);
+        out.push('(');
+        out.push_str(&node_groups.iter().find(|x| Pass::name(x) == name).map_or_else(|| h.to_string(), |x| group_following(h, x)));
+        out.push(')');
+    }
+    out
 }
 
 /// node → the peer names its subtree needs from above: its own optional (and required context) peers, and what its
@@ -412,5 +465,45 @@ mod tests {
         // nothing above the env's provides one (the env is its own importer): it keeps what it had
         assert_eq!(r.edges["env@1.0.0"], set(&["swipe@6.0.0(react@18.0.0)"]));
         assert_eq!(r.edges["swipe@6.0.0(react@18.0.0)"], set(&["react@18.0.0"]));
+    }
+
+    #[test]
+    fn a_variant_in_one_context_is_named_after_the_optional_peer_it_resolves_to() {
+        // (a stored graph's variant, recorded where types 18 was its context, reached here from the root only)
+        let edges = graph(&[("bundler@8.0.0(types@18.0.0)", &["types@18.0.0"]), ("types@22.0.0", &[])]);
+        let optional = [("bundler@8.0.0", &["types"][..])];
+        let r = run(&edges, &optional, &[("bundler", "bundler@8.0.0(types@18.0.0)"), ("types", "types@22.0.0")], &[]);
+        assert_eq!(r.renamed["bundler@8.0.0(types@18.0.0)"], "bundler@8.0.0(types@22.0.0)", "{:#?}", r.edges);
+        assert_eq!(r.edges["bundler@8.0.0(types@22.0.0)"], ["types@22.0.0".to_string()].into());
+        assert!(!r.edges.contains_key("bundler@8.0.0(types@18.0.0)"), "{:#?}", r.edges);
+    }
+
+    #[test]
+    fn a_nested_peer_group_names_the_variant_it_links() {
+        // the loader's own css is 8.5; its bundler (a required peer, laid out under it) gets the minifier's optional
+        // css from it - a variant other than the one the legacy-recorded group names (css 8.4); the root's bundler
+        // has none
+        let edges = graph(&[
+            ("loader@6.0.0(bundler@5.0.0(css@8.4.0))", &["bundler@5.0.0", "css@8.5.0"]),
+            ("bundler@5.0.0", &["minifier@5.0.0"]),
+            ("minifier@5.0.0", &["bundler@5.0.0"]),
+        ]);
+        let optional = [("minifier@5.0.0", &["css"][..])];
+        let r = run(&edges, &optional, &[("loader", "loader@6.0.0(bundler@5.0.0(css@8.4.0))"), ("bundler", "bundler@5.0.0")], &[]);
+        let loader = &r.renamed["loader@6.0.0(bundler@5.0.0(css@8.4.0))"];
+        assert_eq!(loader, "loader@6.0.0(bundler@5.0.0(css@8.5.0))", "{:#?}", r.edges);
+        assert_eq!(r.edges[loader], ["bundler@5.0.0(css@8.5.0)", "css@8.5.0"].iter().map(|s| s.to_string()).collect());
+    }
+
+    #[test]
+    fn a_group_follows_only_what_the_node_has() {
+        assert_eq!(group_following("webpack@5.0.0(postcss@8.4.0)", "webpack@5.0.0(esbuild@0.14.0)(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)");
+        // (agreeing already: unchanged, its other nested groups kept)
+        assert_eq!(group_following("webpack@5.0.0(postcss@8.5.0)(zod@3.0.0)", "webpack@5.0.0(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)(zod@3.0.0)");
+        assert_eq!(group_following("webpack@5.0.0", "webpack@5.0.0(postcss@8.5.0)"), "webpack@5.0.0");
+        let deps = ["react@19.0.0".to_string(), "react-dom@19.0.0(react@19.0.0)".to_string()];
+        let deps: Vec<&String> = deps.iter().collect();
+        // (a group naming nothing it links stays)
+        assert_eq!(groups_following("hooks@8.0.0(react-dom@19.1.0)(react@18.0.0)(renderer@19.0.0)", &deps), "hooks@8.0.0(react-dom@19.0.0)(react@19.0.0)(renderer@19.0.0)");
     }
 }
