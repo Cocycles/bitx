@@ -526,13 +526,27 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
 /// mode. Returns what the Version doesn't record, for the command to say.
 pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Result<Vec<String>> {
     let path = ws.root.join(dir).join("package.json");
-    if !ws.is_manifest_mode() || path.exists() {
+    if !ws.is_manifest_mode() {
         return Ok(Vec::new());
     }
     let cid = ComponentId::parse_scoped(id).0;
     let repo = Repository::open(&ws.scope_path)?;
     let Some(model) = ModelComponent::load(&repo, &cid)? else { return Ok(Vec::new()) };
     let version = ws.bitmap()?.entries.iter().find(|e| e.id() == cid).map(|e| e.version().to_string()).unwrap_or_default();
+    if path.exists() {
+        // its own package.json (the version recorded it, or its files were there): its version is the one bit.lock
+        // records - the deleted head the recovery sits on - as a release writes it
+        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::import::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
+        let recorded_version = head.filter(|v| crate::semver::Semver::parse(v).is_some()).unwrap_or_else(|| version.clone());
+        if crate::semver::Semver::parse(&recorded_version).is_some() {
+            let tagged = [(cid.clone(), recorded_version)];
+            let written = crate::workspace::manifest_version::write(&ws.root, &ws.bitmap()?, &tagged)?;
+            for (p, content) in written.files.iter().filter(|(p, _)| p.ends_with(std::path::Path::new(dir).join("package.json"))) {
+                std::fs::write(p, content)?;
+            }
+        }
+        return Ok(Vec::new());
+    }
     let Some(v) = model.resolve(&version).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return Ok(Vec::new()) };
     let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
     let pkg = ext("teambit.pkg/pkg");

@@ -87,6 +87,11 @@ impl WorkspaceIgnore {
         self.matcher.matched_path_or_any_parents(ws_rel, false).is_ignore()
     }
 
+    /// the workspace root it reads the ignore files of
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// `ws_rel` (a path relative to the workspace root, `/` separated) is ignored: by .gitignore, .bitignore …
     pub fn is_ignored(&self, ws_rel: &str) -> bool {
         self.ignored(ws_rel)
@@ -245,12 +250,27 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
 pub fn recorded_root_files(root: &Path, root_dir: &str) -> std::collections::HashSet<String> {
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
-    let Ok(bitmap) = crate::workspace::bitmap::BitMap::load(&root.join(super::BITMAP)) else { return HashSet::new() };
-    let Some(entry) = bitmap.entries.iter().find(|e| e.root_dir() == root_dir && !e.version().is_empty()) else { return HashSet::new() };
+    // per command: the .bitmap's root dirs → their ids and versions (read once, again only when the .bitmap changes),
+    // and each Version's recorded root files
+    type Index = (PathBuf, Option<(std::time::SystemTime, u64)>, HashMap<String, (crate::models::ComponentId, String)>);
+    static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+    static FILES: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
+    let bitmap_path = root.join(super::BITMAP);
+    let stamp = std::fs::metadata(&bitmap_path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let hash = {
+        let mut index = INDEX.lock().unwrap();
+        if !index.as_ref().is_some_and(|(r, s, _)| r == root && *s == stamp) {
+            let entries = crate::workspace::bitmap::BitMap::load(&bitmap_path)
+                .map(|b| b.entries.iter().filter(|e| !e.version().is_empty()).map(|e| (e.root_dir().to_string(), (e.id(), e.version().to_string()))).collect())
+                .unwrap_or_default();
+            *index = Some((root.to_path_buf(), stamp, entries));
+        }
+        index.as_ref().and_then(|(_, _, m)| m.get(root_dir).cloned())
+    };
+    let Some((id, version)) = hash else { return HashSet::new() };
     let Ok(repo) = crate::repo::Repository::open(super::scope_path_for(root)) else { return HashSet::new() };
-    let Some(hash) = crate::models::ModelComponent::load(&repo, &entry.id()).ok().flatten().and_then(|m| m.resolve(entry.version())) else { return HashSet::new() };
-    if let Some(hit) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&hash)) {
+    let Some(hash) = crate::models::ModelComponent::load(&repo, &id).ok().flatten().and_then(|m| m.resolve(&version)) else { return HashSet::new() };
+    if let Some(hit) = FILES.lock().unwrap().as_ref().and_then(|c| c.get(&hash)) {
         return hit.clone();
     }
     let files: HashSet<String> = crate::models::Version::load(&repo, &hash)
@@ -258,7 +278,7 @@ pub fn recorded_root_files(root: &Path, root_dir: &str) -> std::collections::Has
         .flatten()
         .map(|v| v.files().into_iter().map(|f| f.relative_path).filter(|p| OWN_MANIFEST_FILES.contains(&p.as_str())).collect())
         .unwrap_or_default();
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(hash, files.clone());
+    FILES.lock().unwrap().get_or_insert_with(HashMap::new).insert(hash, files.clone());
     files
 }
 
@@ -274,11 +294,15 @@ pub fn left_out_env_files(root: &Path, root_dirs: &[String]) -> Vec<String> {
         .stderr(std::process::Stdio::null())
         .output();
     let Some(out) = out.ok().filter(|o| o.status.success()) else { return Vec::new() };
-    let whole = root_dirs.iter().any(|d| d == WORKSPACE_ROOT_DIR || d.is_empty());
+    // a component's files: in its folder, and for the workspace-root component its own files only - outside the other
+    // components' folders and not ignored by the workspace (.gitignore/.bitignore), which it'd never record anyway
+    let has_root = root_dirs.iter().any(|d| d == WORKSPACE_ROOT_DIR || d.is_empty());
+    let others: Vec<&String> = root_dirs.iter().filter(|d| !(d.as_str() == WORKSPACE_ROOT_DIR || d.is_empty())).collect();
+    let ignore = if has_root { WorkspaceIgnore::new(root, false).ok() } else { None };
     let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter(|p| !p.is_empty())
-        .filter(|p| whole || root_dirs.iter().any(|d| p.starts_with(&format!("{d}/"))))
+        .filter(|p| others.iter().any(|d| p.starts_with(&format!("{d}/"))) || ignore.as_ref().is_some_and(|i| !i.ignored_by_user(p)))
         .filter(|p| root.join(p).is_file())
         .map(String::from)
         .collect();

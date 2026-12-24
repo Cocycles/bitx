@@ -693,6 +693,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         && state["plan"].is_string()
         && links_intact(&ws.root, &nm_dir, &state)
         && components_linked_here(&ws.root, &nm_dir, &comps)
+        && own_links_current(ws, &nm_dir, &comps)
         && still_unpublished(&ws.root, &recorded_unresolved);
     // ...and the links it planned are there, at their targets (one deleted or repointed since is linked again)
     let relinked = if up_to_date { relink_planned(&ws.root, &state) } else { None };
@@ -6412,6 +6413,16 @@ fn laid_out_nodes(nm: &Path, nodes: &BTreeSet<String>) -> Vec<String> {
 /// Every component's package in node_modules links its files in this workspace: a workspace moved or copied elsewhere
 /// (an install before it recorded where it was, see [`links_intact`]) links the files where it was - dangling, or
 /// another copy's. One file link per component is looked at.
+/// Each package that builds itself is linked by its own entry points (an earlier bitx linked it by the env layout's,
+/// `dist/src/index.js`): one that isn't is linked again
+fn own_links_current(ws: &Workspace, nm: &Path, comps: &[WsComponent]) -> bool {
+    comps.iter().filter(|c| crate::package_script::builds_itself(&ws.root, &c.root_dir)).all(|c| {
+        let read = |p: &Path| fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+        let (own, linked) = (read(&ws.root.join(&c.root_dir).join("package.json")), read(&nm.join(&c.package_name).join("package.json")));
+        ["main", "types", "exports"].iter().all(|k| own[*k] == linked[*k])
+    })
+}
+
 fn components_linked_here(root: &Path, nm: &Path, comps: &[WsComponent]) -> bool {
     let Ok(here) = root.canonicalize() else { return true };
     comps.par_iter().all(|c| {
@@ -8093,7 +8104,7 @@ fn link_bins_with(nm: &Path, name: &str, keep_taken: bool) -> Result<()> {
 
 /// The top-level folders a package.json's path fields point into (`main`, `module`, `types`, `exports`, `files`,
 /// `bin`): `build/legacy/index.cjs` → `build`. Not `.`, `..`, `node_modules` or a pattern's wildcard part.
-fn manifest_output_dirs(pj: &Value) -> Vec<String> {
+pub(crate) fn manifest_output_dirs(pj: &Value) -> Vec<String> {
     fn paths(v: &Value, out: &mut Vec<String>) {
         match v {
             Value::String(s) => out.push(s.clone()),
@@ -8179,6 +8190,14 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     // manifest mode, a package that builds itself: its types are what its build emits, as its own package.json says
     // (pointed at the source, TypeScript compiles a dependency's .tsx under the importer's options)
     let own_build = crate::package_script::builds_itself(&ws.root, &c.root_dir);
+    // a package that builds itself resolves as pnpm links a `workspace:*` dependency: by its own package.json - its
+    // own entry points into its own build output (`dist/index.js`, not the env layout's `dist/src/index.js`), its own
+    // version and module type
+    if own_build {
+        if let Some(own) = fs::read(ws.root.join(&c.root_dir).join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            own_entry_fields(&mut pj, &own);
+        }
+    }
     if !own_build {
         // declarations the local compile doesn't emit (the build does): editors resolve types from the source
         for key in ["types", "typings"] {
@@ -8193,6 +8212,24 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     crate::platform::write_replacing(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, 2)?).as_bytes())?;
     let _ = ws;
     Ok(())
+}
+
+/// The fields a package resolves by, taken from its own package.json into its workspace link's: each of them as the
+/// package has it, or none when it has none (the generated one's env-layout paths never stay)
+pub(crate) fn own_entry_fields(pj: &mut Value, own: &Value) {
+    const FIELDS: &[&str] = &["main", "module", "types", "typings", "exports", "imports", "browser", "bin", "type", "version"];
+    let Some(o) = pj.as_object_mut() else { return };
+    for k in FIELDS {
+        match own.get(*k).filter(|v| !v.is_null()) {
+            Some(v) => {
+                o.insert((*k).to_string(), v.clone());
+            }
+            None if *k != "version" => {
+                o.shift_remove(*k);
+            }
+            None => {}
+        }
+    }
 }
 
 /// With `exports`, TypeScript's node16/nodenext/bundler resolution ignores the top-level `types` and only looks for

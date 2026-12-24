@@ -1279,8 +1279,17 @@ fn default_branch(st: &Style) -> String {
             return "master".into();
         }
     }
+    // (no remote to ask: the branch checked out, never an assumed `master`)
+    if let Some(b) = git(&["branch", "--show-current"]).ok().map(|b| b.trim().to_string()).filter(|b| valid_branch(b)) {
+        return b;
+    }
     println!("   {}", st.yellow("Unable to detect default branch, using 'master'"));
     "master".into()
+}
+
+/// The repository has an `origin` remote to pull from and push to
+fn has_origin() -> bool {
+    git(&["remote", "get-url", "origin"]).is_ok()
 }
 
 /// `bitx ci run` installs the workspace's dependencies before its first status (unless `--skip-install`)
@@ -2926,7 +2935,12 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     sum.phase("git pull");
     let default = default_branch(st);
     section(st, &format!("⬇️  Pulling latest git changes from {default}"));
-    let dirty = !git(&["status", "--porcelain"])?.is_empty();
+    // (no `origin` remote - a local repository: nothing to pull)
+    let origin = has_origin();
+    if !origin {
+        note(st, "no origin remote: nothing to pull");
+    }
+    let dirty = origin && !git(&["status", "--porcelain"])?.is_empty();
     // popped only when the push made a stash: with core.autocrlf (Git for Windows' default) status can list a file
     // whose content is unchanged, and the push then saves nothing ("No local changes to save")
     let stash_top = || git(&["rev-parse", "-q", "--verify", "refs/stash"]).ok();
@@ -2937,14 +2951,16 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         git(&["stash", "push", "-u", "-m", "CI merge temporary stash"])?;
         stashed = stash_top() != before;
     }
-    let pulled = git(&["pull", "--rebase", "origin", &default]);
+    let pulled = if origin { git(&["pull", "--rebase", "origin", &default]).map(|_| ()) } else { Ok(()) };
     if stashed {
         // a failed pull gets the changes back too
         note(st, "restoring stashed changes after rebase");
         git(&["stash", "pop"])?;
     }
     pulled?;
-    println!(" {} pulled the latest git changes", st.green("✓"));
+    if origin {
+        println!(" {} pulled the latest git changes", st.green("✓"));
+    }
     let log = merged_commits_of("HEAD");
     let mut released_commits = match commit_back_marks.then(|| merged_commits(&log, &commit_changes_workspace, &is_commit_back)).flatten() {
         Some(c) => c,
@@ -3318,8 +3334,15 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
     };
     // the push: on top of the default branch as it is - another push landing between the pull and the push
     // (another run's commit-back, a merge) is pulled again, a few times
+    let origin = has_origin();
+    if !origin && skip_push {
+        note(st, "skipping git push (--skip-push)");
+        return Ok(());
+    }
     for attempt in 1..=PUSH_TRIES {
-        git(&["pull", "--rebase", "origin", default])?;
+        if origin {
+            git(&["pull", "--rebase", "origin", default])?;
+        }
         // commits merged while this run released are under the commit-back now: it says what it released up to, so
         // the next run releases those commits with their bump keywords instead of taking them as released. Only
         // our own commit-back is amended: the rebase drops it when the default branch has the same change already,

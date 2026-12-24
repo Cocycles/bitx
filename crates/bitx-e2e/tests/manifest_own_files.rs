@@ -100,3 +100,261 @@ fn a_bitmap_components_stray_package_json_is_still_ignored() {
     h.write("comp/tsconfig.json", "{}\n");
     assert_eq!(h.json("status")["modifiedComponents"], json!([]));
 }
+
+/// `comps/card` and `comps/button`, card's tsconfig extending the root's, whose `paths` map `@<scope>/*` to `comps/*`;
+/// card imports the button through it
+fn aliased_components(h: &Helper, scope: &str) {
+    h.write("tsconfig.json", &json!({ "compilerOptions": { "baseUrl": ".", "paths": { format!("@{scope}/*"): ["comps/*"] } } }).to_string());
+    h.write("comps/card/tsconfig.json", &json!({ "extends": "../../tsconfig.json" }).to_string());
+    h.write("comps/card/index.ts", &format!("import {{ button }} from '@{scope}/button';\nexport const card = button;\n"));
+    h.write("comps/button/index.ts", "export const button = 1;\n");
+}
+
+fn depends_on_button(h: &Helper, card: &str) -> bool {
+    let v = h.json(&format!("cat-component {card}@latest"));
+    v["dependencies"].to_string().contains("button")
+}
+
+/// A tsconfig alias pointing at a workspace component (`@acme/*` → `comps/*`, through the root config the
+/// component's extends) is still that component dependency - in manifest mode and in a .bitmap workspace.
+#[test]
+fn an_alias_to_a_workspace_component_keeps_the_dependency() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["comps/*"] }).to_string());
+    aliased_components(&h, R);
+    h.write("comps/card/package.json", &json!({ "name": "@acme/card", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.write("comps/button/package.json", &json!({ "name": "@acme/button", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.bit("tag -m first");
+    assert!(depends_on_button(&h, &format!("{R}/card")), "manifest mode");
+
+    let b = Helper::new();
+    aliased_components(&b, "my-scope");
+    b.bit("add comps/card comps/button");
+    b.bit("tag -m first");
+    assert!(depends_on_button(&b, "my-scope/card"), ".bitmap workspace");
+}
+
+/// `baseUrl: "."` with a local folder named like a package (`lodash/`): the import is the package, not the folder.
+#[test]
+fn a_folder_named_like_a_package_is_not_an_alias() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/util/package.json", &json!({ "name": "@acme/util", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.write("packages/util/tsconfig.json", &json!({ "compilerOptions": { "baseUrl": "." } }).to_string());
+    h.write("packages/util/index.ts", "import { chunk } from 'lodash';\nexport const util = chunk;\n");
+    h.write("packages/util/lodash/helpers.ts", "export const h = 1;\n");
+    let st = h.json("status");
+    assert!(st["componentsWithIssues"].to_string().contains("lodash"), "{st}");
+}
+
+/// A package whose tests import it by its own name (as a type test imports the package): no dependency on itself and
+/// no issue in manifest mode, and imported fresh into a .bitmap workspace it's clean, with the dependencies it had.
+#[test]
+fn a_package_testing_itself_by_name_imports_clean() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\n");
+    h.write(
+        "packages/self/package.json",
+        &serde_json::to_string_pretty(&json!({ "name": "@acme/self", "version": "1.0.0", "main": "index.js" })).unwrap(),
+    );
+    h.write("packages/self/index.js", "module.exports = 1;\n");
+    h.write("packages/self/test/self.test.js", "const self = require('@acme/self');\nmodule.exports = self;\n");
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    let st = h.json("status");
+    assert_eq!(st["componentsWithIssues"], json!([]), "{st}");
+    h.bit("tag -m first");
+    let id = format!("{R}/self");
+    let deps = |h: &Helper| {
+        let v = h.json(&format!("cat-component {id}@latest"));
+        (v["dependencies"].clone(), v["devDependencies"].clone(), v["packageDependencies"].clone(), v["devPackageDependencies"].clone())
+    };
+    let source = deps(&h);
+    assert!(!source.1.to_string().contains("self"), "{source:?}");
+    h.bit("export");
+
+    let b = h.another_workspace("ws2", R);
+    b.bit(&format!("import {id} -x"));
+    let st = b.json("status");
+    assert!(!st["componentsWithIssues"].to_string().contains("SelfReference"), "{st}");
+    assert!(!st["componentsWithIssues"].to_string().contains("\"isTagBlocker\":true"), "{st}");
+    assert_eq!(st["modifiedComponents"], json!([]), "{st}");
+    assert_eq!(deps(&b), source);
+    // (a runtime file reaching itself by its package name is still legacy's SelfReference)
+    b.write(&format!("{}/index.js", b.bitmap()[&id]["rootDir"].as_str().map(String::from).unwrap_or_else(|| id.clone())), "module.exports = require('@acme/self/package.json');\n");
+    assert!(b.json("status")["componentsWithIssues"].to_string().contains("SelfReference"));
+}
+
+/// A pnpm-style monorepo of packages building themselves: `math` (its entry points in `dist`, built by its script,
+/// its tsconfig extending the repo's base) and `format`, whose build script loads `math` by name.
+fn monorepo() -> Helper {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\ndist/\n");
+    h.write("tsconfig.base.json", &json!({ "compilerOptions": { "strict": true } }).to_string());
+    h.write(
+        "packages/math/package.json",
+        &serde_json::to_string_pretty(&json!({
+            "name": "@acme/math",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+            "types": "dist/index.d.ts",
+            "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+            "scripts": { "build": "node build.cjs", "test": "node -e \"if (require('@acme/math').add(1, 2) !== 3) process.exit(1)\"" }
+        }))
+        .unwrap(),
+    );
+    h.write("packages/math/tsconfig.json", &json!({ "extends": "../../tsconfig.base.json", "include": ["src"] }).to_string());
+    h.write("packages/math/src/index.js", "exports.add = (a, b) => a + b;\n");
+    h.write(
+        "packages/math/build.cjs",
+        "const fs = require('fs');\nfs.mkdirSync('dist', { recursive: true });\nfs.copyFileSync('src/index.js', 'dist/index.js');\nfs.writeFileSync('dist/index.d.ts', 'export declare const add: (a: number, b: number) => number;\\n');\n",
+    );
+    h.write(
+        "packages/format/package.json",
+        &serde_json::to_string_pretty(&json!({
+            "name": "@acme/format",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+            "dependencies": { "@acme/math": "workspace:*" },
+            "scripts": { "build": "node build.cjs", "test": "node -e \"if (require('@acme/format') !== '3') process.exit(1)\"" }
+        }))
+        .unwrap(),
+    );
+    h.write("packages/format/src/index.js", "module.exports = String(require('@acme/math').add(1, 2));\n");
+    // (the build loads math by its name: through math's own entry points, there once math has built)
+    h.write(
+        "packages/format/build.cjs",
+        "const fs = require('fs');\nrequire('@acme/math').add(1, 2);\nfs.mkdirSync('dist', { recursive: true });\nfs.copyFileSync('src/index.js', 'dist/index.js');\n",
+    );
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    h
+}
+
+/// A package building itself is linked as pnpm links a `workspace:*` dependency - its own package.json, entry points
+/// and version - so its dependents resolve its build output; builds run dependencies first, and `tag --build` builds
+/// with the packages' own scripts, recording their output. A tsconfig extending a file outside the package is warned
+/// about at the tag (a build from the scope can't read it).
+#[test]
+fn a_package_building_itself_links_and_builds_as_its_own_package() {
+    let h = monorepo();
+    h.bit("install");
+    let link: serde_json::Value = serde_json::from_str(&h.read("node_modules/@acme/math/package.json")).unwrap();
+    assert_eq!(link["main"], "dist/index.js", "{link}");
+    assert_eq!(link["types"], "dist/index.d.ts", "{link}");
+    assert_eq!(link["version"], "1.0.0", "{link}");
+    assert_eq!(link["exports"]["."]["default"], "./dist/index.js", "{link}");
+    let built = h.bit("build -u");
+    assert!(built.contains("its own build script"), "{built}");
+    let tag = h.bit("tag --build -m first");
+    assert!(tag.contains("tagged"), "{tag}");
+    assert!(tag.contains("its tsconfig.json extends ../../tsconfig.base.json, outside the component"), "{tag}");
+    assert!(tag.contains("own build scripts"), "{tag}");
+    let arts = h.bit(&format!("artifacts {R}/math"));
+    assert!(arts.contains("dist/index.js") && arts.contains("dist/index.d.ts"), "{arts}");
+}
+
+/// `bitx sign` from a bare scope builds a package that builds itself with its own build script, as `bitx build` does:
+/// dependencies first, their output recorded.
+#[test]
+fn sign_builds_a_package_building_itself_with_its_own_script() {
+    let h = monorepo();
+    h.bit("install");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let head = |name: &str| h.json(&format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
+    let (math, format) = (format!("{R}/math@{}", head("math")), format!("{R}/format@{}", head("format")));
+    let signer = h.root.join("signer");
+    std::fs::create_dir_all(&signer).unwrap();
+    let run = |line: &str| {
+        let out = std::process::Command::new(common::bin()).current_dir(&signer).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("CI", "1").output().unwrap();
+        (out.status.success(), common::strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    };
+    assert!(run("init --bare signer").0);
+    let p = signer.join("scope.json");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    v["remotes"][R] = json!(format!("file://{}", h.root.join(R).display()));
+    std::fs::write(&p, v.to_string()).unwrap();
+    let (ok, out) = run(&format!("sign {math} {format} --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("were signed with build-status \"succeed\""), "{out}");
+    let (ok, v) = run(&format!("cat-component {math} --scope {}", signer.display()));
+    assert!(ok, "{v}");
+    let v: serde_json::Value = serde_json::from_str(&v[v.find('{').unwrap_or(0)..]).unwrap();
+    let builder = v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].to_string()).unwrap_or_default();
+    assert!(builder.contains("dist/index.js") && builder.contains("bitx.package/script"), "{builder}");
+}
+
+/// A single Vite-style app at the repository root (its own build and test scripts, tsconfig `paths` `@/*` → `src`), in
+/// git with no origin remote: `ci merge --build --skip-push` tags it, builds it with its own scripts (not the env's
+/// compiler, which can't resolve the alias) and exports - nothing to pull, nothing pushed.
+#[test]
+fn ci_merge_builds_an_app_with_its_own_scripts() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write(".gitignore", "node_modules\n.bit/\ndist/\n");
+    h.write(
+        "package.json",
+        &serde_json::to_string_pretty(&json!({
+            "name": "site",
+            "private": true,
+            "version": "0.1.0",
+            "type": "module",
+            "scripts": { "build": "node build.cjs", "test": "node -e \"process.exit(0)\"" }
+        }))
+        .unwrap(),
+    );
+    h.write("tsconfig.json", &json!({ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./src/*"] } }, "include": ["src"] }).to_string());
+    h.write("index.html", "<script type=\"module\" src=\"/src/main.ts\"></script>\n");
+    h.write("src/main.ts", "import { greet } from '@/greet';\nexport const msg: string = greet('x');\n");
+    h.write("src/greet.ts", "export const greet = (n: string): string => `hi ${n}`;\n");
+    h.write("build.cjs", "const fs = require('fs');\nfs.mkdirSync('dist', { recursive: true });\nfs.writeFileSync('dist/index.html', '<html></html>');\n");
+    h.git(&["init", "-q", "-b", "main"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    let r = h.run("ci merge --build --skip-push");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("no origin remote: nothing to pull"), "{}", r.out);
+    assert!(r.out.contains("[Script: build]") && r.out.contains("[Script: test]"), "{}", r.out);
+    assert!(!r.out.contains("@/greet"), "{}", r.out);
+    let arts = h.bit(&format!("artifacts {R}/site"));
+    assert!(arts.contains("dist/index.html"), "{arts}");
+}
+
+/// A manifest-mode package's package.json `description` and `keywords` are its docs' description and labels (what Bit
+/// Cloud shows), unless its docs file sets them.
+#[test]
+fn a_packages_description_and_keywords_are_its_docs() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write(".gitignore", "node_modules\n.bit/\n");
+    h.write("packages/plain/package.json", &json!({ "name": "@acme/plain", "version": "1.0.0", "main": "index.js", "description": "Adds numbers", "keywords": ["math", "add"] }).to_string());
+    h.write("packages/plain/index.js", "module.exports = 1;\n");
+    h.write("packages/documented/package.json", &json!({ "name": "@acme/documented", "version": "1.0.0", "main": "index.js", "description": "From the manifest", "keywords": ["x"] }).to_string());
+    h.write("packages/documented/index.js", "module.exports = 1;\n");
+    h.write("packages/documented/documented.docs.mdx", "---\ndescription: From the docs\n---\n\n# Documented\n");
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    h.bit("tag -m first");
+    let props = |name: &str| {
+        let v = h.json(&format!("cat-component {R}/{name}@latest"));
+        v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.docs/docs").map(|e| e["data"]["doc"].clone()).unwrap_or_default()
+    };
+    let doc = props("plain");
+    assert_eq!(doc["filePath"], "package.json", "{doc}");
+    assert_eq!(doc["props"], json!([{ "name": "description", "value": "Adds numbers" }, { "name": "labels", "value": ["math", "add"] }]), "{doc}");
+    let doc = props("documented");
+    let p = doc["props"].as_array().cloned().unwrap_or_default();
+    assert!(p.contains(&json!({ "name": "description", "value": "From the docs" })) && p.contains(&json!({ "name": "labels", "value": ["x"] })), "{doc}");
+    assert!(!doc.to_string().contains("From the manifest"), "{doc}");
+}

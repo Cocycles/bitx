@@ -160,6 +160,10 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
             if !languages.is_empty() {
                 println!("   {}", st.dim(&crate::remote_cmds::language_build_hint(&languages)));
             }
+            let scripted = crate::remote_cmds::own_build_components(ws, r.by_scope.values().flatten().map(|c| &c.id));
+            if !scripted.is_empty() {
+                println!("   {}", st.dim(&crate::remote_cmds::own_build_hint(&scripted)));
+            }
         }
         if let Some(n) = crate::remote_cmds::left_out_env_note(ws, st) {
             println!("   {n}");

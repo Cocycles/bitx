@@ -2850,7 +2850,7 @@ fn print_build_summary(st: &Style, tasks: &[bit_core::local_build::TaskRun], com
     // the components per env (the first task of an env ran on all of them)
     let mut per_env: Vec<(String, usize)> = Vec::new();
     for t in tasks {
-        let env = t.env.clone().unwrap_or_else(|| "(no env)".into());
+        let env = t.group();
         if !per_env.iter().any(|(e, _)| *e == env) && !t.components.is_empty() {
             per_env.push((env, t.components.len()));
         }
@@ -2882,17 +2882,16 @@ pub(crate) fn print_build_tasks(st: &Style, tasks: &[bit_core::local_build::Task
         return;
     }
     if tasks.len() > FULL_UP_TO && !all {
-        let mut envs: Vec<Option<&str>> = Vec::new();
+        let mut envs: Vec<String> = Vec::new();
         for t in tasks {
-            if !envs.contains(&t.env.as_deref()) {
-                envs.push(t.env.as_deref());
+            if !envs.contains(&t.group()) {
+                envs.push(t.group());
             }
         }
-        for env in envs {
-            let mine: Vec<&bit_core::local_build::TaskRun> = tasks.iter().filter(|t| t.env.as_deref() == env).collect();
+        for name in envs {
+            let mine: Vec<&bit_core::local_build::TaskRun> = tasks.iter().filter(|t| t.group() == name).collect();
             let ms: u64 = mine.iter().map(|t| t.ms()).sum();
             let clean = mine.iter().all(|t| t.skipped.is_none() && t.failed().next().is_none());
-            let name = env.unwrap_or("(no env)");
             if clean {
                 println!("   {} {name}  {}", st.green("✓"), st.dim(&format!("{} tasks · {}", mine.len(), crate::progress_view::duration(std::time::Duration::from_millis(ms)))));
                 continue;
@@ -3158,14 +3157,22 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         println!("   {}", st.dim(&format!("{}: type changes bumped as features - {BIT} api --diff to check they don't break callers", reviewed.join(", "))));
     }
     // (built here: nothing is left for a remote build)
+    for line in tsconfig_base_outside_warnings(&ws, r.snapped.iter().filter(|s| !s.removed).map(|s| &s.id)) {
+        println!("   {} {}", st.yellow("⚠"), line);
+    }
     if !build_new_versions(&ws, &st, &r.snapped, &local_build, bit_core::build_pipeline::Deploy::Tag)? {
         // (Ripple runs Bit's own builds: a Python project, a Java module or a crate isn't one it can build)
         let languages = language_components(&ws, r.snapped.iter().filter(|s| !s.removed).map(|s| &s.id));
-        if languages.len() < r.snapped.iter().filter(|s| !s.removed).count() {
+        // (and a package building with its own script: Ripple builds it with its env's pipeline instead)
+        let scripted = own_build_components(&ws, r.snapped.iter().filter(|s| !s.removed).map(|s| &s.id));
+        if languages.len() + scripted.len() < r.snapped.iter().filter(|s| !s.removed).count() {
             println!("   {}", st.dim(bit_core::cmds!("{BIT} export to push them (Ripple builds them)")));
         }
         if !languages.is_empty() {
             println!("   {}", st.dim(&language_build_hint(&languages)));
+        }
+        if !scripted.is_empty() {
+            println!("   {}", st.dim(&own_build_hint(&scripted)));
         }
     }
     Ok(())
@@ -3194,6 +3201,32 @@ pub(crate) fn left_out_env_note(ws: &Workspace, st: &Style) -> Option<String> {
         format!("not recorded: {shown} (tracked by git, but .env files are never part of a component - they may hold secrets)"),
         st.dim("there's no setting to include them: a file the component needs goes in under another name (.env.example, with no secrets)")
     ))
+}
+
+/// The components among `ids` that build with their own build script (`package_script::builds_itself`): Ripple
+/// builds them with their env's pipeline, not their script
+pub(crate) fn own_build_components<'a>(ws: &Workspace, ids: impl Iterator<Item = &'a bit_core::models::ComponentId>) -> Vec<String> {
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    ids.filter(|id| bitmap.entries.iter().find(|e| e.id() == **id).is_some_and(|e| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none() && bit_core::package_script::builds_itself(&ws.root, e.root_dir())))
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// The tagged components whose recorded tsconfig.json extends a file outside the component: one line each
+pub(crate) fn tsconfig_base_outside_warnings<'a>(ws: &Workspace, ids: impl Iterator<Item = &'a bit_core::models::ComponentId>) -> Vec<String> {
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    ids.filter_map(|id| {
+        let e = bitmap.entries.iter().find(|e| e.id() == *id)?;
+        let base = bit_core::fs_version::tsconfig_base_outside(&ws.root, &ws.root.join(e.root_dir()))?;
+        Some(format!("{id}: its tsconfig.json extends {base}, outside the component - not recorded, so a build from the scope (Ripple, {BIT} sign) can't read it; set those options in the component's own tsconfig.json"))
+    })
+    .collect()
+}
+
+/// What builds a package that builds itself (Ripple builds it with its env's pipeline, not its own script)
+pub(crate) fn own_build_hint(ids: &[String]) -> String {
+    let shown = if ids.len() > 3 { format!("{} +{} more", ids[..3].join(", "), ids.len() - 3) } else { ids.join(", ") };
+    format!("{shown}: built by their own build script, which Ripple doesn't run (it builds with the env's pipeline) - {BIT} tag --build builds them before the export, {BIT} sign --push after it")
 }
 
 /// What builds language components (Ripple doesn't): `--build` before the export, `bitx sign` after it

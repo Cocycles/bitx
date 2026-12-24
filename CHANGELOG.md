@@ -34,8 +34,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx ripple log --component <id>` for a component without a build summary (one that failed before its tasks ran)
   says so, with its container's status, instead of failing with "Cannot read properties of undefined".
 - `bitx sign`'s native build records its builder data as legacy and Ripple do: the env's own compile task name
-  (`TypescriptCompile` for an env building with TypescriptTask, not `TSCompiler`), `bitVersion`, and for a tested
-  component its junit report (the `junit` artifact) and the tester's tests data.
+  (`TypescriptCompile` for an env building with TypescriptTask, not `TSCompiler`) and `bitVersion`; a build's data is
+  recorded once (no duplicate artifacts, tasks or aspect data). `sign --push` names each version as it was given.
+- A package that builds itself (its own build script, in manifest mode) is built the same way by every build path:
+  `tag --build`, `snap --build`, `ci merge --build` and `bitx sign` run its own build and test scripts, dependencies
+  first, and record its build output and package as its artifacts (they ran the env's compiler, which failed on a
+  Vite app's tsconfig `paths` aliases). `install` links it as pnpm links a `workspace:*` dependency - its own
+  `package.json` entry points and version - so its dependents resolve its build output (they got Bit's generated
+  layout, `dist/src/index.js`, and failed with TS2307). `tag` and `export` say Ripple doesn't run its own script.
+- `bitx tag` warns when a component's recorded `tsconfig.json` extends a file outside the component (a build from
+  the scope can't read it); such a config is read as missing when its base isn't there.
+- `ci merge` in a repository without an `origin` remote doesn't try to pull, and takes the current branch as the
+  default branch instead of assuming `master`.
+- A manifest-mode package's package.json `description` and `keywords` are recorded as its docs' description and
+  labels (Bit Cloud showed no description), unless its docs file sets them.
+- A manifest-mode package whose package.json differs from its version's only where a release writes (its own
+  `version`, the ranges on the workspace's packages) isn't modified: a branch forked before a release no longer
+  snaps the released packages it doesn't change. `bitx recover` sets a recovered package.json's version to the
+  deleted head's, as bit.lock records it.
+- `bitx sign` through Bit's runtime records a tested component's `junit` artifact: the env's tester task writes the
+  report but declares the artifact under a doubled path, so the builder never stored it.
+- A test importing its own package by name (a package's type tests) is no longer a SelfReference issue once the
+  package is imported into a `.bitmap` workspace; a runtime file reaching itself by its package name still is.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates

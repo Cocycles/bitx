@@ -69,8 +69,8 @@ pub struct SignReport {
     pub error: Option<String>,
     /// the packages the tag pipeline published (`name@version`)
     pub published: Vec<String>,
-    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (the tag of a tagged
-    /// version, a snap's hash)
+    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (as it was asked for,
+    /// else its tag, else its hash)
     pub objects: Vec<(ComponentId, String, RawObject)>,
     /// the build's workspace, when kept
     pub workspace: Option<PathBuf>,
@@ -204,7 +204,12 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         match v.value["buildStatus"].as_str() {
             Some(SKIPPED) => report.skipped.push(id),
             Some(SUCCEED) if !opts.rebuild => report.skipped.push(id),
-            _ => versions.push((id, ver.unwrap_or_else(|| hash.clone()), hash)),
+            // (the version as it was asked for - Ripple's and legacy's `id@<version>`, a lane snap by its hash even when
+            // main tagged it - else its tag, else its hash)
+            _ => {
+                let named = ver.filter(|v| !v.is_empty() && v != "latest").unwrap_or_else(|| model.tag_of(&hash).unwrap_or_else(|| hash.clone()));
+                versions.push((id, named, hash))
+            }
         }
     }
     if versions.is_empty() {
@@ -346,6 +351,9 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // the components' whole pipelines: those with a task bitx doesn't run natively are built through Bit's runtime -
     // their whole pipeline, as `bitx build` and `ci merge --build` run it. `--partial` builds them natively instead,
     // skipping those tasks (the build recorded as failed: a build that skipped one is never recorded as one)
+    // (a package building with its own build script: built by it, as `bitx build` builds it - never its env's
+    // pipeline, natively or through Bit's runtime)
+    let (scripted_versions, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::package_script::builds_itself(&ws.root, &d)));
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     let (runtime_versions, native_versions): (Vec<_>, Vec<_>) = if opts.partial { (Vec::new(), js_versions.clone()) } else { js_versions.iter().cloned().partition(|(id, _, _)| unsupported.iter().any(|(u, _)| u == id)) };
     let skipped_tasks: Vec<(ComponentId, Vec<String>)> = if opts.partial { unsupported.clone() } else { Vec::new() };
@@ -373,7 +381,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let env_compilers: std::collections::HashMap<ComponentId, Vec<(String, String)>> = pipelines.iter().map(|(id, _, c)| (id.clone(), c.clone())).collect();
     let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().map(|(id, t, _)| (id, t)).collect();
     let built = (|| -> Result<crate::local_build::BuildReport> {
-        let pairs: Vec<(ComponentId, String)> = native_versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
+        let pairs: Vec<(ComponentId, String)> = native_versions.iter().chain(&scripted_versions).map(|(id, _, h)| (id.clone(), h.clone())).collect();
         let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks, env_compilers })? };
         if !runtime_versions.is_empty() {
             let runtime = runtime_build(&ws, repo, &runtime_versions, &unsupported)?;
@@ -420,11 +428,10 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     report.published = build.built.iter().map(|(_, p)| p.clone()).collect();
     let who = crate::lane::Identity::load(scope_dir);
-    for (id, _, hash) in &versions {
+    for (id, named, hash) in &versions {
         let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
-        let version = ModelComponent::load(repo, id)?.and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.clone());
-        report.objects.push((id.clone(), version, obj));
+        report.objects.push((id.clone(), named.clone(), obj));
         report.signed.push((id.clone(), hash.clone()));
     }
     report.build_status = status.to_string();
