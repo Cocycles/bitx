@@ -493,7 +493,8 @@ fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
     if !has("python3") {
         return;
     }
-    let h = Helper::new();
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
     h.remove(".bitmap");
     h.bit("create python-lib money");
     h.bit("env set my-scope/money teambit.harmony/node");
@@ -512,6 +513,19 @@ fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
     h.bit("tag --skip-build --ignore-issues * --unmodified -m upgrade");
     let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
     assert_eq!((envs["id"].as_str(), envs["type"].as_str()), (Some("cocycles.envs/python"), Some("python")), "{envs}");
+    // pinned at the version this bitx ships, as a new component records it
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
     let status = h.bit("status");
     assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    // an unchanged re-tag records the same env, pinned the same
+    h.bit("tag --skip-build --ignore-issues * --unmodified -m again");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    // the export checks that very env version (a dry run checks it too): refused while its scope lacks it, through
+    // once it has it
+    let out = h.fails("export --dry-run");
+    assert!(out.contains(&format!("my-scope/money (cocycles.envs/python@{})", env_version("python"))), "{out}");
+    release_envs(&h);
+    h.bit("export --dry-run");
 }

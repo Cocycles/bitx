@@ -1165,6 +1165,15 @@ pub fn from_filesystem(
     // (an env dropped by one source and set by a later one stays)
     dropped_envs.retain(|e| !final_ext.contains_key(e));
     issues.dropped_envs = dropped_envs;
+    // one of bitx's core envs named by the envs aspect alone (a versioned Python project or Java module its manifest
+    // implies its env by id, a component set back to it): recorded at the version this bitx ships, as a new component
+    // gets it - a bare id names no version an export can check its scope for, nor one Bit resolves the env by. One its
+    // version already records (an entry with its version) keeps that version.
+    if let Some(d) = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).and_then(crate::core_envs::descriptor_of) {
+        if !final_ext.contains_key(d.id) && !removed.contains(d.id) && !crate::core_envs::is_env_component(&id) {
+            final_ext.insert(d.id.to_string(), (serde_json::json!({}), Some(d.version.to_string())));
+        }
+    }
     // only the first env counts
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {
         env_seen = cfg["env"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string());
