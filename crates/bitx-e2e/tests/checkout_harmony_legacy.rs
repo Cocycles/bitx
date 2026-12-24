@@ -1279,7 +1279,9 @@ fn ours_with_a_conflict_keeps_every_file_of_the_component() {
 }
 
 /// comp1 at 0.0.1 (index.js, a.js, b.js) with a.js edited locally; 0.0.2 deletes a.js and changes b.js. Not a
-/// conflict (legacy's deletedConflictFiles): the edited file is kept and b.js written, in every mode.
+/// conflict (legacy's deletedConflictFiles): b.js is written and the edited a.js is kept, in every mode.
+/// Keeping a.js is bitx's own choice, not parity with legacy's checkout: legacy's checkout deletes it
+/// (removeFilesIfNeeded runs first), legacy's lane merge keeps it; bitx keeps it in both, never losing local work.
 fn at_first_of_two_deleting_a() -> Helper {
     let h = Helper::with_remote(R);
     h.write("comp1/index.js", "const i = 1;\n");
@@ -1297,7 +1299,7 @@ fn at_first_of_two_deleting_a() -> Helper {
 }
 
 fn assert_edited_kept_and_other_written(h: &Helper) {
-    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 10;\n", "the locally edited file head deletes is kept");
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 10;\n", "the locally edited file head deletes is kept (unlike legacy's checkout)");
     assert_eq!(fs::read_to_string(h.path("comp1/b.js")).unwrap(), "const b = 2;\n", "head's change to another file is written");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
 }
@@ -1323,7 +1325,7 @@ fn edited_here_deleted_in_head_with_theirs() {
     assert_edited_kept_and_other_written(&h);
 }
 
-/// The other way round: a file deleted locally that head changes is restored from head.
+/// The other way round: a file deleted locally that head changes is restored from head (as legacy does).
 #[test]
 fn deleted_here_changed_in_head_is_restored() {
     let h = at_first_of_two(&[("index.js", "const i = 1;\n"), ("a.js", "const a = 1;\n")], &[("a.js", "const a = 2;\n")]);

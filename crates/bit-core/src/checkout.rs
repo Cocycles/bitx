@@ -127,7 +127,8 @@ pub struct Checked {
     /// the conflicts that are binary files (legacy's binaryConflict): no markers - left as they are, unless `theirs`
     pub binary_conflicts: Vec<String>,
     /// files deleted on one side and changed on the other (legacy's deletedConflictFiles, not conflicts): the changed
-    /// file is kept - the workspace's, or restored from the target
+    /// file is kept - the workspace's, or restored from the target (keeping a locally edited file the target deleted
+    /// departs from legacy's checkout on purpose: see `plan_files`)
     pub deleted_conflicts: Vec<String>,
 }
 
@@ -1387,7 +1388,10 @@ fn plan_files(
                 }
             }
             // deleted on one side, changed on the other: not a conflict (legacy's deletedConflictFiles, which don't set
-            // hasConflicts) - the changed file is kept, whatever the strategy: the workspace's, or the target's restored
+            // hasConflicts) - the changed file is kept, whatever the strategy: the workspace's, or the target's restored.
+            // A deliberate departure from legacy's checkout, not parity: legacy is inconsistent here - its checkout
+            // DELETES a locally edited file the target deleted (applyVersion runs removeFilesIfNeeded before
+            // applyModifiedVersion), while its lane merge keeps it. bitx keeps it in both, so local work is never lost.
             _ => {
                 plan.deleted_conflicts.push(p.clone());
                 ours_raw.clone().or(theirs.clone())
