@@ -253,7 +253,8 @@ fn run_host(ws: &Workspace, job: &Value) -> Result<Value> {
     std::fs::write(&job_file, serde_json::to_string(job)?)?;
     let mut cmd = crate::env_host::node_command(node);
     cmd.arg(&script).arg("build").arg(&ws.root).arg(&job_file).current_dir(&ws.root);
-    let out = crate::diag::proc::output(&mut cmd).context("starting the preview host")?;
+    // (the bundler's warnings, what the env's preview prints: the preview task's output; the host's events aren't)
+    let out = crate::build_output::output_with(&mut cmd, "preview", None, |l| !l.trim_start().starts_with('{')).context("starting the preview host")?;
     let _ = std::fs::remove_file(&job_file);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).ok_or_else(|| anyhow!("the preview host printed nothing: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")))?;
