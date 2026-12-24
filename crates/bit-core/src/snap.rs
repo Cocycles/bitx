@@ -3286,7 +3286,8 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     if configured == recorded {
         return;
     }
-    // the env with the version its extension entry pins (a custom env), else as configured (a core env)
+    // the env with the version its extension entry pins (a custom env), else the version the config resolved to (an
+    // installed env configured without one, at its installed version), else as configured (a core env)
     let env = exts
         .iter()
         .find_map(|e| {
@@ -3295,6 +3296,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
                 .then(|| x["version"].as_str().map(|ver| format!("{configured}@{ver}")))
                 .flatten()
         })
+        .or_else(|| calculated.filter(|c| c.contains('@') && bare(c) == configured).map(String::from))
         .unwrap_or_else(|| configured.clone());
     // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
     // its data is read; one at a time, so components realigned to the same env share one answer
