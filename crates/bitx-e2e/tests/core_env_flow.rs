@@ -75,8 +75,22 @@ fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
         if c == "env" {
             assert!(!flattened.iter().any(|f| f.starts_with("cocycles.envs/")), "the contract depends on no env: {flattened:?}");
         }
-        // its package is its Bit name, as every component's - never its crate's, never published to crates.io
+        // on Bit's empty env, which adds nothing to it: legacy computes no packages for it either (the Node env a crate
+        // falls back to adds its `@types/jest`, `@types/node`, so legacy would read it modified)
+        assert_eq!(env, "teambit.harmony/empty-env", "cocycles.envs/{c}'s env");
+        for k in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
+            assert!(v[k].as_object().is_none_or(|m| m.is_empty()), "cocycles.envs/{c} records {k}: {}", v[k]);
+        }
+        // the python, java and rust envs depend on the contract they build on (by path in Cargo): a component dependency
+        // at its version, and the dependency policy legacy computes that dependency from
+        let contract = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["scope"] == "cocycles.envs" && d["id"]["name"] == "env").map(|d| d["id"]["version"].clone());
         let dr = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+        if c == "env" {
+            assert!(contract.is_none(), "the contract depends on no env: {}", v["dependencies"]);
+        } else {
+            assert_eq!(contract, Some(Value::from(ver("env"))), "cocycles.envs/{c} depends on cocycles.envs/env: {}", v["dependencies"]);
+            assert_eq!(dr["config"]["policy"]["dependencies"]["@cocycles/envs.env"], ver("env"), "cocycles.envs/{c}'s policy: {}", dr["config"]);
+        }
         assert_eq!(dr["data"]["packageName"], format!("@cocycles/envs.{c}"), "cocycles.envs/{c}'s package name");
         assert!(dr["data"]["package"].is_null(), "cocycles.envs/{c} records no crate package: {}", dr["data"]["package"]);
     }
@@ -586,4 +600,25 @@ fn an_unshipped_core_env_version_is_told_and_the_shipped_one_recorded() {
     let out = h.bit("tag --skip-build -m pinned");
     assert!(out.contains(&told), "{out}");
     assert_eq!(recorded_env(&h, "my-scope/bills"), pinned);
+}
+
+/// bitx's env components imported into another workspace: an env brings the contract it depends on along, at the
+/// version it records - its dependency, on Bit's empty env like it.
+#[test]
+fn an_imported_env_brings_its_contract() {
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    let _e = release_envs_at(&h, &env_version);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.bit("import cocycles.envs/python -x");
+    let list = b.json("list");
+    let find = |name: &str| list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.starts_with(&format!("cocycles.envs/{name}")))).cloned();
+    let python = find("python").unwrap_or_else(|| panic!("{list}"));
+    let contract = find("env").unwrap_or_else(|| panic!("the contract came along: {list}"));
+    assert_eq!(contract["localVersion"], env_version("env"), "{list}");
+    for c in [&python, &contract] {
+        assert_eq!(c["env"], "teambit.harmony/empty-env", "{list}");
+    }
+    let v = head_version(&b, "cocycles.envs/python");
+    assert!(v["dependencies"].as_array().unwrap().iter().any(|d| d["id"]["name"] == "env" && d["id"]["version"] == env_version("env").as_str()), "{}", v["dependencies"]);
 }

@@ -1172,6 +1172,9 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     let implied_core = if new && core_t.is_some() && !elsewhere { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
     let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id);
     let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
+    // one of bitx's env crates (an env isn't its own env): Bit's empty env, which adds nothing to it - not the Node env
+    // a crate fell back to, whose dev packages (`@types/jest`, `@types/node`) legacy adds to every component on it
+    let env = if crate::core_envs::is_env_component(id) && core_t.is_some() && !elsewhere { env.or_else(|| Some(crate::env_policy::EMPTY_ENV.to_string())) } else { env };
     out.extend(implied_core.unwrap_or_default());
     let env = env.or_else(|| {
         if out.iter().any(|(k, _)| k == ENVS_ASPECT) {

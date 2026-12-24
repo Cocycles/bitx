@@ -46,6 +46,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (also where the model's config doesn't propagate), so a bitx upgrade never marks it modified. A core env version
   asked for explicitly that this bitx doesn't ship (`env: cocycles.envs/python@0.9.0`) is told once, and the version it
   runs is recorded.
+- bitx's env components (`cocycles.envs/python`, `/java`, `/rust` and the contract `cocycles.envs/env`) are on Bit's
+  empty env, which adds no packages, instead of the Node env a crate falls back to: the classic CLI, which adds the Node
+  env's `@types/jest` and `@types/node` to every component on it, read them all modified once it imported them. The
+  python, java and rust envs record the contract they build on as a component dependency at its version, with the
+  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

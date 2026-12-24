@@ -1173,7 +1173,8 @@ fn component_status(
     // workspace's version - legacy's PinnedDependencies (not a blocker)
     // (legacy filters by workspace.hasId: an external component pinned by the config isn't one)
     let workspace_deps: Vec<ComponentId> = st.fs_component_deps.iter().filter(|d| ctx.components.contains_key(d)).cloned().collect();
-    if has_pinned_dependency(entry, &version, &workspace_deps) {
+    // (not bitx's env crates: their contract's pin is the policy bitx writes at its workspace version on every tag)
+    if !crate::core_envs::is_env_component(&entry.id()) && has_pinned_dependency(entry, &version, &workspace_deps) {
         st.warnings.push("PinnedDependencies");
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
