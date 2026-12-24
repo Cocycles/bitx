@@ -3576,6 +3576,69 @@ mod tests {
         assert_eq!(get("default").kind, "function");
         assert!(get("default").signature.contains("main(a: number): string"), "{}", get("default").signature);
     }
+
+    /// a dependency whose change only adds exports (comments edited beside) leaves its dependents uncompared; one that
+    /// changes, narrows or removes one, or adds a member to one, doesn't
+    #[test]
+    fn only_exports_added_is_additive() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), main_file: "index.ts".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let base = "/** joins */\nexport function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\n";
+        let before = pkg(base);
+        // a new export, and the comments reworded
+        let added = pkg("/** joins the parts */\nexport function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\n// new\nexport function split(s: string): string[] { return s.split(','); }\nexport type Part = string;\n");
+        let d = package_diff(&before, &added);
+        assert!(!d.is_empty() && additions_only(&d), "{d:#?}");
+        assert_eq!(bump(&d), "minor");
+        // comments only: no change at all (not a seed: its dependents aren't compared either way)
+        assert!(!additions_only(&package_diff(&before, &pkg(&format!("// note\n{base}")))));
+        // an export removed, a signature changed, a member added: not additive
+        for now in [
+            "export interface Opts { trim?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+            "export function join(a: string[], sep: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+            "export function join(a: string[], sep?: string): string { return a.join(sep); }\nexport interface Opts { trim?: boolean; upper?: boolean }\nexport function split(s: string): string[] { return []; }\n",
+        ] {
+            let d = package_diff(&before, &pkg(now));
+            assert!(!d.is_empty() && !additions_only(&d), "{now}: {d:#?}");
+        }
+        // an entry point added, an export added in a subpath's entry: additions; a breaking addition isn't
+        let entry = ApiChange { name: "./v2".into(), kind: "entry".into(), change: "added".into(), before: None, after: None, verdict: FEATURE.into(), reason: None, probe: false };
+        let sub = ApiChange { name: "./v2:split".into(), kind: "function".into(), ..entry.clone() };
+        assert!(additions_only(&[entry.clone(), sub.clone()]));
+        assert!(!additions_only(&[ApiChange { name: "./v2:Opts.upper".into(), kind: "property".into(), ..entry.clone() }]));
+        assert!(!additions_only(&[ApiChange { verdict: BREAKING.into(), ..sub }]));
+    }
+
+    /// the packages code reads as a whole module - their module object's type grows with an export added
+    #[test]
+    fn finds_modules_read_whole() {
+        let names = ["@acme/utils", "@acme/ui"];
+        let ns = |text: &str| namespace_imports(text, &names);
+        assert!(ns("import { join } from '@acme/utils';\nimport type { Props } from \"@acme/ui/button\";\n").is_empty());
+        assert_eq!(ns("import * as utils from '@acme/utils';\n"), vec!["@acme/utils"]);
+        assert_eq!(ns("export * as ui from \"@acme/ui\";\n"), vec!["@acme/ui"]);
+        assert_eq!(ns("export type U = typeof import('@acme/utils/strings');\n"), vec!["@acme/utils"]);
+        assert_eq!(ns("const u = require(`@acme/utils`);\n"), vec!["@acme/utils"]);
+        // a re-export of everything adds names to the dependent's API, never changes the type of one it had
+        assert!(ns("export * from '@acme/utils';\n").is_empty());
+        // another package with the name as a prefix isn't it
+        assert!(ns("import * as x from '@acme/utils-extra';\n").is_empty());
+        // through a workspace package the code imports
+        let root = std::env::temp_dir().join(format!("bitx-api-whole-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("utils/index.ts", "export const a = 1;\n");
+        write("ui/index.ts", "import * as utils from '@acme/utils';\nexport const all = utils;\n");
+        write("card/index.ts", "import { all } from '@acme/ui';\nexport const card = all;\n");
+        write("badge/index.ts", "import { a } from '@acme/utils';\nexport const badge = a;\n");
+        let packages = WorkspacePackages { dirs: vec![("@acme/utils".into(), root.join("utils")), ("@acme/ui".into(), root.join("ui")), ("@acme/card".into(), root.join("card")), ("@acme/badge".into(), root.join("badge"))], ..Default::default() };
+        let mut memo = ImportsMemo::default();
+        assert!(reads_a_module_whole(&packages, &root.join("card"), &mut memo), "the card reaches the ui, which reads utils whole");
+        assert!(!reads_a_module_whole(&packages, &root.join("badge"), &mut memo));
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// One change to a component's API between two versions.
@@ -5557,10 +5620,39 @@ fn change_side(c: &ApiChange, name: &str, old: &[ApiItem], new: &[ApiItem]) -> O
 struct ImportsMemo {
     versions: HashMap<String, Option<(crate::models::Version, bool)>>,
     imports: HashMap<PathBuf, Vec<String>>,
+    /// of those, the ones each directory's code reads as a whole module (`namespace_imports`)
+    namespaced: HashMap<PathBuf, Vec<String>>,
 }
 
-/// The workspace packages the code in `dir` imports (its own package aside).
-fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
+/// The packages of `names` that `text` reads as a whole module - `import * as x from`, `export * as x from`,
+/// `import('…')` (a type query too), `require('…')`: the module object's type, which an export added to the package
+/// grows (a named import's type doesn't change). The specifier is the first string literal after each of those.
+fn namespace_imports(text: &str, names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for marker in ["* as ", "import(", "require("] {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(marker) {
+            let start = from + i + marker.len();
+            from = start;
+            // (the specifier is close by: a quote further away is another statement's)
+            let rest = &text[start..];
+            let Some((at, open)) = rest.char_indices().take_while(|(i, _)| *i < 200).find(|(_, c)| matches!(c, '\'' | '"' | '`')) else { continue };
+            let inner = &rest[at + 1..];
+            let Some(close) = inner.find(open) else { continue };
+            let spec = &inner[..close];
+            if let Some(n) = names.iter().find(|n| spec == **n || spec.strip_prefix(**n).is_some_and(|s| s.starts_with('/'))) {
+                if !out.iter().any(|o| o == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The workspace packages the code in `dir` imports (its own package aside), and those of them it reads as a whole
+/// module (`namespace_imports`).
+fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> (Vec<String>, Vec<String>) {
     // the component's own source, once
     let mut text = String::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -5578,12 +5670,14 @@ fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
             }
         }
     }
-    packages
+    let imports: Vec<String> = packages
         .dirs
         .iter()
         .filter(|(name, pdir)| pdir != dir && [format!("'{name}'"), format!("\"{name}\""), format!("'{name}/"), format!("\"{name}/")].iter().any(|q| text.contains(q.as_str())))
         .map(|(name, _)| name.clone())
-        .collect()
+        .collect();
+    let namespaced = if imports.is_empty() { Vec::new() } else { namespace_imports(&text, &imports.iter().map(String::as_str).collect::<Vec<_>>()) };
+    (imports, namespaced)
 }
 
 /// A workspace package's current version, and whether its files differ from it (one of the version's files reads
@@ -5609,12 +5703,13 @@ fn prefetch_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
     frontier.sort();
     frontier.dedup();
     while !frontier.is_empty() {
-        let found: Vec<(PathBuf, Vec<String>)> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
-        let mut names: Vec<String> = found.iter().flat_map(|(_, i)| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
+        let found: Vec<(PathBuf, (Vec<String>, Vec<String>))> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
+        let mut names: Vec<String> = found.iter().flat_map(|(_, (i, _))| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
         names.sort();
         names.dedup();
         let versions: Vec<(String, Option<(crate::models::Version, bool)>)> = names.par_iter().map(|n| (n.clone(), package_version(repo, bitmap, packages, n))).collect();
-        for (d, i) in found {
+        for (d, (i, ns)) in found {
+            memo.namespaced.insert(d.clone(), ns);
             memo.imports.insert(d, i);
         }
         let mut next: Vec<PathBuf> = Vec::new();
@@ -5647,14 +5742,6 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
             .as_ref()
             .map(|(v, d)| (crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }, *d))
     }
-    fn imports_of(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<String> {
-        if let Some(i) = memo.imports.get(dir) {
-            return i.clone();
-        }
-        let i = imported_packages(packages, dir);
-        memo.imports.insert(dir.to_path_buf(), i.clone());
-        i
-    }
     // every workspace package reachable through imports, and whether a modified one is reachable from each
     let mut reaches: HashMap<String, bool> = HashMap::new();
     fn visit(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str, memo: &mut ImportsMemo, reaches: &mut HashMap<String, bool>) -> bool {
@@ -5680,6 +5767,47 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
     let mut names: Vec<&String> = reaches.iter().filter(|(_, r)| **r).map(|(n, _)| n).collect();
     names.sort();
     names.into_iter().filter_map(|n| version_of(repo, bitmap, packages, n, memo).map(|(v, _)| (n.clone(), v))).collect()
+}
+
+/// The workspace packages the code in `dir` imports, memoized for the run.
+fn imports_of(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<String> {
+    if let Some(i) = memo.imports.get(dir) {
+        return i.clone();
+    }
+    let (i, ns) = imported_packages(packages, dir);
+    memo.imports.insert(dir.to_path_buf(), i.clone());
+    memo.namespaced.insert(dir.to_path_buf(), ns);
+    i
+}
+
+/// Whether the code in `dir`, or in a workspace package it reaches through imports, reads a workspace package as a
+/// whole module (`namespace_imports`): a type there can be the module object's, which an export added grows.
+fn reads_a_module_whole(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> bool {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if !seen.insert(d.clone()) {
+            continue;
+        }
+        let imports = imports_of(packages, &d, memo);
+        if memo.namespaced.get(&d).is_some_and(|ns| !ns.is_empty()) {
+            return true;
+        }
+        stack.extend(imports.iter().filter_map(|n| packages.dirs.iter().find(|(pn, _)| pn == n).map(|(_, pd)| pd.clone())));
+    }
+    false
+}
+
+/// Whether a component's API changes are only exports added - each a name its last version didn't export at all (an
+/// export, or an entry point) - none breaking or to review: no type of the version's dependents can name what was
+/// added, so none changed through it (`dependent_changes` doesn't compare a dependent through it).
+pub fn additions_only(changes: &[ApiChange]) -> bool {
+    !changes.is_empty()
+        && changes.iter().all(|c| {
+            // (in its entry point: `./sub:X` is the subpath's `X`)
+            let local = c.name.split_once(':').filter(|(p, _)| p.starts_with("./")).map(|(_, n)| n).unwrap_or(&c.name);
+            c.change == "added" && !c.probe && (c.kind == "entry" || !local.contains('.')) && c.verdict != BREAKING && c.verdict != REVIEW
+        })
 }
 
 /// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
@@ -6080,8 +6208,14 @@ pub fn changed_components_with_pass(ws: &crate::workspace::Workspace, typescript
 /// dependent by. Those whose API reads the same aren't in the map. Without TypeScript (or the workspace installed)
 /// nothing can be compared: the pass's `skipped` says why. `seeds`: the changed components to start from - those
 /// whose own API changed (None: every component whose files changed); a change that leaves a component's API as it
-/// was (a default value, an implementation) can't change its dependents' types.
-pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
+/// was (a default value, an implementation) can't change its dependents' types. `own`: the changed components' own
+/// API changes as `changed_components_with_pass` read them (one whose API didn't change absent) and its pass - with
+/// them, a dependent whose changed dependencies all either only added exports (`additions_only`) or didn't change
+/// their API isn't compared (no old versions written, no TypeScript): nothing its types name changed, and an export
+/// added can't be named by a version that didn't have it - unless its code (or a package it reaches) reads a
+/// workspace package as a whole module (`import * as x`), whose type does grow; that one is compared. (A changed
+/// component the pass couldn't fully compare - uncompared, failed, read in part - keeps its dependents compared.)
+pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>, own: Option<(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &TypesPass)>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
     let report = match crate::status::status(ws) {
         Ok(r) => r,
         Err(e) => return (Default::default(), TypesPass { api_error: Some(format!("{e:#}")), ..Default::default() }),
@@ -6110,7 +6244,38 @@ pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSe
         return Default::default();
     }
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
-    let pass = refine(ws, &mut list, true, Judge::Run, &mut |_, _| {});
+    // the changed components no dependent's types can have changed through: their API the same, or only exports added
+    let settled: HashSet<crate::models::ComponentId> = match own {
+        Some((api, own_pass)) if own_pass.api_error.is_none() => {
+            let id_in = |id: &str| own_pass.uncompared.contains_key(id) || own_pass.partial.contains_key(id) || own_pass.failed.contains(id) || own_pass.pending.contains(id);
+            let candidates: Vec<&crate::models::ComponentId> = changed.iter().copied().filter(|id| !id_in(&id.to_string()) && api.get(*id).is_none_or(|c| c.is_empty() || additions_only(c))).collect();
+            // (each read without a problem, now and at its version: a file that couldn't be read, or an API read in part,
+            // may hide what changed)
+            match (ws.bitmap(), crate::repo::Repository::open(&ws.scope_path)) {
+                (Ok(bitmap), Ok(repo)) => {
+                    use rayon::prelude::*;
+                    candidates
+                        .par_iter()
+                        .filter(|id| {
+                            let Some(e) = bitmap.entries.iter().find(|e| e.id() == ***id) else { return false };
+                            let now = package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file());
+                            let before = crate::models::ModelComponent::load(&repo, id)
+                                .ok()
+                                .flatten()
+                                .and_then(|m| m.resolve(e.version()))
+                                .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
+                                .and_then(|v| cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).ok());
+                            now.problems.is_empty() && before.is_some_and(|b| b.problems.is_empty())
+                        })
+                        .map(|id| (*id).clone())
+                        .collect()
+                }
+                _ => HashSet::new(),
+            }
+        }
+        _ => HashSet::new(),
+    };
+    let pass = refine_with(ws, &mut list, true, Judge::Run, &mut |_, _| {}, &settled);
     crate::progress::log("api types: dependents compared");
     if debug_enabled() {
         debug_record("dependents", &(list.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
@@ -6477,6 +6642,13 @@ fn write_old_trees(repo: &crate::repo::Repository, packages: &WorkspacePackages,
 }
 
 fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, judge: Judge, before_judging: &mut BeforeJudging) -> TypesPass {
+    refine_with(ws, changes, probes, judge, before_judging, &HashSet::new())
+}
+
+/// `refine`, a component with no changes of its own (a dependent) left uncompared when every changed workspace
+/// package it imports is one of `settled`'s - changed components whose API didn't change, or only gained exports
+/// (`dependent_changes`) - and it reads none as a whole module.
+fn refine_with(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, judge: Judge, before_judging: &mut BeforeJudging, settled: &HashSet<crate::models::ComponentId>) -> TypesPass {
     if changes.iter().all(|(_, c)| c.is_none()) {
         return TypesPass::default();
     }
@@ -6503,6 +6675,14 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     // the workspace's component packages, and which of them differ from their versions (each checked once)
     let packages = workspace_packages_at(&ws.root, &bitmap.entries);
     let mut modified_memo = ImportsMemo::default();
+    // `settled`'s package names (`modified_imports` names the changed packages)
+    let settled_packages: HashSet<String> = settled
+        .iter()
+        .filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id))
+        .filter_map(|e| packages.dirs.iter().find(|(_, d)| *d == ws.root.join(e.root_dir())).map(|(n, _)| n.clone()))
+        .collect();
+    // (the dependents left uncompared that way)
+    let mut not_compared = 0usize;
     // components whose old version (or a dependency's) couldn't be written: compared by syntax alone, and said
     let mut unwritten: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
@@ -6524,10 +6704,10 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         crate::progress::log(&format!("api types: {} current APIs read in {:?}", nows.len(), started.elapsed()));
     }
     // (what the ones compared through their imports alone import, and those packages' versions - what the loop below
-    // asks for them - read ahead in parallel)
+    // asks for them - read ahead in parallel; every dependent's, when one may be left uncompared through them)
     let early: Vec<PathBuf> = changes
         .iter()
-        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && nows.get(id).is_some_and(|now| inferred_names(now).is_empty()))
+        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && (nows.get(id).is_some_and(|now| inferred_names(now).is_empty()) || (!settled_packages.is_empty() && c.as_ref().is_some_and(|l| l.is_empty()))))
         .filter_map(|(id, _)| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())))
         .collect();
     if !early.is_empty() {
@@ -6550,6 +6730,21 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let deps = (!has_review && !has_inferred).then(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
         if deps.as_ref().is_some_and(|d| d.is_empty()) {
             continue;
+        }
+        // a dependent (no changes of its own) whose changed dependencies all only added exports or kept their API:
+        // none of its types can name what was added, nor anything that changed - nothing to compare (what TypeScript
+        // would find the same), unless it reads one of them as a whole module, whose type grew
+        if list.is_empty() && fingerprint.is_some() && !settled_packages.is_empty() {
+            let reached = match &deps {
+                Some(d) => d.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+                None => modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo).into_iter().map(|(n, _)| n).collect(),
+            };
+            // (the ones whose files changed: the others come along unchanged, reaching one of them)
+            let through: Vec<&String> = reached.iter().filter(|n| modified_memo.versions.get(*n).is_some_and(|v| v.as_ref().is_some_and(|(_, differs)| *differs))).collect();
+            if !through.is_empty() && through.iter().all(|n| settled_packages.contains(*n)) && !reads_a_module_whole(&packages, &new_dir, &mut modified_memo) {
+                not_compared += 1;
+                continue;
+            }
         }
         let Some(v) = crate::models::ModelComponent::load(&repo, id)
             .ok()
@@ -6580,6 +6775,9 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         keys.push((id.to_string(), key, list.clone()));
         todo.push(Todo { id, e, list, new_dir, now, deps, v });
+    }
+    if not_compared > 0 {
+        crate::progress::log(&format!("api types: {not_compared} dependent(s) not compared: their changed dependencies only added exports or kept their API"));
     }
     if !todo.is_empty() {
         let standing: std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> = changes

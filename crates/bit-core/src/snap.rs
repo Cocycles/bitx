@@ -1323,6 +1323,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // root - from what bitx install resolved, shared by every component of the snap
     if let Some(mut g) = installed {
         let t = std::time::Instant::now();
+        // (an entry pinned to a tarball on a private host is recorded with its integrity only while the workspace's
+        // configured registry publishes that integrity for its name and version - see deps_graph::portable_resolution)
+        {
+            let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+            let downloader = crate::install::registry::Downloader::new();
+            g.check_integrity_with(Box::new(move |name, version| downloader.dist_integrity(&regs, name, version).ok()));
+        }
         let in_batch: HashMap<ComponentId, usize> = preps.iter().enumerate().filter(|(_, p)| !p.s.pending_delete).map(|(i, p)| (p.s.id.clone(), i)).collect();
         let entries: Vec<&crate::workspace::BitMapEntry> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
         // every workspace component's Version: the one built here, else the one checked out
@@ -1407,6 +1414,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
         }
         crate::progress::log(&format!("snap: {n} dependencies graphs in {:?}", t.elapsed()));
+        // (said once: what the graphs leave for importers to resolve from their own registry)
+        let unportable = g.unportable();
+        if !unportable.is_empty() {
+            let more = unportable.len().saturating_sub(5);
+            let list = unportable.iter().take(5).cloned().collect::<Vec<_>>().join("; ") + &if more > 0 { format!("; + {more} more") } else { String::new() };
+            eprintln!(" ⚠ dependency graphs recorded without these packages' source (importers resolve them from their registry): {list}");
+        }
     }
     // crates, Python projects: each version's dependency graph, read from its language's own lock (uv.lock,
     // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
@@ -2035,6 +2049,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             };
             s
         });
+        // an env component's answer for the components on it (its build tasks, dev patterns, package.json props...),
+        // stored on its Version so their snaps read it instead of asking the env in Bit's runtime (a fresh CI runner
+        // has nothing cached); left out when it isn't known for the env's build as installed
+        let env_stored = env_component
+            .then(|| {
+                let envs = so_far["extensions"].as_array().and_then(|a| a.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)));
+                let parent = envs.map(|e| e["data"][crate::env_aspects::STORED_ENV_DATA].clone()).unwrap_or(Value::Null);
+                crate::env_aspects::env_data_to_store(&ws.root, &p.s.id.to_string(), &parent)
+            })
+            .flatten();
         // an env component's env.jsonc as recorded (legacy calculateEnvManifest); one that extends another env
         // keeps the merged manifest it had
         // (resolved: what it `extends` merged in, legacy recursivelyMergeWithParentManifest)
@@ -2143,6 +2167,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 if let (Some(j), Some("teambit.envs/envs")) = (&env_jsonc, ext_id(e).as_deref()) {
                     if e["data"].is_object() {
                         e["data"]["resolvedEnvJsonc"] = j.clone();
+                    }
+                }
+                if ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT) {
+                    if let Some(d) = e["data"].as_object_mut() {
+                        // (last: what legacy records keeps its place; a base's entry not for this build goes)
+                        d.shift_remove(crate::env_aspects::STORED_ENV_DATA);
+                        if let Some(stored) = &env_stored {
+                            d.insert(crate::env_aspects::STORED_ENV_DATA.into(), stored.clone());
+                        }
                     }
                 }
             }

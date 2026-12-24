@@ -54,3 +54,50 @@ fn each_component_gets_its_own_version_of_a_component_dependency() {
     assert_eq!(resolved_from(&h2, &format!("{R}/comp1")), "0.0.2");
     assert_eq!(resolved_from(&h2, &format!("{R}/comp2")), "0.0.1");
 }
+
+/// The version of `PKG` the component dir's own node_modules links (None: it has no link of its own).
+fn own_link(h: &Helper, dir: &str) -> Option<String> {
+    let at = h.path(&format!("{dir}/node_modules/{PKG}"));
+    std::fs::symlink_metadata(&at).ok()?;
+    let pj: Value = serde_json::from_str(&std::fs::read_to_string(at.join("package.json")).ok()?).ok()?;
+    pj["version"].as_str().map(String::from)
+}
+
+/// On main, comp1 and comp2 depend on comp3@0.0.1 (the root's) and the app doesn't use comp3. On the lane `dev`, the
+/// app depends on comp3's lane snap. A workspace installed on main switches to the lane: the install after it links
+/// the app's own comp3 (the snap) in the app's dir - before, the app resolved the root's 0.0.1 until node_modules was
+/// deleted - and an install after that keeps it.
+#[test]
+fn a_switch_bringing_another_version_of_a_component_dependency_links_it_in_the_component() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", &format!("module.exports = require('{PKG}');\n"));
+    h.write("comp2/index.js", &format!("module.exports = require('{PKG}');\n"));
+    h.write("comp3/index.js", "module.exports = () => 'comp3';\n");
+    h.write("app/index.js", "module.exports = () => 'app';\n");
+    for c in ["comp1", "comp2", "comp3", "app"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("install");
+    h.bit("tag comp1 comp2 comp3 app");
+    h.bit("export");
+    // the lane: comp3 snapped again, the app depending on it (comp1 and comp2 stay on main)
+    h.bit("remove comp1 comp2 --silent");
+    h.bit("lane create dev");
+    h.write("comp3/index.js", "module.exports = () => 'comp3 on the lane';\n");
+    h.write("app/index.js", &format!("module.exports = require('{PKG}');\n"));
+    h.bit("snap comp3 app -m lane");
+    h.bit("export");
+
+    let h2 = h.another_workspace("ws2", R);
+    h2.bit(&format!("import {R}/comp1 {R}/comp2 {R}/app"));
+    h2.bit("install");
+    let app = format!("{R}/app");
+    assert_eq!(own_link(&h2, &app), None);
+    h2.bit(&format!("switch {R}/dev --workspace-only -x"));
+    let out = h2.bit("install");
+    let own = own_link(&h2, &app).unwrap_or_else(|| panic!("the app has no comp3 of its own:\n{out}"));
+    assert!(own.starts_with("0.0.0-"), "the app links comp3 {own}, not its lane snap");
+    assert_eq!(resolved_from(&h2, &format!("{R}/comp1")), "0.0.1");
+    let again = h2.bit("install");
+    assert_eq!(own_link(&h2, &app).as_deref(), Some(own.as_str()), "{again}");
+}

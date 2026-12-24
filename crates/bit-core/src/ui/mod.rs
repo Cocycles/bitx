@@ -404,13 +404,22 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
     // (initialized first: what loading reports goes to the log; it draws nothing before the servers are listed)
     let console = console::init(log);
     crate::progress::phase("loading the workspace".to_string(), 0);
+    // (each step's time in bitx.log: what a slow start spent its wait on)
+    let mut step = std::time::Instant::now();
+    let mut took = |what: &str| {
+        crate::progress::log_file(&format!("start: {what} in {} ms", step.elapsed().as_millis()));
+        step = std::time::Instant::now();
+    };
     let ui = Arc::new(Ui::new(ws)?);
+    took("loaded the model");
     let listener = server::bind(port)?;
     let addr = listener.local_addr()?;
     let snap = ui.model.snapshot();
     let previews = preview::Previews::plan(&ui.model.ws.root, &snap);
+    took("planned the previews");
     let warm = previews.to_warm(&snap);
     previews.claim_prewarmed(&warm);
+    took("claimed the prewarmed servers");
     let n = snap.comps.len();
     ready();
     // (started: the server runs for hours, the heartbeat was for its startup)

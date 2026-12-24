@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bit_core::import::{import as do_import, ImportOptions};
+use bit_core::install::peers::Conflict;
 use bit_core::remote::Remote;
 use bit_core::workspace::init::{init as do_init, InitOptions};
 use bit_core::workspace::Workspace;
@@ -489,7 +490,9 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
         .map(|i| i.id.to_string())
         .collect();
     if !objects && !written.is_empty() {
+        let took = Instant::now();
         let linked = bit_core::install::link(&ws, &written, None);
+        bit_core::progress::log(&format!("import: {} components linked in {:?}", written.len(), took.elapsed()));
         // (the install below links them too: only -x has nothing after it)
         if skip_install {
             linked?;
@@ -1312,7 +1315,22 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     lifecycle_lines(&st, &r.lifecycle);
     let total = started.elapsed().as_millis();
     if r.up_to_date {
+        if r.links_restored > 0 {
+            let n = r.links_restored;
+            println!(" {} {}", st.green("✓"), st.bold(&format!("restored {n} missing or changed link{}", if n == 1 { "" } else { "s" })));
+        }
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
+        // (packages the registry still has no such package as: asked again, still not installed)
+        if !r.unresolved.is_empty() {
+            let n = r.unresolved.len();
+            println!(" {} {}", st.yellow("⚠"), st.bold(&format!("{n} {} the registry still doesn't have (not installed)", if n == 1 { "package" } else { "packages" })));
+            for f in r.unresolved.iter().take(10) {
+                println!("   {f}");
+            }
+            if n > 10 {
+                println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+            }
+        }
         core_aspects_note(&st, r.core_aspects_pending, prefetch);
         // Bit's runtime before the compile and config steps: they load the envs from it (on a fresh machine - a CI
         // runner - the config step otherwise found no runtime and wrote no config files, and tests then missed the
@@ -1321,6 +1339,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             runtime_for_workspace(&st, &ws);
         }
         after_install_steps(&ws, &st, skip_compile, false, &r.unresolved)?;
+        // (--verbose: the peer conflicts the last full install recorded - this one planned nothing, and the line that
+        // sent the user here promised the list)
+        if verbose {
+            if let Some(notes) = PeerNotes::read(&ws) {
+                print_peer_lines(&st, &peer_conflict_lines(&notes.conflicts, &policy_pins(&ws), PeerMode::Verbose));
+            }
+        }
         prune_after_install(&st, &ws);
         return Ok(());
     }
@@ -1340,10 +1365,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
                 println!("   {}", st.dim(&l));
             }
         } else {
-            // (Bit's runtime's install, run by bitx: every one - its output is read for a summary, not shown)
-            let shown = if bit_core::install::is_bitx_tool_install(&ws.root) { usize::MAX } else { 10 };
+            // (Bit's runtime's install, run by bitx: every one, in full - its output is read for a summary, not shown)
+            let tool = bit_core::install::is_bitx_tool_install(&ws.root);
+            let shown = if tool { usize::MAX } else { 10 };
             for f in r.failures.iter().take(shown) {
-                println!("   {}", st.red(f));
+                // (the URLs and digests behind a failure: --verbose)
+                println!("   {}", st.red(if verbose || tool { f } else { bit_core::install::registry::failure_brief(f) }));
             }
             if n > shown {
                 println!("   {}", st.dim(&format!("+ {} more", n - shown)));
@@ -1488,41 +1515,23 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     after_install_steps(&ws, &st, skip_compile, true, &r.unresolved)?;
 
     // things to look at: one section each
-    // the same peer conflicts as last time: one line (they're shown in full when they change, or --verbose)
-    let notes_path = ws.root.join("node_modules").join(".bitx-install-notes.json");
-    let conflicts_key = {
-        let mut keys: Vec<String> = r.peer_conflicts.iter().map(|c| format!("{}@{}<{}", c.name, c.chosen, c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(","))).collect();
-        keys.sort();
-        bit_core::hash::sha1_hex(keys.join("\n").as_bytes())
-    };
-    let seen_before = std::fs::read(&notes_path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["peerConflicts"] == conflicts_key.as_str());
-    let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflicts": conflicts_key }))?);
+    // peer conflicts: the same as last time, one line (in full when they change, or --verbose); recorded in full for
+    // a later `install --verbose` that finds the workspace up to date
+    let notes = PeerNotes::read(&ws);
+    let seen_before = notes.as_ref().is_some_and(|n| n.key == peer_conflicts_key(&r.peer_conflicts));
+    PeerNotes::write(&ws, &r.peer_conflicts);
     // (CI: one line - a fresh checkout every run has never seen them, and would list them in full every time)
     let fresh_each_run = ci_service();
-    if !r.peer_conflicts.is_empty() && (seen_before || fresh_each_run) && !verbose {
-        let n = r.peer_conflicts.len();
-        let why = if seen_before { bit_core::cmds!("unchanged · {BIT} install --verbose") } else { bit_core::cmds!("{BIT} install --verbose lists them") };
-        // (CI: information - the same conflicts every run, never the run's to fix - not a warning)
-        let icon = notice_icon(&st, fresh_each_run);
-        println!("\n {icon} {}  {}", st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
-    } else if !r.peer_conflicts.is_empty() {
-        let n = r.peer_conflicts.len();
-        println!(
-            "\n {} {}  {}",
-            st.yellow("⚠"),
-            st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))),
-            st.dim("the workspace uses one version; these envs ask for another")
-        );
-        let shown = if verbose || n <= 6 { n } else { 5 };
-        let rows: Vec<(String, String)> = r.peer_conflicts.iter().take(shown).map(|c| (format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, verbose))).collect();
-        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
-        for (pkg, who) in rows {
-            println!("   {pkg:<width$}  {}", st.dim(&who));
-        }
-        if n > shown {
-            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - shown)));
-        }
-    }
+    let mode = if verbose {
+        PeerMode::Verbose
+    } else if seen_before {
+        PeerMode::Unchanged
+    } else if fresh_each_run {
+        PeerMode::Ci
+    } else {
+        PeerMode::New
+    };
+    print_peer_lines(&st, &peer_conflict_lines(&r.peer_conflicts, &policy_pins(&ws), mode));
     // roots are off, and two apps would get different versions of a peer through shared components
     if let Some(hint) = &r.roots_hint {
         println!("\n {} {}", st.yellow("⚠"), hint);
@@ -1549,20 +1558,23 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         }
         let n = r.vulnerable.len();
         // (CI: information for the pull request's reviewer - a run doesn't fail or fix it - not a warning)
-        println!(
-            "\n {} {}  {}",
-            notice_icon(&st, ci_service()),
-            st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))),
-            st.dim(bit_core::cmds!("{BIT} audit for details"))
-        );
-        let shown = if verbose || by_pkg.len() <= 6 { by_pkg.len() } else { 5 };
-        let rows: Vec<(String, String)> = by_pkg.iter().take(shown).map(|(name, versions, ids)| (format!("{name} {}", versions.join(", ")), ids.join(", "))).collect();
-        let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
-        for (pkg, ids) in rows {
-            println!("   {pkg:<width$}  {}", st.dim(&ids));
-        }
-        if by_pkg.len() > shown {
-            println!("   {}", st.dim(&format!("+ {} more packages  ({BIT} install --verbose)", by_pkg.len() - shown)));
+        let icon = notice_icon(&st, ci_service());
+        if verbose {
+            // every package, with its advisories' ids
+            println!("\n {icon} {}  {}", st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))), st.dim(bit_core::cmds!("{BIT} audit for details")));
+            let rows: Vec<(String, String)> = by_pkg.iter().map(|(name, versions, ids)| (format!("{name} {}", versions.join(", ")), ids.join(", "))).collect();
+            let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
+            for (pkg, ids) in rows {
+                println!("   {pkg:<width$}  {}", st.dim(&ids));
+            }
+        } else {
+            // no advisory ids (`bitx audit` lists them, with their severity and fix): a count per package, or one line
+            let (head, tail, rows) = vulnerable_lines(&by_pkg);
+            println!("\n {icon} {}  {}", st.bold(&head), st.dim(&tail));
+            let width = rows.iter().map(|(p, _)| p.chars().count()).max().unwrap_or(0);
+            for (pkg, count) in rows {
+                println!("   {pkg:<width$}  {}", st.dim(&count));
+            }
         }
     }
     if let Some(why) = &r.osv_unavailable {
@@ -1574,7 +1586,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {pkg} {}", st.dim(&format!("{newest} → using {picked}")));
         }
     }
-    if !r.integrity_replaced.is_empty() {
+    if !r.integrity_replaced.is_empty() && !verbose {
+        let (head, tail) = integrity_replaced_line(&r.integrity_replaced);
+        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&head), st.dim(&tail));
+    } else if !r.integrity_replaced.is_empty() {
         let n = r.integrity_replaced.len();
         println!(
             "\n {} {}  {}",
@@ -1582,11 +1597,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             st.bold(&format!("accepted the registry's integrity for {n} package{}", if n == 1 { "" } else { "s" })),
             st.dim("the recorded integrity (a component's dependency graph, or the lockfile) matched no tarball the registry serves; recorded in bit.lock (review it in the diff)")
         );
-        for p in r.integrity_replaced.iter().take(if verbose { usize::MAX } else { 5 }) {
+        for p in &r.integrity_replaced {
             println!("   {p}");
-        }
-        if !verbose && n > 5 {
-            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
     if !r.pins_dropped.is_empty() {
@@ -1604,6 +1616,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
+    if !r.reresolved.is_empty() {
+        let shown = if verbose { r.reresolved.len() } else { 5 };
+        let more = r.reresolved.len().saturating_sub(shown);
+        let list = r.reresolved.iter().take(shown).cloned().collect::<Vec<_>>().join("; ") + &if more > 0 { format!("; + {more} more") } else { String::new() };
+        println!("\n {} {}  {list}", st.yellow("⚠"), st.bold("resolved again from the registry, not as a component's dependency graph recorded them:"));
+    }
     if !r.resolve_skipped.is_empty() {
         println!("\n {} {}", st.yellow("◌"), st.bold("not resolved yet (unsupported spec)"));
         for s in &r.resolve_skipped {
@@ -1619,14 +1637,16 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if !r.scripts_warned.is_empty() {
         println!("\n {} {}  {}", st.yellow("⚠"), st.bold("install scripts not run (allowScripts: \"warn\")"), r.scripts_warned.join(", "));
     }
-    if !r.scripts_ignored.is_empty() {
-        let shown: Vec<&str> = r.scripts_ignored.iter().take(8).map(String::as_str).collect();
+    if !r.scripts_ignored.is_empty() && !verbose {
+        let (head, tail) = scripts_ignored_line(&r.scripts_ignored);
+        println!("\n {} {}  {}", st.dim("◌"), st.bold(&head), st.dim(&tail));
+    } else if !r.scripts_ignored.is_empty() {
+        // --verbose: every one
         println!(
-            "\n {} {}  {}{}",
+            "\n {} {}  {}",
             st.dim("◌"),
             st.bold(&format!("{} {} with install scripts not allowed to run", r.scripts_ignored.len(), plural(r.scripts_ignored.len(), "package", "packages"))),
-            shown.join(", "),
-            if r.scripts_ignored.len() > 8 { format!(" + {} more", r.scripts_ignored.len() - 8) } else { String::new() }
+            r.scripts_ignored.join(", ")
         );
         println!("   {}", st.dim(bit_core::cmds!("allow one: {BIT} install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)")));
     }
@@ -1676,6 +1696,8 @@ fn repaired_components_line(n: usize) -> String {
 fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block: bool, unresolved: &[String]) -> Result<()> {
     let label = |l: &str| st.dim(&format!("{l:<10}"));
     let mut rows: Vec<String> = Vec::new();
+    // the envs the compile row said bitx can't load (no env file): the config rows don't say it again
+    let mut no_env_file_said: Vec<String> = Vec::new();
     // compile first: the workspace's own envs are loaded from their build to write their config files
     if !skip_compile {
         let prog = crate::progress_view::Progress::start("compile");
@@ -1689,9 +1711,15 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
             if missing > 0 {
                 rows.push(format!("   {} {}", label(""), st.yellow(&envs_not_installed_line(ws, &r.env_not_installed, unresolved))));
             }
-            let other = r.unsupported.len().saturating_sub(missing);
+            let no_env_file: Vec<_> = bit_core::compile::envs_without_env_file(&r.unsupported).into_iter().filter(|(id, _)| !r.env_not_installed.iter().any(|(m, _)| m == id)).collect();
+            if !no_env_file.is_empty() {
+                let (line, envs) = no_env_file_line(&no_env_file);
+                rows.push(format!("   {} {}", label(""), st.yellow(&line)));
+                no_env_file_said = envs;
+            }
+            let other = r.unsupported.len().saturating_sub(missing + no_env_file.len());
             if other > 0 {
-                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{other} need a compiler bitx doesn't have natively yet ({BIT} compile)"))));
+                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{other} need a compiler bitx doesn't have natively yet ({BIT} compile lists them)"))));
             }
             if !r.errors.is_empty() {
                 rows.push(format!("   {} {}", label(""), st.red(&format!("{} failed to compile ({BIT} compile)", r.errors.len()))));
@@ -1709,7 +1737,8 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
                     rows.push(format!("   {} {}", label(""), st.dim(&format!("{} you wrote left as they are ({BIT} ws-config write --force overrides them)", r.skipped.len()))));
                 }
                 // core envs' writers aren't supported: known, shown by `bitx ws-config`, not on every install
-                for (env, why) in r.envs_failed.iter().filter(|(_, w)| w != bit_core::ws_config::CORE_ENV_NOTE) {
+                // (nor the envs with no env file the compile row named)
+                for (env, why) in r.envs_failed.iter().filter(|(e, w)| w != bit_core::ws_config::CORE_ENV_NOTE && !(w == bit_core::compile::NO_ENV_FILE_NOTE && no_env_file_said.contains(e))) {
                     rows.push(format!("   {} {}", label(""), st.dim(&format!("{env}: {why}"))));
                 }
             }
@@ -1722,7 +1751,77 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
     for r in rows {
         println!("{r}");
     }
+    // the envs asked what they record on a snap, behind the install (the workspace's envs compiled by now): the first
+    // snap finds their answers instead of starting Bit's runtime to ask them
+    spawn_env_data_warm_up(ws);
     Ok(())
+}
+
+/// Starts `bitx __warm-env-data` detached in the workspace, when background work may run: not in CI (no process left
+/// behind a CI step - there, the envs' answers stored on their versions and the CI cache of ~/.bitx/env-data cover
+/// it), not under `BITX_NO_BACKGROUND=1`, not read-only, not on Windows (as the API verdicts' refresh). Never fails
+/// the install: a spawn that fails is logged.
+fn spawn_env_data_warm_up(ws: &Workspace) {
+    if !crate::api_refresh::SUPPORTED || bit_core::ci_format::detect_from(|k| std::env::var(k).ok(), true).is_some() || std::env::var("BITX_NO_BACKGROUND").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0") || bit_core::read_only::on() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("__warm-env-data").current_dir(&ws.root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    bit_core::program::pass_to(&mut cmd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // its own process group: a ctrl-c in the terminal doesn't stop it
+        cmd.process_group(0);
+    }
+    match cmd.spawn() {
+        Ok(child) => bit_core::progress::log(&format!("install: the envs' build tasks asked in the background (pid {})", child.id())),
+        Err(e) => bit_core::progress::log(&format!("install: the envs' background warm-up couldn't start: {e}")),
+    }
+}
+
+/// `bitx __warm-env-data`: the workspace's envs not known yet asked and their answers cached, at a low priority
+/// (bit_core::env_aspects::warm_up), and how they preview (bit_core::ui::preview::warm_probes: `bitx start` asks it
+/// before it serves). Prints nothing (its output goes nowhere); what it did is in the log.
+pub fn warm_env_data() -> Result<()> {
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    #[cfg(unix)]
+    unsafe {
+        libc::nice(10);
+    }
+    // beside it, what `bitx start` asks the envs before it serves (how each previews): an install that resolved
+    // other packages leaves no answer, and asking them all was most of the next start's wait
+    let root = ws.root.clone();
+    let previews = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        match Workspace::find(&root).and_then(bit_core::ui::preview::warm_probes) {
+            Ok(n) => bit_core::progress::log(&format!("preview: warm-up done: {n} preview server(s) planned in {} ms", t.elapsed().as_millis())),
+            Err(e) => bit_core::progress::log(&format!("preview: warm-up skipped: {e:#}")),
+        }
+    });
+    match bit_core::env_aspects::warm_up(&ws.root) {
+        Ok(n) => bit_core::progress::log(&format!("env data: warm-up done: {n} env(s) answered")),
+        Err(why) => bit_core::progress::log(&format!("env data: warm-up skipped: {why}")),
+    }
+    let _ = previews.join();
+    Ok(())
+}
+
+/// "22 not compiled: their envs (a, b) are aspect-based envs with no env file, which bitx can't load natively yet" -
+/// the components the compile left without a compiler because their env's package has no env file (no command
+/// changes that, so none is named), and those envs (sorted, each once).
+fn no_env_file_line(comps: &[(bit_core::models::ComponentId, String)]) -> (String, Vec<String>) {
+    let mut envs: Vec<String> = comps.iter().map(|(_, e)| e.clone()).collect();
+    envs.sort();
+    envs.dedup();
+    let shown = if envs.len() > 3 { format!("{}, +{} more", envs[..3].join(", "), envs.len() - 3) } else { envs.join(", ") };
+    let line = if envs.len() == 1 {
+        format!("{} not compiled: {} env {shown} is {}", comps.len(), if comps.len() == 1 { "its" } else { "their" }, bit_core::compile::NO_ENV_FILE_NOTE)
+    } else {
+        format!("{} not compiled: their envs ({shown}) are {}", comps.len(), bit_core::compile::NO_ENV_FILE_NOTE.replacen("an aspect-based env", "aspect-based envs", 1))
+    };
+    (line, envs)
 }
 
 /// "134 components' envs aren't installed (bitdev.node/node-env, …): their packages weren't found in <registry>" -
@@ -1749,19 +1848,270 @@ fn envs_not_installed_line(ws: &Workspace, comps: &[(bit_core::models::Component
     }
 }
 
-/// "env-a wants ^2.0.0 · env-b wants ^1.6" - envs without their versions, each (env, range) once.
+/// The peer conflicts an install found, as `node_modules/.bitx-install-notes.json` records them: their key (the same
+/// conflicts as last time: one line) and each in full (`install --verbose` on an up-to-date workspace lists them).
+struct PeerNotes {
+    key: String,
+    conflicts: Vec<Conflict>,
+}
+
+impl PeerNotes {
+    fn path(ws: &Workspace) -> std::path::PathBuf {
+        ws.root.join("node_modules").join(".bitx-install-notes.json")
+    }
+
+    /// (an older bitx's notes have the key only: no conflicts to list)
+    fn read(ws: &Workspace) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(Self::path(ws)).ok()?).ok()?;
+        Some(Self::from_json(&v))
+    }
+
+    fn from_json(v: &serde_json::Value) -> Self {
+        let conflicts = v["peerConflictDetails"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let unsatisfied = c["unsatisfied"].as_array()?.iter().filter_map(|u| Some((u[0].as_str()?.to_string(), u[1].as_str()?.to_string()))).collect();
+                Some(Conflict { name: c["name"].as_str()?.to_string(), chosen: c["chosen"].as_str()?.to_string(), unsatisfied })
+            })
+            .collect();
+        Self { key: v["peerConflicts"].as_str().unwrap_or_default().to_string(), conflicts }
+    }
+
+    fn to_json(conflicts: &[Conflict]) -> serde_json::Value {
+        let details: Vec<serde_json::Value> = conflicts.iter().map(|c| serde_json::json!({ "name": c.name, "chosen": c.chosen, "unsatisfied": c.unsatisfied })).collect();
+        serde_json::json!({ "peerConflicts": peer_conflicts_key(conflicts), "peerConflictDetails": details })
+    }
+
+    fn write(ws: &Workspace, conflicts: &[Conflict]) {
+        if let Ok(bytes) = serde_json::to_vec(&Self::to_json(conflicts)) {
+            let _ = std::fs::write(Self::path(ws), bytes);
+        }
+    }
+}
+
+/// The key of a set of peer conflicts (the same as an older bitx recorded: its notes still match).
+fn peer_conflicts_key(conflicts: &[Conflict]) -> String {
+    let mut keys: Vec<String> = conflicts.iter().map(|c| format!("{}@{}<{}", c.name, c.chosen, c.unsatisfied.iter().map(|(w, rng)| format!("{w}:{rng}")).collect::<Vec<_>>().join(","))).collect();
+    keys.sort();
+    bit_core::hash::sha1_hex(keys.join("\n").as_bytes())
+}
+
+/// A conflict over an `@types/*` package: declarations only, nothing at runtime breaks over it.
+fn type_only(c: &Conflict) -> bool {
+    c.name.starts_with("@types/")
+}
+
+/// workspace.jsonc's dependency policy: package → range (what a conflict's fix names).
+fn policy_pins(ws: &Workspace) -> std::collections::HashMap<String, String> {
+    let mut pins = std::collections::HashMap::new();
+    if let Ok(Some(cfg)) = ws.config() {
+        let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
+        for key in ["peerDependencies", "dependencies", "devDependencies"] {
+            for (name, range) in policy[key].as_object().into_iter().flatten() {
+                if let Some(r) = range.as_str().or(range["version"].as_str()) {
+                    pins.entry(name.clone()).or_insert_with(|| r.to_string());
+                }
+            }
+        }
+    }
+    pins
+}
+
+/// "a, b, +2": the first `n`, and how many more.
+fn first_n(items: &[String], n: usize) -> String {
+    let mut out: Vec<String> = items.iter().take(n).cloned().collect();
+    if items.len() > n {
+        out.push(format!("+{}", items.len() - n));
+    }
+    out.join(", ")
+}
+
+/// "a, b, c, +4": the first 3, and how many more.
+fn first_three(items: &[String]) -> String {
+    first_n(items, 3)
+}
+
+/// A package spec's name ("@scope/pkg@1.0.0" → "@scope/pkg").
+fn spec_name(spec: &str) -> &str {
+    spec.rfind('@').filter(|i| *i > 0).map_or(spec, |i| &spec[..i])
+}
+
+/// The plural's "s": "" for 1.
+fn plural_s(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// The install summary's vulnerable packages (name, versions, advisory ids): up to 3 packages, a row each with its
+/// advisory count, under a head (head, tail, rows); more, one line naming the first 3. Never the advisories' ids.
+fn vulnerable_lines(by_pkg: &[(String, Vec<String>, Vec<String>)]) -> (String, String, Vec<(String, String)>) {
+    if by_pkg.len() > 3 {
+        let names: Vec<String> = by_pkg.iter().map(|(name, _, _)| name.clone()).collect();
+        return (format!("{} packages with known vulnerabilities ({})", by_pkg.len(), first_three(&names)), format!("{BIT} audit"), Vec::new());
+    }
+    let versions: usize = by_pkg.iter().map(|(_, v, _)| v.len()).sum();
+    let rows = by_pkg.iter().map(|(name, v, ids)| (format!("{name} {}", v.join(", ")), format!("{} advisor{}", ids.len(), if ids.len() == 1 { "y" } else { "ies" }))).collect();
+    (format!("{versions} new package version{} with known vulnerabilities", plural_s(versions)), format!("{BIT} audit for details"), rows)
+}
+
+/// The install summary's line for packages whose recorded integrity was replaced by the registry's (head, tail).
+fn integrity_replaced_line(specs: &[String]) -> (String, String) {
+    let n = specs.len();
+    let whose = if n == 1 { "package's" } else { "packages'" };
+    (format!("{n} {whose} locked integrity replaced by the registry's ({})", first_three(specs)), "review bit.lock".into())
+}
+
+/// The install summary's line for packages whose install scripts weren't allowed to run (head, tail): their names,
+/// each once (the versions: --verbose).
+fn scripts_ignored_line(specs: &[String]) -> (String, String) {
+    let mut names: Vec<String> = Vec::new();
+    for spec in specs {
+        let name = spec_name(spec).to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
+}
+
+/// What to change for a runtime peer conflict: workspace.jsonc's policy line (changed to, or pinned at, what the envs
+/// want), or - when only components want another version - that it's their published range that's the outlier.
+fn peer_conflict_fix(c: &Conflict, pin: Option<&str>) -> String {
+    let mut env_ranges: Vec<String> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
+    let mut workspace_unmet = false;
+    for (who, range) in &c.unsatisfied {
+        if who == "workspace.jsonc" {
+            workspace_unmet = true;
+        } else if who.starts_with("env ") {
+            if !env_ranges.contains(range) {
+                env_ranges.push(range.clone());
+            }
+        } else {
+            let label = format!("{who}'s published range {range}");
+            if !components.contains(&label) {
+                components.push(label);
+            }
+        }
+    }
+    let name = &c.name;
+    let envs = env_ranges.join(", ");
+    let mut fix = match (workspace_unmet, env_ranges.len(), pin) {
+        (true, _, Some(p)) => format!("workspace.jsonc's \"{name}\": \"{p}\" isn't met by {} - change the pin to a range {} satisfies, or drop it", c.chosen, c.chosen),
+        (_, 0, _) => String::new(),
+        (_, 1, Some(p)) => format!("workspace.jsonc: \"{name}\": \"{p}\" → \"{envs}\""),
+        (_, _, Some(p)) => format!("workspace.jsonc: \"{name}\": \"{p}\" → a range that fits {envs}"),
+        (_, 1, None) => format!("workspace.jsonc policy: add \"{name}\": \"{envs}\""),
+        (_, _, None) => format!("workspace.jsonc policy: add \"{name}\" at a range that fits {envs}"),
+    };
+    if !components.is_empty() {
+        let outlier = format!("the outlier is {} - update {}", first_n(&components, 2), if components.len() == 1 { "that component's dependency" } else { "those components' dependencies" });
+        fix = if fix.is_empty() { outlier } else { format!("{fix} · {outlier}") };
+    }
+    fix
+}
+
+/// How the install summary shows its peer conflicts.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PeerMode {
+    /// new ones: up to 5 rows, each with its fix
+    New,
+    /// the same as last install: one line
+    Unchanged,
+    /// CI: one line, a notice (the same every run, never the run's to fix)
+    Ci,
+    /// every one, with every env version and its fix; the type-only ones listed too
+    Verbose,
+}
+
+/// A line of the peer conflicts section, unstyled: what it is decides its style.
+#[derive(Debug, PartialEq)]
+enum PeerLine {
+    /// a warning's head (runtime conflicts): text, note
+    Warn(String, String),
+    /// a quiet head (type-only mismatches, or CI): text, note
+    Quiet(String, String),
+    /// a conflict: package and version, who wants what
+    Row(String, String),
+    /// a conflict's fix
+    Fix(String),
+    /// "+ N more"
+    More(String),
+}
+
+/// The peer conflicts section: runtime conflicts under a ⚠ whose count is the conflicts it lists (all of them with
+/// --verbose); `@types/*` ones only with --verbose, as a quiet note listing them. Type-only conflicts alone: no ⚠.
+fn peer_conflict_lines(conflicts: &[Conflict], pins: &std::collections::HashMap<String, String>, mode: PeerMode) -> Vec<PeerLine> {
+    let (types, runtime): (Vec<&Conflict>, Vec<&Conflict>) = conflicts.iter().partition(|c| type_only(c));
+    let verbose = mode == PeerMode::Verbose;
+    let mut out = Vec::new();
+    let n = runtime.len();
+    if n > 0 {
+        let head = format!("{n} peer conflict{}", if n == 1 { "" } else { "s" });
+        match mode {
+            PeerMode::Unchanged => out.push(PeerLine::Warn(head, format!("unchanged · {BIT} install --verbose"))),
+            PeerMode::Ci => out.push(PeerLine::Quiet(head, format!("{BIT} install --verbose lists them"))),
+            PeerMode::New | PeerMode::Verbose => {
+                out.push(PeerLine::Warn(head, "the workspace uses one version; envs or components ask for another".into()));
+                let shown = if verbose || n <= 6 { n } else { 5 };
+                for c in runtime.iter().take(shown) {
+                    out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, verbose)));
+                    let fix = peer_conflict_fix(c, pins.get(&c.name).map(String::as_str));
+                    if !fix.is_empty() {
+                        out.push(PeerLine::Fix(fix));
+                    }
+                }
+                if n > shown {
+                    out.push(PeerLine::More(format!("+ {} more  ({BIT} install --verbose)", n - shown)));
+                }
+            }
+        }
+    }
+    // (type-only mismatches: --verbose only - nothing breaks and there's nothing to act on, so a note about them
+    // elsewhere only confuses)
+    let m = types.len();
+    if m > 0 && verbose {
+        let head = format!("{m} type-only peer mismatch{}", if m == 1 { "" } else { "es" });
+        out.push(PeerLine::Quiet(head, "@types packages: declarations only, nothing breaks at runtime".into()));
+        for c in &types {
+            out.push(PeerLine::Row(format!("{} {}", c.name, c.chosen), wanted_by(&c.unsatisfied, true)));
+        }
+    }
+    out
+}
+
+fn print_peer_lines(st: &Style, lines: &[PeerLine]) {
+    // (the rows under each head aligned: their package column as wide as its widest)
+    let width = lines.iter().filter_map(|l| if let PeerLine::Row(p, _) = l { Some(p.chars().count()) } else { None }).max().unwrap_or(0);
+    for l in lines {
+        match l {
+            PeerLine::Warn(head, note) => println!("\n {} {}  {}", st.yellow("⚠"), st.bold(head), st.dim(note)),
+            PeerLine::Quiet(head, note) => println!("\n {} {}  {}", st.dim("◌"), st.bold(head), st.dim(note)),
+            PeerLine::Row(pkg, who) => println!("   {pkg:<width$}  {}", st.dim(who)),
+            PeerLine::Fix(fix) => println!("   {:<width$}  {}", "", st.dim(&format!("fix: {fix}"))),
+            PeerLine::More(more) => println!("   {}", st.dim(more)),
+        }
+    }
+}
+
+/// "env-a wants ^2.0.0, ^3.0.0 · env-b wants ^1.6" - each env once (without its version unless `verbose`: its versions
+/// can want different ranges), with each range it wants once.
 fn wanted_by(unsatisfied: &[(String, String)], verbose: bool) -> String {
-    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut seen: Vec<(String, Vec<String>)> = Vec::new();
     for (who, range) in unsatisfied {
         // "env x@1" and "x" are the same env
         let who = who.strip_prefix("env ").unwrap_or(who);
-        let who = if verbose { who.to_string() } else { who.split('@').next().unwrap_or(who).to_string() };
-        if !seen.iter().any(|(w, r)| *w == who && r == range) {
-            seen.push((who, range.clone()));
+        // (the version after the last `@` - not a scoped package's own `@`: the `@types/X` rule's `@scope/x@1.2.3`)
+        let who = if verbose { who.to_string() } else { who.rsplit_once('@').filter(|(name, _)| !name.is_empty()).map_or(who, |(name, _)| name).to_string() };
+        match seen.iter_mut().find(|(w, _)| *w == who) {
+            Some((_, ranges)) if !ranges.contains(range) => ranges.push(range.clone()),
+            Some(_) => {}
+            None => seen.push((who, vec![range.clone()])),
         }
     }
     let per = if verbose { usize::MAX } else { 2 };
-    let mut out: Vec<String> = seen.iter().take(per).map(|(w, r)| format!("{w} wants {r}")).collect();
+    let mut out: Vec<String> = seen.iter().take(per).map(|(w, r)| format!("{w} wants {}", r.join(", "))).collect();
     if seen.len() > per {
         out.push(format!("+{}", seen.len() - per));
     }
@@ -2660,9 +3010,11 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // that changed itself
     // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
     let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = api.iter().flatten().filter(|(_, c)| bit_core::api::bump(c) != "patch").map(|(id, _)| id.clone()).collect();
+    // (with the changed components' own changes: a dependent whose changed dependencies only added exports or kept
+    // their API isn't compared - none of its types can have changed through them)
     let (dependents, dependents_pass) = match (opts.persist || opts.skip_auto_tag || api_error.is_some() || api_changed.is_empty(), api.as_ref()) {
-        (false, Some(_)) => {
-            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed));
+        (false, Some(a)) => {
+            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed), types.as_ref().map(|t| (a, t)));
             (d, Some(p))
         }
         _ => (Default::default(), None),
@@ -3100,7 +3452,11 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     bit_core::progress::mark("build: selecting the components");
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
     let selection: Vec<String>;
-    let ids = if ids.is_empty() && !unmodified {
+    // (`--reuse-capsules` without ids: what the last build built, in its capsules)
+    let ids = if ids.is_empty() && bit_core::build_pipeline::reusing() {
+        selection = bit_core::build_pipeline::last_build_ids(&ws)?.iter().map(|id| id.to_string()).collect();
+        &selection[..]
+    } else if ids.is_empty() && !unmodified {
         selection = bit_core::compile::build_selection(&ws)?.iter().map(|id| id.to_string()).collect();
         if selection.is_empty() {
             println!(" {} {}", st.dim("·"), "no components found to build. use \"--unmodified\" flag to build all components or specify the ids to build, otherwise, only new and modified components will be built");
@@ -3408,10 +3764,17 @@ impl BuildTotal {
 /// The build pipeline on workspace components in the workspace's capsules, then the capsules copied to
 /// `out/<component>`; the tasks as they ran.
 fn build_pipeline_in(ws: &Workspace, out: &Path, ids: &[bit_core::models::ComponentId], opts: &bit_core::build_pipeline::PipelineOptions) -> Result<bit_core::local_build::BuildReport> {
-    let build_root = bit_core::build_pipeline::prepare_root(ws)?;
+    // (`--reuse-capsules`: the capsules root as the last build left it, its files as they are now)
+    let (build_root, capsules, compile_only) = if bit_core::build_pipeline::reusing() {
+        bit_core::build_pipeline::reuse_root(ws, ids)?
+    } else {
+        let build_root = bit_core::build_pipeline::prepare_root(ws)?;
+        let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, &build_root.dir)?;
+        let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, &build_root.dir, &capsules)?;
+        bit_core::build_pipeline::record_build(&build_root.dir, &capsules, &compile_only)?;
+        (build_root, capsules, compile_only)
+    };
     let root = &build_root.dir;
-    let capsules = bit_core::build_pipeline::workspace_capsules(ws, ids, root)?;
-    let compile_only = bit_core::build_pipeline::link_root_node_modules(ws, root, &capsules)?;
     let started = Instant::now();
     let run = bit_core::build_pipeline::run(ws, &capsules, &compile_only, root, opts);
     // what built, even when a task failed (its output is what there is to look at)
@@ -3949,6 +4312,122 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
 mod test_failure_tests {
     use super::*;
 
+    /// A peer conflict's row: each env once with every range its versions want, and the `@types/X` rule's scoped
+    /// package by its name - never an empty one (its own `@` taken for a version's).
+    #[test]
+    fn peer_conflict_rows_name_each_env_once() {
+        let u = |w: &str, r: &str| (w.to_string(), r.to_string());
+        let rows = [u("env teambit.cloud/envs/cloud-react@0.1.12", "^20.12.10"), u("env teambit.cloud/envs/cloud-react@0.1.14", "^22.13.14"), u("env teambit.cloud/envs/cloud-react@0.1.15", "^22.13.14"), u("env teambit.node/node@1.0.1", "^20.12.10")];
+        assert_eq!(wanted_by(&rows, false), "teambit.cloud/envs/cloud-react wants ^20.12.10, ^22.13.14 · teambit.node/node wants ^20.12.10");
+        let rows = [u("env teambit.design/ui/icon-button@1.1.30", "^6.0.0"), u("@testing-library/jest-dom@6.5.0", "^6.0.0")];
+        assert_eq!(wanted_by(&rows, false), "teambit.design/ui/icon-button wants ^6.0.0 · @testing-library/jest-dom wants ^6.0.0");
+        assert_eq!(wanted_by(&[u("workspace.jsonc", "^18.0.0")], false), "workspace.jsonc wants ^18.0.0");
+        // (verbose: each env version on its own)
+        assert_eq!(wanted_by(&rows[1..], true), "@testing-library/jest-dom@6.5.0 wants ^6.0.0");
+        let rows = [u("env a/x@1", "^1"), u("env b/y@1", "^1"), u("env c/z@1", "^1")];
+        assert_eq!(wanted_by(&rows, false), "a/x wants ^1 · b/y wants ^1 · +1");
+    }
+
+    fn conflict(name: &str, chosen: &str, wanted: &[(&str, &str)]) -> Conflict {
+        Conflict { name: name.into(), chosen: chosen.into(), unsatisfied: wanted.iter().map(|(w, r)| (w.to_string(), r.to_string())).collect() }
+    }
+
+    fn heads(lines: &[PeerLine]) -> Vec<String> {
+        lines.iter().filter_map(|l| match l { PeerLine::Warn(h, _) => Some(format!("⚠ {h}")), PeerLine::Quiet(h, _) => Some(format!("◌ {h}")), _ => None }).collect()
+    }
+
+    fn rows(lines: &[PeerLine]) -> usize {
+        lines.iter().filter(|l| matches!(l, PeerLine::Row(..))).count()
+    }
+
+    /// The ⚠ counts the runtime conflicts - every mode the same number, and the list under it (--verbose, or 6 or
+    /// fewer) that many rows; the `@types/*` ones are counted apart, never in it (and shown with --verbose only).
+    #[test]
+    fn the_peer_conflict_count_is_the_list_it_heads() {
+        let mut cs: Vec<Conflict> = (0..8).map(|i| conflict(&format!("pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])).collect();
+        cs.extend((0..11).map(|i| conflict(&format!("@types/pkg-{i}"), "2.0.0", &[("env acme.envs/react@1.0.0", "^1.0.0")])));
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci] {
+            let h = heads(&peer_conflict_lines(&cs, &pins, mode));
+            assert_eq!(h.len(), 1, "{mode:?}: {h:?}");
+            assert!(h[0].ends_with("8 peer conflicts"), "{mode:?}: {h:?}");
+        }
+        let h = heads(&peer_conflict_lines(&cs, &pins, PeerMode::Verbose));
+        assert!(h.len() == 2 && h[0].ends_with("8 peer conflicts") && h[1] == "◌ 11 type-only peer mismatches", "{h:?}");
+        let verbose = peer_conflict_lines(&cs, &pins, PeerMode::Verbose);
+        assert_eq!(rows(&verbose), 8 + 11);
+        let new = peer_conflict_lines(&cs, &pins, PeerMode::New);
+        assert_eq!(rows(&new), 5);
+        assert!(new.contains(&PeerLine::More(format!("+ 3 more  ({BIT} install --verbose)"))), "{new:?}");
+        // (6 or fewer: all of them, the count and the rows the same)
+        assert_eq!(rows(&peer_conflict_lines(&cs[..6], &pins, PeerMode::New)), 6);
+        assert_eq!(rows(&peer_conflict_lines(&cs, &pins, PeerMode::Unchanged)), 0);
+    }
+
+    /// Conflicts only over `@types/*` packages: nothing to act on - no ⚠ at all, and nothing printed but with
+    /// --verbose, where a quiet note lists them.
+    #[test]
+    fn type_only_peer_conflicts_are_a_quiet_note() {
+        assert!(type_only(&conflict("@types/react", "19.0.0", &[])) && !type_only(&conflict("react", "19.0.0", &[])) && !type_only(&conflict("@testing-library/react", "16.0.0", &[])));
+        let cs = [conflict("@types/node", "12.20.4", &[("env acme.envs/react@1.0.0", "^20.12.10")]), conflict("@types/react", "19.0.0", &[("@testing-library/react@16.0.0", "^18.0.0")])];
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged, PeerMode::Ci] {
+            let lines = peer_conflict_lines(&cs, &pins, mode);
+            assert!(lines.is_empty(), "{mode:?}: {lines:?}");
+        }
+        let lines = peer_conflict_lines(&cs, &pins, PeerMode::Verbose);
+        assert!(!lines.iter().any(|l| matches!(l, PeerLine::Warn(..))), "{lines:?}");
+        assert_eq!(heads(&lines), vec!["◌ 2 type-only peer mismatches".to_string()]);
+        assert_eq!(rows(&lines), 2);
+        assert!(peer_conflict_lines(&[], &pins, PeerMode::Verbose).is_empty());
+    }
+
+    /// Each runtime conflict's fix: workspace.jsonc's policy line, or the component whose published range is the outlier.
+    #[test]
+    fn runtime_peer_conflicts_name_their_fix() {
+        let env = |r: &str| conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", r), ("env acme.envs/react@1.1.0", r)]);
+        assert_eq!(peer_conflict_fix(&env("^18.0.0"), Some("^19.0.0")), "workspace.jsonc: \"react\": \"^19.0.0\" → \"^18.0.0\"");
+        assert_eq!(peer_conflict_fix(&env("^18.0.0"), None), "workspace.jsonc policy: add \"react\": \"^18.0.0\"");
+        let two = conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", "^17.0.0"), ("env acme.envs/node@1.0.0", "^18.0.0")]);
+        assert_eq!(peer_conflict_fix(&two, Some("^19.0.0")), "workspace.jsonc: \"react\": \"^19.0.0\" → a range that fits ^17.0.0, ^18.0.0");
+        let comp = conflict("@testing-library/jest-dom", "6.5.0", &[("acme.design/navigation/navbar", "5.16.2")]);
+        assert_eq!(peer_conflict_fix(&comp, None), "the outlier is acme.design/navigation/navbar's published range 5.16.2 - update that component's dependency");
+        let pinned = conflict("react", "18.2.0", &[("workspace.jsonc", "^19.0.0")]);
+        assert_eq!(peer_conflict_fix(&pinned, Some("^19.0.0")), "workspace.jsonc's \"react\": \"^19.0.0\" isn't met by 18.2.0 - change the pin to a range 18.2.0 satisfies, or drop it");
+        // (in the section: under its row)
+        let lines = peer_conflict_lines(&[env("^18.0.0")], &std::collections::HashMap::from([("react".to_string(), "^19.0.0".to_string())]), PeerMode::New);
+        assert_eq!(lines[1], PeerLine::Row("react 19.0.0".into(), "acme.envs/react wants ^18.0.0".into()));
+        assert_eq!(lines[2], PeerLine::Fix("workspace.jsonc: \"react\": \"^19.0.0\" → \"^18.0.0\"".into()));
+    }
+
+    /// The install notes keep each conflict in full: `install --verbose` on an up-to-date workspace (the fast path,
+    /// which plans nothing) lists what the last install found, as that install's --verbose would have. An older
+    /// bitx's notes (the key only) still match, with nothing to list.
+    #[test]
+    fn up_to_date_verbose_lists_the_recorded_peer_conflicts() {
+        let cs = vec![conflict("react", "19.0.0", &[("env acme.envs/react@1.0.0", "^18.0.0")]), conflict("@types/react", "19.0.0", &[("env acme.envs/react@1.0.0", "^18.0.0")])];
+        let notes = PeerNotes::from_json(&serde_json::from_slice(&serde_json::to_vec(&PeerNotes::to_json(&cs)).unwrap()).unwrap());
+        assert_eq!(notes.conflicts, cs);
+        assert_eq!(notes.key, peer_conflicts_key(&cs));
+        let pins = std::collections::HashMap::new();
+        assert_eq!(peer_conflict_lines(&notes.conflicts, &pins, PeerMode::Verbose), peer_conflict_lines(&cs, &pins, PeerMode::Verbose));
+        assert_eq!(rows(&peer_conflict_lines(&notes.conflicts, &pins, PeerMode::Verbose)), 2);
+        let old = PeerNotes::from_json(&serde_json::json!({ "peerConflicts": peer_conflicts_key(&cs) }));
+        assert_eq!(old.key, peer_conflicts_key(&cs));
+        assert!(old.conflicts.is_empty());
+    }
+
+    /// The compile row for components on envs with no env file: the envs each once, no command (none fixes it).
+    #[test]
+    fn the_no_env_file_row_names_the_envs_without_a_command() {
+        let c = |n: &str, env: &str| (bit_core::models::ComponentId::new("acme.design", n), env.to_string());
+        let (line, envs) = no_env_file_line(&[c("a", "acme.envs/react"), c("b", "acme.envs/mdx"), c("c", "acme.envs/react")]);
+        assert_eq!(line, "3 not compiled: their envs (acme.envs/mdx, acme.envs/react) are aspect-based envs with no env file, which bitx can't load natively yet");
+        assert_eq!(envs, vec!["acme.envs/mdx".to_string(), "acme.envs/react".to_string()]);
+        let (line, _) = no_env_file_line(&[c("a", "acme.envs/react")]);
+        assert_eq!(line, "1 not compiled: its env acme.envs/react is an aspect-based env with no env file, which bitx can't load natively yet");
+    }
+
     /// The closing line of a build with core env or package-script components counts them, never only the time.
     #[test]
     fn a_mixed_build_closes_with_its_counts() {
@@ -4016,5 +4495,64 @@ mod test_failure_tests {
         assert_eq!(failure_detail(&[file(Some("Cannot find module"), vec![])]), "1 spec file couldn't run: no tests ran");
         assert_eq!(failure_detail(&[file(None, vec![case("failed")]), file(Some("x"), vec![])]), "1 failed test, 1 spec file couldn't run");
         assert_eq!(failure_detail(&[]), "");
+    }
+}
+
+#[cfg(test)]
+mod install_summary_tests {
+    use super::*;
+
+    fn specs(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Peer conflicts in a normal install (new or unchanged, not --verbose, not CI): exactly one ⚠ line, the runtime
+    /// conflicts' count; the `@types/*` ones a quiet note.
+    #[test]
+    fn peer_conflicts_are_one_warning_line() {
+        let c = |name: &str| Conflict { name: name.into(), chosen: "2.0.0".into(), unsatisfied: vec![("env acme.envs/react@1.0.0".into(), "^1.0.0".into())] };
+        let cs = vec![c("react"), c("react-dom"), c("@types/react"), c("@types/node")];
+        let pins = std::collections::HashMap::new();
+        for mode in [PeerMode::New, PeerMode::Unchanged] {
+            let lines = peer_conflict_lines(&cs, &pins, mode);
+            let warns: Vec<&String> = lines.iter().filter_map(|l| if let PeerLine::Warn(h, _) = l { Some(h) } else { None }).collect();
+            assert_eq!(warns, vec!["2 peer conflicts"], "{mode:?}: {lines:?}");
+        }
+    }
+
+    /// The install notes an earlier bitx wrote with a key per conflict (`peerConflictKeys`) read without an error: no
+    /// key that matches, nothing to list.
+    #[test]
+    fn older_per_conflict_install_notes_are_read() {
+        let old = PeerNotes::from_json(&serde_json::json!({ "peerConflictKeys": ["0123abcd", "4567ef01"] }));
+        assert!(old.key.is_empty());
+        assert!(old.conflicts.is_empty());
+        assert_ne!(old.key, peer_conflicts_key(&[Conflict { name: "react".into(), chosen: "19.0.0".into(), unsatisfied: Vec::new() }]));
+    }
+
+    /// Vulnerabilities: an advisory count per package (never the ids) up to 3 packages; more, one line.
+    #[test]
+    fn vulnerabilities_are_counted_never_listed() {
+        let pkg = |n: &str, v: &str, ids: usize| (n.to_string(), vec![v.to_string()], (0..ids).map(|i| format!("GHSA-{i}")).collect::<Vec<_>>());
+        let (head, tail, rows) = vulnerable_lines(&[pkg("axios", "1.7.2", 31), pkg("eventsource", "1.0.7", 1)]);
+        assert_eq!(head, "2 new package versions with known vulnerabilities");
+        assert_eq!(tail, format!("{BIT} audit for details"));
+        assert_eq!(rows, vec![("axios 1.7.2".to_string(), "31 advisories".to_string()), ("eventsource 1.0.7".to_string(), "1 advisory".to_string())]);
+        let (head, tail, rows) = vulnerable_lines(&[pkg("a", "1", 1), pkg("b", "1", 2), pkg("c", "1", 3), pkg("d", "1", 4), pkg("e", "1", 5)]);
+        assert_eq!(head, "5 packages with known vulnerabilities (a, b, c, +2)");
+        assert_eq!(tail, format!("{BIT} audit"));
+        assert!(rows.is_empty());
+    }
+
+    /// Accepted integrity and install scripts not run: one line each, naming up to 3.
+    #[test]
+    fn integrity_and_scripts_are_one_line() {
+        assert_eq!(
+            integrity_replaced_line(&specs(&["es5-ext@0.10.64", "es6-symbol@3.1.4"])).0,
+            "2 packages' locked integrity replaced by the registry's (es5-ext@0.10.64, es6-symbol@3.1.4)"
+        );
+        assert_eq!(integrity_replaced_line(&specs(&["x@1.0.0"])).0, "1 package's locked integrity replaced by the registry's (x@1.0.0)");
+        let ignored = specs(&["@parcel/watcher@2.6.0", "core-js-pure@3.49.0", "core-js-pure@3.51.0", "core-js@2.6.12", "core-js@3.51.0", "es5-ext@0.10.64", "esbuild@0.14.29"]);
+        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, +2)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
     }
 }

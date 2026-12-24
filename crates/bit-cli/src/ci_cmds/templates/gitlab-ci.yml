@@ -30,7 +30,8 @@ bit:
     WORKSPACE_DIR: {{working-directory}}
   # one run per branch at a time, never cancelled mid-export
   resource_group: bit-$CI_COMMIT_REF_SLUG
-  # GitLab caches paths inside the project only: ~/.bitx/store and ~/.bitx/runtime are linked to these directories
+  # GitLab caches paths inside the project only: ~/.bitx/store, ~/.bitx/runtime and ~/.bitx/env-data are linked to
+  # these directories
   cache:
     - key:
         files: ['{{workspace-prefix}}bit.lock']
@@ -38,8 +39,12 @@ bit:
     # Bit's runtime (~1 GB, the envs' build tools' host): fetched once, then updated in place by a newer bitx
     - key: bitx-runtime
       paths: [.bitx-runtime/]
+    # what each env version records on a snap (its build tasks): a few KB, asked through Bit's runtime once (~30s
+    # and more), kept up to date by every job
+    - key: bitx-env-data
+      paths: [.bitx-env-data/]
   before_script:
-    - mkdir -p .bitx-store .bitx-runtime ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime
+    - mkdir -p .bitx-store .bitx-runtime .bitx-env-data ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime && ln -sfn "$CI_PROJECT_DIR/.bitx-env-data" ~/.bitx/env-data
     - npm i -g @cocycles/bitx
   script:
     # GitLab checks out a detached commit: the branch by name, for the lane and the merge's .bitmap commit

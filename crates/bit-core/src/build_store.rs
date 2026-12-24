@@ -8,7 +8,9 @@
 //! resort. pnpm's links inside the store are relative and stay inside the clone; a link that leaves the workspace's
 //! store (an absolute one, or a global virtual store's node) is pointed at the clone's copy, else at its target.
 //! The store is keyed on the workspace's install (its plan and the store's state) and reused while that stays the
-//! same; a new one is built beside it and swapped in, so a store that's there is always complete.
+//! same; a new one is built beside it and swapped in, so a store that's there is always complete. The build adds nodes
+//! of its own to it (build_pipeline's `place_node`: a package fetched for the build, a peer variant bound to the
+//! build's type libraries), named as pnpm names nodes; a new clone leaves them behind.
 
 use std::collections::HashMap;
 use crate::platform::Canonical;
@@ -39,15 +41,49 @@ pub struct StoreMap {
     root_nm: PathBuf,
     /// the workspace's top-level packages: name → real path
     top: HashMap<String, PathBuf>,
+    /// `dir`'s real path ([`ensure`] sets it once the store is there)
+    dir_real: PathBuf,
 }
 
 impl StoreMap {
-    /// The build root's copy of a path of the workspace's install (given by its real path), if it has one.
+    /// The build root's store (`<root>/node_modules/.pnpm`).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The build root's store's real path.
+    fn dir_real(&self) -> &Path {
+        &self.dir_real
+    }
+
+    /// The build root's copy of a path of the workspace's install (given by its real path), if it has one. A path in
+    /// the build root's store already (a node the build made there: a package bound to the build's type libraries,
+    /// one fetched for it) is its own.
     pub fn locate(&self, real: &Path) -> Option<PathBuf> {
         if let Ok(rest) = real.strip_prefix(&self.ws_store) {
             return Some(self.dir.join(rest));
         }
+        if real.starts_with(&self.dir) || real.starts_with(self.dir_real()) {
+            return Some(real.to_path_buf());
+        }
         real.ancestors().find_map(|a| Some(self.dir.join(self.linked.get(a)?).join(real.strip_prefix(a).ok()?)))
+    }
+
+    /// The workspace install's path of a build root's copy ([`StoreMap::locate`]'s inverse; given by its real path),
+    /// if it's one: the same package, as the workspace's packages are bound to it. Not a node the build made in its
+    /// store (the workspace's store has no such node).
+    pub fn unlocate(&self, copy: &Path) -> Option<PathBuf> {
+        let rest = match copy.strip_prefix(&self.dir) {
+            Ok(rest) => rest.to_path_buf(),
+            Err(_) => copy.strip_prefix(self.dir_real()).ok()?.to_path_buf(),
+        };
+        let mut parts = rest.components();
+        let first = parts.next()?;
+        if let Some((real, _)) = self.linked.iter().find(|(_, name)| std::ffi::OsStr::new(name.as_str()) == first.as_os_str()) {
+            return Some(real.join(parts.as_path()));
+        }
+        fs::symlink_metadata(self.ws_store.join(first.as_os_str())).ok()?;
+        Some(self.ws_store.join(rest))
     }
 
     /// A workspace component's package dir (`<ws>/node_modules/<package>`, real: bitx's link of the component, its
@@ -146,9 +182,11 @@ pub fn ensure(ws_nm: &Path, root_nm: &Path) -> Result<Option<StoreMap>> {
     }
     let linked = linked_entries(&ws_store);
     let top = top_level_packages(ws_nm).into_iter().collect();
-    let map = StoreMap { dir: root_nm.join(STORE_DIR), ws_store, linked, root_nm: root_nm.to_path_buf(), top };
+    let dir = root_nm.join(STORE_DIR);
+    let mut map = StoreMap { dir_real: dir.clone(), dir, ws_store, linked, root_nm: root_nm.to_path_buf(), top };
     let key = store_key(ws_nm, &map.ws_store);
     if fs::read_to_string(map.dir.join(KEY_FILE)).is_ok_and(|k| k == key) {
+        map.dir_real = map.dir.canonical().unwrap_or_else(|_| map.dir.clone());
         return Ok(Some(map));
     }
     crate::progress::phase("setting up the build's package store", 0);
@@ -170,6 +208,7 @@ pub fn ensure(ws_nm: &Path, root_nm: &Path) -> Result<Option<StoreMap>> {
         discard(&map.dir, root_nm)?;
     }
     fs::rename(&tmp, &map.dir)?;
+    map.dir_real = map.dir.canonical().unwrap_or_else(|_| map.dir.clone());
     crate::progress::log(&format!("build package store {how} from {} in {} ms", map.ws_store.display(), started.elapsed().as_millis()));
     Ok(Some(map))
 }

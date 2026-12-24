@@ -1,5 +1,7 @@
 // bitx's guard on Bit's dependencies cache, appended to every script that loads Bit's runtime on a workspace (bitx run,
 // env get, the build pipeline host, the env data probes): guardDependenciesCache(<bit package dir>) before loadBit.
+// Also what those scripts and the env host share for old aspect envs: shimBabelCreateTask() before loadBit, and the
+// Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`).
 /**
  * Bit's dependencies cache (`.bit/cache/components/deps`) is kept per workspace, not per Bit version: any Bit that
  * loads the workspace writes it, splitting each component's imports between its own core aspects and component
@@ -103,4 +105,144 @@ function refuseScopeCapsulesOffline(bitDir) {
       return original.call(this, capsulesDir, capsuleList, ...rest);
     };
   } catch {}
+}
+
+/**
+ * Old aspect envs (a `*.main.runtime.js` provider, from before env classes) ask the compiler BabelMain creates for its
+ * build task: `react.overrideCompilerTasks([babelCompiler.createTask()])`. Bit's compilers no longer have createTask
+ * (Bit 2.2.164's BabelCompiler doesn't), so the provider threw and the env never loaded: its components fell back to
+ * teambit.harmony/node (legacy's NonLoadedEnv), compiled and tested as Node TypeScript. The compiler gets the method
+ * back as what it did: CompilerMain's createTask(name, compiler), which Bit still has. Every BabelMain this process
+ * loads is patched, before loadBit creates any.
+ */
+function shimBabelCreateTask() {
+  const Module = require('module');
+  const patched = new WeakSet();
+  const patch = (BabelMain) => {
+    const proto = BabelMain && BabelMain.prototype;
+    if (!proto || patched.has(proto) || typeof proto.createCompiler !== 'function') return;
+    patched.add(proto);
+    const createCompiler = proto.createCompiler;
+    proto.createCompiler = function (...args) {
+      const compiler = createCompiler.apply(this, args);
+      const compilerMain = this.compiler;
+      if (compiler && typeof compiler === 'object' && typeof compiler.createTask !== 'function' && compilerMain && typeof compilerMain.createTask === 'function') {
+        // (not enumerable: nothing that lists the compiler's own fields sees it)
+        Object.defineProperty(compiler, 'createTask', { value: (name = 'BabelCompiler') => compilerMain.createTask(name, compiler), configurable: true, writable: true });
+      }
+      return compiler;
+    };
+  };
+  const load = Module._load;
+  Module._load = function (request) {
+    const exported = load.apply(this, arguments);
+    // (`@teambit/babel`'s babel.main.runtime.js, which the aspect loader requires by its path)
+    if (typeof request === 'string' && request.includes('babel')) {
+      let BabelMain;
+      try {
+        BabelMain = exported && exported.BabelMain;
+      } catch {}
+      if (typeof BabelMain === 'function') patch(BabelMain);
+    }
+    return exported;
+  };
+}
+
+/**
+ * The file Babel loads for a plugin or preset named `name` (`type`: `plugin` or `preset`) in options whose dirname
+ * is `from` (the dir Bit runs in, for the options a compiler passes it), resolved as Babel does: a path as it is,
+ * else its standardized name only (Babel's standardizeName: `x` → `babel-plugin-x`, `@babel/x` → `@babel/plugin-x`,
+ * `@scope/x` → `@scope/babel-plugin-x`, `@scope` → `@scope/babel-plugin`, `module:x` → `x`; a name with a path in it,
+ * `styled-jsx/babel`, as it is). Undefined when it doesn't resolve.
+ */
+function resolveBabelName(name, type, from) {
+  const fs = require('fs');
+  const path = require('path');
+  let id;
+  if (path.isAbsolute(name) || /^\.\.?([\\/]|$)/.test(name)) id = path.resolve(from, name);
+  else {
+    const preset = type === 'preset';
+    id = name
+      .replace(preset ? /^(?!@|module:|[^/]+\/|babel-preset-)/ : /^(?!@|module:|[^/]+\/|babel-plugin-)/, `babel-${type}-`)
+      .replace(preset ? /^(@babel\/)(?!preset-|[^/]+\/)/ : /^(@babel\/)(?!plugin-|[^/]+\/)/, `$1${type}-`)
+      .replace(preset ? /^(@(?!babel\/)[^/]+\/)(?![^/]*babel-preset(?:-|\/|$)|[^/]+\/)/ : /^(@(?!babel\/)[^/]+\/)(?![^/]*babel-plugin(?:-|\/|$)|[^/]+\/)/, `$1babel-${type}-`)
+      .replace(/^(@(?!babel$)[^/]+)$/, `$1/babel-${type}`)
+      .replace(/^module:/, '');
+  }
+  try {
+    return fs.realpathSync(require.resolve(id, { paths: [from] }));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where an env's Babel names resolve when Babel can't find them from the dir it runs in: the env package's own dir
+ * (`envDir`, its real one: in a pnpm install, the virtual store's copy, beside its dependencies), then pnpm's hidden
+ * hoist (the `.pnpm/node_modules` of the store the env is in, and the workspace's).
+ */
+function envBabelNameDirs(envDir) {
+  const fs = require('fs');
+  const path = require('path');
+  const dirs = [];
+  if (envDir) {
+    let real = envDir;
+    try {
+      real = fs.realpathSync(envDir);
+    } catch {}
+    dirs.push(real);
+    const parts = real.split(path.sep);
+    const store = parts.lastIndexOf('.pnpm');
+    if (store > 0) dirs.push(path.join(parts.slice(0, store + 1).join(path.sep), 'node_modules'));
+  }
+  dirs.push(path.join(process.cwd(), 'node_modules', '.pnpm', 'node_modules'));
+  return [...new Set(dirs)].filter((d) => fs.existsSync(d));
+}
+
+/**
+ * An old env's Babel options (`options`, an object it passes `babel.createCompiler({ babelTransformOptions })`, or its
+ * config file's) with each plugin and preset name that doesn't resolve from the dir Babel runs in (`from`) replaced by
+ * the file it resolves to from the env's package (`envBabelNameDirs`): Babel resolves an options object's names from
+ * its cwd, the workspace root, where an env's own dependencies (its presets, `styled-jsx/babel`) aren't - Bit used to
+ * hoist them there. Names that resolve today stay as they are (their output and the task cache's key don't change);
+ * one that doesn't resolve anywhere too, for Babel to report. The same object when nothing changes; else a copy (the
+ * env's object, a config file `require` caches, isn't changed). Its `env` sections and `overrides` too.
+ */
+function withEnvBabelNames(options, envDir, from = process.cwd()) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return options;
+  let dirs;
+  let changed = false;
+  const fix = (list, type) => {
+    if (!Array.isArray(list)) return list;
+    return list.map((p) => {
+      const name = Array.isArray(p) ? p[0] : p;
+      if (typeof name !== 'string' || resolveBabelName(name, type, from)) return p;
+      if (dirs === undefined) dirs = envBabelNameDirs(envDir);
+      for (const d of dirs) {
+        const file = resolveBabelName(name, type, d);
+        if (!file) continue;
+        changed = true;
+        return Array.isArray(p) ? [file, ...p.slice(1)] : file;
+      }
+      return p;
+    });
+  };
+  const out = { ...options };
+  if (options.presets !== undefined) out.presets = fix(options.presets, 'preset');
+  if (options.plugins !== undefined) out.plugins = fix(options.plugins, 'plugin');
+  if (options.env && typeof options.env === 'object') {
+    out.env = {};
+    for (const [k, v] of Object.entries(options.env)) {
+      out.env[k] = withEnvBabelNames(v, envDir, from);
+      if (out.env[k] !== v) changed = true;
+    }
+  }
+  if (Array.isArray(options.overrides)) {
+    out.overrides = options.overrides.map((o) => {
+      const fixed = withEnvBabelNames(o, envDir, from);
+      if (fixed !== o) changed = true;
+      return fixed;
+    });
+  }
+  return changed ? out : options;
 }

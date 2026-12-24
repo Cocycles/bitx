@@ -83,9 +83,13 @@ descriptor and don't care where it came from:
 | **WebAssembly** | new envs, written in any language | bitx's embedded Wasm runtime |
 | **JVM program** | new envs written in Java, until JVM languages compile to Wasm | the team's JDK, process protocol |
 
-JavaScript envs aren't ported: their tools (Jest, TypeScript, webpack) run on Node anyway. Later, their descriptor can
-be stored on the env's version at tag time, so commands that only need it (status, impact, tag verdicts) don't start
-Node.
+JavaScript envs aren't ported: their tools (Jest, TypeScript, webpack) run on Node anyway. What a snap needs from one
+is already stored on the env's version: snapping or tagging an env component records, in its envs data
+(`teambit.envs/envs` → `bitxEnvData`), its answer for the components on it - their build tasks, dev patterns,
+package.json props, preview settings - with the env build it was asked at. A snap of a component on that env version
+reads it instead of starting Node (for a workspace env, only while its build is that one); an env version without it,
+such as a legacy-tagged env, is asked through Bit's runtime as before. Later, the rest of the descriptor can be stored
+the same way, so commands that only need it (status, impact, tag verdicts) don't start Node either.
 
 ## Envs as code: WebAssembly components
 

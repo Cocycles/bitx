@@ -1217,10 +1217,15 @@ fn branch_name() -> Result<String> {
     Ok(current)
 }
 
-/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case.
+/// legacy's lane id for a branch: `<defaultScope>/<branch>`, `/` and `.` as `-`, lower case. A defaultScope that's
+/// missing or bitx init's placeholder gives way to the one scope of the components in .bitmap (said once).
 fn lane_for_branch(ws: &Workspace, branch: &str) -> Result<String> {
-    let scope = ws.default_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
-    Ok(format!("{scope}/{}", branch.replace(['/', '.'], "-").to_lowercase()))
+    let found = ws.work_scope()?.ok_or_else(|| anyhow!("the workspace has no defaultScope (workspace.jsonc) to name the lane in"))?;
+    if let Some(note) = found.note() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!(" ⚠ {note}"));
+    }
+    Ok(format!("{}/{}", found.scope(), branch.replace(['/', '.'], "-").to_lowercase()))
 }
 
 /// The last commit's message: subject, and the body after a blank line.
@@ -3094,7 +3099,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
         let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
         if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
-            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed));
+            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed), None);
             for (id, c) in &dependents {
                 let bump = bit_core::api::bump(c);
                 // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)
@@ -3581,7 +3586,10 @@ fn lane_releasable(lane: &LaneId, released: &std::collections::HashMap<String, S
     };
     let Some((_, comps)) = lanes.into_iter().find(|(id, _)| id.name == lane.name) else { return Ok(None) };
     let w = ws()?;
-    let own = w.default_scope()?.unwrap_or_default();
+    let own = match w.work_scope() {
+        Ok(Some(s)) => s.scope().to_string(),
+        _ => w.default_scope()?.unwrap_or_default(),
+    };
     let foreign: Vec<_> = comps.into_iter().filter(|(id, _)| id.scope != own && !released.contains_key(&id.to_string())).collect();
     if foreign.is_empty() {
         return Ok(None);

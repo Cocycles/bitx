@@ -166,15 +166,11 @@ fn pre_job(main: &str, dir: &Path, default: bool) -> Value {
 /// A dev server's Node process for `pre` (`pre_job`): it loads the env, then waits for its job on stdin. Its output
 /// goes to start's log.
 fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<Child> {
-    let log = root.join("node_modules/.cache/bitx/start.log");
-    let stderr = match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        Ok(f) => Stdio::from(f),
-        Err(_) => Stdio::null(),
-    };
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(root.join("node_modules/.cache/bitx/start.log")).ok();
     let mut cmd = crate::env_host::node_command(node);
     // (its own group: its workers go with it, see `children`)
     crate::children::own_tree(&mut cmd);
-    let child = cmd
+    let mut child = cmd
         .arg("--max-old-space-size=4096")
         .arg(script)
         .arg("serve")
@@ -184,11 +180,23 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
         // its job, then bitx's word that files changed (see `compiled`)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(stderr)
+        .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {}", node.display()))?;
     // stopped with bitx, however bitx ends (a closed terminal, a kill): see `children`
     crate::children::register_tree(&child);
+    if let Some(err) = child.stderr.take() {
+        let name = if pre["isDefault"].as_bool() == Some(true) { "default preview".to_string() } else { format!("preview {}", pre["id"].as_str().unwrap_or("?")) };
+        std::thread::spawn(move || {
+            let mut log = log;
+            crate::diag::host::HostLog::tee(name, err, |bytes| {
+                if let Some(f) = log.as_mut() {
+                    use std::io::Write;
+                    let _ = f.write_all(bytes);
+                }
+            })
+        });
+    }
     Ok(child)
 }
 
@@ -243,6 +251,16 @@ pub fn prewarm(root: &Path) {
         }
     }
     *PREWARMED.lock().unwrap() = Some(Prewarm { procs, compiled });
+}
+
+/// The install's background step (`__warm-env-data`) for `bitx start`: the workspace's envs asked how they preview,
+/// as start asks them (`Previews::plan`), their answers cached - an install that resolved other packages leaves
+/// none, and asking them is most of the next start's wait (seconds per env). A start meanwhile waits for these
+/// answers (`probe_lock`). Returns the preview servers planned.
+pub fn warm_probes(ws: crate::workspace::Workspace) -> Result<usize> {
+    let model = super::model::Model::load(ws)?;
+    let snap = model.snapshot();
+    Ok(Previews::plan(&model.ws.root, &snap).server_count())
 }
 
 /// An installed env's package: the workspace's link for a workspace env, else its version in node_modules/.pnpm.
@@ -329,6 +347,8 @@ impl Previews {
         let jobs: Vec<(String, PathBuf)> = order.iter().filter_map(|e| env_dir(root, snap, e).map(|d| (e.clone(), d))).collect();
         // what an env answered last time, while nothing it answers from changed: Node loading each env's code
         // (its bundler, its plugins) is most of start's wait before the URL - seconds warm, tens of them cold
+        // (read under the lock: answers another bitx is asking now are waited for, then read)
+        let lock = probe_lock(root);
         let mut cache = ProbeCache::load(root);
         let (mut answers, mut ask): (Vec<Value>, Vec<(String, PathBuf)>) = (Vec::new(), Vec::new());
         for (e, d) in &jobs {
@@ -338,7 +358,8 @@ impl Previews {
             }
         }
         let dirs: HashMap<String, PathBuf> = jobs.into_iter().collect();
-        if let Some(node) = &self.node {
+        if let Some(node) = self.node.as_ref().filter(|_| !ask.is_empty()) {
+            let t = std::time::Instant::now();
             let chunks: Vec<Vec<(String, PathBuf)>> = ask.chunks(ask.len().div_ceil(4).max(1)).map(|c| c.to_vec()).collect();
             let fresh: Vec<Value> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunks.into_iter().map(|chunk| s.spawn(|| probe(node, &self.script, root, chunk))).collect();
@@ -349,6 +370,7 @@ impl Previews {
                     cache.put(a, dir);
                 }
             }
+            crate::progress::log_file(&format!("preview: asked {} env(s) how they preview ({} answered from the cache) in {} ms", ask.len(), answers.len(), t.elapsed().as_millis()));
             answers.extend(fresh);
         }
         let mut infos: HashMap<String, (String, EnvInfo)> = HashMap::new();
@@ -358,6 +380,8 @@ impl Previews {
             if let Some(err) = a["error"].as_str() {
                 if !err.starts_with("Error: no *.bit-env.js") && err != "no preview" {
                     super::console::get().detail(&format!("{id} has no preview server: {err}"));
+                    // (its components go to the default preview, or have none: why, in bitx.log)
+                    crate::progress::log_file(&format!("preview: {id} has no preview server of its own: {}", crate::progress::clip(&err, crate::diag::host::MAX_MESSAGE)));
                 }
                 why.insert(id.to_string(), err.lines().next().unwrap_or(err).to_string());
                 continue;
@@ -383,6 +407,7 @@ impl Previews {
             _ => None,
         };
         cache.save();
+        drop(lock);
         let mut plan = self.plan.write().unwrap();
         // groups by dev env id, in the order their envs first appear
         for e in order {
@@ -743,6 +768,7 @@ impl Previews {
                             let err = ev["error"].as_str().unwrap_or("failed").to_string();
                             super::console::get().server(&name, super::console::State::Failed(err.lines().next().unwrap_or("failed").to_string()));
                             super::console::get().detail(&err);
+                            crate::progress::log_file(&format!("preview {name}: failed: {}", crate::progress::clip(&err, crate::diag::host::MAX_MESSAGE)));
                             let mut st = server.state.lock().unwrap();
                             st.failed = Some(err);
                             server.changed.notify_all();
@@ -951,8 +977,9 @@ fn probe(node: &Path, script: &Path, root: &Path, jobs: Vec<(String, PathBuf)>) 
 }
 
 /// Probe answers kept across starts (node_modules/.cache/bitx/preview-probes.json), each under what it was
-/// answered from: this bitx's preview host, the install (its graph file), the env and its built env file (the
-/// default preview: its package.json). An install, an env rebuilt or another bitx asks again.
+/// answered from: this bitx's preview host, the install (what its graph file resolved), the env and its built env
+/// file (the default preview: its package.json). An install that resolved other packages, an env rebuilt or another
+/// bitx asks again.
 struct ProbeCache {
     file: PathBuf,
     install: String,
@@ -960,12 +987,64 @@ struct ProbeCache {
     changed: bool,
 }
 
+/// What the install resolved, as a cache key: its graph file's content, whatever order it was written in - an
+/// install that plans again rewrites the file with the same packages, and the envs answer as they did (asking them
+/// all again is most of a start's wait: seconds per env)
+fn install_key(graph: &Path) -> String {
+    fn canonical(v: &Value) -> String {
+        match v {
+            Value::Object(m) => {
+                let mut kv: Vec<(&String, String)> = m.iter().map(|(k, v)| (k, canonical(v))).collect();
+                kv.sort();
+                format!("{{{}}}", kv.into_iter().map(|(k, v)| format!("{}:{v}", Value::String(k.clone()))).collect::<Vec<_>>().join(","))
+            }
+            Value::Array(a) => {
+                let mut items: Vec<String> = a.iter().map(canonical).collect();
+                items.sort();
+                format!("[{}]", items.join(","))
+            }
+            v => v.to_string(),
+        }
+    }
+    let Ok(bytes) = std::fs::read(graph) else { return String::new() };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) => crate::hash::sha1_hex(canonical(&v).as_bytes()),
+        Err(_) => crate::hash::sha1_hex(&bytes),
+    }
+}
+
+/// The workspace's probe lock (node_modules/.cache/bitx/preview-probes.lock), held while envs are asked and their
+/// answers saved: a start waits for the install's background warm-up (`warm_probes`) asking the same envs - then
+/// finds its answers - rather than asking them all again beside it. Waits up to `PROBE_LOCK_WAIT`, then goes on
+/// without it (a lock that can't be taken never stops a start); a process that dies lets it go.
+fn probe_lock(root: &Path) -> Option<std::fs::File> {
+    const PROBE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+    let path = root.join("node_modules/.cache/bitx/preview-probes.lock");
+    let _ = std::fs::create_dir_all(path.parent()?);
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok()?;
+    let t = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Some(f),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < PROBE_LOCK_WAIT => {
+                if !said {
+                    said = true;
+                    crate::progress::log_file("preview: waiting for the envs' preview answers another bitx is asking");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 impl ProbeCache {
     fn load(root: &Path) -> ProbeCache {
         let nm = root.join("node_modules");
         let script = crate::hash::sha1_hex(format!("{SCRIPT}
 {}", env!("CARGO_PKG_VERSION")).as_bytes());
-        let install = format!("{script}:{}", stamp(&nm.join(crate::install::GRAPH_FILE)).unwrap_or_default());
+        let install = format!("{script}:{}", install_key(&nm.join(crate::install::GRAPH_FILE)));
         let file = nm.join(".cache/bitx/preview-probes.json");
         let entries = std::fs::read(&file)
             .ok()
@@ -1282,6 +1361,51 @@ mod tests {
         react(&entry, "18.3.1");
         assert_eq!(react_major(&env), Some(18));
         assert_eq!(react_major(Path::new("/nonexistent/bitx/env")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An install that plans again rewrites its graph file - a new mtime, its maps and lists maybe in another
+    /// order - with the same packages: the envs' preview answers are kept (asking them again was most of the next
+    /// start's wait). An install that resolved other packages drops them.
+    #[test]
+    fn preview_answers_survive_an_install_that_resolved_the_same_packages() {
+        let root = std::env::temp_dir().join(format!("bitx-probe-cache-{}", uuid::Uuid::new_v4().simple()));
+        let nm = root.join("node_modules");
+        let env = nm.join("@my/env");
+        std::fs::create_dir_all(env.join("dist")).unwrap();
+        std::fs::write(env.join("dist/my-env.bit-env.js"), "module.exports = {};").unwrap();
+        let graph = nm.join(crate::install::GRAPH_FILE);
+        std::fs::write(&graph, r#"{"nodes":{"a@1.0.0":["b@2.0.0","c@3.0.0"],"b@2.0.0":[]},"roots":{"a":"a@1.0.0"}}"#).unwrap();
+        let mut cache = ProbeCache::load(&root);
+        cache.put(&json!({ "id": "my.scope/env@1.0.0", "devEnvId": "my.scope/env" }), &env);
+        cache.save();
+        assert!(ProbeCache::load(&root).get("my.scope/env@1.0.0", &env).is_some());
+        // rewritten: the same packages, in another order
+        std::fs::write(&graph, r#"{"roots":{"a":"a@1.0.0"},"nodes":{"b@2.0.0":[],"a@1.0.0":["c@3.0.0","b@2.0.0"]}}"#).unwrap();
+        assert!(ProbeCache::load(&root).get("my.scope/env@1.0.0", &env).is_some(), "the same resolution keeps the answers");
+        // another package resolved
+        std::fs::write(&graph, r#"{"roots":{"a":"a@1.1.0"},"nodes":{"b@2.0.0":[],"a@1.1.0":["c@3.0.0","b@2.0.0"]}}"#).unwrap();
+        assert!(ProbeCache::load(&root).get("my.scope/env@1.0.0", &env).is_none(), "another resolution asks again");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The probe lock is the workspace's: held by one (the install's background warm-up), taken by the next only
+    /// once it's let go (a start, which then reads the answers the warm-up saved)
+    #[test]
+    fn probe_lock_waits_for_the_one_holding_it() {
+        let root = std::env::temp_dir().join(format!("bitx-probe-lock-{}", uuid::Uuid::new_v4().simple()));
+        let held = probe_lock(&root).expect("the lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = root.clone();
+        let waiter = std::thread::spawn(move || {
+            let lock = probe_lock(&r);
+            tx.send(()).unwrap();
+            lock.is_some()
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "taken while held");
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5)).expect("taken once let go");
+        assert!(waiter.join().unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

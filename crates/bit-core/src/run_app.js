@@ -16,7 +16,9 @@ async function main() {
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  shimBabelCreateTask();
   skipCompileCascade(bitDir);
+  skipStoreInPollingWatch();
   const t0 = Date.now();
   process.stderr.write(`bitx: loading Bit's framework and ${appName}…\n`);
   const took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -51,7 +53,7 @@ async function main() {
   // through its slots, which picks the wrong component when only this app is loaded)
   const app = application.listApps().find((a) => a.name === appName);
   if (!app) throw new Error(await whyNotRegistered(workspace, application, id, appId, appName));
-  await workspace.setComponentPathsRegExps();
+  await setComponentPathsRegExps(workspace, bitDir);
   const component = await workspace.get(id);
   const envs = harmony.get('teambit.envs/envs');
   const env = await envs.createEnvironment([component]);
@@ -91,6 +93,74 @@ async function main() {
       child.unref();
     } catch {}
   }
+}
+
+/**
+ * The workspace components' packages, left out of the dev server's webpack snapshot (managedPaths): their dist
+ * changes while the app runs. Bit's Workspace.setComponentPathsRegExps gets their names by loading every workspace
+ * component - 11s of a 21s start on a workspace of 528 components, the whole of what bitx logged as the env getting
+ * ready. bitx passes the names instead (BITX_RUN_PACKAGES: a JSON file), and the pattern is built the way Bit
+ * builds it. Without the file or Bit's pattern helper, Bit's own method.
+ */
+async function setComponentPathsRegExps(workspace, bitDir) {
+  let packages = null;
+  let excluder = null;
+  try {
+    packages = JSON.parse(require('fs').readFileSync(process.env.BITX_RUN_PACKAGES, 'utf8'));
+    const ws = path.dirname(require.resolve('@teambit/workspace', { paths: [bitDir] }));
+    excluder = require(require.resolve('@teambit/dependencies.modules.packages-excluder', { paths: [ws] }));
+  } catch {}
+  if (!Array.isArray(packages) || !excluder || typeof excluder.generateNodeModulesPattern !== 'function' || !excluder.PatternTarget) {
+    return workspace.setComponentPathsRegExps();
+  }
+  if (!packages.length) {
+    workspace.componentPathsRegExps = [];
+    return;
+  }
+  const pm = workspace.dependencyResolver && workspace.dependencyResolver.packageManagerName;
+  const isPnpmEnabled = typeof pm === 'undefined' || pm.includes('pnpm');
+  const pattern = excluder.generateNodeModulesPattern({ packages, target: excluder.PatternTarget.WEBPACK, isPnpmEnabled });
+  workspace.componentPathsRegExps = [new RegExp(pattern)];
+}
+
+/**
+ * The app's dev server watching by polling (@teambit/webpack.webpack-dev-server's dev config sets
+ * `watchOptions.poll: true`) stats every module it built every few seconds - most of them in the package store
+ * (node_modules/.pnpm, Bit's runtime in ~/.bitx/runtime), which doesn't change while the app runs: ~55% of a core
+ * idle on a 528-component workspace. A polling watch leaves the store out (`watchOptions.ignored`); the workspace's
+ * component packages (node_modules/<package>, the .bit_roots copies) and sources are polled as before. Every
+ * webpack the app loads: its Compiler's watch (webpack-dev-middleware passes the config's watchOptions there).
+ */
+function skipStoreInPollingWatch() {
+  const patched = new WeakSet();
+  const load = Module._load;
+  Module._load = function () {
+    const exported = load.apply(this, arguments);
+    const proto = exported && typeof exported === 'function' && exported.Compiler && exported.Compiler.prototype;
+    if (proto && typeof proto.watch === 'function' && !patched.has(proto)) {
+      patched.add(proto);
+      const watch = proto.watch;
+      proto.watch = function (watchOptions, handler) {
+        return watch.call(this, watchOptionsSkippingStore(watchOptions), handler);
+      };
+    }
+    return exported;
+  };
+}
+
+// (preview_host.js has the same, for bitx start's dev servers)
+const STORE = /[\\/]node_modules[\\/]\.pnpm[\\/]|[\\/]\.bitx[\\/]runtime[\\/]/;
+const STORE_GLOBS = ['**/node_modules/.pnpm/**', '**/.bitx/runtime/**'];
+function watchOptionsSkippingStore(o) {
+  if (!o || !o.poll) return o;
+  const ig = o.ignored;
+  let ignored;
+  if (ig === undefined || ig === null || (Array.isArray(ig) && !ig.length)) ignored = STORE;
+  else if (ig instanceof RegExp) ignored = new RegExp(`(?:${ig.source})|(?:${STORE.source})`, ig.flags.replace(/[gy]/g, ''));
+  else if (typeof ig === 'string' || (Array.isArray(ig) && ig.every((g) => typeof g === 'string'))) ignored = [].concat(ig, STORE_GLOBS);
+  // (a function or a mix: the env's own, left as it is)
+  else return o;
+  return Object.assign({}, o, { ignored });
 }
 
 /**
@@ -180,7 +250,15 @@ process.on('exit', () => {
 for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) process.once(sig, () => process.exit(code));
 
 main().catch((err) => {
-  logLine(`run: failed: ${String((err && err.message) || err).split('\n')[0]}`);
-  process.stderr.write(`${BIT_CMD} run failed: ${(err && err.stack) || err}\n`);
+  const first = String((err && err.message) || err).split('\n')[0];
+  logLine(`run: failed: ${first}`);
+  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD);
+  if (hint) {
+    logLine(`run: ${(err && err.stack) || err}`);
+    process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);
+  } else {
+    process.stderr.write(`${BIT_CMD} run failed: ${(err && err.stack) || err}\n`);
+  }
   process.exit(1);
 });

@@ -545,10 +545,18 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
 /// leaves the tester's and linter's out); a build pipeline that failed stops the snap/tag pipeline, so nothing built.
 fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions) -> Result<BuildReport> {
     let mut report = BuildReport::default();
-    let build_root = crate::build_pipeline::prepare_root(ws)?;
+    // (`--reuse-capsules`: the capsules root as the last build left it, its files as they are now)
+    let (build_root, capsules, compile_only) = if crate::build_pipeline::reusing() {
+        let ids: Vec<ComponentId> = versions.iter().map(|(id, _)| id.clone()).collect();
+        crate::build_pipeline::reuse_root(ws, &ids)?
+    } else {
+        let build_root = crate::build_pipeline::prepare_root(ws)?;
+        let capsules = version_capsules(ws, repo, versions, &build_root.dir)?;
+        let compile_only = crate::build_pipeline::link_root_node_modules(ws, &build_root.dir, &capsules)?;
+        crate::build_pipeline::record_build(&build_root.dir, &capsules, &compile_only)?;
+        (build_root, capsules, compile_only)
+    };
     let root = build_root.dir.clone();
-    let capsules = version_capsules(ws, repo, versions, &root)?;
-    let compile_only = crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
     let run = crate::build_pipeline::run(ws, &capsules, &compile_only, &root, opts)?;
     report.tasks = run.tasks;

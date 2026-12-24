@@ -10,6 +10,30 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// Every compiler package (`@teambit/compilation.babel-compiler`, `@teambit/mdx.compilers.mdx-compiler`,
+// `@teambit/typescript.typescript-compiler`) exports its build task from its index, and the task's base
+// (`@teambit/compilation.compiler-task`) requires Bit's core `@teambit/compiler` when it loads - only for the aspect id
+// it records when a build runs the task. An install on a machine without Bit's runtime leaves the core aspects unlinked
+// (an import's install never gets the runtime), so loading the compiler failed and its components were counted as
+// failed to compile, though transpiling never touches the task. There, the task's base is a stand-in that fails only
+// when a task is made (never in a compile: build tasks run in build_pipeline.js, on Bit's runtime).
+const COMPILER_TASK = '@teambit/compilation.compiler-task';
+const CORE_ASPECT_MISSING = /Cannot find module '@teambit\/[^/.']+'/;
+function compilerTaskStandIn() {
+  const fail = () => {
+    throw new Error(`${COMPILER_TASK} needs Bit's core aspects, which aren't linked (Bit's runtime isn't installed): \`bitx install\` gets them`);
+  };
+  class CompilerTask {
+    constructor() {
+      fail();
+    }
+    static from() {
+      fail();
+    }
+  }
+  return { CompilerTask };
+}
+
 // legacy's hookRequire, for everything this process loads: aspects' UI code requires its styles (Node can't
 // load them, legacy returns {}), and a package whose main isn't index.js is found by its main
 {
@@ -21,6 +45,7 @@ const readline = require('readline');
       return origRequire.call(this, id);
     } catch (firstErr) {
       if (!firstErr || firstErr.code !== 'MODULE_NOT_FOUND' || typeof id !== 'string') throw firstErr;
+      if (id === COMPILER_TASK && CORE_ASPECT_MISSING.test(firstErr.message)) return compilerTaskStandIn();
       try {
         const pkgJson = origRequire.call(this, path.join(id, 'package.json'));
         if (!pkgJson.main || pkgJson.main === 'index.js') throw firstErr;
@@ -106,6 +131,9 @@ function babelCompiler(envDir, babelConfig, babelOptionsFrom, fallbackDir) {
   // an env passing Babel's options object rather than a config file (the aspect env's `babelTransformOptions`)
   const options = babelOptionsFrom ? { babelTransformOptions: require(babelOptionsFrom).babelConfig } : { babelConfig };
   const babel = instantiate(BabelCompiler, { ...options, shouldCopyNonSupportedFiles: false });
+  // (the names its options give that Babel can't find from the dir it runs in: from the env's package, as the build
+  // host resolves them - deps_cache_guard.js, appended)
+  if (babel && babel.transformOptions && typeof babel.transformOptions === 'object') babel.transformOptions = withEnvBabelNames(babel.transformOptions, envDir);
   cache.set(key, babel);
   return babel;
 }

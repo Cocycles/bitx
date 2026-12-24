@@ -37,6 +37,10 @@ pub fn dependents(id: &str, json_out: bool) -> Result<()> {
         return Ok(());
     }
     if r.scope_dependents.is_empty() && r.workspace_dependents.is_empty() {
+        if r.new_component {
+            println!("no dependents found for {}: no workspace component uses it (a new component, never exported: the workspace is all there is to ask)", r.id);
+            return Ok(());
+        }
         let bare = r.id.split('@').next().unwrap_or(&r.id);
         println!("no dependents found for {}.\ntry running \"bit cat-component {bare}\" to see whether the component/version exists locally", r.id);
         return Ok(());

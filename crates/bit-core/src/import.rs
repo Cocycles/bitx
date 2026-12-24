@@ -306,7 +306,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 .collect::<Result<_>>()
         })
     };
+    let took = std::time::Instant::now();
     let fetched_by_scope = fetch_all(&requests, false)?;
+    let fetch_took = took.elapsed();
     let mut objects_of: HashMap<String, usize> = HashMap::new();
     // each component's head as the remote has it (the merged local model's head may be a local, unexported tag)
     let mut remote_head: HashMap<String, String> = HashMap::new();
@@ -322,6 +324,12 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
         }
         write_objects(&repo, fetched)?;
     }
+    crate::progress::log(&format!(
+        "import: {} objects in {} requests fetched in {fetch_took:?}, written in {:?}",
+        objects_of.values().sum::<usize>(),
+        requests.len(),
+        took.elapsed() - fetch_took
+    ));
     if let Some(ls) = &lane_scope {
         let have = |id: &ComponentId, v: &Option<String>| {
             ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| match v {
@@ -389,6 +397,13 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
         resolve_dirs(&mut planned, &existing);
         planned.into_iter().collect()
     };
+    // the components' files, index entries and remote refs, written after the loop all at once ([`PendingWrites`]):
+    // one component after the other, an import spent most of its time waiting on the file system
+    let mut pending = PendingWrites { ws, repo: &repo, list: Vec::new(), index: Vec::new(), refs: Vec::new() };
+    // .bitmap as the loop leaves it (each component added is written, and kept here: read again for each component,
+    // with workspace.jsonc, it was most of placing them)
+    let mut bitmap_now = ws.bitmap()?;
+    let took = std::time::Instant::now();
     for (scope, comps) in by_scope {
         // counted once per scope (on its first component), so totals add up
         let mut object_count = objects_of.get(&scope).copied().unwrap_or(0);
@@ -411,17 +426,17 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 }
                 bail!("{id} has no versions");
             };
-            update_index(&repo, &id, &model.hash)?;
+            pending.index.push((id.clone(), model.hash.clone()));
             match (&lane_head, &ws_lane) {
                 // the lane's own head: main's remote ref stays as the remote has it
                 (Some(_), Some(_)) => {
                     if let Some(h) = remote_head.get(&model.hash) {
-                        update_remote_ref(&repo, &id, h)?;
+                        pending.refs.push((id.clone(), h.clone()));
                     }
                 }
                 // (a component only the lane's scope returned: main's ref stays as it was)
                 _ if !from_own_scope.contains(&model.hash) && lane_scope.is_some() => {}
-                _ => update_remote_ref(&repo, &id, remote_head.get(&model.hash).unwrap_or(&head))?,
+                _ => pending.refs.push((id.clone(), remote_head.get(&model.hash).unwrap_or(&head).clone())),
             }
 
             let version_str = version.clone().unwrap_or_else(|| model.display_version(&head));
@@ -460,7 +475,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             // the workspace's version and the remote's head each moved on (diverged): nothing is written - the
             // histories merge first (legacy's ComponentsPendingMerge)
             if !opts.objects_only && !opts.override_local && version.is_none() && lane_head.is_none() {
-                if let (Some(entry), Some(theirs)) = (ws.bitmap()?.entries.iter().find(|e| e.id() == id).cloned(), remote_head.get(&model.hash)) {
+                if let (Some(entry), Some(theirs)) = (bitmap_now.entries.iter().find(|e| e.id() == id).cloned(), remote_head.get(&model.hash)) {
                     if let Some(ours) = model.resolve(entry.version()).filter(|o| o != theirs) {
                         let graph = crate::heads::VersionGraph::load(&repo, &id)?;
                         let ours_has_theirs = graph.ancestors(&ours).is_ok_and(|a| a.iter().any(|h| h == theirs));
@@ -478,7 +493,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 results.push(Imported { id, version: version_str, root_dir: String::new(), files: 0, latest, objects, deleted: is_deleted(&ver), conflicts: Vec::new() });
                 continue;
             }
-            let existing_root_dir = existing_dir(ws, &id)?;
+            let existing_root_dir = bitmap_now.entries.iter().find(|e| e.id() == id).map(|e| e.root_dir().to_string());
             // --merge: a workspace component is merged into the imported version (all of them at once, below)
             if let (Some(_), Some(dir)) = (opts.merge, &existing_root_dir) {
                 merges.push((id.clone(), version_hash.clone()));
@@ -494,7 +509,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 },
                 (None, Some(d)) => d,
                 (None, None) => {
-                    let existing: Vec<String> = ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect();
+                    let existing: Vec<String> = bitmap_now.entries.iter().map(|e| e.root_dir().to_string()).collect();
                     let dir = component_dir(&default_dir, &id);
                     if let Some(bad) = dir.split('{').nth(1).and_then(|r| r.split('}').next()) {
                         bail!("defaultDirectory \"{default_dir}\" has an unknown placeholder {{{bad}}} (known: {{name}}, {{scope}}, {{scopeId}}, {{owner}})");
@@ -504,7 +519,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                     resolve_dirs(&mut planned, &existing);
                     let dir = planned.remove(0).1;
                     // --write-to-empty-dir: `<dir>_1`, `<dir>_2`… until one is empty (or absent) and no component's
-                    let occupied = |d: &str| existing.iter().any(|e| e == d) || fs::read_dir(ws.root.join(d)).is_ok_and(|mut x| x.next().is_some());
+                    let occupied = |d: &str| existing.iter().any(|e| e == d) || pending.has_dir(d) || fs::read_dir(ws.root.join(d)).is_ok_and(|mut x| x.next().is_some());
                     if opts.write_to_empty_dir && occupied(&dir) {
                         (1..).map(|n| format!("{dir}_{n}")).find(|d| !occupied(d)).expect("a free directory")
                     } else {
@@ -517,19 +532,35 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             // ordinary component update, not a workspace-root write - every other write at the root stays guarded
             let own_package_root = root_dir == root
                 && existing_root_dir.as_deref() == Some(root)
-                && ws.bitmap()?.entries.iter().any(|e| e.is_package_root() && e.id() == ComponentId::new(&id.scope, &id.name));
+                && bitmap_now.entries.iter().any(|e| e.is_package_root() && e.id() == ComponentId::new(&id.scope, &id.name));
             if (root_dir == root || existing_root_dir.as_deref() == Some(root)) && !own_package_root {
                 check_workspace_root_write(ws, &repo, &id, &ver, &root_dir, existing_root_dir.as_deref(), asked_path.map(String::as_str), opts.override_local)?;
             }
-            // a directory no component tracks, with files in it: not written over (legacy)
+            // a directory no component tracks, with files in it (or files this import writes there): not written over
+            // (legacy)
             else if !opts.override_local && !opts.track_only && existing_root_dir.is_none() {
                 let abs = ws.root.join(&root_dir);
-                if fs::read_dir(&abs).is_ok_and(|mut d| d.next().is_some()) {
+                if pending.has_dir(&root_dir) || fs::read_dir(&abs).is_ok_and(|mut d| d.next().is_some()) {
                     bail!("unable to import {id} into {root_dir}: the directory isn't empty. use --path to choose another, or --override to write over it");
                 }
             }
-            let files = if opts.track_only { 0 } else { write_files(ws, &repo, &ver, &root_dir)? };
-            add_to_bitmap(ws, &id, &version_str, ver.main_file().unwrap_or("index.ts"), &root_dir)?;
+            let files = if opts.track_only {
+                0
+            } else {
+                // (every path checked now, as the write did: nothing of a version naming a file outside is written)
+                let files = files_that_land(ws, &ver, &root_dir);
+                check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
+                let n = files.len();
+                let before = bitmap_now.entries.iter().find(|e| e.id() == id).cloned();
+                pending.list.push(PendingFiles { id: id.clone(), root_dir: root_dir.clone(), files, before });
+                n
+            };
+            add_bitmap_entry(&mut bitmap_now, &id, &version_str, ver.main_file().unwrap_or("index.ts"), &root_dir);
+            ws.write_bitmap(&bitmap_now)?;
+            // (a manifest-mode workspace's map is made from its manifests: as they now read)
+            if ws.is_manifest_mode() {
+                bitmap_now = ws.bitmap()?;
+            }
             let deleted = version_deleted(&repo, remote, &model, &ver);
             written.push(Version { hash: ver.hash.clone(), value: ver.value.clone() });
             if opts.save_in_lane && ws_lane.as_ref().is_some_and(|l| !l.contains(&id)) {
@@ -538,6 +569,9 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             results.push(Imported { id, version: version_str, root_dir, files, latest, objects, deleted, conflicts: Vec::new() });
         }
     }
+    let (planned_took, queued) = (took.elapsed(), pending.list.iter().map(|p| p.files.len()).sum::<usize>());
+    pending.flush()?;
+    crate::progress::log(&format!("import: {} components placed in {planned_took:?}, their {queued} files written in {:?}", results.len(), took.elapsed() - planned_took));
     if let (Some(strategy), false) = (opts.merge, merges.is_empty()) {
         let report = crate::checkout::merge_versions(ws, remote, &merges, strategy)?;
         for c in report.checked {
@@ -549,11 +583,13 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     }
     // crates and Python projects: built here by their own tools (their manifest as it builds outside its repository,
     // what they depend on brought along, registered as members)
+    let took = std::time::Instant::now();
     let native = crate::import_native::after_import(ws, remote, &repo, &mut results, opts)?;
     IMPORT_NOTES.lock().unwrap().extend(native);
     if !written.is_empty() {
         update_policy_after_import(ws, &written)?;
     }
+    crate::progress::log(&format!("import: native projects and workspace.jsonc's policy in {:?}", took.elapsed()));
     if let (Some(l), false) = (&ws_lane, lane_adds.is_empty()) {
         let mut txn = crate::repo::Transaction::new();
         txn.replace_object(crate::checkout::lane_object_with(&repo, l, &lane_adds)?);
@@ -707,8 +743,20 @@ fn merge_non_origin(local: Option<&Value>, incoming: &Value) -> Value {
 /// `write_objects`; `own_scope`: fetched from the components' own scope (not a dependent's copy), whose Component
 /// is authoritative - a local one with an unrelated history (the component deleted and created again there) keeps
 /// its versions as orphaned (legacy).
+///
+/// The objects that point at others (Components, Lanes) are written after the rest, in the order received; the rest
+/// (Versions, files, histories: each its own file, independent of the others) side by side - one after the other,
+/// an import of a few thousand objects spent most of its time waiting on the file system. Copies of one object
+/// (two scopes' answers) are still written in turn.
 pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_scope: bool) -> Result<()> {
-    for f in fetched {
+    use rayon::prelude::*;
+    let (pointers, content): (Vec<&RawFetched>, Vec<&RawFetched>) = fetched.iter().partition(|f| matches!(f.object.kind, ObjectType::Component | ObjectType::Lane | ObjectType::LaneHistory));
+    let mut copies: HashMap<&str, Vec<&RawFetched>> = HashMap::new();
+    for f in content {
+        copies.entry(f.hash.as_str()).or_default().push(f);
+    }
+    copies.into_par_iter().try_for_each(|(_, same)| same.into_iter().try_for_each(|f| write_content_object(repo, f)))?;
+    for f in pointers {
         if f.object.kind == ObjectType::Component {
             let _guard = component_writes();
             match repo.load(&f.hash)? {
@@ -722,15 +770,21 @@ pub(crate) fn write_objects_from(repo: &Repository, fetched: &[RawFetched], own_
             }
             continue;
         }
-        if f.object.kind == ObjectType::VersionHistory {
-            write_version_history(repo, f)?;
-        } else if f.object.kind == ObjectType::Version {
-            write_version(repo, f)?;
-        } else if !repo.has(&f.hash) || matches!(f.object.kind, ObjectType::Lane | ObjectType::LaneHistory) {
-            repo.write_compressed(&f.hash, &f.compressed)?;
-        }
+        // a Lane or a LaneHistory: as fetched
+        repo.write_compressed(&f.hash, &f.compressed)?;
     }
     Ok(())
+}
+
+/// A fetched object that points at no other (not a Component or a Lane): a VersionHistory merged, a Version unless
+/// the local one is newer, anything else when the scope lacks it.
+fn write_content_object(repo: &Repository, f: &RawFetched) -> Result<()> {
+    match f.object.kind {
+        ObjectType::VersionHistory => write_version_history(repo, f),
+        ObjectType::Version => write_version(repo, f),
+        _ if !repo.has(&f.hash) => repo.write_compressed(&f.hash, &f.compressed),
+        _ => Ok(()),
+    }
 }
 
 /// A fetched Version written over the local copy unless the local one is newer (legacy
@@ -780,9 +834,11 @@ fn component_writes() -> std::sync::MutexGuard<'static, ()> {
 /// main and on a lane in another scope come from different scopes and neither copy has the other's snaps:
 /// overwriting one with the other loses half the graph, and divergence falls back to walking Version objects.
 pub(crate) fn write_version_history(repo: &Repository, f: &RawFetched) -> Result<()> {
-    // (one read-modify-write at a time: parallel fetches may bring the same component's history from two scopes)
-    static MERGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = MERGING.lock().unwrap_or_else(|e| e.into_inner());
+    // (one read-modify-write of a history at a time: parallel fetches may bring the same component's history from two
+    // scopes - a lock per first hex digit of its hash, so different histories are written side by side)
+    static MERGING: [std::sync::Mutex<()>; 16] = [const { std::sync::Mutex::new(()) }; 16];
+    let stripe = f.hash.as_bytes().first().and_then(|b| (*b as char).to_digit(16)).unwrap_or(0) as usize;
+    let _guard = MERGING[stripe].lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut local) = repo.load(&f.hash)?.and_then(|o| o.json_value().ok()) else {
         return repo.write_compressed(&f.hash, &f.compressed);
     };
@@ -1012,27 +1068,61 @@ fn merge_component_maps(local: &Value, remote: &Value, authoritative: bool) -> V
 }
 
 pub(crate) fn update_index(repo: &Repository, id: &ComponentId, hash: &str) -> Result<()> {
+    update_index_many(repo, &[(id.clone(), hash.to_string())])
+}
+
+/// [`update_index`] for several components (component, its Component object's hash), index.json written once: as
+/// one call each, in order, would leave it.
+pub(crate) fn update_index_many(repo: &Repository, entries: &[(ComponentId, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let path = repo.path.join("index.json");
     let mut v = crate::repo::read_json_opt(&path)?.unwrap_or_else(|| json!({ "components": [], "lanes": [] }));
     if v.is_array() {
         v = json!({ "components": v, "lanes": [] });
     }
     let comps = v["components"].as_array_mut().ok_or_else(|| anyhow!("index.json is malformed"))?;
-    comps.retain(|c| !(c["id"]["scope"].as_str() == Some(id.scope.as_str()) && c["id"]["name"].as_str() == Some(id.name.as_str())));
-    comps.push(json!({ "id": { "scope": id.scope, "name": id.name }, "isSymlink": false, "hash": hash }));
+    replace_id_entries(comps, entries, |id, hash| json!({ "id": { "scope": id.scope, "name": id.name }, "isSymlink": false, "hash": hash }));
     fs::write(path, format!("{}\n", crate::json::stringify_indent(&v, 2)?))?;
     Ok(())
+}
+
+/// The entries of `items` (`{ id: { scope, name }, … }`) for the components of `entries` dropped, and each of those
+/// appended (`make`), the last one of a component that's there twice: as dropping and appending them one at a time.
+fn replace_id_entries(items: &mut Vec<Value>, entries: &[(ComponentId, String)], make: impl Fn(&ComponentId, &str) -> Value) {
+    let last: HashMap<(&str, &str), usize> = entries.iter().enumerate().map(|(i, (id, _))| ((id.scope.as_str(), id.name.as_str()), i)).collect();
+    items.retain(|c| !matches!((c["id"]["scope"].as_str(), c["id"]["name"].as_str()), (Some(s), Some(n)) if last.contains_key(&(s, n))));
+    items.extend(entries.iter().enumerate().filter(|(i, (id, _))| last[&(id.scope.as_str(), id.name.as_str())] == *i).map(|(_, (id, h))| make(id, h)));
 }
 
 pub(crate) fn update_remote_ref(repo: &Repository, id: &ComponentId, head: &str) -> Result<()> {
     update_lane_ref(repo, &id.scope, "main", id, head)
 }
 
+/// [`update_remote_ref`] for several components (component, head), each remote scope's ref written once.
+pub(crate) fn update_remote_refs(repo: &Repository, entries: &[(ComponentId, String)]) -> Result<()> {
+    let mut by_scope: BTreeMap<&str, Vec<(ComponentId, String)>> = BTreeMap::new();
+    for (id, head) in entries {
+        by_scope.entry(id.scope.as_str()).or_default().push((id.clone(), head.clone()));
+    }
+    for (scope, entries) in by_scope {
+        update_lane_refs(repo, scope, "main", &entries)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn update_lane_ref(repo: &Repository, remote_scope: &str, lane: &str, id: &ComponentId, head: &str) -> Result<()> {
+    update_lane_refs(repo, remote_scope, lane, &[(id.clone(), head.to_string())])
+}
+
+fn update_lane_refs(repo: &Repository, remote_scope: &str, lane: &str, entries: &[(ComponentId, String)]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let path = repo.path.join("refs").join("remotes").join(remote_scope).join(lane);
     let mut items = crate::repo::read_json_opt(&path)?.and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    items.retain(|c| !(c["id"]["scope"].as_str() == Some(id.scope.as_str()) && c["id"]["name"].as_str() == Some(id.name.as_str())));
-    items.push(json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
+    replace_id_entries(&mut items, entries, |id, head| json!({ "id": { "scope": id.scope, "name": id.name }, "head": head }));
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(path, crate::json::stringify_indent(&Value::Array(items), 2)?)?;
     Ok(())
@@ -1103,11 +1193,6 @@ pub fn component_dir(template: &str, id: &ComponentId) -> String {
     let dir = template.replace("{name}", &id.name).replace("{scopeId}", &id.scope).replace("{scope}", scope_name).replace("{owner}", owner);
     // always inside the workspace: an empty placeholder (no scope, no owner) leaves no leading or doubled `/`
     dir.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").collect::<Vec<_>>().join("/")
-}
-
-/// The rootDir a component already has in .bitmap (re-importing writes over it).
-fn existing_dir(ws: &Workspace, id: &ComponentId) -> Result<Option<String>> {
-    Ok(ws.bitmap()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string()))
 }
 
 /// Whether a Version is of a workspace-root component: the marker its versions carry (`isRoot` aspect data).
@@ -1182,9 +1267,18 @@ fn check_workspace_root_write(ws: &Workspace, repo: &Repository, id: &ComponentI
 }
 
 pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root_dir: &str) -> Result<usize> {
-    let base = ws.root.join(root_dir);
     let files = files_that_land(ws, ver, root_dir);
-    for f in &files {
+    // (a Version is a scope's data: none of its files is written outside the component's folder - every path is
+    // checked before any is written)
+    check_contained_paths(files.iter().map(|f| f.relative_path.as_str()))?;
+    write_version_files(ws, repo, root_dir, &files)?;
+    Ok(files.len())
+}
+
+/// `files` (checked by [`check_contained_paths`]) written into `root_dir`.
+fn write_version_files(ws: &Workspace, repo: &Repository, root_dir: &str, files: &[crate::models::VersionFile]) -> Result<()> {
+    let base = ws.root.join(root_dir);
+    for f in files {
         let src = repo.load_required(&f.hash).with_context(|| format!("file {} of the component", f.relative_path))?;
         let path = base.join(&f.relative_path);
         if let Some(parent) = path.parent() {
@@ -1192,11 +1286,134 @@ pub(crate) fn write_files(ws: &Workspace, repo: &Repository, ver: &Version, root
         }
         fs::write(path, &src.body)?;
     }
-    Ok(files.len())
+    Ok(())
 }
 
-pub(crate) fn add_to_bitmap(ws: &Workspace, id: &ComponentId, version: &str, main_file: &str, root_dir: &str) -> Result<()> {
+/// A component's files [`import`] writes after deciding where every component goes (paths checked already).
+struct PendingFiles {
+    id: ComponentId,
+    root_dir: String,
+    files: Vec<crate::models::VersionFile>,
+    /// its .bitmap entry before the import (None: a component new to the workspace) - put back when its files
+    /// can't be written
+    before: Option<BitMapEntry>,
+}
+
+/// What [`import`] has queued for the components it placed - their files, index.json entries and main's remote refs:
+/// written when it's done, or when a later component stops it (those before it are tracked already, and stay as an
+/// import that stopped there left them).
+struct PendingWrites<'a> {
+    ws: &'a Workspace,
+    repo: &'a Repository,
+    list: Vec<PendingFiles>,
+    /// (component, its Component object's hash)
+    index: Vec<(ComponentId, String)>,
+    /// (component, main's head on its scope)
+    refs: Vec<(ComponentId, String)>,
+}
+
+impl PendingWrites<'_> {
+    /// Whether this import writes a component's files into `dir`.
+    fn has_dir(&self, dir: &str) -> bool {
+        self.list.iter().any(|p| p.root_dir == dir)
+    }
+
+    /// Everything queued written (the index and refs even when files fail: as before, they were written first).
+    fn flush(&mut self) -> Result<()> {
+        let files = write_pending_files(self.ws, self.repo, std::mem::take(&mut self.list));
+        update_index_many(self.repo, &std::mem::take(&mut self.index))?;
+        update_remote_refs(self.repo, &std::mem::take(&mut self.refs))?;
+        files
+    }
+}
+
+impl Drop for PendingWrites<'_> {
+    fn drop(&mut self) {
+        // (the import is failing already: its own error is the one reported)
+        let _ = self.flush();
+    }
+}
+
+/// The queued components' files, side by side. Components whose folders are the same or nested (a version imported
+/// over another, a component inside another's folder) are written one after the other, in the order queued, so the
+/// last one's files win as before. A component whose files can't be written gets its .bitmap entry from before the
+/// import back (none for a new one), and the first such error is returned.
+fn write_pending_files(ws: &Workspace, repo: &Repository, pending: Vec<PendingFiles>) -> Result<()> {
+    use rayon::prelude::*;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let groups = nested_dir_groups(pending.iter().map(|p| p.root_dir.as_str()));
+    let failed: Vec<(usize, anyhow::Error)> = groups
+        .into_par_iter()
+        .flat_map_iter(|group| {
+            let alone = group.len() == 1;
+            group.into_iter().filter_map(|i| {
+                let p = &pending[i];
+                // (a component alone in its folder: its files side by side too - each a path of its own)
+                let written = if alone {
+                    p.files.par_iter().try_for_each(|f| write_version_files(ws, repo, &p.root_dir, std::slice::from_ref(f)))
+                } else {
+                    write_version_files(ws, repo, &p.root_dir, &p.files)
+                };
+                written.with_context(|| format!("writing {} into {}", p.id, p.root_dir)).err().map(|e| (i, e))
+            })
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    let Some(first) = failed.iter().map(|(i, _)| *i).min() else { return Ok(()) };
     let mut bitmap = ws.bitmap()?;
+    for (i, _) in &failed {
+        let p = &pending[*i];
+        bitmap.entries.retain(|e| e.id() != p.id);
+        if let Some(before) = &p.before {
+            bitmap.entries.push(before.clone());
+        }
+    }
+    ws.write_bitmap(&bitmap)?;
+    Err(failed.into_iter().find(|(i, _)| *i == first).map(|(_, e)| e).expect("the first failure"))
+}
+
+/// The indexes of `dirs` grouped by the outermost of them each is in (itself, when none): the workspace root holds
+/// every other, a folder holds its sub-folders. Each group in the order given.
+fn nested_dir_groups<'a>(dirs: impl Iterator<Item = &'a str>) -> Vec<Vec<usize>> {
+    let dirs: Vec<String> = dirs.map(|d| d.replace('\\', "/").trim_matches('/').to_string()).collect();
+    let all: std::collections::HashSet<&str> = dirs.iter().map(String::as_str).collect();
+    let root = crate::workspace::files::WORKSPACE_ROOT_DIR;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: HashMap<&str, usize> = HashMap::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let outer = if all.contains(root) || all.contains("") {
+            root
+        } else {
+            // (dir is in `all` itself: one is always found)
+            dir.char_indices().filter(|(_, c)| *c == '/').map(|(n, _)| &dir[..n]).chain([dir.as_str()]).find(|p| all.contains(p)).unwrap_or(dir)
+        };
+        let g = *group_of.entry(outer).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(i);
+    }
+    groups
+}
+
+/// Every one of a version's file paths stays inside the component's folder: relative, no `..`, no root, no drive
+/// (a `:` elsewhere is a file name's on Unix; on Windows, never).
+fn check_contained_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for rel in paths {
+        let p = rel.replace('\\', "/");
+        let drive = p.as_bytes().get(1) == Some(&b':') || (cfg!(windows) && p.contains(':'));
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if p.starts_with('/') || drive || parts.is_empty() || parts.contains(&"..") {
+            bail!("the component's version names a file outside its folder: \"{rel}\" (a file's path must be relative, without \"..\", a root or a drive) - nothing was written");
+        }
+    }
+    Ok(())
+}
+
+/// `bitmap`'s entry of a component imported into `root_dir` (in place of one it had).
+fn add_bitmap_entry(bitmap: &mut crate::workspace::bitmap::BitMap, id: &ComponentId, version: &str, main_file: &str, root_dir: &str) {
     bitmap.entries.retain(|e| e.id() != *id);
     bitmap.entries.push(BitMapEntry {
         key: id.name.clone(),
@@ -1208,8 +1425,6 @@ pub(crate) fn add_to_bitmap(ws: &Workspace, id: &ComponentId, version: &str, mai
             "rootDir": root_dir,
         }),
     });
-    ws.write_bitmap(&bitmap)?;
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -2307,6 +2522,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_versions_files_never_land_outside_the_component() {
+        assert!(check_contained_paths(["index.ts", "src/a.ts", "./lib/b.ts", "docs/ab:c.txt"].iter().copied()).is_ok() || cfg!(windows));
+        for bad in ["../escaped.ts", "src/../../escaped.ts", "/etc/passwd", "C:\\x", "c:/x", "..\\x", "src\\..\\..\\x", "", "."] {
+            let e = check_contained_paths(["index.ts", bad]).unwrap_err();
+            assert!(e.to_string().contains("outside its folder"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn a_non_origin_component_never_moves_the_head() {
         let local = json!({ "head": "b", "versions": { "0.0.2": "b" }, "orphanedVersions": {} });
         let stale = json!({ "head": "a", "versions": { "0.0.1": "a", "0.0.2": "b" } });
@@ -2428,6 +2652,69 @@ mod tests {
         assert!(has_orphans_that_are_versions(&saved.json_value().unwrap()));
         // idempotent
         assert_eq!(repair_orphaned_version_overlaps(&repo).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn components_in_the_same_or_nested_folders_are_written_in_turn() {
+        assert_eq!(nested_dir_groups(["org/a", "org/b", "org/a/c", "x", "org/b"].into_iter()), vec![vec![0, 2], vec![1, 4], vec![3]]);
+        // (a folder named like another's prefix isn't inside it)
+        assert_eq!(nested_dir_groups(["org/a", "org/ab"].into_iter()), vec![vec![0], vec![1]]);
+        // the workspace root holds every other
+        assert_eq!(nested_dir_groups(["org/a", ".", "x"].into_iter()), vec![vec![0, 1, 2]]);
+        assert!(nested_dir_groups(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn index_and_ref_entries_written_at_once_are_as_written_one_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("bitx-index-batch-{}", uuid::Uuid::new_v4().simple()));
+        let (one, many) = (dir.join("one"), dir.join("many"));
+        for d in [&one, &many] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let (r1, r2) = (Repository { path: one.clone() }, Repository { path: many.clone() });
+        let (a, b, c) = (ComponentId::new("org.s1", "a"), ComponentId::new("org.s1", "b"), ComponentId::new("org.s2", "c"));
+        // a component already there, one twice in the batch, one of another scope
+        for r in [&r1, &r2] {
+            update_index(r, &b, "old").unwrap();
+            update_remote_ref(r, &b, "old").unwrap();
+        }
+        let batch = vec![(a.clone(), "1".to_string()), (b.clone(), "2".to_string()), (c.clone(), "3".to_string()), (a.clone(), "4".to_string())];
+        for (id, h) in &batch {
+            update_index(&r1, id, h).unwrap();
+            update_remote_ref(&r1, id, h).unwrap();
+        }
+        update_index_many(&r2, &batch).unwrap();
+        update_remote_refs(&r2, &batch).unwrap();
+        for rel in ["index.json", "refs/remotes/org.s1/main", "refs/remotes/org.s2/main"] {
+            assert_eq!(fs::read_to_string(one.join(rel)).unwrap(), fs::read_to_string(many.join(rel)).unwrap(), "{rel}");
+        }
+        // nothing to write: nothing written
+        let empty = Repository { path: dir.join("empty") };
+        update_index_many(&empty, &[]).unwrap();
+        update_remote_refs(&empty, &[]).unwrap();
+        assert!(!empty.path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetched_objects_written_side_by_side_are_all_there_and_copies_of_one_keep_their_order() {
+        let dir = std::env::temp_dir().join(format!("bitx-write-parallel-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let repo = Repository { path: dir.clone() };
+        let mut fetched: Vec<RawFetched> = (0..300).map(|i| fetched_version(&format!("{i:040x}"), &json!({ "log": { "date": i.to_string() } }))).collect();
+        // two copies of one Version: the remote's later build, then an older copy (which leaves it)
+        let twice = "f".repeat(40);
+        fetched.push(fetched_version(&twice, &json!({ "log": { "date": "1000" }, "buildStatus": "succeed", "modified": [{ "date": "2000" }] })));
+        fetched.push(fetched_version(&twice, &json!({ "log": { "date": "1000" }, "buildStatus": "pending", "modified": [] })));
+        // a Component pointing at them
+        let id = ComponentId::new("org.scope", "button");
+        let comp = crate::object::RawObject::json(ObjectType::Component, id.object_hash(), &json!({ "scope": "org.scope", "name": "button", "versions": { "1.0.0": twice }, "head": twice })).unwrap();
+        fetched.insert(0, RawFetched { hash: id.object_hash(), compressed: comp.compress().unwrap(), object: comp });
+        write_objects(&repo, &fetched).unwrap();
+        assert!((0..300).all(|i| repo.has(&format!("{i:040x}"))));
+        assert_eq!(build_status(&repo, &twice), "succeed");
+        assert_eq!(repo.load(&id.object_hash()).unwrap().unwrap().json_value().unwrap()["head"], json!(twice));
         let _ = fs::remove_dir_all(&dir);
     }
 }

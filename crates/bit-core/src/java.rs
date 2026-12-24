@@ -1287,16 +1287,82 @@ fn parent_relative_path(src: &str) -> Option<String> {
     }
 }
 
+/// A file no version records (`rel` from a build's root): Gradle's `gradle.properties` - where a build keeps its
+/// signing and publishing passwords - and anything in a `.gradle` folder (Gradle's project cache, `~/.gradle`).
+pub fn private_build_file(rel: &str) -> bool {
+    let rel = rel.replace('\\', "/");
+    rel.split('/').any(|s| s == ".gradle") || rel.rsplit('/').next() == Some("gradle.properties")
+}
+
+/// Which of a build's root files a version may record: inside the root (a symlink's target too), never a private
+/// one ([`private_build_file`]), Gradle's user home or a file the workspace ignores - by the rules its file listing
+/// applies, in a git repository or not (the root .bitignore / .gitignore, `ignoredFiles`, Bit's own lists), and by
+/// each folder's own .bitignore / .gitignore between the root and the file.
+struct BuildFileFilter {
+    root: PathBuf,
+    root_c: PathBuf,
+    ignore: Option<crate::workspace::files::WorkspaceIgnore>,
+    gradle_home: Option<PathBuf>,
+}
+
+impl BuildFileFilter {
+    fn new(root: &Path) -> Self {
+        let gradle_home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).unwrap_or_else(|| crate::platform::home_dir().join(".gradle"));
+        Self {
+            root: root.to_path_buf(),
+            root_c: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            // (rules it can't read: nothing is recorded - the workspace's file listing fails on them too)
+            ignore: crate::workspace::files::WorkspaceIgnore::new(root, false).ok(),
+            gradle_home: gradle_home.canonicalize().ok(),
+        }
+    }
+
+    /// `path`'s key (its path from the root) when a version may record it.
+    fn key(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
+        let canonical = path.canonicalize().ok()?;
+        if rel.is_empty() || private_build_file(&rel) || !canonical.starts_with(&self.root_c) || self.gradle_home.as_ref().is_some_and(|h| canonical.starts_with(h)) {
+            return None;
+        }
+        if self.ignore.as_ref().is_none_or(|i| i.is_ignored(&rel)) {
+            return None;
+        }
+        // (the folders' own ignore files, as a component's: its .bitignore, else its .gitignore)
+        let mut d = path.parent();
+        while let Some(dir) = d {
+            if dir == self.root || !dir.starts_with(&self.root) {
+                break;
+            }
+            let own = [".bitignore", ".gitignore"].iter().map(|f| dir.join(f)).find(|p| p.is_file());
+            if let Some(own) = own {
+                let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+                if b.add(&own).is_some() {
+                    return None;
+                }
+                let Ok(g) = b.build() else { return None };
+                if g.matched_path_or_any_parents(path.strip_prefix(dir).ok()?, false).is_ignore() {
+                    return None;
+                }
+            }
+            d = dir.parent();
+        }
+        Some(rel)
+    }
+}
+
 /// The build files a module needs from outside its own directory, by their paths from the root: Maven's poms from
-/// the root down to the module and its `<parent>` chain (by relativePath); Gradle's settings, root build script,
-/// gradle.properties and version catalogs.
+/// the root down to the module and its `<parent>` chain (by relativePath); Gradle's settings, root build script and
+/// version catalogs, and its included builds' files. Never `gradle.properties` nor a file the workspace ignores
+/// ([`BuildFileFilter`]): the graph is uploaded with the version.
 pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let rel = |p: &Path| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+    let filter = BuildFileFilter::new(root);
     let add = |out: &mut Vec<(String, String)>, path: &Path| {
-        if let (Some(r), Ok(src)) = (rel(path), std::fs::read_to_string(path)) {
+        if let Some(r) = filter.key(path) {
             if !out.iter().any(|(k, _)| *k == r) {
-                out.push((r, src));
+                if let Ok(src) = std::fs::read_to_string(path) {
+                    out.push((r, src));
+                }
             }
         }
     };
@@ -1324,20 +1390,17 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
                 if !target.starts_with(root.canonicalize().unwrap_or(root.to_path_buf())) || !target.is_file() {
                     break;
                 }
+                // (by its path under the root as given: the filter keys paths from it)
                 let root_c = root.canonicalize().unwrap_or(root.to_path_buf());
                 if let Ok(r) = target.strip_prefix(&root_c) {
-                    let key = r.to_string_lossy().replace('\\', "/");
-                    if !out.iter().any(|(k, _)| *k == key) {
-                        if let Ok(src) = std::fs::read_to_string(&target) {
-                            out.push((key, src));
-                        }
-                    }
+                    add(&mut out, &root.join(r));
                 }
                 pom = target;
             }
         }
         Some(BuildTool::Gradle) => {
-            for f in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle", "gradle.properties"] {
+            // (never gradle.properties: it holds the build's signing and publishing passwords)
+            for f in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"] {
                 if root.join(f).is_file() {
                     add(&mut out, &root.join(f));
                 }
@@ -1359,7 +1422,8 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
                 if !dir.is_dir() || !dir.starts_with(root) {
                     continue;
                 }
-                let walk = ignore::WalkBuilder::new(&dir).hidden(true).git_ignore(true).max_depth(Some(16)).filter_entry(|e| !matches!(e.file_name().to_str(), Some("build" | ".gradle" | "out" | "target"))).build();
+                // (their .gitignore files outside a git repository too; the filter applies the workspace's rules)
+                let walk = ignore::WalkBuilder::new(&dir).hidden(true).git_ignore(true).require_git(false).max_depth(Some(16)).filter_entry(|e| !matches!(e.file_name().to_str(), Some("build" | ".gradle" | "out" | "target"))).build();
                 for e in walk.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())) {
                     if e.metadata().is_ok_and(|m| m.len() <= 512 * 1024) {
                         add(&mut out, e.path());
@@ -1565,7 +1629,15 @@ pub fn bring_parent(root: &Path, dir: &str, original: &str, files: &[(String, St
     let Some((_, parent_src)) = files.iter().find(|(k, _)| *k == key) else { return Ok(None) };
     let Some(artifact) = parse_pom(parent_src).and_then(|p| p.artifact_id) else { return Ok(None) };
     let module_parent = Path::new(dir).parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-    let target = normalize(&format!("{module_parent}/{artifact}"));
+    // (the artifactId is a scope's data: a folder name, never a path - `..`, a root or a drive (`C:\x`) would write
+    // the pom outside the workspace)
+    let target = Some(artifact.as_str())
+        .filter(|a| !a.contains(['/', '\\']))
+        .and_then(contained_path)
+        .filter(|a| a != ".")
+        .and_then(|a| if module_parent.is_empty() { Some(a) } else { contained_path(&format!("{module_parent}/{a}")) })
+        .filter(|t| t != ".")
+        .ok_or_else(|| anyhow::anyhow!("the parent pom's artifactId isn't a folder name: {artifact}"))?;
     let mut written = None;
     if !root.join(&target).join(POM).is_file() {
         std::fs::create_dir_all(root.join(&target))?;
@@ -1706,6 +1778,70 @@ include 'groovy',
         assert!(graph_layout(&g).is_none(), "a module folder outside the layout isn't laid out");
         let g = serde_json::json!({ "root": "module:a", "packages": { "module:a": { "component": "s/a", "dir": "a" } }, "workspace": { "/etc/x": "y" } });
         assert!(graph_layout(&g).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_graph_never_records_gradle_properties_nor_ignored_files() {
+        // (a temp folder: no git repository - the workspace's own ignore rules apply all the same)
+        let d = std::env::temp_dir().join(format!("bitx-java-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["money", "gradle", "buildSrc/src", "build-logic", ".gradle/8.10"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle.kts", "rootProject.name = \"shop\"\nincludeBuild(\"build-logic\")\ninclude(\":money\")\n");
+        w("build.gradle.kts", "plugins { java }\n");
+        w("money/build.gradle.kts", "plugins { `java-library` }\n");
+        w("gradle.properties", "signing.password=hunter2\nossrhPassword=hunter3\n");
+        w("gradle/libs.versions.toml", "[versions]\n");
+        w("gradle/local.versions.toml", "[versions]\n");
+        w(".gitignore", "gradle/local.versions.toml\nbuildSrc/secret.txt\n");
+        w("buildSrc/build.gradle.kts", "plugins { `kotlin-dsl` }\n");
+        w("buildSrc/gradle.properties", "token=hunter4\n");
+        w("buildSrc/secret.txt", "hunter5\n");
+        w("buildSrc/.gitignore", "local.txt\n");
+        w("buildSrc/local.txt", "hunter6\n");
+        w("buildSrc/src/Conv.kt", "class Conv\n");
+        w("build-logic/build.gradle.kts", "plugins { `kotlin-dsl` }\n");
+        w("build-logic/gradle.properties", "key=hunter7\n");
+        w(".gradle/8.10/cache.properties", "hunter8\n");
+        let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["build-logic/build.gradle.kts", "build.gradle.kts", "buildSrc/build.gradle.kts", "buildSrc/src/Conv.kt", "gradle/libs.versions.toml", "settings.gradle.kts"], "{keys:?}");
+        let graph = String::from_utf8(version_graph(&d, "money", "acme.shop/money", &[]).unwrap()).unwrap();
+        assert!(!graph.contains("hunter") && !graph.contains("gradle.properties"), "{graph}");
+        // a root build file the workspace ignores isn't recorded either (its .bitignore replaces its .gitignore)
+        w(".bitignore", "build.gradle.kts\n");
+        let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
+        assert!(!keys.contains(&"build.gradle.kts".to_string()) && keys.contains(&"gradle/local.versions.toml".to_string()), "{keys:?}");
+        std::fs::remove_file(d.join(".bitignore")).unwrap();
+        // the workspace-root component lists what the graph records: never gradle.properties nor Gradle's cache
+        let ws = crate::workspace::files::WorkspaceIgnore::new(&d, false).unwrap();
+        let files: Vec<String> = crate::workspace::files::component_files(&ws, ".", &["money".to_string()]).unwrap().into_iter().map(|f| f.relative_path).collect();
+        assert!(files.contains(&"settings.gradle.kts".to_string()) && files.contains(&"buildSrc/src/Conv.kt".to_string()), "{files:?}");
+        assert!(!files.iter().any(|f| f.ends_with("gradle.properties") || f.starts_with(".gradle/") || f == "gradle/local.versions.toml"), "{files:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_parent_pom_is_never_written_outside_the_workspace() {
+        let d = std::env::temp_dir().join(format!("bitx-java-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let ws = d.join("ws");
+        std::fs::create_dir_all(ws.join("shop/money")).unwrap();
+        let module = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent><artifactId>money</artifactId></project>";
+        for bad in ["C:\\evil", "c:/evil", "../../evil", "/tmp/evil", "..", "a/b", "a\\..\\..\\evil"] {
+            std::fs::write(ws.join("shop/money/pom.xml"), module).unwrap();
+            let files = vec![("parent/pom.xml".to_string(), format!("<project><artifactId>{bad}</artifactId><packaging>pom</packaging></project>"))];
+            let e = bring_parent(&ws, "shop/money", "money", &files).unwrap_err();
+            assert!(e.to_string().contains("isn't a folder name"), "{bad}: {e}");
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing written next to the workspace");
+        assert!(!ws.join("evil").exists());
+        let files = vec![("parent/pom.xml".to_string(), "<project><artifactId>shop-parent</artifactId><packaging>pom</packaging></project>".to_string())];
+        assert!(bring_parent(&ws, "shop/money", "money", &files).unwrap().is_some());
+        assert!(ws.join("shop/shop-parent/pom.xml").is_file());
+        assert!(std::fs::read_to_string(ws.join("shop/money/pom.xml")).unwrap().contains("<relativePath>../../shop/shop-parent/pom.xml</relativePath>"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -234,6 +234,72 @@ impl Workspace {
             .config()?
             .and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str().map(String::from)))
     }
+
+    /// The scope a command that isn't given one works in (the lane a CI run names after its branch, the scopes its
+    /// token needs): the workspace's defaultScope when the user set one; when it's missing or `bitx init`'s
+    /// placeholder, the one scope every component in `.bitmap` is in. None when neither says (no defaultScope and no
+    /// component with a scope); an error when the components are in several scopes and no defaultScope picks one.
+    pub fn work_scope(&self) -> Result<Option<WorkScope>> {
+        let configured = self.default_scope()?;
+        let remote = |s: &str| crate::file_remote::remotes().contains_key(s) || crate::file_remote::http_remotes().contains_key(s);
+        let bitmap = self.bitmap()?;
+        let scopes = bitmap.entries.iter().filter(|e| !e.is_workspace_root()).map(|e| if e.scope().is_empty() { e.default_scope() } else { e.scope() });
+        resolve_work_scope(configured.as_deref(), scopes, &remote)
+    }
+}
+
+/// The scope [`Workspace::work_scope`] picked, and where from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkScope {
+    /// workspace.jsonc's defaultScope
+    Configured(String),
+    /// the scope of every component in `.bitmap`; `configured` is the defaultScope workspace.jsonc has instead (bitx
+    /// init's placeholder), None when it has none
+    FromBitmap { scope: String, configured: Option<String> },
+}
+
+impl WorkScope {
+    pub fn scope(&self) -> &str {
+        match self {
+            WorkScope::Configured(s) | WorkScope::FromBitmap { scope: s, .. } => s,
+        }
+    }
+
+    /// What to tell the user when the scope didn't come from workspace.jsonc.
+    pub fn note(&self) -> Option<String> {
+        let what = match self {
+            WorkScope::Configured(_) => return None,
+            WorkScope::FromBitmap { configured: Some(c), .. } => format!("workspace.jsonc's defaultScope \"{c}\" is a placeholder"),
+            WorkScope::FromBitmap { configured: None, .. } => "workspace.jsonc has no defaultScope".to_string(),
+        };
+        Some(format!("{what}: using {}, the scope of every component in .bitmap (set defaultScope to choose another)", self.scope()))
+    }
+}
+
+/// [`Workspace::work_scope`]'s choice from the configured defaultScope, the components' scopes (`""` for a new
+/// component with no scope of its own) and which scopes the workspace has as its own remotes. The placeholder counts
+/// as set when it's one of those remotes (a local scope really named so).
+fn resolve_work_scope<'a>(configured: Option<&str>, scopes: impl Iterator<Item = &'a str>, remote: &dyn Fn(&str) -> bool) -> Result<Option<WorkScope>> {
+    let configured = configured.filter(|s| !s.is_empty());
+    let placeholder = crate::package_naming::IMPLICIT_DEFAULT_SCOPE;
+    if let Some(s) = configured.filter(|s| *s != placeholder || remote(s)) {
+        return Ok(Some(WorkScope::Configured(s.to_string())));
+    }
+    // (a component whose own defaultScope is the placeholder is in no real scope either)
+    let found: std::collections::BTreeSet<&str> = scopes.filter(|s| !s.is_empty() && *s != placeholder).collect();
+    let mut it = found.iter();
+    match (it.next(), it.next()) {
+        (None, _) => Ok(configured.map(|s| WorkScope::Configured(s.to_string()))),
+        (Some(s), None) => Ok(Some(WorkScope::FromBitmap { scope: s.to_string(), configured: configured.map(String::from) })),
+        (Some(_), Some(_)) => {
+            let list = found.iter().copied().collect::<Vec<_>>().join(", ");
+            let what = match configured {
+                Some(c) => format!("workspace.jsonc's defaultScope \"{c}\" is a placeholder"),
+                None => "workspace.jsonc has no defaultScope".to_string(),
+            };
+            bail!("{what}, and the components in .bitmap are in several scopes ({list}): set defaultScope in workspace.jsonc to the scope to use")
+        }
+    }
 }
 
 /// legacy's load-bit (getVersionFromBitMapIds): every root key of a .bitmap workspace's workspace.jsonc is an aspect's
@@ -301,4 +367,41 @@ pub fn root_package_json_policy(root: &Path) -> (std::collections::BTreeMap<Stri
         }
     }
     (deps, peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pick(configured: Option<&str>, scopes: &[&str], remotes: &[&str]) -> Result<Option<WorkScope>> {
+        resolve_work_scope(configured, scopes.iter().copied(), &|s| remotes.contains(&s))
+    }
+
+    #[test]
+    fn work_scope_is_the_configured_default_scope() {
+        assert_eq!(pick(Some("org.a"), &["org.b"], &[]).unwrap(), Some(WorkScope::Configured("org.a".into())));
+    }
+
+    #[test]
+    fn work_scope_from_bitmap_when_the_default_scope_is_the_placeholder_or_missing() {
+        let got = pick(Some("my-scope"), &["org.a", "org.a", ""], &[]).unwrap().unwrap();
+        assert_eq!(got, WorkScope::FromBitmap { scope: "org.a".into(), configured: Some("my-scope".into()) });
+        assert!(got.note().unwrap().contains("\"my-scope\" is a placeholder: using org.a"), "{:?}", got.note());
+        let got = pick(None, &["org.a", "my-scope"], &[]).unwrap().unwrap();
+        assert_eq!(got, WorkScope::FromBitmap { scope: "org.a".into(), configured: None });
+        assert!(got.note().unwrap().starts_with("workspace.jsonc has no defaultScope: using org.a"));
+    }
+
+    #[test]
+    fn work_scope_keeps_the_placeholder_when_it_is_a_remote_or_nothing_else_says() {
+        assert_eq!(pick(Some("my-scope"), &["org.a"], &["my-scope"]).unwrap(), Some(WorkScope::Configured("my-scope".into())));
+        assert_eq!(pick(Some("my-scope"), &["", "my-scope"], &[]).unwrap(), Some(WorkScope::Configured("my-scope".into())));
+        assert_eq!(pick(None, &[], &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn work_scope_refuses_several_scopes() {
+        let e = pick(Some("my-scope"), &["org.a", "org.b"], &[]).unwrap_err().to_string();
+        assert!(e.contains("several scopes (org.a, org.b)") && e.contains("set defaultScope"), "{e}");
+    }
 }

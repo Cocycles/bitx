@@ -160,6 +160,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // (a signal stopping bitx removes it too: the handlers end bitx before the removal below)
     crate::children::register_temp_file(&script);
     let mut cmd = crate::env_host::node_command(&node);
+    // (Bit's engine: its scope requests through the network's proxy, node_env.rs)
+    crate::node_env::engine_process(&mut cmd);
     // (its loading phases go into this command's lines of bitx.log: what a slow start spent its time on)
     cmd.envs(crate::progress::child_log_env(&format!("run: starting {} in Bit's runtime ({})", app.name, bit_nm.display())));
     cmd.arg(&script).arg(bit_nm.join("@teambit/bit")).arg(&ws.root).arg(app.id.to_string()).arg(&app.name);
@@ -174,6 +176,16 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
             None => aspect.clone(),
         });
     }
+    // the workspace components' package names, which the dev server's webpack watches (run_app.js): Bit gets them by
+    // loading every workspace component. (A file: a few thousand names are over Linux's limit for one variable)
+    let packages = std::env::temp_dir().join(format!("bitx-run-{}.packages.json", std::process::id()));
+    let names: Option<Vec<String>> = ws.bitmap().ok().map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).collect());
+    if let Some(names) = names {
+        if std::fs::write(&packages, serde_json::to_string(&names)?).is_ok() {
+            crate::children::register_temp_file(&packages);
+            cmd.env("BITX_RUN_PACKAGES", &packages);
+        }
+    }
     // the Node that runs it first on PATH, for what the app spawns
     if let (Some(dir), Some(path)) = (node.parent(), std::env::var_os("PATH")) {
         let mut paths = vec![dir.to_path_buf()];
@@ -185,8 +197,10 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // blocks Node's event loop never runs its SIGTERM handler, and was left running. On a terminal it keeps the
     // keyboard (see `children::run_tree`).
     let status = crate::children::run_tree(&mut cmd).with_context(|| format!("starting {}", node.display()));
-    let _ = std::fs::remove_file(&script);
-    crate::children::unregister_temp_file(&script);
+    for f in [&script, &packages] {
+        let _ = std::fs::remove_file(f);
+        crate::children::unregister_temp_file(f);
+    }
     Ok(status?.code().unwrap_or(1))
 }
 
@@ -225,8 +239,8 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
     Ok(0)
 }
 
-/// The scripts of earlier runs whose bitx is gone (`bitx-run-<pid>.cjs`): left by one killed outright (SIGKILL), or by
-/// a version that didn't remove its script on a signal.
+/// The scripts of earlier runs whose bitx is gone (`bitx-run-<pid>.cjs`, and its `bitx-run-<pid>.packages.json`): left
+/// by one killed outright (SIGKILL), or by a version that didn't remove its script on a signal.
 #[cfg(unix)]
 fn remove_stale_scripts() {
     // signal 0: only whether the process exists (EPERM: it exists, someone else's)
@@ -234,7 +248,9 @@ fn remove_stale_scripts() {
     let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        let Some(pid) = name.strip_prefix("bitx-run-").and_then(|n| n.strip_suffix(".cjs")).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        let rest = name.strip_prefix("bitx-run-");
+        let pid = rest.and_then(|n| n.strip_suffix(".cjs").or_else(|| n.strip_suffix(".packages.json")));
+        let Some(pid) = pid.and_then(|p| p.parse::<u32>().ok()) else { continue };
         if pid != std::process::id() && !alive(pid) {
             let _ = std::fs::remove_file(e.path());
         }

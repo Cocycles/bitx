@@ -101,44 +101,63 @@ fn clippy(ws: &Workspace, comps: &[(ComponentId, String)], fix: bool, out: &mut 
                 continue;
             }
         };
-        let mut per: BTreeMap<String, (String, usize, usize, usize, Vec<Value>)> = BTreeMap::new();
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            if v["reason"] != "compiler-message" {
-                continue;
-            }
-            let level = v["message"]["level"].as_str().unwrap_or_default();
-            if !matches!(level, "warning" | "error") || v["message"]["message"].as_str().is_some_and(|m| m.contains("warnings emitted") || m.contains("warning emitted") || m.starts_with("aborting due to")) {
-                continue;
-            }
-            // the crate the message is about: its package id's name (`path+file:///…/money#0.1.0`, `money 0.1.0 (…)`)
-            let pkg = v["package_id"].as_str().unwrap_or_default();
-            let Some((_, name)) = crates.iter().find(|(_, n)| pkg_name_is(pkg, n)) else { continue };
-            let e = per.entry(name.clone()).or_default();
-            e.0.push_str(v["message"]["rendered"].as_str().unwrap_or_default());
-            if level == "error" {
-                e.1 += 1;
-            } else {
-                e.2 += 1;
-            }
-            if v["message"]["children"].as_array().is_some_and(|c| c.iter().any(|c| c["spans"].as_array().is_some_and(|s| s.iter().any(|s| s["suggested_replacement"].is_string())))) {
-                e.3 += 1;
-            }
-            e.4.push(json!({ "level": level, "message": v["message"]["message"], "code": v["message"]["code"]["code"] }));
-        }
-        // clippy failed without a finding of its own (a manifest it can't read, a dependency it can't fetch): each
-        // crate failed with its output - never reported clean
-        let failed_alone = !o.status.success() && per.is_empty();
         let stderr = String::from_utf8_lossy(&o.stderr).to_string();
-        for (id, name) in &crates {
-            let (output, errors, warnings, fixable, messages) = per.remove(name).unwrap_or_default();
-            if failed_alone {
-                out.results.push(result(id, Toolchain::Cargo, tail(&stderr), 1, 0, 0, json!([{ "level": "error", "message": "cargo clippy failed" }])));
-            } else {
-                out.results.push(result(id, Toolchain::Cargo, output, errors, warnings, fixable, Value::Array(messages)));
-            }
-        }
+        out.results.extend(clippy_results(&String::from_utf8_lossy(&o.stdout), o.status.success(), &stderr, &crates));
     }
+}
+
+/// A crate's findings in a clippy run: (rendered output, errors, warnings, fixable, messages).
+type ClippyFindings = (String, usize, usize, usize, Vec<Value>);
+
+/// Each crate's result from a clippy run's JSON messages (`stdout`), whether it succeeded and its `stderr`. A crate
+/// clippy didn't finish checking - no `compiler-artifact` for one of its own targets in a failed run (its build
+/// script failed, a dependency didn't build, a manifest it can't read) - is never reported clean: it failed with
+/// clippy's output, whatever the other crates' findings.
+fn clippy_results(stdout: &str, success: bool, stderr: &str, crates: &[(ComponentId, String)]) -> Vec<ComponentResult> {
+    let mut per: BTreeMap<String, ClippyFindings> = BTreeMap::new();
+    let mut checked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        // the crate a message is about: its package id's name (`path+file:///…/money#0.1.0`, `money 0.1.0 (…)`)
+        let pkg = v["package_id"].as_str().unwrap_or_default();
+        let Some((_, name)) = crates.iter().find(|(_, n)| pkg_name_is(pkg, n)) else { continue };
+        if v["reason"] == "compiler-artifact" {
+            // (one of its own targets checked - not only its build script compiled)
+            if v["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k != "custom-build")) {
+                checked.insert(name.clone());
+            }
+            continue;
+        }
+        if v["reason"] != "compiler-message" {
+            continue;
+        }
+        let level = v["message"]["level"].as_str().unwrap_or_default();
+        if !matches!(level, "warning" | "error") || v["message"]["message"].as_str().is_some_and(|m| m.contains("warnings emitted") || m.contains("warning emitted") || m.starts_with("aborting due to")) {
+            continue;
+        }
+        let e = per.entry(name.clone()).or_default();
+        e.0.push_str(v["message"]["rendered"].as_str().unwrap_or_default());
+        if level == "error" {
+            e.1 += 1;
+        } else {
+            e.2 += 1;
+        }
+        if v["message"]["children"].as_array().is_some_and(|c| c.iter().any(|c| c["spans"].as_array().is_some_and(|s| s.iter().any(|s| s["suggested_replacement"].is_string())))) {
+            e.3 += 1;
+        }
+        e.4.push(json!({ "level": level, "message": v["message"]["message"], "code": v["message"]["code"]["code"] }));
+    }
+    crates
+        .iter()
+        .map(|(id, name)| {
+            let (output, errors, warnings, fixable, mut messages) = per.remove(name).unwrap_or_default();
+            if !success && errors == 0 && !checked.contains(name) {
+                messages.push(json!({ "level": "error", "message": "cargo clippy didn't finish checking it" }));
+                return result(id, Toolchain::Cargo, format!("{output}{}", tail(stderr)), 1, warnings, fixable, Value::Array(messages));
+            }
+            result(id, Toolchain::Cargo, output, errors, warnings, fixable, Value::Array(messages))
+        })
+        .collect()
 }
 
 fn pkg_name_is(package_id: &str, name: &str) -> bool {
@@ -362,6 +381,32 @@ mod tests {
         assert!(finding_at("src/main/kotlin/A.kt:3:1: Unexpected blank line"));
         assert!(!finding_at("Compiling src/main/java/A.java: done"));
         assert!(!finding_at("> Task :app:compileKotlin (A.kt: up to date)"));
+    }
+
+    #[test]
+    fn a_crate_clippy_didnt_finish_is_never_clean() {
+        // `bad`'s build script fails while `good` checks with a warning: the run fails, only `good` was checked
+        let crates = vec![(ComponentId::new("acme.rs", "good"), "good".to_string()), (ComponentId::new("acme.rs", "bad"), "bad".to_string())];
+        let stdout = [
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///w/bad#0.1.0","target":{"kind":["custom-build"],"name":"build-script-build"},"fresh":false}"#,
+            r#"{"reason":"compiler-message","package_id":"path+file:///w/good#0.1.0","message":{"level":"warning","message":"unused variable: `x`","rendered":"warning: unused variable: `x`\n","code":{"code":"unused_variables"},"children":[]}}"#,
+            r#"{"reason":"compiler-message","package_id":"path+file:///w/good#0.1.0","message":{"level":"warning","message":"1 warning emitted","rendered":"","code":null,"children":[]}}"#,
+            r#"{"reason":"compiler-artifact","package_id":"path+file:///w/good#0.1.0","target":{"kind":["lib"],"name":"good"},"fresh":false}"#,
+            r#"{"reason":"build-finished","success":false}"#,
+        ]
+        .join("\n");
+        let stderr = "error: failed to run custom build command for `bad v0.1.0 (/w/bad)`\n";
+        let r = clippy_results(&stdout, false, stderr, &crates);
+        assert_eq!((r[0].errors, r[0].warnings), (0, 1), "good: its warning, checked");
+        assert_eq!((r[1].errors, r[1].warnings), (1, 0), "bad: failed, never 0 errors");
+        assert!(r[1].output.contains("failed to run custom build command"), "{}", r[1].output);
+        // a run that succeeded: every crate as its findings say
+        let ok = [stdout.lines().nth(1).unwrap(), r#"{"reason":"build-finished","success":true}"#].join("\n");
+        let r = clippy_results(&ok, true, "", &crates);
+        assert_eq!((r[0].errors, r[0].warnings, r[1].errors, r[1].warnings), (0, 1, 0, 0));
+        // a run that failed before checking anything (a manifest it can't read): each crate failed
+        let r = clippy_results("", false, "error: failed to parse manifest\n", &crates);
+        assert!(r.iter().all(|r| r.errors == 1 && r.output.contains("failed to parse manifest")));
     }
 
     #[test]

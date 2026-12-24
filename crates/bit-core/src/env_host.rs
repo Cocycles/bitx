@@ -16,7 +16,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
-const SCRIPT: &str = include_str!("env_host.js");
+// (deps_cache_guard.js appended: the Babel name resolution an old env's compiler needs, shared with the build host)
+const SCRIPT: &str = concat!(include_str!("env_host.js"), include_str!("deps_cache_guard.js"));
 
 struct Proc {
     child: Child,
@@ -183,11 +184,22 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
     cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string());
-    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // (its own process group, stopped with bitx however bitx ends - what the env's code started too)
     crate::children::own_tree(&mut cmd);
-    let child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
+    let mut child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
     crate::children::register_tree(&child);
+    // what the env's code prints goes on to the terminal as it did, and its warnings and errors into bitx.log
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            crate::diag::host::HostLog::tee("env host", err, |bytes| {
+                use std::io::Write;
+                let mut e = std::io::stderr().lock();
+                let _ = e.write_all(bytes);
+                let _ = e.flush();
+            })
+        });
+    }
     let tracked = crate::diag::proc::track(&cmd, child.id());
     crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
     Ok(start(child, script, tracked))
@@ -331,6 +343,43 @@ mod tests {
         let host = stand_in(script, Duration::from_secs(1));
         let r = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/slow" })).unwrap();
         assert_eq!(r["ok"], true);
+    }
+
+    /// An env's Babel compiler whose build task's base (`@teambit/compilation.compiler-task`) requires a Bit core aspect
+    /// that isn't linked (an import's install on a machine without Bit's runtime): the compiler still loads and
+    /// transpiles. A missing package that isn't a core aspect still fails the compile.
+    #[test]
+    fn a_compiler_whose_task_needs_an_unlinked_core_aspect_still_transpiles() {
+        let base = std::env::temp_dir().join(format!("bitx-env-host-core-aspect-{}", uuid::Uuid::new_v4().simple()));
+        let env = base.join("env");
+        let write = |rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let task = |missing: &str| {
+            write("env/node_modules/@teambit/compilation.compiler-task/package.json", r#"{ "name": "@teambit/compilation.compiler-task", "main": "dist/index.js" }"#);
+            write("env/node_modules/@teambit/compilation.compiler-task/dist/index.js", &format!("require('{missing}');\nexports.CompilerTask = class {{}};\n"));
+        };
+        write("env/package.json", r#"{ "name": "env" }"#);
+        write("env/node_modules/@teambit/compilation.babel-compiler/package.json", r#"{ "name": "@teambit/compilation.babel-compiler", "main": "dist/index.js" }"#);
+        // (as the real package: the compiler, then its task on compiler-task)
+        write("env/node_modules/@teambit/compilation.babel-compiler/dist/index.js", "exports.BabelCompiler = require('./babel-compiler').BabelCompiler;\nexports.BabelTask = require('./babel-task').BabelTask;\n");
+        write("env/node_modules/@teambit/compilation.babel-compiler/dist/babel-task.js", "const { CompilerTask } = require('@teambit/compilation.compiler-task');\nexports.BabelTask = { create: () => CompilerTask.from({}) };\n");
+        write(
+            "env/node_modules/@teambit/compilation.babel-compiler/dist/babel-compiler.js",
+            "exports.BabelCompiler = class { static create() { return new this(); } isFileSupported() { return true; } transpileFile(c, o) { return [{ outputText: c.toUpperCase(), outputPath: o.filePath.replace(/\\.ts$/, '.js') }]; } };\n",
+        );
+        let job = || serde_json::json!({ "type": "babel", "envDir": env, "babelConfig": base.join("babel.config.js"), "file": "a.ts", "componentDir": base, "content": "export const a = 1;" });
+        // (a core aspect no Bit runtime has either: the same with or without one on this machine)
+        task("@teambit/bitx-no-such-core-aspect");
+        let r = EnvHost::new().call(job()).unwrap();
+        assert_eq!(r["outputs"][0]["path"], "a.js", "{r}");
+        assert_eq!(r["outputs"][0]["text"], "EXPORT CONST A = 1;", "{r}");
+        task("@teambit/toolbox.no-such-package");
+        let e = EnvHost::new().call(job()).unwrap_err().to_string();
+        assert!(e.contains("@teambit/toolbox.no-such-package"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

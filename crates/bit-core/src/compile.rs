@@ -3,7 +3,7 @@
 //! (`compiler()` → TypescriptCompiler + tsconfig chain / Babel / MDX), like legacy's TypescriptCompiler
 //! `transpileFile` (one file at a time, no type check) and BabelCompiler.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::program::BIT;
 use crate::platform::Canonical;
 use std::fs;
@@ -152,6 +152,8 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
+    // (each component's env, for its compile error in bitx.log)
+    let env_of: HashMap<String, String> = targets.iter().map(|t| (t.id.to_string(), t.env.as_ref().map(|(e, v)| format!("{e}@{v}")).unwrap_or_else(|| "no env".into()))).collect();
     // manifest mode: a package with its own build script builds itself (bitx build runs it) - its output is its
     // own dist/, linked as it is; compiling it here would put an env's output in its place
     let (targets, own_build): (Vec<Target>, Vec<Target>) = if ws.is_manifest_mode() {
@@ -402,6 +404,10 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     if report.compiled > 0 && targets.iter().any(|t| env_main_file(&nm.join(&t.package_name)).is_some()) {
         host.restart();
     }
+    // (this pass's: the envs' own pass logged its)
+    for line in compile_error_lines(&report.errors, &env_of) {
+        crate::progress::log_file(&line);
+    }
     if let Some(first) = envs_first {
         report.compiled += first.compiled;
         report.up_to_date += first.up_to_date;
@@ -452,6 +458,43 @@ fn envs_workspace_closure(ws: &Workspace, targets: &[Target], all_dirs: &[String
         }
     }
     seen.into_iter().collect()
+}
+
+/// A compile's errors for bitx.log, one line per env (`env_of`: component id → env): how many failed, and the first few
+/// with their error's first line. One the process logged before as it is (a watch compiling the same broken file
+/// again) isn't logged again.
+fn compile_error_lines(errors: &[(ComponentId, String)], env_of: &HashMap<String, String>) -> Vec<String> {
+    static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let lines = group_compile_errors(errors, env_of);
+    let mut logged = LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+    let logged = logged.get_or_insert_with(HashSet::new);
+    lines.into_iter().filter(|l| logged.insert(l.clone())).collect()
+}
+
+/// How many components of a compile error list it names in full, per env.
+const COMPILE_ERRORS_NAMED: usize = 5;
+
+fn group_compile_errors(errors: &[(ComponentId, String)], env_of: &HashMap<String, String>) -> Vec<String> {
+    let mut by_env: BTreeMap<&str, Vec<&(ComponentId, String)>> = BTreeMap::new();
+    for e in errors {
+        let env = env_of.get(&e.0.to_string()).map(String::as_str).unwrap_or("unknown env");
+        by_env.entry(env).or_default().push(e);
+    }
+    by_env
+        .into_iter()
+        .map(|(env, list)| {
+            let n = list.len();
+            let mut line = format!("compile: {n} component{} with {env} failed to compile", if n == 1 { "" } else { "s" });
+            for (id, why) in list.iter().take(COMPILE_ERRORS_NAMED) {
+                let first = why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("failed");
+                line.push_str(&format!("\n  {id}: {}", crate::progress::clip(first, 300)));
+            }
+            if n > COMPILE_ERRORS_NAMED {
+                line.push_str(&format!("\n  … and {} more", n - COMPILE_ERRORS_NAMED));
+            }
+            line
+        })
+        .collect()
 }
 
 const LAST: &str = ".bitx-compile-last.json";
@@ -561,9 +604,6 @@ fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
             None => return true,
         },
     };
-    if legacy_load_failure(&dir).is_some() {
-        return true;
-    }
     dir_has_get_compiler(&dir, 0)
 }
 
@@ -1023,6 +1063,37 @@ fn not_installed_suffix() -> String {
     format!(" is not installed (run {BIT} install)")
 }
 
+/// What's said of an env whose package is built but has no env file (`*.bit-env.js`): an older aspect-based env bitx
+/// can't load natively yet - no command changes that.
+pub const NO_ENV_FILE_NOTE: &str = "an aspect-based env with no env file, which bitx can't load natively yet";
+
+/// Whether the env package in `dir` is built (a `dist`) but has no env file: an older aspect-based env bitx can't load
+/// ([`NO_ENV_FILE_NOTE`]), not a workspace env waiting for its compile (no `dist` yet).
+pub fn built_without_env_file(dir: &Path) -> bool {
+    dir.join("dist").is_dir() && env_main_file(dir).is_none()
+}
+
+/// The components of `unsupported` (component, why) left without a compiler because their env's package is built with
+/// no env file ([`built_without_env_file`]), each with that env's id (its package's `componentId`, else its package
+/// name).
+pub fn envs_without_env_file(unsupported: &[(ComponentId, String)]) -> Vec<(ComponentId, String)> {
+    unsupported
+        .iter()
+        .filter_map(|(id, why)| {
+            let dir = Path::new(why.strip_prefix("no env file in ")?);
+            if !built_without_env_file(dir) {
+                return None;
+            }
+            let pkg: Value = serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()?;
+            let env = match (pkg["componentId"]["scope"].as_str(), pkg["componentId"]["name"].as_str()) {
+                (Some(scope), Some(name)) => format!("{scope}/{name}"),
+                _ => pkg["name"].as_str()?.to_string(),
+            };
+            Some((id.clone(), env))
+        })
+        .collect()
+}
+
 /// The components of `unsupported` (component, why) left without a compiler by an env that isn't installed, each with
 /// that env's id (no version): the components on it, and those on a workspace env that has no env file - not built,
 /// as its own env is one that isn't installed - and so on down such a chain.
@@ -1081,14 +1152,10 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
         None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!(not_installed(env, version)))?,
     };
-    // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
-    // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
-    // compiler
-    if let Some(why) = legacy_load_failure(&dir) {
-        let mut p = env_profile(ws, nm, "teambit.harmony/node", "", ws_envs)?;
-        p.label = format!("{} - {env} doesn't load in Bit ({why}): its components fall back to teambit.harmony/node", p.label);
-        return Ok(p);
-    }
+    // (an old aspect env asking its Babel compiler for a build task, `babelCompiler.createTask()`, which Bit 2.2.164's
+    // compilers no longer have, is compiled with its own Babel too: bitx's runtime scripts give the compiler that
+    // method back - shimBabelCreateTask, deps_cache_guard.js - so the env loads and builds as its own, not as
+    // teambit.harmony/node's TypeScript)
     // an env file bitx can't read is still the env's: kept as unreadable, so its own compiler is asked through the
     // env host (a package with no env file at all stays unsupported, skipped as before)
     let has_env_file = env_main_file(&dir).is_some();
@@ -1100,39 +1167,6 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     });
     p.env_dir = Some(dir);
     Ok(p)
-}
-
-/// Why Bit 2.2.164 can't load an env, when it can't: an aspect-style env (a `*.main.runtime.js` provider, no
-/// `*.bit-env.js`) that asks a compiler instance for its build task (`babel.createCompiler(…).createTask()`) - a
-/// method Bit's compilers no longer have, so the provider throws and the env never loads (silently, or as
-/// NonLoadedEnv: "babelCompiler.createTask is not a function").
-fn legacy_load_failure(dir: &Path) -> Option<String> {
-    if env_main_file(dir).is_some() {
-        return None;
-    }
-    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("dist")).ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".main.runtime.js")).collect();
-    files.sort();
-    for f in files {
-        let Ok(src) = fs::read_to_string(&f) else { continue };
-        // `const babelCompiler = babel.createCompiler({…})` … `babelCompiler.createTask()`
-        let mut rest = src.as_str();
-        while let Some(i) = rest.find(".createTask()") {
-            let before = &rest[..i];
-            let start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0);
-            let var = &before[start..];
-            rest = &rest[i + ".createTask()".len()..];
-            if var.is_empty() {
-                continue;
-            }
-            let assigned = [format!("{var} = "), format!("{var}="), format!("{var} =")].iter().any(|a| {
-                src.match_indices(a.as_str()).any(|(k, _)| src[k..].lines().next().is_some_and(|l| l.contains("createCompiler(")))
-            });
-            if assigned {
-                return Some(format!("{var}.createTask is not a function"));
-            }
-        }
-    }
-    None
 }
 
 /// What the build's declaration step needs of each component its env compiles with TypeScript: (id, rootDir, package
@@ -1845,6 +1879,32 @@ fn split_package(spec: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    /// A compile's errors in bitx.log: one line per env, the first few components with their error's first line.
+    #[test]
+    fn compile_errors_are_logged_per_env() {
+        let id = |s: &str| crate::models::ComponentId::parse(s).0;
+        let mut errors = vec![(id("acme.ui/button"), "\n  SyntaxError: Unexpected token (3:4)\n    at parse".to_string()), (id("acme.docs/intro"), "mdx: bad attribute".to_string())];
+        for i in 0..6 {
+            errors.push((id(&format!("acme.ui/c{i}")), format!("error {i}")));
+        }
+        let mut env_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        env_of.insert(errors[0].0.to_string(), "teambit.react/react-env@1.0.132".into());
+        env_of.insert(errors[1].0.to_string(), "teambit.mdx/mdx-env@2.0.83".into());
+        for e in &errors[2..] {
+            env_of.insert(e.0.to_string(), "teambit.react/react-env@1.0.132".into());
+        }
+        let lines = super::group_compile_errors(&errors, &env_of);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], format!("compile: 1 component with teambit.mdx/mdx-env@2.0.83 failed to compile\n  {}: mdx: bad attribute", errors[1].0));
+        assert!(lines[1].starts_with(&format!("compile: 7 components with teambit.react/react-env@1.0.132 failed to compile\n  {}: SyntaxError: Unexpected token (3:4)\n", errors[0].0)), "{}", lines[1]);
+        assert!(lines[1].ends_with("\n  … and 2 more"), "{}", lines[1]);
+        // a watch compiling the same broken file again: logged once
+        let once = super::compile_error_lines(&errors[..1], &env_of);
+        assert_eq!(once.len(), 1);
+        assert!(super::compile_error_lines(&errors[..1], &env_of).is_empty());
+        assert!(super::group_compile_errors(&[], &env_of).is_empty());
+    }
+
     /// An env handing TypescriptCompiler its own TypeScript compiles with that one (resolved from its env file), one
     /// that doesn't with the compiler package's - as legacy's TypescriptCompiler takes `options.typescript ?? ts`.
     #[test]
@@ -1901,20 +1961,20 @@ mod tests {
     }
 
     /// An aspect-style env whose provider asks its Babel compiler for a build task (`babelCompiler.createTask()`, a
-    /// method Bit's compilers no longer have) doesn't load in Bit: its components are on teambit.harmony/node. One
-    /// that doesn't, or a modern env, loads.
+    /// method Bit 2.2.164's compilers no longer have, which bitx's runtime scripts give back) compiles with its own
+    /// Babel config, as one that doesn't ask - not with teambit.harmony/node's TypeScript.
     #[test]
-    fn envs_bit_cannot_load() {
-        let provider = |extra: &str| format!("static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}");
+    fn an_old_env_asking_for_its_babel_task_compiles_with_its_own_babel() {
+        let provider = |extra: &str| format!("const babelConfig = require('./babel.config.json');\nclass MyEnv {{\n  static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}\n}}\n");
         let dir = std::env::temp_dir().join(format!("bitx-old-env-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(dir.join("dist")).unwrap();
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
-        assert_eq!(super::legacy_load_failure(&dir).as_deref(), Some("babelCompiler.createTask is not a function"));
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider("")).unwrap();
-        assert_eq!(super::legacy_load_failure(&dir), None);
-        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
-        std::fs::write(dir.join("dist/my.bit-env.js"), "export class MyEnv {}\n").unwrap();
-        assert_eq!(super::legacy_load_failure(&dir), None);
+        std::fs::write(dir.join("dist/babel.config.json"), r#"{ "presets": ["@babel/preset-react"] }"#).unwrap();
+        for extra in [", react.overrideCompilerTasks([babelCompiler.createTask()])", ""] {
+            std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(extra)).unwrap();
+            let profile = super::env_dir_profile(&dir, 0).unwrap();
+            let super::CompilerKind::Babel { config } = profile.kind else { panic!("{extra}: {:?}", profile.kind) };
+            assert_eq!(config, dir.join("dist/babel.config.json"), "{extra}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2154,6 +2214,29 @@ pub(crate) fn walkdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod env_not_installed_tests {
     use super::*;
+
+    /// A built env package with no env file (an older aspect-based env) is named by its componentId; one without its
+    /// build (a workspace env not compiled yet) and one with an env file aren't.
+    #[test]
+    fn components_on_a_built_env_without_an_env_file() {
+        let base = std::env::temp_dir().join(format!("bitx-no-env-file-{}", uuid::Uuid::new_v4().simple()));
+        let old = base.join("old-env");
+        fs::create_dir_all(old.join("dist")).unwrap();
+        fs::write(old.join("dist/old.main.runtime.js"), "").unwrap();
+        fs::write(old.join("package.json"), r#"{ "name": "@acme/envs.old", "componentId": { "scope": "acme.envs", "name": "old" } }"#).unwrap();
+        let unbuilt = base.join("unbuilt-env");
+        fs::create_dir_all(&unbuilt).unwrap();
+        fs::write(unbuilt.join("package.json"), r#"{ "name": "@acme/envs.unbuilt" }"#).unwrap();
+        let modern = base.join("modern-env");
+        fs::create_dir_all(modern.join("dist")).unwrap();
+        fs::write(modern.join("dist/modern.bit-env.js"), "").unwrap();
+        assert!(built_without_env_file(&old) && !built_without_env_file(&unbuilt) && !built_without_env_file(&modern));
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let why = |d: &Path| format!("no env file in {}", d.display());
+        let unsupported = vec![(id("acme.design/a"), why(&old)), (id("acme.design/b"), why(&unbuilt)), (id("acme.design/c"), "a Vue compiler".to_string())];
+        assert_eq!(envs_without_env_file(&unsupported), vec![(id("acme.design/a"), "acme.envs/old".to_string())]);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     /// Components with no compiler because an env isn't installed: on it, and on a workspace env that couldn't be
     /// built because its own env is that one (its package has no env file) - attributed to the missing env; any

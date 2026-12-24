@@ -56,8 +56,10 @@ pub fn clear_cache(ws: Option<&Workspace>) -> ClearReport {
         let nm = ws.root.join("node_modules");
         remove("compile cache", &nm.join(".bitx-compile.json"));
         remove("install state (the next install plans everything again)", &nm.join(".bitx-install.json"));
-        remove("build task cache (preview bundles, lint results)", &crate::task_cache::workspace_dir(ws));
+        remove("build task cache (preview bundles, lint and test results, compile output)", &crate::task_cache::workspace_dir(ws));
     }
+    // (the environments the task cache saw, for its debug log's diff: every workspace's)
+    remove("build task cache's environment names", &crate::task_cache::environments_dir());
     remove("scope URLs", &crate::platform::bitx_dir().join("scope-urls.json"));
     remove("Node's compile cache", &crate::env_host::node_compile_cache());
     // what ~/.bitx keeps that nothing uses: earlier runtime generations, store entries no install used for 30 days,
