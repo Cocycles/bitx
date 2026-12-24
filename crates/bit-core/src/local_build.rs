@@ -1422,6 +1422,19 @@ fn output_tail(output: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn run_teed_returns_when_the_command_exits_though_a_process_it_left_holds_the_output() {
+        let mut cmd = std::process::Command::new("sh");
+        // (the background sleep keeps both pipes open after sh exits)
+        cmd.args(["-c", "echo out; echo err >&2; sleep 5 & exit 3"]);
+        let t = std::time::Instant::now();
+        let (ok, stdout, stderr) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(!ok);
+        assert_eq!((stdout.as_str(), stderr.as_str()), ("out\n", "err\n"));
+    }
+
     use super::*;
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.
@@ -1605,8 +1618,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                             let ok = if name == "test" {
                                 // (its tests' output read for their results as it's shown)
                                 let start = now();
-                                let (ok, output) = run_teed(cmd).unwrap_or((false, String::new()));
-                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_results(&output), ok, Some(start)));
+                                let (ok, stdout, stderr) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
+                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_results(&stdout, &stderr), ok, Some(start)));
                                 ok
                             } else {
                                 cmd.stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success())
@@ -1700,7 +1713,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
                 Vec::new()
             } else {
-                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
+                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests, true)) {
                     Ok(run) => {
                         tests_of.borrow_mut().extend(run.results);
                         if run.passed { Vec::new() } else { with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect() }
@@ -1755,7 +1768,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
             // its test results, as legacy's TesterTask records them: the tester's aspectsData (Bit Cloud's Tests tab)
-            // and a JUnit artifact
+            // and a JUnit artifact - its task the pipeline's test task that ran them (`<lang>:test`, as the wheel's is
+            // `<lang>:wheel`), not legacy's teambit.defender/tester:TestComponents, which this pipeline has no task of
             let mut aspects_data = Vec::new();
             if let Some(tests) = tests_of.borrow().get(dir) {
                 aspects_data.push(tests.aspect_data());
@@ -1779,26 +1793,50 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     Ok(report)
 }
 
-/// `cmd` run with its stdout and stderr in one stream, shown (on stderr, as it comes) and kept: whether it succeeded,
-/// and its output.
-fn run_teed(mut cmd: std::process::Command) -> std::io::Result<(bool, String)> {
-    use std::io::{BufRead, Write};
-    let (reader, writer) = std::io::pipe()?;
-    cmd.stdin(std::process::Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
+/// How long [`run_teed`] still reads once its command exited: a process it left behind (a test's helper) may hold
+/// the output open.
+const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept:
+/// whether it succeeded, its stdout and its stderr. Done when the command exits - what its output brings within
+/// `drain` after that is kept, a process it left holding the output doesn't hold the build.
+fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, String, String)> {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
-    // (the command's copies of the pipe's writing end closed: the read ends with the child's output)
-    drop(cmd);
-    let mut kept = Vec::new();
-    let mut reader = std::io::BufReader::new(reader);
-    let mut line = Vec::new();
-    let mut err = std::io::stderr();
-    while reader.read_until(b'\n', &mut line)? > 0 {
-        let _ = err.write_all(&line);
-        kept.extend_from_slice(&line);
-        line.clear();
+    // each stream read on its own thread: shown, and kept (the only copy)
+    type Kept = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
+    fn tee(mut src: impl Read + Send + 'static, show: fn(&[u8])) -> Kept {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (done, rx) = std::sync::mpsc::channel();
+        let k = kept.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = src.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                show(&buf[..n]);
+                k.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+            }
+            let _ = done.send(());
+        });
+        (kept, rx)
     }
-    let status = child.wait()?;
-    Ok((status.success(), String::from_utf8_lossy(&kept).into_owned()))
+    let out = child.stdout.take().map(|s| tee(s, |b| drop(std::io::stdout().write_all(b))));
+    let err = child.stderr.take().map(|s| tee(s, |b| drop(std::io::stderr().write_all(b))));
+    let status = child.wait();
+    let until = std::time::Instant::now() + drain;
+    let take = |k: Option<Kept>| {
+        k.map(|(kept, rx)| {
+            let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+            String::from_utf8_lossy(&kept.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+        })
+        .unwrap_or_default()
+    };
+    let (stdout, stderr) = (take(out), take(err));
+    Ok((status?.success(), stdout, stderr))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

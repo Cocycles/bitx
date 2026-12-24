@@ -189,8 +189,8 @@ pub trait CoreEnv: Sync {
         Ok(())
     }
     /// Run the components' tests (`specs`: per component, its test files relative to the workspace): whether they
-    /// passed, and each component's results as its tool reported them.
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun>;
+    /// passed, and (`record`: a build, which records them) each component's results as its tool reported them.
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun>;
 
     /// The isolated builds of the components into `out` (as CI and Ripple build them; `dirs`: rootDir and unit
     /// name), each result handed to `done` as it finishes.
@@ -467,7 +467,7 @@ impl CoreEnv for Python {
     fn test_ready(&self, ws: &Workspace) -> Result<()> {
         crate::python::pytest(&ws.root).map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
         // (the repository's own test command, when its root pyproject.toml declares one)
         let start = crate::local_build::now();
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Python, components)) {
@@ -475,21 +475,29 @@ impl CoreEnv for Python {
         }
         let python = crate::python::pytest(&ws.root)?;
         let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
-        // (pytest's JUnit report too - xunit1 keeps each case's file - split into the components' results)
-        let junit = std::env::temp_dir().join(format!("bitx-pytest-{}.xml", uuid::Uuid::new_v4().simple()));
-        let status = crate::test_runner::exec(
-            std::process::Command::new(python)
-                .args(["-m", "pytest"])
-                .args(specs)
-                .arg(format!("--junitxml={}", junit.display()))
-                .args(["-o", "junit_family=xunit1"])
-                .env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache"))
-                .current_dir(&ws.root),
-        )?;
-        let xml = std::fs::read_to_string(&junit).unwrap_or_default();
-        let _ = std::fs::remove_file(&junit);
-        let passed = status.success();
-        let results = crate::tests_result::pytest_results(&xml, components).into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect();
+        let mut cmd = std::process::Command::new(python);
+        cmd.args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root);
+        // a build's run: pytest's JUnit report too, split into the components' results - written where the
+        // repository's options say, else in the scope's tmp (kept: pytest names it in its output)
+        let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
+        let report = record.then(|| crate::tests_result::pytest_report(&ws.root, &dirs, ws.scope_path.join("tmp").join("tests").join("pytest-junit.xml")));
+        let read_from = match &report {
+            Some(crate::tests_result::PytestReport::Ours(p)) => {
+                let _ = std::fs::remove_file(p);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                cmd.arg(format!("--junitxml={}", p.display()));
+                Some(p.clone())
+            }
+            Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p.clone()),
+            Some(crate::tests_result::PytestReport::Off) | None => None,
+        };
+        let since = std::time::SystemTime::now();
+        let passed = crate::test_runner::exec(&mut cmd)?.success();
+        // (theirs only as this run wrote it)
+        let xml = read_from.filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|m| m >= since - std::time::Duration::from_secs(2))).and_then(|p| std::fs::read_to_string(p).ok());
+        let results = xml.map(|x| crate::tests_result::pytest_results(&x, components).into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect()).unwrap_or_default();
         Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -666,18 +674,26 @@ impl CoreEnv for Java {
     fn test_label(&self, ws: &Workspace) -> String {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], record: bool) -> Result<TestRun> {
         let start = crate::local_build::now();
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
-        // (each module's JUnit reports - Surefire's, Gradle's - read after the run: earlier runs' removed first)
-        for d in &dirs {
-            crate::tests_result::clear_jvm_reports(&ws.root.join(d));
+        // a build's run: each module's JUnit reports read after it (its build tool's: Surefire's, cleared first - it
+        // never removes one - or Gradle's, which it replaces itself)
+        let gradle_module = |d: &String| {
+            let abs = ws.root.join(d);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            crate::java::root_tool(&root) == Some(crate::java::BuildTool::Gradle)
+        };
+        if record {
+            for d in dirs.iter().filter(|d| !gradle_module(d)) {
+                crate::tests_result::clear_surefire_reports(&ws.root.join(d));
+            }
         }
         let mut ok = true;
         for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
             ok &= crate::java::test(&root, &rels)?;
         }
-        let results = dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d)), ok, Some(start)))).collect();
+        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d)), ok, Some(start)))).collect() };
         Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -889,7 +905,7 @@ impl CoreEnv for Cargo {
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
         crate::tools::require(crate::tools::Tool::Cargo, "building and testing crates").map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)], _record: bool) -> Result<TestRun> {
         let start = crate::local_build::now();
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Cargo, components)) {

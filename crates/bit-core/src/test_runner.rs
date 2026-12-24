@@ -309,7 +309,7 @@ fn run_tester(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<O
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
             let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();
-            return crate::core_envs::of(*t).test(ws, &components).map(|r| Some(if r.passed { 0 } else { 1 }));
+            return crate::core_envs::of(*t).test(ws, &components, false).map(|r| Some(if r.passed { 0 } else { 1 }));
         }
         Runner::Vitest { bin, config } => {
             // Bit's VitestTester config (globals, jsdom, …) merged with the env's, like legacy

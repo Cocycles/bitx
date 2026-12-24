@@ -22,7 +22,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A build of Python, Java/Kotlin and Rust components (`sign`, as Ripple runs it) records each component's test results
   as Bit records them - the tester's builder data and a `junit` artifact - so the component's Tests tab on Bit Cloud
   and in `bitx start` lists its tests, file by file, with their failures. Read from each language's own tools: pytest's
-  JUnit report, Maven Surefire's and Gradle's reports, and `cargo test`'s output (no durations there). A repository's
+  JUnit report (where the repository's pytest options write one, if they do), Maven Surefire's and Gradle's reports, and `cargo test`'s output (no durations there). A repository's
   own test command records only whether it passed.
 
 ### Changed

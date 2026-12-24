@@ -166,31 +166,81 @@ fn chrono_iso(ms: u64) -> Option<String> {
 pub struct JunitCase {
     pub classname: String,
     pub name: String,
-    /// pytest's `file` attribute (xunit1), relative to its rootdir
-    pub file: Option<String>,
     /// milliseconds
     pub duration: Option<f64>,
     /// passed | failed | skipped
     pub status: &'static str,
     /// a failure's or error's message and details
     pub message: Option<String>,
-    /// an `<error>` rather than a `<failure>` (pytest: a collection error, with an empty classname)
+    /// an `<error>` rather than a `<failure>`
     pub error: bool,
+    /// the `message` attribute of its `<failure>`, `<error>` or `<skipped>` (pytest: `collection failure`)
+    pub kind: Option<String>,
 }
 
-/// The test cases of a JUnit XML report (`<testsuites>` or a `<testsuite>`, suites nested or not); none for XML that
-/// doesn't parse.
-pub fn parse_junit(xml: &str) -> Vec<JunitCase> {
-    let Ok(doc) = roxmltree::Document::parse(xml) else { return Vec::new() };
-    doc.descendants()
+/// Whether XML 1.0 can't carry character `n`, even as a character reference.
+fn illegal_xml_char(n: u32) -> bool {
+    (n < 0x20 && !matches!(n, 0x9 | 0xA | 0xD)) || n == 0xFFFE || n == 0xFFFF || (0xD800..=0xDFFF).contains(&n)
+}
+
+/// A control character's stand-in while the XML parses (U+E000 + its code), put back by [`restore`].
+fn stand_in(n: u32) -> char {
+    if n < 0x20 { char::from_u32(0xE000 + n).unwrap_or('\u{FFFD}') } else { '\u{FFFD}' }
+}
+
+/// Report XML XML 1.0 can parse: the control characters a test's output brings (Surefire writes ANSI colours'
+/// escape as `&#27;`), as references or raw, become stand-ins.
+fn sanitize_xml(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(i) = rest.find("&#") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let (radix, digits) = match after.strip_prefix(['x', 'X']) {
+            Some(h) => (16, h),
+            None => (10, after),
+        };
+        let end = digits.find(';').filter(|e| *e > 0 && *e <= 8);
+        match end.and_then(|e| u32::from_str_radix(&digits[..e], radix).ok().map(|n| (e, n))) {
+            Some((e, n)) if illegal_xml_char(n) => {
+                out.push(stand_in(n));
+                rest = &digits[e + 1..];
+            }
+            _ => {
+                out.push_str("&#");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    if out.chars().any(|c| illegal_xml_char(c as u32)) {
+        out = out.chars().map(|c| if illegal_xml_char(c as u32) { stand_in(c as u32) } else { c }).collect();
+    }
+    out
+}
+
+/// Text read from sanitized XML: its control characters back, then terminal colours stripped.
+fn restore(s: &str) -> String {
+    let back: String = s.chars().map(|c| if ('\u{E000}'..'\u{E020}').contains(&c) { char::from_u32(c as u32 - 0xE000).unwrap_or(c) } else { c }).collect();
+    crate::test_runner::strip_ansi(&back)
+}
+
+/// The test cases of a JUnit XML report (`<testsuites>` or a `<testsuite>`, suites nested or not), or why it can't be
+/// read.
+pub fn parse_junit(xml: &str) -> Result<Vec<JunitCase>, String> {
+    let xml = sanitize_xml(xml);
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| e.to_string())?;
+    Ok(doc
+        .descendants()
         .filter(|n| n.has_tag_name("testcase"))
         .map(|n| {
             let child = |tag: &str| n.children().find(|c| c.has_tag_name(tag));
             let failure = child("failure").or_else(|| child("error"));
             let skipped = child("skipped");
             let message = failure.map(|f| {
-                let msg = f.attribute("message").unwrap_or_default().trim();
-                let text = f.text().unwrap_or_default().trim();
+                let msg = restore(f.attribute("message").unwrap_or_default());
+                let text = restore(f.text().unwrap_or_default());
+                let (msg, text) = (msg.trim(), text.trim());
                 // (the details usually repeat the message: Surefire's stack trace starts with it)
                 if text.is_empty() {
                     msg.to_string()
@@ -201,16 +251,16 @@ pub fn parse_junit(xml: &str) -> Vec<JunitCase> {
                 }
             });
             JunitCase {
-                classname: n.attribute("classname").unwrap_or_default().to_string(),
-                name: n.attribute("name").unwrap_or_default().to_string(),
-                file: n.attribute("file").map(String::from),
+                classname: restore(n.attribute("classname").unwrap_or_default()),
+                name: restore(n.attribute("name").unwrap_or_default()),
                 duration: n.attribute("time").and_then(|t| t.replace(',', "").parse::<f64>().ok()).map(|s| (s * 1000.0 * 1000.0).round() / 1000.0),
                 status: if failure.is_some() { "failed" } else if skipped.is_some() { "skipped" } else { "passed" },
                 error: failure.is_some_and(|f| f.has_tag_name("error")),
+                kind: failure.or(skipped).and_then(|f| f.attribute("message")).map(String::from),
                 message,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Cases grouped by their file, in the order first seen: `(file, cases)`.
@@ -227,39 +277,191 @@ fn by_file<T>(items: impl IntoIterator<Item = (String, T)>) -> Vec<(String, Vec<
 
 // ---- pytest ----------------------------------------------------------------------------------------------------
 
-/// pytest's JUnit XML (xunit1: each case's `file`, relative to pytest's rootdir) split per component: `components`
-/// are each component's directory and its test files, relative to the workspace. A case belongs to the test file its
-/// `file` ends with (whatever pytest's rootdir was); its file is then relative to the component's directory, its
-/// ancestors the classes its `classname` names after the module.
-pub fn pytest_results(xml: &str, components: &[(String, Vec<String>)]) -> Vec<(String, Vec<TestsFile>)> {
-    let cases = parse_junit(xml);
-    let norm = |p: &str| p.replace('\\', "/").trim_start_matches("./").to_string();
-    let owner = |file: &str| -> Option<(String, String)> {
-        let file = norm(file);
-        let mut best: Option<(usize, String, String)> = None;
-        for (dir, specs) in components {
-            for spec in specs {
-                let spec = norm(spec);
-                let matches = spec == file || spec.ends_with(&format!("/{file}")) || file.ends_with(&format!("/{spec}"));
-                if matches && best.as_ref().is_none_or(|(len, _, _)| spec.len() > *len) {
-                    let d = norm(dir);
-                    let rel = if d.is_empty() || d == "." { spec.clone() } else { spec.strip_prefix(&format!("{d}/")).unwrap_or(&spec).to_string() };
-                    best = Some((spec.len(), dir.clone(), rel));
+/// Where a pytest run's JUnit report is, for a build that records its results.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PytestReport {
+    /// bitx's: `--junitxml=<path>` added to the run
+    Ours(std::path::PathBuf),
+    /// the repository's own (its pytest options set `--junitxml`): read where they write it, nothing added
+    Theirs(std::path::PathBuf),
+    /// its pytest options turn the plugin off (`-p no:junitxml`): nothing recorded
+    Off,
+}
+
+/// The pytest options the repository sets (`addopts` of pytest.ini, pyproject.toml's `[tool.pytest.ini_options]` /
+/// `[tool.pytest]`, tox.ini, setup.cfg - at the root and in the components - and `PYTEST_ADDOPTS`), as words.
+fn pytest_addopts(root: &Path, dirs: &[String]) -> Vec<String> {
+    let mut text: Vec<String> = Vec::new();
+    let ini = |file: &Path, section: &str| -> Option<String> {
+        let src = std::fs::read_to_string(file).ok()?;
+        let mut inside = false;
+        let mut value: Option<String> = None;
+        for line in src.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                if value.is_some() {
+                    break;
+                }
+                inside = t == format!("[{section}]");
+                continue;
+            }
+            if !inside {
+                continue;
+            }
+            match &mut value {
+                // (a continuation line: indented)
+                Some(v) if line.starts_with([' ', '\t']) && !t.is_empty() => {
+                    v.push(' ');
+                    v.push_str(t);
+                }
+                Some(_) => break,
+                None => {
+                    if let Some((k, v)) = t.split_once('=') {
+                        if k.trim() == "addopts" {
+                            value = Some(v.trim().to_string());
+                        }
+                    }
                 }
             }
         }
-        best.map(|(_, d, r)| (d, r))
+        value
     };
+    let mut places: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
+    places.extend(dirs.iter().map(|d| root.join(d)));
+    for dir in places {
+        text.extend(ini(&dir.join("pytest.ini"), "pytest"));
+        text.extend(ini(&dir.join(".pytest.ini"), "pytest"));
+        text.extend(ini(&dir.join("tox.ini"), "pytest"));
+        text.extend(ini(&dir.join("setup.cfg"), "tool:pytest"));
+        let toml: Option<toml::Value> = std::fs::read_to_string(dir.join("pyproject.toml")).ok().and_then(|s| toml::from_str(&s).ok());
+        for table in [&["tool", "pytest", "ini_options"][..], &["tool", "pytest"][..]] {
+            let mut v = toml.as_ref();
+            for k in table {
+                v = v.and_then(|x| x.get(*k));
+            }
+            match v.and_then(|x| x.get("addopts")) {
+                Some(toml::Value::String(s)) => text.push(s.clone()),
+                Some(toml::Value::Array(a)) => text.extend(a.iter().filter_map(|x| x.as_str().map(|s| shell_quote(s)))),
+                _ => {}
+            }
+        }
+    }
+    text.extend(std::env::var("PYTEST_ADDOPTS").ok());
+    text.iter().flat_map(|t| shell_words(t)).collect()
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.contains([' ', '\t']) { format!("\"{s}\"") } else { s.to_string() }
+}
+
+/// A command line's words, quotes removed (as pytest's shlex splits addopts).
+fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut any = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                any = true;
+            }
+            None if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            None => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Where the run's JUnit report goes (`ours`: bitx's path), given the repository's pytest options.
+pub fn pytest_report(root: &Path, dirs: &[String], ours: std::path::PathBuf) -> PytestReport {
+    let words = pytest_addopts(root, dirs);
+    let mut theirs: Option<String> = None;
+    for (i, w) in words.iter().enumerate() {
+        let plugin = if w == "-p" { words.get(i + 1).map(String::as_str) } else { w.strip_prefix("-p") };
+        if plugin.is_some_and(|p| p.trim() == "no:junitxml") {
+            return PytestReport::Off;
+        }
+        for flag in ["--junitxml", "--junit-xml"] {
+            if let Some(v) = w.strip_prefix(&format!("{flag}=")) {
+                theirs = Some(v.to_string());
+            } else if w == flag {
+                theirs = words.get(i + 1).cloned();
+            }
+        }
+    }
+    match theirs {
+        // (relative to where pytest runs: the workspace root)
+        Some(p) => PytestReport::Theirs(root.join(p)),
+        None => PytestReport::Ours(ours),
+    }
+}
+
+/// pytest's JUnit XML (either family) split per component: `components` are each component's directory and its test
+/// files, relative to the workspace. A case belongs to the module that collected it - its `classname` is that
+/// module's path relative to pytest's rootdir, dotted, then its classes (a test a class inherits from a base class
+/// elsewhere is the collecting module's) - its file then relative to the component's directory. A module that
+/// couldn't be collected is its file's error. A report that can't be read is each test file's error.
+pub fn pytest_results(xml: &str, components: &[(String, Vec<String>)]) -> Vec<(String, Vec<TestsFile>)> {
+    let norm = |p: &str| p.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string();
+    let rel_of = |dir: &str, spec: &str| {
+        let d = norm(dir);
+        let s = norm(spec);
+        if d.is_empty() || d == "." { s } else { s.strip_prefix(&format!("{d}/")).map(String::from).unwrap_or(s) }
+    };
+    let cases = match parse_junit(xml) {
+        Ok(c) => c,
+        Err(e) => {
+            let why = format!("pytest's JUnit report couldn't be read: {e}");
+            return components.iter().map(|(d, specs)| (d.clone(), specs.iter().map(|s| TestsFile::errored(rel_of(d, s), why.clone())).collect())).collect();
+        }
+    };
+    // (spec, component dir) of every test file
+    let specs: Vec<(String, &String)> = components.iter().flat_map(|(d, s)| s.iter().map(move |s| (norm(s), d))).collect();
+    // what a case names: its classname, or for a collection error (no class) its module
+    let target = |c: &JunitCase| if c.classname.is_empty() { c.name.clone() } else { c.classname.clone() };
+    // the spec a dotted name is in, relative to the rootdir `prefix`: the longest module it starts with
+    let module_of = |name: &str, prefix: &str| -> Option<(usize, String)> {
+        let mut best: Option<(usize, String)> = None;
+        for (i, (s, _)) in specs.iter().enumerate() {
+            let under = if prefix.is_empty() { Some(s.as_str()) } else { s.strip_prefix(&format!("{prefix}/")) };
+            let Some(m) = under.map(|u| u.trim_end_matches(".py").replace('/', ".")) else { continue };
+            if (name == m || name.starts_with(&format!("{m}."))) && best.as_ref().is_none_or(|(_, b)| m.len() > b.len()) {
+                best = Some((i, m));
+            }
+        }
+        best
+    };
+    // pytest's rootdir, relative to the workspace: the one the most cases' modules are found under (the root first)
+    let mut prefixes: Vec<String> = vec![String::new()];
+    for (s, _) in &specs {
+        let mut p = s.as_str();
+        while let Some((parent, _)) = p.rsplit_once('/') {
+            if !prefixes.iter().any(|x| x == parent) {
+                prefixes.push(parent.to_string());
+            }
+            p = parent;
+        }
+    }
+    let prefix = prefixes.iter().map(|p| (cases.iter().filter(|c| module_of(&target(c), p).is_some()).count(), p)).fold((0, String::new()), |best, (n, p)| if n > best.0 { (n, p.clone()) } else { best }).1;
     let mut per: Vec<(String, Vec<(String, JunitCase)>)> = components.iter().map(|(d, _)| (d.clone(), Vec::new())).collect();
     for c in cases {
-        let Some(file) = c.file.clone() else { continue };
-        let Some((dir, rel)) = owner(&file) else { continue };
-        // (the module, as pytest names it in the classname: the file's path relative to its rootdir, dotted)
-        let module = norm(&file).trim_end_matches(".py").replace('/', ".");
+        let Some((i, module)) = module_of(&target(&c), &prefix) else { continue };
+        let (spec, dir) = &specs[i];
         let mut c = c;
         c.classname = c.classname.strip_prefix(&module).map(|r| r.trim_start_matches('.').to_string()).unwrap_or_default();
-        if let Some((_, list)) = per.iter_mut().find(|(d, _)| *d == dir) {
-            list.push((rel, c));
+        if let Some((_, list)) = per.iter_mut().find(|(d, _)| d == *dir) {
+            list.push((rel_of(dir, spec), c));
         }
     }
     per.into_iter()
@@ -267,11 +469,13 @@ pub fn pytest_results(xml: &str, components: &[(String, Vec<String>)]) -> Vec<(S
             let files = by_file(cases)
                 .into_iter()
                 .map(|(file, cases)| {
-                    // (a collection error: a case with no class, named after the module - the file couldn't run)
-                    if let Some(e) = cases.iter().find(|c| c.error && c.classname.is_empty() && c.name.contains('.')) {
+                    // (pytest's collection error: a case with no class, named after the module, its `<error>` saying
+                    // "collection failure" - the file couldn't run)
+                    if let Some(e) = cases.iter().find(|c| c.error && c.kind.as_deref() == Some("collection failure")) {
                         return TestsFile::errored(file, e.message.clone().unwrap_or_else(|| "collection failure".into()));
                     }
-                    let tests = cases.into_iter().map(|c| TestCase::new(split_nonempty(&c.classname, '.'), c.name, c.status, c.duration, c.message)).collect();
+                    // (a module skipped at collection: no tests)
+                    let tests = cases.into_iter().filter(|c| c.kind.as_deref() != Some("collection skipped")).map(|c| TestCase::new(split_nonempty(&c.classname, '.'), c.name, c.status, c.duration, c.message)).collect();
                     TestsFile::new(file, tests)
                 })
                 .collect();
@@ -286,41 +490,51 @@ fn split_nonempty(s: &str, sep: char) -> Vec<String> {
 
 // ---- JUnit (Surefire, Gradle) ----------------------------------------------------------------------------------
 
-/// The JUnit XML reports a module's last test run wrote: Surefire's (`target/surefire-reports`) and Gradle's
-/// (`build/test-results/test`).
-pub fn jvm_report_dirs(module: &Path) -> [std::path::PathBuf; 2] {
-    [module.join("target").join("surefire-reports"), module.join("build").join("test-results").join("test")]
+/// Where a module's test run writes its JUnit XML reports: Gradle's `build/test-results/test`, Surefire's
+/// `target/surefire-reports`.
+pub fn jvm_report_dir(module: &Path, gradle: bool) -> std::path::PathBuf {
+    if gradle { module.join("build").join("test-results").join("test") } else { module.join("target").join("surefire-reports") }
 }
 
-/// Removes a module's earlier JUnit reports, so what's read after a run is that run's (Gradle reruns a test task
-/// whose reports are gone).
-pub fn clear_jvm_reports(module: &Path) {
-    for dir in jvm_report_dirs(module) {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("TEST-") && n.ends_with(".xml") {
-                let _ = std::fs::remove_file(e.path());
+/// Removes a Maven module's earlier Surefire reports, so what's read after a run is that run's (Surefire never
+/// removes a report; Gradle replaces its own, and its test task stays up to date when they're kept).
+pub fn clear_surefire_reports(module: &Path) {
+    for e in std::fs::read_dir(jvm_report_dir(module, false)).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with("TEST-") && n.ends_with(".xml") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// A module's results from the JUnit reports its test run wrote: each class's tests in its source file (under the
+/// module's `src`, a test source root first; the class's path when there's none), nested classes as ancestors. A
+/// report that can't be read is its class's file's error.
+pub fn jvm_results(module: &Path, gradle: bool) -> Vec<TestsFile> {
+    let sources = source_files(&module.join("src"));
+    let file_of = |class_path: &str| {
+        let found: Vec<&String> = sources.iter().filter(|s| [".java", ".kt"].iter().any(|x| *s == &format!("{class_path}{x}") || s.ends_with(&format!("/{class_path}{x}")))).collect();
+        found.iter().find(|s| s.starts_with("test/")).or(found.first()).map(|s| format!("src/{s}"))
+    };
+    let mut reports: Vec<_> = std::fs::read_dir(jvm_report_dir(module, gradle)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).collect();
+    reports.sort();
+    let mut cases: Vec<JunitCase> = Vec::new();
+    let mut unreadable: Vec<TestsFile> = Vec::new();
+    for r in reports {
+        match std::fs::read_to_string(&r).map_err(|e| e.to_string()).and_then(|x| parse_junit(&x)) {
+            Ok(c) => cases.extend(c),
+            Err(e) => {
+                // (`TEST-com.acme.CalcTest.xml`: the class it reports)
+                let name = r.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let class = name.trim_start_matches("TEST-").trim_end_matches(".xml");
+                let class_path = class.split('$').next().unwrap_or(class).replace('.', "/");
+                unreadable.push(TestsFile::errored(file_of(&class_path).unwrap_or(class_path), format!("its test report {name} couldn't be read: {e}")));
             }
         }
     }
-}
-
-/// A module's results from the JUnit reports its run wrote: each class's tests in its source file (under the module's
-/// `src`, a test source root first; the class's path when there's none), nested classes as ancestors.
-pub fn jvm_results(module: &Path) -> Vec<TestsFile> {
-    let mut cases: Vec<JunitCase> = Vec::new();
-    for dir in jvm_report_dirs(module) {
-        let mut files: Vec<_> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).collect();
-        files.sort();
-        for f in files {
-            cases.extend(parse_junit(&std::fs::read_to_string(&f).unwrap_or_default()));
-        }
-    }
-    let sources = source_files(&module.join("src"));
-    jvm_files(cases, |class_path| {
-        let found: Vec<&String> = sources.iter().filter(|s| [".java", ".kt"].iter().any(|x| *s == &format!("{class_path}{x}") || s.ends_with(&format!("/{class_path}{x}")))).collect();
-        found.iter().find(|s| s.starts_with("test/")).or(found.first()).map(|s| format!("src/{s}"))
-    })
+    let mut files = jvm_files(cases, file_of);
+    files.extend(unreadable);
+    files
 }
 
 /// JUnit cases as test files: `file_of` maps a class's path (`com/acme/CalcTest`) to its source file.
@@ -357,12 +571,29 @@ fn source_files(dir: &Path) -> Vec<String> {
 
 // ---- libtest ---------------------------------------------------------------------------------------------------
 
-/// A crate's results from `cargo test`'s output (cargo's and libtest's, in one stream): each test binary's file from
-/// cargo's `Running <file> (…)` line (doc tests from their own `<file> - <item> (line n)` names), each test from
-/// libtest's `test <name> ... ok|FAILED|ignored`, a failure's text from its `---- <name> stdout ----` block. No
-/// durations (libtest reports none).
-pub fn libtest_results(output: &str) -> Vec<TestsFile> {
-    let output = crate::test_runner::strip_ansi(output);
+/// A test target cargo announces on stderr: `Running unittests src/lib.rs (…)` → (`src/lib.rs`, false), `Doc-tests x`
+/// → (``, true).
+fn cargo_target(line: &str) -> Option<(String, bool)> {
+    if !line.starts_with(' ') {
+        return None;
+    }
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("Running ") {
+        let rest = rest.strip_prefix("unittests ").unwrap_or(rest);
+        return Some((rest.rsplit_once(" (").map(|(f, _)| f).unwrap_or(rest).trim().replace('\\', "/"), false));
+    }
+    t.starts_with("Doc-tests ").then(|| (String::new(), true))
+}
+
+/// A crate's results from `cargo test`'s output: cargo's stderr announces each test binary's file (`Running <file>
+/// (…)`, `Doc-tests`), its stdout has each binary's libtest run in the same order (`running N tests`, then `test
+/// <name> ... ok|FAILED|ignored`, a failure's text in its `---- <name> stdout ----` block; doc tests named `<file> -
+/// <item> (line n)`). The n-th run is the n-th target's, so the two streams needn't interleave; one stream with both
+/// works too. No durations (libtest reports none).
+pub fn libtest_results(stdout: &str, stderr: &str) -> Vec<TestsFile> {
+    let stdout = crate::test_runner::strip_ansi(stdout);
+    let stderr = crate::test_runner::strip_ansi(stderr);
+    let mut targets: std::collections::VecDeque<(String, bool)> = stderr.lines().filter_map(cargo_target).collect();
     let mut items: Vec<(String, (String, Vec<String>, String, &'static str))> = Vec::new();
     let mut failures: Vec<(String, String, String)> = Vec::new();
     let mut file = String::new();
@@ -373,18 +604,16 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
             failures.push((file.to_string(), name, lines.join("\n").trim().to_string()));
         }
     };
-    for line in output.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("Running ").filter(|_| line.starts_with(' ')) {
+    for line in stdout.lines() {
+        // (one stream: the announcement comes before its run)
+        if let Some(t) = cargo_target(line) {
             flush(&mut block, &mut failures, &file);
-            let rest = rest.strip_prefix("unittests ").unwrap_or(rest);
-            file = rest.rsplit_once(" (").map(|(f, _)| f).unwrap_or(rest).trim().replace('\\', "/");
-            doc = false;
+            targets.push_back(t);
             continue;
         }
-        if t.starts_with("Doc-tests ") && line.starts_with(' ') {
+        if line.strip_prefix("running ").is_some_and(|r| r.split_whitespace().next().is_some_and(|n| n.parse::<u64>().is_ok()) && (r.ends_with(" tests") || r.ends_with(" test"))) {
             flush(&mut block, &mut failures, &file);
-            doc = true;
+            (file, doc) = targets.pop_front().unwrap_or_default();
             continue;
         }
         if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----").or_else(|| l.strip_suffix(" stderr ----"))) {
@@ -432,7 +661,7 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
         let tests = cases
             .into_iter()
             .map(|(raw, ancestor, short, status)| {
-                let failure = (status == "failed").then(|| failures.iter().find(|(ff, n, _)| *n == raw && (*ff == f || ff.is_empty() || f.is_empty())).or_else(|| failures.iter().find(|(_, n, _)| *n == raw)).map(|(_, _, text)| text.clone())).flatten();
+                let failure = (status == "failed").then(|| failures.iter().find(|(ff, n, _)| *n == raw && *ff == f).or_else(|| failures.iter().find(|(_, n, _)| *n == raw)).map(|(_, _, text)| text.clone())).flatten();
                 TestCase::new(ancestor, short, status, None, failure)
             })
             .collect();
@@ -450,6 +679,7 @@ mod tests {
     const GRADLE: &str = include_str!("fixtures/gradle.xml");
     const GRADLE_NESTED: &str = include_str!("fixtures/gradle-nested.xml");
     const LIBTEST: &str = include_str!("fixtures/libtest.txt");
+    const SUREFIRE_ANSI: &str = include_str!("fixtures/surefire-ansi.xml");
 
     #[test]
     fn pytest_cases_split_per_component_dir() {
@@ -478,8 +708,9 @@ mod tests {
 
     #[test]
     fn pytest_files_relative_to_another_rootdir_still_match() {
-        // (a component with its own pytest.ini: pytest's rootdir is the component, its paths relative to it)
-        let xml = r#"<testsuites><testsuite><testcase classname="tests.test_fmt" name="test_ok" file="tests/test_fmt.py" line="1" time="0.5"/></testsuite></testsuites>"#;
+        // (a component with its own pytest.ini: pytest's rootdir is the component, its paths relative to it; xunit2,
+        // pytest's default family, has no `file`)
+        let xml = r#"<testsuites><testsuite><testcase classname="tests.test_fmt" name="test_ok" time="0.5"/></testsuite></testsuites>"#;
         let r = pytest_results(xml, &[("libs/money".to_string(), vec!["libs/money/tests/test_fmt.py".to_string()])]);
         assert_eq!(r[0].1[0].file, "tests/test_fmt.py");
         assert_eq!(r[0].1[0].tests[0].ancestor, Vec::<String>::new());
@@ -498,8 +729,61 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
     }
 
     #[test]
+    fn a_pytest_test_inherited_from_another_file_is_the_collecting_modules() {
+        // (xunit1's `file` is where the function is defined: base.py, no test file; the classname is the module that
+        // collected it)
+        let xml = r#"<testsuites><testsuite><testcase classname="money.tests.test_fmt.TestFmt" name="test_shared" file="shared/base.py" line="3" time="0.001"/><testcase classname="money.tests.test_fmt.TestFmt" name="test_own" file="money/tests/test_fmt.py" line="9" time="0.001"/></testsuite></testsuites>"#;
+        let r = pytest_results(xml, &[("money".to_string(), vec!["money/tests/test_fmt.py".to_string()]), ("shared".to_string(), vec![])]);
+        let f = &r[0].1[0];
+        assert_eq!(f.file, "tests/test_fmt.py");
+        assert_eq!(f.tests.iter().map(|t| (t.ancestor.clone(), t.name.as_str())).collect::<Vec<_>>(), vec![(vec!["TestFmt".to_string()], "test_shared"), (vec!["TestFmt".to_string()], "test_own")]);
+        assert!(r[1].1.is_empty());
+    }
+
+    #[test]
+    fn a_setup_error_of_a_dotted_parametrized_test_is_the_tests_failure() {
+        let xml = r#"<testsuites><testsuite><testcase classname="money.tests.test_fmt" name="test_x[1.5]" time="0.001"><error message="failed on setup with &quot;KeyError&quot;">KeyError: 1.5</error></testcase></testsuite></testsuites>"#;
+        let r = pytest_results(xml, &[("money".to_string(), vec!["money/tests/test_fmt.py".to_string()])]);
+        let f = &r[0].1[0];
+        assert!(f.error_str.is_none(), "{f:?}");
+        assert_eq!((f.tests[0].name.as_str(), f.tests[0].status.as_str()), ("test_x[1.5]", "failed"));
+    }
+
+    #[test]
+    fn an_unreadable_pytest_report_is_each_test_files_error() {
+        let r = pytest_results("<testsuites><testsuite", &[("money".to_string(), vec!["money/tests/test_fmt.py".to_string()])]);
+        let f = &r[0].1[0];
+        assert_eq!(f.file, "tests/test_fmt.py");
+        assert!(f.error_str.as_deref().unwrap().contains("couldn't be read"), "{f:?}");
+    }
+
+    #[test]
+    fn the_pytest_report_follows_the_repositorys_options() {
+        let dir = std::env::temp_dir().join(format!("bitx-pytest-opts-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("money")).unwrap();
+        let ours = dir.join("ours.xml");
+        assert_eq!(pytest_report(&dir, &["money".into()], ours.clone()), PytestReport::Ours(ours.clone()));
+        std::fs::write(dir.join("pyproject.toml"), "[tool.pytest.ini_options]\naddopts = \"-q --junitxml=reports/junit.xml\"\n").unwrap();
+        assert_eq!(pytest_report(&dir, &["money".into()], ours.clone()), PytestReport::Theirs(dir.join("reports/junit.xml")));
+        std::fs::write(dir.join("pyproject.toml"), "[tool.pytest.ini_options]\naddopts = [\"--junit-xml\", \"out.xml\"]\n").unwrap();
+        assert_eq!(pytest_report(&dir, &["money".into()], ours.clone()), PytestReport::Theirs(dir.join("out.xml")));
+        std::fs::write(dir.join("money/pytest.ini"), "[pytest]\naddopts =\n    -ra\n    -p no:junitxml\n").unwrap();
+        assert_eq!(pytest_report(&dir, &["money".into()], ours.clone()), PytestReport::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_characters_in_a_report_dont_drop_it() {
+        let cases = parse_junit(SUREFIRE_ANSI).unwrap();
+        assert_eq!(cases.len(), 2);
+        let e = cases[1].message.as_deref().unwrap();
+        assert!(e.starts_with("org.opentest4j.AssertionFailedError: expected red"), "{e:?}");
+        assert!(!e.contains('\u{1b}') && !e.contains("[31m"), "{e:?}");
+    }
+
+    #[test]
     fn surefire_cases_map_to_their_source_files_nested_classes_as_ancestors() {
-        let files = jvm_files(parse_junit(SUREFIRE_NESTED), |p| (p == "com/acme/CalcTest").then(|| "src/test/java/com/acme/CalcTest.java".to_string()));
+        let files = jvm_files(parse_junit(SUREFIRE_NESTED).unwrap(), |p| (p == "com/acme/CalcTest").then(|| "src/test/java/com/acme/CalcTest.java".to_string()));
         assert_eq!(files.len(), 1);
         let f = &files[0];
         assert_eq!(f.file, "src/test/java/com/acme/CalcTest.java");
@@ -513,8 +797,8 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
 
     #[test]
     fn gradle_reports_read_alike_method_parens_dropped() {
-        let mut cases = parse_junit(GRADLE);
-        cases.extend(parse_junit(GRADLE_NESTED));
+        let mut cases = parse_junit(GRADLE).unwrap();
+        cases.extend(parse_junit(GRADLE_NESTED).unwrap());
         let files = jvm_files(cases, |_| None);
         assert_eq!(files.len(), 1);
         let f = &files[0];
@@ -533,16 +817,27 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         std::fs::write(dir.join("src/test/kotlin/com/acme/CalcTest.kt"), "").unwrap();
         std::fs::write(dir.join("src/main/kotlin/com/acme/CalcTest.kt"), "").unwrap();
         std::fs::write(reports.join("TEST-com.acme.CalcTest.xml"), GRADLE).unwrap();
-        let files = jvm_results(&dir);
+        let files = jvm_results(&dir, true);
         assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
-        clear_jvm_reports(&dir);
-        assert!(jvm_results(&dir).is_empty());
+        // (Gradle's reports kept: its test task stays up to date)
+        clear_surefire_reports(&dir);
+        assert_eq!(jvm_results(&dir, true).len(), 1);
+        // Maven's: read from Surefire's dir, cleared before a run; one it can't read is its class's file's error
+        let surefire = dir.join("target/surefire-reports");
+        std::fs::create_dir_all(&surefire).unwrap();
+        std::fs::write(surefire.join("TEST-com.acme.CalcTest.xml"), "<testsuite><testcase").unwrap();
+        let files = jvm_results(&dir, false);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
+        assert!(files[0].error_str.as_deref().unwrap().contains("TEST-com.acme.CalcTest.xml couldn't be read"), "{files:?}");
+        clear_surefire_reports(&dir);
+        assert!(jvm_results(&dir, false).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn libtest_output_per_target_file() {
-        let files = libtest_results(LIBTEST);
+        let files = libtest_results(LIBTEST, "");
         let got: Vec<(&str, usize, usize, usize)> = files.iter().map(|f| (f.file.as_str(), f.pass, f.failed, f.pending)).collect();
         assert_eq!(got, vec![("src/lib.rs", 3, 1, 1), ("tests/api.rs", 2, 1, 0)]);
         let lib = &files[0];
@@ -562,8 +857,17 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
     }
 
     #[test]
+    fn libtest_output_in_two_streams_reads_alike() {
+        // (cargo's lines on stderr, libtest's on stdout: read apart, the n-th run is the n-th target's)
+        let cargo = |l: &&str| ["Compiling ", "Finished ", "Running ", "Doc-tests "].iter().any(|p| l.starts_with(' ') && l.trim_start().starts_with(p)) || l.starts_with("error:") || l.starts_with("    `");
+        let stderr: Vec<&str> = LIBTEST.lines().filter(cargo).collect();
+        let stdout: Vec<&str> = LIBTEST.lines().filter(|l| !cargo(l)).collect();
+        assert_eq!(libtest_results(&stdout.join("\n"), &stderr.join("\n")), libtest_results(LIBTEST, ""));
+    }
+
+    #[test]
     fn libtest_output_of_a_build_that_failed_has_no_files() {
-        assert!(libtest_results("   Compiling x v0.1.0\nerror[E0425]: cannot find value `y`\n").is_empty());
+        assert!(libtest_results("", "   Compiling x v0.1.0\nerror[E0425]: cannot find value `y`\n").is_empty());
     }
 
     #[test]
@@ -594,6 +898,6 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         assert!(xml.contains("<failure message=\"x &lt; y\"/>"), "{xml}");
         assert!(xml.contains("<testcase classname=\"tests/bad.rs\" name=\"tests/bad.rs\">"), "{xml}");
         // and it reads back
-        assert_eq!(parse_junit(&xml).len(), 4);
+        assert_eq!(parse_junit(&xml).unwrap().len(), 4);
     }
 }
