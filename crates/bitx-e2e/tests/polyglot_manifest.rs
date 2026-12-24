@@ -596,14 +596,17 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"].clone()).unwrap_or(Value::Null);
     assert_eq!(dr(&b)["packageName"], "billing", "{b}");
     assert_eq!(dr(&b)["package"], serde_json::json!({ "ecosystem": "pypi", "name": "billing" }), "{b}");
-    // a crate keeps what crates recorded before, its package recorded too
+    // a new crate: the rust env, at its version - never a package to install (no npm name for the env) - its package
+    // recorded too
     let (c, _) = head_graph(&h, "my-scope/core");
-    assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
+    let ext = c["extensions"].as_array().unwrap().iter().find(|e| e["extensionId"]["scope"] == "cocycles.envs").unwrap_or_else(|| panic!("{c}"));
+    assert_eq!(ext["extensionId"]["name"], "rust", "{c}");
+    assert!(!c.to_string().contains("@cocycles/envs") && !c.to_string().contains("teambit.harmony/node") && !c.to_string().contains("@types/jest"), "{c}");
     assert_eq!(dr(&c)["package"]["name"], "core", "{c}");
     assert_eq!(dr(&c)["package"]["ecosystem"], "cargo", "{c}");
-    // not exported: that scope isn't on bit.cloud yet
+    // not exported while their env isn't on its scope
     let out = h.fails("export");
-    assert!(out.contains("can't be exported yet") && out.contains("my-scope/acme-money (cocycles.envs/python)"), "{out}");
+    assert!(out.contains("their env isn't on its scope") && out.contains("my-scope/acme-money (cocycles.envs/python@"), "{out}");
 }
 
 #[test]

@@ -47,6 +47,15 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         let g = o.json_value().ok()?;
         (g["schemaVersion"] == BITX_GRAPH_SCHEMA).then_some((v, g))
     };
+    // a Python project or a Java module imported into a workspace that didn't take its language yet: it does now
+    // (else the component is there but its toolchain never sees it - no build, no `bitx run`)
+    for r in results.iter() {
+        if let Some(t) = crate::toolchain::Toolchain::of_dir(&ws.root.join(&r.root_dir)).filter(|t| *t != crate::toolchain::Toolchain::Cargo) {
+            if crate::toolchain::enable(&ws.root, t)? {
+                notes.push(format!("the workspace takes {} components now (`languages` in workspace.jsonc)", t.language()));
+            }
+        }
+    }
     let graphs_of = |rs: &[Imported]| -> Vec<Option<(Version, serde_json::Value)>> {
         use rayon::prelude::*;
         rs.par_iter().map(graph_of).collect()
@@ -100,10 +109,24 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
             if let Some(manifest) = g["manifests"]["Cargo.toml"].as_str() {
                 let model = ModelComponent::load(repo, &r.id)?;
                 let tag = model.as_ref().and_then(|m| m.tag_of(&v.hash)).filter(|t| crate::semver::Semver::parse(t).is_some());
-                fs::write(dir.join("Cargo.toml"), crate_manifest_here(manifest, &r.root_dir, tag.as_deref(), &crate_dirs))?;
+                let here = crate_manifest_here(manifest, &r.root_dir, tag.as_deref(), &crate_dirs);
+                // (the component's own Cargo.toml, checked out, saying the same: kept as written - the graph's copy
+                // is re-serialized, and writing it would read the crate modified)
+                let file = dir.join("Cargo.toml");
+                let parse = |s: &str| toml::from_str::<toml::Table>(s).ok();
+                let same = fs::read_to_string(&file).ok().and_then(|own| parse(&own)).is_some_and(|own| Some(own) == parse(&here));
+                if !same {
+                    fs::write(&file, here)?;
+                }
                 cargo_members.push(r.root_dir.clone());
                 continue;
             }
+        }
+        // a crate whose version records no graph (snapped by an older bitx, or without a Cargo.lock): its own
+        // Cargo.toml, as it is
+        if crate::toolchain::Toolchain::of_dir(&dir) == Some(crate::toolchain::Toolchain::Cargo) {
+            cargo_members.push(r.root_dir.clone());
+            continue;
         }
         if crate::python::is_project(&dir) {
             python_members.push(r.root_dir.clone());
@@ -122,7 +145,14 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         let Some((files, _)) = crate::java::graph_layout(g) else { continue };
         let original = g["root"].as_str().and_then(|root| g["packages"][root]["dir"].as_str()).unwrap_or_default().to_string();
         // (at the path it has in its own repository - a sign's layout, under the root build it recorded: as it is)
-        if opts.as_in_repository || crate::core_envs::normalize(&r.root_dir) == original {
+        if opts.as_in_repository {
+            continue;
+        }
+        if crate::core_envs::normalize(&r.root_dir) == original {
+            for f in crate::java::bring_root_in_place(&ws.root, &files)? {
+                notes.push(format!("wrote {f} (from the build {} was in)", r.id));
+            }
+            java_modules.push((r.root_dir.clone(), r.id.scope.clone()));
             continue;
         }
         if let Some(n) = crate::java::bring_parent(&ws.root, &r.root_dir, &original, &files)? {
@@ -153,6 +183,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
 /// and each path dependency pointed at that crate's folder in this workspace.
 fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs: &[(String, String)]) -> String {
     let Ok(mut m) = toml::from_str::<toml::Table>(manifest) else { return manifest.to_string() };
+    let recorded = m.clone();
     if let (Some(t), Some(pkg)) = (tag, m.get_mut("package").and_then(|p| p.as_table_mut())) {
         if !pkg.contains_key("version") {
             pkg.insert("version".into(), toml::Value::String(t.to_string()));
@@ -183,6 +214,10 @@ fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs:
                 }
             }
         }
+    }
+    // (nothing to change: the recorded file as it is - re-serializing reorders it, and the component reads modified)
+    if m == recorded {
+        return manifest.to_string();
     }
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
 }
@@ -242,4 +277,19 @@ pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fres
     };
     fs::write(file, out)?;
     Ok(Some(format!("added {} to {}'s members", quoted.join(", "), file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crate_manifest_needing_nothing_stays_as_recorded() {
+        let src = "[package]\nname = \"cli\"\nversion = \"0.1.1\"\nedition = \"2021\"\n\n[dependencies]\n";
+        assert_eq!(crate_manifest_here(src, "s/cli", Some("0.1.1"), &[]), src);
+        // a path dependency re-pointed: rewritten
+        let dep = "[package]\nname = \"cli\"\nversion = \"0.1.1\"\n\n[dependencies]\ncore = { path = \"../core\" }\n";
+        let out = crate_manifest_here(dep, "s/cli", None, &[("core".into(), "t/core".into())]);
+        assert!(out.contains("path = \"../../t/core\""), "{out}");
+    }
 }

@@ -549,13 +549,7 @@ fn create_core(ws: &Workspace, t: &crate::core_templates::CoreTemplate, names: &
         bail!("a {} component's env is {env}: --env doesn't apply to it", t.toolchain.language());
     }
     // the workspace takes the language (Python and Java are opt-in: `languages` in workspace.jsonc)
-    if !crate::toolchain::enabled(&ws.root, t.toolchain) {
-        let file = ws.root.join(crate::workspace::WORKSPACE_JSONC);
-        let src = std::fs::read_to_string(&file)?;
-        let mut langs = crate::toolchain::languages(&ws.root).unwrap_or_default();
-        langs.push(t.toolchain.name().to_string());
-        std::fs::write(&file, crate::workspace::jsonc::set_value(&src, &["teambit.workspace/workspace", "languages"], &json!(langs))?)?;
-    }
+    crate::toolchain::enable(&ws.root, t.toolchain)?;
     let mut created = Vec::new();
     for raw in names {
         let (scope, name) = split_scope(raw);

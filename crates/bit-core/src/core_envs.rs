@@ -204,12 +204,60 @@ pub trait CoreEnv: Sync {
 /// Every core env, in the order commands run them.
 /// The env id a core env's components record: `cocycles.envs/python`, `cocycles.envs/java`, `cocycles.envs/rust`.
 pub fn env_id(t: Toolchain) -> String {
-    let lang = match t {
-        Toolchain::Python => "python",
-        Toolchain::Java => "java",
-        Toolchain::Cargo => "rust",
-    };
-    format!("{}/{lang}", crate::env_policy::BITX_ENVS_SCOPE)
+    descriptor(t).id.to_string()
+}
+
+/// A core env's descriptor (its crate's: `crates/envs/<lang>`), the env component's id and version among it.
+pub fn descriptor(t: Toolchain) -> &'static bitx_env::Descriptor {
+    match t {
+        Toolchain::Python => &bitx_env_python::DESCRIPTOR,
+        Toolchain::Java => &bitx_env_java::DESCRIPTOR,
+        Toolchain::Cargo => &bitx_env_rust::DESCRIPTOR,
+    }
+}
+
+/// The core env a recorded env id names (`cocycles.envs/python`, with a version or not).
+pub fn descriptor_of(id: &str) -> Option<&'static bitx_env::Descriptor> {
+    let bare = id.split('@').next().unwrap_or(id);
+    [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().map(descriptor).find(|d| d.id == bare)
+}
+
+/// When a version recorded one of bitx's core envs at a version later than this bitx has (`cocycles.envs/python@1.2.0`
+/// built by a bitx whose Python env is 1.0.0): what to tell, as this bitx builds it with its own, older env.
+pub fn newer_than_this_bitx(env: &str) -> Option<String> {
+    let (id, ver) = env.split_once('@')?;
+    let d = descriptor_of(id)?;
+    let (want, have) = (crate::semver::Semver::parse(ver)?, crate::semver::Semver::parse(d.version)?);
+    (want > have).then(|| format!("recorded with {env}, newer than this bitx's ({id}@{}): upgrade bitx to build it with the env it recorded", d.version))
+}
+
+/// Whether something besides the component's own config gives the component at `rel` (workspace-relative) its env:
+/// its component.json, or a workspace variant aimed at it - what the implied core env must not override.
+pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Value>, id: &crate::models::ComponentId, rel: &str) -> bool {
+    let component_json = std::fs::read_to_string(root.join(rel).join("component.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::fs_version::ENVS_ASPECT || crate::env_policy::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
+    in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
+}
+
+/// Whether `id` is one of the core envs' own components (`cocycles.envs/rust`, the contract `cocycles.envs/env`): no
+/// implied core env for those - an env isn't its own env (Bit Cloud refuses a version that records itself as its env,
+/// and the contract and the Rust env would be each other's) - they keep the env a crate had before core envs.
+pub fn is_env_component(id: &crate::models::ComponentId) -> bool {
+    crate::env_policy::is_bitx_env(&id.to_string())
+}
+
+/// The env config a core env's component gets when it has none configured: its env at the version this bitx has
+/// (`cocycles.envs/python@1.0.0` and the envs aspect naming it) - only while it was never versioned (`new`). A
+/// versioned one keeps the env and version it recorded (an old crate its Node env): upgrading bitx never changes how
+/// a version builds, nor marks a component modified. `dir`: the component's, absolute. (The env's own entry carries
+/// `__env`, as manifest discovery's implied envs do: left out when the component configures an env.)
+pub fn implied_env_config(root: &Path, dir: &Path, new: bool) -> Vec<(String, serde_json::Value)> {
+    if !new {
+        return Vec::new();
+    }
+    let Some(t) = Toolchain::of(root, dir) else { return Vec::new() };
+    let d = descriptor(t);
+    vec![(d.id_at_version(), serde_json::json!({ "__env": true })), (crate::fs_version::ENVS_ASPECT.to_string(), serde_json::json!({ "env": d.id }))]
 }
 
 /// A version's `package` record: `{ ecosystem, name, registries?, publish? }` (registries only when the manifest
@@ -808,7 +856,7 @@ impl CoreEnv for Cargo {
     }
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         // integration tests; unit tests live in the sources (`is_test_file`)
-        Some(&["tests/**/*.rs"])
+        Some(bitx_env_rust::TEST_PATTERNS)
     }
     fn tests_off(&self, dir: &Path) -> bool {
         std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("package")?.get("metadata")?.get("bit")?.get("test")?.as_bool()) == Some(false)
@@ -1049,5 +1097,20 @@ mod tests {
         assert!(!env("py2").tests_off(&d.join("py2")));
         assert!(env("jv").tests_off(&d.join("jv")));
         std::fs::remove_dir_all(&d).ok();
+    }
+}
+
+#[cfg(test)]
+mod env_version_tests {
+    use super::*;
+
+    #[test]
+    fn a_version_recorded_with_a_newer_core_env_is_told() {
+        let have = descriptor(Toolchain::Python).version;
+        assert_eq!(newer_than_this_bitx(&format!("cocycles.envs/python@{have}")), None);
+        assert!(newer_than_this_bitx("cocycles.envs/python@999.0.0").is_some_and(|m| m.contains("upgrade bitx")));
+        assert_eq!(newer_than_this_bitx("cocycles.envs/python"), None);
+        assert_eq!(newer_than_this_bitx("teambit.react/react@1.0.0"), None);
+        assert_eq!(descriptor_of("cocycles.envs/rust@1.0.0").map(|d| d.language), Some("Rust"));
     }
 }

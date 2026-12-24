@@ -152,6 +152,16 @@ tagged like any other; its version (`cocycles.envs/python@1.2.0`) is what compon
 keeps old behaviors available (or warns), so a bitx upgrade never silently changes how a version builds. They're also
 published to the `teambit.bitx` scope, for docs and as the bases custom envs extend; the code runs from the binary.
 
+**Releasing a core env** (in place: `crates/envs/{python,java,rust}` on the `bitx-env` contract crate,
+`cocycles.envs/env`). The bitx repo tags the env crate at its crate version (`bitx tag cocycles.envs/python --ver
+1.0.0`) and exports it to `cocycles.envs`; the binary built from that commit records the same version. An env
+component isn't its own env - the env crates keep the env any crate had before core envs - and its package is its
+Bit name (`@cocycles/envs.python`), never its crate's: the crates are `publish = false`. `bitx export` of components
+on a core env checks that the very version they record is on the env's scope (or goes in the same export). A new
+component records the env at the binary's version and keeps it once versioned; a version recorded with a newer env
+than the bitx building it is reported. The env is never a package dependency. Language components need bitx: the
+classic CLI doesn't support them.
+
 **They use the workspace's own tools by default** — pytest and ruff from the repo's `.venv`, TypeScript, Vitest and
 lint tools from its `node_modules`, `./mvnw` / `./gradlew`, cargo — and report a missing tool rather than install it.
 
@@ -411,7 +421,7 @@ The tools themselves (Python, a JDK, Go, cargo) must be on Ripple's machines: th
 
 1. **Services as a Rust trait** in bitx: npm as the default, python, java and rust as built-ins (today's code). No
    behavior change.
-2. **Built-in env ids recorded on versions**, after the export check.
+2. **Built-in env ids recorded on versions**, at the env's version (done; export checks the env's scope).
 3. **`bitx sign` for built-in envs**: routing (done), the per-version dependency graph (done for Python and Rust),
    then the spike, then per language: Rust (resolved manifests), Maven (parents as build components), Gradle (build
    components, catalogs), with the isolated `bitx build`.
