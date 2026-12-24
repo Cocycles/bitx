@@ -50,7 +50,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   empty env, which adds no packages, instead of the Node env a crate falls back to: the classic CLI, which adds the Node
   env's `@types/jest` and `@types/node` to every component on it, read them all modified once it imported them. The
   python, java and rust envs record the contract they build on as a component dependency at its version, with the
-  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph.
+  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph. A
+  re-tag records the contract's current version (a snap on a lane as `0.0.0-<hash>`). Importing the env components
+  with the classic CLI needs Bit 2.2.164 or later, the first with the empty env.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

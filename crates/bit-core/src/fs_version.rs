@@ -1212,7 +1212,7 @@ pub fn from_filesystem(
         final_ext.insert(d.id.to_string(), (cfg, Some(version)));
     }
     // one of bitx's env crates: the workspace crates its Cargo.toml depends on (the env contract) as its dependency
-    // policy, at the workspace's version of them (legacy refuses `*` for a component) - what legacy, which reads no Rust, computes its component dependencies from, so the
+    // policy, at the workspace's current version of them (legacy refuses `*` for a component) - what legacy, which reads no Rust, computes its component dependencies from, so the
     // dependencies recorded below are the ones it sees (not a change the moment it imports the env)
     if crate::core_envs::is_env_component(&id) && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) == Some(crate::toolchain::Toolchain::Cargo) {
         let deps = crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir);
@@ -1225,9 +1225,9 @@ pub fn from_filesystem(
                 let Some(ver) = ctx.components.get(&cid).map(|(v, _)| v.clone()).filter(|v| !v.is_empty()) else { continue };
                 let field = if dev { "devDependencies" } else { "dependencies" };
                 let name = crate::deps::detect::component_package_name(&cid);
-                if entry.0["policy"][field].get(&name).is_none() {
-                    entry.0["policy"][field][name] = ver.into();
-                }
+                // always the workspace's version now (a stored version's policy pins the one it was tagged with);
+                // a snap as `0.0.0-<hash>`, the form legacy expects in a policy
+                entry.0["policy"][field][name] = crate::config_merge::snap_to_semver(&ver).into();
             }
         }
     }

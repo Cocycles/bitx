@@ -622,3 +622,33 @@ fn an_imported_env_brings_its_contract() {
     let v = head_version(&b, "cocycles.envs/python");
     assert!(v["dependencies"].as_array().unwrap().iter().any(|d| d["id"]["name"] == "env" && d["id"]["version"] == env_version("env").as_str()), "{}", v["dependencies"]);
 }
+
+/// A contract release the python env is re-tagged on: its dependency and the policy legacy computes it from both move
+/// to the contract's new version (the policy its first version recorded isn't kept).
+#[test]
+fn an_env_retagged_on_a_new_contract_records_the_new_version() {
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    let e = release_envs_at(&h, &env_version);
+    let (old, new) = (env_version("env"), "0.2.0");
+    assert_ne!(old, new);
+    let contract = e.read("envs/env/Cargo.toml").replacen(&format!("version = \"{old}\""), &format!("version = \"{new}\""), 1);
+    e.write("envs/env/Cargo.toml", &contract);
+    let python = e.read("envs/python/Cargo.toml").replace(&format!("path = \"../env\", version = \"{old}\""), &format!("path = \"../env\", version = \"{new}\""));
+    e.write("envs/python/Cargo.toml", &python);
+    git(&e, &["commit", "-qam", "contract 0.2.0"]);
+    e.bit(&format!("tag cocycles.envs/env@{new} cocycles.envs/python@1.0.1 --skip-build -m contract"));
+    let v = head_version(&e, "cocycles.envs/python");
+    let dep = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["name"] == "env").map(|d| d["id"]["version"].clone());
+    assert_eq!(dep, Some(Value::from(new)), "{}", v["dependencies"]);
+    let dr = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+    assert_eq!(dr["config"]["policy"]["dependencies"]["@cocycles/envs.env"], new, "{}", dr["config"]);
+    assert_eq!(envs_aspect_env(&v), "teambit.harmony/empty-env");
+    // the re-tagged ones read unmodified (java and rust, left on the old contract, read the move to the new one)
+    let status = e.json("status");
+    let modified: Vec<&str> = status["modifiedComponents"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    for id in ["cocycles.envs/env", "cocycles.envs/python"] {
+        assert!(!modified.contains(&id), "{id}: {status}");
+    }
+    assert!(modified.contains(&"cocycles.envs/java"), "{status}");
+}
