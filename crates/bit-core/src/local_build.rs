@@ -1806,15 +1806,35 @@ const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(crate::tests_result::Stream, String)>)> {
     use crate::tests_result::Stream;
     use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
     type Kept = Arc<Mutex<Vec<(Stream, String)>>>;
+    // what the writer thread does: show bytes on a stream, or say it showed everything before
+    enum Show {
+        Bytes(Stream, Vec<u8>),
+        Flushed(mpsc::Sender<()>),
+    }
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
     let kept: Kept = Arc::default();
-    // each stream on its own thread: shown as it comes, its complete lines added to the kept stream, each with the
-    // stream it came on
-    fn tee(mut src: impl Read + Send + 'static, stream: Stream, show: fn(&[u8]), kept: Kept) -> std::sync::mpsc::Receiver<()> {
-        let (done, rx) = std::sync::mpsc::channel();
+    // the terminal written by its own thread: a reader never waits on a slow consumer of bitx's output, so the
+    // two streams' lines are kept in the order they came
+    let (show, shown) = mpsc::channel::<Show>();
+    std::thread::spawn(move || {
+        for m in shown {
+            match m {
+                Show::Bytes(Stream::Stderr, b) => drop(std::io::stderr().write_all(&b)),
+                Show::Bytes(_, b) => drop(std::io::stdout().write_all(&b)),
+                Show::Flushed(done) => {
+                    let _ = std::io::stdout().flush();
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    // each stream read on its own thread: its complete lines kept, each with the stream it came on, then handed to
+    // the writer
+    fn tee(mut src: impl Read + Send + 'static, stream: Stream, show: mpsc::Sender<Show>, kept: Kept) -> mpsc::Receiver<()> {
+        let (done, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut partial: Vec<u8> = Vec::new();
@@ -1826,13 +1846,11 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
                 if n == 0 {
                     break;
                 }
-                // (kept before it's shown: a slow reader of the output mustn't let the other stream's next lines in
-                // ahead of these)
                 partial.extend_from_slice(&buf[..n]);
                 if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
                     keep(&partial.drain(..=end).collect::<Vec<u8>>());
                 }
-                show(&buf[..n]);
+                let _ = show.send(Show::Bytes(stream, buf[..n].to_vec()));
             }
             if !partial.is_empty() {
                 keep(&partial);
@@ -1841,12 +1859,17 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
         });
         rx
     }
-    let out = child.stdout.take().map(|s| tee(s, Stream::Stdout, |b| drop(std::io::stdout().write_all(b)), kept.clone()));
-    let err = child.stderr.take().map(|s| tee(s, Stream::Stderr, |b| drop(std::io::stderr().write_all(b)), kept.clone()));
+    let out = child.stdout.take().map(|s| tee(s, Stream::Stdout, show.clone(), kept.clone()));
+    let err = child.stderr.take().map(|s| tee(s, Stream::Stderr, show.clone(), kept.clone()));
     let status = child.wait();
     let until = std::time::Instant::now() + drain;
     for rx in [out, err].into_iter().flatten() {
         let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    }
+    // (what was read shown before bitx goes on)
+    let (done, flushed) = mpsc::channel();
+    if show.send(Show::Flushed(done)).is_ok() {
+        let _ = flushed.recv();
     }
     let lines = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
     Ok((status?.success(), lines))

@@ -454,10 +454,43 @@ fn pytest_config_with(root: &Path, specs: &[String], env_addopts: Option<&str>) 
         (common.filter(|c| c.parent().is_some()).unwrap_or_else(|| ancestor.clone()), Vec::new())
     };
     if let Some(d) = value_of(&["--rootdir"]) {
-        rootdir = root.join(d);
+        // (environment variables in it expanded, as pytest does)
+        rootdir = root.join(expand_vars(&d, &|k| std::env::var(k).ok()));
     }
     addopts.extend(env);
     PytestConfig { rootdir, addopts }
+}
+
+/// `$NAME` and `${NAME}` replaced by their values (`var`), as Python's os.path.expandvars: an unknown one left as it is.
+fn expand_vars(s: &str, var: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, len) = match after.strip_prefix('{') {
+            Some(b) => match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            },
+            None => {
+                let e = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                (&after[..e], e)
+            }
+        };
+        match (!name.is_empty()).then(|| var(name)).flatten() {
+            Some(v) => {
+                out.push_str(&v);
+                rest = &after[len..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A command line's words, quotes removed (as pytest's shlex splits addopts).
@@ -659,16 +692,26 @@ pub fn clear_surefire_reports(module: &Path) {
 
 /// A module's results from its JUnit reports: each class's tests in its source file (under the module's `src`, a test
 /// source root first; the class's path when there's none), nested classes as ancestors. A report that can't be read
-/// is its class's file's error. `since`: only reports written since then - a run that failed takes only what it
-/// wrote (a test task that didn't run, its compile broken, left an earlier run's); one that passed takes the
-/// module's reports as they are (Gradle's test task up to date or from its cache: its inputs and reports unchanged).
-pub fn jvm_results(module: &Path, gradle: bool, since: Option<std::time::SystemTime>) -> Vec<TestsFile> {
+/// is its class's file's error. The reports this run wrote (`since` it started) when there are any; else, for Gradle,
+/// the module's earlier ones when its test task was up to date - its build root's run passed (every task ran or was
+/// up to date), or they hold no failure (a failed test task is never up to date) and nothing under `build/classes`
+/// was compiled after them (its tests' inputs unchanged); not when its test task didn't run this time (its compile
+/// broken, the build stopped before it).
+pub fn jvm_results(module: &Path, gradle: bool, since: std::time::SystemTime, passed: bool) -> Vec<TestsFile> {
     let sources = source_files(&module.join("src"));
     let file_of = |class_path: &str| {
         let found: Vec<&String> = sources.iter().filter(|s| [".java", ".kt"].iter().any(|x| *s == &format!("{class_path}{x}") || s.ends_with(&format!("/{class_path}{x}")))).collect();
         found.iter().find(|s| s.starts_with("test/")).or(found.first()).map(|s| format!("src/{s}"))
     };
-    let mut reports: Vec<_> = std::fs::read_dir(jvm_report_dir(module, gradle)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).filter(|p| since.is_none_or(|t| written_since(p, t))).collect();
+    let all: Vec<_> = std::fs::read_dir(jvm_report_dir(module, gradle)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).collect();
+    let fresh: Vec<_> = all.iter().filter(|p| written_since(p, since)).cloned().collect();
+    let mut reports = if !fresh.is_empty() {
+        fresh
+    } else if gradle && !all.is_empty() && (passed || up_to_date_reports(module, &all)) {
+        all
+    } else {
+        Vec::new()
+    };
     reports.sort();
     let mut cases: Vec<JunitCase> = Vec::new();
     let mut unreadable: Vec<TestsFile> = Vec::new();
@@ -687,6 +730,19 @@ pub fn jvm_results(module: &Path, gradle: bool, since: Option<std::time::SystemT
     let mut files = jvm_files(cases, file_of);
     files.extend(unreadable);
     files
+}
+
+/// Whether a Gradle module's earlier reports are its up-to-date test task's: none holds a failure, and nothing under
+/// its `build/classes` is newer than the newest of them.
+fn up_to_date_reports(module: &Path, reports: &[std::path::PathBuf]) -> bool {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let Some(newest) = reports.iter().filter_map(|r| mtime(r)).max() else { return false };
+    let failing = reports.iter().any(|r| std::fs::read_to_string(r).map_err(|e| e.to_string()).and_then(|x| parse_junit(&x)).map_or(true, |cases| cases.iter().any(|c| c.status == "failed")));
+    if failing {
+        return false;
+    }
+    let classes = module.join("build").join("classes");
+    !source_files(&classes).iter().any(|f| mtime(&classes.join(f)).is_some_and(|m| m > newest))
 }
 
 /// Whether `file` was written at or after `since` (a coarse file system's second allowed for).
@@ -1050,6 +1106,33 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
     }
 
     #[test]
+    fn pytest_toml_files_are_pytests_configuration() {
+        let dir = std::env::temp_dir().join(format!("bitx-pytest-toml-{}", uuid::Uuid::new_v4().simple()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("money/tests")).unwrap();
+        let specs = vec!["money/tests/test_a.py".to_string()];
+        let ours = ws.join("ours.xml");
+        // pytest 9's own files: always the configuration, even with no [pytest] table
+        std::fs::write(ws.join("pytest.toml"), "# nothing yet\n").unwrap();
+        let c = pytest_config_with(&ws, &specs, None);
+        assert_eq!((c.rootdir.clone(), pytest_report(&c, &ws, ours.clone())), (ws.clone(), PytestReport::Ours(ours.clone())));
+        std::fs::write(ws.join("pytest.toml"), "[pytest]\naddopts = [\"-ra\", \"--junitxml=r.xml\"]\n").unwrap();
+        let c = pytest_config_with(&ws, &specs, None);
+        assert_eq!((c.rootdir.clone(), pytest_report(&c, &ws, ours.clone())), (ws.clone(), PytestReport::Theirs(ws.join("r.xml"))));
+        std::fs::write(ws.join("money/.pytest.toml"), "[pytest]\naddopts = \"-p no:junitxml\"\n").unwrap();
+        let c = pytest_config_with(&ws, &specs, None);
+        assert_eq!((c.rootdir.clone(), pytest_report(&c, &ws, ours.clone())), (ws.join("money"), PytestReport::Off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environment_variables_in_rootdir_expand_as_pythons_expandvars() {
+        let var = |k: &str| (k == "HOME_DIR").then(|| "/h".to_string());
+        assert_eq!(expand_vars("$HOME_DIR/x", &var), "/h/x");
+        assert_eq!(expand_vars("${HOME_DIR}x/$NOPE/${NOPE}/$", &var), "/hx/$NOPE/${NOPE}/$");
+    }
+
+    #[test]
     fn pytest_rootdir_without_configuration_above_the_specs() {
         let dir = std::env::temp_dir().join(format!("bitx-pytest-root-{}", uuid::Uuid::new_v4().simple()));
         let ws = dir.join("ws");
@@ -1114,28 +1197,39 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         std::fs::write(dir.join("src/main/kotlin/com/acme/CalcTest.kt"), "").unwrap();
         std::fs::write(reports.join("TEST-com.acme.CalcTest.xml"), GRADLE).unwrap();
         let start = std::time::SystemTime::now();
-        let files = jvm_results(&dir, true, Some(start));
+        let report = reports.join("TEST-com.acme.CalcTest.xml");
+        let backdate = |p: &Path| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(start - std::time::Duration::from_secs(3600)).unwrap();
+        };
+        let files = jvm_results(&dir, true, start, false);
         assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
         // (Gradle's reports kept: its test task stays up to date)
         clear_surefire_reports(&dir);
-        assert_eq!(jvm_results(&dir, true, Some(start)).len(), 1);
-        // a report an earlier run wrote (this run's test task didn't run - its compile failed) isn't this build's
-        let old = std::fs::File::options().write(true).open(reports.join("TEST-com.acme.CalcTest.xml")).unwrap();
-        old.set_modified(start - std::time::Duration::from_secs(3600)).unwrap();
-        drop(old);
-        assert!(jvm_results(&dir, true, Some(start)).is_empty());
-        // ... unless the run passed: an up-to-date test task's reports are its inputs' results
-        assert_eq!(jvm_results(&dir, true, None).len(), 1);
+        assert_eq!(jvm_results(&dir, true, start, false).len(), 1);
+        // an earlier run's reports: its build root's run passed - its test task up to date - they're its results
+        backdate(&report);
+        assert_eq!(jvm_results(&dir, true, start, true).len(), 1);
+        // its run failed (another module's tests, in the same build): with a failure, they're no up-to-date task's
+        assert!(jvm_results(&dir, true, start, false).is_empty());
+        // passing ones are, while nothing it compiles is newer (its test task up to date, another module failing)
+        std::fs::write(&report, GRADLE_NESTED).unwrap();
+        backdate(&report);
+        assert_eq!(jvm_results(&dir, true, start, false)[0].tests[0].name, "nestedOk");
+        // its tests compiled again after them: its test task didn't run (the build stopped before it)
+        std::fs::create_dir_all(dir.join("build/classes/java/test")).unwrap();
+        std::fs::write(dir.join("build/classes/java/test/CalcTest.class"), "").unwrap();
+        assert!(jvm_results(&dir, true, start, false).is_empty());
         // Maven's: read from Surefire's dir, cleared before a run; one it can't read is its class's file's error
         let surefire = dir.join("target/surefire-reports");
         std::fs::create_dir_all(&surefire).unwrap();
         std::fs::write(surefire.join("TEST-com.acme.CalcTest.xml"), "<testsuite><testcase").unwrap();
-        let files = jvm_results(&dir, false, Some(start));
+        let files = jvm_results(&dir, false, start, false);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
         assert!(files[0].error_str.as_deref().unwrap().contains("TEST-com.acme.CalcTest.xml couldn't be read"), "{files:?}");
         clear_surefire_reports(&dir);
-        assert!(jvm_results(&dir, false, Some(start)).is_empty());
+        assert!(jvm_results(&dir, false, start, false).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

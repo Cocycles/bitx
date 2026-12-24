@@ -698,10 +698,28 @@ impl CoreEnv for Java {
         }
         let since = std::time::SystemTime::now();
         let mut ok = true;
+        // (each build root's run: whether it passed)
+        let mut passed: Vec<(std::path::PathBuf, bool)> = Vec::new();
         for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
-            ok &= crate::java::test(&root, &rels)?;
+            let p = crate::java::test(&root, &rels)?;
+            ok &= p;
+            passed.push((root, p));
         }
-        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), (!ok).then_some(since)), ok, Some(start)))).collect() };
+        let passed_of = |d: &String| {
+            let abs = ws.root.join(d);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            passed.iter().find(|(r, _)| *r == root).map(|(_, p)| *p).unwrap_or(ok)
+        };
+        let results = if !record {
+            Vec::new()
+        } else {
+            dirs.iter()
+                .map(|d| {
+                    let p = passed_of(d);
+                    (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since, p), p, Some(start)))
+                })
+                .collect()
+        };
         Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
