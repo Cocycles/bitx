@@ -296,6 +296,11 @@ pub fn build(
         // lodash's unionWith, which keeps the first entry of an id
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         exts.retain(|e| ext_id(e).is_none_or(|n| seen_ids.insert(n)));
+        // the component itself configured as an aspect (an env under a variant that sets it on `*`) isn't one of its
+        // aspects: legacy's aspects-merger drops it (extsWithoutSelf) - a Version recording it would miss it from its
+        // flattened dependencies, which bit.cloud refuses
+        let own = id.to_string();
+        exts.retain(|e| !(e.get("extensionId").is_some_and(|x| x.is_object()) && ext_id(e).as_deref() == Some(own.as_str())));
         add_extension_dependencies(exts, &issues);
     }
     let _ = (ENVS_ASPECT, id);

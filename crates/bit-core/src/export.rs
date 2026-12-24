@@ -52,6 +52,40 @@ pub struct ExportReport {
     /// the exported components whose package name Bit Cloud doesn't serve, with the registry their build publishes
     /// to - information for the output, never a reason to stop
     pub custom_packages: Vec<(ComponentId, crate::package_naming::CustomPackage)>,
+    /// `--check`: the Versions the export would send, validated as bit.cloud validates them (nothing sent)
+    pub version_check: Option<VersionCheck>,
+}
+
+/// The Versions an export would send, validated as bit.cloud validates a Version it stores ([`crate::version_validator`]).
+#[derive(Debug, Default)]
+pub struct VersionCheck {
+    pub checked: usize,
+    pub invalid: Vec<InvalidVersion>,
+}
+
+/// A Version bit.cloud would refuse to store: of `id` at `version` (its tag, else its hash), each failure, and how to
+/// redo it.
+#[derive(Debug)]
+pub struct InvalidVersion {
+    pub id: ComponentId,
+    pub version: String,
+    pub errors: Vec<String>,
+    pub fix: String,
+}
+
+impl VersionCheck {
+    /// Each invalid Version with its failures and how to redo it (`outcome`: what didn't happen).
+    pub fn message(&self, outcome: &str) -> String {
+        let mut out = format!(
+            "{} {} bit.cloud would refuse to store, {outcome}:",
+            self.invalid.len(),
+            if self.invalid.len() == 1 { "version" } else { "versions" }
+        );
+        for i in &self.invalid {
+            out.push_str(&format!("\n  {}@{}:\n{}\n    {}", i.id, i.version, crate::version_validator::bullet_list(&i.errors, "    "), i.fix));
+        }
+        out
+    }
 }
 
 /// A Ripple CI job's page on bit.cloud (the lane's, when the export was a lane)
@@ -307,6 +341,9 @@ pub struct ExportOptions {
     /// a CI export: bit.cloud queueing it behind another export of the scope is waited out for this long (sent
     /// again), and said for a CI job; none: a terminal's export reports the queue at once
     pub busy_wait: Option<std::time::Duration>,
+    /// `--check`: only validate the Versions the export would send ([`ExportReport::version_check`]) - no remote is
+    /// contacted and nothing is written
+    pub check: bool,
 }
 
 /// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
@@ -339,7 +376,7 @@ pub fn export(ws: &Workspace, remote: &crate::remote::Remote, dry_run: bool) -> 
 pub fn export_with(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportOptions) -> Result<ExportReport> {
     let report = export_objects(ws, remote, opts)?;
     // what else watches this workspace (an IDE) refreshes the exported components' state
-    if !opts.dry_run && !report.nothing_to_export {
+    if !opts.dry_run && !opts.check && !report.nothing_to_export {
         crate::watch::publish_event(&ws.scope_path, "onPostExport");
     }
     Ok(report)
@@ -350,7 +387,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     // what status would sync (an entry that lost its version): exported from the scope's versions
-    if !dry_run && crate::status::sync_bitmap_with_scope(ws, &mut bitmap, &repo)? {
+    if !dry_run && !opts.check && crate::status::sync_bitmap_with_scope(ws, &mut bitmap, &repo)? {
         bitmap = ws.bitmap()?;
     }
     let lane_id = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
@@ -419,7 +456,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         for p in plans.iter_mut() {
             let mut ancestors = lane_origin_ancestors(&repo, &p.model, &p.head);
             for _ in 0..20 {
-                if ancestors.1.is_empty() || dry_run {
+                if ancestors.1.is_empty() || dry_run || opts.check {
                     break;
                 }
                 let before = ancestors.1.clone();
@@ -515,6 +552,11 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         plans.retain(|p| hit(&p.id));
         throw_for_unexported_dependencies(&repo, &plans, &left_out)?;
     }
+    // --check: the Versions this export would send, validated - no remote contacted, nothing written
+    if opts.check {
+        let check = check_versions(&repo, &plans, opts, lane.as_ref())?;
+        return Ok(ExportReport { lane: lane_id.clone(), nothing_to_export: plans.is_empty(), version_check: Some(check), ..Default::default() });
+    }
     let mut report = ExportReport { lane: lane_id.clone(), ..Default::default() };
     // (a new lane goes anyway, with nothing staged: the remote gets the lane object - legacy exports it)
     bitx_env_guard(&repo, &plans)?;
@@ -564,11 +606,15 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     if let Some(l) = &lane_id {
         by_scope.entry(l.scope.clone()).or_default();
     }
-    // a Version bit.cloud can't store - a component id recorded without a version (a custom env configured without
-    // one) - is refused here, before anything goes: bit.cloud finds it only when it persists the export it queued,
-    // and the scope's export queue stays held by it (every later export of the scope queues behind it)
+    // a Version bit.cloud can't store (legacy's validateVersionInstance - e.g. a custom env recorded without a
+    // version) is refused here, before any scope is created or anything goes: bit.cloud finds it only when it persists
+    // the export it queued, and the scope's export queue stays held by it (every later export of the scope queues
+    // behind it)
     if opts.resume.is_none() {
-        throw_for_unversioned_ids(&repo, &plans)?;
+        let check = check_versions(&repo, &plans, opts, lane.as_ref())?;
+        if !check.invalid.is_empty() {
+            bail!("{}", check.message("nothing was exported"));
+        }
     }
     // bit.cloud scopes that don't exist yet: created (when the user may, and says so) or a message - before anything
     // is sent, so a refused scope leaves the whole export unsent
@@ -1041,29 +1087,38 @@ fn own_failed_export(repo: &Repository, scope: &str, current: &str) -> Option<St
     (began + LEEWAY >= started && began <= ended + LEEWAY).then(|| f["error"].as_str().unwrap_or_default().to_string())
 }
 
-/// Each version to export, local, recording no component id without a version ([`crate::models::unversioned_component_ids`]:
-/// legacy's validateVersionInstance, which bit.cloud runs only when it persists an export it already queued - a
-/// failure there holds the scope's export queue). Else nothing is exported, with which version and how to redo it.
-fn throw_for_unversioned_ids(repo: &Repository, plans: &[Plan]) -> Result<()> {
+/// Every Version the export sends that's in the local scope - each plan's versions, the ones re-sent, and on a lane
+/// in another scope a component's home-scope head that goes along - validated as bit.cloud validates a Version it
+/// stores (legacy's validateVersionInstance, which bit.cloud runs only when it persists an export it already queued:
+/// a failure there holds the scope's export queue). Reads the local scope only.
+fn check_versions(repo: &Repository, plans: &[Plan], opts: &ExportOptions, lane: Option<&Lane>) -> Result<VersionCheck> {
+    let mut check = VersionCheck::default();
+    let mut seen: HashSet<String> = HashSet::new();
     for p in plans {
-        for v in &p.versions {
-            let Some(version) = repo.load(v)?.and_then(|o| o.json_value().ok()) else { continue };
-            let unversioned = crate::models::unversioned_component_ids(&version);
-            if unversioned.is_empty() {
+        let mut hashes: Vec<String> = opts.resend.iter().filter(|(id, _)| *id == p.id).map(|(_, v)| v.clone()).collect();
+        if let (Some(l), Some(mh)) = (lane, p.model.head()) {
+            if p.id.scope != l.id.scope && !p.versions.contains(&mh) {
+                hashes.push(mh);
+            }
+        }
+        hashes.extend(p.versions.iter().cloned());
+        let id = p.id.to_string();
+        for h in hashes {
+            if !seen.insert(h.clone()) {
                 continue;
             }
-            let id = format!("{}@{}", p.id, p.model.display_version(v));
-            let aspect = unversioned.iter().find_map(|u| u.strip_prefix("aspect ")).unwrap_or("<env>");
-            bail!(
-                "{id} records {} without a version: {} - bit.cloud can't store it, nothing was exported.\n  Undo the snap ({BIT} reset {}), pin the version where it's configured (for an env: {BIT} env set {} {aspect}, which sets it at its latest version), then snap and export again.",
-                if unversioned.len() == 1 { "a component id" } else { "component ids" },
-                unversioned.join(", "),
-                p.id,
-                p.id,
-            );
+            // (one missing locally isn't sent from here: the export reports it)
+            let Some(obj) = repo.load(&h)?.filter(|o| o.kind == ObjectType::Version) else { continue };
+            let v = obj.json_value()?;
+            check.checked += 1;
+            let version = p.model.display_version(&h);
+            if let Err(errors) = crate::version_validator::validate_version(&v, &h, Some(crate::version_validator::Of { id: &id, version: &version })) {
+                let fix = format!("Undo the snap ({BIT} reset {id}). {}", crate::snap::fix_hint(&p.id, &v, "then snap and export again"));
+                check.invalid.push(InvalidVersion { id: p.id.clone(), version, errors, fix });
+            }
         }
     }
-    Ok(())
+    Ok(check)
 }
 
 /// Every object about to be sent is what it claims: it decompresses, is of its kind, and (where an id comes from

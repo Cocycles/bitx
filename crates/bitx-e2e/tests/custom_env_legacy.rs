@@ -503,7 +503,7 @@ fn exported_env(default_scope: &str) -> (Helper, Helper) {
 /// custom env › custom env installed as a package › setting up the external env without a version › should show a
 /// descriptive error when tagging the component.
 #[test]
-#[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env while it isn't installed; the tag is refused, but by the Version check (\"records a component id without a version\"), not legacy's ExternalEnvWithoutVersion"]
+#[ignore = "bitx bug: an env configured in variants by its id as a key (\"*\": { \"<env>\": {} }) is not the env while it isn't installed; the tag is refused, but by the Version check (\"bit.cloud would refuse to store its new version\"), not legacy's ExternalEnvWithoutVersion"]
 fn external_env_without_version_tag_error() {
     let (_h, w) = exported_env(R);
     populate(&w, 1, true);
@@ -796,8 +796,8 @@ fn export_refuses_a_version_with_an_env_without_a_version() {
         e["extensionId"]["version"] = Value::Null;
     });
     let out = w.fails("export");
-    assert!(out.contains("records a component id without a version: aspect remote-scope/node-env") && out.contains("nothing was exported"), "{out}");
-    assert!(out.contains(&format!("reset {R}/comp1")), "{out}");
+    assert!(out.contains("the extensions.remote-scope/node-env remote-scope/node-env does not have a version") && out.contains("nothing was exported"), "{out}");
+    assert!(out.contains(&format!("reset {R}/comp1")) && out.contains(&format!("env set {R}/comp1 remote-scope/node-env")), "{out}");
     let remote = w.root.join(R);
     let sent = [remote.join("objects"), remote.join(".bit").join("objects")].iter().any(|d| d.join(&hash[..2]).join(&hash[2..]).exists());
     assert!(!sent, "the version reached the remote");

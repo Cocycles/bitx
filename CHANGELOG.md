@@ -11,11 +11,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
   `@version` dropped. As in Bit, this is the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>`
-  pins the env at its latest version. Any component id without a version (an aspect, a dependency) also stops the
-  snap, before anything is written. Until now such a version reached bit.cloud, which refused it only when storing
+  pins the env at its latest version. Until now such a version reached bit.cloud, which refused it only when storing
   the export it had queued, and the scope's export queue stayed busy for everyone.
-- `export` checks every version it's about to send and refuses one that records a component id without a version
-  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
+- bitx never writes a version that bit.cloud would refuse to store. Every check of Bit's version validator runs
+  before `snap` and `tag` write a version, with Bit's own error messages: component ids without a version, file
+  paths and names, duplicated files, extensions and artifacts, dependencies and flattened dependencies, package names,
+  overrides, parents, the env and dependency-resolver data, and the schema's fields. A refused snap names the
+  component, lists every failed check and says how to fix it, and nothing is written. Every other command that writes
+  a version runs the same check.
+- `export` runs the same checks on every version it's about to send, before it creates a scope or uploads anything.
+  This includes versions made by an earlier bitx. It lists each invalid version with its failed checks and how to
+  redo it (`bitx reset <component>`, fix, snap, export). `bitx export --check` (hidden) runs only these checks. It
+  contacts no remote, writes nothing, and prints `RESULT: ok, N versions checked` or the failures.
+- A component no longer records itself as one of its own aspects, as in Bit. This happened to an env when a
+  workspace.jsonc variant set the env as an aspect on `*`. bit.cloud refused such a version because the aspect was
+  missing from its flattened dependencies.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
