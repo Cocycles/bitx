@@ -445,3 +445,42 @@ fn an_env_change_records_the_new_envs_badge() {
         assert!(!status.contains("modified") && !status.contains('●'), "{back}: {status}");
     }
 }
+
+/// Manifest mode (a bit.lock workspace): a versioned Python project tagged on another env stays on it - its manifest
+/// implies its core env only while it records that one - and nothing reads modified; set back to Python, its next tag
+/// records the Python env and its badge.
+#[test]
+fn a_manifest_component_tagged_on_another_env_stays_on_it() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    h.bit("tag --skip-build -m first");
+    let env_of = |h: &Helper, name: &str| {
+        let list = h.json("list");
+        list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with(&format!("/{name}")))).map(|c| c["env"].as_str().unwrap_or_default().to_string()).unwrap_or_default()
+    };
+    let clean = |h: &Helper, when: &str| {
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{when}: {status}");
+    };
+    clean(&h, "after the first tag");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("tag --skip-build --ignore-issues * -m node");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["type"], "node");
+    assert_eq!(env_of(&h, "money"), "teambit.harmony/node");
+    // (an unchanged versioned project still resolves to its core env)
+    assert_eq!(env_of(&h, "bills"), "cocycles.envs/python");
+    clean(&h, "after the Node tag");
+    h.bit("env set my-scope/money cocycles.envs/python");
+    assert_eq!(env_of(&h, "money"), "cocycles.envs/python");
+    h.bit("tag --skip-build --ignore-issues * -m back");
+    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+    assert_eq!((envs["id"].as_str(), envs["type"].as_str(), envs["icon"].as_str()), (Some("cocycles.envs/python"), Some("python"), Some("https://static.bit.dev/extensions-icons/python.svg")), "{envs}");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+    assert_eq!(env_of(&h, "money"), "cocycles.envs/python");
+    clean(&h, "after the Python tag");
+}
