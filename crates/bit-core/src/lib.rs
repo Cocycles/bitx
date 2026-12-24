@@ -127,6 +127,7 @@ pub mod ripple;
 pub mod ci_event;
 pub mod change_request;
 pub mod pack;
+pub mod pep440;
 pub mod local_build;
 pub mod build_pipeline;
 pub mod task_cache;

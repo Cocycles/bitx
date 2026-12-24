@@ -135,6 +135,7 @@ mod id_with_wildcard_legacy;
 mod ide;
 mod impact_fresh_clone;
 mod impact_inferred;
+mod impact_precision;
 mod impact_repo;
 mod impact_repo_accuracy;
 mod impact_repo_typescript;

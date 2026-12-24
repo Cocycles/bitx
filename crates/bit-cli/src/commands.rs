@@ -1649,7 +1649,7 @@ enum Cmd {
         /// avoid throwing an error when running on a non-new scope
         #[arg(long)]
         skip_new_scope_validation: bool,
-        /// (tests, benchmarks) build what bitx runs natively, the build recorded as failed instead of failing
+        /// (tests, benchmarks) build only what bitx runs natively (not through Bit's runtime), the build recorded as failed
         #[arg(long, hide = true)]
         partial: bool,
         /// write the exit code to this file as `{"exitCode": N}`
@@ -1706,7 +1706,7 @@ enum Cmd {
         /// bump this many times
         #[arg(long, default_value_t = 1)]
         increment_by: u32,
-        /// (tests, benchmarks) build what bitx runs natively, the build recorded as failed instead of failing
+        /// (tests, benchmarks) build only what bitx runs natively (not through Bit's runtime), the build recorded as failed
         #[arg(long, hide = true)]
         partial: bool,
         /// write the exit code to this file as `{"exitCode": N}`
@@ -1751,7 +1751,7 @@ enum Cmd {
         /// helpful when last merge failed during export. do not skip components that seemed to be merged
         #[arg(long)]
         re_merge: bool,
-        /// (tests, benchmarks) with --build: build what bitx runs natively, the build recorded as failed instead of failing
+        /// (tests, benchmarks) with --build: build only what bitx runs natively (not through Bit's runtime), the build recorded as failed
         #[arg(long, hide = true)]
         partial: bool,
         /// output as json format
@@ -1800,8 +1800,8 @@ enum Cmd {
         /// with --reuse-capsules
         #[arg(long)]
         keep_workspace: bool,
-        /// run only the tasks bitx supports natively, the rest skipped and the build recorded as failed (local
-        /// benchmarking and tests; never pushed to bit.cloud)
+        /// run only the tasks bitx supports natively (not through Bit's runtime), the rest skipped and the build
+        /// recorded as failed (local benchmarking and tests; never pushed to bit.cloud)
         #[arg(long, hide = true)]
         partial: bool,
         /// print legacy's lines (task progress, error block, tsc-style errors): what Ripple's build summary parses

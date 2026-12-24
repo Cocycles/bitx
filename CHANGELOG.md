@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+
 ### Fixed
 
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
@@ -30,10 +35,69 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
   dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
   75 s to under 1 s.
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
+  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- `export` checks every version it's about to send and refuses one that records a component id without a version
+  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
   export.
+- `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
+  `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
+  so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
+  version the workspace moves to now comes with its dependency graph.
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
+  peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
+  built with no postcss). Installs made before are planned again.
+- Python, Java and Rust components in real repositories:
+  - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
+    crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
+    into itself, deeper each time, and kept its own `[workspace]` table (a second workspace root). It now takes the
+    crate's own files, as `cargo package` does (not `.git`, not a folder holding another crate; a link to a folder is
+    reported, not copied), and every crate is a member of the workspace its build lays out (a fuzz crate's own
+    `[workspace]` too).
+  - `bitx build`, `ci verify` and `bitx sign` no longer send a Maven or Gradle build's root component through its
+    env's pipeline (`build` loaded Bit's runtime for it, a 2 GB download on a fresh machine). It has nothing of its own
+    to build: its modules' builds build with it.
+  - `bitx compile` compiles a Python project, crate or Java module at the workspace's root (a single-project
+    repository's), which it skipped. A root Python project's compile takes its own modules, not the repository's test
+    fixtures, other projects or ignored files. A file edited within a second of the last compile is compiled again
+    (compileall took it for up to date, a syntax error and all).
+  - `bitx test` runs each Python project's tests from the project's own folder, as `pytest` there does: tests and
+    code reading files relative to it (a settings file) failed when run from the workspace's root. A file under a
+    folder named like a test file (`tests/test_apps/app.py`) is no longer taken for a test file, in Python and Java,
+    and a project at the workspace's root no longer runs the tests of a project in a folder under it as its own. A
+    project whose test files collect no test (fixtures only) passes when the others' tests ran.
+  - `bitx install` installs a Python project's `test` and `tests` dependency groups, as it did its `dev` group and
+    `dev` / `test` / `tests` extras: pytest kept in a `tests` group wasn't installed, and `bitx test` didn't run. A uv
+    workspace's `uv sync` takes the ones its projects define too.
+  - `bitx run` runs a Python web service that declares no script (`[project.scripts]` or Poetry's) with its
+    framework's own server, by its runtime dependencies: Flask's `flask --app <package> run` (the package named after
+    the project first), FastAPI's `fastapi run` (else uvicorn), Django's `manage.py runserver`.
+  - A Python library that also ships a command (`[project.scripts]`), and says it's a library by its classifiers
+    (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
+  - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
+    `node_modules` no longer show the component at the workspace's root as modified.
+- `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
+  named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
+  helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
+  now read from the object the file exports (`export const X = {…}`, `export default {…}`, `X.from({…})`,
+  `new X({…})`), its own properties only, as Bit does; a file without one keeps the old lookup.
+- Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
+  import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
+  second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
+  minute, it stops and says so: `tag` asks for the release type (`--patch`, `--minor`, `--major`), and `impact` and
+  `api --diff` say the API wasn't compared, rather than reading it as empty.
+- Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
+  is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
+  `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`
+  (`2.0.0+post.1`), so the next tag comes after it (`2.0.1`) rather than before it.
 
 ## [0.1.0-beta.5] - 2026-12-23
 
@@ -108,6 +172,16 @@ ranges, re-checks the links it made before saying "already up to date", and prin
   the same install laid out one package twice, and the number of packages changed with no change to the workspace. A
   variant's peers are now always in pnpm's sorted order, and an env's peers are read in name order. A workspace
   installed before is planned again once.
+- `sign` (and `update-dependencies` / `_tag`) no longer refuses components whose pipelines have tasks bitx doesn't run
+  natively (an env's preview, an app's `build_application`, an env's custom tasks): it builds them through Bit's
+  runtime, their whole pipeline as `bitx build` and `ci merge --build` run it, and records the build on each version as
+  legacy's sign does: the pipeline report, artifacts and aspects data, a failed build's too. Components whose whole
+  pipeline is native are still built natively; `--partial` still builds natively only, skipping the rest.
+- `sign` loads the components' own aspects before it builds them through Bit's runtime, as legacy's sign does, so an
+  app whose type a non-core aspect registers is built (`app-build-<name>` artifact, application data). An aspect that
+  can't be loaded, or an app build_application builds nothing for, fails the sign instead of recording `succeed`.
+- `sign` stops at the install when packages can't be resolved, listing them, instead of failing later in the build
+  (`--partial` goes on, as before).
 - Components on an old aspect env (a `*.main.runtime.js` provider calling `babelCompiler.createTask()`) build with
   their own env again, not with `teambit.harmony/node`. Bit's compilers no longer have `createTask`, so the env's
   provider threw and Bit never loaded it (`NonLoadedEnv`): its components compiled as Node TypeScript, with errors
