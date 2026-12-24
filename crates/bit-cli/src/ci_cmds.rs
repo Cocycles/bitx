@@ -1480,7 +1480,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
     sum.phase("build");
     section(st, "🔨 Building in this CI job (--build)");
     let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new(), load_component_aspects: false };
-    let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, env_tasks: Default::default() };
+    let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, ..Default::default() };
     let r = crate::remote_cmds::run_local_build(&ws()?, st, versions, &opts, !b.ignore_build_errors)?;
     let failed = r.failed.len();
     let msg = r.error_message(b.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
@@ -3172,18 +3172,18 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         if opts.no_bitmap_commit {
             note(st, "skipping the .bitmap commit (--no-bitmap-commit): the new versions are in the scope, no git commit on the default branch");
         } else {
-            sum.phase("git push");
+            sum.phase(if opts.skip_push { "git commit" } else { "git push" });
             commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
         }
     } else if current_lane.is_some() && !opts.no_bitmap_commit {
-        sum.phase("git push");
+        sum.phase(if opts.skip_push { "git commit" } else { "git push" });
         note(st, "no components were tagged; committing main's .bitmap");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else if !opts.no_bitmap_commit && !release_pr && workspace_versions_moved() {
         // nothing to tag, yet the checkout moved the workspace's versions to bit.cloud's newer ones: a release whose
         // commit-back never landed (bit.cloud completed a queued export after its run failed) - committed back now,
         // so the repository records what was released
-        sum.phase("git push");
+        sum.phase(if opts.skip_push { "git commit" } else { "git push" });
         note(st, "no components were tagged, but bit.cloud has newer versions this repository doesn't record (a release whose commit-back didn't land): committing them back");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else {

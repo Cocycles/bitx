@@ -69,8 +69,9 @@ pub struct SignReport {
     pub error: Option<String>,
     /// the packages the tag pipeline published (`name@version`)
     pub published: Vec<String>,
-    /// the signed Versions as signed, for `--push`
-    pub objects: Vec<(ComponentId, RawObject)>,
+    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (the tag of a tagged
+    /// version, a snap's hash)
+    pub objects: Vec<(ComponentId, String, RawObject)>,
     /// the build's workspace, when kept
     pub workspace: Option<PathBuf>,
     /// the build's tasks as they ran (each with its components' errors), in order
@@ -369,10 +370,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         clear_build_data(repo, hash)?;
     }
     let t_build = std::time::Instant::now();
-    let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().collect();
+    let env_compilers: std::collections::HashMap<ComponentId, Vec<(String, String)>> = pipelines.iter().map(|(id, _, c)| (id.clone(), c.clone())).collect();
+    let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().map(|(id, t, _)| (id, t)).collect();
     let built = (|| -> Result<crate::local_build::BuildReport> {
         let pairs: Vec<(ComponentId, String)> = native_versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
-        let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })? };
+        let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks, env_compilers })? };
         if !runtime_versions.is_empty() {
             let runtime = runtime_build(&ws, repo, &runtime_versions, &unsupported)?;
             build.built.extend(runtime.built);
@@ -421,7 +423,8 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     for (id, _, hash) in &versions {
         let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
-        report.objects.push((id.clone(), obj));
+        let version = ModelComponent::load(repo, id)?.and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.clone());
+        report.objects.push((id.clone(), version, obj));
         report.signed.push((id.clone(), hash.clone()));
     }
     report.build_status = status.to_string();
@@ -429,7 +432,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // (tasks skipped) never reaches bit.cloud: only a scope directory or a self-hosted scope server (tests)
     if opts.push && (opts.partial || !opts.tasks.is_empty()) {
         let flag = if opts.partial { "--partial" } else { "--tasks" };
-        for (id, _) in &report.objects {
+        for (id, _, _) in &report.objects {
             if matches!(crate::export::resolve_target_in(scope_dir, &id.scope)?, crate::export::Target::Hub) {
                 bail!("{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})");
             }
@@ -517,16 +520,17 @@ fn apps_not_built(repo: &Repository, versions: &[(ComponentId, String)], r: &mut
 /// env through the env host, never Bit's runtime) and the tasks Bit's aspects add - the preview (every build), an app's
 /// build (an app's Version records its name). The compiler, linter and tester (the env's own), the schema and the
 /// package run natively.
-/// Also each component's env pipeline tasks (`aspect:name`), for the build to run the ones bitx runs natively.
+/// Also each component's env pipeline tasks (`aspect:name`), for the build to run the ones bitx runs natively, and its
+/// env's compile tasks (name, description), which its build data records.
 #[allow(clippy::type_complexity)]
-fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)]) -> Result<(Vec<(ComponentId, Vec<String>)>, Vec<(ComponentId, Vec<String>)>)> {
+fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)]) -> Result<(Vec<(ComponentId, Vec<String>)>, Vec<(ComponentId, Vec<String>, Vec<(String, String)>)>)> {
     const COMPILER: &str = "teambit.compilation/compiler";
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
     let host = crate::env_host::EnvHost::new();
-    let mut by_env: std::collections::HashMap<String, Result<(Vec<String>, bool), String>> = std::collections::HashMap::new();
+    let mut by_env: std::collections::HashMap<String, Result<(Vec<String>, Vec<(String, String)>, bool), String>> = std::collections::HashMap::new();
     let mut out = Vec::new();
-    let mut pipelines: Vec<(ComponentId, Vec<String>)> = Vec::new();
+    let mut pipelines: Vec<(ComponentId, Vec<String>, Vec<(String, String)>)> = Vec::new();
     for (id, _, hash) in versions {
         let version = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?;
         // an app records its name on the Version (teambit.harmony/application): its build is the app type's
@@ -547,18 +551,20 @@ fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
                 let Some(tasks) = r["tasks"].as_array() else {
                     return Err(format!("the env's build pipeline ({})", r["why"].as_str().unwrap_or("it can't be read")));
                 };
-                let names = tasks.iter().filter(|t| t["aspectId"] != COMPILER).map(|t| format!("{}:{}", t["aspectId"].as_str().unwrap_or("?"), t["name"].as_str().unwrap_or("?"))).collect();
-                Ok((names, preview_native))
+                let names: Vec<String> = tasks.iter().filter(|t| t["aspectId"] != COMPILER).map(|t| format!("{}:{}", t["aspectId"].as_str().unwrap_or("?"), t["name"].as_str().unwrap_or("?"))).collect();
+                // the env's compile tasks (bitx compiles natively): their names and descriptions, for the build data
+                let compilers: Vec<(String, String)> = tasks.iter().filter(|t| t["aspectId"] == COMPILER).filter_map(|t| Some((t["name"].as_str()?.to_string(), t["description"].as_str().unwrap_or_default().to_string()))).collect();
+                Ok((names, compilers, preview_native))
             })
             .clone();
         let mut missing = Vec::new();
         let mut preview_native = false;
         match pipeline {
             Err(why) => missing.push(why),
-            Ok((env_tasks, native)) => {
+            Ok((env_tasks, compilers, native)) => {
                 // the linter and the tester run natively (the env's own, without Bit's runtime)
                 missing.extend(env_tasks.iter().filter(|t| !t.starts_with("teambit.defender/linter:") && !t.starts_with("teambit.defender/tester:")).cloned());
-                pipelines.push((id.clone(), env_tasks));
+                pipelines.push((id.clone(), env_tasks, compilers));
                 preview_native = native;
             }
         }

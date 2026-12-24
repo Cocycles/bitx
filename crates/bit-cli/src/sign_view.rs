@@ -297,7 +297,7 @@ fn iso_ms(ms: u64) -> String {
 /// The artifacts a signed Version records (its builder data): name, the task that made them, each file's path and
 /// object hash.
 fn recorded_artifacts(r: &SignReport, id: &ComponentId) -> Value {
-    let Some(v) = r.objects.iter().find(|(i, _)| i == id).and_then(|(_, o)| o.json_value().ok()) else { return json!([]) };
+    let Some(v) = r.objects.iter().find(|(i, _, _)| i == id).and_then(|(_, _, o)| o.json_value().ok()) else { return json!([]) };
     let builder = v["extensions"].as_array().into_iter().flatten().find(|e| bit_core::models::ext_id(e).as_deref() == Some("teambit.pipelines/builder")).map(|e| e["data"].clone()).unwrap_or(Value::Null);
     Value::Array(
         builder["artifacts"]

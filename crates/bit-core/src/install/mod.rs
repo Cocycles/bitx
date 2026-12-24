@@ -8149,8 +8149,9 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     }
     // manifest mode: the build output the package's own manifest points at (`build/modern/index.js`, `lib/`),
     // ignored by git and so not among its files, linked from its folder - before the build makes it too - as npm
-    // links the whole folder: a workspace package importing it finds what its build script produced
-    if ws.is_manifest_mode() {
+    // links the whole folder: a workspace package importing it finds what its build script produced (a .bitmap
+    // component building itself as well)
+    if ws.is_manifest_mode() || crate::package_script::builds_itself(&ws.root, &c.root_dir) {
         let src_dir = ws.root.join(&c.root_dir);
         if let Some(own) = fs::read(src_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             for top in manifest_output_dirs(&own) {
@@ -8177,7 +8178,7 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     let mut pj = component_package_json(c, env_pkg);
     // manifest mode, a package that builds itself: its types are what its build emits, as its own package.json says
     // (pointed at the source, TypeScript compiles a dependency's .tsx under the importer's options)
-    let own_build = ws.is_manifest_mode() && crate::package_script::script(&ws.root.join(&c.root_dir), "build").is_some();
+    let own_build = crate::package_script::builds_itself(&ws.root, &c.root_dir);
     if !own_build {
         // declarations the local compile doesn't emit (the build does): editors resolve types from the source
         for key in ["types", "typings"] {

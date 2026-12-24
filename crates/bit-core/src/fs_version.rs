@@ -2399,7 +2399,13 @@ fn classify(
     // manifest mode: an import the component's tsconfig / jsconfig maps to its own files (`baseUrl: "src"` with
     // `components/nav`, `paths: { "@/*": ["./src/*"] }`) is a file of it, not a package - TypeScript and the bundlers
     // resolve it there before node_modules. (A .bitmap workspace keeps legacy's reading: a missing package.)
-    if !ctx.root.join(crate::workspace::BITMAP).exists() && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
+    let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
+    if manifest_mode && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
+        return Import::Ignored;
+    }
+    // a .bitmap component with a tsconfig / jsconfig of its own at its root (a package imported from a manifest-mode
+    // repository records its tsconfig.json): an import its aliases map to one of its files isn't a package either
+    if !manifest_mode && ["tsconfig.json", "jsconfig.json"].iter().any(|f| comp_dir.join(f).is_file()) && ts_alias::resolves(&ctx.root, comp_dir, spec) {
         return Import::Ignored;
     }
     let spec = spec.strip_prefix('~').unwrap_or(spec);

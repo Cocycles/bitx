@@ -1220,6 +1220,12 @@ impl Remote {
                 let scopes = if failed.is_empty() { entry_scopes(entries) } else { failed.clone() };
                 bail!("{}", export_auth_error(&format!("bit.cloud refused the export: \"{}\"", said.trim()), &scopes));
             }
+            // a sign's push (`bitx sign --push`, origin `sign`): bit.cloud stores the objects, then runs its own sign
+            // step over them - a failure there isn't a failed store, and exporting again doesn't apply
+            let is_sign = serde_json::from_str::<Value>(&push_options).ok().is_some_and(|o| o["origin"] == "sign");
+            if is_sign {
+                bail!("{}", sign_push_error(&failed, &errors, end["message"].as_str().or(data["message"].as_str())));
+            }
             let mut msg = String::from("bit.cloud didn't complete the export");
             if !failed.is_empty() {
                 msg.push_str(&format!(" (failed scopes: {})", failed.join(", ")));
@@ -1432,6 +1438,22 @@ impl std::fmt::Display for ExportQueued {
 }
 
 impl std::error::Error for ExportQueued {}
+
+/// The error of a sign's push (`bitx sign --push`) bit.cloud answered with `isError`: with no failed scope, the
+/// objects were stored and bit.cloud's own sign step over them failed (legacy exits 1 as well); a failed scope wasn't
+/// stored.
+fn sign_push_error(failed: &[String], errors: &[String], message: Option<&str>) -> String {
+    let detail = if !errors.is_empty() && errors.iter().any(|e| !e.trim().is_empty() && e != "{}") {
+        format!(":\n  {}", errors.join("\n  "))
+    } else {
+        message.filter(|m| !m.is_empty()).map(|m| format!(": {m}")).unwrap_or_default()
+    };
+    if failed.is_empty() {
+        format!("bit.cloud stored the signed objects, but its sign step over them failed{detail}")
+    } else {
+        format!("bit.cloud didn't store the signed objects (failed scopes: {}){detail}", failed.join(", "))
+    }
+}
 
 /// An export's answer lost after its objects were sent (the connection dropped): bit.cloud may have stored
 /// it, or be storing it still - not a failed export.
@@ -2035,6 +2057,16 @@ mod push_options_tests {
         assert_eq!(super::push_options_header(None), r#"{"origin":"export"}"#);
         assert_eq!(super::push_options_header_from("update-dependencies", None), r#"{"origin":"update-dependencies"}"#);
         assert_eq!(super::push_options_header_from("tag", None), r#"{"origin":"tag"}"#);
+    }
+
+    /// bit.cloud's sign step failing after it stored a sign's objects: said so, no export advice
+    #[test]
+    fn a_failed_sign_step_is_not_a_failed_store() {
+        let m = super::sign_push_error(&[], &[], Some("failed to sign components on bit.cloud"));
+        assert_eq!(m, "bit.cloud stored the signed objects, but its sign step over them failed: failed to sign components on bit.cloud");
+        assert!(!m.contains("export"));
+        let m = super::sign_push_error(&["org.s".into()], &["boom".into()], None);
+        assert!(m.starts_with("bit.cloud didn't store the signed objects (failed scopes: org.s)"), "{m}");
     }
 }
 

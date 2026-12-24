@@ -1727,11 +1727,9 @@ fn only_build_data_differs(theirs: &Value, ours: &Value) -> bool {
 /// artifacts' files, to its component's scope - or, on a lane, the lane's scope. bit.cloud's central hub gets them in
 /// one request with legacy's sign options (`origin: sign`, `signComponents`, `idsHashMaps`); a scope server or a
 /// scope directory replaces its Versions' build data (`SIGN_MARKER`).
-pub fn push_signed(scope_path: &Path, remote: &crate::remote::Remote, repo: &Repository, signed: &[(ComponentId, RawObject)], lane_scope: Option<&str>) -> Result<()> {
+pub fn push_signed(scope_path: &Path, remote: &crate::remote::Remote, repo: &Repository, signed: &[(ComponentId, String, RawObject)], lane_scope: Option<&str>) -> Result<()> {
     let mut by_scope: BTreeMap<String, Vec<Outgoing>> = BTreeMap::new();
-    let mut ids_hashes = serde_json::Map::new();
-    let mut sign_components = Vec::new();
-    for (id, version) in signed {
+    for (id, _, version) in signed {
         let scope = lane_scope.unwrap_or(&id.scope).to_string();
         let objects = by_scope.entry(scope).or_default();
         let mut seen: BTreeSet<String> = objects.iter().map(|o| o.hash.clone()).collect();
@@ -1743,8 +1741,6 @@ pub fn push_signed(scope_path: &Path, remote: &crate::remote::Remote, repo: &Rep
                 push(objects, &mut seen, r, kind, raw);
             }
         }
-        ids_hashes.insert(version.hash.clone(), json!(format!("{id}@{}", version.hash)));
-        sign_components.push(format!("{id}@{}", version.hash));
     }
     let mut hub: Vec<(String, Vec<u8>)> = Vec::new();
     for (scope, objects) in &by_scope {
@@ -1757,15 +1753,41 @@ pub fn push_signed(scope_path: &Path, remote: &crate::remote::Remote, repo: &Rep
         }
     }
     if !hub.is_empty() {
-        let options = json!({ "origin": "sign", "sign": true, "signComponents": sign_components, "idsHashMaps": ids_hashes });
+        let options = sign_push_options(&signed.iter().map(|(id, v, o)| (id, v.as_str(), o.hash.as_str())).collect::<Vec<_>>());
         remote.push_hub_with(&hub, options.to_string())?;
     }
     Ok(())
 }
 
+/// bit.cloud's push options for signed Versions, as legacy's exportExtensionsDataIntoScopes sends them: each component
+/// as `id.toString()` - `id@<tag>` for a tagged version, `id@<hash>` for a snap (bit.cloud's sign step looks the
+/// components up by them) - and each Version hash mapped to it.
+pub fn sign_push_options(signed: &[(&ComponentId, &str, &str)]) -> Value {
+    let mut ids_hashes = serde_json::Map::new();
+    let mut sign_components = Vec::new();
+    for (id, version, hash) in signed {
+        ids_hashes.insert(hash.to_string(), json!(format!("{id}@{version}")));
+        sign_components.push(format!("{id}@{version}"));
+    }
+    json!({ "origin": "sign", "sign": true, "signComponents": sign_components, "idsHashMaps": ids_hashes })
+}
+
 #[cfg(test)]
 mod sign_tests {
     use super::*;
+
+    #[test]
+    fn sign_push_options_name_a_tag_by_its_tag_and_a_snap_by_its_hash() {
+        let tagged = ComponentId { scope: "org.s".into(), name: "a".into() };
+        let snapped = ComponentId { scope: "org.s".into(), name: "b".into() };
+        let snap = "b".repeat(40);
+        let tag_hash = "a".repeat(40);
+        let o = sign_push_options(&[(&tagged, "0.0.1", &tag_hash), (&snapped, &snap, &snap)]);
+        assert_eq!(o["origin"], "sign");
+        assert_eq!(o["signComponents"], json!(["org.s/a@0.0.1", format!("org.s/b@{snap}")]));
+        assert_eq!(o["idsHashMaps"][&tag_hash], "org.s/a@0.0.1");
+        assert_eq!(o["idsHashMaps"][&snap], format!("org.s/b@{snap}"));
+    }
 
     #[test]
     fn a_sign_may_change_only_the_build_data() {

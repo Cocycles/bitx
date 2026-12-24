@@ -14,6 +14,14 @@ pub fn script(dir: &Path, name: &str) -> Option<String> {
     pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
+/// The component at `root_dir` builds itself with its own `build` script, as its repo does, instead of through an env:
+/// a manifest-mode package with one, or a .bitmap component whose Version recorded its own package.json (a package
+/// imported from a manifest-mode repository)
+pub fn builds_itself(root: &Path, root_dir: &str) -> bool {
+    let dir = root.join(root_dir);
+    script(&dir, "build").is_some() && (!root.join(crate::workspace::BITMAP).exists() || crate::workspace::files::recorded_root_files(root, root_dir).contains("package.json"))
+}
+
 /// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
 /// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
 pub fn user_agent(root: &Path) -> String {

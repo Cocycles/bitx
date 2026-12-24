@@ -13,6 +13,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx sign --push` no longer reports a failure for every tagged version: it named each component to bit.cloud by
+  its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a tag's. A
+  tagged version is named by its tag, as legacy names it (a snap by its hash). When bit.cloud's sign step does fail,
+  the error says the objects were stored and the sign step failed (still exit code 1, as legacy), instead of "0
+  components stored, export again".
+- A JavaScript package in a repository adopted with `bitx init` (manifest mode) keeps its own `package.json` and
+  `tsconfig.json`: they're files of its Version, exported and written back by `import` (they were left out, as Bit
+  generates them for a `.bitmap` component - its scripts and its tsconfig `paths` aliases were lost). Imported into a
+  `.bitmap` workspace, such a component keeps them (status clean), builds with its own build script, and an import
+  its own tsconfig's `paths` / `baseUrl` maps to one of its files (`@/client`) is no longer a missing package.
+  Existing manifest-mode packages show as modified once, until their next tag records these files.
+- `tag`, `status` and `export` name the `.env` files git tracks in a component: they're never recorded (they may
+  hold secrets, as in legacy), and now that's said instead of being silent.
+- `bitx tag` says "first tag … bumped as a patch" only when it bumped one: not for the exact version given or a
+  pre-release released as its version (`9.0.0-dev` → `9.0.0`).
+- `bitx tag` and `bitx export` no longer say Ripple builds Python, Java and Rust components: for those they point at
+  `tag --build` and `bitx sign --push`.
+- `ci merge --skip-push` times its commit as "git commit", not "git push".
+- `bitx ripple log --component <id>` for a component without a build summary (one that failed before its tasks ran)
+  says so, with its container's status, instead of failing with "Cannot read properties of undefined".
+- `bitx sign`'s native build records its builder data as legacy and Ripple do: the env's own compile task name
+  (`TypescriptCompile` for an env building with TypescriptTask, not `TSCompiler`), `bitVersion`, and for a tested
+  component its junit report (the `junit` artifact) and the tester's tests data.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates

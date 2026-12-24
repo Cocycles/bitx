@@ -2338,7 +2338,7 @@ pub fn tests_outside_build(ws: &Workspace) -> Result<Vec<bit_core::test_runner::
         }
         // (manifest mode: a package's own build script runs, then its test script when it has one - as the build runs
         // it; without one, the build never reaches its env's tester: its env's tests run here, as `bitx test` runs them)
-        if manifest && bit_core::package_script::script(&dir, "build").is_some() {
+        if bit_core::package_script::builds_itself(&ws.root, &c.root_dir) {
             return bit_core::package_script::script(&dir, "test").is_none();
         }
         if matches!(g.runner, bit_core::test_runner::Runner::Script(_)) {
@@ -2757,7 +2757,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
         script_tested: Vec::new(),
         load_component_aspects: false,
     });
-    let r = run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, env_tasks: Default::default() }, explicit)?;
+    let r = run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, ..Default::default() }, explicit)?;
     if explicit && !r.failed.is_empty() {
         let msg = r.error_message(opts.loose).unwrap_or_else(|| r.failed.iter().map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n"));
         if opts.ignore_build_errors {
@@ -3102,6 +3102,9 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     for n in &r.notes {
         println!("   {} {n}", st.yellow("⚠"));
     }
+    if let Some(n) = left_out_env_note(&ws, &st) {
+        println!("   {n}");
+    }
     // exports left to inference that couldn't be compared: the bump rests on what could be
     if let Some(n) = types.as_ref().filter(|_| api_bump.from_api).and_then(|t| crate::component_cmds::uncompared_note(&st, t)) {
         println!("   {n}");
@@ -3135,7 +3138,12 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         }
     }
     // first tags with no release to compare the API with: bumped as a patch, which may be too little
-    let unjudged: Vec<&(String, String, Option<String>)> = no_release.iter().filter(|(id, _, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto)).collect();
+    // (only those it did bump as a patch: not the exact version given, nor a pre-release released as its version -
+    // `9.0.0-dev` → `9.0.0`)
+    let unjudged: Vec<&(String, String, Option<String>)> = no_release
+        .iter()
+        .filter(|(id, v, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto && bumped_as_patch(v, s.tag.as_deref().unwrap_or_default())))
+        .collect();
     if !unjudged.is_empty() {
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v, why)| format!("{id} ({v}{})", why.as_deref().map(|w| format!(": comparing with its release failed - {w}")).unwrap_or_default())).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };
@@ -3151,9 +3159,55 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     }
     // (built here: nothing is left for a remote build)
     if !build_new_versions(&ws, &st, &r.snapped, &local_build, bit_core::build_pipeline::Deploy::Tag)? {
-        println!("   {}", st.dim(bit_core::cmds!("{BIT} export to push them (Ripple builds them)")));
+        // (Ripple runs Bit's own builds: a Python project, a Java module or a crate isn't one it can build)
+        let languages = language_components(&ws, r.snapped.iter().filter(|s| !s.removed).map(|s| &s.id));
+        if languages.len() < r.snapped.iter().filter(|s| !s.removed).count() {
+            println!("   {}", st.dim(bit_core::cmds!("{BIT} export to push them (Ripple builds them)")));
+        }
+        if !languages.is_empty() {
+            println!("   {}", st.dim(&language_build_hint(&languages)));
+        }
     }
     Ok(())
+}
+
+/// The components among `ids` a core env builds (Python projects, Java modules, crates): never Ripple's - it builds
+/// with Bit's own JavaScript builds
+pub(crate) fn language_components<'a>(ws: &Workspace, ids: impl Iterator<Item = &'a bit_core::models::ComponentId>) -> Vec<String> {
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    ids.filter(|id| bitmap.entries.iter().find(|e| e.id() == **id).is_some_and(|e| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_some())).map(|id| id.to_string()).collect()
+}
+
+/// The `.env` files git tracks in the workspace's components that are never recorded (they may hold secrets): named, so
+/// nobody expects them in the exported component. None when there are none.
+pub(crate) fn left_out_env_note(ws: &Workspace, st: &Style) -> Option<String> {
+    let bitmap = ws.bitmap().ok()?;
+    let dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    let files = bit_core::workspace::files::left_out_env_files(&ws.root, &dirs);
+    if files.is_empty() {
+        return None;
+    }
+    let shown = if files.len() > 5 { format!("{} +{} more", files[..5].join(", "), files.len() - 5) } else { files.join(", ") };
+    Some(format!(
+        "{} {}\n     {}",
+        st.yellow("⚠"),
+        format!("not recorded: {shown} (tracked by git, but .env files are never part of a component - they may hold secrets)"),
+        st.dim("there's no setting to include them: a file the component needs goes in under another name (.env.example, with no secrets)")
+    ))
+}
+
+/// What builds language components (Ripple doesn't): `--build` before the export, `bitx sign` after it
+pub(crate) fn language_build_hint(ids: &[String]) -> String {
+    let shown = if ids.len() > 3 { format!("{} +{} more", ids[..3].join(", "), ids.len() - 3) } else { ids.join(", ") };
+    format!("{shown}: Ripple doesn't build Python, Java or Rust components - {BIT} tag --build builds them before the export, {BIT} sign --push after it")
+}
+
+/// `tagged` is `base`'s patch bump: `1.0.0` → `1.0.1` (a pre-release's release, `9.0.0-dev` → `9.0.0`, isn't)
+fn bumped_as_patch(base: &str, tagged: &str) -> bool {
+    match (bit_core::semver::Semver::parse(base), bit_core::semver::Semver::parse(tagged)) {
+        (Some(b), Some(t)) => b.pre.is_empty() && t.pre.is_empty() && t.major == b.major && t.minor == b.minor && t.patch == b.patch + 1,
+        _ => false,
+    }
 }
 
 /// A tag as is; a snap hash shortened.
@@ -3535,11 +3589,8 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     }
     // manifest mode: a package with its own build script builds with it, as its repo does (then its own test script,
     // unless --skip-tests); the rest through their envs
-    let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
-        js.into_iter().partition(|e| bit_core::package_script::script(&ws.root.join(e.root_dir()), "build").is_some())
-    } else {
-        (Vec::new(), js)
-    };
+    // (and a .bitmap component imported from a manifest-mode repository with its own package.json)
+    let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = js.into_iter().partition(|e| bit_core::package_script::builds_itself(&ws.root, e.root_dir()));
     // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
     // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
     // (and a Java build's workspace-root component - the root pom or Gradle settings, the build logic its modules
@@ -4322,6 +4373,15 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
 #[cfg(test)]
 mod test_failure_tests {
     use super::*;
+
+    /// "bumped as a patch" only for a patch bump of the manifest's version
+    #[test]
+    fn only_a_patch_bump_is_said_to_be_one() {
+        assert!(bumped_as_patch("1.0.0", "1.0.1"));
+        assert!(!bumped_as_patch("9.0.0-dev", "9.0.0"));
+        assert!(!bumped_as_patch("1.0.0", "1.0.0"));
+        assert!(!bumped_as_patch("1.0.0", "2.0.0"));
+    }
 
     /// A peer conflict's row: each env once with every range its versions want, and the `@types/X` rule's scoped
     /// package by its name - never an empty one (its own `@` taken for a version's).
