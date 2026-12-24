@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+
 ### Fixed
 
 - `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
@@ -14,13 +19,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
   peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
   built with no postcss). Installs made before are planned again.
-### Changed
-
-- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
-  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
-
-### Fixed
-
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
