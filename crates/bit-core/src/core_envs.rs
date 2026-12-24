@@ -474,37 +474,50 @@ impl CoreEnv for Python {
             return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
         let python = crate::python::pytest(&ws.root)?;
-        let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
-        let mut cmd = std::process::Command::new(python);
-        cmd.args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root);
-        // a build's run: pytest's JUnit report too, split into the components' results - written where the
-        // repository's pytest options say, else in the scope's tmp (this run's own file: there while pytest names it)
-        let all_specs: Vec<String> = components.iter().flat_map(|(_, s)| s.iter().cloned()).collect();
-        let config = record.then(|| crate::tests_result::pytest_config(&ws.root, &all_specs));
-        let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
-        let report = config.as_ref().map(|c| crate::tests_result::pytest_report(c, &ws.root, ours.clone()));
-        let read_from = match &report {
-            Some(crate::tests_result::PytestReport::Ours(p)) => {
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+        // each project's tests from its own folder, as its own `pytest` runs them: what its code and tests read
+        // relative to the working directory (a settings file `../.env`, fixtures) is found
+        // (a build's run: pytest's JUnit report too, the project's results - written where its pytest options say,
+        // relative to its folder, else in the scope's tmp: this run's own file, there while pytest names it)
+        let mut codes = Vec::new();
+        let mut reported: Vec<(String, Option<i32>, Vec<crate::tests_result::TestsFile>)> = Vec::new();
+        let mut unplaced: Vec<String> = Vec::new();
+        for (dir, specs) in components {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            let specs: Vec<String> = specs.iter().map(|s| s.strip_prefix(prefix.as_str()).unwrap_or(s).to_string()).collect();
+            let cwd = ws.root.join(dir);
+            let mut cmd = std::process::Command::new(&python);
+            cmd.args(["-m", "pytest"]).args(&specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&cwd);
+            let config = record.then(|| crate::tests_result::pytest_config(&cwd, &specs));
+            let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
+            let read_from = match config.as_ref().map(|c| crate::tests_result::pytest_report(c, &cwd, ours.clone())) {
+                Some(crate::tests_result::PytestReport::Ours(p)) => {
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    cmd.arg(format!("--junitxml={}", p.display()));
+                    Some(p)
                 }
-                cmd.arg(format!("--junitxml={}", p.display()));
-                Some(p.clone())
+                Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p),
+                Some(crate::tests_result::PytestReport::Off) | None => None,
+            };
+            let since = std::time::SystemTime::now();
+            let status = crate::test_runner::exec(&mut cmd)?;
+            codes.push(status.code());
+            // (theirs only as this run wrote it)
+            let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
+            let _ = std::fs::remove_file(&ours);
+            if let (Some(xml), Some(config)) = (xml, config) {
+                let split = crate::tests_result::pytest_results(&xml, &cwd, &config.rootdir, &[(".".to_string(), specs.clone())]);
+                unplaced.extend(split.unplaced);
+                reported.push((dir.clone(), status.code(), split.components.into_iter().flat_map(|(_, f)| f).collect()));
             }
-            Some(crate::tests_result::PytestReport::Theirs(p)) => Some(p.clone()),
-            Some(crate::tests_result::PytestReport::Off) | None => None,
-        };
-        let since = std::time::SystemTime::now();
-        let passed = crate::test_runner::exec(&mut cmd)?.success();
-        // (theirs only as this run wrote it)
-        let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
-        let _ = std::fs::remove_file(&ours);
-        let (Some(xml), Some(config)) = (xml, config) else { return Ok(TestRun { passed, results: Vec::new() }) };
-        let split = crate::tests_result::pytest_results(&xml, &ws.root, &config.rootdir, components);
-        if !split.unplaced.is_empty() {
-            eprintln!("warning: {} pytest result(s) aren't recorded - no component's test file collected them: {}", split.unplaced.len(), split.unplaced.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
         }
-        let results = split.components.into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect();
+        if !unplaced.is_empty() {
+            eprintln!("warning: {} pytest result(s) aren't recorded - no component's test file collected them: {}", unplaced.len(), unplaced.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+        }
+        let passed = pytest_runs_passed(&codes);
+        // (a project whose files collected no test passes as the whole run does)
+        let results = reported.into_iter().map(|(d, code, files)| (d, crate::tests_result::TestsResult::new(files, code == Some(0) || (code == Some(5) && passed), Some(start)))).collect();
         Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -543,6 +556,15 @@ impl CoreEnv for Python {
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
         crate::api_python::project_api(dir, main_file, problems)
     }
+}
+
+/// Whether the projects' pytest runs (their exit codes) passed, as one run of all of them would have: a project whose
+/// files collected no test (pytest's 5 - fixture-only `test_*.py` files, an `addopts` marker deselecting them all)
+/// passes when another project's tests ran; every run collecting none is pytest's own failure.
+fn pytest_runs_passed(codes: &[Option<i32>]) -> bool {
+    const NO_TESTS: i32 = 5;
+    let all_empty = !codes.is_empty() && codes.iter().all(|c| *c == Some(NO_TESTS));
+    !all_empty && codes.iter().all(|c| matches!(c, Some(0) | Some(NO_TESTS)))
 }
 
 // ---- java ------------------------------------------------------------------------------------------------------
@@ -1126,6 +1148,17 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_collecting_no_test_passes_beside_ones_that_ran() {
+        assert!(pytest_runs_passed(&[Some(0), Some(5)]));
+        assert!(pytest_runs_passed(&[Some(0)]));
+        assert!(!pytest_runs_passed(&[Some(5)]), "nothing collected anywhere: pytest's own failure");
+        assert!(!pytest_runs_passed(&[Some(5), Some(5)]));
+        assert!(!pytest_runs_passed(&[Some(0), Some(1)]));
+        assert!(!pytest_runs_passed(&[Some(5), Some(2)]));
+        assert!(!pytest_runs_passed(&[Some(0), None]), "killed by a signal");
+    }
 
     /// `test = false` in a component's own manifest turns its tests off for bitx, in each language's place for Bit
     /// settings; anything else leaves them on

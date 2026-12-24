@@ -1020,6 +1020,20 @@ mod tests {
     }
 
     #[test]
+    fn pytest_results_of_a_run_from_the_projects_folder() {
+        // (each project's tests run from its own folder: its specs relative to it; the rootdir its folder, or the
+        // workspace's configuration above it)
+        let xml_own = r#"<testsuites><testsuite><testcase classname="tests.test_fmt.TestX" name="test_a" time="0.1"/></testsuite></testsuites>"#;
+        let xml_above = r#"<testsuites><testsuite><testcase classname="money.tests.test_fmt.TestX" name="test_a" time="0.1"/></testsuite></testsuites>"#;
+        for (xml, rootdir) in [(xml_own, "/ws/money"), (xml_above, "/ws")] {
+            let r = pytest_results(xml, Path::new("/ws/money"), Path::new(rootdir), &comps(&[(".", "tests/test_fmt.py")]));
+            assert!(r.unplaced.is_empty(), "{rootdir}: {:?}", r.unplaced);
+            let f = &r.components[0].1[0];
+            assert_eq!((f.file.as_str(), f.tests[0].ancestor.clone()), ("tests/test_fmt.py", vec!["TestX".to_string()]), "{rootdir}");
+        }
+    }
+
+    #[test]
     fn a_pytest_case_no_test_file_collected_is_counted() {
         let xml = r#"<testsuites><testsuite><testcase classname="elsewhere.test_x" name="test_y" time="0.1"/></testsuite></testsuites>"#;
         let r = pytest_results(xml, Path::new("/ws"), Path::new("/ws"), &comps(&[("money", "money/tests/test_fmt.py")]));

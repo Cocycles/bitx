@@ -770,6 +770,26 @@ fn globset_of<'a>(patterns: impl Iterator<Item = &'a str>) -> GlobSet {
     b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
 }
 
+/// A core env's test file patterns (`**/test_*.py`, `src/test/**/Test*.java`), as its own test tool reads them: a
+/// `*` stays within one path segment - `tests/test_apps/app.py` is no test file, only a file in a folder named like
+/// one.
+pub fn strict_globset(patterns: &[String]) -> DevGlobs {
+    let set = |ps: Vec<&str>| {
+        let mut b = GlobSetBuilder::new();
+        for p in ps {
+            for e in expand_extglob(p) {
+                if let Ok(g) = globset::GlobBuilder::new(&e).literal_separator(true).build() {
+                    b.add(g);
+                }
+            }
+        }
+        b.build().unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap())
+    };
+    let include = set(patterns.iter().filter(|p| !p.starts_with('!')).map(String::as_str).collect());
+    let exclude = set(patterns.iter().filter_map(|p| p.strip_prefix('!')).collect());
+    DevGlobs { groups: vec![(include, exclude)] }
+}
+
 /// One group of patterns.
 pub fn dev_globset(patterns: &[String]) -> DevGlobs {
     dev_globs_groups(std::slice::from_ref(&patterns.to_vec()))
