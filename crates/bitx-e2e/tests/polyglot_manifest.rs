@@ -707,10 +707,14 @@ fn pytest_runs_each_project_from_its_own_folder() {
     h.write("services/api/api/__init__.py", "");
     h.write("services/api/settings.txt", "ok\n");
     h.write("services/api/tests/test_api.py", "def test_reads_its_settings():\n    assert open('settings.txt').read() == 'ok\\n'\n");
+    // a project whose test files collect no test (fixtures only): nothing failed
+    h.write("services/tools/pyproject.toml", "[project]\nname = \"tools\"\nversion = \"0.1.0\"\n");
+    h.write("services/tools/tools/__init__.py", "");
+    h.write("services/tools/tests/test_fixtures.py", "import pytest\n\n\n@pytest.fixture\ndef token():\n    return 'x'\n");
     // pytest from the machine's Python (no install here)
     let out = h.run("test -u");
     assert!(out.ok, "{}", out.out);
-    assert!(out.out.contains("2 Python projects") && out.out.contains("2 test files"), "{}", out.out);
+    assert!(out.out.contains("3 Python projects") && out.out.contains("3 test files"), "{}", out.out);
 }
 
 /// A Maven build's root component (its root pom, shared by its modules) has nothing of its own to build: no env
@@ -726,6 +730,26 @@ fn a_java_builds_root_component_builds_nothing() {
     h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>money</module>\n  </modules>\n</project>\n");
     h.write("money/pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>\n  <artifactId>money</artifactId>\n</project>\n");
     h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {}\n");
+    let out = h.run("build my-scope/shop");
+    assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
+    assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
+}
+
+/// A Gradle build's root that is only its settings (no root build file): the workspace-root component, which builds
+/// nothing of its own.
+#[test]
+fn a_gradle_settings_only_root_builds_nothing() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\")\n");
+    h.write("money/build.gradle.kts", "plugins { `java-library` }\nversion = \"1.0.0\"\n");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {}\n");
+    let v = h.status();
+    assert!(v["units"].as_array().unwrap().iter().any(|u| u["id"] == "my-scope/money"), "{v}");
     let out = h.run("build my-scope/shop");
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);

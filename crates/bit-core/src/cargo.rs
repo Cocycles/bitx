@@ -383,10 +383,12 @@ pub fn lay_out_from_tree(root: &Path, dirs: &[String], out: &Path) -> Result<Lai
         copy_package(&root.join(dir), &cap)?;
         let resolved = resolved_manifest(root, &root.join(dir)).unwrap_or(std::fs::read_to_string(root.join(dir).join("Cargo.toml"))?);
         let mut m: toml::Table = toml::from_str(&resolved)?;
-        // (a crate at the root of its Cargo workspace is a member of the laid-out one: its own workspace table would
-        // be a second root, and its [patch] / [profile] are the laid-out workspace's below)
+        // (a crate is a member of the laid-out workspace: a workspace table of its own would be a second root - a root
+        // crate's, a fuzz crate's - and the root's [patch] / [profile] are the laid-out workspace's below)
+        // (a fuzz crate's own `[workspace] members = ["."]` too: every laid-out crate is a member of that one)
+        m.remove("workspace");
         if dir == "." {
-            for k in ["workspace", "patch", "profile"] {
+            for k in ["patch", "profile"] {
                 m.remove(k);
             }
         }
@@ -626,11 +628,18 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
         .hidden(false)
         .git_ignore(true)
         .filter_entry(move |e| {
-            if e.depth() == 0 || !e.file_type().is_some_and(|t| t.is_dir()) {
+            if e.depth() == 0 {
                 return true;
             }
+            // (`.git` is a file in a worktree or a submodule)
             let name = e.file_name();
-            if name == ".git" || name == "node_modules" || (e.depth() == 1 && name == "target") || e.path().join("Cargo.toml").is_file() {
+            if name == ".git" {
+                return false;
+            }
+            if !e.file_type().is_some_and(|t| t.is_dir()) {
+                return true;
+            }
+            if name == "node_modules" || (e.depth() == 1 && name == "target") || e.path().join("Cargo.toml").is_file() {
                 return false;
             }
             !crate::platform::Canonical::canonical(e.path()).is_ok_and(|p| dest_abs.starts_with(&p) || p.starts_with(&dest_abs))
@@ -647,7 +656,10 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             continue;
         } else if entry.path_is_symlink() && !p.is_file() {
-            // (a link to a folder - a packaging recipe pointing at another - or to nothing: no source of the crate's)
+            // (a link to a folder - a packaging recipe pointing at another - or to nothing: said, and not copied)
+            let msg = format!("{}: a link to a folder (or to nothing), not copied into the crate's build", p.display());
+            crate::progress::log(&msg);
+            eprintln!(" · {msg}");
             continue;
         } else {
             if let Some(d) = out.parent() {
@@ -801,18 +813,32 @@ mod tests {
         // a link to a folder (a packaging recipe pointing at another)
         #[cfg(unix)]
         std::os::unix::fs::symlink("crates", d.join("Formula")).unwrap();
-        let out = d.join("node_modules/.cache/bitx/build/.cargo-workspace");
+        // a fuzz crate with its own workspace (cargo-fuzz's), a worktree's `.git` file, a node_modules folder
+        std::fs::create_dir_all(d.join("fuzz")).unwrap();
+        std::fs::write(d.join("fuzz/Cargo.toml"), "[package]\nname = \"app-fuzz\"\nversion = \"0.0.0\"\n\n[workspace]\nmembers = [\".\"]\n").unwrap();
+        std::fs::write(d.join(".git"), "gitdir: /elsewhere/.git/worktrees/app\n").unwrap();
+        std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        std::fs::write(d.join("node_modules/x/index.js"), "").unwrap();
+        // the output inside the repository, where `--dir` can put it (a folder nothing else skips)
+        let out = d.join("out/build/.cargo-workspace");
         super::lay_out_from_tree(&d, &[".".to_string()], &out).unwrap();
         // twice: the first layout is under the repository now, and isn't copied into the second
         super::lay_out_from_tree(&d, &[".".to_string()], &out).unwrap();
         assert!(out.join("app/src/main.rs").is_file());
         assert!(out.join("app/tests/cli.rs").is_file());
         assert!(!out.join("app/node_modules").exists());
+        assert!(!out.join("app/out").exists(), "its own output isn't copied into it");
+        assert!(!out.join("app/.git").exists());
+        assert!(!out.join("app/fuzz").exists(), "a folder with a crate of its own is that crate's");
         assert!(!out.join("app/crates").exists(), "the other crate is laid out on its own");
         assert!(out.join("core/src/lib.rs").is_file());
         let m: toml::Table = toml::from_str(&std::fs::read_to_string(out.join("app/Cargo.toml")).unwrap()).unwrap();
         assert_eq!(m["dependencies"]["core"]["path"].as_str(), Some("../core"));
         assert!(!m.contains_key("workspace"), "a member of the laid-out workspace, not a second root");
+        // a laid-out crate with a workspace table of its own joins the laid-out workspace too
+        super::lay_out_from_tree(&d, &["fuzz".to_string()], &d.join("out/fuzz")).unwrap();
+        let f: toml::Table = toml::from_str(&std::fs::read_to_string(d.join("out/fuzz/app-fuzz/Cargo.toml")).unwrap()).unwrap();
+        assert!(!f.contains_key("workspace"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

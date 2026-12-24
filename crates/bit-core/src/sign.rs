@@ -322,6 +322,9 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
     let (core_versions, js_versions): (Vec<_>, Vec<_>) =
         versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+    // (a Java build's workspace-root component - its root pom or Gradle settings - has nothing of its own to build:
+    // its modules' builds build with it. Not the env pipeline: its env's tasks would refuse the sign)
+    let (_java_roots, js_versions): (Vec<_>, Vec<_>) = js_versions.into_iter().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::workspace::manifest::is_java_root(&ws.root, &d)));
     // the components' whole pipelines: a task bitx doesn't run fails the sign before anything is built (a build that
     // skipped one is never recorded as one)
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
