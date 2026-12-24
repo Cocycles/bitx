@@ -52,7 +52,8 @@ fn each_use_of_what_changed_is_found_by_file_and_line() {
     let h = workspace();
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
     assert!(out.contains("REPO"), "{out}");
-    assert!(out.contains("breaks"), "{out}");
+    // (no TypeScript here: syntax finds each use, and can't tell whether it breaks - said first)
+    assert!(out.contains("TypeScript didn't run") && out.contains("review · 3 uses to check"), "{out}");
     // the import of the removed export, its use as a type, and the call passing one argument
     assert!(out.contains("src/pay.ts:1,3") && out.contains("`PaymentError` was removed"), "{out}");
     assert!(out.contains("src/pay.ts:4") && out.contains("passes 1 argument"), "{out}");
@@ -70,9 +71,11 @@ fn markdown_is_the_pull_request_report() {
     let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
     assert!(md.starts_with("### 🔴 2 API changes · 2 breaking (major)\n"), "{md}");
     assert!(md.contains("| Component | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
-    assert!(md.contains("🔴 **Breaks `../app`** · 3 uses\n\n- `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
-    assert!(md.contains("- `retryPayment`: passes 1 argument"), "{md}");
-    assert_eq!(md.matches("**Breaks `../app`**").count(), 1, "the repository once: {md}");
+    // (no TypeScript here: said first, and what syntax found is to review - never "Breaks")
+    assert!(md.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed in the workspace): syntax only, can't tell what breaks\n\n⚠️ **May break `../app`** · 3 uses\n\n- can't tell without a type check: `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
+    assert!(md.contains("- `retryPayment`: can't tell without a type check: passes 1 argument"), "{md}");
+    assert_eq!(md.matches("**May break `../app`**").count(), 1, "the repository once: {md}");
+    assert!(!md.contains("**Breaks"), "{md}");
     assert!(md.contains("```diff\n- retryPayment(orderId: string): Promise<boolean>\n+ retryPayment(orderId: string, attempts: number): Promise<boolean>\n```"), "{md}");
     assert!(!md.contains('\x1b'), "no terminal colors: {md}");
 }
@@ -83,7 +86,7 @@ fn json_has_each_use() {
     let v = h.json("impact --base HEAD --offline --repo ../app");
     let c = &v["consumers"][0];
     assert_eq!(c["target"], "../app");
-    let uses: Vec<(String, u64, String)> = c["uses"].as_array().unwrap().iter().map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["export"].as_str().unwrap().to_string())).collect();
+    let uses: Vec<(String, u64, String)> = c["uses"].as_array().unwrap().iter().filter(|u| u["verdict"] != "safe").map(|u| (u["file"].as_str().unwrap().to_string(), u["line"].as_u64().unwrap(), u["export"].as_str().unwrap().to_string())).collect();
     assert_eq!(uses, [("src/pay.ts".into(), 1, "PaymentError".into()), ("src/pay.ts".into(), 3, "PaymentError".into()), ("src/pay.ts".into(), 4, "retryPayment".into())]);
     assert_eq!(c["filesUsing"], 3);
     assert_eq!(c["filesSafe"], 2);

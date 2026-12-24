@@ -230,6 +230,22 @@ pub fn partial_reason(api: &PackageApi) -> Option<String> {
     api.problems.iter().find_map(|(_, p)| p.strip_prefix(NOT_FULLY_ANALYSED).map(|r| r.trim_start_matches(':').trim().to_string()))
 }
 
+/// Why a package's API wasn't read at all (its reader stopped: a Python project's past its time limit), when it
+/// wasn't: nothing read isn't an API with nothing in it - compared, every export would read as removed.
+pub fn unread_reason(api: &PackageApi) -> Option<String> {
+    api.problems.iter().find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)).map(|(_, p)| p.clone())
+}
+
+/// How a component in a pass's `partial` is said: "not compared" when its API wasn't read at all (`unread_reason`),
+/// else `NOT_FULLY_ANALYSED`
+pub fn partial_label(why: &str) -> &'static str {
+    if why.starts_with(crate::api_python::NOT_READ) {
+        "not compared"
+    } else {
+        NOT_FULLY_ANALYSED
+    }
+}
+
 /// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
 /// them in: a type is one when it's a parameter of an exported function, of a class's method or constructor, or of
 /// a method of an interface consumers don't implement themselves (an API object they call), or a property of an
@@ -5956,9 +5972,55 @@ const PROBE_REASON: &str = "type left to inference";
 /// A probe of internal API's inferred type
 const INTERNAL_PROBE_REASON: &str = "type left to inference (internal API)";
 
+/// An export changed only "through `X`" (a declaration it names) is no more than `X`'s own change: where `X`'s changes
+/// are listed and each is equivalent (a widening of a generic method's parameter TypeScript found the same), the
+/// export is unchanged - what TypeScript saw was the two versions' `X` compared by identity, deep inside it; where
+/// each is at most a review (a change no check confirmed), so is the export. (A field test's `hydrate` and
+/// `HydrateOptions` read as "breaking through `QueryClient`" for a widened `setQueryData`, yet every wrapper compiled.)
+fn cap_dependents(changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) {
+    // (`./sub:Owner.member` → `Owner`)
+    let owner = |name: &str| -> String {
+        let local = name.rsplit_once(':').map(|(_, n)| n).unwrap_or(name);
+        local.split_once('.').map(|(o, _)| o).unwrap_or(local).to_string()
+    };
+    // (internal API's verdicts aren't consumers': `_Config` narrowed is reviewed, yet breaks a public `f(c: _Config)`)
+    let internal_change = |c: &ApiChange| owner(&c.name).starts_with('_') || c.reason.as_deref().is_some_and(|r| r.starts_with(INTERNAL_LABEL));
+    // (a widening - a feature - does reach as breaking where it's an output: `track(): OrderStatus` with a status added;
+    // only a change no check confirmed - a review, or none - is capped)
+    // each root's rank: 0 equivalent, 1 a review, 2 anything else
+    let roots: Vec<(String, u8)> = changes
+        .values()
+        .flatten()
+        .filter(|c| !c.probe)
+        .map(|c| (owner(&c.name), if internal_change(c) { 2 } else if c.verdict == COMPATIBLE { 0 } else if c.verdict == REVIEW { 1 } else { 2 }))
+        .collect();
+    // the worst rank among a declaration's listed changes (None: not listed - another package's, not known)
+    let rank = |via: &str| roots.iter().filter(|(o, _)| o == via).map(|(_, r)| *r).max();
+    let internal = format!("{INTERNAL_LABEL}: ");
+    for c in changes.values_mut().flatten().filter(|c| c.probe && (c.verdict == BREAKING || c.verdict == REVIEW)) {
+        let Some(reason) = c.reason.clone() else { continue };
+        let (prefix, rest) = match reason.strip_prefix(&internal) {
+            Some(r) => (internal.as_str(), r),
+            None => ("", reason.as_str()),
+        };
+        let Some((via, why)) = rest.strip_prefix(DEPENDENT_LABEL).and_then(|r| r.split_once("`: ")) else { continue };
+        let worst = via.split("`, `").map(rank).try_fold(0u8, |acc, r| r.map(|r| acc.max(r)));
+        match worst {
+            // (settled as the same type: dropped)
+            Some(0) => c.verdict = COMPATIBLE.into(),
+            Some(1) if c.verdict == BREAKING => {
+                c.verdict = REVIEW.into();
+                c.reason = Some(format!("{prefix}{DEPENDENT_LABEL}{via}`: not confirmed, `{via}`'s own change isn't: {why}"));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// After the TypeScript pass: a probe it found the same goes, one it judged different becomes a change, and one it
 /// couldn't judge goes too - into `pass.uncompared`, so it's said that it wasn't compared.
 pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>, pass: &mut TypesPass) {
+    cap_dependents(changes);
     for (id, list) in changes.iter_mut() {
         let mut uncompared = Vec::new();
         list.retain_mut(|c| {
@@ -7178,6 +7240,10 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
             let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            // a reader stopped: not compared (an error, as an unreadable version is)
+            if let Some(why) = unread_reason(&now).or_else(|| unread_reason(&before)) {
+                return Err(unreadable(why));
+            }
             Ok((id, Some(package_diff(&before, &now))))
         })
         .collect::<Result<Vec<_>>>()?;
