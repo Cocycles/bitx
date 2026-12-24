@@ -425,6 +425,10 @@ impl Helper {
             .env("BITX_DEPS_GRAPH", "1")
             // an install plan that breaks its invariants (a package without a dependency it declares) fails the case
             .env("BITX_STRICT_PLAN", "1")
+            // a Version bit.cloud would refuse to store, about to be written by any command, fails the case (recorded
+            // for `Drop` too: whatever the command was expected to do)
+            .env("BITX_STRICT_VERSIONS", "1")
+            .env("BITX_STRICT_VERSIONS_LOG", self.root.join(INVALID_VERSIONS_LOG))
             // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
             .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")
@@ -642,11 +646,19 @@ impl Drop for Helper {
         for ws in &mine {
             wait_for_background(ws);
         }
+        // a Version bit.cloud would refuse, written (attempted) by any of the case's commands, fails the case
+        let invalid = self.owned.then(|| fs::read_to_string(self.root.join(INVALID_VERSIONS_LOG)).ok()).flatten();
         if self.owned && std::env::var_os("BITX_E2E_KEEP").is_none() {
             let _ = fs::remove_dir_all(&self.root);
         }
+        if let Some(log) = invalid.filter(|_| !std::thread::panicking()) {
+            panic!("bitx was about to write Versions bit.cloud would refuse to store (BITX_STRICT_VERSIONS):\n{log}");
+        }
     }
 }
+
+/// Where a case's bitx records each Version it refused to write as invalid (`BITX_STRICT_VERSIONS_LOG`)
+const INVALID_VERSIONS_LOG: &str = "invalid-versions.log";
 
 /// Arguments as a shell would split them: whitespace, and double quotes around one argument.
 fn split(line: &str) -> Vec<String> {

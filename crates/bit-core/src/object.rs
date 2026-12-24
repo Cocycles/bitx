@@ -79,8 +79,19 @@ impl RawObject {
     /// A JSON object. The caller supplies the hash (content-derived per type, or random/git-derived
     /// for Version and Lane).
     /// A Component is written without tags that are both versions and orphaned versions (legacy refuses to load
-    /// one), whichever path built it.
+    /// one), whichever path built it. A Version bit.cloud would refuse to store isn't made at all
+    /// ([`crate::version_validator::check_before_write`]; unit tests build partial Versions freely).
     pub fn json(kind: ObjectType, hash: String, value: &serde_json::Value) -> Result<Self> {
+        #[cfg(not(test))]
+        if kind == ObjectType::Version {
+            crate::version_validator::check_before_write(&hash, value)?;
+        }
+        Self::json_unchecked(kind, hash, value)
+    }
+
+    /// [`RawObject::json`] without the Version check: only for a Version that never leaves the workspace (a stash's,
+    /// made of the workspace's files as they are).
+    pub fn json_unchecked(kind: ObjectType, hash: String, value: &serde_json::Value) -> Result<Self> {
         if kind == ObjectType::Component && crate::import::has_orphans_that_are_versions(value) {
             let mut v = value.clone();
             crate::import::drop_orphans_that_are_versions(&mut v);

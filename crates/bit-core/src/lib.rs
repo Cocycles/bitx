@@ -9,6 +9,7 @@ pub mod object;
 pub mod repo;
 pub mod semver;
 pub mod verify;
+pub mod version_validator;
 pub mod workspace;
 pub mod status;
 pub mod test_runner;

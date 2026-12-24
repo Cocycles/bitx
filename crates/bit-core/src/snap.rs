@@ -2195,13 +2195,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 ));
             }
         }
-        // a component id without a version (a custom env or aspect configured without one): bit.cloud refuses such a
-        // Version only after queuing its export, holding the scope's queue - so it's never written (nothing is, yet)
-        let unversioned = crate::models::unversioned_component_ids(&v);
-        if !unversioned.is_empty() {
-            bail!("{}", unversioned_ids_message(&p.s.id, &unversioned, "nothing was snapped"));
+        // a Version bit.cloud would refuse to store (legacy's validateVersionInstance - e.g. a custom env configured
+        // without a version): bit.cloud finds it only when it persists the export it queued, holding the scope's
+        // export queue - so it's never written (nothing is, yet)
+        let v = reorder_version(v);
+        if let Err(errors) = crate::version_validator::validate_version(&v, &p.hash, Some(crate::version_validator::Of { id: &p.s.id.to_string(), version: &p.name })) {
+            bail!("{}", invalid_version_message(&p.s.id, &v, &errors, if tagging.is_some() { "tag" } else { "snap" }));
         }
-        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);
+        txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &v)?);
 
         // .bitmap points at the snap (or tag); the lane head moves
         for be in bitmap.entries.iter_mut().filter(|e| e.id() == p.s.id) {
@@ -2307,7 +2308,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 log.insert("date".into(), now_ms().into());
                 o.insert("log".into(), Value::Object(log));
                 let nh = random_hash();
-                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &reorder_version(val))?);
+                let val = reorder_version(val);
+                if let Err(errors) = crate::version_validator::validate_version(&val, &nh, Some(crate::version_validator::Of { id: hid, version: &nh })) {
+                    bail!("the lane's {hid} (snapped again on top of what was snapped) would get a version bit.cloud refuses to store, so nothing was snapped:\n{}", crate::version_validator::bullet_list(&errors, "  "));
+                }
+                txn.object(RawObject::json(ObjectType::Version, nh.clone(), &val)?);
                 new_heads.insert(hid.clone(), nh.clone());
                 cascaded.push((hid.clone(), nh.clone(), hh.clone()));
                 *hh = nh;
@@ -3921,15 +3926,26 @@ mod version_order_tests {
     }
 }
 
-/// A Version of `id` recording component ids without a version ([`crate::models::unversioned_component_ids`]): which,
-/// and how to pin them (`outcome`: what didn't happen).
-pub(crate) fn unversioned_ids_message(id: &ComponentId, unversioned: &[String], outcome: &str) -> String {
-    let aspect = unversioned.iter().find_map(|u| u.strip_prefix("aspect ")).unwrap_or("<env>");
+/// The new Version `v` of `id` that bit.cloud would refuse to store ([`crate::version_validator`]): each failure, and
+/// how to fix it where it's known (`verb`: snap or tag).
+pub(crate) fn invalid_version_message(id: &ComponentId, v: &Value, errors: &[String], verb: &str) -> String {
+    let done = if verb == "tag" { "tagged" } else { "snapped" };
     format!(
-        "{id} records {} without a version: {}. bit.cloud can't store a version like that, {outcome}.\n  Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`.",
-        if unversioned.len() == 1 { "a component id" } else { "component ids" },
-        unversioned.join(", ")
+        "{id} can't be {done}: bit.cloud would refuse to store its new version, so nothing was {done}:\n{}\n  {}",
+        crate::version_validator::bullet_list(errors, "  "),
+        fix_hint(id, v, &format!("then {verb} again"))
     )
+}
+
+/// How to fix an invalid Version of `id` (`then`: what to do after): an aspect recorded without a version is pinned
+/// where it's configured; anything else is fixed in the component or its configuration.
+pub(crate) fn fix_hint(id: &ComponentId, v: &Value, then: &str) -> String {
+    match crate::version_validator::unversioned_aspects(v).first() {
+        Some(aspect) => format!(
+            "Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`; {then}."
+        ),
+        None => format!("Fix what's listed in the component's files or its configuration (.bitmap, component.json or workspace.jsonc), {then}."),
+    }
 }
 
 #[allow(dead_code)]
