@@ -173,7 +173,13 @@ if (process.env.BITX_TEST_RESULTS && vitest) {
     process.stderr.write(`bitx test: couldn't write the test results: ${e?.message || e}\n`);
   }
 }
-if (process.env.BITX_TEST_LEGACY_JSON && vitest) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, vitest.state.getFiles(), Array.from(vitest.state.errorsSet || []));
+if (process.env.BITX_TEST_LEGACY_JSON && vitest) {
+  try {
+    writeLegacy(process.env.BITX_TEST_LEGACY_JSON, vitest.state.getFiles(), Array.from(vitest.state.errorsSet || []));
+  } catch (e) {
+    process.stderr.write(`bitx test: couldn't write the test results: ${e?.message || e}\n`);
+  }
+}
 
 // per spec file, what bitx reports a failure with (its CI annotations, the pull request's comment, `--junit`): a file
 // that couldn't run (its suites' errors), each test's status, duration and failure - the error's name and message,
