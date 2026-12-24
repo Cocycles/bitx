@@ -17,6 +17,44 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
   so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
   version the workspace moves to now comes with its dependency graph.
+- Python, Java and Rust components in real repositories:
+  - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
+    crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
+    into itself, deeper each time, and kept its own `[workspace]` table (a second workspace root). It now takes the
+    crate's own files, as `cargo package` does (not `.git`, not a folder holding another crate; a link to a folder is
+    reported, not copied), and every crate is a member of the workspace its build lays out (a fuzz crate's own
+    `[workspace]` too).
+  - `bitx build`, `ci verify` and `bitx sign` no longer send a Maven or Gradle build's root component through its
+    env's pipeline (`build` loaded Bit's runtime for it, a 2 GB download on a fresh machine). It has nothing of its own
+    to build: its modules' builds build with it.
+  - `bitx compile` compiles a Python project, crate or Java module at the workspace's root (a single-project
+    repository's), which it skipped. A root Python project's compile takes its own modules, not the repository's test
+    fixtures, other projects or ignored files. A file edited within a second of the last compile is compiled again
+    (compileall took it for up to date, a syntax error and all).
+  - `bitx test` runs each Python project's tests from the project's own folder, as `pytest` there does: tests and
+    code reading files relative to it (a settings file) failed when run from the workspace's root. A file under a
+    folder named like a test file (`tests/test_apps/app.py`) is no longer taken for a test file, in Python and Java,
+    and a project at the workspace's root no longer runs the tests of a project in a folder under it as its own. A
+    project whose test files collect no test (fixtures only) passes when the others' tests ran.
+  - `bitx install` installs a Python project's `test` and `tests` dependency groups, as it did its `dev` group and
+    `dev` / `test` / `tests` extras: pytest kept in a `tests` group wasn't installed, and `bitx test` didn't run. A uv
+    workspace's `uv sync` takes the ones its projects define too.
+  - `bitx run` runs a Python web service that declares no script (`[project.scripts]` or Poetry's) with its
+    framework's own server, by its runtime dependencies: Flask's `flask --app <package> run` (the package named after
+    the project first), FastAPI's `fastapi run` (else uvicorn), Django's `manage.py runserver`.
+  - A Python library that also ships a command (`[project.scripts]`), and says it's a library by its classifiers
+    (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
+  - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
+    `node_modules` no longer show the component at the workspace's root as modified.
+- Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
+  import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
+  second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
+  minute, it stops and says so: `tag` asks for the release type (`--patch`, `--minor`, `--major`), and `impact` and
+  `api --diff` say the API wasn't compared, rather than reading it as empty.
+- Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
+  is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
+  `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`
+  (`2.0.0+post.1`), so the next tag comes after it (`2.0.1`) rather than before it.
 
 ## [0.1.0-beta.5] - 2026-12-23
 

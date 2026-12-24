@@ -77,6 +77,13 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 /// The `source` of a Java build's workspace-root component.
 pub const JAVA_ROOT: &str = "java-root";
 
+/// Whether the component at `dir` is a Java build's workspace-root component, as `discover` makes one: the root of a
+/// workspace that is only a Java build (`java::is_aggregator_root`: an aggregator pom, Gradle settings), and no
+/// other component - an npm package, a Python project - itself.
+pub fn is_java_root(root: &Path, dir: &str) -> bool {
+    dir == crate::workspace::files::WORKSPACE_ROOT_DIR && !root.join("package.json").is_file() && crate::java::is_aggregator_root(root) && crate::core_envs::for_dir(root, root).is_none()
+}
+
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
     let mut out: BTreeMap<String, Discovered> = BTreeMap::new();
     // (only a defaultScope the user set: `bitx init`'s placeholder leaves package names to Bit Cloud's mapping)
