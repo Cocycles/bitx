@@ -19,6 +19,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- Python, Java/Kotlin and Rust components show their env's badge on Bit Cloud after a plain tag and export: a
+  version records its core env as Bit records an env's descriptor (type, id, name, icon, description), refreshed on
+  every tag. Their manifest's description and keywords (pyproject `description`/`keywords`, Cargo's, a pom's
+  `<description>`, a Gradle build's `description`) become the component's description and labels, unless the
+  README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
+  to the core env's icon for versions tagged before.
 
 ### Changed
 

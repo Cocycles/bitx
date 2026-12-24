@@ -343,3 +343,70 @@ fn a_snap_never_rewrites_an_enclosing_cargo_workspace_lock() {
     assert_eq!(std::fs::read_to_string(outer.join("Cargo.lock")).unwrap(), sentinel, "the enclosing workspace's lock is untouched");
     assert!(!h.path("Cargo.lock").exists());
 }
+
+/// An aspect's data on a Version.
+fn aspect_data<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == name).map(|e| &e["data"]).unwrap_or(&Value::Null)
+}
+
+/// What Bit Cloud shows of a language component with a plain tag: its env's badge - the envs data legacy records from
+/// an env's descriptor (type, id, name, icon, description) - and the description and labels its manifest gives, as doc
+/// props (its README's frontmatter first; the manifest is the doc when there's no README). Nothing reads modified, and
+/// the next tag records them again.
+#[test]
+fn language_components_record_their_envs_badge_and_manifest_description() {
+    let h = Helper::new();
+    // (name, env, manifest, description, keywords)
+    let mut comps: Vec<(&str, &str, &str, &str, Vec<&str>)> = Vec::new();
+    if has("python3") {
+        h.bit("create python-lib money");
+        let p = h.read("my-scope/money/pyproject.toml").replacen("description = \"\"", "description = \"Money for shops\"\nkeywords = [\"money\", \"shop\"]", 1);
+        h.write("my-scope/money/pyproject.toml", &p);
+        comps.push(("money", "python", "pyproject.toml", "Money for shops", vec!["money", "shop"]));
+    }
+    if has("cargo") {
+        h.bit("create rust-lib ledger");
+        let c = h.read("my-scope/ledger/Cargo.toml").replacen("[package]\n", "[package]\ndescription = \"Double-entry ledgers\"\nkeywords = [\"ledger\"]\n", 1);
+        h.write("my-scope/ledger/Cargo.toml", &c);
+        // no README: the manifest is the doc
+        h.remove("my-scope/ledger/README.md");
+        comps.push(("ledger", "rust", "Cargo.toml", "Double-entry ledgers", vec!["ledger"]));
+    }
+    if has("mvn") && has("java") {
+        h.bit("create java-lib invoices");
+        let at = h.read("my-scope/invoices/pom.xml");
+        let i = at.rfind("</project>").unwrap();
+        h.write("my-scope/invoices/pom.xml", &format!("{}  <description>\n    Invoices and\n    taxes\n  </description>\n{}", &at[..i], &at[i..]));
+        comps.push(("invoices", "java", "pom.xml", "Invoices and taxes", vec![]));
+    }
+    h.bit("tag --skip-build -m first");
+    let check = |h: &Helper, readme_description: Option<&str>| {
+        for (name, lang, manifest, description, keywords) in &comps {
+            let v = head_version(h, &format!("my-scope/{name}"));
+            let envs = aspect_data(&v, "teambit.envs/envs");
+            assert_eq!(envs["type"], *lang, "{name}: {envs}");
+            assert_eq!(envs["id"], format!("cocycles.envs/{lang}"), "{name}: {envs}");
+            assert!(envs["name"].as_str().is_some_and(|n| !n.is_empty()) && envs["description"].as_str().is_some_and(|n| !n.is_empty()), "{name}: {envs}");
+            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{lang}.svg"), "{name}: {envs}");
+            let doc = &aspect_data(&v, "teambit.docs/docs")["doc"];
+            let has_readme = h.ws.join(format!("my-scope/{name}/README.md")).is_file();
+            assert_eq!(doc["filePath"], if has_readme { "README.md" } else { *manifest }, "{name}: {doc}");
+            let prop = |p: &str| doc["props"].as_array().unwrap().iter().find(|x| x["name"] == p).map(|x| x["value"].clone());
+            let want = if *name == "money" { readme_description.unwrap_or(description) } else { description };
+            assert_eq!(prop("description"), Some(Value::from(want)), "{name}: {doc}");
+            assert_eq!(prop("labels"), (!keywords.is_empty()).then(|| Value::from(keywords.clone())), "{name}: {doc}");
+        }
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    };
+    check(&h, None);
+    if comps.is_empty() {
+        return;
+    }
+    // the README's frontmatter description wins over the manifest's; its labels still come from the manifest
+    if comps.iter().any(|c| c.0 == "money") {
+        h.write("my-scope/money/README.md", "---\ndescription: From the README\n---\n# money\n");
+    }
+    h.bit("tag --unmodified --skip-build -m again");
+    check(&h, Some("From the README"));
+}

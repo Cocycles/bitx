@@ -40,6 +40,14 @@ pub fn is_package(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("[package]")))
 }
 
+/// What the crate says about itself (`[package] description`, `keywords`, inherited from `[workspace.package]` as
+/// cargo does): its doc props.
+pub fn crate_about(root: &Path, dir: &Path) -> crate::core_envs::About {
+    let Some(m) = resolved_manifest(root, dir).and_then(|s| toml::from_str::<toml::Table>(&s).ok()) else { return Default::default() };
+    let Some(pkg) = m.get("package") else { return Default::default() };
+    crate::core_envs::About::new(pkg.get("description").and_then(|d| d.as_str()), crate::core_envs::toml_strings(pkg.get("keywords")))
+}
+
 /// The crate in `dir`'s Cargo.toml as it builds outside the workspace: what it inherits from the root's
 /// `[workspace]` written in (`version.workspace = true` → the root's `[workspace.package] version`; a dependency's
 /// `workspace = true` → the root's `[workspace.dependencies]` entry, its features merged and its path made relative
@@ -809,6 +817,22 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_crates_description_and_keywords_with_what_it_inherits() {
+        let d = std::env::temp_dir().join(format!("bitx-cargo-about-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("crates/a")).unwrap();
+        std::fs::create_dir_all(d.join("crates/b")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\ndescription = \"shared\"\nkeywords = [\"ws\"]\n").unwrap();
+        std::fs::write(d.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\ndescription = \"  Parses ledgers.\\n \"\nkeywords = [\"ledger\", \"\", \"parser\"]\n").unwrap();
+        std::fs::write(d.join("crates/b/Cargo.toml"), "[package]\nname = \"b\"\nversion = \"0.1.0\"\ndescription.workspace = true\nkeywords.workspace = true\n").unwrap();
+        let a = super::crate_about(&d, &d.join("crates/a"));
+        assert_eq!(a.description.as_deref(), Some("Parses ledgers."));
+        assert_eq!(a.keywords, vec!["ledger", "parser"]);
+        let b = super::crate_about(&d, &d.join("crates/b"));
+        assert_eq!((b.description.as_deref(), b.keywords), (Some("shared"), vec!["ws".to_string()]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_dependency_changed_is_a_new_manifests_state() {
         let d = std::env::temp_dir().join(format!("bitx-cargo-state-{}", std::process::id()));

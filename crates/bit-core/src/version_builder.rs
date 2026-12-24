@@ -270,17 +270,50 @@ pub fn build(
                     }
                     e["data"] = json!({ "compositions": comps });
                 }
+                ENVS_ASPECT => {
+                    // a component on one of bitx's core envs records the env as its descriptor describes it now (legacy
+                    // recomputes the envs data on every load): its badge on Bit Cloud, also on a version first snapped
+                    // before the descriptor had one; an env component's own descriptor (`self`) stays
+                    if let Some(d) = e["data"]["id"].as_str().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id)) {
+                        let keep_self = e["data"].get("self").cloned();
+                        e["data"] = crate::env_aspects::core_envs_aspect_data(d);
+                        if let Some(s) = keep_self {
+                            e["data"]["self"] = s;
+                        }
+                    }
+                }
                 "teambit.docs/docs" => {
                     let set = groups.iter().find(|(k, _, _)| k == "teambit.docs/docs").map(|g| &g.2);
-                    if let Some(f) = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))) {
+                    let mut doc: Option<(String, bool, Vec<Value>)> = files.iter().find(|f| set.is_some_and(|s| s.is_match(&f.relative_path))).map(|f| {
                         let src = std::fs::read_to_string(&f.abs).unwrap_or_default();
                         // .md/.mdx: frontmatter; .ts/.tsx/.js/.jsx: legacy's DefaultDocReader exports
                         let is_code = [".ts", ".tsx", ".js", ".jsx"].iter().any(|e| f.relative_path.ends_with(e));
                         let pairs = if is_code { docs_module_props(&src) } else { frontmatter(&src) };
                         // legacy's DocPropList.from: falsy values aren't props
                         let props: Vec<Value> = pairs.into_iter().filter(|(_, v)| !js_falsy(v)).map(|(k, v)| json!({ "name": k, "value": v })).collect();
+                        (f.relative_path.clone(), is_code, props)
+                    });
+                    // a component on a core env (a Python project, a Java module, a crate): what its manifest says about
+                    // it is its description and labels, unless its docs file sets them - without a docs file, the doc
+                    // is the manifest's
+                    let language = env_bare.as_deref().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id));
+                    if let Some(d) = language {
+                        let about = crate::core_envs::of_env(d.id).map(|env| env.about(&ctx.root, &ctx.root.join(entry.root_dir()))).unwrap_or_default();
+                        let manifest = d.manifests.iter().find(|m| files.iter().any(|f| f.relative_path == **m));
+                        if let (None, Some(m)) = (&doc, manifest) {
+                            if about != Default::default() {
+                                doc = Some((m.to_string(), false, Vec::new()));
+                            }
+                        }
+                        if let Some((_, _, props)) = doc.as_mut() {
+                            add_manifest_props(props, &about);
+                        } else {
+                            e["data"] = json!({});
+                        }
+                    }
+                    if let Some((path, is_code, props)) = doc {
                         // a docs module exporting none of those: legacy records no doc
-                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": f.relative_path, "props": props } }) };
+                        e["data"] = if is_code && props.is_empty() { json!({}) } else { json!({ "doc": { "filePath": path, "props": props } }) };
                     }
                 }
                 _ => {}
@@ -300,7 +333,6 @@ pub fn build(
         exts.retain(|e| ext_id(e).is_none_or(|n| seen_ids.insert(n)));
         add_extension_dependencies(exts, &issues);
     }
-    let _ = (ENVS_ASPECT, id);
     Ok(Built { value: v, issues })
 }
 
@@ -737,6 +769,20 @@ fn composition_names(src: &str) -> std::collections::HashMap<String, String> {
 /// Front matter `key: value` pairs (strings and simple `[a, b]` lists), in order.
 /// A list's items, split at commas outside quotes: `'banner, enterprise', "x"` is two items, the first
 /// with its comma (YAML flow sequences and JS array literals alike).
+/// A language component's manifest description and keywords as its doc's `description` and `labels` props, each only
+/// when its docs file doesn't set it (legacy reads both from the docs file alone).
+fn add_manifest_props(props: &mut Vec<Value>, about: &crate::core_envs::About) {
+    let has = |props: &[Value], name: &str| props.iter().any(|p| p["name"] == name);
+    if let Some(d) = &about.description {
+        if !has(props, "description") {
+            props.push(json!({ "name": "description", "value": d }));
+        }
+    }
+    if !about.keywords.is_empty() && !has(props, "labels") {
+        props.push(json!({ "name": "labels", "value": about.keywords }));
+    }
+}
+
 fn split_list(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -799,6 +845,22 @@ fn frontmatter(src: &str) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod derived_package_name_tests {
     use super::*;
+
+    /// a language component's manifest description and keywords are its doc's description and labels, unless its
+    /// docs file's frontmatter sets them
+    #[test]
+    fn manifest_props_fill_what_the_docs_file_leaves_out() {
+        let about = crate::core_envs::About::new(Some("From the manifest"), vec!["a".into(), "b".into()]);
+        let mut props = Vec::new();
+        add_manifest_props(&mut props, &about);
+        assert_eq!(Value::Array(props), json!([{ "name": "description", "value": "From the manifest" }, { "name": "labels", "value": ["a", "b"] }]));
+        let mut from_readme = vec![json!({ "name": "description", "value": "From the README" })];
+        add_manifest_props(&mut from_readme, &about);
+        assert_eq!(Value::Array(from_readme), json!([{ "name": "description", "value": "From the README" }, { "name": "labels", "value": ["a", "b"] }]));
+        let mut none = Vec::new();
+        add_manifest_props(&mut none, &Default::default());
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn only_a_name_bit_derives_is_left_out() {

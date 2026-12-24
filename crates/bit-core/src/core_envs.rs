@@ -44,6 +44,26 @@ pub enum Ref {
     Name(String),
 }
 
+/// What a component's manifest says about it: its description and keywords (Bit's doc `description` and `labels`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct About {
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+impl About {
+    /// A description on one line (a pom's spans several, indented), none when blank; the non-blank keywords.
+    pub fn new(description: Option<&str>, keywords: Vec<String>) -> Self {
+        let description = description.map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+        About { description, keywords: keywords.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect() }
+    }
+}
+
+/// A TOML array's strings.
+pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect()
+}
+
 pub trait CoreEnv: Sync {
     /// The toolchain it is (its manifest, its name in reports).
     fn toolchain(&self) -> Toolchain;
@@ -101,6 +121,11 @@ pub trait CoreEnv: Sync {
         let _ = root;
         let name = self.package_name(dir)?;
         Some(serde_json::json!({ "ecosystem": self.toolchain().name(), "name": name }))
+    }
+    /// What the component at `dir` says about itself in its manifest (a description, keywords): its doc props on
+    /// Bit Cloud when its docs file doesn't set them.
+    fn about(&self, _root: &Path, _dir: &Path) -> About {
+        About::default()
     }
     /// What the component at `dir` provides for import: a Python project's top-level packages and modules, a Java
     /// module's packages.
@@ -220,6 +245,12 @@ pub fn descriptor(t: Toolchain) -> &'static bitx_env::Descriptor {
 pub fn descriptor_of(id: &str) -> Option<&'static bitx_env::Descriptor> {
     let bare = id.split('@').next().unwrap_or(id);
     [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().map(descriptor).find(|d| d.id == bare)
+}
+
+/// The core env a recorded env id names, as the services it runs.
+pub fn of_env(id: &str) -> Option<&'static dyn CoreEnv> {
+    let bare = id.split('@').next().unwrap_or(id);
+    [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().find(|t| descriptor(*t).id == bare).map(of)
 }
 
 /// When a version recorded one of bitx's core envs at a version later than this bitx has (`cocycles.envs/python@1.2.0`
@@ -363,6 +394,9 @@ impl CoreEnv for Python {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_name)
+    }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::python::read_pyproject(dir).map(|v| crate::python::project_about(&v)).unwrap_or_default()
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its PyPI name; the indexes it publishes to: uv's `[[tool.uv.index]]` entries with a `publish-url` (the
@@ -548,6 +582,9 @@ impl CoreEnv for Java {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::java::read_pom(dir).and_then(|p| p.artifact_id)
+    }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::java::module_about(dir)
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // `groupId:artifactId`; the repositories it deploys to: the pom's `distributionManagement` (its own, else its
@@ -768,6 +805,9 @@ impl CoreEnv for Cargo {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::cargo::crate_name(dir)
+    }
+    fn about(&self, root: &Path, dir: &Path) -> About {
+        crate::cargo::crate_about(root, dir)
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its crate name; `publish = ["acme"]` the registries it publishes to (their index from the workspace's

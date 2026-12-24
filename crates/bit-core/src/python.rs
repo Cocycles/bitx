@@ -53,6 +53,12 @@ pub fn project_name(v: &toml::Value) -> Option<String> {
     project_table(v)?.get("name")?.as_str().map(String::from)
 }
 
+/// What the project says about itself (`description`, `keywords` of `[project]` / `[tool.poetry]`): its doc props.
+pub fn project_about(v: &toml::Value) -> crate::core_envs::About {
+    let Some(t) = project_table(v) else { return Default::default() };
+    crate::core_envs::About::new(t.get("description").and_then(|d| d.as_str()), crate::core_envs::toml_strings(t.get("keywords")))
+}
+
 /// The version the project declares (`[project] version`, `[tool.poetry] version`); None when it's dynamic (set by
 /// its build backend from git or a file) or missing.
 pub fn project_version(v: &toml::Value) -> Option<String> {
@@ -1239,6 +1245,17 @@ pub fn wheel(root: &Path, dir: &str, out: &Path, version: Option<&str>, pins: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projects_description_and_keywords() {
+        let pep621: toml::Value = toml::from_str("[project]\nname = \"shop\"\ndescription = \"A shop CLI\"\nkeywords = [\"shop\", \"cli\"]\n").unwrap();
+        let about = project_about(&pep621);
+        assert_eq!((about.description.as_deref(), about.keywords), (Some("A shop CLI"), vec!["shop".to_string(), "cli".to_string()]));
+        let poetry: toml::Value = toml::from_str("[tool.poetry]\nname = \"shop\"\ndescription = \"Poetry's\"\n").unwrap();
+        assert_eq!(project_about(&poetry).description.as_deref(), Some("Poetry's"));
+        let blank: toml::Value = toml::from_str("[project]\nname = \"shop\"\ndescription = \" \"\n").unwrap();
+        assert_eq!(project_about(&blank), Default::default());
+    }
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("bitx-python-{}", uuid::Uuid::new_v4().simple()));
