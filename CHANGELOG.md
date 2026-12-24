@@ -37,11 +37,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   importing workspace's root Cargo.toml; a crate another depends on by a relative path (`path = "../matcher"`) is placed
   where that path has it (never one the import was given a path for, nor a folder holding other components). Only what
   can't build as it is gets rewritten, and said so: a root crate's own `[workspace]` tables (it's a member here) and a
-  path into its folder. The import marks the crates it wrote (`importedCrate` in `.bitmap`, or in `bit.lock` in a
-  manifest-mode workspace: committed with the workspace). For those only, status and snap derive the rewrites from the
+  path into its folder. The import marks the crates it relocated or rewrote (`importedCrate` in `.bitmap`, or in
+  `bit.lock` in a manifest-mode workspace: committed with the workspace) - never a repository's own crate it imported a
+  newer version of where it is. For those only, status and snap derive the rewrites from the
   recorded Cargo.toml alone and read a Cargo.toml that is exactly the recorded one rewritten so as the recorded one; any
   other edit is a change, and a snap of one records it with the rewrites undone (its `[workspace]` and paths as its
-  repository has them). A crate of the repository's own is never read so: a crate moved there is a change.
+  repository has them). A crate of the repository's own is never read so: a crate moved there is a change. Legacy Bit
+  writes `.bitmap` entries back without the mark (a legacy tag, snap, import or install in the same workspace): an
+  imported root crate (its `[workspace]` recorded, in a folder here) is still read as its version's; an imported member
+  crate whose path dependencies were pointed elsewhere then reads modified, and a snap by bitx would record its
+  Cargo.toml as rewritten - import it again with bitx to mark it.
 - Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
   `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
 - Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
@@ -50,7 +55,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   there already is said so, not wired. A Java version's graph now records of the root gradle.properties only the keys
   its recorded build scripts and build logic, and the build scripts of the modules laid out with it, read
   (`findProperty("X")`, `property("X")`, `providers.gradleProperty("X")`, `extra["X"]`, `project.X`,
-  `val X: String by project`, Groovy's `$X` and bare `compileSdkVersion COMPILE_SDK`)
+  `val X: String by project`, Groovy's `$X` and bare `compileSdkVersion COMPILE_SDK`; the scripts the root build applies
+  with `apply from:` too)
   and a few common settings (`VERSION_NAME`, `GROUP`, `POM_*`, `kotlin.*`, `android.*`, Gradle's caching and
   parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
   store settings, URLs with user info, webhook and Sentry endpoints, known token formats, UUIDs, random strings), never `org.gradle.java.home`, never a gradle.properties
@@ -60,6 +66,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
   where it had none before. A tag moving all of them to one version writes it back (a lockstep build), to `version`
   and `VERSION_NAME` both when the file has both; the graphs record the root build files as the tag writes them. A
   single-project Gradle build's version is written as before.
+- `sign` from a bare scope, `snap --build` and `ci merge --build` of a Cargo workspace whose root is itself a crate
+  (ripgrep's) build: the crates laid out are members of the generated workspace, their own `[workspace]`, `[patch]`,
+  `[profile]` and `[replace]` tables taken out (what they inherit resolved from them first). Before, Cargo refused the
+  layout ("multiple workspace roots"). A layout Cargo can't read fails every crate's tasks with Cargo's own error, and a
+  crate first reached as another's dependency is still built as a target; a local build with failures says how many
+  failed instead of "built N components".
+- A Maven build's root component (a parent pom) takes its version from its pom, like its modules (a first tag of
+  `2.19.0-SNAPSHOT` is `2.19.0`, not `0.0.1`). A tag moving the parent and every module inheriting its version to one
+  version writes it back (Maven lockstep): the parent's `<version>` and each module's `<parent><version>`, so status is
+  clean after the tag and the jars a `--build` makes carry the tagged version. When they don't all move together, the
+  poms stay and a note says why. The root component no longer holds the workspace's own files (workspace.jsonc,
+  bit.lock, .bitmap, .mcp.json) in a manifest-mode workspace.
+- Gradle runs for imported projects use the project paths the settings give them (`:moshi:jar` for a project included
+  as `:moshi` in another folder), not paths made from their folders, which Gradle didn't know: install, compile, test
+  and build failed for every imported project of a nested layout. A version records the build's
+  `gradle/wrapper/gradle-wrapper.properties`; where the wrapper script isn't there (an import, a sign) the Gradle it pins
+  runs, from Gradle's user home, else through a wrapper the installed Gradle makes for it.
+- `sign` of Gradle projects that the build's scripts name besides their dependencies (a root `project(":x") { … }`
+  block, a project a lane's snap doesn't include): a Java version's graph records every project its own script, the
+  root script and theirs name, at the versions they have, and sign lays them out. Before, Gradle stopped on "Project
+  with path ':x' could not be found".
+- A Java build stores the jars it built, not ones an earlier build left in `build/libs` or `target` (a SNAPSHOT jar of a
+  `gradle test`).
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

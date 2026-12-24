@@ -50,6 +50,15 @@ pub fn resolved_manifest(root: &Path, dir: &Path) -> Option<String> {
     let mut m: toml::Table = toml::from_str(&src).ok()?;
     let ws: toml::Table = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
     let ws = ws.get("workspace").and_then(|w| w.as_table()).cloned().unwrap_or_default();
+    if !resolve_inherited(&mut m, &ws, dir.strip_prefix(root).unwrap_or(dir)) {
+        return Some(src);
+    }
+    toml::to_string(&m).ok()
+}
+
+/// A manifest's inherited values written in from its workspace's `[workspace]` table (`ws`; the crate at `rel_dir` from
+/// the workspace root) - see [`resolved_manifest`]. Whether anything was.
+fn resolve_inherited(m: &mut toml::Table, ws: &toml::Table, rel_dir: &Path) -> bool {
     let inherits = |v: &toml::Value| v.as_table().is_some_and(|t| t.get("workspace").and_then(|w| w.as_bool()) == Some(true));
     let mut changed = false;
     if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
@@ -63,7 +72,6 @@ pub fn resolved_manifest(root: &Path, dir: &Path) -> Option<String> {
             }
         }
     }
-    let rel_dir = dir.strip_prefix(root).unwrap_or(dir);
     let wdeps = ws.get("dependencies").and_then(|d| d.as_table()).cloned().unwrap_or_default();
     let resolve_table = |t: &mut toml::Table, changed: &mut bool| {
         for (name, spec) in t.iter_mut() {
@@ -120,10 +128,7 @@ pub fn resolved_manifest(root: &Path, dir: &Path) -> Option<String> {
             changed = true;
         }
     }
-    if !changed {
-        return Some(src);
-    }
-    toml::to_string(&m).ok()
+    changed
 }
 
 /// What a crate takes from its workspace root besides inheritance: the root Cargo.toml's `[patch]` (crates replaced
@@ -226,9 +231,14 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
     // the root Cargo.toml's [patch] and [profile], as the first target's graph recorded them
     let mut workspace_cfg: Option<String> = None;
     let mut todo: Vec<(ComponentId, String, bool)> = targets.iter().map(|(id, h)| (id.clone(), h.clone(), true)).collect();
-    let mut seen = std::collections::HashSet::new();
+    // version hash → its crate's name, once laid out (a target another target's graph named first is laid out once,
+    // and still a target)
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     while let Some((id, hash, is_target)) = todo.pop() {
-        if !seen.insert(hash.clone()) {
+        if let Some(name) = seen.get(&hash) {
+            if is_target && !laid_targets.iter().any(|(t, _): &(ComponentId, String)| *t == id) {
+                laid_targets.push((id.clone(), name.clone()));
+            }
             continue;
         }
         let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow::anyhow!("version {hash} of {id} isn't in the scope"))?;
@@ -239,6 +249,7 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         }
         let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
         let mut m: toml::Table = toml::from_str(manifest)?;
+        member_of_generated_workspace(&mut m);
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
         // its version: the tag's; a snap's (on a lane) is legacy's package version of a snap, `0.0.0-<hash>` - the hash
         // itself isn't one Cargo takes
@@ -292,6 +303,7 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Cargo.toml"), toml::to_string(&m)?)?;
         crates.insert(name.clone(), version.clone());
+        seen.insert(hash.clone(), name.clone());
         if is_target {
             laid_targets.push((id.clone(), name.clone()));
         }
@@ -517,6 +529,18 @@ pub fn is_imported_crate(entry: &serde_json::Value) -> bool {
     entry.get(IMPORTED_CRATE) == Some(&serde_json::Value::Bool(true))
 }
 
+/// Whether the crate at `dir` may have its Cargo.toml read as built here ([`built_here`]): marked imported, else -
+/// the mark lost (legacy Bit writes .bitmap entries back without it) - when its recorded Cargo.toml (`recorded`) can
+/// only be an import's: it has `[workspace]` tables while the crate isn't this workspace's root (a member crate of its
+/// own repository has none; that repository's root crate is at its root). A recorded path that doesn't resolve here
+/// says nothing alone: a crate moved in its own repository leaves the same.
+pub fn may_be_built_here(entry: &serde_json::Value, recorded: &[u8], dir: &str) -> bool {
+    if is_imported_crate(entry) {
+        return true;
+    }
+    crate::core_envs::normalize(dir) != "." && std::str::from_utf8(recorded).ok().and_then(|s| toml::from_str::<toml::Table>(s).ok()).is_some_and(|t| t.contains_key("workspace"))
+}
+
 /// A crate's recorded Cargo.toml (`recorded`) as it builds at `dir` in this workspace (`crate_dirs`: each tracked
 /// crate's name and folder), derived from it alone - what an import writes, and what status and snap compare with:
 /// its own `[workspace]` tables out when it isn't this workspace's root (it's a member of the root's), and each path
@@ -648,6 +672,19 @@ fn cargo_purl(purl: &str) -> String {
     match purl.rsplit_once('@') {
         Some((p, v)) if crate::hash::is_hash(v) => format!("{p}@{}", snap_version(v)),
         _ => purl.to_string(),
+    }
+}
+
+/// A recorded manifest as a member of the generated workspace: what it inherits from its own `[workspace]` tables (a
+/// root crate of its repository - ripgrep's - inherits from itself) written in, then its `[workspace]`, `[patch]`,
+/// `[profile]` and `[replace]` out - a second workspace root fails every cargo command ("multiple workspace roots"),
+/// and the others are the generated workspace root's (from the graph's workspace config).
+fn member_of_generated_workspace(m: &mut toml::Table) {
+    if let Some(ws) = m.get("workspace").and_then(|w| w.as_table()).cloned() {
+        resolve_inherited(m, &ws, Path::new(""));
+    }
+    for k in ["workspace", "patch", "profile", "replace"] {
+        m.remove(k);
     }
 }
 
@@ -1055,6 +1092,31 @@ mod tests {
         let back = as_recorded(&edited, recorded, "s/rg", &dirs);
         assert!(back.contains("grep = { version = \"0.4\", path = \"crates/grep\" }") && back.contains("[workspace]\nmembers = [\"crates/grep\"]"), "{back}");
         assert_eq!(as_recorded(recorded, recorded, ".", &repo_dirs), recorded);
+    }
+
+    #[test]
+    fn a_crate_without_its_mark_is_read_as_built_here_only_when_it_can_only_be_an_imports() {
+        use super::{may_be_built_here, IMPORTED_CRATE};
+        let root_crate = b"[package]\nname = \"rg\"\n\n[workspace]\nmembers = [\"crates/grep\"]\n";
+        let member = b"[package]\nname = \"app\"\n\n[dependencies]\nutil = { path = \"../crates/util\" }\n";
+        let none = serde_json::json!({});
+        // marked: always
+        assert!(may_be_built_here(&serde_json::json!({ IMPORTED_CRATE: true }), member, "app"));
+        // a root crate's [workspace] in a folder: an import's (legacy dropped the mark)
+        assert!(may_be_built_here(&none, root_crate, "remote/rg"));
+        // at the root (its own repository), or a member whose path no longer resolves (moved there): never
+        assert!(!may_be_built_here(&none, root_crate, "."));
+        assert!(!may_be_built_here(&none, member, "app"));
+    }
+
+    #[test]
+    fn a_root_crate_is_a_member_of_the_generated_workspace() {
+        let mut m: toml::Table = toml::from_str("[package]\nname = \"ripgrep\"\nversion = \"14.1.0\"\nedition.workspace = true\n\n[dependencies]\ngrep = { workspace = true, features = [\"pcre2\"] }\n\n[workspace]\nmembers = [\"crates/grep\"]\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ngrep = { version = \"0.3\", path = \"crates/grep\" }\n\n[profile.release]\ndebug = 1\n\n[patch.crates-io]\nx = { path = \"x\" }\n").unwrap();
+        super::member_of_generated_workspace(&mut m);
+        assert!(!m.contains_key("workspace") && !m.contains_key("profile") && !m.contains_key("patch"), "{m}");
+        assert_eq!(m["package"]["edition"].as_str(), Some("2021"));
+        assert_eq!(m["dependencies"]["grep"]["path"].as_str(), Some("crates/grep"));
+        assert_eq!(m["dependencies"]["grep"]["features"].as_array().map(|a| a.len()), Some(1));
     }
 
     #[test]

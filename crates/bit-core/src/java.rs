@@ -39,6 +39,9 @@ pub struct Pom {
     pub version: Option<Spanned>,
     /// its `<parent>`'s version: its own when it declares none
     pub parent_version: Option<String>,
+    /// its `<parent>`'s artifactId, and its version's span
+    pub parent_artifact_id: Option<String>,
+    pub parent_version_span: Option<Spanned>,
     pub packaging: String,
     pub modules: Vec<String>,
     /// `<properties>`: name → value
@@ -87,6 +90,8 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         artifact_id: text_of(child(project, "artifactId")),
         version: spanned(child(project, "version"), src),
         parent_version: text_of(child(project, "parent").and_then(|p| child(p, "version"))),
+        parent_artifact_id: text_of(child(project, "parent").and_then(|p| child(p, "artifactId"))),
+        parent_version_span: spanned(child(project, "parent").and_then(|p| child(p, "version")), src),
         packaging: text_of(child(project, "packaging")).unwrap_or_else(|| "jar".into()),
         ..Default::default()
     };
@@ -381,6 +386,41 @@ pub fn gradle_project_refs(dir: &Path) -> Vec<(String, bool)> {
         if let Some(root_src) = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
             for block in project_blocks(&root_src, &path) {
                 project_refs_in(block, &projects, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Every project a Gradle build file names, as directories - `project(":x")` wherever it is (a dependency, a
+/// `project(":x") { … }` block, a task's `from(project(":x"))`) and `projects.x` accessors: what Gradle must find in the
+/// settings to configure that script.
+pub fn gradle_projects_named(dir: &Path) -> Vec<String> {
+    let Some(src) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) else { return Vec::new() };
+    let settings_dir = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some());
+    let projects = settings_dir.and_then(gradle_settings).map(|s| gradle_projects(&s)).unwrap_or_default();
+    let dir_of = |path: &str| projects.iter().find(|p| p.path == path).map(|p| p.dir.clone()).unwrap_or_else(|| path.to_string());
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while let Some(i) = src[at..].find("project(") {
+        at += i + "project(".len();
+        let after = src[at..].trim_start();
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        let Some(end) = after[1..].find(quote) else { continue };
+        let d = dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/"));
+        if !d.is_empty() && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = src[at..].find("projects.") {
+        at += i + "projects.".len();
+        let path: String = src[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_').collect();
+        let wanted: Vec<String> = path.split('.').map(key).collect();
+        if let Some(p) = projects.iter().find(|p| p.path.split('/').map(key).collect::<Vec<_>>() == wanted) {
+            if !out.contains(&p.dir) {
+                out.push(p.dir.clone());
             }
         }
     }
@@ -998,6 +1038,47 @@ pub fn source_package_dir(file: &str) -> String {
     }
 }
 
+/// Where the Gradle wrapper says which Gradle builds the repository.
+const GRADLE_WRAPPER_PROPERTIES: &str = "gradle/wrapper/gradle-wrapper.properties";
+
+/// The `distributionUrl` of the build's wrapper properties: `…/gradle-9.5.1-bin.zip`.
+fn wrapper_distribution(root: &Path) -> Option<String> {
+    let src = std::fs::read_to_string(root.join(GRADLE_WRAPPER_PROPERTIES)).ok()?;
+    let url = src.lines().find_map(|l| l.trim().strip_prefix("distributionUrl")?.trim_start().strip_prefix('=').map(|v| v.trim().replace("\\:", ":")))?;
+    url.ends_with(".zip").then_some(url)
+}
+
+/// The Gradle the build's wrapper properties pin, when the repository's wrapper script isn't there (an imported
+/// build, one sign lays out): that distribution's `gradle` in Gradle's user home, where any wrapper run put it, else
+/// a wrapper made for that distribution by the installed Gradle (`gradle wrapper --gradle-distribution-url`, as
+/// `gradle wrapper` makes one) and its script. None without wrapper properties or a way to that version: the
+/// installed Gradle builds it then.
+fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
+    let url = wrapper_distribution(root)?;
+    let file = url.rsplit('/').next()?;
+    let stem = file.strip_suffix(".zip")?;
+    // gradle-9.5.1-bin → gradle-9.5.1
+    let home_dir = stem.strip_suffix("-bin").or_else(|| stem.strip_suffix("-all")).unwrap_or(stem);
+    let user_home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).unwrap_or_else(|| crate::platform::home_dir().join(".gradle"));
+    let exe = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+    for e in std::fs::read_dir(user_home.join("wrapper").join("dists").join(stem)).into_iter().flatten().flatten() {
+        let g = e.path().join(home_dir).join("bin").join(exe);
+        if g.is_file() {
+            return Some(g);
+        }
+    }
+    let installed = crate::platform::which("gradle")?;
+    let sum = std::fs::read_to_string(root.join(GRADLE_WRAPPER_PROPERTIES)).ok().and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("distributionSha256Sum")?.trim_start().strip_prefix('=').map(|v| v.trim().to_string())));
+    let mut c = Command::new(installed);
+    c.current_dir(root).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
+    if let Some(s) = &sum {
+        c.args(["--gradle-distribution-sha256-sum", s]);
+    }
+    let made = c.output().ok().is_some_and(|o| o.status.success());
+    let script = root.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    (made && script.is_file()).then_some(script)
+}
+
 /// The build tool's command at `root`: its wrapper when the repo has one, else the installed tool.
 fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     let (wrapper, name) = match t {
@@ -1005,7 +1086,12 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
         BuildTool::Gradle => (if cfg!(windows) { "gradlew.bat" } else { "gradlew" }, "gradle"),
     };
     let w = root.join(wrapper);
-    let mut cmd = if w.is_file() {
+    // (no wrapper script, but the wrapper's properties - an imported build's, a signed one's: the Gradle version the
+    // repository builds with - that version, from Gradle's own distributions)
+    let pinned = if t == BuildTool::Gradle && !w.is_file() { wrapper_gradle(root) } else { None };
+    let mut cmd = if let Some(g) = pinned {
+        Command::new(g)
+    } else if w.is_file() {
         // (a wrapper checked out without its executable bit - from a version, or a zip - runs through sh)
         #[cfg(unix)]
         {
@@ -1038,8 +1124,18 @@ fn gradle_path(dir: &str) -> String {
     if dir == "." { String::new() } else { format!(":{}", dir.replace('/', ":")) }
 }
 
-fn gradle_tasks(dirs: &[String], task: &str) -> Vec<String> {
-    dirs.iter().map(|d| format!("{}:{task}", gradle_path(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
+/// The Gradle tasks `task` of the projects at `dirs`, by the paths the build's settings give them (a project
+/// included as `:moshi` with its `projectDir` elsewhere - an imported one - is `:moshi`, not its folder's path).
+fn gradle_tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
+    let projects = gradle_settings(root).map(|s| gradle_projects(&s)).unwrap_or_default();
+    let path_of = |d: &String| {
+        let d = normalize(d);
+        match projects.iter().find(|p| normalize(&p.dir) == d) {
+            Some(p) => format!(":{}", p.path.replace('/', ":")),
+            None => gradle_path(&d),
+        }
+    };
+    dirs.iter().map(|d| format!("{}:{task}", path_of(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
 }
 
 /// Maven's `-pl` list
@@ -1107,7 +1203,7 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     match t {
         BuildTool::Maven => cmd.args(["dependency:go-offline"]),
         // (the dependency reports themselves aren't wanted, the downloads are)
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "dependencies")).stdout(Stdio::null()),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "dependencies")).stdout(Stdio::null()),
     };
     let ok = cmd.status().context("running the build tool")?.success();
     // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
@@ -1134,7 +1230,7 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
     let mut cmd = tool(root, t)?;
     match t {
         BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(dirs)),
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "classes")),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "classes")),
     };
     let (ok, out) = run_kept(&mut cmd, "the build tool")?;
     Ok(if ok { Vec::new() } else { failed_modules(root, &out, dirs) })
@@ -1149,7 +1245,7 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
     let mut cmd = tool(root, t)?;
     match t {
         BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(dirs)),
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "test")),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "test")),
     };
     // (its output streamed: test reports are long)
     Ok(cmd.stdout(Stdio::from(std::io::stderr())).status().context("running the build tool")?.success())
@@ -1165,10 +1261,17 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
             "target"
         }
         BuildTool::Gradle => {
-            cmd.args(gradle_tasks(&[dir.to_string()], "jar"));
+            cmd.args(gradle_tasks(root, &[dir.to_string()], "jar"));
             "build/libs"
         }
     };
+    // (only the jars this build makes: those an earlier build left there - a SNAPSHOT jar of a `gradle test`, another
+    // version's - removed first, so the build tool writes its own anew and nothing else is collected)
+    for e in std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".jar") && e.path().is_file() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let (ok, _) = run_kept(&mut cmd, "the build tool")?;
     if !ok {
         return Ok(false);
@@ -1213,8 +1316,8 @@ pub fn command(root: &Path, t: BuildTool) -> Result<Command> {
 }
 
 /// Gradle task paths for `dirs` (relative to the build root).
-pub fn tasks(dirs: &[String], task: &str) -> Vec<String> {
-    gradle_tasks(dirs, task)
+pub fn tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
+    gradle_tasks(root, dirs, task)
 }
 
 /// Whether a Gradle project applies (or configures) the application plugin: `gradle run` runs it.
@@ -1682,12 +1785,17 @@ fn uuid_like(s: &str) -> bool {
     })
 }
 
-/// A long string of random-looking characters: 24+ of `[A-Za-z0-9_-]` of at least two kinds (upper case, lower case,
-/// digits, `_` / `-`), with a digit unless 32+ long, at a high entropy.
+/// A long string of random-looking characters: 32+ hex digits; or 24+ of `[A-Za-z0-9_-]` of at least two kinds (upper
+/// case, lower case, digits, `_` / `-`), with a digit unless 32+ long, at a high entropy for its alphabet.
 fn random_string(tok: &str) -> bool {
     let t = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     if t.len() < 24 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return false;
+    }
+    // 32+ hex digits: a key, whatever its entropy (a random 32-digit one can repeat enough to look low)
+    let hex = t.chars().all(|c| c.is_ascii_hexdigit());
+    if hex && t.len() >= 32 {
+        return true;
     }
     let classes = [t.chars().any(|c| c.is_ascii_uppercase()), t.chars().any(|c| c.is_ascii_lowercase()), t.chars().any(|c| c.is_ascii_digit()), t.chars().any(|c| c == '_' || c == '-')];
     // (a digit, or a long one: words joined - `HeapDumpOnOutOfMemoryError`, `kotlin-gradle-plugin-api` - aren't keys)
@@ -1706,7 +1814,10 @@ fn random_string(tok: &str) -> bool {
             -p * p.log2()
         })
         .sum();
-    entropy >= 3.5
+    // (the threshold scaled to the alphabet: hex digits and base32 can't reach a 62-letter one's)
+    let base32 = t.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)) || t.chars().all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c));
+    let threshold = if hex { 3.0 } else if base32 { 3.2 } else { 3.5 };
+    entropy >= threshold
 }
 
 /// Which of a build's root files a version may record: inside the root (a symlink's target too), never a private
@@ -1784,7 +1895,39 @@ fn root_properties(root: &Path, filter: &BuildFileFilter, recorded: &[(String, S
     let src = std::fs::read_to_string(root.join(&key)).ok()?;
     let mut scripts: Vec<(String, String)> = recorded.iter().filter(|(k, _)| *k != key).cloned().collect();
     scripts.extend(module_scripts(root, modules, &|_| None));
+    // (the scripts the root build applies - `apply from: 'gradle/publish.gradle'` - read them too)
+    let applied: Vec<String> = scripts.iter().filter(|(k, _)| !k.contains('/')).flat_map(|(_, src)| applied_scripts(src)).collect();
+    for rel in applied {
+        let path = root.join(&rel);
+        if let (Some(k), Ok(src)) = (filter.key(&path), std::fs::read_to_string(&path)) {
+            if !scripts.iter().any(|(s, _)| *s == k) {
+                scripts.push((k, src));
+            }
+        }
+    }
     public_properties(&src, &scripts).map(|p| (key, p))
+}
+
+/// The local scripts a build script applies: `apply from: 'x.gradle'`, `apply(from = "x.gradle.kts")` (not a URL).
+fn applied_scripts(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("from") {
+        let after = rest[i + 4..].trim_start();
+        let before = rest[..i].trim_end();
+        rest = &rest[i + 4..];
+        if !(before.ends_with("apply") || before.ends_with("apply(")) {
+            continue;
+        }
+        let Some(v) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')).map(str::trim_start) else { continue };
+        let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        let Some(end) = v[1..].find(q) else { continue };
+        let p = &v[1..1 + end];
+        if !p.contains("://") && !p.contains('$') && (p.ends_with(".gradle") || p.ends_with(".gradle.kts")) {
+            out.push(normalize(p));
+        }
+    }
+    out
 }
 
 /// The build scripts of the modules at `dirs` (not the root's), by their paths from the root: as `edited` has them,
@@ -1861,6 +2004,8 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
                     add(&mut out, &e.path());
                 }
             }
+            // the Gradle version the build's wrapper runs: where it's laid out or imported, the same one builds it
+            add(&mut out, &root.join(GRADLE_WRAPPER_PROPERTIES));
             // the builds the settings include (`includeBuild("build-logic")`: convention plugins) and buildSrc:
             // every file of theirs but their outputs
             let settings = gradle_settings(root).unwrap_or_default();
@@ -2362,7 +2507,7 @@ mod tests {
         let s = "rootProject.name = \"shop\"\ninclude(\"app\", \":libs:money\")\ninclude ':libs:tax'\n// include(\"old\")\nincludeBuild(\"build-logic\")\ninclude(\n    \"services:billing\",\n)\n";
         assert_eq!(gradle_includes(s), vec!["app", "libs/money", "libs/tax", "services/billing"]);
         assert_eq!(gradle_root_name(s).as_deref(), Some("shop"));
-        assert_eq!(gradle_tasks(&["libs/money".into(), ".".into()], "classes"), vec![":libs:money:classes", "classes"]);
+        assert_eq!(gradle_tasks(Path::new("/nonexistent"), &["libs/money".into(), ".".into()], "classes"), vec![":libs:money:classes", "classes"]);
     }
 
     #[test]
@@ -2540,6 +2685,33 @@ include 'groovy',
     }
 
     #[test]
+    fn a_random_hex_key_is_a_secret_whatever_its_entropy() {
+        // (random 32-digit keys - one repeating enough to fall under a mixed alphabet's entropy)
+        for v in ["9f3a1c77e0b2d4a8c6f19e2b7d03a5c4", "a7a1e3e9a7c1e3a9c7e1a3a9e7c1a3e9", "3e8b5d1f2a9c4e7b6d0f1a8c3e5b9d2f71c0", "dd5aa1f0e3c2bb9e4f7a0d1c6e8b2a3f"] {
+            assert!(secret_value(v), "{v}");
+        }
+        // base32 at its own alphabet's entropy
+        assert!(secret_value("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"), "base32");
+    }
+
+    #[test]
+    fn a_property_read_by_a_script_the_root_applies_is_kept() {
+        assert_eq!(applied_scripts("apply from: 'gradle/publish.gradle'\napply(from = \"gradle/ci.gradle.kts\")\napply from: \"https://x/y.gradle\"\n"), ["gradle/publish.gradle", "gradle/ci.gradle.kts"]);
+        let d = std::env::temp_dir().join(format!("bitx-gradle-apply-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("gradle")).unwrap();
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle", "include ':lib'\n");
+        w("build.gradle", "apply from: 'gradle/publish.gradle'\n");
+        w("gradle/publish.gradle", "group = findProperty('PUBLISH_GROUP')\n");
+        w("gradle.properties", "PUBLISH_GROUP=com.acme\nUNREAD=1\n");
+        w("lib/build.gradle", "\n");
+        let props: String = root_build_files(&d, "lib").into_iter().filter(|(k, _)| k == "gradle.properties").map(|(_, v)| v).collect();
+        assert_eq!(props, "PUBLISH_GROUP=com.acme\n");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn a_random_token_is_a_secret_and_joined_words_are_not() {
         for v in ["pul-0123456789abcdef0123", "glsa_AbCdEf0123456789xyzw", "NRAK-ABCDEF0123456789GHIJ", "nrak-abcdef0123456789ghij", "aB3_xY9-qW7eR5tY1uI8oP2s", "k3j4h5g6f7d8s9a0q1w2e3r4t5", "0123456789abcdef0123456789abcdef"] {
             assert!(secret_value(v), "{v}");
@@ -2562,6 +2734,18 @@ include 'groovy',
         let files = vec![("pom.xml".to_string(), pom("m/pom.xml")), ("m/pom.xml".to_string(), pom("../pom.xml"))];
         let written = bring_parent_in_place(&d, "r/m", "m", &files, &["r/m".into()]).unwrap();
         assert_eq!(written, ["r/pom.xml"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn gradle_tasks_address_projects_by_the_settings_paths_and_scripts_name_any_project() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-paths-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("acme/moshi_1")).unwrap();
+        std::fs::write(d.join("settings.gradle.kts"), "rootProject.name = \"ws\"\ninclude(\":moshi\")\nproject(\":moshi\").projectDir = file(\"acme/moshi_1\")\ninclude(\":moshi:japicmp\")\nproject(\":moshi:japicmp\").projectDir = file(\"acme/moshi/japicmp\")\ninclude(\":tax\")\n").unwrap();
+        let dirs = vec!["acme/moshi_1".to_string(), "acme/moshi/japicmp".to_string(), "other".to_string()];
+        assert_eq!(gradle_tasks(&d, &dirs, "jar"), vec![":moshi:jar", ":moshi:japicmp:jar", ":other:jar"]);
+        std::fs::write(d.join("build.gradle.kts"), "project(\":tax\") {\n  group = \"t\"\n}\ntasks.register(\"all\") { from(project(\":moshi\").tasks.named(\"jar\")) }\n").unwrap();
+        assert_eq!(gradle_projects_named(&d), vec!["tax", "acme/moshi_1"]);
         std::fs::remove_dir_all(&d).ok();
     }
 

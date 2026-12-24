@@ -611,6 +611,79 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }
 
+/// A bare scope connected to the language round trip's remote (`remote`).
+fn signer_of_round_trip(h: &Helper) -> PathBuf {
+    let dir = h.root.join("signer");
+    fs::create_dir_all(&dir).unwrap();
+    let out = bitx(h, &dir, "init --bare signer");
+    assert!(out.0, "{}", out.1);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let remote = crate::language_round_trip::R;
+    v["remotes"][remote] = Value::String(format!("file://{}", h.root.join(remote).display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// The round trip's crates by `id@head`, as the remote has them.
+fn round_trip_crates(h: &Helper) -> Vec<String> {
+    let remote = crate::language_round_trip::R;
+    ["rg", "grep-searcher", "grep-matcher"]
+        .iter()
+        .map(|n| {
+            let comp = cat(h, &h.ws, &format!("cat-component {remote}/{n}"));
+            format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+        })
+        .collect()
+}
+
+/// ripgrep's layout - its root crate is its workspace root, the members inherit from it - signed from a bare scope:
+/// the root crate a member of the generated workspace like the others (its [workspace] out, what it inherits written
+/// in), every crate built and tested.
+#[test]
+fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    assert!(ok && !out.contains("multiple workspace roots"), "{out}");
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let test = data["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "test").unwrap_or_else(|| panic!("no test task: {data}"));
+        assert!(test["errors"].as_array().is_some_and(|e| e.is_empty()), "{id}: {test}");
+    }
+}
+
+/// A cargo step every crate shares failing (here cargo can't read its configuration): its error recorded on every
+/// crate, each failed - none failed without one.
+#[test]
+fn a_shared_cargo_failure_is_recorded_on_every_crate() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    // (a configuration cargo reads in every folder below the scope - the build's - and can't parse)
+    fs::create_dir_all(scope.join(".cargo")).unwrap();
+    fs::write(scope.join(".cargo/config.toml"), "this is [not toml\n").unwrap();
+    let (_, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "failed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let errors: Vec<String> = data["pipeline"].as_array().unwrap().iter().flat_map(|t| t["errors"].as_array().cloned().unwrap_or_default()).filter_map(|e| e.as_str().map(String::from)).collect();
+        assert!(errors.iter().any(|e| e.contains("cargo")), "{id}: no error recorded\n{data}\n{out}");
+    }
+}
+
 /// A crate snapped on a lane (its version a hash, no tag) builds from its version: its Cargo version is a snap's,
 /// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
 #[test]
@@ -995,6 +1068,60 @@ fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "jar"), "{data}");
+}
+
+/// A Gradle project snapped on a lane whose project dependency isn't on it (billing changed, money only on main), in a
+/// build whose root script names another project (tax): sign lays both out at their main versions under the settings,
+/// so Gradle finds `:money` and `:tax`.
+#[test]
+fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    // (a project only the root build script names: Gradle needs it there to configure the build)
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\", \"billing\", \"tax\")\n");
+    let root = h.read("build.gradle.kts");
+    h.write("build.gradle.kts", &format!("{root}\nproject(\":tax\") {{\n  group = \"com.acme.tax\"\n}}\n"));
+    h.write("tax/build.gradle.kts", "version = \"0.1.0\"\n");
+    h.write("tax/src/main/java/com/acme/tax/Tax.java", "package com.acme.tax;\n\npublic final class Tax {\n  public static long of(long cents) { return cents / 10; }\n}\n");
+    h.bit("add tax");
+    h.bit("tag --skip-build -m tax");
+    export_without_envs(&h);
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok && !out.contains("could not be found"), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+}
+
+/// A local `--build` collects the jars its build makes, not one an earlier build left in build/libs.
+#[test]
+fn a_local_build_stores_only_the_jars_it_built() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    h.write("money/build/libs/money-2.0.0-SNAPSHOT.jar", "stale");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"USD \" + cents / 100; }\n}\n");
+    let out = h.bit("tag -m second --build");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/money@{}", comp["head"].as_str().unwrap()));
+    let data = builder_data(&v);
+    let jar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "jar").unwrap_or_else(|| panic!("no jar artifact: {data}\n{out}"));
+    let files: Vec<&str> = jar["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.len() == 1 && !files[0].contains("SNAPSHOT"), "{files:?}\n{out}");
 }
 
 #[test]

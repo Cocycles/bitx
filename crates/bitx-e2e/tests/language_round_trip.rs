@@ -10,7 +10,7 @@ use crate::common;
 use common::*;
 use std::process::Command;
 
-const R: &str = "remote";
+pub(crate) const R: &str = "remote";
 
 fn git(h: &Helper, args: &[&str]) {
     let out = Command::new("git").args(args).current_dir(&h.ws).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap();
@@ -67,7 +67,7 @@ const RG: &str = "[package]\nname = \"rg\"\nversion = \"14.1.0\"\nedition.worksp
 const MATCHER: &str = "[package]\nname = \"grep-matcher\"\nversion = \"0.1.0\"\nedition.workspace = true\nlicense.workspace = true\n";
 const SEARCHER: &str = "[package]\nname = \"grep-searcher\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n[dependencies]\n# the matcher, next to it\ngrep-matcher = { version = \"0.1.0\", path = \"../matcher\" }\n";
 
-fn cargo_workspace() -> Helper {
+pub(crate) fn cargo_workspace() -> Helper {
     let h = repository(&[
         ("Cargo.toml", RG),
         ("src/main.rs", "fn main() { println!(\"{}\", grep_searcher::count(&[\"x\"])); }\n"),
@@ -132,6 +132,20 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     assert!(rec.contains("grep-searcher = { version = \"0.1\", path = \"crates/searcher\" }") && rec.contains("[workspace]\nmembers = [\"crates/matcher\", \"crates/searcher\"]"), "{rec}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("issue"), "nothing changed after the snap:\n{status}");
+    // the import's mark lost (legacy Bit writes .bitmap entries back without it): the root crate's Cargo.toml - its
+    // [workspace] out, in a folder here - still reads as its version's
+    b.write(&rg_file, &b.read(&rg_file).replace("version = \"0.1\", path", "version = \"0.1.0\", path"));
+    b.bit("snap -m back --skip-build");
+    let map = b.read(".bitmap");
+    let mut v: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    for (_, e) in v.as_object_mut().unwrap().iter_mut() {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("importedCrate");
+        }
+    }
+    b.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED"), "without the mark:\n{status}");
 }
 
 /// jackson-modules-java8's layout: modules whose version is their parent pom's, depending on one another at
@@ -215,6 +229,47 @@ fn imported_gradle_projects_keep_their_build_and_version() {
     assert!(b.path(&format!("{R}/moshi-adapters/build/test-results/test")).is_dir(), "the project's tests ran");
 }
 
+/// A Gradle project with a project nested in its folder (moshi's `:moshi` and `:moshi:japicmp`), imported fresh: the
+/// child takes the folder, the parent lands beside it, and bitx's own Gradle runs (install, compile, test) address both
+/// by the project paths the settings give them, not by their folders here - with the Gradle the wrapper pinned.
+#[test]
+fn imported_nested_gradle_projects_build_by_their_project_paths() {
+    let h = repository(&[
+        ("settings.gradle.kts", "rootProject.name = \"acme-root\"\n\ninclude(\":moshi\")\ninclude(\":moshi:japicmp\")\n"),
+        ("build.gradle.kts", "subprojects {\n  apply(plugin = \"java-library\")\n  group = \"com.acme\"\n  version = \"1.0.0\"\n  repositories { mavenCentral() }\n}\n"),
+        ("gradle/wrapper/gradle-wrapper.properties", "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-9.5.1-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"),
+        ("moshi/build.gradle.kts", "\n"),
+        ("moshi/src/main/java/com/acme/moshi/Moshi.java", "package com.acme.moshi;\n\npublic final class Moshi {\n  public static String json(int i) { return \"{\" + i + \"}\"; }\n}\n"),
+        ("moshi/japicmp/build.gradle.kts", "dependencies {\n  \"implementation\"(project(\":moshi\"))\n  \"testImplementation\"(\"junit:junit:4.13.2\")\n}\n"),
+        ("moshi/japicmp/src/main/java/com/acme/moshi/japicmp/Check.java", "package com.acme.moshi.japicmp;\n\nimport com.acme.moshi.Moshi;\n\npublic final class Check {\n  public static String of(int i) { return Moshi.json(i); }\n}\n"),
+        ("moshi/japicmp/src/test/java/com/acme/moshi/japicmp/CheckTest.java", "package com.acme.moshi.japicmp;\n\nimport static org.junit.Assert.assertEquals;\n\nimport org.junit.Test;\n\npublic class CheckTest {\n  @Test\n  public void checks() { assertEquals(\"{1}\", Check.of(1)); }\n}\n"),
+        (".gitignore", "build\n.gradle\n"),
+    ]);
+    let out = h.bit("tag -m first --skip-build");
+    assert!(out.contains("moshi/japicmp"), "{out}");
+    export(&h);
+    let (b, out) = import_fresh(&h, &["moshi", "moshi/japicmp"]);
+    let settings = b.read("settings.gradle.kts");
+    assert!(settings.contains("include(\":moshi:japicmp\")") && settings.contains("include(\":moshi\")"), "{settings}\n{out}");
+    assert!(b.path("gradle/wrapper/gradle-wrapper.properties").is_file(), "the wrapper's Gradle version comes along:\n{out}");
+    if !has("gradle") {
+        eprintln!("skipped the build: no gradle on this machine");
+        return;
+    }
+    // (the machine's Gradle user home: the wrapper's distribution where a wrapper run put it, no download)
+    let gradle_home = std::env::var("GRADLE_USER_HOME").unwrap_or_else(|_| format!("{}/.gradle", std::env::var("HOME").unwrap_or_default()));
+    let env = [("GRADLE_USER_HOME", gradle_home.as_str())];
+    let r = b.run_with("compile", &env);
+    assert!(r.ok && !r.out.contains("not found") && !r.out.contains("failed"), "{}", r.out);
+    let r = b.run_with("test -u", &env);
+    assert!(r.ok && !r.out.contains("not found"), "{}", r.out);
+    let japicmp = std::fs::read_dir(&b.ws).unwrap().flatten().find_map(|e| {
+        let d = e.path().join("moshi/japicmp/build/test-results/test");
+        d.is_dir().then_some(d)
+    });
+    assert!(japicmp.is_some() || b.path(&format!("{R}/moshi/japicmp/build/test-results/test")).is_dir(), "the nested project's tests ran:\n{}", r.out);
+}
+
 /// A single-project Gradle library (its root is its one project): a tag writes its version where it has it - its build
 /// file, else its gradle.properties.
 #[test]
@@ -264,6 +319,18 @@ fn a_crate_moved_in_its_own_repository_is_a_change() {
     h.bit("add app --main src/lib.rs");
     h.bit("add crates/util --main src/lib.rs");
     h.bit("snap --skip-build -m first");
+    export(&h);
+    // a newer version of its crates made elsewhere, imported back where they are: nothing rewritten, never marked
+    let other = h.another_workspace("other", "acme.other");
+    other.bit(&format!("import {R}/app {R}/util -x"));
+    let map = other.read(".bitmap");
+    let app_dir = serde_json::from_str::<serde_json::Value>(&map[map.find('{').unwrap()..]).unwrap()["app"]["rootDir"].as_str().unwrap().to_string();
+    other.write(&format!("{app_dir}/src/lib.rs"), "pub fn two() -> i32 { util::one() + util::one() }\n");
+    other.bit("snap --skip-build -m newer");
+    export(&other);
+    let out = h.bit(&format!("import {R}/app {R}/util -x"));
+    assert!(!h.read(".bitmap").contains("importedCrate"), "{out}\n{}", h.read(".bitmap"));
+    assert_eq!(h.read("app/src/lib.rs"), "pub fn two() -> i32 { util::one() + util::one() }\n", "{out}");
     h.bit("move crates/util libs/util");
     h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"libs/util\"]\nresolver = \"2\"\n");
     h.write("app/Cargo.toml", &h.read("app/Cargo.toml").replace("../crates/util", "../libs/util"));
@@ -290,4 +357,68 @@ fn an_imported_cargo_workspace_is_clean_in_a_manifest_mode_workspace() {
     let status = b.status();
     assert!(status["modifiedComponents"].as_array().is_some_and(|m| m.is_empty()) && status["componentsWithIssues"].as_array().is_none_or(|m| m.is_empty()), "{status}\n{out}");
     run_ok(&b.ws, "cargo", &["test", "-q", "-j", "2"]);
+}
+
+/// `snap --build` on a lane in the ripgrep-shaped repository: its root crate - the workspace root - builds with the
+/// others in the core build's generated workspace (never a second workspace root), and the snap stays.
+#[test]
+fn snap_build_on_a_lane_builds_a_root_crate_with_its_members() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = cargo_workspace();
+    h.bit("lane create dev");
+    h.write("src/main.rs", "fn main() { println!(\"{}\", grep_searcher::count(&[\"x\", \"y\", \"xx\"])); }\n");
+    h.write("crates/matcher/src/lib.rs", "pub fn is_match(s: &str) -> bool { s.contains('x') }\n// changed\n");
+    let r = h.run("snap -m change --build");
+    assert!(r.ok && !r.out.contains("multiple workspace roots") && !r.out.contains("failed to build") && r.out.contains("built"), "{}", r.out);
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED"), "the snap stayed:\n{status}\n{}", r.out);
+}
+
+/// jackson-modules-java8's versioning: the parent pom at the root (a SNAPSHOT) and modules taking their version from
+/// it. The root component is versioned from its pom like the modules (2.19.0-SNAPSHOT → 2.19.0), all tagged together
+/// move together - the parent pom's version and each module's <parent> version written - and everything is clean
+/// after the tag; the root never records bitx's own workspace files.
+#[test]
+fn a_maven_parent_and_its_modules_version_in_lockstep() {
+    let p = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>";
+    let parent = "<parent><groupId>com.acme.java8</groupId><artifactId>acme-modules-java8</artifactId><version>2.19.0-SNAPSHOT</version></parent>";
+    let h = repository(&[
+        ("pom.xml", &format!("{p}\n  <groupId>com.acme.java8</groupId>\n  <artifactId>acme-modules-java8</artifactId>\n  <version>2.19.0-SNAPSHOT</version>\n  <packaging>pom</packaging>\n  <properties><maven.compiler.release>17</maven.compiler.release></properties>\n  <modules>\n    <module>parameter-names</module>\n    <module>datatypes</module>\n  </modules>\n</project>\n")),
+        ("parameter-names/pom.xml", &format!("{p}\n  {parent}\n  <artifactId>acme-module-parameter-names</artifactId>\n</project>\n")),
+        ("parameter-names/src/main/java/com/acme/pn/Names.java", "package com.acme.pn;\n\npublic final class Names {\n  public static String of(String s) { return \"n:\" + s; }\n}\n"),
+        ("datatypes/pom.xml", &format!("{p}\n  {parent}\n  <artifactId>acme-datatypes</artifactId>\n  <dependencies>\n    <dependency><groupId>com.acme.java8</groupId><artifactId>acme-module-parameter-names</artifactId><version>${{project.version}}</version></dependency>\n  </dependencies>\n</project>\n")),
+        ("datatypes/src/main/java/com/acme/dt/Types.java", "package com.acme.dt;\n\nimport com.acme.pn.Names;\n\npublic final class Types {\n  public static String of(String s) { return Names.of(s); }\n}\n"),
+        (".gitignore", "target\nworkspace.jsonc\n"),
+    ]);
+    // a Java repository has no package.json at its root (the case's `init --bitmap` wrote one)
+    h.remove("package.json");
+    git(&h, &["commit", "-qam", "no package.json"]);
+    // (built where Maven is here: the jars carry the tagged version, the parent's written before the build)
+    let maven = has("mvn");
+    let out = h.bit(if maven { "tag -m first --build" } else { "tag -m first --skip-build" });
+    assert!(out.contains("acme-modules-java8") && out.contains("2.19.0"), "{out}");
+    assert!(!out.contains("0.0.1"), "the root is versioned from its pom:\n{out}");
+    assert!(h.read("pom.xml").contains("<version>2.19.0</version>"), "{out}\n{}", h.read("pom.xml"));
+    for m in ["parameter-names", "datatypes"] {
+        let pom = h.read(&format!("{m}/pom.xml"));
+        assert!(pom.contains("<version>2.19.0</version></parent>"), "{m}: {pom}");
+    }
+    let status = h.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("modified"), "clean after the tag:\n{status}");
+    // the root's version: its build files, never workspace.jsonc nor bit.lock
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(h.bit(&format!("cat-component {R}/acme-modules-java8")));
+    let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.contains(&"pom.xml") && !files.contains(&"workspace.jsonc") && !files.contains(&"bit.lock"), "{files:?}");
+    if maven {
+        let comp = parse(h.bit(&format!("cat-component {R}/acme-datatypes")));
+        let v = parse(h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+        let jars: Vec<String> = v["extensions"].as_array().into_iter().flatten().filter(|e| e["name"] == "teambit.pipelines/builder").flat_map(|e| e["data"]["artifacts"].as_array().cloned().unwrap_or_default()).flat_map(|a| a["files"].as_array().cloned().unwrap_or_default()).filter_map(|f| f["relativePath"].as_str().map(String::from)).filter(|p| p.ends_with(".jar")).collect();
+        assert!(!jars.is_empty() && jars.iter().all(|j| j.ends_with("acme-datatypes-2.19.0.jar")), "{jars:?}\n{out}");
+        run_ok(&h.ws, "mvn", &["-q", "-B", "-o", "compile"]);
+    }
 }

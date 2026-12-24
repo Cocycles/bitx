@@ -24,7 +24,14 @@ pub fn read(root: &Path, dir: &str) -> Option<String> {
         let pj: Value = serde_json::from_str(src.trim_start_matches('\u{feff}')).ok()?;
         return pj["version"].as_str().filter(|v| !v.is_empty()).map(String::from);
     }
-    crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
+    toolchain_of(root, dir).and_then(|t| crate::core_envs::of(t).read_version(root, &d))
+}
+
+/// The core env toolchain of the package at `dir`: its own, or - the workspace root of a Java build that isn't a
+/// module itself (a Maven parent pom, a Gradle root including projects) - Java's: its version is its build's.
+fn toolchain_of(root: &Path, dir: &str) -> Option<crate::toolchain::Toolchain> {
+    let d = root.join(dir);
+    crate::toolchain::Toolchain::of_dir(&d).or_else(|| (crate::core_envs::normalize(dir) == "." && !d.join("package.json").is_file() && crate::java::root_tool(&d).is_some()).then_some(crate::toolchain::Toolchain::Java))
 }
 
 /// Cargo.toml `[package] version` (`version.workspace = true` read from the root's `[workspace.package]`)
@@ -114,7 +121,7 @@ pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> 
                 let edited = jsonc::set_string(&src, &["version"], version)?;
                 edits.set(&pj_path, edited);
             }
-        } else if let Some(t) = crate::toolchain::Toolchain::of_dir(&root.join(dir)) {
+        } else if let Some(t) = toolchain_of(root, dir) {
             by_env.entry(t).or_default().push((id.clone(), dir.clone(), v, version.clone()));
         }
     }
@@ -326,6 +333,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     let mut maven_names: HashMap<String, Semver> = HashMap::new();
     let mut gradle_shared: Vec<(String, String, String)> = Vec::new();
     let mut maven_inherited: Vec<String> = Vec::new();
+    // Maven poms whose own version the tag moves: (id, pom, artifactId, old, new)
+    let mut maven_moved: Vec<(String, PathBuf, String, String, String)> = Vec::new();
     for (id, dir, v, version) in &tagged {
         let version = version.clone();
         let pom_path = root.join(dir).join(crate::java::POM);
@@ -336,7 +345,7 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 maven_names.insert(a.clone(), v.clone());
             }
             match pom.version.filter(|o| !o.value.contains("${")) {
-                Some(own) if own.value != version => edits.set(&pom_path, format!("{}{version}{}", &src[..own.span.0], &src[own.span.1..])),
+                Some(own) if own.value != version => maven_moved.push((id.to_string(), pom_path.clone(), pom.artifact_id.clone().unwrap_or_default(), own.value.clone(), version.clone())),
                 Some(_) => {}
                 None => maven_inherited.push(id.to_string()),
             }
@@ -383,6 +392,46 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
         }
     }
     let gradle_shared: Vec<String> = gradle_shared.into_iter().map(|(id, _, _)| id).collect();
+    // each pom whose version moves, and the poms naming it as their <parent> at its old version (Maven resolves a
+    // parent by its version): moved together when every module taking its version from it moves to that same version
+    // (a lockstep build - jackson's parent pom and its modules), else none of it moved
+    let tagged_dir_version: HashMap<String, String> = tagged.iter().map(|(_, d, _, v)| (crate::core_envs::normalize(d), v.clone())).collect();
+    let mut parent_held: Vec<String> = Vec::new();
+    for (id, pom_path, artifact, old, new) in &maven_moved {
+        let mut children: Vec<(PathBuf, bool, String)> = Vec::new();
+        for d in dirs_all {
+            let p = root.join(d).join(crate::java::POM);
+            if p == *pom_path {
+                continue;
+            }
+            let Some(c) = edits.load(&p).and_then(|s| crate::java::parse_pom(&s)) else { continue };
+            if c.parent_artifact_id.as_deref() == Some(artifact.as_str()) && c.parent_version.as_deref() == Some(old.as_str()) {
+                children.push((p, c.version.is_none(), crate::core_envs::normalize(d)));
+            }
+        }
+        // (a child taking its version from it, not tagged to the same one: it would change version untagged)
+        let lockstep = children.iter().filter(|(_, inherits, _)| *inherits).all(|(_, _, d)| tagged_dir_version.get(d) == Some(new));
+        if !lockstep {
+            parent_held.push(id.clone());
+            continue;
+        }
+        if let Some(src) = edits.load(pom_path) {
+            if let Some(own) = crate::java::parse_pom(&src).and_then(|p| p.version) {
+                edits.set(pom_path, format!("{}{new}{}", &src[..own.span.0], &src[own.span.1..]));
+            }
+        }
+        for (p, _, d) in &children {
+            let Some(src) = edits.load(p) else { continue };
+            if let Some(span) = crate::java::parse_pom(&src).and_then(|c| c.parent_version_span) {
+                edits.set(p, format!("{}{new}{}", &src[..span.span.0], &src[span.span.1..]));
+            }
+            // (a module taking its version from it moved with it)
+            maven_inherited.retain(|i| tagged.iter().find(|(t, ..)| t.to_string() == *i).is_none_or(|(_, td, _, _)| crate::core_envs::normalize(td) != *d));
+        }
+    }
+    if !parent_held.is_empty() {
+        notes.push(format!("pom.xml version not changed: {} - the modules taking their version from it don't all move to the same one (tag them together)", parent_held.join(", ")));
+    }
     if !maven_inherited.is_empty() {
         notes.push(format!("pom.xml version not changed: {} take their parent's (give a module a <version> of its own to version it apart)", maven_inherited.join(", ")));
     }

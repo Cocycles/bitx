@@ -130,6 +130,7 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // (manifest mode's workspace-root component: bit.lock's components are the others; bitx writes bit.lock on every
     // tag - not a file of the root)
     let manifest_root = if is_root && package_root.is_none() { manifest_root_nested(&ws.root) } else { None };
+    let manifest_mode_root = is_root && !ws.root.join(".bitmap").is_file();
     let root_nested: Vec<String>;
     let nested_dirs: &[String] = if let Some(others) = package_root.as_ref().or(manifest_root.as_ref()) {
         others
@@ -187,7 +188,9 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
         if package_root.is_some() && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()) {
             continue;
         }
-        if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
+        // (manifest mode's workspace-root component - a Java build's root, on its first tag too: bitx's own workspace
+        // files, workspace.jsonc and bit.lock, are the workspace's, never the build's)
+        if manifest_mode_root && WORKSPACE_OWN_FILES.contains(&ws_rel.as_str()) {
             continue;
         }
         if ws.ignored(&ws_rel) || (java_root && crate::java::private_build_file(&rel)) {

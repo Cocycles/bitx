@@ -215,6 +215,8 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
     }
     let own_of = |dir: &str| -> Option<toml::Table> { toml::from_str(&fs::read_to_string(ws.root.join(dir).join("Cargo.toml")).ok()?).ok() };
     let name_of = |dir: &str| crate::cargo::crate_name(&ws.root.join(dir));
+    // the crates this import relocated or rewrote, to mark (crate::cargo::IMPORTED_CRATE)
+    let mut mark: Vec<ComponentId> = Vec::new();
     // 1. placement: a crate new here goes where a relative path dependency on it points
     for _ in 0..=crates.len() {
         let mut moved = false;
@@ -255,28 +257,14 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
                 ws.write_bitmap(&bitmap)?;
                 notes.push(format!("placed {} at {expected}, where {}'s Cargo.toml has it", results[d].id, results[x].id));
                 results[d].root_dir = expected;
+                if !mark.contains(&results[d].id) {
+                    mark.push(results[d].id.clone());
+                }
                 moved = true;
             }
         }
         if !moved {
             break;
-        }
-    }
-    // the imported crates marked so (in .bitmap, or bit.lock: committed with the workspace) - what lets status and
-    // snap read a Cargo.toml built here as the recorded one, never a crate of the repository's own (cargo::built_here)
-    {
-        let mut bitmap = ws.bitmap()?;
-        let mut marked = false;
-        for e in bitmap.entries.iter_mut().filter(|e| crates.iter().any(|&c| results[c].id == e.id())) {
-            if e.value.get(crate::cargo::IMPORTED_CRATE) != Some(&serde_json::Value::Bool(true)) {
-                if let Some(o) = e.value.as_object_mut() {
-                    o.insert(crate::cargo::IMPORTED_CRATE.into(), serde_json::Value::Bool(true));
-                    marked = true;
-                }
-            }
-        }
-        if marked {
-            ws.write_bitmap(&bitmap)?;
         }
     }
     // every tracked crate's dir by its crate name (to point at)
@@ -300,7 +288,7 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
         let r = &results[x];
         members.push(r.root_dir.clone());
         let file = ws.root.join(&r.root_dir).join("Cargo.toml");
-        let Ok(mut text) = fs::read_to_string(&file) else { continue };
+        let Ok(text) = fs::read_to_string(&file) else { continue };
         let Some(own) = own_of(&r.root_dir) else { continue };
         let resolved: Option<toml::Table> = graphs.get(x).and_then(|g| g.as_ref()).and_then(|(_, g)| g["manifests"]["Cargo.toml"].as_str()).and_then(|m| toml::from_str(m).ok());
         let tag = graphs.get(x).and_then(|g| g.as_ref()).and_then(|(v, _)| ModelComponent::load(repo, &r.id).ok().flatten().and_then(|m| m.tag_of(&v.hash))).filter(|t| crate::semver::Semver::parse(t).is_some());
@@ -362,6 +350,27 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
         if !rewrote.is_empty() {
             fs::write(&file, &here)?;
             notes.push(format!("{}/Cargo.toml: rewrote {} to build here", r.root_dir, rewrote.join(", ")));
+            if !mark.contains(&r.id) {
+                mark.push(r.id.clone());
+            }
+        }
+    }
+    // the crates relocated or rewritten marked so (in .bitmap, or bit.lock: committed with the workspace) - what lets
+    // status and snap read a Cargo.toml built here as the recorded one; never a crate of the repository's own the import
+    // left as it is (a newer version of it, imported where it is)
+    if !mark.is_empty() {
+        let mut bitmap = ws.bitmap()?;
+        let mut marked = false;
+        for e in bitmap.entries.iter_mut().filter(|e| mark.contains(&e.id())) {
+            if !crate::cargo::is_imported_crate(&e.value) {
+                if let Some(o) = e.value.as_object_mut() {
+                    o.insert(crate::cargo::IMPORTED_CRATE.into(), serde_json::Value::Bool(true));
+                    marked = true;
+                }
+            }
+        }
+        if marked {
+            ws.write_bitmap(&bitmap)?;
         }
     }
     if !supply.is_empty() {
