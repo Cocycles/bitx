@@ -46,6 +46,9 @@ pub struct BuildOptions {
     /// each component's env pipeline tasks (`aspect:name`, `sign`): the env's own tools run for the ones bitx runs
     /// natively (the linter)
     pub env_tasks: std::collections::HashMap<ComponentId, Vec<String>>,
+    /// each component's env compile tasks as its build pipeline names them (`TypescriptCompile` and its description,
+    /// `sign`): what its builder data records for bitx's compile, as legacy records the env's own task
+    pub env_compilers: std::collections::HashMap<ComponentId, Vec<(String, String)>>,
 }
 
 impl BuildOptions {
@@ -306,7 +309,12 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     for (id, why) in &compile_errors {
         fail(&mut report, id, why.clone());
     }
-    let (aspect, name, description) = COMPILER;
+    let (aspect, mut name, mut description): (&str, &str, &str) = COMPILER;
+    // (the env's own compile task, when every version's pipeline names the same one: what the build shows)
+    let own: std::collections::BTreeSet<(&str, &str)> = versions.iter().filter_map(|(id, _)| opts.env_compilers.get(id).and_then(|c| c.first()).map(|(n, d)| (n.as_str(), d.as_str()))).collect();
+    if own.len() == 1 && versions.iter().all(|(id, _)| opts.env_compilers.get(id).is_some_and(|c| !c.is_empty())) {
+        (name, description) = *own.iter().next().expect("one");
+    }
     report.tasks.push(TaskRun {
         aspect: aspect.into(),
         name: name.into(),
@@ -354,6 +362,9 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             }
         }
     }
+    // each tested component's results as legacy's TesterTask records them: its junit report (the `junit` artifact,
+    // artifacts/__bit_junit.xml) and its tests (the tester's aspectsData)
+    let mut test_records: std::collections::HashMap<ComponentId, (Vec<u8>, Value)> = std::collections::HashMap::new();
     // 1a'. the tests (env-compiler builds, components whose env pipeline tests): each component's own tester as
     // `bitx test` runs it (the env's Jest/Vitest/Mocha with its config, no Bit runtime); a failing test fails the
     // component, as legacy's TesterTask does; a component without spec files passes
@@ -400,6 +411,11 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                         for t in f.tests.iter().filter(|t| t.status == "failed") {
                             errs.push(format!("{rel}: {} - {}", t.name, t.failure.as_deref().and_then(|x| x.lines().next()).unwrap_or("failed")));
                         }
+                    }
+                    if !mine.is_empty() {
+                        let one = crate::test_runner::Group { label: g.label.clone(), runner: g.runner.clone(), components: vec![crate::test_runner::TestComponent { id: c.id.clone(), root_dir: c.root_dir.clone(), specs: c.specs.clone() }] };
+                        let junit = crate::test_runner::junit_xml(std::slice::from_ref(&one), &files, &ws.root);
+                        test_records.insert(c.id.clone(), (junit.into_bytes(), tests_result(&mine, &root, sources)));
                     }
                     // a runner without per-file results: its exit code speaks for the whole group, its output says why;
                     // so does a run that failed before it reported any file (its files' errors are bitx's, the run's
@@ -517,13 +533,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
             // with its errors and the artifacts of the tasks that ran - no package
             if opts.env_compiler {
-                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), true, false) {
+                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), true, false, opts.env_compilers.get(id).map(Vec::as_slice), test_records.get(id)) {
                     crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
                 }
             }
             continue;
         }
-        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), opts.env_compiler, true) {
+        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), opts.env_compiler, true, opts.env_compilers.get(id).map(Vec::as_slice), test_records.get(id)) {
             Ok(pkg) => {
                 report.built.push((id.clone(), pkg));
                 pack.components.push((id.clone(), Vec::new()));
@@ -1088,7 +1104,8 @@ pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPac
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
 #[allow(clippy::too_many_arguments)]
-fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, as_capsule: bool, pack_it: bool) -> Result<String> {
+#[allow(clippy::too_many_arguments)]
+fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, as_capsule: bool, pack_it: bool, env_compile: Option<&[(String, String)]>, tested: Option<&(Vec<u8>, Value)>) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
@@ -1149,7 +1166,12 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     };
     // each of the env's compilers' artifact: a declarations-only compiler (a multi-compiler env's TypeScript beside
     // Babel) gets the `.d.ts` files, the other the rest
-    let compilers = env_compilers(ws, v.env().as_deref());
+    // (the env's own compile tasks when its build pipeline was read - a sign's: `TypescriptCompile`, as legacy and
+    // Ripple record it for an env building with TypescriptTask)
+    let compilers = match env_compile.filter(|c| !c.is_empty()) {
+        Some(own) => own.iter().map(|(task, description)| EnvCompiler::named(task, description)).collect(),
+        None => env_compilers(ws, v.env().as_deref()),
+    };
     let mut artifacts = Vec::new();
     for c in &compilers {
         let mut files = Vec::new();
@@ -1176,6 +1198,14 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         }
         artifacts.push(json!({ "name": "preview-component", "generatedBy": "teambit.preview/preview", "storage": "default", "task": { "id": "teambit.preview/preview", "name": "GeneratePreview" }, "files": list }));
     }
+    // the tests' junit report, as legacy's TesterTask leaves it in the capsule's artifacts (its task: the tester task that
+    // ran on the component)
+    let tester_task = tasks.iter().find(|t| t.aspect == TESTER && t.skipped.is_none() && t.components.iter().any(|(c, _)| c == id)).map(|t| t.name.clone());
+    if let (Some((junit, _)), Some(task)) = (tested, &tester_task) {
+        let obj = RawObject::source(junit.clone());
+        artifacts.push(json!({ "name": "junit", "generatedBy": TESTER, "storage": "default", "task": { "id": TESTER, "name": task }, "files": [{ "relativePath": "artifacts/__bit_junit.xml", "file": obj.hash }] }));
+        repo.write(&obj)?;
+    }
     let (aspect, task, artifact) = PACK_ARTIFACT;
     if let Some(tar_hash) = &tar_hash {
         artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": tar_name, "file": tar_hash }] }));
@@ -1188,7 +1218,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .filter_map(|t| t.components.iter().find(|(c, _)| c == id).map(|(_, errors)| (t, errors)))
         .flat_map(|(t, errors)| {
             // the compile step reports as each of the env's compilers' tasks
-            let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), format!("compile components for artifact {}", c.artifact))).collect() } else { vec![(t.name.clone(), t.description.clone())] };
+            let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), c.description())).collect() } else { vec![(t.name.clone(), t.description.clone())] };
             names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": [] }))
         })
         .collect();
@@ -1197,10 +1227,74 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     }
     // the package.json as the pkg task reports it: in the builder's aspectsData (Ripple's Versions have no pkgJson in
     // the pkg aspect's own data)
-    let aspects_data = if pack_it { vec![json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } })] } else { Vec::new() };
+    let mut aspects_data = if pack_it { vec![json!({ "aspectId": PACK_ARTIFACT.0, "data": { "pkgJson": pj } })] } else { Vec::new() };
+    // (the tester's: the component's tests, as legacy's TesterTask reports them - `{ tests: TestsResult }`)
+    if let (Some((_, tests)), Some(_)) = (tested, &tester_task) {
+        aspects_data.insert(0, json!({ "aspectId": TESTER, "data": { "tests": tests } }));
+    }
     set_build_data(&mut v, artifacts, pipeline, aspects_data);
     repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
     Ok(format!("{name}@{version}"))
+}
+
+/// A component's spec files' results as legacy's TestsResult serializes them (TestsFiles per file, relative to the
+/// component; TestResult per test): `{ testFiles, success, start }`
+fn tests_result(files: &[&crate::test_runner::FileResult], root: &Path, sources: Option<&std::collections::HashMap<String, String>>) -> Value {
+    let mut start: Option<u64> = None;
+    let test_files: Vec<Value> = files
+        .iter()
+        .map(|f| {
+            let rel = Path::new(&f.path).strip_prefix(root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| f.path.clone());
+            let rel = sources.and_then(|m| m.get(&rel)).cloned().unwrap_or(rel);
+            let count = |s: &[&str]| f.tests.iter().filter(|t| s.contains(&t.status.as_str())).count();
+            let tests: Vec<Value> = f
+                .tests
+                .iter()
+                .map(|t| {
+                    let mut o = json!({ "ancestor": [], "name": t.name, "status": t.status, "duration": t.duration });
+                    if let Some(e) = &t.failure {
+                        o["error"] = json!(e);
+                        o["failureErrOrStr"] = json!(e);
+                    }
+                    o
+                })
+                .collect();
+            if let Some(ms) = f.start.as_deref().and_then(iso_millis) {
+                start = Some(start.map_or(ms, |s: u64| s.min(ms)));
+            }
+            let duration: f64 = f.tests.iter().map(|t| t.duration).sum();
+            let mut o = json!({ "file": rel, "tests": tests, "pass": count(&["passed"]), "failed": count(&["failed"]), "pending": count(&["pending", "skipped", "todo", "disabled"]), "duration": duration, "slow": false });
+            if let Some(e) = &f.error {
+                o["error"] = json!({ "message": e });
+            }
+            o
+        })
+        .collect();
+    let success = files.iter().all(|f| f.error.is_none() && f.tests.iter().all(|t| t.status != "failed"));
+    let mut out = json!({ "testFiles": test_files, "success": success });
+    if let Some(s) = start {
+        out["start"] = json!(s);
+    }
+    out
+}
+
+/// An ISO 8601 UTC timestamp (`2026-12-24T10:00:00.000Z`) as epoch milliseconds
+fn iso_millis(s: &str) -> Option<u64> {
+    let (date, time) = s.trim_end_matches('Z').split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.split(':');
+    let (hh, mm) = (t.next()?.parse::<i64>().ok()?, t.next()?.parse::<i64>().ok()?);
+    let secs: f64 = t.next().unwrap_or("0").parse().ok()?;
+    // days from the civil date (Howard Hinnant's algorithm)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = ((days * 86_400 + hh * 3600 + mm * 60) as f64 + secs) * 1000.0;
+    (ms >= 0.0).then_some(ms as u64)
 }
 
 /// One of an env's compilers as its build plans it (legacy's CompilerTask): its task, its artifact, the aspect that
@@ -1209,9 +1303,24 @@ struct EnvCompiler {
     task: String,
     artifact: String,
     generated_by: String,
+    /// the task's own description, when its pipeline gave it (legacy's CompilerTask: the task's, ` for artifact
+    /// <name>` added)
+    own_description: Option<String>,
 }
 
 impl EnvCompiler {
+    /// A compile task the env's pipeline names, with its description (`compiling components using Typescript for
+    /// artifact dist`): its artifact from it, `dist` otherwise
+    fn named(task: &str, description: &str) -> Self {
+        let artifact = description.rsplit_once(" for artifact ").map(|(_, a)| a.to_string()).filter(|a| !a.is_empty()).unwrap_or_else(|| "dist".into());
+        let generated_by = generated_by(task).to_string();
+        EnvCompiler { task: task.into(), artifact, generated_by, own_description: Some(description.to_string()).filter(|d| !d.is_empty()) }
+    }
+
+    fn description(&self) -> String {
+        self.own_description.clone().unwrap_or_else(|| format!("compile components for artifact {}", self.artifact))
+    }
+
     fn declarations_only(&self) -> bool {
         self.artifact == "declaration"
     }
@@ -1234,19 +1343,23 @@ fn env_compilers(ws: &Workspace, env: Option<&str>) -> Vec<EnvCompiler> {
         .filter_map(|t| {
             let task = t["taskName"].as_str()?.to_string();
             let artifact = t["taskDescription"].as_str().and_then(|d| d.strip_prefix("compile components for artifact ")).unwrap_or("dist").to_string();
-            let generated_by = match task.as_str() {
-                "BabelCompiler" => "teambit.compilation/babel",
-                "MDXCompiler" => "teambit.mdx/mdx",
-                _ => "teambit.typescript/typescript",
-            }
-            .to_string();
-            Some(EnvCompiler { task, artifact, generated_by })
+            let generated_by = generated_by(&task).to_string();
+            Some(EnvCompiler { task, artifact, generated_by, own_description: None })
         })
         .collect();
     if compilers.is_empty() {
-        return vec![EnvCompiler { task: COMPILER.1.into(), artifact: "dist".into(), generated_by: "teambit.typescript/typescript".into() }];
+        return vec![EnvCompiler { task: COMPILER.1.into(), artifact: "dist".into(), generated_by: "teambit.typescript/typescript".into(), own_description: None }];
     }
     compilers
+}
+
+/// The aspect generating a compile task's artifact (legacy's `generatedBy`)
+fn generated_by(task: &str) -> &'static str {
+    match task {
+        "BabelCompiler" | "BabelCompile" => "teambit.compilation/babel",
+        "MDXCompiler" | "MDXCompile" => "teambit.mdx/mdx",
+        _ => "teambit.typescript/typescript",
+    }
 }
 
 /// Records the build in the Version: its builder artifacts, pipeline report and tasks' aspects data (replacing an
@@ -1273,6 +1386,9 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
             report.retain(|t| !pipeline.iter().any(|p| p["taskId"] == t["taskId"] && p["taskName"] == t["taskName"]));
             report.extend(pipeline.iter().cloned());
             e["data"]["pipeline"] = Value::Array(report);
+            // the Bit version the build ran as (legacy's builder data records `getBitVersion()`; a Version bitx makes
+            // records the runtime version with bitx's as build metadata)
+            e["data"]["bitVersion"] = json!(crate::snap::version_bit_version());
             if !aspects_data.is_empty() {
                 let mut list: Vec<Value> = e["data"]["aspectsData"].as_array().cloned().unwrap_or_default();
                 list.retain(|a| !aspects_data.iter().any(|d| d["aspectId"] == a["aspectId"]));
@@ -1423,6 +1539,25 @@ fn output_tail(output: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a natively tested component's tests, as legacy's TestsResult records them; the env's own compile task kept
+    #[test]
+    fn tests_are_recorded_as_legacy_records_them() {
+        assert_eq!(iso_millis("1970-01-01T00:00:01.500Z"), Some(1500));
+        assert_eq!(iso_millis("2026-12-24T00:00:00.000Z"), Some(1_798_070_400_000));
+        let f: crate::test_runner::FileResult = serde_json::from_value(json!({ "path": "/ws/comp/a.spec.ts", "start": "1970-01-01T00:00:02.000Z", "error": null, "tests": [
+            { "name": "works", "status": "passed", "duration": 3.0, "failure": null },
+            { "name": "breaks", "status": "failed", "duration": 1.0, "failure": "expected 1" } ] })).unwrap();
+        let r = tests_result(&[&f], Path::new("/ws/comp"), None);
+        assert_eq!(r["success"], false);
+        assert_eq!(r["start"], 2000);
+        assert_eq!(r["testFiles"][0]["file"], "a.spec.ts");
+        assert_eq!((r["testFiles"][0]["pass"].as_u64(), r["testFiles"][0]["failed"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(r["testFiles"][0]["tests"][1]["error"], "expected 1");
+        let c = EnvCompiler::named("TypescriptCompile", "compiling components using Typescript for artifact dist");
+        assert_eq!((c.task.as_str(), c.artifact.as_str(), c.generated_by.as_str()), ("TypescriptCompile", "dist", "teambit.typescript/typescript"));
+        assert_eq!(c.description(), "compiling components using Typescript for artifact dist");
+    }
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.
     #[test]

@@ -1149,7 +1149,7 @@ fn component_status(
             .map(|d| ctx.parse_id(d).0)
             .collect();
         // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
-        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
+        let own_build = crate::package_script::builds_itself(&ctx.root, entry.root_dir());
         st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:

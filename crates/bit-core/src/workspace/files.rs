@@ -23,6 +23,10 @@ pub const IGNORE_ROOT_ONLY: &[&str] = &[
     "oxlint.config.ts",
     "oxlint.config.js",
 ];
+/// A package's own manifest files at its root, which Bit's lists above leave out of a .bitmap component (Bit generates
+/// its package.json, `ws-config` its tsconfig.json): a manifest-mode package's own (its scripts, its `paths`
+/// aliases), so its files - and a component whose Version recorded them keeps them, in a .bitmap workspace too.
+pub const OWN_MANIFEST_FILES: &[&str] = &["package.json", "tsconfig.json"];
 /// Directories never descended into (`SCAN_IGNORE_LIST`).
 const SCAN_SKIP_DIRS: &[&str] = &["node_modules", ".bit", ".git", ".bitTmp"];
 
@@ -30,8 +34,12 @@ const SCAN_SKIP_DIRS: &[&str] = &["node_modules", ".bit", ".git", ".bitTmp"];
 /// `ignoredFiles` (legacy getIgnoreListHarmony).
 pub struct WorkspaceIgnore {
     matcher: Gitignore,
+    /// Bit's generated files (`BIT_GENERATED_IGNORE`), apart: a package's own package.json isn't one
+    generated: Option<Gitignore>,
     root: PathBuf,
     track_all_files: bool,
+    /// no .bitmap: components are the manifests' packages, their package.json and tsconfig.json their own
+    manifest_mode: bool,
 }
 
 impl WorkspaceIgnore {
@@ -53,18 +61,29 @@ impl WorkspaceIgnore {
         for pat in ws_config.and_then(|c| c["ignoredFiles"].as_array()).into_iter().flatten().filter_map(|p| p.as_str()) {
             b.add_line(None, pat)?;
         }
-        let bit_lists: Vec<&str> = if track_all_files {
-            ALWAYS_IGNORE.to_vec()
-        } else {
-            ALWAYS_IGNORE.iter().chain(BIT_GENERATED_IGNORE).copied().collect()
-        };
-        for pat in bit_lists {
+        for pat in ALWAYS_IGNORE {
             b.add_line(None, pat)?;
         }
-        Ok(Self { matcher: b.build()?, root: root.to_path_buf(), track_all_files })
+        let generated = if track_all_files {
+            None
+        } else {
+            let mut g = GitignoreBuilder::new(root);
+            for pat in BIT_GENERATED_IGNORE {
+                g.add_line(None, pat)?;
+            }
+            Some(g.build()?)
+        };
+        let manifest_mode = !root.join(super::BITMAP).exists();
+        Ok(Self { matcher: b.build()?, generated, root: root.to_path_buf(), track_all_files, manifest_mode })
     }
 
     fn ignored(&self, ws_rel: &str) -> bool {
+        self.ignored_by_user(ws_rel) || self.generated.as_ref().is_some_and(|g| g.matched_path_or_any_parents(ws_rel, false).is_ignore())
+    }
+
+    /// ignored by the user's rules (.gitignore / .bitignore, `ignoredFiles`) or Bit's always-ignored list - not by
+    /// the list of files Bit generates
+    fn ignored_by_user(&self, ws_rel: &str) -> bool {
         self.matcher.matched_path_or_any_parents(ws_rel, false).is_ignore()
     }
 
@@ -146,6 +165,19 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // graph never records either (java::root_build_files). (A root that is a module keeps its gradle.properties as
     // any module does: its own `version` / `bit.*` settings, unless ignored.)
     let java_root = is_root && core.is_none() && crate::java::root_tool(&ws.root).is_some();
+    // a package's own package.json and tsconfig.json at its root: a manifest-mode package's (not the workspace-root
+    // component's - the repository's tooling), or what a .bitmap component's Version recorded (imported from a
+    // manifest-mode repository)
+    let own_manifests: Vec<&str> = if ws.track_all_files {
+        Vec::new()
+    } else if ws.manifest_mode {
+        if is_root && package_root.is_none() { Vec::new() } else { OWN_MANIFEST_FILES.to_vec() }
+    } else if !is_root && OWN_MANIFEST_FILES.iter().any(|f| base.join(f).is_file()) {
+        let recorded = recorded_root_files(&ws.root, root_dir);
+        OWN_MANIFEST_FILES.iter().copied().filter(|f| recorded.contains(*f)).collect()
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(&base)
         .standard_filters(false)
@@ -185,13 +217,15 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
         if manifest_root.is_some() && matches!(ws_rel.as_str(), "bit.lock" | ".mcp.json") {
             continue;
         }
-        if ws.ignored(&ws_rel) || (java_root && crate::java::private_build_file(&rel)) {
+        let own_manifest = own_manifests.contains(&rel.as_str());
+        let ignored = if own_manifest { ws.ignored_by_user(&ws_rel) } else { ws.ignored(&ws_rel) };
+        if ignored || (java_root && crate::java::private_build_file(&rel)) {
             continue;
         }
         if core.is_some_and(|c| c.generated_file(&rel)) {
             continue;
         }
-        if !ws.track_all_files && IGNORE_ROOT_ONLY.contains(&rel.as_str()) {
+        if !ws.track_all_files && !own_manifest && IGNORE_ROOT_ONLY.contains(&rel.as_str()) {
             continue;
         }
         if let Some(own) = &own_ignore {
@@ -203,6 +237,53 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     }
     out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(out)
+}
+
+/// The root files (`OWN_MANIFEST_FILES`) the Version a .bitmap component is checked out at recorded: an npm package
+/// imported from a manifest-mode repository keeps its own package.json and tsconfig.json. Empty for a new component
+/// or one whose objects aren't in the scope. (Cached per Version: read only for a component with such a file.)
+pub fn recorded_root_files(root: &Path, root_dir: &str) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, HashSet<String>>>> = Mutex::new(None);
+    let Ok(bitmap) = crate::workspace::bitmap::BitMap::load(&root.join(super::BITMAP)) else { return HashSet::new() };
+    let Some(entry) = bitmap.entries.iter().find(|e| e.root_dir() == root_dir && !e.version().is_empty()) else { return HashSet::new() };
+    let Ok(repo) = crate::repo::Repository::open(super::scope_path_for(root)) else { return HashSet::new() };
+    let Some(hash) = crate::models::ModelComponent::load(&repo, &entry.id()).ok().flatten().and_then(|m| m.resolve(entry.version())) else { return HashSet::new() };
+    if let Some(hit) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(&hash)) {
+        return hit.clone();
+    }
+    let files: HashSet<String> = crate::models::Version::load(&repo, &hash)
+        .ok()
+        .flatten()
+        .map(|v| v.files().into_iter().map(|f| f.relative_path).filter(|p| OWN_MANIFEST_FILES.contains(&p.as_str())).collect())
+        .unwrap_or_default();
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(hash, files.clone());
+    files
+}
+
+/// The `.env` files (`ALWAYS_IGNORE`'s: `.env`, `.env.local`, `.env.<mode>.local`) git tracks inside a component's
+/// folder (`root_dirs`; "." for the workspace-root component), relative to the workspace root: never recorded - they may
+/// hold secrets, as legacy never records them - and said so, since git has them and the component won't. Empty
+/// outside git.
+pub fn left_out_env_files(root: &Path, root_dirs: &[String]) -> Vec<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached", "--", ":(glob)**/.env", ":(glob)**/.env.local", ":(glob)**/.env.*.local"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Some(out) = out.ok().filter(|o| o.status.success()) else { return Vec::new() };
+    let whole = root_dirs.iter().any(|d| d == WORKSPACE_ROOT_DIR || d.is_empty());
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .filter(|p| whole || root_dirs.iter().any(|d| p.starts_with(&format!("{d}/"))))
+        .filter(|p| root.join(p).is_file())
+        .map(String::from)
+        .collect();
+    files.sort();
+    files
 }
 
 /// The component's own `.bitignore`, else `.gitignore`, at its root.

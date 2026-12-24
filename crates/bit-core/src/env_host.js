@@ -462,7 +462,7 @@ async function buildLints(job) {
  * pipeline can't be read here (a core env's is Bit's own).
  */
 async function buildTasks(job) {
-  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null });
+  const describe = (t) => ({ aspectId: (t && t.aspectId) || null, name: (t && t.name) || null, description: (t && typeof t.description === 'string' && t.description) || null });
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   const context = new Proxy({ envId: job.envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
   const resolve = (t) => (typeof t.handler === 'function' ? t.handler(context) : t);

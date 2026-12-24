@@ -154,6 +154,16 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
             let label = if i == 0 { "ripple" } else { "      " };
             println!("   {} {}  {}", st.dim(label), st.cyan(url), st.dim("building"));
         }
+        // (language components Ripple won't build: what does)
+        if !ripple_urls.is_empty() {
+            let languages = crate::remote_cmds::language_components(ws, r.by_scope.values().flatten().map(|c| &c.id));
+            if !languages.is_empty() {
+                println!("   {}", st.dim(&crate::remote_cmds::language_build_hint(&languages)));
+            }
+        }
+        if let Some(n) = crate::remote_cmds::left_out_env_note(ws, st) {
+            println!("   {n}");
+        }
         print_custom_packages(st, r);
         return;
     }
