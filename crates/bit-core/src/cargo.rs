@@ -43,9 +43,41 @@ pub fn is_package(dir: &Path) -> bool {
 /// What the crate says about itself (`[package] description`, `keywords`, inherited from `[workspace.package]` as
 /// cargo does): its doc props.
 pub fn crate_about(root: &Path, dir: &Path) -> crate::core_envs::About {
-    let Some(m) = resolved_manifest(root, dir).and_then(|s| toml::from_str::<toml::Table>(&s).ok()) else { return Default::default() };
+    let ws_root = cargo_workspace_root(dir).unwrap_or_else(|| root.to_path_buf());
+    let Some(m) = resolved_manifest(&ws_root, dir).and_then(|s| toml::from_str::<toml::Table>(&s).ok()) else { return Default::default() };
     let Some(pkg) = m.get("package") else { return Default::default() };
     crate::core_envs::About::new(pkg.get("description").and_then(|d| d.as_str()), crate::core_envs::toml_strings(pkg.get("keywords")))
+}
+
+/// The Cargo workspace the crate in `dir` belongs to, as cargo finds it: the `package.workspace` path its manifest
+/// names, else the nearest directory up from it (itself included) whose Cargo.toml has a `[workspace]` listing it
+/// among its members (globs) and not excluding it. None when it's in no workspace.
+pub fn cargo_workspace_root(dir: &Path) -> Option<std::path::PathBuf> {
+    let read = |d: &Path| std::fs::read_to_string(d.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Table>(&s).ok());
+    let own = read(dir)?;
+    if let Some(p) = own.get("package").and_then(|p| p.get("workspace")).and_then(|w| w.as_str()) {
+        return Some(dir.join(p));
+    }
+    for d in dir.ancestors() {
+        let Some(ws) = read(d).and_then(|m| m.get("workspace").cloned()) else { continue };
+        let rel = dir.strip_prefix(d).ok()?.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() {
+            return Some(d.to_path_buf());
+        }
+        let globs = |k: &str| -> globset::GlobSet {
+            let mut b = globset::GlobSetBuilder::new();
+            for m in ws.get(k).and_then(|m| m.as_array()).into_iter().flatten().filter_map(|m| m.as_str()) {
+                if let Ok(g) = globset::GlobBuilder::new(m.trim_start_matches("./").trim_end_matches('/')).literal_separator(true).build() {
+                    b.add(g);
+                }
+            }
+            b.build().unwrap_or_else(|_| globset::GlobSet::empty())
+        };
+        if globs("members").is_match(&rel) && !globs("exclude").is_match(&rel) {
+            return Some(d.to_path_buf());
+        }
+    }
+    None
 }
 
 /// The crate in `dir`'s Cargo.toml as it builds outside the workspace: what it inherits from the root's
@@ -830,6 +862,13 @@ mod tests {
         assert_eq!(a.keywords, vec!["ledger", "parser"]);
         let b = super::crate_about(&d, &d.join("crates/b"));
         assert_eq!((b.description.as_deref(), b.keywords), (Some("shared"), vec!["ws".to_string()]));
+        // a Cargo workspace below the Bit workspace's root (rust/Cargo.toml): what its crates inherit is its
+        std::fs::create_dir_all(d.join("rust/crates/c")).unwrap();
+        std::fs::write(d.join("rust/Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\ndescription = \"nested\"\nkeywords = [\"inner\"]\n").unwrap();
+        std::fs::write(d.join("rust/crates/c/Cargo.toml"), "[package]\nname = \"c\"\nversion = \"0.1.0\"\ndescription.workspace = true\nkeywords.workspace = true\n").unwrap();
+        assert_eq!(super::cargo_workspace_root(&d.join("rust/crates/c")), Some(d.join("rust")));
+        let c = super::crate_about(&d, &d.join("rust/crates/c"));
+        assert_eq!((c.description.as_deref(), c.keywords), (Some("nested"), vec!["inner".to_string()]));
         let _ = std::fs::remove_dir_all(&d);
     }
 

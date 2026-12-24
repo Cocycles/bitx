@@ -273,13 +273,27 @@ pub fn build(
                 ENVS_ASPECT => {
                     // a component on one of bitx's core envs records the env as its descriptor describes it now (legacy
                     // recomputes the envs data on every load): its badge on Bit Cloud, also on a version first snapped
-                    // before the descriptor had one; an env component's own descriptor (`self`) stays
-                    if let Some(d) = e["data"]["id"].as_str().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id)) {
-                        let keep_self = e["data"].get("self").cloned();
-                        e["data"] = crate::env_aspects::core_envs_aspect_data(d);
-                        if let Some(s) = keep_self {
-                            e["data"]["self"] = s;
+                    // before the descriptor had one; an env component's own descriptor (`self`) stays. Keyed on its env
+                    // now: one whose env changed (`bitx env set`) loses the old env's badge but keeps the recorded id, so
+                    // the snap's env alignment (snap::align_env_data) sees the change and records the new env's data
+                    let recorded = e["data"]["id"].as_str().map(|r| r.split('@').next().unwrap_or(r).to_string());
+                    let now = env_bare.as_deref().and_then(crate::core_envs::descriptor_of).filter(|_| !crate::core_envs::is_env_component(&id));
+                    match now {
+                        Some(d) if recorded.as_deref() == Some(d.id) => {
+                            let keep_self = e["data"].get("self").cloned();
+                            e["data"] = crate::env_aspects::core_envs_aspect_data(d);
+                            if let Some(s) = keep_self {
+                                e["data"]["self"] = s;
+                            }
                         }
+                        _ if recorded.as_deref().and_then(crate::core_envs::descriptor_of).is_some() => {
+                            if let Some(d) = e["data"].as_object_mut() {
+                                for k in ["type", "name", "icon", "description"] {
+                                    d.shift_remove(k);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 "teambit.docs/docs" => {

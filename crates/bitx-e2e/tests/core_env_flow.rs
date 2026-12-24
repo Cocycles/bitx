@@ -410,3 +410,23 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
     h.bit("tag --unmodified --skip-build -m again");
     check(&h, Some("From the README"));
 }
+
+/// A component whose env changes in a tag records the new env's data, never the old core env's badge: off the Python
+/// env to Node, Node's type and icon, no Python name or description.
+#[test]
+fn an_env_change_records_the_new_envs_badge() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("tag --skip-build -m first");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["type"], "python");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("tag --skip-build --ignore-issues * -m node");
+    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+    assert_eq!(envs["id"], "teambit.harmony/node", "{envs}");
+    assert_eq!(envs["type"], "node", "{envs}");
+    assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/nodejs.svg", "{envs}");
+    assert!(envs.get("name").is_none() && envs.get("description").is_none(), "{envs}");
+}
