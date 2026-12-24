@@ -11,7 +11,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     language: "Rust",
     kind: "rust",
     name: "Rust",
-    icon: "https://static.bit.dev/extensions-icons/rust.svg",
+    icon: "https://static.bit.dev/extensions-icons/rust-lang.svg",
     description: "Rust crates: cargo build and test, clippy, rustfmt, a .crate",
     manifests: &["Cargo.toml"],
     services: bitx_env::Services { installer: "cargo fetch", compiler: "cargo build", tester: "cargo test", linter: "cargo clippy", formatter: "cargo fmt" },

@@ -408,7 +408,9 @@ fn language_components_record_their_envs_badge_and_manifest_description() {
             assert_eq!(envs["type"], *lang, "{name}: {envs}");
             assert_eq!(envs["id"], format!("cocycles.envs/{lang}"), "{name}: {envs}");
             assert!(envs["name"].as_str().is_some_and(|n| !n.is_empty()) && envs["description"].as_str().is_some_and(|n| !n.is_empty()), "{name}: {envs}");
-            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{lang}.svg"), "{name}: {envs}");
+            // (Rust's own colored icon: the plain rust.svg renders black, invisible on a dark theme)
+            let icon = if *lang == "rust" { "rust-lang" } else { lang };
+            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{icon}.svg"), "{name}: {envs}");
             let doc = &aspect_data(&v, "teambit.docs/docs")["doc"];
             let has_readme = h.ws.join(format!("my-scope/{name}/README.md")).is_file();
             assert_eq!(doc["filePath"], if has_readme { "README.md" } else { *manifest }, "{name}: {doc}");

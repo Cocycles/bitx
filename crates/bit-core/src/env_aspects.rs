@@ -2116,7 +2116,7 @@ mod tests {
     /// version), name, icon and description - for each language
     #[test]
     fn core_env_data_records_each_languages_badge() {
-        for (lang, kind, name, icon) in [("python", "python", "Python", "python.svg"), ("java", "java", "Java", "java.svg"), ("rust", "rust", "Rust", "rust.svg")] {
+        for (lang, kind, name, icon) in [("python", "python", "Python", "python.svg"), ("java", "java", "Java", "java.svg"), ("rust", "rust", "Rust", "rust-lang.svg")] {
             let d = crate::core_envs::descriptor_of(&format!("cocycles.envs/{lang}@1.0.0")).unwrap();
             let data = core_env_data(d);
             let envs = &data.iter().find(|(n, _)| *n == ENVS_ASPECT).unwrap().1;
