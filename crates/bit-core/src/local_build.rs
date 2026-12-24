@@ -1429,10 +1429,12 @@ mod tests {
         // (the background sleep keeps both pipes open after sh exits)
         cmd.args(["-c", "echo out; echo err >&2; sleep 5 & exit 3"]);
         let t = std::time::Instant::now();
-        let (ok, stdout, stderr) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
+        let (ok, output) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
         assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
         assert!(!ok);
-        assert_eq!((stdout.as_str(), stderr.as_str()), ("out\n", "err\n"));
+        let mut lines: Vec<&str> = output.lines().collect();
+        lines.sort();
+        assert_eq!(lines, vec!["err", "out"]);
     }
 
     use super::*;
@@ -1618,8 +1620,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                             let ok = if name == "test" {
                                 // (its tests' output read for their results as it's shown)
                                 let start = now();
-                                let (ok, stdout, stderr) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
-                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_results(&stdout, &stderr), ok, Some(start)));
+                                let (ok, output) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
+                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_results(&output), ok, Some(start)));
                                 ok
                             } else {
                                 cmd.stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success())
@@ -1797,46 +1799,49 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
 /// the output open.
 const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept:
-/// whether it succeeded, its stdout and its stderr. Done when the command exits - what its output brings within
-/// `drain` after that is kept, a process it left holding the output doesn't hold the build.
-fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, String, String)> {
+/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept
+/// as one stream, line by line in the order they came (cargo's announcement of a test binary before that binary's
+/// lines): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
+/// after that is kept, a process it left holding the output doesn't hold the build.
+fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, String)> {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
-    // each stream read on its own thread: shown, and kept (the only copy)
-    type Kept = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
-    fn tee(mut src: impl Read + Send + 'static, show: fn(&[u8])) -> Kept {
-        let kept = Arc::new(Mutex::new(Vec::new()));
+    let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
+    // each stream on its own thread: shown as it comes, its complete lines added to the kept stream
+    fn tee(mut src: impl Read + Send + 'static, show: fn(&[u8]), kept: Arc<Mutex<Vec<u8>>>) -> std::sync::mpsc::Receiver<()> {
         let (done, rx) = std::sync::mpsc::channel();
-        let k = kept.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut partial: Vec<u8> = Vec::new();
             while let Ok(n) = src.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 show(&buf[..n]);
-                k.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+                partial.extend_from_slice(&buf[..n]);
+                if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
+                    kept.lock().unwrap_or_else(|e| e.into_inner()).extend(partial.drain(..=end));
+                }
+            }
+            if !partial.is_empty() {
+                partial.push(b'\n');
+                kept.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&partial);
             }
             let _ = done.send(());
         });
-        (kept, rx)
+        rx
     }
-    let out = child.stdout.take().map(|s| tee(s, |b| drop(std::io::stdout().write_all(b))));
-    let err = child.stderr.take().map(|s| tee(s, |b| drop(std::io::stderr().write_all(b))));
+    let out = child.stdout.take().map(|s| tee(s, |b| drop(std::io::stdout().write_all(b)), kept.clone()));
+    let err = child.stderr.take().map(|s| tee(s, |b| drop(std::io::stderr().write_all(b)), kept.clone()));
     let status = child.wait();
     let until = std::time::Instant::now() + drain;
-    let take = |k: Option<Kept>| {
-        k.map(|(kept, rx)| {
-            let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
-            String::from_utf8_lossy(&kept.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
-        })
-        .unwrap_or_default()
-    };
-    let (stdout, stderr) = (take(out), take(err));
-    Ok((status?.success(), stdout, stderr))
+    for rx in [out, err].into_iter().flatten() {
+        let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    }
+    let output = String::from_utf8_lossy(&kept.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    Ok((status?.success(), output))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

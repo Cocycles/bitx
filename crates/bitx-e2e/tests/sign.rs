@@ -1022,10 +1022,10 @@ fn recorded_tests(data: &Value) -> Value {
     data["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == "teambit.defender/tester").map(|a| a["data"]["tests"].clone()).unwrap_or_else(|| panic!("no tester aspectsData: {data}"))
 }
 
-/// The build's JUnit artifact (legacy's `__bit_artifacts/__bit_junit.xml`), read from the scope.
+/// The build's JUnit artifact (legacy's `artifacts/__bit_junit.xml`), read from the scope.
 fn junit_artifact(h: &Helper, scope: &Path, data: &Value) -> String {
     let art = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "junit").unwrap_or_else(|| panic!("no junit artifact: {data}"));
-    assert_eq!(art["files"][0]["relativePath"], "__bit_artifacts/__bit_junit.xml", "{art}");
+    assert_eq!(art["files"][0]["relativePath"], "artifacts/__bit_junit.xml", "{art}");
     let (ok, out) = bitx(h, scope, &format!("cat-object {} --scope {}", art["files"][0]["file"].as_str().unwrap(), scope.display()));
     assert!(ok, "{out}");
     out

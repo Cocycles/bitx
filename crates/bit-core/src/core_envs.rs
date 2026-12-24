@@ -478,12 +478,13 @@ impl CoreEnv for Python {
         let mut cmd = std::process::Command::new(python);
         cmd.args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root);
         // a build's run: pytest's JUnit report too, split into the components' results - written where the
-        // repository's options say, else in the scope's tmp (kept: pytest names it in its output)
-        let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
-        let report = record.then(|| crate::tests_result::pytest_report(&ws.root, &dirs, ws.scope_path.join("tmp").join("tests").join("pytest-junit.xml")));
+        // repository's pytest options say, else in the scope's tmp (this run's own file: there while pytest names it)
+        let all_specs: Vec<String> = components.iter().flat_map(|(_, s)| s.iter().cloned()).collect();
+        let config = record.then(|| crate::tests_result::pytest_config(&ws.root, &all_specs));
+        let ours = ws.scope_path.join("tmp").join("tests").join(format!("pytest-junit-{}-{}.xml", std::process::id(), &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let report = config.as_ref().map(|c| crate::tests_result::pytest_report(c, &ws.root, ours.clone()));
         let read_from = match &report {
             Some(crate::tests_result::PytestReport::Ours(p)) => {
-                let _ = std::fs::remove_file(p);
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -496,8 +497,14 @@ impl CoreEnv for Python {
         let since = std::time::SystemTime::now();
         let passed = crate::test_runner::exec(&mut cmd)?.success();
         // (theirs only as this run wrote it)
-        let xml = read_from.filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|m| m >= since - std::time::Duration::from_secs(2))).and_then(|p| std::fs::read_to_string(p).ok());
-        let results = xml.map(|x| crate::tests_result::pytest_results(&x, components).into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect()).unwrap_or_default();
+        let xml = read_from.filter(|p| crate::tests_result::written_since(p, since)).and_then(|p| std::fs::read_to_string(p).ok());
+        let _ = std::fs::remove_file(&ours);
+        let (Some(xml), Some(config)) = (xml, config) else { return Ok(TestRun { passed, results: Vec::new() }) };
+        let split = crate::tests_result::pytest_results(&xml, &ws.root, &config.rootdir, components);
+        if !split.unplaced.is_empty() {
+            eprintln!("warning: {} pytest result(s) aren't recorded - no component's test file collected them: {}", split.unplaced.len(), split.unplaced.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
+        }
+        let results = split.components.into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect();
         Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
@@ -689,11 +696,12 @@ impl CoreEnv for Java {
                 crate::tests_result::clear_surefire_reports(&ws.root.join(d));
             }
         }
+        let since = std::time::SystemTime::now();
         let mut ok = true;
         for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
             ok &= crate::java::test(&root, &rels)?;
         }
-        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d)), ok, Some(start)))).collect() };
+        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since), ok, Some(start)))).collect() };
         Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
