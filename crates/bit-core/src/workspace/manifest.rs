@@ -1189,6 +1189,10 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
         let bare = env.split('@').next().unwrap_or(&env).to_string();
         if !crate::env_policy::is_core_env(&bare) {
             out.push((env.clone(), json!({ "__env": true })));
+        } else if bare == crate::env_policy::EMPTY_ENV {
+            // the empty env's own entry, as the Java root records it: a core env only from legacy 2.2.164 - before
+            // it (Ripple's), an env with no entry of its own isn't configured for the component (EnvNotConfiguredForComponent)
+            out.push((bare.clone(), json!({})));
         }
         out.push((ENVS_ASPECT.to_string(), json!({ "env": bare })));
     }

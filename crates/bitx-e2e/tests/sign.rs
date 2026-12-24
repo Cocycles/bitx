@@ -491,7 +491,9 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
     assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
-    assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+    // the wheel only: not the `.gitignore` `uv build` leaves beside it
+    let files = wheel["files"].as_array().unwrap();
+    assert!(!files.is_empty() && files.iter().all(|f| f["relativePath"].as_str().unwrap().ends_with(".whl")), "{wheel}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built

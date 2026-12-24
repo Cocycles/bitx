@@ -266,9 +266,14 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
     // the root Cargo.toml's [patch] and [profile], as the first target's graph recorded them
     let mut workspace_cfg: Option<String> = None;
     let mut todo: Vec<(ComponentId, String, bool)> = targets.iter().map(|(id, h)| (id.clone(), h.clone(), true)).collect();
-    let mut seen = std::collections::HashSet::new();
+    // version hash → its crate's name, once laid out (a target another target's graph named first is laid out once,
+    // and still a target)
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     while let Some((id, hash, is_target)) = todo.pop() {
-        if !seen.insert(hash.clone()) {
+        if let Some(name) = seen.get(&hash) {
+            if is_target && !laid_targets.iter().any(|(t, _): &(ComponentId, String)| *t == id) {
+                laid_targets.push((id.clone(), name.clone()));
+            }
             continue;
         }
         let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow::anyhow!("version {hash} of {id} isn't in the scope"))?;
@@ -331,6 +336,7 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("Cargo.toml"), toml::to_string(&m)?)?;
         crates.insert(name.clone(), version.clone());
+        seen.insert(hash.clone(), name.clone());
         if is_target {
             laid_targets.push((id.clone(), name.clone()));
         }

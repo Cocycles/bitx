@@ -78,6 +78,13 @@ fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
         // on Bit's empty env, which adds nothing to it: legacy computes no packages for it either (the Node env a crate
         // falls back to adds its `@types/jest`, `@types/node`, so legacy would read it modified)
         assert_eq!(env, "teambit.harmony/empty-env", "cocycles.envs/{c}'s env");
+        // with the empty env's own extension entry: Ripple's legacy (before 2.2.164, where the empty env isn't a core
+        // env) fails a component whose env has no entry of its own (EnvNotConfiguredForComponent)
+        let own = v["extensions"].as_array().unwrap().iter().find(|x| {
+            let i = &x["extensionId"];
+            x["name"] == "teambit.harmony/empty-env" || (i["scope"] == "teambit.harmony" && i["name"] == "empty-env")
+        });
+        assert!(own.is_some(), "cocycles.envs/{c} records no teambit.harmony/empty-env entry: {}", v["extensions"]);
         for k in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
             assert!(v[k].as_object().is_none_or(|m| m.is_empty()), "cocycles.envs/{c} records {k}: {}", v[k]);
         }
@@ -651,4 +658,40 @@ fn an_env_retagged_on_a_new_contract_records_the_new_version() {
         assert!(!modified.contains(&id), "{id}: {status}");
     }
     assert!(modified.contains(&"cocycles.envs/java"), "{status}");
+}
+
+/// bitx's env crates tagged with `--build`, as their release does (no Ripple): each version built by its crates' own
+/// pipeline, the contract too - though the other envs depend on it - and each with its own crate as its artifact.
+#[test]
+fn the_env_crates_build_locally_each_with_its_own_crate() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    let e = h.another_workspace("envs", "cocycles.envs");
+    e.remove(".bitmap");
+    for c in ["env", "python", "java", "rust"] {
+        copy_dir(&envs_dir().join(c), &e.ws.join("envs").join(c));
+    }
+    e.write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"envs/env\", \"envs/python\", \"envs/java\", \"envs/rust\"]\n\n[workspace.package]\nedition = \"2021\"\nlicense = \"Apache-2.0\"\n");
+    e.write("bit.lock", "{\n  \"lockfileVersion\": 1,\n  \"components\": {\n    \"envs/env\": { \"id\": \"cocycles.envs/env\", \"version\": \"\" },\n    \"envs/java\": { \"id\": \"cocycles.envs/java\", \"version\": \"\" },\n    \"envs/python\": { \"id\": \"cocycles.envs/python\", \"version\": \"\" },\n    \"envs/rust\": { \"id\": \"cocycles.envs/rust\", \"version\": \"\" }\n  }\n}\n");
+    // (the lock the bitx repository has: a version's graph is its crates' lock)
+    let lock = std::process::Command::new("cargo").args(["generate-lockfile", "--offline"]).current_dir(&e.ws).output().unwrap();
+    assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "-A"]);
+    git(&e, &["commit", "-qm", "envs"]);
+    let at = |lang: &str| format!("cocycles.envs/{lang}@{}", env_version(lang));
+    e.bit(&format!("tag {} {} {} {} --build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    for c in ["env", "python", "java", "rust"] {
+        let v = head_version(&e, &format!("cocycles.envs/{c}"));
+        assert_eq!(v["buildStatus"], "succeed", "cocycles.envs/{c}");
+        let builder = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.pipelines/builder").unwrap_or_else(|| panic!("cocycles.envs/{c}: no build data"));
+        let tasks: Vec<&str> = builder["data"]["pipeline"].as_array().unwrap().iter().filter_map(|t| t["taskName"].as_str()).collect();
+        assert_eq!(tasks, ["fetch", "build", "test", "crate"], "cocycles.envs/{c}");
+        let files: Vec<&str> = builder["data"]["artifacts"].as_array().unwrap().iter().flat_map(|a| a["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str())).collect();
+        let krate = if c == "env" { "bitx-env".to_string() } else { format!("bitx-env-{c}") };
+        assert_eq!(files, [format!("crate/{krate}-{}.crate", env_version(c))], "cocycles.envs/{c}'s artifact");
+    }
 }

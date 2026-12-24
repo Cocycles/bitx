@@ -53,6 +53,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph. A
   re-tag records the contract's current version (a snap on a lane as `0.0.0-<hash>`). Importing the env components
   with the classic CLI needs Bit 2.2.164 or later, the first with the empty env.
+- The env components record the empty env's own extension entry beside the envs aspect naming it, as legacy records an
+  env it's set to.
+- A crate built from its version (`--build`, sign) that another crate in the same build depends on is built, tested and
+  packaged too: it was laid out only as the other's dependency, so its own steps were skipped and its version got no
+  `.crate`. Each crate's artifact is exactly its own package, not every `.crate` its name prefixes.
+- A Python wheel artifact holds the wheel only, not the `.gitignore` `uv build` writes beside it.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
