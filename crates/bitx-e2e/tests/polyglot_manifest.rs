@@ -794,4 +794,43 @@ fn bitx_test_runs_what_the_projects_own_pytest_runs() {
     let out = h.run("test -u");
     assert!(out.ok, "{}", out.out);
     assert!(out.out.contains("1 test file") && !out.out.contains("js_example") && !out.out.contains("test_snippets"), "{}", out.out);
+    // the nested project's tests, said not to run with it
+    assert!(out.out.contains("the tests in examples/js aren't run with it"), "{}", out.out);
+    // a file given by path runs, outside testpaths or not (as pytest runs it)
+    let out = h.run("test docs/test_snippets.py");
+    assert!(!out.ok && out.out.contains("test_snippets") && !out.out.contains("not a recognized test file"), "{}", out.out);
+}
+
+/// A project requiring another Python than the machine's default (`requires-python`): its venv is made with one
+/// that has it, found on PATH; none has it: the install says it failed, and what the project requires.
+#[test]
+fn install_makes_the_venv_with_the_python_the_project_requires() {
+    let Some((other, default)) = common::other_python() else {
+        eprintln!("skipped: only one Python on this machine");
+        return;
+    };
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("backend/pyproject.toml", &format!("[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \"=={other}.*,<4.0\"\n"));
+    h.write("backend/src/backend/__init__.py", "VERSION = 1\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    enable_languages(&h);
+    let out = h.run("install");
+    assert!(out.ok && out.out.contains("Python 1 project installed into .venv"), "{}", out.out);
+    let cfg = h.read(".venv/pyvenv.cfg");
+    let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
+    // nothing on PATH has it (and no uv to fetch one): failed, and why
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("uv").is_file()) {
+        return;
+    }
+    h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
+    let out = h.run("install");
+    assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
+    assert!(!out.out.contains("installed into .venv"), "{}", out.out);
 }

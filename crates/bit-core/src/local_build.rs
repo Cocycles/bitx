@@ -1709,7 +1709,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             // tests: the components with test files, in one run
             let start = now();
             let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
-                let specs = test_files(env, &ws.root.join(d));
+                let specs = test_files(env, &ws.root.join(d), d);
                 (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
             }).collect();
             let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
@@ -1958,7 +1958,7 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
 }
 
 /// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
-fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
+fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path, label: &str) -> Vec<String> {
     let Some(patterns) = env.test_patterns() else { return Vec::new() };
     // (`test = false` in its manifest: its tests are the repository's own CI's)
     if env.tests_off(dir) {
@@ -1975,5 +1975,9 @@ fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
         })
         .collect();
     out.sort();
-    env.select_tests(dir, out)
+    let (out, note) = env.select_tests(dir, out, label);
+    if let Some(n) = note {
+        eprintln!(" ℹ {n}");
+    }
+    out
 }

@@ -1156,3 +1156,35 @@ fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
     assert_eq!(files, vec!["tests/test_app.py"], "{tests}");
     assert_eq!(tests["success"], true, "{tests}");
 }
+
+/// A project requiring another Python than the machine's default: the build's venv is made with one that has it -
+/// installed, compiled and tested on it.
+#[test]
+fn sign_builds_a_python_project_on_the_python_it_requires() {
+    let Some((other, _)) = other_python() else {
+        eprintln!("skipped: only one Python on this machine");
+        return;
+    };
+    let (major, minor) = other.split_once('.').unwrap();
+    let pyproject = format!("[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\nrequires-python = \"=={other}.*,<4.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    let test = format!("import sys\n\n\ndef test_runs_on_the_required_python():\n    assert sys.version_info[:2] == ({major}, {minor})\n");
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("money/pyproject.toml", &pyproject);
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write("money/tests/test_version.py", &test);
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let tests = recorded_tests(&builder_data(&v));
+    assert_eq!(tests["success"], true, "{tests}");
+    assert_eq!(tests["testFiles"][0]["pass"], 1, "{tests}");
+}

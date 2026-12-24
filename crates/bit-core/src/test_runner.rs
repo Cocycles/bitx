@@ -170,11 +170,8 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
             .filter(|f| entry.root_dir() != "." || !root_dirs.iter().any(|d| d != "." && f.starts_with(&format!("{d}/"))))
             .collect();
         // (those its own test runner runs: a Python project's, not a nested project's, under its `testpaths`)
-        let all_specs = match core {
-            Some(e) => e.select_tests(&dir, all_specs),
-            None => all_specs,
-        };
-        // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles)
+        // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles) - any
+        // of them: one its runner leaves out by itself (outside its testpaths) runs when asked for, as pytest runs it
         for (arg, rel, _) in given.iter().filter(|(_, _, owner)| owner == entry.root_dir()) {
             let in_comp = if entry.root_dir() == "." { rel.as_str() } else { &rel[prefix.len()..] };
             if !all_specs.iter().any(|s| s == in_comp) {
@@ -186,7 +183,19 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
                 bail!("the file \"{arg}\" is not a recognized test file. {suggestion}");
             }
         }
-        let specs: Vec<String> = all_specs.into_iter().map(|f| format!("{prefix}{f}")).filter(|f| files.is_empty() || files.contains(f)).collect();
+        let all_specs = match core {
+            Some(e) if files.is_empty() => {
+                let (selected, note) = e.select_tests(&dir, all_specs, &st.id.to_string());
+                if let Some(n) = note {
+                    eprintln!(" ℹ {n}");
+                }
+                selected
+            }
+            _ => all_specs,
+        };
+        // (the workspace root's component: its files' paths are the workspace's)
+        let in_ws = |f: String| if entry.root_dir() == "." { f } else { format!("{prefix}{f}") };
+        let specs: Vec<String> = all_specs.into_iter().map(in_ws).filter(|f| files.is_empty() || files.contains(f)).collect();
         if specs.is_empty() {
             continue;
         }

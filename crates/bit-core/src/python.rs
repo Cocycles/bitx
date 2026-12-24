@@ -613,6 +613,200 @@ fn system_python() -> Result<PathBuf> {
     order.iter().find_map(|n| crate::platform::which(n)).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(crate::tools::Tool::Python, "building and testing Python projects")))
 }
 
+/// What a venv's interpreter must be for the projects it serves: a `.python-version` pin (a project's folder, else the
+/// workspace root - as uv reads it) and every project's `requires-python`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PythonRequest {
+    /// `.python-version`'s request (`3.14`), and the file it's from
+    pin: Option<(String, String)>,
+    /// each project's `requires-python` (`>=3.14,<4.0`), with its project folder
+    specs: Vec<(String, String)>,
+}
+
+impl PythonRequest {
+    /// The request of the projects at `dirs` (workspace-relative) in `root`
+    pub fn of(root: &Path, dirs: &[String]) -> PythonRequest {
+        let pin_in = |d: &Path| -> Option<String> {
+            let text = std::fs::read_to_string(d.join(".python-version")).ok()?;
+            text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from)
+        };
+        let pin = dirs.iter().filter(|d| d.as_str() != ".").find_map(|d| pin_in(&root.join(d)).map(|p| (p, format!("{d}/.python-version")))).or_else(|| pin_in(root).map(|p| (p, ".python-version".to_string())));
+        let mut specs: Vec<(String, String)> = Vec::new();
+        for d in dirs {
+            let Some(spec) = read_pyproject(&root.join(d)).and_then(|v| v.get("project")?.get("requires-python")?.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()) else { continue };
+            if !specs.iter().any(|(s, _)| *s == spec) {
+                specs.push((spec, d.clone()));
+            }
+        }
+        PythonRequest { pin, specs }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pin.is_none() && self.specs.is_empty()
+    }
+
+    /// The pin as a version (`3.14` of `3.14`, `cpython@3.14`, `cpython-3.14.2`), when it names one
+    fn pin_version(&self) -> Option<&str> {
+        let (p, _) = self.pin.as_ref()?;
+        let v = p.rsplit(['@', '-']).next().unwrap_or(p);
+        let v = v.strip_prefix("python").unwrap_or(v);
+        (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
+    }
+
+    /// Whether the interpreter at `version` (`3.14.2`) serves the projects
+    pub fn holds(&self, version: &str) -> bool {
+        let pinned = self.pin_version().is_none_or(|p| version == p || version.starts_with(&format!("{p}.")));
+        pinned && self.specs.iter().all(|(s, _)| version_satisfies(s, version))
+    }
+
+    /// `uv venv --python`'s request: the pin (uv's own pick), else the projects' specifiers together
+    fn uv_request(&self) -> Option<String> {
+        if let Some((p, _)) = &self.pin {
+            return Some(p.clone());
+        }
+        (!self.specs.is_empty()).then(|| self.specs.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(","))
+    }
+
+    /// `Python >=3.14,<4.0 (requires-python of backend)`, for errors
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = self.specs.iter().map(|(s, d)| format!("{s} (requires-python of {d})")).collect();
+        if let Some((p, file)) = &self.pin {
+            parts.push(format!("{p} ({file})"));
+        }
+        format!("Python {}", parts.join(" and "))
+    }
+}
+
+/// Whether `version` (`3.13.7`) satisfies a PEP 440 specifier set (`>=3.10,<4`, `~=3.11`, `==3.12.*`, `!=3.13.*`)
+pub fn version_satisfies(spec: &str, version: &str) -> bool {
+    let parse = |x: &str| -> Vec<u64> { x.trim().split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect() };
+    let cmp = |a: &[u64], b: &[u64]| -> std::cmp::Ordering {
+        let n = a.len().max(b.len());
+        let (mut a, mut b) = (a.to_vec(), b.to_vec());
+        a.resize(n, 0);
+        b.resize(n, 0);
+        a.cmp(&b)
+    };
+    // `version` in `prefix.*`
+    let in_series = |v: &[u64], prefix: &[u64]| -> bool {
+        let mut head: Vec<u64> = v.iter().take(prefix.len()).copied().collect();
+        head.resize(prefix.len(), 0);
+        head == prefix
+    };
+    let v = parse(version);
+    spec.split(',').map(str::trim).filter(|c| !c.is_empty()).all(|clause| {
+        const OPS: [&str; 8] = ["===", "~=", "==", "!=", "<=", ">=", "<", ">"];
+        let (op, rhs) = match OPS.iter().find(|o| clause.starts_with(**o)) {
+            Some(o) => (*o, clause[o.len()..].trim()),
+            None => ("==", clause),
+        };
+        use std::cmp::Ordering::*;
+        if let Some(prefix) = rhs.strip_suffix(".*") {
+            let p = parse(prefix);
+            return match op {
+                "==" => in_series(&v, &p),
+                "!=" => !in_series(&v, &p),
+                _ => false,
+            };
+        }
+        let r = parse(rhs);
+        match op {
+            "===" => version.trim() == rhs,
+            "==" => cmp(&v, &r) == Equal,
+            "!=" => cmp(&v, &r) != Equal,
+            "<=" => cmp(&v, &r) != Greater,
+            ">=" => cmp(&v, &r) != Less,
+            "<" => cmp(&v, &r) == Less,
+            ">" => cmp(&v, &r) == Greater,
+            // (`~=3.11`: `>=3.11, ==3.*`)
+            "~=" => r.len() >= 2 && cmp(&v, &r) != Less && in_series(&v, &r[..r.len() - 1]),
+            _ => false,
+        }
+    })
+}
+
+/// An interpreter's version (`3.13.7`)
+fn interpreter_version(python: &Path) -> Option<String> {
+    let out = Command::new(python).arg("--version").stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let v = text.split_whitespace().nth(1)?.to_string();
+    v.starts_with(|c: char| c.is_ascii_digit()).then_some(v)
+}
+
+/// The machine's interpreters on PATH (`python3.14`, `python3`, `python`), each once, newest first
+fn interpreters() -> Vec<(PathBuf, String)> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.sort();
+        for name in names {
+            let stem = if cfg!(windows) { name.strip_suffix(".exe").unwrap_or("") } else { name.as_str() };
+            let versioned = stem.strip_prefix("python3.").is_some_and(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()));
+            if !(versioned || stem == "python3" || stem == "python") {
+                continue;
+            }
+            let path = dir.join(&name);
+            let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !path.is_file() || seen.contains(&real) {
+                continue;
+            }
+            seen.push(real);
+            if let Some(v) = interpreter_version(&path) {
+                found.push((path, v));
+            }
+        }
+    }
+    let parse = |x: &str| -> Vec<u64> { x.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect() };
+    found.sort_by(|a, b| parse(&b.1).cmp(&parse(&a.1)));
+    found
+}
+
+/// The interpreter a venv for `request` is made with: the machine's Python when it serves the projects, else the
+/// newest on PATH that does; none: an error naming what the projects require.
+fn venv_creator(request: &PythonRequest) -> Result<PathBuf> {
+    let default = system_python()?;
+    if request.is_empty() || interpreter_version(&default).is_some_and(|v| request.holds(&v)) {
+        return Ok(default);
+    }
+    let all = interpreters();
+    if let Some((p, _)) = all.iter().find(|(_, v)| request.holds(v)) {
+        return Ok(p.clone());
+    }
+    let mut versions: Vec<&str> = all.iter().map(|(_, v)| v.as_str()).collect();
+    versions.dedup();
+    anyhow::bail!(
+        "these projects require {}, and no Python on PATH has it (found {}): install one, or install uv to fetch it",
+        request.describe(),
+        if versions.is_empty() { "none".to_string() } else { versions.join(", ") }
+    )
+}
+
+/// Whether the workspace venv's interpreter serves `request` (`pyvenv.cfg`'s version; unknown: it does)
+fn venv_holds(root: &Path, request: &PythonRequest) -> bool {
+    let Ok(cfg) = std::fs::read_to_string(root.join(VENV).join("pyvenv.cfg")) else { return true };
+    let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string());
+    version.is_none_or(|v| request.holds(&v))
+}
+
+/// Create the workspace venv with an interpreter serving `request`: uv's `--python` (it finds, or fetches, one), else
+/// `venv_creator`'s `python -m venv`. `Ok(false)`: the command failed (its output above).
+fn create_venv(root: &Path, request: &PythonRequest, uv: Option<&Path>) -> Result<bool> {
+    match uv {
+        Some(uv) => {
+            let mut cmd = Command::new(uv);
+            cmd.args(["venv", "--quiet"]);
+            if let Some(r) = request.uv_request() {
+                cmd.arg("--python").arg(r);
+            }
+            cmd.arg(VENV);
+            run(&mut cmd, root, "uv venv")
+        }
+        None => run(Command::new(venv_creator(request)?).args(["-m", "venv", VENV]), root, "python -m venv"),
+    }
+}
+
 /// The interpreter a project's commands run with: the workspace venv's, else the machine's.
 pub fn python(root: &Path) -> Result<PathBuf> {
     venv_python(root).map(Ok).unwrap_or_else(system_python)
@@ -631,7 +825,7 @@ fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
     let mut dirs = dirs.to_vec();
     dirs.sort();
     let mut buf = format!("v2 uv={with_uv}\n");
-    for f in [PYPROJECT, "uv.lock"].iter().map(|f| root.join(f)).chain(dirs.iter().map(|d| root.join(d).join(PYPROJECT))) {
+    for f in [PYPROJECT, "uv.lock", ".python-version"].iter().map(|f| root.join(f)).chain(dirs.iter().flat_map(|d| [root.join(d).join(PYPROJECT), root.join(d).join(".python-version")])) {
         buf.push_str(&f.to_string_lossy());
         buf.push('\n');
         buf.push_str(&std::fs::read_to_string(&f).unwrap_or_default());
@@ -691,6 +885,11 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
     let uv = uv();
     let stamp = root.join(VENV).join(INSTALL_STAMP);
     let fingerprint = install_fingerprint(root, dirs, uv.is_some());
+    let request = PythonRequest::of(root, dirs);
+    // (a venv on an interpreter the projects don't take - made before they asked for another: made again)
+    if venv_python(root).is_some() && !venv_holds(root, &request) {
+        let _ = std::fs::remove_dir_all(root.join(VENV));
+    }
     if !force && venv_python(root).is_some() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == fingerprint) {
         return Ok(Installed::UpToDate);
     }
@@ -707,7 +906,7 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
     let ok = match &uv {
         Some(uv) if uv_workspace(root).is_some() => run(Command::new(uv).args(uv_sync_args(root, dirs)), root, "uv sync")?,
         Some(uv) => {
-            let created = venv_python(root).is_some() || run(Command::new(uv).args(["venv", "--quiet", VENV]), root, "uv venv")?;
+            let created = venv_python(root).is_some() || create_venv(root, &request, Some(uv))?;
             let mut cmd = Command::new(uv);
             cmd.args(["pip", "install", "--quiet", "--python"]).arg(python(root)?);
             editables(&mut cmd, true);
@@ -716,7 +915,7 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
         // (a uv workspace's members resolve each other through `[tool.uv.sources]`, which pip can't read)
         None if uv_workspace(root).is_some() => anyhow::bail!(crate::tools::missing(crate::tools::Tool::Uv, "installing this uv workspace's projects")),
         None => {
-            let created = venv_python(root).is_some() || run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?;
+            let created = venv_python(root).is_some() || create_venv(root, &request, None)?;
             if !created {
                 false
             } else {
@@ -1068,10 +1267,7 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
         let _ = std::fs::remove_dir_all(&venv);
     }
     let uv = uv();
-    let created = match &uv {
-        Some(uv) => run(Command::new(uv).args(["venv", "--quiet", VENV]), root, "uv venv")?,
-        None => run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?,
-    };
+    let created = create_venv(root, &PythonRequest::of(root, local), uv.as_deref())?;
     if !created {
         return Ok(Installed::Failed);
     }
@@ -1293,6 +1489,52 @@ pub fn wheel(root: &Path, dir: &str, out: &Path, version: Option<&str>, pins: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// requires-python's specifiers, as pip and uv match an interpreter against them
+    #[test]
+    fn requires_python_is_matched_like_pip() {
+        let holds = |spec: &str, v: &str| version_satisfies(spec, v);
+        assert!(holds(">=3.14,<4.0", "3.14.0") && holds(">=3.14,<4.0", "3.14.2"));
+        assert!(!holds(">=3.14,<4.0", "3.13.7") && !holds(">=3.14,<4.0", "4.0.0"));
+        assert!(holds(">=3.10", "3.13.7") && holds(">= 3.10 , < 3.14", "3.13.7") && !holds(">=3.10,<3.13", "3.13.0"));
+        assert!(holds("<=3.13", "3.13.0") && !holds("<=3.13", "3.13.1") && holds(">3.12", "3.12.1") && !holds(">3.12", "3.12"));
+        assert!(holds("==3.13.*", "3.13.7") && !holds("==3.13.*", "3.14.0") && holds("!=3.13.*", "3.14.0") && !holds("!=3.13.*", "3.13.1"));
+        assert!(holds("==3.13", "3.13.0") && !holds("==3.13", "3.13.7") && holds("!=3.12.0", "3.12.1"));
+        assert!(holds("~=3.11", "3.13.7") && !holds("~=3.11", "4.0") && !holds("~=3.11", "3.10.9"));
+        assert!(holds("~=3.11.2", "3.11.9") && !holds("~=3.11.2", "3.12.0") && !holds("~=3.11.2", "3.11.1"));
+        assert!(holds("3.13.7", "3.13.7") && holds("", "3.9.0") && holds(">=3.14", "3.14.0rc1"));
+    }
+
+    /// A venv's interpreter: every project's requires-python, and `.python-version` - a project's folder first, then
+    /// the workspace root's
+    #[test]
+    fn the_venv_request_is_the_projects_requirements_and_the_pin() {
+        let d = tmp();
+        let root = d.as_path();
+        let project = |dir: &str, req: &str| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(PYPROJECT), format!("[project]\nname = \"{dir}\"\nversion = \"1.0.0\"\nrequires-python = \"{req}\"\n")).unwrap();
+        };
+        project("backend", ">=3.14,<4.0");
+        project("lib", ">=3.10");
+        let dirs = vec!["backend".to_string(), "lib".to_string()];
+        let r = PythonRequest::of(root, &dirs);
+        assert!(r.holds("3.14.2") && !r.holds("3.13.7"));
+        assert_eq!(r.uv_request().as_deref(), Some(">=3.14,<4.0,>=3.10"));
+        assert!(r.describe().contains(">=3.14,<4.0 (requires-python of backend)"), "{}", r.describe());
+        // the workspace root's pin, then a project's own over it
+        std::fs::write(root.join(".python-version"), "3.15\n").unwrap();
+        let r = PythonRequest::of(root, &dirs);
+        assert!(!r.holds("3.14.2") && r.holds("3.15.0") && r.uv_request().as_deref() == Some("3.15"));
+        std::fs::write(root.join("backend").join(".python-version"), "# pinned\ncpython@3.14\n").unwrap();
+        let r = PythonRequest::of(root, &dirs);
+        assert!(r.holds("3.14.2") && !r.holds("3.15.0") && !r.holds("3.140.0"));
+        assert_eq!(r.uv_request().as_deref(), Some("cpython@3.14"));
+        // nothing asked: any interpreter
+        let none = PythonRequest::of(&root.join("lib"), &[]);
+        assert!(none.is_empty() && none.holds("3.9.1") && none.uv_request().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("bitx-python-{}", uuid::Uuid::new_v4().simple()));

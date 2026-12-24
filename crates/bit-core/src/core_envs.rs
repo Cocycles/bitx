@@ -171,12 +171,13 @@ pub trait CoreEnv: Sync {
 
     /// Its test files (globs relative to a component), None when bitx doesn't run its tests.
     fn test_patterns(&self) -> Option<&'static [&'static str]>;
-    /// A test file its patterns don't name, by its content (`abs`: the file): a Rust source with `#[test]`s.
     /// Of a component's test files (relative to its folder `dir`), the ones its own test runner runs (Python: none in
-    /// a nested project's folder, only those under its configured `testpaths`).
-    fn select_tests(&self, _dir: &Path, files: Vec<String>) -> Vec<String> {
-        files
+    /// a nested project's folder, only those under its configured `testpaths`), and the note on those it doesn't
+    /// run that a developer would expect to (`component`: its name in it).
+    fn select_tests(&self, _dir: &Path, files: Vec<String>, _component: &str) -> (Vec<String>, Option<String>) {
+        (files, None)
     }
+    /// A test file its patterns don't name, by its content (`abs`: the file): a Rust source with `#[test]`s.
     fn is_test_file(&self, _rel: &str, _abs: &Path) -> bool {
         false
     }
@@ -463,8 +464,9 @@ impl CoreEnv for Python {
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::python::TEST_PATTERNS)
     }
-    fn select_tests(&self, dir: &Path, files: Vec<String>) -> Vec<String> {
-        crate::tests_result::pytest_collects(dir, files)
+    fn select_tests(&self, dir: &Path, files: Vec<String>, component: &str) -> (Vec<String>, Option<String>) {
+        let (files, skipped) = crate::tests_result::pytest_collects(dir, files);
+        (files, crate::tests_result::nested_tests_note(component, &skipped))
     }
     fn tests_off(&self, dir: &Path) -> bool {
         crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)

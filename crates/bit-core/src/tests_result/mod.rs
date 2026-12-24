@@ -563,43 +563,85 @@ pub fn pytest_report(config: &PytestConfig, root: &Path, ours: std::path::PathBu
     }
 }
 
+/// A folder holds a Python project of its own: a pyproject.toml declaring one (`[project]`, `[tool.poetry]` or a
+/// `[build-system]` - one of tool settings only, as a docs folder's, isn't), a setup.py, or a setup.cfg with
+/// `[metadata]` or `[options]`.
+fn own_python_project(d: &Path) -> bool {
+    if d.join("setup.py").is_file() {
+        return true;
+    }
+    if let Some(v) = std::fs::read_to_string(d.join("pyproject.toml")).ok().and_then(|t| t.parse::<toml::Table>().ok()) {
+        if v.contains_key("project") || v.contains_key("build-system") || v.get("tool").and_then(|t| t.get("poetry")).is_some() {
+            return true;
+        }
+    }
+    std::fs::read_to_string(d.join("setup.cfg")).is_ok_and(|t| t.lines().any(|l| matches!(l.trim(), "[metadata]" | "[options]")))
+}
+
 /// The test files of a Python project in `dir` (relative to it) its own pytest runs: none in a folder of another project
-/// under it (its own pyproject.toml, setup.py or setup.cfg - an example app, a component or not: its tests need its
-/// own install, its conftest imports its own package), and only those under its configuration's `testpaths` when
-/// that configuration is the project's own (its rootdir the project's folder, where pytest applies testpaths).
-pub fn pytest_collects(dir: &Path, files: Vec<String>) -> Vec<String> {
-    let nested_project = |f: &str| {
+/// under it (`own_python_project` - an example app, a component or not: its tests need its own install, its conftest
+/// imports its own package), and only those under its configuration's `testpaths` when that configuration is the
+/// project's own (its rootdir the project's folder, where pytest applies testpaths; globs as Python's `glob`, a `*`
+/// not crossing a `/`; none matching anything: pytest runs them all). Also: the nested projects' folders whose test
+/// files were left out.
+pub fn pytest_collects(dir: &Path, files: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let nested_project = |f: &str| -> Option<String> {
         let mut p = Path::new(f).parent();
+        let mut found = None;
         while let Some(d) = p.filter(|d| !d.as_os_str().is_empty()) {
-            if ["pyproject.toml", "setup.py", "setup.cfg"].iter().any(|m| dir.join(d).join(m).is_file()) {
-                return true;
+            if own_python_project(&dir.join(d)) {
+                found = Some(d.to_string_lossy().replace('\\', "/"));
             }
             p = d.parent();
         }
-        false
+        found
     };
-    let files: Vec<String> = files.into_iter().filter(|f| !nested_project(f)).collect();
+    let mut skipped: Vec<String> = Vec::new();
+    let files: Vec<String> = files
+        .into_iter()
+        .filter(|f| match nested_project(f) {
+            Some(d) => {
+                if !skipped.contains(&d) {
+                    skipped.push(d);
+                }
+                false
+            }
+            None => true,
+        })
+        .collect();
+    skipped.sort();
     if files.is_empty() {
-        return files;
+        return (files, skipped);
     }
     let config = pytest_config(dir, &files);
     if config.testpaths.is_empty() || config.rootdir != dir {
-        return files;
+        return (files, skipped);
     }
-    let under: Vec<globset::GlobMatcher> = config.testpaths.iter().filter_map(|t| globset::Glob::new(t.trim_start_matches("./").trim_end_matches('/')).ok().map(|g| g.compile_matcher())).collect();
-    files
-        .into_iter()
-        .filter(|f| {
-            let mut p = Some(Path::new(f.as_str()));
-            while let Some(x) = p.filter(|x| !x.as_os_str().is_empty()) {
-                if under.iter().any(|g| g.is_match(x)) {
-                    return true;
-                }
-                p = x.parent();
+    let paths: Vec<&str> = config.testpaths.iter().map(|t| t.trim_start_matches("./").trim_end_matches('/')).collect();
+    let under: Vec<globset::GlobMatcher> = paths.iter().filter_map(|t| globset::GlobBuilder::new(t).literal_separator(true).build().ok().map(|g| g.compile_matcher())).collect();
+    let in_testpaths = |f: &String| {
+        let mut p = Some(Path::new(f.as_str()));
+        while let Some(x) = p.filter(|x| !x.as_os_str().is_empty()) {
+            if under.iter().any(|g| g.is_match(x)) {
+                return true;
             }
-            false
-        })
-        .collect()
+            p = x.parent();
+        }
+        false
+    };
+    let selected: Vec<String> = files.iter().filter(|f| in_testpaths(f)).cloned().collect();
+    // (pytest: testpaths matching no path - none there - and it collects from its rootdir)
+    let any_exists = paths.iter().any(|t| if t.contains(['*', '?', '[']) { false } else { dir.join(t).exists() });
+    if selected.is_empty() && !any_exists {
+        return (files, skipped);
+    }
+    (selected, skipped)
+}
+
+/// The note on test files left out because they're another project's: `money: the tests in examples/js aren't run
+/// here: each is a Python project of its own`
+pub fn nested_tests_note(component: &str, skipped: &[String]) -> Option<String> {
+    (!skipped.is_empty()).then(|| format!("{component}: the tests in {} aren't run with it: {} a Python project of its own (run them there)", skipped.join(", "), if skipped.len() == 1 { "it's" } else { "each is" }))
 }
 
 /// `to` relative to the directory `from`, `..` where it's outside (both absolute, compared as written).
@@ -1197,24 +1239,39 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         // (a web framework's layout: the root project's tests under its testpaths; example apps, each its own project
         // with a conftest importing its own package, under it; a docs folder with a test-named file)
         let dir = std::env::temp_dir().join(format!("bitx-pytest-collects-{}", uuid::Uuid::new_v4().simple()));
-        for f in ["tests/test_app.py", "tests/conftest.py", "examples/js/tests/test_js.py", "examples/js/tests/conftest.py", "examples/tutorial/tests/test_t.py", "docs/test_doc.py"] {
+        for f in ["tests/test_app.py", "tests/conftest.py", "examples/js/tests/test_js.py", "examples/js/tests/conftest.py", "examples/tutorial/tests/test_t.py", "docs/test_doc.py", "tests/sub/test_deep.py"] {
             std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
             std::fs::write(dir.join(f), "").unwrap();
         }
         std::fs::write(dir.join("examples/js/pyproject.toml"), "[project]\nname = \"js\"\n").unwrap();
         std::fs::write(dir.join("examples/tutorial/setup.py"), "").unwrap();
-        let files = || ["docs/test_doc.py", "examples/js/tests/test_js.py", "examples/tutorial/tests/test_t.py", "tests/test_app.py"].map(String::from).to_vec();
-        // no testpaths: all but the nested projects'
+        // (a docs folder with a pyproject.toml of tool settings only, and a setup.cfg of tool settings: not projects)
+        std::fs::write(dir.join("docs/pyproject.toml"), "[tool.ruff]\nline-length = 100\n").unwrap();
+        std::fs::write(dir.join("docs/setup.cfg"), "[flake8]\nmax-line-length = 100\n").unwrap();
+        let files = || ["docs/test_doc.py", "examples/js/tests/test_js.py", "examples/tutorial/tests/test_t.py", "tests/sub/test_deep.py", "tests/test_app.py"].map(String::from).to_vec();
+        let collects = |d: &Path| pytest_collects(d, files()).0;
+        // no testpaths: all but the nested projects' (named, for a note)
         std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"web\"\n").unwrap();
-        assert_eq!(pytest_collects(&dir, files()), vec!["docs/test_doc.py", "tests/test_app.py"]);
+        assert_eq!(pytest_collects(&dir, files()), (vec!["docs/test_doc.py".to_string(), "tests/sub/test_deep.py".into(), "tests/test_app.py".into()], vec!["examples/js".to_string(), "examples/tutorial".into()]));
         // its testpaths
         std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"web\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n").unwrap();
-        assert_eq!(pytest_collects(&dir, files()), vec!["tests/test_app.py"]);
-        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = te*\n    docs\n").unwrap();
-        assert_eq!(pytest_collects(&dir, files()), vec!["docs/test_doc.py", "tests/test_app.py"]);
+        assert_eq!(collects(&dir), vec!["tests/sub/test_deep.py", "tests/test_app.py"]);
+        // pytest.ini's over pyproject.toml's: a glob, docs left out
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"web\"\n").unwrap();
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = te*\n").unwrap();
+        assert_eq!(collects(&dir), vec!["tests/sub/test_deep.py", "tests/test_app.py"]);
+        // a `*` doesn't cross a `/` (Python's glob)
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = tests/*.py\n").unwrap();
+        assert_eq!(collects(&dir), vec!["tests/test_app.py"]);
+        // testpaths naming nothing there: pytest collects from the rootdir
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = nope\n").unwrap();
+        assert_eq!(collects(&dir), vec!["docs/test_doc.py", "tests/sub/test_deep.py", "tests/test_app.py"]);
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
         // a configuration above the project (its rootdir not the project's folder): its testpaths don't apply here
         let sub = dir.join("docs");
-        assert_eq!(pytest_collects(&sub, vec!["test_doc.py".to_string()]), vec!["test_doc.py"]);
+        assert_eq!(pytest_collects(&sub, vec!["test_doc.py".to_string()]).0, vec!["test_doc.py"]);
+        assert_eq!(nested_tests_note("web", &["examples/js".to_string()]).unwrap(), "web: the tests in examples/js aren't run with it: it's a Python project of its own (run them there)");
+        assert!(nested_tests_note("web", &[]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
