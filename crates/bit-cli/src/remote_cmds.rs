@@ -1403,7 +1403,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.prune_deferred > 0 {
         cleanup.push(format!("{} no longer needed, kept while an app runs ({BIT} run): restart it to use the new versions", thousands(r.prune_deferred)));
     }
-    if r.skipped_other_platforms > 0 {
+    // (packages built for other operating systems or CPUs: skipped as pnpm skips them, nothing to act on: --verbose)
+    if verbose && r.skipped_other_platforms > 0 {
         cleanup.push(format!("{} skipped (native builds for other platforms)", thousands(r.skipped_other_platforms)));
     }
     let label = |l: &str| st.dim(&format!("{l:<10}"));
@@ -2754,6 +2755,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
         tasks: Vec::new(),
         loose: opts.loose,
         script_tested: Vec::new(),
+        load_component_aspects: false,
     });
     let r = run_local_build(ws, st, &versions, &bit_core::local_build::BuildOptions { pipeline, env_compiler: false, env_tasks: Default::default() }, explicit)?;
     if explicit && !r.failed.is_empty() {
@@ -3111,7 +3113,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // components whose API was read only in part
     for (id, why) in types.iter().chain(dependents_pass.iter()).flat_map(|t| t.partial.iter()) {
         if r.snapped.iter().any(|s| s.id.to_string() == *id) {
-            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::NOT_FULLY_ANALYSED);
+            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::partial_label(why));
         }
     }
     // the dependents whose API changed through their dependencies, and why: said once, with what it did to them
@@ -3540,13 +3542,22 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     };
     // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
     // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
+    // (and a Java build's workspace-root component - the root pom or Gradle settings, the build logic its modules
+    // share - has nothing of its own to build: its modules' builds build with it, and no env pipeline (Bit's
+    // runtime) loads for it)
+    let java_root = |e: &bit_core::workspace::BitMapEntry| bit_core::workspace::manifest::is_java_root(&ws.root, e.root_dir());
     let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
         js.into_iter().partition(|e| {
-            std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
+            !java_root(e)
+                && std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
         })
     } else {
         (js, Vec::new())
     };
+    let (roots, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = unbuilt.into_iter().partition(|e| java_root(e));
+    for e in roots {
+        println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to build in {}: the Java build's root, built with its modules", e.name())));
+    }
     if !unbuilt.is_empty() {
         let names: Vec<&str> = unbuilt.iter().map(|e| e.root_dir()).collect();
         let shown = if names.len() > 4 { format!("{} and {} more", names[..4].join(", "), names.len() - 4) } else { names.join(", ") };
@@ -3620,7 +3631,7 @@ pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks:
     if !js.is_empty() {
         header();
         let ids: Vec<bit_core::models::ComponentId> = js.iter().map(|e| e.id()).collect();
-        let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose, script_tested: script_tested.to_vec() };
+        let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose, script_tested: script_tested.to_vec(), load_component_aspects: false };
         // the live line (Bit's progress: loading the envs, building, testing …) until the tasks' results
         let prog = crate::progress_view::Progress::start("build");
         let report = build_pipeline_in(&ws, &out, &ids, &opts);

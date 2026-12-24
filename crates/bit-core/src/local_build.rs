@@ -271,7 +271,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         return Ok(rest);
     }
     if let Some(p) = &opts.pipeline {
-        let mut report = full_pipeline(ws, &repo, &versions, p)?;
+        let mut report = full_pipeline(ws, &repo, &versions, p, false)?;
         report.ms = t0.elapsed().as_millis();
         return Ok(report);
     }
@@ -540,10 +540,23 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     Ok(report)
 }
 
+/// Legacy's whole pipeline on the versions a sign builds through Bit's runtime (their pipelines have tasks bitx doesn't
+/// run natively): the build `tag --build` / `ci merge --build` run, and a failed version's build recorded too, as
+/// legacy's sign records it (`throwOnError: false`: the pipeline report with its errors, the artifacts of the tasks
+/// that ran). The sign decides the versions' `buildStatus` for the whole run.
+pub fn sign_pipeline(ws: &Workspace, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions) -> Result<BuildReport> {
+    let t0 = Instant::now();
+    let repo = Repository::open(&ws.scope_path)?;
+    let mut report = full_pipeline(ws, &repo, versions, opts, true)?;
+    report.ms = t0.elapsed().as_millis();
+    Ok(report)
+}
+
 /// Legacy's whole pipeline on the new versions (`build_pipeline`): their capsules from the versions' own files, the
 /// pipelines run, then each version that built gets its builder data. A failed task fails its components (`--loose`
 /// leaves the tester's and linter's out); a build pipeline that failed stops the snap/tag pipeline, so nothing built.
-fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions) -> Result<BuildReport> {
+/// `record_failed` (a sign's): a failed version's build is stored as well, its `buildStatus` failed.
+fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], opts: &crate::build_pipeline::PipelineOptions, record_failed: bool) -> Result<BuildReport> {
     let mut report = BuildReport::default();
     // (`--reuse-capsules`: the capsules root as the last build left it, its files as they are now)
     let (build_root, capsules, compile_only) = if crate::build_pipeline::reusing() {
@@ -596,13 +609,18 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     }
     for (id, hash) in versions {
         if report.failed.iter().any(|(f, _)| f == id) {
+            if let Some(b) = run.components.get(id).filter(|_| record_failed) {
+                if let Err(e) = store_pipeline_build(repo, id, hash, b, false) {
+                    crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
+                }
+            }
             continue;
         }
         let Some(b) = run.components.get(id) else {
             report.failed.push((id.clone(), "the build pipeline reported nothing for it".into()));
             continue;
         };
-        match store_pipeline_build(repo, id, hash, b) {
+        match store_pipeline_build(repo, id, hash, b, true) {
             Ok(pkg) => report.built.push((id.clone(), pkg)),
             Err(e) => report.failed.push((id.clone(), format!("storing its build: {e:#}"))),
         }
@@ -641,8 +659,9 @@ fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId,
 
 /// Stores what the pipeline recorded for a version as legacy's tag does: the artifacts' files as objects, and the
 /// builder data replaced by the build's (pipeline report, artifacts, aspectsData - the pkg task's `pkgJson` among
-/// them - Bit's version); built. Returns the package's `name@version`.
-fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &crate::build_pipeline::ComponentBuild) -> Result<String> {
+/// them - Bit's version); built (`built`, else failed: the failed build a sign records). Returns the package's
+/// `name@version`.
+fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &crate::build_pipeline::ComponentBuild, built: bool) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let mut artifacts = Vec::new();
     for a in &b.artifacts {
@@ -674,7 +693,7 @@ fn store_pipeline_build(repo: &Repository, id: &ComponentId, hash: &str, b: &cra
     for e in exts.iter_mut().filter(|e| ext_id(e).as_deref() == Some(BUILDER)) {
         e["data"] = data.clone();
     }
-    v.value["buildStatus"] = json!("succeed");
+    v.value["buildStatus"] = json!(if built { "succeed" } else { "failed" });
     repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
     let name = pkg_json.as_ref().and_then(|p| p["name"].as_str().map(String::from)).or_else(|| crate::install::recorded_package_name(&v)).unwrap_or_else(|| crate::deps::detect::component_package_name(id));
     let version = pkg_json.as_ref().and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_else(|| format!("0.0.0-{hash}"));
@@ -1818,7 +1837,7 @@ fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
     if env.tests_off(dir) {
         return Vec::new();
     }
-    let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+    let set = crate::fs_version::strict_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .build()
         .flatten()
