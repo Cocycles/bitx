@@ -259,3 +259,334 @@ fn a_const_key_the_interface_also_has_beside_a_type_broken_through_the_interface
     };
     assert_eq!(v, "3.0.0", "{out}");
 }
+
+// A class with private members deep inside a type (compared by identity across the two versions, even unchanged):
+// whatever really changed beside it, or inside the type around it, still makes a major - and a type that reads the
+// same is never "the same type" for naming such a class.
+
+/// `L1 → L2 → … → Ln → Err` (a class with a private field): `Err` is n + 1 levels below a type with `l1: L1`
+fn chain(n: usize) -> String {
+    let mut s = String::from("export class Err { private x = 1; }\n");
+    for i in 1..=n {
+        if i == n {
+            s.push_str(&format!("export interface L{i} {{ e: Err }}\n"));
+        } else {
+            s.push_str(&format!("export interface L{i} {{ next: L{} }}\n", i + 1));
+        }
+    }
+    s
+}
+
+/// A parameter narrowed beside one naming the class deep inside: the narrowed one is still compared
+#[test]
+fn a_parameter_narrowed_beside_one_naming_a_deep_class_is_a_major() {
+    for n in [6, 14] {
+        let before = format!("{}export interface Options {{ l1: L1 }}\nexport function f(o: Options, n: number | string): void {{}}\n", chain(n));
+        let after = format!("{}export interface Options {{ l1: L1 }}\nexport function f(o: Options, n: number): void {{}}\n", chain(n));
+        let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "n={n}: {out}");
+    }
+}
+
+/// A member gone from the return type beside a parameter naming the class deep inside
+#[test]
+fn a_return_type_narrowed_beside_a_parameter_naming_a_deep_class_is_a_major() {
+    for n in [6, 14] {
+        let before = format!("{}export interface Options {{ l1: L1 }}\nexport function f(o: Options): {{ a: string; b: number }} {{ return null as any; }}\n", chain(n));
+        let after = format!("{}export interface Options {{ l1: L1 }}\nexport function f(o: Options): {{ a: string }} {{ return null as any; }}\n", chain(n));
+        let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "n={n}: {out}");
+    }
+}
+
+/// An options type narrowed (`a: string | number` → `a: string`) that also holds the class deep inside, taken by an
+/// export whose text is unchanged: internal (its own change only reviewed), not exported, or a member's parameter
+#[test]
+fn an_options_type_narrowed_beside_a_deep_class_is_a_major() {
+    for n in [0, 3, 6, 14] {
+        let (c, field) = if n == 0 { (String::new(), "") } else { (chain(n), " l1: L1;") };
+        let before = format!("{c}interface Options {{ a: string | number;{field} }}\nexport function f(o: Options): void {{}}\n");
+        let after = format!("{c}interface Options {{ a: string;{field} }}\nexport function f(o: Options): void {{}}\n");
+        let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "unexported, n={n}: {out}");
+    }
+    for n in [3, 6, 14] {
+        let before = format!("{}export interface _Config {{ a: string | number; l1: L1 }}\nexport const version: string = '1';\nexport class Client {{\n  _make = (c: _Config): _Config => c;\n  setConfig = (c: _Config): void => {{}};\n}}\n", chain(n));
+        let after = format!("{}export interface _Config {{ a: string; l1: L1 }}\nexport const version: string | number = '1';\nexport class Client {{\n  _make = (c: _Config, n?: number): _Config => c;\n  setConfig = (c: _Config): void => {{}};\n}}\n", chain(n));
+        let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "internal, n={n}: {out}");
+    }
+}
+
+/// An internal alias inside the options narrowed (`'a' | 'b'` → `'a'`), the class deep inside beside it
+#[test]
+fn an_internal_alias_narrowed_inside_options_beside_a_deep_class_is_a_major() {
+    for n in [6, 14] {
+        let before = format!("{}type _Mode = 'a' | 'b';\nexport interface Options {{ inner: {{ mode: _Mode }}; l1: L1 }}\nexport function f(o: Options): void {{}}\n", chain(n));
+        let after = format!("{}type _Mode = 'a';\nexport interface Options {{ inner: {{ mode: _Mode }}; l1: L1 }}\nexport function f(o: Options): void {{}}\n", chain(n));
+        let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "n={n}: {out}");
+    }
+}
+
+/// A class with a private member whose public method's parameter narrowed, taken by a function
+#[test]
+fn a_private_member_class_whose_method_narrowed_is_a_major() {
+    let Some((v, out)) = bump_with_typescript(
+        "export class Client { private k = 1; send(a: string | number): void {} }\nexport function use(c: Client): void {}\n",
+        "export class Client { private k = 1; send(a: string): void {} }\nexport function use(c: Client): void {}\n",
+    ) else {
+        return;
+    };
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// An overload removed whose parameter names the class deep inside
+#[test]
+fn an_overload_removed_naming_a_deep_class_is_a_major() {
+    let before = format!("{}export interface Options {{ l1: L1 }}\nexport declare function f(o: Options): void;\nexport declare function f(o: Options, n: number): void;\n", chain(14));
+    let after = format!("{}export interface Options {{ l1: L1 }}\nexport declare function f(o: Options): void;\n", chain(14));
+    let Some((v, out)) = bump_with_typescript(&before, &after) else { return };
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// A dependency's type narrowed, holding the class deep inside: the dependent taking it, its text unchanged, is a
+/// major too
+#[test]
+fn a_dependency_type_narrowed_beside_a_deep_class_makes_its_dependent_a_major() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    for n in [3, 6, 14] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/dep/index.ts", &format!("{}export interface Config {{ a: string | number; l1: L1 }}\n", chain(n)));
+        h.write("ui/schema/index.ts", "import type { Config } from '@my-scope/dep';\nexport function make(c: Config): void {}\n");
+        h.bit("add ui/dep");
+        h.bit("add ui/schema");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/dep/index.ts", &format!("{}export interface Config {{ a: string; l1: L1 }}\n", chain(n)));
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["dep"]["version"], "3.0.0", "n={n}: {out}");
+        assert_eq!(b["schema"]["version"], "3.0.0", "n={n}: {out}");
+    }
+}
+
+/// A generic interface whose members instantiate it with ever longer arguments (`N<[T, 0]>`, `N<[T, 1]>`…): looking
+/// through it for classes stops at its budget - quickly, and TypeScript's verdict on the rest still comes
+#[test]
+fn a_recursive_generic_is_judged_quickly() {
+    for b in [3, 4] {
+        let members: String = (0..b).map(|i| format!("m{i}: N<[T, {i}]>; ")).collect();
+        let decl = format!("export interface N<T> {{ {members}v: T }}\n");
+        let started = std::time::Instant::now();
+        let Some((v, out)) = bump_with_typescript(&format!("{decl}export function f(x: N<string>, y: string): void {{}}\n"), &format!("{decl}export function f(x: N<string>, y: string | number): void {{}}\n")) else {
+            return;
+        };
+        let took = started.elapsed();
+        // (the walk to depth 12 took 16-23 s here, and lost TypeScript's verdicts)
+        assert!(took < std::time::Duration::from_secs(45), "b={b}: {took:?}: {out}");
+        assert!(out.contains("the new type fits everywhere the old one was used (TypeScript)"), "b={b}: TypeScript's verdict: {out}");
+        assert_eq!(v, "2.1.0", "b={b}: a parameter only widened: {out}");
+    }
+}
+
+/// As `bump_with_typescript`, with `ui/schema`'s files: `before` written and tagged 2.0.0, then `after` written over
+/// them and tagged
+fn bump_files_with_typescript(before: &[(&str, &str)], after: &[(&str, &str)]) -> Option<(String, String)> {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return None;
+    };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    for (f, c) in before {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    for (f, c) in after {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    Some((b["schema"]["version"].as_str().unwrap_or_default().to_string(), out))
+}
+
+/// A module augmentation that narrowed (or lost) a member of an interface declared in a file both versions have byte
+/// for byte: that file isn't one declaration for both - each version's augmentation is its own
+#[test]
+fn an_augmentation_narrowed_into_an_unchanged_file_is_a_major() {
+    let opts = "export interface Options { a: string }\n";
+    let index = |y: &str| format!("import './aug';\nimport type {{ Options }} from './opts';\nexport type {{ Options }} from './opts';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let aug = |members: &str| format!("export {{}};\ndeclare module './opts' {{\n  interface Options {{ {members} }}\n}}\n");
+    for (b0, b1) in [("b: string | number", "b: string"), ("b: string", "c: number")] {
+        let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), ("aug.ts", &aug(b0)), ("index.ts", &index("string"))], &[("aug.ts", &aug(b1)), ("index.ts", &index("string | number"))]) else { return };
+        assert_eq!(v, "3.0.0", "{b0} → {b1}: {out}");
+    }
+}
+
+/// A member narrowed far down a large graph of interfaces: the look for classes runs out of its budget, and the
+/// types are compared by assignability (not left to an identity review that's then dropped)
+#[test]
+fn a_member_narrowed_past_the_walk_budget_is_a_major() {
+    let graph = |n: usize, last: &str| {
+        let mut s = String::new();
+        for i in 0..n {
+            let props: String = (1..=8).map(|k| format!("p{k}: T{}; ", (i * 7 + k * 131) % n)).collect();
+            let extra = if i == n - 1 { format!("z: {last}; ") } else { String::new() };
+            s.push_str(&format!("interface T{i} {{ {props}{extra}}}\n"));
+        }
+        s
+    };
+    for n in [300, 1000] {
+        let src = |last: &str| format!("{}export interface _Root {{ r: T0 }}\nexport function f(x: _Root): void {{}}\n", graph(n, last));
+        let Some((v, out)) = bump_with_typescript(&src("string | number"), &src("string")) else { return };
+        assert_eq!(v, "3.0.0", "_Root, n={n}: {out}");
+    }
+    let src = |last: &str| format!("{}export function f(x: T0): void {{}}\n", graph(1500, last));
+    let Some((v, out)) = bump_with_typescript(&src("string | number"), &src("string")) else { return };
+    assert_eq!(v, "3.0.0", "unexported: {out}");
+}
+
+/// A class with a private member that changed: its members are compared one by one - a method's parameter narrowed
+/// through a `_` alias, a property narrowed in a class callers create, a method gone - each a major
+#[test]
+fn a_changed_class_compared_by_identity_is_compared_member_by_member() {
+    let cases = [
+        ("_ alias in a method", "type _Mode = 'a' | 'b';\nexport class Client { private k = 1; set(m: _Mode): void {} }\nexport function use(c: Client): void {}\n", "type _Mode = 'a';\nexport class Client { private k = 1; set(m: _Mode): void {} }\nexport function use(c: Client): void {}\n"),
+        ("_ class", "export class _Config { private k = 1; a: string | number = 1; }\nexport const version: string = '1';\nexport class Client {\n  _make = (c: _Config): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n", "export class _Config { private k = 1; a: string = ''; }\nexport const version: string | number = '1';\nexport class Client {\n  _make = (c: _Config, n?: number): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n"),
+        ("local class", "class Config { private k = 1; a: string | number = 1; }\nexport function f(c: Config): void {}\n", "class Config { private k = 1; a: string = ''; }\nexport function f(c: Config): void {}\n"),
+        ("local class method removed", "class Config { private k = 1; run(): void {} }\nexport function make(): Config { return new Config(); }\n", "class Config { private k = 1; }\nexport function make(): Config { return new Config(); }\n"),
+    ];
+    for (what, before, after) in cases {
+        let Some((v, out)) = bump_with_typescript(before, after) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}
+
+/// A dependency's class narrowed (a field) or with a method gone: the dependent taking or returning it is a major
+#[test]
+fn a_dependency_class_narrowed_makes_its_dependent_a_major() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    for (what, dep_before, dep_after, schema) in [
+        ("param", "export class Config { private k = 1; a: string | number = 1; }\n", "export class Config { private k = 1; a: string = ''; }\n", "import { Config } from '@my-scope/dep';\nexport function make(c: Config): void {}\n"),
+        ("return, method removed", "export class Config { private k = 1; run(): void {} }\n", "export class Config { private k = 1; }\n", "import { Config } from '@my-scope/dep';\nexport function make(): Config { return new Config(); }\n"),
+    ] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/dep/index.ts", dep_before);
+        h.write("ui/schema/index.ts", schema);
+        h.bit("add ui/dep");
+        h.bit("add ui/schema");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/dep/index.ts", dep_after);
+        let out = h.bit("tag -m changed --skip-build");
+        assert_eq!(h.bitmap()["schema"]["version"], "3.0.0", "{what}: {out}");
+    }
+}
+
+/// Module augmentations however they're written - `module './opts'` in a .d.ts (no `declare`), a comment between the
+/// words, `export declare module` - or reached however the augmenting file is (an import type, `import = require`),
+/// or there only in the old version: the augmented file is each version's own, and a member narrowed there is a major
+#[test]
+fn an_augmentation_however_written_or_reached_is_a_major() {
+    let opts = "export interface Options { a: string }\n";
+    let index = |import: &str, y: &str| format!("{import}\nimport type {{ Options }} from './opts';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let aug = |head: &str, b: &str| format!("export {{}};\n{head} './opts' {{\n  interface Options {{ b: {b} }}\n}}\n");
+    let cases: [(&str, &str, &str, &str); 5] = [
+        ("no declare, .d.ts", "aug.d.ts", "module", "import './aug';"),
+        ("a comment between", "aug.ts", "declare /* x */ module", "import './aug';"),
+        ("export declare, beside declare global", "aug.ts", "declare global { interface Window { q?: number } }\nexport declare /**/ module", "import './aug';"),
+        ("an import type", "aug.ts", "declare module", "type _A = typeof import('./aug');"),
+        ("import = require", "aug.ts", "declare module", "import A = require('./aug');"),
+    ];
+    for (what, file, head, import) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), (file, &aug(head, "string | number")), ("index.ts", &index(import, "string"))], &[(file, &aug(head, "string")), ("index.ts", &index(import, "string | number"))]) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+    // the augmenting file gone in the new version
+    let Some(ts) = typescript() else { return };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("ui/schema/opts.ts", opts);
+    h.write("ui/schema/aug.ts", &aug("declare module", "number"));
+    h.write("ui/schema/index.ts", &index("import './aug';", "string"));
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.remove("ui/schema/aug.ts");
+    h.write("ui/schema/index.ts", &index("", "string | number"));
+    let out = h.bit("tag -m changed --skip-build");
+    assert_eq!(h.bitmap()["schema"]["version"], "3.0.0", "old only: {out}");
+}
+
+/// An unchanged class with a private field deep in an export's options, the export's type now written out (a review
+/// for TypeScript): the files the versions share keep it one class - a patch - beside `declare global`, a theme
+/// augmentation of an installed package, or a JSON import. An augmentation of a file of the package stops only that.
+#[test]
+fn sharing_unchanged_files_survives_globals_package_augmentations_and_json() {
+    let errors = "export class HTTPError extends Error { #status = 0; get status(): number { return this.#status; } }\n";
+    let hooks = "import type { HTTPError } from './errors';\nexport type Hooks = { beforeError?: ((e: HTTPError) => HTTPError)[] };\nexport type Options = { retries?: number; hooks?: Hooks };\n";
+    let index = |extra: &str, ret: &str| format!("{extra}import type {{ Options }} from './hooks';\nexport type {{ Options }} from './hooks';\nexport {{ HTTPError }} from './errors';\nexport function f(o?: Options){ret} {{ }}\n");
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": true } }"#;
+    let cases: [(&str, Vec<(&str, &str)>, &str); 4] = [
+        ("nothing else", vec![], ""),
+        ("declare global", vec![("glob.ts", "export {};\ndeclare global { interface Window { myThing?: number } }\n")], "import './glob';\n"),
+        ("an installed package's theme", vec![("theme.ts", "export {};\ndeclare module 'some-lib' { interface Theme { color: string } }\n")], "import './theme';\n"),
+        ("a JSON import", vec![("data.json", "{ \"a\": 1 }\n")], "import data from './data.json';\nexport const size = data.a;\n"),
+    ];
+    for (what, files, extra) in cases {
+        let Some(ts) = typescript() else {
+            common::skipped_without_typescript(module_path!());
+            return;
+        };
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("node_modules/some-lib/package.json", r#"{ "name": "some-lib", "version": "1.0.0", "types": "index.d.ts" }"#);
+        h.write("node_modules/some-lib/index.d.ts", "export interface Theme {}\n");
+        h.write("ui/schema/tsconfig.json", tsconfig);
+        h.write("ui/schema/errors.ts", errors);
+        h.write("ui/schema/hooks.ts", hooks);
+        for (f, c) in &files {
+            h.write(&format!("ui/schema/{f}"), c);
+        }
+        h.write("ui/schema/index.ts", &index(extra, ""));
+        h.bit("add ui/schema");
+        h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+        h.write("ui/schema/index.ts", &index(extra, ": void"));
+        let out = h.bit("tag -m changed --skip-build");
+        assert_eq!(h.bitmap()["schema"]["version"], "2.0.1", "{what}: {out}");
+    }
+}
+
+/// A class's protected and static members and its constructor are compared too: a parameter narrowed through a `_`
+/// alias or an unexported interface, with a private field or without one, is a major
+#[test]
+fn a_class_constructor_protected_or_static_member_narrowed_is_a_major() {
+    let cases = [
+        ("protected method", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; protected set(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; protected set(m: _Mode): void {} }\n"),
+        ("static method", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; static make(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; static make(m: _Mode): void {} }\n"),
+        ("method returning a `_` type that lost a member", "interface _Res { a: string; b: number }\nexport class Base { private k = 1; get(): _Res { return null as any; } }\n", "interface _Res { a: string }\nexport class Base { private k = 1; get(): _Res { return null as any; } }\n"),
+        ("method, no private field", "type _Mode = 'a' | 'b';\nexport class Base { set(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { set(m: _Mode): void {} }\n"),
+        ("constructor, `_` alias", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; constructor(m: _Mode) {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; constructor(m: _Mode) {} }\n"),
+        ("constructor, unexported interface", "interface Opts { a: string | number }\nexport class Client { private k = 1; constructor(o: Opts) {} }\n", "interface Opts { a: string }\nexport class Client { private k = 1; constructor(o: Opts) {} }\n"),
+        ("constructor, no private field", "interface Opts { a: string | number }\nexport class Client { constructor(o: Opts) {} }\n", "interface Opts { a: string }\nexport class Client { constructor(o: Opts) {} }\n"),
+        ("constructor, `_` exported interface", "export interface _Opts { a: string | number }\nexport class Client { private k = 1; constructor(o: _Opts) {} }\n", "export interface _Opts { a: string }\nexport class Client { private k = 1; constructor(o: _Opts) {} }\n"),
+    ];
+    for (what, before, after) in cases {
+        let Some((v, out)) = bump_with_typescript(before, after) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}
