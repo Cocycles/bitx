@@ -276,7 +276,11 @@ pub(crate) fn drop_graph_entries(g: &mut Value, gone: &dyn Fn(&str) -> bool, ref
 /// legacy install of the same lockfile key creates. Peers become `_`-joined (`a@1(b@2(c@3))(d@4)` → `a@1_b@2_c@3__d@4`),
 /// path characters `+`; a longer name, or one with capitals, is cut and suffixed with a hash of the whole.
 pub fn node_dir(id: &str) -> String {
-    let max = if cfg!(windows) { 60 } else { 120 };
+    node_dir_at(id, if cfg!(windows) { 60 } else { 120 })
+}
+
+/// `node_dir` at a limit of `max` characters.
+fn node_dir_at(id: &str, max: usize) -> String {
     let unescaped = match id.strip_prefix("file:") {
         Some(rest) => format!("file+{rest}"),
         None => id.strip_prefix('/').unwrap_or(id).to_string(),
@@ -595,8 +599,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // links, laid out again; fp40: bit.lock entries judged with their packages fetched, so one recorded incomplete on a
         // fresh machine is resolved again; fp41: a component's env peers walked in name order and a variant's peer
         // groups in pnpm's sorted order - an install planned with fp40 may have laid out one package twice, as two
-        // variants naming the same peers in another order, so it's planned again)
-        let mut h = String::from("fp41\n");
+        // variants naming the same peers in another order, so it's planned again; fp42: a variant's peer groups name the
+        // versions it links after optional peers are resolved - an install planned with fp41 may have laid out a slot
+        // named after one version of a peer that links another, so it's planned again)
+        let mut h = String::from("fp42\n");
         // legacy's publicHoistPattern (pnpm's shamefullyHoist, pnpm-workspace.yaml or PNPM_CONFIG_*: every package at the root)
         h.push_str(&format!("public-hoist {}\n", public_patterns.join(" ")));
         // the workspace's policy and overrides
@@ -8752,6 +8758,15 @@ mod tests {
             assert_eq!(node_dir(long), "@testing-library+react@16.2.0_@testing-library+dom@10.4.2_@types+react-dom@19.2.7_@type_0dee83564bb3047a598458ba17ed3064");
             assert_eq!(node_dir("JSONStream@1.3.5"), "JSONStream@1.3.5_fb8f73c374dcf7070ffed90b688edabd");
         }
+        // Windows' 60: cut and hashed, the peer's version gone from the name (as a Windows install lays them out)
+        let windows = [
+            ("@ci/minifier@1.0.0(@ci/css@1.0.0)(@ci/node-types@1.0.0)(@ci/postcss@2.1.0)", "@ci+minifier@1.0.0_@ci+css@_c57abc39921280e42e3ce63821c9e5aa"),
+            ("@ci/minifier@1.0.0(@ci/css@1.1.0)(@ci/node-types@2.0.0)(@ci/postcss@2.1.0)", "@ci+minifier@1.0.0_@ci+css@_6c107095c8ac5e60783ed5dcffae713c"),
+        ];
+        for (id, dir) in windows {
+            assert_eq!(node_dir_at(id, 60), dir);
+        }
+        assert_eq!(node_dir_at("@a/b@1.0.0(react@18.3.1)", 60), "@a+b@1.0.0_react@18.3.1");
         assert_eq!(crate::platform::relative(Path::new("/w/node_modules/.pnpm/x/node_modules"), Path::new("/w/node_modules/.pnpm/y/node_modules/z")), PathBuf::from("../../y/node_modules/z"));
     }
 

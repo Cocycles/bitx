@@ -13,6 +13,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
+  peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
+  built with no postcss). Installs made before are planned again.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
