@@ -2094,6 +2094,10 @@ enum Cmd {
         /// a terminal asks)
         #[arg(long)]
         create_scopes: bool,
+        /// only validate the versions the export would send, as bit.cloud validates a version it stores: no remote is
+        /// contacted and nothing is written (`RESULT: ok, N versions checked`, else each failure and a non-zero exit)
+        #[arg(long, hide = true)]
+        check: bool,
     },
     /// Show a component's version history
     Log {
@@ -2865,7 +2869,8 @@ impl Cli {
         if !matches!(self.command, Cmd::RefreshHeads | Cmd::InternalCompleteFetch { .. }) {
             crate::remote_cmds::wait_for_background_refresh();
         }
-        if self.command.loads_workspace() {
+        // (`export --check` never contacts a remote nor writes: no lane import, no .bitmap sync)
+        if self.command.loads_workspace() && !matches!(self.command, Cmd::Export { check: true, .. }) {
             if !matches!(self.command, Cmd::MiniStatus { .. } | Cmd::Doctor { .. }) {
                 import_current_lane_if_missing()?;
             }
@@ -3216,7 +3221,7 @@ impl Cli {
             Cmd::Why { package, all, json } => crate::remote_cmds::why(&package, all, json),
             Cmd::Audit { all, json } => crate::remote_cmds::audit(all, json),
             Cmd::App(AppCmd::List { json }) => crate::app_view::list(json),
-            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, create_scopes, .. } => crate::export_view::export(
+            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, create_scopes, check, .. } => crate::export_view::export(
                 &bit_core::export::ExportOptions {
                     dry_run,
                     patterns: patterns.iter().flat_map(|p| p.split(',')).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
@@ -3233,6 +3238,7 @@ impl Cli {
                     only: None,
                     // (a terminal's export reports bit.cloud's queue at once)
                     busy_wait: None,
+                    check,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
