@@ -1860,6 +1860,22 @@ fn archive_lane(st: &Style, lane: &LaneId) -> Result<bool> {
     Ok(removed.iter().any(|r| *r == lane.to_string()))
 }
 
+/// A dry run's check of what the export would refuse for certain: components whose env isn't on its scope (the
+/// export's own dry run; whatever else it reports is the real run's to settle - a remote lane replaced first).
+fn dry_run_env_check(st: &Style) -> Result<()> {
+    match bit_core::export::export_with(&ws()?, &Remote::new(), &bit_core::export::ExportOptions { dry_run: true, ..Default::default() }) {
+        Err(e) if e.downcast_ref::<bit_core::export::EnvsNotOnScope>().is_some() => Err(e),
+        Err(e) => {
+            note(st, &format!("dry-run: the export's own dry run didn't finish ({e:#}) - not checked here"));
+            Ok(())
+        }
+        Ok(_) => {
+            println!(" {} dry-run: every env the export needs is on its scope", st.green("✓"));
+            Ok(())
+        }
+    }
+}
+
 /// Back to the lane (or main) the workspace was on, unless `--skip-cleanup`. Whether it switched.
 fn restore(st: &Style, original: Option<&LaneId>, skip_cleanup: bool) -> bool {
     section(st, "🔄 Cleanup");
@@ -1940,10 +1956,11 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export, lane deletion and rename", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: {BIT} lane remove {temp_id} --silent"));
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     sum.phase("export");
     section(st, "🔄 Finalizing Lane");
@@ -2058,6 +2075,12 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
+        if checked.is_err() {
+            sum.phase("cleanup");
+            restore(st, original, opts.skip_cleanup);
+            return checked;
+        }
     } else {
         if let Some(m) = &opts.mirror {
             mark_mirrored(st, lane, m)?;
@@ -2182,9 +2205,10 @@ fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping the remote lane's replacement and the export", st.yellow("◌"));
+        let checked = dry_run_env_check(st);
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
-        return Ok(());
+        return checked;
     }
     mark_mirrored(st, lane, target)?;
     sum.phase("export");

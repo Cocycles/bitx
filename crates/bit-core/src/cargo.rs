@@ -649,15 +649,20 @@ fn lock_text(root: &Path) -> Option<String> {
     if located.and_then(|l| l.canonicalize().ok()) != here || here.is_none() {
         return None;
     }
-    static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    // (cached per workspace and per state of its manifests: a dependency changed since is resolved again)
+    static GENERATED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, u64), Option<String>>>> = std::sync::OnceLock::new();
+    let key = (root.to_path_buf(), manifests_state(root));
     let mut cache = GENERATED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     cache
-        .entry(root.to_path_buf())
+        .entry(key)
         .or_insert_with(|| {
             for args in [&["generate-lockfile", "--offline"][..], &["generate-lockfile"][..]] {
                 let ok = Command::new("cargo").args(args).current_dir(root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
                 let text = std::fs::read_to_string(&file).ok();
-                let _ = std::fs::remove_file(&file);
+                // (removed only while it's still the one generated: a lock a cargo build wrote meanwhile stays)
+                if text.is_some() && std::fs::read_to_string(&file).ok() == text {
+                    let _ = std::fs::remove_file(&file);
+                }
                 if ok && text.is_some() {
                     crate::progress::log(&format!("cargo: resolved a Cargo.lock for the snap ({}), not kept", args.join(" ")));
                     return text;
@@ -666,6 +671,34 @@ fn lock_text(root: &Path) -> Option<String> {
             None
         })
         .clone()
+}
+
+/// The state of a Cargo workspace's manifests - every Cargo.toml under `root` (not in `target`, hidden folders or
+/// node_modules), by path, size and modification time - as one number.
+fn manifests_state(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut found: Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    stack.push(e.path());
+                }
+            } else if name == "Cargo.toml" {
+                let md = e.metadata().ok();
+                found.push((e.path(), md.as_ref().map_or(0, |m| m.len()), md.and_then(|m| m.modified().ok())));
+            }
+        }
+    }
+    found.sort();
+    found.hash(&mut h);
+    h.finish()
 }
 
 /// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
@@ -776,6 +809,24 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dependency_changed_is_a_new_manifests_state() {
+        let d = std::env::temp_dir().join(format!("bitx-cargo-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("crates/a")).unwrap();
+        std::fs::create_dir_all(d.join("target/x")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(d.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n").unwrap();
+        let before = super::manifests_state(&d);
+        assert_eq!(super::manifests_state(&d), before);
+        // (target is cargo's: not a manifest)
+        std::fs::write(d.join("target/x/Cargo.toml"), "x").unwrap();
+        assert_eq!(super::manifests_state(&d), before);
+        std::fs::write(d.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n").unwrap();
+        assert_ne!(super::manifests_state(&d), before, "a member's dependency added");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_crates_manifest_resolves_what_it_inherits() {
         let d = std::env::temp_dir().join(format!("bitx-cargo-resolve-{}", std::process::id()));

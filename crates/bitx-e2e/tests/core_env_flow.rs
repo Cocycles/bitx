@@ -189,6 +189,116 @@ fn the_env_version_recorded_has_to_be_on_its_scope() {
     h.bit("export");
 }
 
+/// A later version of the env on its scope doesn't stand in for the one recorded: the very version has to be there.
+#[test]
+fn a_later_env_version_on_the_scope_doesnt_do() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    h.bit("create python-app shop-cli");
+    h.bit("tag --skip-build -m first");
+    release_envs_at(&h, &|_| "2.0.0".to_string());
+    let out = h.fails("export");
+    assert!(out.contains(&format!("my-scope/shop-cli (cocycles.envs/python@{})", env_version("python"))), "{out}");
+}
+
+/// Manifest mode (a bit.lock workspace): a variant aimed at a new Python project gives it its env - neither the implied
+/// core env nor the bare core id written over it - and its version records that env.
+#[test]
+fn a_variant_aimed_at_a_manifest_component_keeps_its_env() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    let ws = h.read("workspace.jsonc");
+    let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/bills\": { \"teambit.envs/envs\": { \"env\": \"teambit.harmony/node\" } }\n  },\n  ";
+    let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+    h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+    let list = h.json("list");
+    let env = |name: &str| list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with(&format!("/{name}")))).map(|c| c["env"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert_eq!(env("bills"), "teambit.harmony/node", "{list}");
+    assert_eq!(env("money"), "cocycles.envs/python", "{list}");
+    h.bit("tag --skip-build -m first");
+    assert_eq!(envs_aspect_env(&head_version(&h, "my-scope/bills")), "teambit.harmony/node");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+}
+
+/// `env set` to one of bitx's envs records it at a version (this bitx's), not a bare id no scope can be checked for.
+#[test]
+fn env_set_to_a_bitx_env_records_its_version() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("env set my-scope/money cocycles.envs/python");
+    h.bit("tag --skip-build -m first");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+}
+
+/// A crate on the Node env (tagged before core envs had versions, or a variant setting it) takes none of the Node env's
+/// npm dev packages (`@types/jest`, `@types/node`): its next tag isn't blocked on packages it never uses.
+#[test]
+fn a_crate_on_the_node_env_takes_no_npm_dev_packages() {
+    if !has("cargo") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    git(&h, &["init", "-q"]);
+    h.bit("create rust-app ledger-cli");
+    // (the issue the case workspaces ignore - the default env's forced packages aren't installed in them - is the one
+    // this is about)
+    let ws = h.read("workspace.jsonc").replace("\n  \"teambit.component/issues\": { \"ignoreIssues\": [\"MissingManuallyConfiguredPackages\"] },", "");
+    assert!(!ws.contains("MissingManuallyConfiguredPackages"));
+    let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/ledger-cli\": { \"teambit.envs/envs\": { \"env\": \"teambit.harmony/node\" } }\n  },\n  ";
+    let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+    h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+    h.bit("tag --skip-build -m first");
+    assert_eq!(envs_aspect_env(&head_version(&h, "my-scope/ledger-cli")), "teambit.harmony/node");
+    let main = "my-scope/ledger-cli/src/main.rs";
+    let src = h.read(main);
+    h.write(main, &format!("{src}\n// an edit\n"));
+    let status = h.bit("status");
+    assert!(!status.contains("configured packages not installed") && !status.contains("@types/jest"), "{status}");
+    h.bit("tag --skip-build -m second");
+}
+
+/// `ci pr --dry-run` says what the real run's export would refuse: components whose env isn't on its scope.
+#[test]
+fn ci_pr_dry_run_checks_the_env_is_on_its_scope() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    let bare = h.root.join("origin.git");
+    let out = Command::new("git").args(["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success());
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    h.remove(".bitmap");
+    h.write(".gitignore", "node_modules/\n.bit/\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "add-shop"]);
+    h.bit("create python-app shop-cli");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "add shop-cli"]);
+    let out = h.fails("ci pr --dry-run");
+    assert!(out.contains("their env isn't on its scope") && out.contains("shop-cli (cocycles.envs/python@"), "{out}");
+    release_envs(&h);
+    let out = h.bit("ci pr --dry-run");
+    assert!(out.contains("every env the export needs is on its scope"), "{out}");
+}
+
 /// A component never versioned gets its core env unless something configures another for it: a variant aimed at it
 /// keeps its env; the catch-all `*` (the JavaScript default) doesn't override a Python project's core env.
 #[test]

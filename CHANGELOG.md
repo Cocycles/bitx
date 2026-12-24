@@ -35,8 +35,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
   records its dependency graph: the snap resolves the lock cargo would (offline first) and leaves the repository as
   it was. Before, its version had none, and a workspace importing it didn't add it to its Cargo build. An imported crate whose version has no graph
   joins the importing workspace's Cargo build too.
-- A local build's report names a crate's, a Python project's or a Java module's env (`cocycles.envs/java@1.0.0`)
-  instead of "(no env)".
+- A local build's report names the env the built versions record (`cocycles.envs/java@1.0.0`; an env's own crate or a
+  crate tagged before core envs had versions: its Node env) instead of "(no env)".
+- A variant aimed at a new Python project or Java module in a bit.lock workspace gives it its env; before, the bare
+  core env was written over it and the version recorded that, with no version.
+- `bitx env set <pattern> cocycles.envs/python` records the env at this bitx's version (or the one given), not a bare
+  id.
+- A crate tagged on the Node env (before core envs had versions) no longer takes the Node env's npm dev packages
+  (`@types/jest`, `@types/node`): its next `tag`, `ci pr` and `ci merge` were blocked on "missing packages that were
+  manually set", which `install` didn't clear. A crate, a Python project or a Java module depends on what its manifest
+  says, whatever env it records.
+- `ci pr --dry-run` checks that the envs its export needs are on their scopes, and fails as the real run would when
+  one isn't (a Python, Java or Rust component before its env is released), instead of passing.
+- A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
+  with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
 
 ## [0.1.0-beta.5] - 2026-12-23
 

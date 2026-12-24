@@ -1422,8 +1422,12 @@ pub fn from_filesystem(
             && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
         default_applies.then(|| "teambit.harmony/node".to_string())
     });
-    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    // a crate, a Python project, a Java module: its manifest says what it depends on - an npm env's policy (a crate
+    // tagged before core envs had versions records the Node env: its `@types/jest`, `@types/node`) isn't its
+    let toolchain_built = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some() && !entry.is_workspace_root();
+    match policy_env.as_deref().filter(|_| !toolchain_built).and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
         Some(entries) => policy.extend(entries),
+        None if toolchain_built => {}
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
     // other recorded sources (slots, root policy…) are kept as stored

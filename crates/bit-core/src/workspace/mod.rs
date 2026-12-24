@@ -123,11 +123,9 @@ impl Workspace {
                 if !new || e.config().is_some_and(|c| c.contains_key(crate::fs_version::ENVS_ASPECT)) {
                     continue;
                 }
-                if crate::core_envs::env_configured_elsewhere(&self.root, ws_config.as_ref(), &e.id(), e.root_dir()) {
-                    continue;
-                }
+                // (an npm package has no core env: known before reading its component.json and the variants)
                 let implied = crate::core_envs::implied_env_config(&self.root, &self.root.join(e.root_dir()), true);
-                if implied.is_empty() {
+                if implied.is_empty() || crate::core_envs::env_configured_elsewhere(&self.root, ws_config.as_ref(), &e.id(), e.root_dir()) {
                     continue;
                 }
                 let Some(v) = e.value.as_object_mut() else { continue };

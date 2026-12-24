@@ -344,7 +344,11 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     let mut held: Vec<String> = Vec::new();
     let mut why: Option<String> = None;
     for (comp, env, ver) in &needed {
-        let has = |tags: &[String]| ver.as_ref().is_none_or(|v| tags.iter().any(|t| t == v));
+        // (an env recorded without a version: a released one - a scope with only snaps of it doesn't do)
+        let has = |tags: &[String]| match ver {
+            Some(v) => tags.iter().any(|t| t == v),
+            None => !tags.is_empty(),
+        };
         if exported.iter().any(|(id, tags)| id == env && has(tags)) {
             continue;
         }
@@ -364,12 +368,26 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan], remote: &crate::remote::Rem
     if held.is_empty() {
         return Ok(());
     }
-    bail!(
+    Err(EnvsNotOnScope(format!(
         "these components can't be exported yet - their env isn't on its scope:\n  {}\n  {}their versions stay in this workspace; everything else exports as usual once they're left out ({BIT} export <other components>)",
         held.join("\n  "),
         why.map(|w| format!("({w})\n  ")).unwrap_or_default()
-    )
+    ))
+    .into())
 }
+
+/// The export refused because components' env isn't on its scope (`bitx_env_guard`): what a dry run (`ci pr
+/// --dry-run`) reports too, as the export would fail on it.
+#[derive(Debug)]
+pub struct EnvsNotOnScope(pub String);
+
+impl std::fmt::Display for EnvsNotOnScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EnvsNotOnScope {}
 
 /// The tags a component has on its scope (`env`: `scope/name`): None when the scope doesn't have it.
 fn remote_tags(remote: &crate::remote::Remote, env: &str) -> Result<Option<Vec<String>>, String> {

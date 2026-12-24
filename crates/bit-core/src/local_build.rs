@@ -1532,11 +1532,18 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         let lang = env.toolchain().name();
         let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
         let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
+        // the env the versions record (`cocycles.envs/rust@1.0.0`; a crate tagged before core envs had versions, an
+        // env's own crate: its Node env) - none when they don't record the same one
+        let recorded: std::collections::BTreeSet<Option<String>> = list.iter().map(|(_, h, _)| Version::load(&repo, h).ok().flatten().and_then(|v| crate::snap::env_of(&v.value))).collect();
+        let task_env = match recorded.iter().next() {
+            Some(Some(e)) if recorded.len() == 1 => Some(e.clone()),
+            _ => None,
+        };
         let task = |name: &str, start: u64, failed: &[(String, String)], skipped: Option<String>| TaskRun {
             aspect: lang.to_string(),
             name: name.to_string(),
             description: format!("{} {name}", env.toolchain().language()),
-            env: Some(crate::core_envs::descriptor(env.toolchain()).id_at_version()),
+            env: task_env.clone(),
             start,
             end: now(),
             components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
