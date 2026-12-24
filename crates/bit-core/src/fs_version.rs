@@ -1185,6 +1185,52 @@ pub fn from_filesystem(
     // (an env dropped by one source and set by a later one stays)
     dropped_envs.retain(|e| !final_ext.contains_key(e));
     issues.dropped_envs = dropped_envs;
+    // one of bitx's core envs: recorded at a version - a bare id names no version an export can check its scope for,
+    // nor one Bit resolves the env by. The version its Version records stays (whatever `propagate` let through: a
+    // bitx upgrade never marks it modified); else the one this bitx ships, as a new component gets it (a versioned
+    // Python project or Java module its manifest implies its env by id, a component set back to it). A version asked for
+    // explicitly (`env: cocycles.envs/python@0.9.0`, a pinned key) that isn't the recorded one is told, not silently
+    // replaced: bitx runs only its own env, so that's the one recorded.
+    let core_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).and_then(|e| Some((e.to_string(), crate::core_envs::descriptor_of(e)?)));
+    if let Some((env_cfg, d)) = core_env.filter(|(_, d)| !removed.contains(d.id) && !crate::core_envs::is_env_component(&id)) {
+        let shipped = crate::core_envs::shipped_version(d);
+        let model_entry = model_exts.iter().find(|e| ext_id(e).as_deref() == Some(d.id));
+        let recorded = model_entry.and_then(|e| model_ext_version(e));
+        let configured = final_ext.get(d.id).cloned();
+        let requested = env_cfg.split_once('@').map(|(_, v)| v.to_string()).or_else(|| configured.as_ref().and_then(|(_, v)| v.clone()));
+        let version = match (requested, recorded) {
+            (Some(r), Some(rec)) if r == rec => rec,
+            (Some(r), _) if r != shipped => {
+                crate::core_envs::warn_unshipped_version(d, &r, &shipped);
+                shipped
+            }
+            (Some(r), _) => r,
+            (None, Some(rec)) => rec,
+            (None, None) => shipped,
+        };
+        let cfg = configured.map(|(c, _)| c).or_else(|| model_entry.map(|e| e["config"].clone())).unwrap_or_else(|| serde_json::json!({}));
+        final_ext.insert(d.id.to_string(), (cfg, Some(version)));
+    }
+    // one of bitx's env crates: the workspace crates its Cargo.toml depends on (the env contract) as its dependency
+    // policy, at the workspace's current version of them (legacy refuses `*` for a component) - what legacy, which reads no Rust, computes its component dependencies from, so the
+    // dependencies recorded below are the ones it sees (not a change the moment it imports the env)
+    if crate::core_envs::is_env_component(&id) && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) == Some(crate::toolchain::Toolchain::Cargo) {
+        let deps = crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir);
+        if !deps.is_empty() {
+            let entry = final_ext.entry(DEP_RESOLVER_ASPECT.to_string()).or_insert_with(|| (serde_json::json!({}), None));
+            if !entry.0.is_object() {
+                entry.0 = serde_json::json!({});
+            }
+            for (cid, dev) in deps {
+                let Some(ver) = ctx.components.get(&cid).map(|(v, _)| v.clone()).filter(|v| !v.is_empty()) else { continue };
+                let field = if dev { "devDependencies" } else { "dependencies" };
+                let name = crate::deps::detect::component_package_name(&cid);
+                // always the workspace's version now (a stored version's policy pins the one it was tagged with);
+                // a snap as `0.0.0-<hash>`, the form legacy expects in a policy
+                entry.0["policy"][field][name] = crate::config_merge::snap_to_semver(&ver).into();
+            }
+        }
+    }
     // only the first env counts
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {
         env_seen = cfg["env"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string());
@@ -1675,8 +1721,10 @@ pub fn from_filesystem(
 
     // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
     // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
-    // recording them now would mark every existing crate modified.)
-    if core_env_component && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) {
+    // recording them now would mark every existing crate modified - but bitx's env crates, new with their env, record
+    // theirs: the env contract they build on, so importing an env brings it.)
+    let records_manifest_deps = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) || crate::core_envs::is_env_component(&id);
+    if core_env_component && records_manifest_deps {
         for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
             let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
             if dev {

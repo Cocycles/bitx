@@ -44,6 +44,26 @@ pub enum Ref {
     Name(String),
 }
 
+/// What a component's manifest says about it: its description and keywords (Bit's doc `description` and `labels`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct About {
+    pub description: Option<String>,
+    pub keywords: Vec<String>,
+}
+
+impl About {
+    /// A description on one line (a pom's spans several, indented), none when blank; the non-blank keywords.
+    pub fn new(description: Option<&str>, keywords: Vec<String>) -> Self {
+        let description = description.map(|d| d.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+        About { description, keywords: keywords.into_iter().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect() }
+    }
+}
+
+/// A TOML array's strings.
+pub fn toml_strings(v: Option<&toml::Value>) -> Vec<String> {
+    v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect()
+}
+
 pub trait CoreEnv: Sync {
     /// The toolchain it is (its manifest, its name in reports).
     fn toolchain(&self) -> Toolchain;
@@ -101,6 +121,11 @@ pub trait CoreEnv: Sync {
         let _ = root;
         let name = self.package_name(dir)?;
         Some(serde_json::json!({ "ecosystem": self.toolchain().name(), "name": name }))
+    }
+    /// What the component at `dir` says about itself in its manifest (a description, keywords): its doc props on
+    /// Bit Cloud when its docs file doesn't set them.
+    fn about(&self, _root: &Path, _dir: &Path) -> About {
+        About::default()
     }
     /// What the component at `dir` provides for import: a Python project's top-level packages and modules, a Java
     /// module's packages.
@@ -222,6 +247,27 @@ pub fn descriptor_of(id: &str) -> Option<&'static bitx_env::Descriptor> {
     [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().map(descriptor).find(|d| d.id == bare)
 }
 
+/// The core env a recorded env id names, as the services it runs.
+pub fn of_env(id: &str) -> Option<&'static dyn CoreEnv> {
+    let bare = id.split('@').next().unwrap_or(id);
+    [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().find(|t| descriptor(*t).id == bare).map(of)
+}
+
+/// The version of a core env this bitx ships (its crate's). `BITX_TEST_CORE_ENV_VERSION` stands in for it where a
+/// component's env version is settled (crate::fs_version), so tests can play a bitx upgrade.
+pub fn shipped_version(d: &bitx_env::Descriptor) -> String {
+    std::env::var("BITX_TEST_CORE_ENV_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.version.to_string())
+}
+
+/// A core env asked for at a version this bitx doesn't ship (`cocycles.envs/python@0.9.0` configured): said once per
+/// command - the components record the version it runs.
+pub fn warn_unshipped_version(d: &bitx_env::Descriptor, requested: &str, shipped: &str) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{}@{requested}", d.id)) {
+        crate::ui::console::get().line(&format!(" ⚠ {}@{requested} is configured, but this bitx runs {}@{shipped}: its components record {shipped}", d.id, d.id));
+    }
+}
+
 /// When a version recorded one of bitx's core envs at a version later than this bitx has (`cocycles.envs/python@1.2.0`
 /// built by a bitx whose Python env is 1.0.0): what to tell, as this bitx builds it with its own, older env.
 pub fn newer_than_this_bitx(env: &str) -> Option<String> {
@@ -237,6 +283,30 @@ pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Valu
     let component_json = std::fs::read_to_string(root.join(rel).join("component.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let in_component_json = component_json.is_some_and(|c| c["extensions"].as_object().is_some_and(|e| e.keys().any(|k| k == crate::fs_version::ENVS_ASPECT || crate::env_policy::is_core_env(k.split('@').next().unwrap_or(k)) || k.contains('@'))));
     in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
+}
+
+/// In manifest mode, a language component's env config (`config`: its bit.lock entry's) naming another env than its
+/// own core env (`bitx env set` / `env replace` to Node): the env keys - the envs aspect and the env's entry - that a
+/// tag keeps in bit.lock. The user's choice stays configured, as the manifest implies a versioned Python project or Java
+/// module its core env otherwise; set back to its core env (or unset), nothing is kept and it's implied again. None
+/// otherwise (a .bitmap workspace's version records the env, as legacy's).
+pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !ws.is_manifest_mode() {
+        return None;
+    }
+    let env = config.get(crate::fs_version::ENVS_ASPECT)?.get("env")?.as_str()?;
+    let bare = env.split('@').next().unwrap_or(env);
+    let own = for_dir(&ws.root, &ws.root.join(root_dir))?;
+    if descriptor(own.toolchain()).id == bare {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in config.as_object()? {
+        if k == crate::fs_version::ENVS_ASPECT || k.split('@').next() == Some(bare) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Some(out)
 }
 
 /// Whether `id` is one of the core envs' own components (`cocycles.envs/rust`, the contract `cocycles.envs/env`): no
@@ -363,6 +433,9 @@ impl CoreEnv for Python {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_name)
+    }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::python::read_pyproject(dir).map(|v| crate::python::project_about(&v)).unwrap_or_default()
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its PyPI name; the indexes it publishes to: uv's `[[tool.uv.index]]` entries with a `publish-url` (the
@@ -564,6 +637,9 @@ impl CoreEnv for Java {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::java::read_pom(dir).and_then(|p| p.artifact_id)
+    }
+    fn about(&self, _root: &Path, dir: &Path) -> About {
+        crate::java::module_about(dir)
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // `groupId:artifactId`; the repositories it deploys to: the pom's `distributionManagement` (its own, else its
@@ -784,6 +860,9 @@ impl CoreEnv for Cargo {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::cargo::crate_name(dir)
+    }
+    fn about(&self, root: &Path, dir: &Path) -> About {
+        crate::cargo::crate_about(root, dir)
     }
     fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
         // its crate name; `publish = ["acme"]` the registries it publishes to (their index from the workspace's

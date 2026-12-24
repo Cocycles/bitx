@@ -1422,6 +1422,14 @@ fn output_tail(output: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wheel_artifact_keeps_only_wheels() {
+        assert!(super::artifact_file("wheel", "bills-1.0.0-py3-none-any.whl"));
+        assert!(!super::artifact_file("wheel", ".gitignore"));
+        assert!(super::artifact_file("jar", "bills-1.0.0.jar"));
+        assert!(super::artifact_file("crate", "anything"));
+    }
+
     use super::*;
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.
@@ -1644,7 +1652,9 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                     let _ = std::fs::create_dir_all(&dest);
                     for e in std::fs::read_dir(l.dir.join("target/package")).into_iter().flatten().flatten() {
                         let n = e.file_name().to_string_lossy().to_string();
-                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
+                        // (exactly its own: `bitx-env-<version>.crate`, not `bitx-env-python-<version>.crate`)
+                        let own = n.strip_prefix(&format!("{krate}-")).and_then(|r| r.strip_suffix(".crate")).is_some_and(|v| crate::semver::Semver::parse(v).is_some());
+                        if own {
                             let _ = std::fs::copy(e.path(), dest.join(&n));
                         }
                     }
@@ -1732,6 +1742,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let mut files = Vec::new();
             for e in std::fs::read_dir(&art_dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
                 let rel = e.file_name().to_string_lossy().to_string();
+                // a wheel artifact its wheels only (without the `.gitignore` `uv build` leaves in its out dir)
+                if !artifact_file(build_how, &rel) {
+                    continue;
+                }
                 let obj = RawObject::source(std::fs::read(e.path())?);
                 files.push(json!({ "relativePath": format!("{build_how}/{rel}"), "file": obj.hash }));
                 repo.write(&obj)?;
@@ -1753,6 +1767,12 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     let _ = std::fs::remove_dir_all(&out_root);
     report.ms = t0.elapsed().as_millis();
     Ok(report)
+}
+
+/// A file a language build left in its out dir that its artifact keeps: a wheel artifact its `.whl` files only, not
+/// the `.gitignore` `uv build` writes beside them.
+fn artifact_file(how: &str, name: &str) -> bool {
+    how != "wheel" || name.ends_with(".whl")
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

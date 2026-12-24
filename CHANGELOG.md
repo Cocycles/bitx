@@ -19,6 +19,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- Python, Java/Kotlin and Rust components show their env's badge on Bit Cloud after a plain tag and export: a
+  version records its core env as Bit records an env's descriptor (type, id, name, icon, description), refreshed on
+  every tag. Their manifest's description and keywords (pyproject `description`/`keywords`, Cargo's, a pom's
+  `<description>`, a Gradle build's `description`) become the component's description and labels, unless the
+  README's frontmatter sets them; without a README the manifest is the doc. The workspace UI's env badge falls back
+  to the core env's icon for versions tagged before.
 
 ### Changed
 
@@ -27,6 +33,32 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `env set <component> cocycles.envs/<lang>` (and `env replace` to it) on a versioned Python project, Java module or
+  crate keeps the env configured, so the next tag records it, instead of the .bitmap write dropping it as the
+  implied env of a never-versioned component and leaving the component on the env its version recorded.
+- In a manifest-mode (bit.lock) workspace, a Python project, Java module or crate set to another env than its core env
+  (`env set` / `env replace` to Node) keeps that choice in bit.lock across its tag, so it stays on it instead of its
+  manifest implying its core env again and showing it modified. Set back to its core env (or unset), bit.lock
+  configures nothing again; a version recorded on Node with nothing configured still moves to the core env.
+- A tag that moves a component onto one of bitx's core envs - a versioned Python project or Java module recorded on
+  Node, one set back to its core env - records the env at the version this bitx ships (`cocycles.envs/python@1.0.0`),
+  as a new component does, instead of a bare id the export check can't verify; a version already pinned keeps its pin
+  (also where the model's config doesn't propagate), so a bitx upgrade never marks it modified. A core env version
+  asked for explicitly that this bitx doesn't ship (`env: cocycles.envs/python@0.9.0`) is told once, and the version it
+  runs is recorded.
+- bitx's env components (`cocycles.envs/python`, `/java`, `/rust` and the contract `cocycles.envs/env`) are on Bit's
+  empty env, which adds no packages, instead of the Node env a crate falls back to: the classic CLI, which adds the Node
+  env's `@types/jest` and `@types/node` to every component on it, read them all modified once it imported them. The
+  python, java and rust envs record the contract they build on as a component dependency at its version, with the
+  dependency policy legacy computes it from, so importing an env brings its contract and legacy sees the same graph. A
+  re-tag records the contract's current version (a snap on a lane as `0.0.0-<hash>`). Importing the env components
+  with the classic CLI needs Bit 2.2.164 or later, the first with the empty env.
+- The env components record the empty env's own extension entry beside the envs aspect naming it, as legacy records an
+  env it's set to.
+- A crate built from its version (`--build`, sign) that another crate in the same build depends on is built, tested and
+  packaged too: it was laid out only as the other's dependency, so its own steps were skipped and its version got no
+  `.crate`. Each crate's artifact is exactly its own package, not every `.crate` its name prefixes.
+- A Python wheel artifact holds the wheel only, not the `.gitignore` `uv build` writes beside it.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

@@ -75,8 +75,29 @@ fn release_envs_at(h: &Helper, ver: &dyn Fn(&str) -> String) -> Helper {
         if c == "env" {
             assert!(!flattened.iter().any(|f| f.starts_with("cocycles.envs/")), "the contract depends on no env: {flattened:?}");
         }
-        // its package is its Bit name, as every component's - never its crate's, never published to crates.io
+        // on Bit's empty env, which adds nothing to it: legacy computes no packages for it either (the Node env a crate
+        // falls back to adds its `@types/jest`, `@types/node`, so legacy would read it modified)
+        assert_eq!(env, "teambit.harmony/empty-env", "cocycles.envs/{c}'s env");
+        // with the empty env's own extension entry: Ripple's legacy (before 2.2.164, where the empty env isn't a core
+        // env) fails a component whose env has no entry of its own (EnvNotConfiguredForComponent)
+        let own = v["extensions"].as_array().unwrap().iter().find(|x| {
+            let i = &x["extensionId"];
+            x["name"] == "teambit.harmony/empty-env" || (i["scope"] == "teambit.harmony" && i["name"] == "empty-env")
+        });
+        assert!(own.is_some(), "cocycles.envs/{c} records no teambit.harmony/empty-env entry: {}", v["extensions"]);
+        for k in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
+            assert!(v[k].as_object().is_none_or(|m| m.is_empty()), "cocycles.envs/{c} records {k}: {}", v[k]);
+        }
+        // the python, java and rust envs depend on the contract they build on (by path in Cargo): a component dependency
+        // at its version, and the dependency policy legacy computes that dependency from
+        let contract = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["scope"] == "cocycles.envs" && d["id"]["name"] == "env").map(|d| d["id"]["version"].clone());
         let dr = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+        if c == "env" {
+            assert!(contract.is_none(), "the contract depends on no env: {}", v["dependencies"]);
+        } else {
+            assert_eq!(contract, Some(Value::from(ver("env"))), "cocycles.envs/{c} depends on cocycles.envs/env: {}", v["dependencies"]);
+            assert_eq!(dr["config"]["policy"]["dependencies"]["@cocycles/envs.env"], ver("env"), "cocycles.envs/{c}'s policy: {}", dr["config"]);
+        }
         assert_eq!(dr["data"]["packageName"], format!("@cocycles/envs.{c}"), "cocycles.envs/{c}'s package name");
         assert!(dr["data"]["package"].is_null(), "cocycles.envs/{c} records no crate package: {}", dr["data"]["package"]);
     }
@@ -342,4 +363,337 @@ fn a_snap_never_rewrites_an_enclosing_cargo_workspace_lock() {
     h.bit("tag --skip-build -m first");
     assert_eq!(std::fs::read_to_string(outer.join("Cargo.lock")).unwrap(), sentinel, "the enclosing workspace's lock is untouched");
     assert!(!h.path("Cargo.lock").exists());
+}
+
+/// An aspect's data on a Version.
+fn aspect_data<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == name).map(|e| &e["data"]).unwrap_or(&Value::Null)
+}
+
+/// What Bit Cloud shows of a language component with a plain tag: its env's badge - the envs data legacy records from
+/// an env's descriptor (type, id, name, icon, description) - and the description and labels its manifest gives, as doc
+/// props (its README's frontmatter first; the manifest is the doc when there's no README). Nothing reads modified, and
+/// the next tag records them again.
+#[test]
+fn language_components_record_their_envs_badge_and_manifest_description() {
+    let h = Helper::new();
+    // (name, env, manifest, description, keywords)
+    let mut comps: Vec<(&str, &str, &str, &str, Vec<&str>)> = Vec::new();
+    if has("python3") {
+        h.bit("create python-lib money");
+        let p = h.read("my-scope/money/pyproject.toml").replacen("description = \"\"", "description = \"Money for shops\"\nkeywords = [\"money\", \"shop\"]", 1);
+        h.write("my-scope/money/pyproject.toml", &p);
+        comps.push(("money", "python", "pyproject.toml", "Money for shops", vec!["money", "shop"]));
+    }
+    if has("cargo") {
+        h.bit("create rust-lib ledger");
+        let c = h.read("my-scope/ledger/Cargo.toml").replacen("[package]\n", "[package]\ndescription = \"Double-entry ledgers\"\nkeywords = [\"ledger\"]\n", 1);
+        h.write("my-scope/ledger/Cargo.toml", &c);
+        // no README: the manifest is the doc
+        h.remove("my-scope/ledger/README.md");
+        comps.push(("ledger", "rust", "Cargo.toml", "Double-entry ledgers", vec!["ledger"]));
+    }
+    if has("mvn") && has("java") {
+        h.bit("create java-lib invoices");
+        let at = h.read("my-scope/invoices/pom.xml");
+        let i = at.rfind("</project>").unwrap();
+        h.write("my-scope/invoices/pom.xml", &format!("{}  <description>\n    Invoices and\n    taxes\n  </description>\n{}", &at[..i], &at[i..]));
+        comps.push(("invoices", "java", "pom.xml", "Invoices and taxes", vec![]));
+    }
+    h.bit("tag --skip-build -m first");
+    let check = |h: &Helper, readme_description: Option<&str>| {
+        for (name, lang, manifest, description, keywords) in &comps {
+            let v = head_version(h, &format!("my-scope/{name}"));
+            let envs = aspect_data(&v, "teambit.envs/envs");
+            assert_eq!(envs["type"], *lang, "{name}: {envs}");
+            assert_eq!(envs["id"], format!("cocycles.envs/{lang}"), "{name}: {envs}");
+            assert!(envs["name"].as_str().is_some_and(|n| !n.is_empty()) && envs["description"].as_str().is_some_and(|n| !n.is_empty()), "{name}: {envs}");
+            // (Rust's own colored icon: the plain rust.svg renders black, invisible on a dark theme)
+            let icon = if *lang == "rust" { "rust-lang" } else { lang };
+            assert_eq!(envs["icon"], format!("https://static.bit.dev/extensions-icons/{icon}.svg"), "{name}: {envs}");
+            let doc = &aspect_data(&v, "teambit.docs/docs")["doc"];
+            let has_readme = h.ws.join(format!("my-scope/{name}/README.md")).is_file();
+            assert_eq!(doc["filePath"], if has_readme { "README.md" } else { *manifest }, "{name}: {doc}");
+            let prop = |p: &str| doc["props"].as_array().unwrap().iter().find(|x| x["name"] == p).map(|x| x["value"].clone());
+            let want = if *name == "money" { readme_description.unwrap_or(description) } else { description };
+            assert_eq!(prop("description"), Some(Value::from(want)), "{name}: {doc}");
+            assert_eq!(prop("labels"), (!keywords.is_empty()).then(|| Value::from(keywords.clone())), "{name}: {doc}");
+        }
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    };
+    check(&h, None);
+    if comps.is_empty() {
+        return;
+    }
+    // the README's frontmatter description wins over the manifest's; its labels still come from the manifest
+    if comps.iter().any(|c| c.0 == "money") {
+        h.write("my-scope/money/README.md", "---\ndescription: From the README\n---\n# money\n");
+    }
+    h.bit("tag --unmodified --skip-build -m again");
+    check(&h, Some("From the README"));
+}
+
+/// A component whose env changes in a tag records the new env's data, never the old core env's badge: off the Python
+/// env to Node (Node's type and icon, no Python name or description), and back to Python - by `env set`, then again by
+/// `env replace` - which stays configured on the versioned component and is what its next tag records.
+#[test]
+fn an_env_change_records_the_new_envs_badge() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("tag --skip-build -m first");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["type"], "python");
+    for back in ["env set my-scope/money cocycles.envs/python", "env replace teambit.harmony/node cocycles.envs/python"] {
+        h.bit("env set my-scope/money teambit.harmony/node");
+        h.bit("tag --skip-build --ignore-issues * -m node");
+        let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+        assert_eq!(envs["id"], "teambit.harmony/node", "{envs}");
+        assert_eq!(envs["type"], "node", "{envs}");
+        assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/nodejs.svg", "{envs}");
+        assert!(envs.get("name").is_none() && envs.get("description").is_none(), "{envs}");
+        h.bit(back);
+        let list = h.json("list");
+        assert_eq!(list[0]["env"], "cocycles.envs/python", "{back}: {list}");
+        let status = h.bit("status");
+        assert!(status.contains("changed") || status.contains("modified"), "{back}: the env change is a change to tag: {status}");
+        h.bit("tag --skip-build --ignore-issues * -m back");
+        let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+        assert_eq!((envs["id"].as_str(), envs["type"].as_str(), envs["name"].as_str()), (Some("cocycles.envs/python"), Some("python"), Some("Python")), "{back}: {envs}");
+        assert_eq!(envs["icon"], "https://static.bit.dev/extensions-icons/python.svg", "{envs}");
+        assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{back}: {status}");
+    }
+}
+
+/// Manifest mode (a bit.lock workspace): a versioned Python project set to another env stays on it across its tag - the
+/// choice stays in bit.lock, over the core env its manifest implies - and nothing reads modified; set back to Python,
+/// bit.lock configures nothing again and its next tag records the Python env and its badge.
+#[test]
+fn a_manifest_component_tagged_on_another_env_stays_on_it() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    h.bit("tag --skip-build -m first");
+    let env_of = |h: &Helper, name: &str| {
+        let list = h.json("list");
+        list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with(&format!("/{name}")))).map(|c| c["env"].as_str().unwrap_or_default().to_string()).unwrap_or_default()
+    };
+    let clean = |h: &Helper, when: &str| {
+        let status = h.bit("status");
+        assert!(!status.contains("modified") && !status.contains('●'), "{when}: {status}");
+    };
+    clean(&h, "after the first tag");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("tag --skip-build --ignore-issues * -m node");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["type"], "node");
+    assert_eq!(env_of(&h, "money"), "teambit.harmony/node");
+    // (an unchanged versioned project still resolves to its core env)
+    assert_eq!(env_of(&h, "bills"), "cocycles.envs/python");
+    clean(&h, "after the Node tag");
+    h.bit("env set my-scope/money cocycles.envs/python");
+    assert_eq!(env_of(&h, "money"), "cocycles.envs/python");
+    h.bit("tag --skip-build --ignore-issues * -m back");
+    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+    assert_eq!((envs["id"].as_str(), envs["type"].as_str(), envs["icon"].as_str()), (Some("cocycles.envs/python"), Some("python"), Some("https://static.bit.dev/extensions-icons/python.svg")), "{envs}");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+    assert_eq!(env_of(&h, "money"), "cocycles.envs/python");
+    clean(&h, "after the Python tag");
+    assert!(!h.read("bit.lock").contains("teambit.harmony/node"), "{}", h.read("bit.lock"));
+}
+
+/// The upgrade path, manifest mode: a versioned Python project whose version records the Node env (an earlier bitx's
+/// default for it) with nothing configured in bit.lock moves to its core env - its next tag records the Python env.
+#[test]
+fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    h.remove(".bitmap");
+    h.bit("create python-lib money");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("tag --skip-build --ignore-issues * -m node");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["id"], "teambit.harmony/node");
+    // (as an earlier bitx left it: the version on Node, bit.lock configuring no env)
+    let lock = h.read("bit.lock");
+    let at = lock.find('{').unwrap();
+    let mut v: Value = serde_json::from_str(&lock[at..]).unwrap();
+    for (_, c) in v["components"].as_object_mut().unwrap() {
+        c.as_object_mut().unwrap().remove("config");
+    }
+    h.write("bit.lock", &format!("{}{}\n", &lock[..at], serde_json::to_string_pretty(&v).unwrap()));
+    let list = h.json("list");
+    assert_eq!(list[0]["env"], "cocycles.envs/python", "{list}");
+    h.bit("tag --skip-build --ignore-issues * --unmodified -m upgrade");
+    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+    assert_eq!((envs["id"].as_str(), envs["type"].as_str()), (Some("cocycles.envs/python"), Some("python")), "{envs}");
+    // pinned at the version this bitx ships, as a new component records it
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    // an unchanged re-tag records the same env, pinned the same
+    h.bit("tag --skip-build --ignore-issues * --unmodified -m again");
+    assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
+    // the export checks that very env version (a dry run checks it too): refused while its scope lacks it, through
+    // once it has it
+    let out = h.fails("export --dry-run");
+    assert!(out.contains(&format!("my-scope/money (cocycles.envs/python@{})", env_version("python"))), "{out}");
+    release_envs(&h);
+    h.bit("export --dry-run");
+}
+
+/// A bitx upgrade (its Python env shipped at a later version) never marks a versioned component modified: the env
+/// version its Version records stays - even where the model's config doesn't propagate (a variant with `propagate:
+/// false`) - in a .bitmap and a manifest-mode workspace; a re-tag records the same pin.
+#[test]
+fn a_bitx_upgrade_keeps_the_recorded_env_version() {
+    if !has("python3") {
+        return;
+    }
+    let upgraded = [("BITX_TEST_CORE_ENV_VERSION", "99.0.0")];
+    for manifest_mode in [false, true] {
+        let h = Helper::new();
+        if manifest_mode {
+            h.remove(".bitmap");
+        }
+        h.bit("create python-lib money");
+        // (a variant that doesn't propagate: the model's non-specific config - the env's pinned entry - is skipped)
+        let ws = h.read("workspace.jsonc");
+        let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/money\": { \"propagate\": false, \"teambit.envs/envs\": { \"env\": \"cocycles.envs/python\" } }\n  },\n  ";
+        let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+        h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+        h.bit("tag --skip-build -m first");
+        let pinned = format!("cocycles.envs/python@{}", env_version("python"));
+        assert_eq!(recorded_env(&h, "my-scope/money"), pinned);
+        let r = h.run_with("status", &upgraded);
+        assert!(r.ok && !r.out.contains("modified") && !r.out.contains('●'), "manifest mode {manifest_mode}: {}", r.out);
+        let r = h.run_with("tag --skip-build --unmodified -m again", &upgraded);
+        assert!(r.ok, "{}", r.out);
+        assert_eq!(recorded_env(&h, "my-scope/money"), pinned, "manifest mode {manifest_mode}");
+    }
+}
+
+/// A Python env version asked for explicitly that this bitx doesn't ship - a variant's `env: cocycles.envs/python@0.9.0`,
+/// `env set` to a pinned version - is told, and the version this bitx runs is the one recorded.
+#[test]
+fn an_unshipped_core_env_version_is_told_and_the_shipped_one_recorded() {
+    if !has("python3") {
+        return;
+    }
+    let pinned = format!("cocycles.envs/python@{}", env_version("python"));
+    let told = format!("cocycles.envs/python@0.9.0 is configured, but this bitx runs {pinned}");
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    let ws = h.read("workspace.jsonc");
+    let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/money\": { \"teambit.envs/envs\": { \"env\": \"cocycles.envs/python@0.9.0\" } }\n  },\n  ";
+    let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+    h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+    let out = h.bit("tag --skip-build -m first");
+    assert!(out.contains(&told), "{out}");
+    assert_eq!(out.matches(&told).count(), 1, "told once: {out}");
+    assert_eq!(recorded_env(&h, "my-scope/money"), pinned);
+    // a versioned component set to the version explicitly
+    h.bit("env set my-scope/bills cocycles.envs/python@0.9.0");
+    let out = h.bit("tag --skip-build -m pinned");
+    assert!(out.contains(&told), "{out}");
+    assert_eq!(recorded_env(&h, "my-scope/bills"), pinned);
+}
+
+/// bitx's env components imported into another workspace: an env brings the contract it depends on along, at the
+/// version it records - its dependency, on Bit's empty env like it.
+#[test]
+fn an_imported_env_brings_its_contract() {
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    let _e = release_envs_at(&h, &env_version);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.bit("import cocycles.envs/python -x");
+    let list = b.json("list");
+    let find = |name: &str| list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.starts_with(&format!("cocycles.envs/{name}")))).cloned();
+    let python = find("python").unwrap_or_else(|| panic!("{list}"));
+    let contract = find("env").unwrap_or_else(|| panic!("the contract came along: {list}"));
+    assert_eq!(contract["localVersion"], env_version("env"), "{list}");
+    for c in [&python, &contract] {
+        assert_eq!(c["env"], "teambit.harmony/empty-env", "{list}");
+    }
+    let v = head_version(&b, "cocycles.envs/python");
+    assert!(v["dependencies"].as_array().unwrap().iter().any(|d| d["id"]["name"] == "env" && d["id"]["version"] == env_version("env").as_str()), "{}", v["dependencies"]);
+}
+
+/// A contract release the python env is re-tagged on: its dependency and the policy legacy computes it from both move
+/// to the contract's new version (the policy its first version recorded isn't kept).
+#[test]
+fn an_env_retagged_on_a_new_contract_records_the_new_version() {
+    let h = Helper::with_remote("my-scope");
+    h.remote("cocycles.envs");
+    let e = release_envs_at(&h, &env_version);
+    let (old, new) = (env_version("env"), "0.2.0");
+    assert_ne!(old, new);
+    let contract = e.read("envs/env/Cargo.toml").replacen(&format!("version = \"{old}\""), &format!("version = \"{new}\""), 1);
+    e.write("envs/env/Cargo.toml", &contract);
+    let python = e.read("envs/python/Cargo.toml").replace(&format!("path = \"../env\", version = \"{old}\""), &format!("path = \"../env\", version = \"{new}\""));
+    e.write("envs/python/Cargo.toml", &python);
+    git(&e, &["commit", "-qam", "contract 0.2.0"]);
+    e.bit(&format!("tag cocycles.envs/env@{new} cocycles.envs/python@1.0.1 --skip-build -m contract"));
+    let v = head_version(&e, "cocycles.envs/python");
+    let dep = v["dependencies"].as_array().unwrap().iter().find(|d| d["id"]["name"] == "env").map(|d| d["id"]["version"].clone());
+    assert_eq!(dep, Some(Value::from(new)), "{}", v["dependencies"]);
+    let dr = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+    assert_eq!(dr["config"]["policy"]["dependencies"]["@cocycles/envs.env"], new, "{}", dr["config"]);
+    assert_eq!(envs_aspect_env(&v), "teambit.harmony/empty-env");
+    // the re-tagged ones read unmodified (java and rust, left on the old contract, read the move to the new one)
+    let status = e.json("status");
+    let modified: Vec<&str> = status["modifiedComponents"].as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    for id in ["cocycles.envs/env", "cocycles.envs/python"] {
+        assert!(!modified.contains(&id), "{id}: {status}");
+    }
+    assert!(modified.contains(&"cocycles.envs/java"), "{status}");
+}
+
+/// bitx's env crates tagged with `--build`, as their release does (no Ripple): each version built by its crates' own
+/// pipeline, the contract too - though the other envs depend on it - and each with its own crate as its artifact.
+#[test]
+fn the_env_crates_build_locally_each_with_its_own_crate() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote("my-scope");
+    let e = h.another_workspace("envs", "cocycles.envs");
+    e.remove(".bitmap");
+    for c in ["env", "python", "java", "rust"] {
+        copy_dir(&envs_dir().join(c), &e.ws.join("envs").join(c));
+    }
+    e.write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"envs/env\", \"envs/python\", \"envs/java\", \"envs/rust\"]\n\n[workspace.package]\nedition = \"2021\"\nlicense = \"Apache-2.0\"\n");
+    e.write("bit.lock", "{\n  \"lockfileVersion\": 1,\n  \"components\": {\n    \"envs/env\": { \"id\": \"cocycles.envs/env\", \"version\": \"\" },\n    \"envs/java\": { \"id\": \"cocycles.envs/java\", \"version\": \"\" },\n    \"envs/python\": { \"id\": \"cocycles.envs/python\", \"version\": \"\" },\n    \"envs/rust\": { \"id\": \"cocycles.envs/rust\", \"version\": \"\" }\n  }\n}\n");
+    // (the lock the bitx repository has: a version's graph is its crates' lock)
+    let lock = std::process::Command::new("cargo").args(["generate-lockfile", "--offline"]).current_dir(&e.ws).output().unwrap();
+    assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    git(&e, &["init", "-q"]);
+    git(&e, &["add", "-A"]);
+    git(&e, &["commit", "-qm", "envs"]);
+    let at = |lang: &str| format!("cocycles.envs/{lang}@{}", env_version(lang));
+    e.bit(&format!("tag {} {} {} {} --build -m envs", at("env"), at("python"), at("java"), at("rust")));
+    for c in ["env", "python", "java", "rust"] {
+        let v = head_version(&e, &format!("cocycles.envs/{c}"));
+        assert_eq!(v["buildStatus"], "succeed", "cocycles.envs/{c}");
+        let builder = v["extensions"].as_array().unwrap().iter().find(|x| x["name"] == "teambit.pipelines/builder").unwrap_or_else(|| panic!("cocycles.envs/{c}: no build data"));
+        let tasks: Vec<&str> = builder["data"]["pipeline"].as_array().unwrap().iter().filter_map(|t| t["taskName"].as_str()).collect();
+        assert_eq!(tasks, ["fetch", "build", "test", "crate"], "cocycles.envs/{c}");
+        let files: Vec<&str> = builder["data"]["artifacts"].as_array().unwrap().iter().flat_map(|a| a["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str())).collect();
+        let krate = if c == "env" { "bitx-env".to_string() } else { format!("bitx-env-{c}") };
+        assert_eq!(files, [format!("crate/{krate}-{}.crate", env_version(c))], "cocycles.envs/{c}'s artifact");
+    }
 }

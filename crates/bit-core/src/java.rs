@@ -40,6 +40,9 @@ pub struct Pom {
     /// its `<parent>`'s version: its own when it declares none
     pub parent_version: Option<String>,
     pub packaging: String,
+    /// the project's own `<name>` and `<description>` (not its parent's)
+    pub name: Option<String>,
+    pub description: Option<String>,
     pub modules: Vec<String>,
     /// `<properties>`: name → value
     pub properties: Vec<(String, String)>,
@@ -88,6 +91,8 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         version: spanned(child(project, "version"), src),
         parent_version: text_of(child(project, "parent").and_then(|p| child(p, "version"))),
         packaging: text_of(child(project, "packaging")).unwrap_or_else(|| "jar".into()),
+        name: text_of(child(project, "name")),
+        description: text_of(child(project, "description")),
         ..Default::default()
     };
     if let Some(m) = child(project, "modules") {
@@ -682,6 +687,74 @@ fn normalize(p: &str) -> String {
         }
     }
     parts.join("/")
+}
+
+/// What the module in `dir` says about itself: its pom's `<description>` - inherited from its parent poms (by
+/// `<relativePath>`) when it has none, as Maven inherits it - else its Gradle build file's top-level
+/// `description = "…"`; neither has keywords. Its `${…}` are resolved from the module (`project.name`,
+/// `project.artifactId`, `project.groupId`) and the poms' properties; a description still naming one isn't recorded.
+pub fn module_about(dir: &Path) -> crate::core_envs::About {
+    let description = match read_pom(dir) {
+        Some(p) => pom_description(dir, p),
+        None => gradle_build_file(dir).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|src| gradle_description(&src)),
+    };
+    crate::core_envs::About::new(description.as_deref(), Vec::new())
+}
+
+/// The module's description with what it inherits and its placeholders resolved ([`module_about`]).
+fn pom_description(dir: &Path, own: Pom) -> Option<String> {
+    let mut chain: Vec<Pom> = Vec::new();
+    let mut at = dir.to_path_buf();
+    let mut pom = own;
+    // (a bounded walk: a relativePath pointing back at a child would loop)
+    for _ in 0..10 {
+        let src = std::fs::read_to_string(at.join(POM)).ok();
+        chain.push(pom);
+        if chain.last().is_some_and(|p| p.description.is_some()) {
+            break;
+        }
+        let Some(rel) = src.as_deref().and_then(parent_relative_path) else { break };
+        let target = at.join(&rel);
+        at = if target.extension().is_some_and(|e| e == "xml") { target.parent().map(Path::to_path_buf).unwrap_or_default() } else { target };
+        let Some(next) = read_pom(&at) else { break };
+        pom = next;
+    }
+    let mut value = chain.iter().find_map(|p| p.description.clone())?;
+    let module = &chain[0];
+    for _ in 0..5 {
+        let Some(start) = value.find("${") else { break };
+        let Some(len) = value[start..].find('}') else { break };
+        let key = &value[start + 2..start + len];
+        let found = match key {
+            "project.name" | "pom.name" => module.name.clone().or_else(|| module.artifact_id.clone()),
+            "project.artifactId" | "pom.artifactId" => module.artifact_id.clone(),
+            "project.groupId" | "pom.groupId" => module.group_id.clone(),
+            k => chain.iter().find_map(|p| p.properties.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())),
+        };
+        let Some(v) = found else { break };
+        value.replace_range(start..start + len + 1, &v);
+    }
+    (!value.contains("${")).then_some(value)
+}
+
+/// A Gradle build's own `description = "…"` (Groovy's `description '…'` too), at the top level: not a task's or a
+/// subproject block's.
+fn gradle_description(src: &str) -> Option<String> {
+    let code = strip_comments(src);
+    let mut depth = 0i32;
+    for line in code.lines() {
+        let t = line.trim();
+        if depth == 0 {
+            if let Some(rest) = t.strip_prefix("description").filter(|r| r.trim_start().starts_with(['=', '"', '\''])) {
+                let rest = rest.trim_start().trim_start_matches('=').trim_start();
+                if rest.starts_with(['"', '\'']) {
+                    return quoted(rest).into_iter().next();
+                }
+            }
+        }
+        depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+    }
+    None
 }
 
 /// What the module in `dir` is published as: its pom's artifactId; a Gradle project's `archivesName` (its build file,
@@ -1670,6 +1743,32 @@ fn with_relative_path(src: &str, relative: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_modules_description_from_its_pom_or_gradle_build() {
+        let d = std::env::temp_dir().join(format!("bitx-java-about-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("pom")).unwrap();
+        std::fs::create_dir_all(d.join("kts")).unwrap();
+        std::fs::create_dir_all(d.join("groovy")).unwrap();
+        std::fs::write(d.join("pom/pom.xml"), "<project><parent><artifactId>p</artifactId><description>the parent's</description></parent><artifactId>money</artifactId>\n  <description>\n    Money and\n    currencies.\n  </description>\n</project>").unwrap();
+        assert_eq!(module_about(&d.join("pom")).description.as_deref(), Some("Money and currencies."));
+        // inherited from the parent pom (Maven's default ../pom.xml), its placeholders resolved from the module; one
+        // nothing resolves isn't recorded
+        std::fs::create_dir_all(d.join("parent/child")).unwrap();
+        std::fs::create_dir_all(d.join("parent/unresolved")).unwrap();
+        std::fs::write(d.join("parent/pom.xml"), "<project><artifactId>parent</artifactId><properties><suite>Acme suite</suite></properties><description>${project.name}, part of ${suite}</description></project>").unwrap();
+        std::fs::write(d.join("parent/child/pom.xml"), "<project><parent><artifactId>parent</artifactId></parent><artifactId>child</artifactId><name>Child module</name></project>").unwrap();
+        assert_eq!(module_about(&d.join("parent/child")).description.as_deref(), Some("Child module, part of Acme suite"));
+        std::fs::write(d.join("parent/unresolved/pom.xml"), "<project><parent><artifactId>parent</artifactId></parent><artifactId>u</artifactId><description>Built by ${env.USER}</description></project>").unwrap();
+        assert_eq!(module_about(&d.join("parent/unresolved")).description, None);
+        // a task's description isn't the project's
+        std::fs::write(d.join("kts/build.gradle.kts"), "plugins { kotlin(\"jvm\") }\ntasks.register(\"x\") {\n    description = \"a task\"\n}\n// description = \"commented\"\ndescription = \"Pricing rules\"\n").unwrap();
+        assert_eq!(module_about(&d.join("kts")).description.as_deref(), Some("Pricing rules"));
+        std::fs::write(d.join("groovy/build.gradle"), "apply plugin: 'java'\ndescription 'Groovy module'\n").unwrap();
+        assert_eq!(module_about(&d.join("groovy")).description.as_deref(), Some("Groovy module"));
+        assert!(module_about(&d.join("groovy")).keywords.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_pom_reads_its_own_version_modules_and_pins() {

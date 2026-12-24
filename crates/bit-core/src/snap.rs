@@ -2452,9 +2452,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 // a deletion meant for main (--update-main, a rename on a lane) keeps its marker: the entry stays in
                 // the workspace as deleted until merging it into main removes it
                 let keep = o.get("config").and_then(|c| c.get("teambit.component/remove")).filter(|r| r["removeOnMain"] == true).cloned();
+                // (manifest mode: a language component set to another env than its own core env keeps that choice in
+                // bit.lock, else its manifest would imply its core env again - crate::core_envs::chosen_env_config)
+                let chosen = o.get("config").and_then(|c| crate::core_envs::chosen_env_config(ws, be_root_dir(o), c));
                 o.shift_remove("config");
+                let mut kept = chosen.unwrap_or_default();
                 if let Some(r) = keep {
-                    o.insert("config".into(), json!({ "teambit.component/remove": r }));
+                    kept.insert("teambit.component/remove".into(), r);
+                }
+                if !kept.is_empty() {
+                    o.insert("config".into(), Value::Object(kept));
                 }
             }
         }
@@ -3495,6 +3502,11 @@ pub(crate) fn new_component_base(repo: &Repository, ctx: &crate::fs_version::Wor
         }
     }
     Ok(Version { hash: String::new(), value: skeleton(exts) })
+}
+
+/// An entry's rootDir, from its raw object.
+fn be_root_dir(o: &Map<String, Value>) -> &str {
+    o.get("rootDir").and_then(|r| r.as_str()).unwrap_or_default()
 }
 
 /// ModelComponent.toObject key order (state before head); unknown keys keep their place after.
