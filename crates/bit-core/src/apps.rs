@@ -986,6 +986,10 @@ mod tests {
         assert_eq!(app_name("const p = { name: 'proxy' };\nconst app = SvelteApp.from({\n  appName: 'sv',\n});\nexport default app;").as_deref(), Some("sv"));
         // an exported helper: the export whose type names an App wins
         assert_eq!(app_name("export const guard = { name: 'guard' };\nexport const Web: ReactAppOptions = { name: 'web' };").as_deref(), Some("web"));
+        // a typed `const` (not exported) the file default-exports by name, after a named middleware with a `path`,
+        // and functions with object literals of their own above it
+        let typed_default = "const esmRequire = createRequire(import.meta.url);\nfunction readToken() {\n  return process.env.T;\n}\nconst apiRelay = {\n  context: ['/api-relay/graphql'],\n  target: 'https://api.example.com',\n  on: { proxyReq: (r) => r.setHeader('a', readToken()) },\n};\nfunction isAllowed(origin) {\n  return !origin;\n}\nconst relayGuard = {\n  name: 'api-relay-guard',\n  path: '/api-relay',\n  middleware: (req, res, next) => next(),\n};\n\nconst webApp: ReactRspackAppOptions = {\n  name: 'web-app',\n  clientRoot: esmRequire.resolve('./client.app-root.js'),\n  ssr: false,\n  deploy: Pages.deploy({ projectName: 'web-app', domains: { staging: 'pre.example.com' } }),\n  transformers: [\n    (c) => {\n      c.raw.devServer.setupMiddlewares = (m) => { m.unshift(relayGuard); return m; };\n      return c;\n    },\n  ],\n};\n\nexport default webApp;\n";
+        assert_eq!(app_name(typed_default).as_deref(), Some("web-app"));
         // a type annotation with `=>` and `;` in it
         assert_eq!(app_name("const h = { name: 'h' };\nexport const A: { f: () => void; name: string } = { name: 'a', f: () => {} };").as_deref(), Some("a"));
         // no exported object: the first `name` in the file, as before
