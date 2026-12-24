@@ -11,6 +11,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
 
+### Fixed
+
+- `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
+  `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
+  so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
+  version the workspace moves to now comes with its dependency graph.
+
 ## [0.1.0-beta.5] - 2026-12-23
 
 Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without
