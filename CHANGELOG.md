@@ -10,9 +10,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
-  `@version` dropped. As in Bit, this is the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>`
-  pins the env at its latest version. Until now such a version reached bit.cloud, which refused it only when storing
-  the export it had queued, and the scope's export queue stayed busy for everyone.
+  `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
 - bitx never writes a version that bit.cloud would refuse to store. Every check of Bit's version validator runs
   before `snap` and `tag` write a version, with Bit's own error messages: component ids without a version, file
   paths and names, duplicated files, extensions and artifacts, dependencies and flattened dependencies, package names,
