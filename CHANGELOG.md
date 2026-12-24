@@ -26,6 +26,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A component no longer records itself as one of its own aspects, as in Bit. This happened to an env when a
   workspace.jsonc variant set the env as an aspect on `*`. bit.cloud refused such a version because the aspect was
   missing from its flattened dependencies.
+- `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
+  dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
+  75 s to under 1 s.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the

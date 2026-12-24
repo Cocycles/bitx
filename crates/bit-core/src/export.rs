@@ -478,6 +478,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     // addReferencedSnapsIfPossible)
     {
         // (legacy exports scope by scope: only a dependency exported to the same scope as its dependent)
+        let squashed_heads: std::cell::RefCell<HashMap<usize, bool>> = Default::default();
+        let plan_index: HashMap<(&str, &str), usize> = plans.iter().enumerate().map(|(i, p)| ((p.id.scope.as_str(), p.id.name.as_str()), i)).collect();
         let extra: Vec<(usize, String)> = plans
             .iter()
             .filter_map(|p| crate::models::Version::load(&repo, &p.head).ok().flatten().map(|v| (p.id.scope.clone(), v)))
@@ -487,10 +489,14 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                 if lane_id.is_none() && scope != dependent_scope {
                     return None;
                 }
-                let idx = plans.iter().position(|p| p.id.scope == scope && p.id.name == name)?;
-                // only after a squash took snaps out of the dependency's own history (its head is squashed)
-                let dep_squashed = crate::models::Version::load(&repo, &plans[idx].head).ok().flatten().is_some_and(|hv| hv.value.get("squashed").is_some_and(|x| !x.is_null()));
-                (dep_squashed && crate::hash::is_hash(ver) && plans[idx].head != ver && !plans[idx].versions.iter().any(|x| x == ver) && repo.has(ver)).then(|| (idx, ver.to_string()))
+                let idx = *plan_index.get(&(scope, name))?;
+                if !crate::hash::is_hash(ver) || plans[idx].head == ver || plans[idx].versions.iter().any(|x| x == ver) {
+                    return None;
+                }
+                // only after a squash took snaps out of the dependency's own history (its head is squashed) - loaded
+                // last, once per dependency: every dependent's flattened dependencies name it
+                let dep_squashed = *squashed_heads.borrow_mut().entry(idx).or_insert_with(|| crate::models::Version::load(&repo, &plans[idx].head).ok().flatten().is_some_and(|hv| hv.value.get("squashed").is_some_and(|x| !x.is_null())));
+                (dep_squashed && repo.has(ver)).then(|| (idx, ver.to_string()))
             })
             .collect();
         for (idx, ver) in extra {
@@ -1094,6 +1100,7 @@ fn own_failed_export(repo: &Repository, scope: &str, current: &str) -> Option<St
 fn check_versions(repo: &Repository, plans: &[Plan], opts: &ExportOptions, lane: Option<&Lane>) -> Result<VersionCheck> {
     let mut check = VersionCheck::default();
     let mut seen: HashSet<String> = HashSet::new();
+    let (started, mut validating) = (std::time::Instant::now(), std::time::Duration::ZERO);
     for p in plans {
         let mut hashes: Vec<String> = opts.resend.iter().filter(|(id, _)| *id == p.id).map(|(_, v)| v.clone()).collect();
         if let (Some(l), Some(mh)) = (lane, p.model.head()) {
@@ -1112,12 +1119,16 @@ fn check_versions(repo: &Repository, plans: &[Plan], opts: &ExportOptions, lane:
             let v = obj.json_value()?;
             check.checked += 1;
             let version = p.model.display_version(&h);
-            if let Err(errors) = crate::version_validator::validate_version(&v, &h, Some(crate::version_validator::Of { id: &id, version: &version })) {
+            let t = std::time::Instant::now();
+            let result = crate::version_validator::validate_version(&v, &h, Some(crate::version_validator::Of { id: &id, version: &version }));
+            validating += t.elapsed();
+            if let Err(errors) = result {
                 let fix = format!("Undo the snap ({BIT} reset {id}). {}", crate::snap::fix_hint(&p.id, &v, "then snap and export again"));
                 check.invalid.push(InvalidVersion { id: p.id.clone(), version, errors, fix });
             }
         }
     }
+    crate::progress::log(&format!("export: {} versions checked in {:?} ({validating:?} validating), {} invalid", check.checked, started.elapsed(), check.invalid.len()));
     Ok(check)
 }
 
