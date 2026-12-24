@@ -1403,7 +1403,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.prune_deferred > 0 {
         cleanup.push(format!("{} no longer needed, kept while an app runs ({BIT} run): restart it to use the new versions", thousands(r.prune_deferred)));
     }
-    if r.skipped_other_platforms > 0 {
+    // (packages built for other operating systems or CPUs: skipped as pnpm skips them, nothing to act on: --verbose)
+    if verbose && r.skipped_other_platforms > 0 {
         cleanup.push(format!("{} skipped (native builds for other platforms)", thousands(r.skipped_other_platforms)));
     }
     let label = |l: &str| st.dim(&format!("{l:<10}"));

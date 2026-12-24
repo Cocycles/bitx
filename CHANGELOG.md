@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+
 ## [0.1.0-beta.5] - 2026-12-23
 
 Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without
