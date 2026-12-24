@@ -51,6 +51,9 @@ pub struct PipelineOptions {
     /// components (bare ids) the tester task leaves out: their package's own test script runs instead, as `bitx test`
     /// runs it
     pub script_tested: Vec<String>,
+    /// the components' own aspects (their Versions' extensions, an app type's aspect among them) loaded before the
+    /// pipeline, failing it when one can't be - legacy's sign loads them (a sign's workspace configures none)
+    pub load_component_aspects: bool,
 }
 
 /// A component's capsule: its dir, and its package's name (what the other capsules require it by).
@@ -2199,6 +2202,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
         "tasks": opts.tasks,
         "loose": opts.loose,
         "scriptTested": opts.script_tested,
+        "loadComponentsAspects": opts.load_component_aspects,
         // the slow tasks' results kept between builds (crate::task_cache), asked for with `cache` messages
         "taskCache": crate::task_cache::enabled_for(ws),
         // compile output reused too (opt-in)

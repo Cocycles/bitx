@@ -1479,7 +1479,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
     }
     sum.phase("build");
     section(st, "🔨 Building in this CI job (--build)");
-    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new() };
+    let pipeline = bit_core::build_pipeline::PipelineOptions { deploy: Some(deploy), skip_tests: b.skip_tests, skip_tasks: sum.skip_tasks.clone(), tasks: Vec::new(), loose: b.loose, script_tested: Vec::new(), load_component_aspects: false };
     let opts = bit_core::local_build::BuildOptions { pipeline: Some(pipeline), env_compiler: false, env_tasks: Default::default() };
     let r = crate::remote_cmds::run_local_build(&ws()?, st, versions, &opts, !b.ignore_build_errors)?;
     let failed = r.failed.len();
