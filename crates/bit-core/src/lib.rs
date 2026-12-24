@@ -43,6 +43,7 @@ pub mod api_rust;
 pub mod api_python;
 pub mod api_java;
 pub mod api_kotlin;
+pub mod api_schema;
 pub mod units;
 pub mod account;
 pub mod add;

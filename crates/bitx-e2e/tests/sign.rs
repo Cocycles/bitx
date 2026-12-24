@@ -489,9 +489,24 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.semantics/schema:ExtractSchema"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
     assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+    // its API schema, recorded as legacy's ExtractSchema records it: what Bit Cloud's API reference reads
+    let schema = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractSchema").unwrap_or_else(|| panic!("no schema artifact: {data}"));
+    assert_eq!((schema["name"].as_str(), schema["generatedBy"].as_str(), schema["files"][0]["relativePath"].as_str()), (Some("schema"), Some("teambit.semantics/schema"), Some("artifacts/schema.json")), "{schema}");
+    let api = cat(&h, &scope, &format!("cat-object {}", schema["files"][0]["file"].as_str().unwrap()));
+    assert_eq!(api["__schema"], "APISchema", "{api}");
+    assert_eq!(api["componentId"]["name"], "money", "{api}");
+    let fmt = &api["module"]["exports"][0];
+    assert_eq!((fmt["__schema"].as_str(), fmt["name"].as_str(), fmt["signature"].as_str()), (Some("FunctionLikeSchema"), Some("fmt"), Some("def fmt(amount: int) -> str")), "{api}");
+    assert_eq!(fmt["location"]["filePath"], "src/acme_money/__init__.py", "{api}");
+    // and bitx's own API model beside it, under its own task name (legacy reads the schema task's first file)
+    let model = data["artifacts"].as_array().unwrap().iter().find(|a| a["task"]["id"] == "teambit.semantics/schema" && a["task"]["name"] == "ExtractApi").unwrap_or_else(|| panic!("no api artifact: {data}"));
+    assert_eq!((model["name"].as_str(), model["files"][0]["relativePath"].as_str()), (Some("api"), Some("artifacts/api.json")), "{model}");
+    let model = cat(&h, &scope, &format!("cat-object {}", model["files"][0]["file"].as_str().unwrap()));
+    assert_eq!((model["format"].as_str(), model["language"].as_str()), (Some("bitx-api/1"), Some("python")), "{model}");
+    assert_eq!((model["items"][0]["name"].as_str(), model["items"][0]["kind"].as_str(), model["items"][0]["signature"].as_str()), (Some("fmt"), Some("function"), Some("fmt(amount: int): str")), "{model}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
@@ -606,7 +621,7 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.semantics/schema:ExtractSchema"], "{data}");
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }

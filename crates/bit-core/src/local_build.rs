@@ -255,7 +255,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
         // (a pipeline skipping tests: every task but the tests)
         let only: Vec<String> = match &opts.pipeline {
-            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate", "schema"].iter().map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
         let mut core_report = build_core(ws, &items, &only)?;
@@ -436,6 +436,8 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     // 1b. the schema (env-compiler builds: what legacy's ExtractSchema records), bitx's native extractor on each
     // component's own files - a schema that can't be extracted is a warning, as legacy's task reports it
     let mut schemas: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
+    // (and bitx's API model beside it: its native reader on the component's files, as `bitx api` reads them)
+    let mut apis: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (schema)", 0);
         let start = now();
@@ -465,6 +467,11 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                 capsule_tsconfig(ws, id, &dir)?;
                 let deps = schema_deps(&v);
                 let formatter = snippet_formatter(ws, &v, &mut formatters);
+                let api = crate::api::package_api(&id.to_string(), &ws.root.join(entry.root_dir()), &main);
+                let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
+                if let Ok(text) = crate::json::stringify_indent(&crate::api_schema::api_model(language, &api.main_file, &api.items, &api.problems), 2) {
+                    apis.insert(id.clone(), text.into_bytes());
+                }
                 Ok(crate::ui::artifacts::extract_component_schema(&ws.root, &dir, &main, &files, &json!({ "scope": id.scope, "name": id.name, "version": version }), &deps, &formatter)?.into_bytes())
             })();
             match warning {
@@ -517,13 +524,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
             // with its errors and the artifacts of the tasks that ran - no package
             if opts.env_compiler {
-                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), true, false) {
+                if let Err(e) = pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), apis.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), true, false) {
                     crate::progress::log(&format!("recording the failed build of {id}: {e:#}"));
                 }
             }
             continue;
         }
-        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), opts.env_compiler, true) {
+        match pack_and_store(ws, &repo, id, hash, &report.tasks, schemas.get(id).map(Vec::as_slice), apis.get(id).map(Vec::as_slice), previews.get(id).map(Vec::as_slice), opts.env_compiler, true) {
             Ok(pkg) => {
                 report.built.push((id.clone(), pkg));
                 pack.components.push((id.clone(), Vec::new()));
@@ -1088,7 +1095,7 @@ pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPac
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
 #[allow(clippy::too_many_arguments)]
-fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, as_capsule: bool, pack_it: bool) -> Result<String> {
+fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str, tasks: &[TaskRun], schema: Option<&[u8]>, api: Option<&[u8]>, preview: Option<&[(String, Vec<u8>)]>, as_capsule: bool, pack_it: bool) -> Result<String> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| format!("0.0.0-{hash}"));
@@ -1161,11 +1168,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         artifacts.push(json!({ "name": c.artifact, "generatedBy": c.generated_by, "storage": "default", "task": { "id": COMPILER.0, "name": c.task }, "files": files }));
     }
     if let Some(bytes) = schema {
-        let obj = RawObject::source(bytes.to_vec());
-        let (aspect, task) = crate::build_pipeline::SCHEMA_TASK;
-        let (artifact, path) = crate::build_pipeline::SCHEMA_ARTIFACT;
-        artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] }));
-        repo.write(&obj)?;
+        artifacts.extend(schema_artifacts(repo, bytes.to_vec(), api.map(<[u8]>::to_vec))?);
     }
     if let Some(files) = preview.filter(|f| !f.is_empty()) {
         let mut list = Vec::new();
@@ -1570,6 +1573,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             native: true,
         };
         let out = out_root.join(lang);
+        // (this group's tasks: what each of its Versions' pipeline report lists)
+        let group_start = report.tasks.len();
         let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
         let not_asked = "not among --tasks".to_string();
         let mut build_how: &str = "build";
@@ -1718,11 +1723,27 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 build_how = build_how_other;
             }
         }
+        // the API schema (legacy's ExtractSchema): each component's API as its env's reader reads it, for Bit Cloud's
+        // API reference - one that can't be read is a warning, as legacy's task reports it, never a failed build
+        let mut schemas: std::collections::HashMap<ComponentId, (Vec<u8>, Vec<u8>)> = std::collections::HashMap::new();
+        if wants("schema") {
+            let start = now();
+            for (id, hash, dir) in &list {
+                match core_schema(&repo, env, id, hash, &ws.root.join(dir)) {
+                    Ok((schema, api)) => {
+                        schemas.insert(id.clone(), (schema.into_bytes(), api.into_bytes()));
+                    }
+                    Err(e) => crate::progress::log(&format!("schema of {id}: {e:#}")),
+                }
+            }
+            let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
+            report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: task_env.clone(), start, end: now(), components: list.iter().map(|(id, _, _)| (id.clone(), Vec::new())).collect(), skipped: None, native: true });
+        }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
             let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
             let failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
-            let pipeline: Vec<Value> = report.tasks.iter().rev().take(4).rev().map(|t| {
+            let pipeline: Vec<Value> = report.tasks[group_start..].iter().map(|t| {
                 let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
                 json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
             }).collect();
@@ -1740,6 +1761,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
+            // its schema, where legacy's task records it, and bitx's API model beside
+            if let Some((schema, api)) = schemas.remove(id) {
+                artifacts.extend(schema_artifacts(&repo, schema, Some(api))?);
+            }
             set_build_data(&mut v, artifacts, pipeline, Vec::new());
             if !failed_why.is_empty() {
                 v.value["buildStatus"] = json!("failed");
@@ -1753,6 +1778,45 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     let _ = std::fs::remove_dir_all(&out_root);
     report.ms = t0.elapsed().as_millis();
     Ok(report)
+}
+
+/// The schema artifact (legacy's ExtractSchema: `artifacts/schema.json`) and, when there's one, bitx's API model
+/// (`api_schema::API_ARTIFACT`: `artifacts/api.json`, its own task name - legacy reads the schema task's first
+/// file), their files written to the scope.
+fn schema_artifacts(repo: &Repository, schema: Vec<u8>, api: Option<Vec<u8>>) -> Result<Vec<Value>> {
+    let (aspect, task) = crate::build_pipeline::SCHEMA_TASK;
+    let (artifact, path) = crate::build_pipeline::SCHEMA_ARTIFACT;
+    let obj = RawObject::source(schema);
+    let mut out = vec![json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] })];
+    repo.write(&obj)?;
+    if let Some(api) = api {
+        let (artifact, task, path) = crate::api_schema::API_ARTIFACT;
+        let obj = RawObject::source(api);
+        out.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": path, "file": obj.hash }] }));
+        repo.write(&obj)?;
+    }
+    Ok(out)
+}
+
+/// A core env component's API schema (`api_schema`) and API model (`api_model`): its API read from its directory by
+/// its env's reader, under its id at the version being built. A reader that couldn't run (no Python) gives none: an
+/// error, not an empty API.
+fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &ComponentId, hash: &str, dir: &Path) -> Result<(String, String)> {
+    let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+    let main = v.main_file().unwrap_or_default().to_string();
+    let model = crate::models::ModelComponent::load(repo, id)?;
+    let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.to_string());
+    let mut problems = Vec::new();
+    let items = env.api(dir, &main, &mut problems);
+    if items.is_empty() {
+        if let Some((file, why)) = problems.first() {
+            return Err(anyhow!("{file}: {why}"));
+        }
+    }
+    let language = env.toolchain().language().to_lowercase();
+    let schema = crate::api_schema::api_schema_text(&json!({ "scope": id.scope, "name": id.name, "version": version }), &main, &language, &items);
+    let api = crate::json::stringify_indent(&crate::api_schema::api_model(&language, &main, &items, &problems), 2)?;
+    Ok((schema, api))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

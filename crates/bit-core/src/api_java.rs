@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use crate::api::{ApiItem, ApiMember};
+use crate::api::{ApiItem, ApiMember, ApiParam, ApiReference};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tok {
@@ -22,17 +22,53 @@ pub(crate) enum Tok {
     Newline,
 }
 
-fn tokenize(src: &str) -> Vec<Tok> {
-    tokenize_with(src, false)
-}
-
 /// `newlines`: line breaks as tokens (Kotlin's statements end at them)
 pub(crate) fn tokenize_with(src: &str, newlines: bool) -> Vec<Tok> {
+    lex(src, newlines).0
+}
+
+/// What the API reference reads beside the tokens: each token's line, and the Javadoc before a token (by its index).
+#[derive(Default)]
+struct Meta {
+    lines: Vec<u32>,
+    docs: std::collections::HashMap<usize, String>,
+}
+
+impl Meta {
+    fn line(&self, tok: usize) -> Option<u32> {
+        self.lines.get(tok).copied()
+    }
+    fn doc(&self, tok: usize) -> Option<String> {
+        self.docs.get(&tok).cloned()
+    }
+}
+
+/// A Javadoc's text: the `/**`, `*/` and each line's leading `*` dropped.
+fn javadoc_text(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().map(|l| l.trim()).map(|l| l.strip_prefix('*').map(|x| x.strip_prefix(' ').unwrap_or(x)).unwrap_or(l)).collect();
+    let text = lines.join("\n").trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn lex(src: &str, newlines: bool) -> (Vec<Tok>, Meta) {
     let b: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
+    let mut meta = Meta::default();
+    let mut line: u32 = 1;
+    let mut counted = 0;
+    let mut pending: Option<String> = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        let (at, had) = (i, out.len());
+        // a Javadoc (`/** … */`, not `/**/`): the next token's
+        if c == '/' && b.get(i + 1) == Some(&'*') && b.get(i + 2) == Some(&'*') && b.get(i + 3) != Some(&'/') {
+            let mut j = i + 3;
+            while j + 1 < b.len() && !(b[j] == '*' && b[j + 1] == '/') {
+                j += 1;
+            }
+            pending = javadoc_text(&b[i + 3..j.min(b.len())].iter().collect::<String>());
+        }
         if c == '\n' && newlines {
             if out.last() != Some(&Tok::Newline) {
                 out.push(Tok::Newline);
@@ -86,8 +122,16 @@ pub(crate) fn tokenize_with(src: &str, newlines: bool) -> Vec<Tok> {
             out.push(Tok::Sym(c));
             i += 1;
         }
+        if out.len() > had {
+            line += b[counted..at].iter().filter(|c| **c == '\n').count() as u32;
+            counted = at;
+            meta.lines.push(line);
+            if let Some(d) = pending.take() {
+                meta.docs.insert(out.len() - 1, d);
+            }
+        }
     }
-    out
+    (out, meta)
 }
 
 const MODIFIERS: &[&str] = &["public", "protected", "private", "static", "final", "abstract", "native", "synchronized", "transient", "volatile", "strictfp", "default", "sealed", "non-sealed"];
@@ -95,6 +139,8 @@ const MODIFIERS: &[&str] = &["public", "protected", "private", "static", "final"
 struct Parser<'a> {
     t: &'a [Tok],
     i: usize,
+    /// the annotations the last `modifiers` read, as written (`@Override`, `@Deprecated(since = "2")`)
+    annots: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -139,8 +185,10 @@ impl<'a> Parser<'a> {
     /// Annotations (`@X`, `@a.b.X(…)`) and modifiers: the modifiers seen.
     fn modifiers(&mut self) -> Vec<String> {
         let mut out = Vec::new();
+        self.annots.clear();
         loop {
             if self.at_sym('@') && self.t.get(self.i + 1) != Some(&Tok::Ident("interface".into())) {
+                let at = self.i;
                 self.i += 1;
                 while self.ident().is_some() {
                     self.i += 1;
@@ -153,6 +201,7 @@ impl<'a> Parser<'a> {
                 if self.at_sym('(') {
                     self.skip_group();
                 }
+                self.annots.push(render(&self.t[at..self.i]));
             } else if let Some(m) = self.ident().filter(|m| MODIFIERS.contains(m)) {
                 out.push(m.to_string());
                 self.i += 1;
@@ -212,7 +261,7 @@ fn params(toks: &[Tok]) -> Vec<(String, String, bool)> {
     let mut depth = 0i32;
     let mut cur: Vec<Tok> = Vec::new();
     let mut flush = |cur: &mut Vec<Tok>| {
-        let mut p = Parser { t: cur, i: 0 };
+        let mut p = Parser { t: cur, i: 0, annots: Vec::new() };
         p.modifiers();
         let rest: Vec<Tok> = cur[p.i..].to_vec();
         cur.clear();
@@ -264,6 +313,11 @@ struct Member {
     ty: String,
     is_static: bool,
     optional: bool,
+    /// the API reference's: its modifiers and annotations as written, its Javadoc, its line
+    mods: Vec<String>,
+    annots: Vec<String>,
+    doc: Option<String>,
+    line: Option<u32>,
 }
 
 struct TypeDecl {
@@ -272,10 +326,41 @@ struct TypeDecl {
     header: String,
     members: Vec<Member>,
     public: bool,
+    mods: Vec<String>,
+    annots: Vec<String>,
+    doc: Option<String>,
+    line: Option<u32>,
+    /// a record's header with its components (`record Range(long from, long to)`): its declaration as written
+    written: Option<String>,
+}
+
+/// `record Pair<A, B> implements X` with its components after the name and type parameters.
+fn record_header(header: &str, name: &str, components: &[(String, String, bool)]) -> String {
+    let rest = header.strip_prefix(&format!("record {name}")).unwrap_or("");
+    let mut depth = 0;
+    let mut cut = 0;
+    if rest.starts_with('<') {
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    let comps: Vec<String> = components.iter().map(|(n, ty, va)| format!("{ty}{} {n}", if *va { "..." } else { "" })).collect();
+    format!("record {name}{}({}){}", &rest[..cut], comps.join(", "), &rest[cut..])
 }
 
 /// One type declaration at the current token (its keyword next): itself and its nested types.
-fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, out: &mut Vec<TypeDecl>) {
+/// `meta`, `start`: the file's token lines and Javadocs, and the token the declaration starts at (its modifiers').
+fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, out: &mut Vec<TypeDecl>, meta: &Meta, start: usize) {
+    // (read by the `modifiers` call just before)
+    let annots = std::mem::take(&mut p.annots);
     let kw = match p.ident() {
         Some("class") => "class",
         Some("interface") => "interface",
@@ -319,11 +404,19 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
         header: format!("{} {name}{}{}", if kw == "@interface" { "@interface" } else { kw }, if header_toks.first().is_some_and(|t| *t == Tok::Sym('<')) { "" } else { " " }, render(&header_toks)).trim().to_string(),
         members: Vec::new(),
         public,
+        mods: mods.to_vec(),
+        annots,
+        doc: meta.doc(start),
+        line: meta.line(start),
+        written: None,
     };
     if kw == "record" {
-        decl.members.push(Member { name: "constructor".into(), kind: "constructor", params: Some(components.clone()), ty: String::new(), is_static: false, optional: false });
+        decl.written = Some(record_header(&decl.header, &name, &components));
+    }
+    if kw == "record" {
+        decl.members.push(Member { name: "constructor".into(), kind: "constructor", params: Some(components.clone()), ty: String::new(), is_static: false, optional: false, mods: vec!["public".into()], annots: Vec::new(), doc: None, line: decl.line });
         for (n, ty, _) in &components {
-            decl.members.push(Member { name: n.clone(), kind: "method", params: Some(Vec::new()), ty: ty.clone(), is_static: false, optional: false });
+            decl.members.push(Member { name: n.clone(), kind: "method", params: Some(Vec::new()), ty: ty.clone(), is_static: false, optional: false, mods: vec!["public".into()], annots: Vec::new(), doc: None, line: decl.line });
         }
     }
     if !p.at_sym('{') {
@@ -335,6 +428,7 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
     // an enum's constants come first, up to `;` (or the body's end)
     if kw == "enum" {
         loop {
+            let at = p.i;
             p.modifiers();
             match p.peek() {
                 Some(Tok::Ident(c)) => {
@@ -346,7 +440,7 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
                     if p.at_sym('{') {
                         p.skip_group();
                     }
-                    decl.members.push(Member { name: c, kind: "property", params: None, ty: String::new(), is_static: true, optional: false });
+                    decl.members.push(Member { name: c, kind: "property", params: None, ty: String::new(), is_static: true, optional: false, mods: Vec::new(), annots: std::mem::take(&mut p.annots), doc: meta.doc(at), line: meta.line(at) });
                     if p.at_sym(',') {
                         p.i += 1;
                         continue;
@@ -382,10 +476,11 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
         }
         let start = p.i;
         let mods = p.modifiers();
+        let annots = p.annots.clone();
         let visible = if interface { !mods.iter().any(|m| m == "private") } else { mods.iter().any(|m| m == "public" || m == "protected") };
         if matches!(p.ident(), Some("class" | "interface" | "enum" | "record")) || (p.at_sym('@') && p.t.get(p.i + 1) == Some(&Tok::Ident("interface".into()))) {
             let mut inner = Vec::new();
-            type_decl(p, &mods, &full, interface, &mut inner);
+            type_decl(p, &mods, &full, interface, &mut inner, meta, start);
             nested.extend(inner.into_iter().map(|mut d| {
                 d.public &= visible || interface;
                 d
@@ -426,7 +521,7 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
             let has_body = p.t.get(p.i.saturating_sub(1)) == Some(&Tok::Sym('}'));
             let optional = interface && (mods.iter().any(|m| m == "default" || m == "static") || (kw == "@interface" && !has_body && head_has_default(p, start)));
             if visible {
-                decl.members.push(Member { name: if constructor { "constructor".into() } else { member }, kind: if constructor { "constructor" } else { "method" }, params: Some(ps), ty, is_static, optional });
+                decl.members.push(Member { name: if constructor { "constructor".into() } else { member }, kind: if constructor { "constructor" } else { "method" }, params: Some(ps), ty, is_static, optional, mods: mods.clone(), annots: annots.clone(), doc: meta.doc(start), line: meta.line(start) });
             }
             continue;
         }
@@ -451,7 +546,7 @@ fn type_decl(p: &mut Parser, mods: &[String], prefix: &str, in_interface: bool, 
         }
         if visible {
             for n in names {
-                decl.members.push(Member { name: n, kind: "property", params: None, ty: ty.clone(), is_static: is_static || interface, optional: false });
+                decl.members.push(Member { name: n, kind: "property", params: None, ty: ty.clone(), is_static: is_static || interface, optional: false, mods: mods.clone(), annots: annots.clone(), doc: meta.doc(start), line: meta.line(start) });
             }
         }
     }
@@ -466,8 +561,8 @@ fn head_has_default(p: &Parser, start: usize) -> bool {
 
 /// The public types of one source file.
 fn file_types(src: &str) -> Vec<TypeDecl> {
-    let toks = tokenize(src);
-    let mut p = Parser { t: &toks, i: 0 };
+    let (toks, meta) = lex(src, false);
+    let mut p = Parser { t: &toks, i: 0, annots: Vec::new() };
     let mut out = Vec::new();
     while p.peek().is_some() {
         if matches!(p.ident(), Some("package" | "import")) {
@@ -482,7 +577,7 @@ fn file_types(src: &str) -> Vec<TypeDecl> {
         let before = p.i;
         let mods = p.modifiers();
         if matches!(p.ident(), Some("class" | "interface" | "enum" | "record")) || p.at_sym('@') {
-            type_decl(&mut p, &mods, "", false, &mut out);
+            type_decl(&mut p, &mods, "", false, &mut out, &meta, before);
         } else if p.i == before {
             p.i += 1;
         }
@@ -566,9 +661,11 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
                 None if m.ty.is_empty() => key.clone(),
                 None => format!("{key}: {}", m.ty),
             };
-            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None }
+            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None, doc: m.doc.clone(), reference: member_reference(m, &t.name) }
         })
         .collect();
+    let doc = t.doc.clone();
+    let reference = ApiReference { declaration: Some(with_mods(&t.mods, t.written.as_deref().unwrap_or(&t.header))), line: t.line, decorators: t.annots.clone(), ..Default::default() };
     ApiItem {
         name: t.name,
         kind: t.kind.to_string(),
@@ -577,8 +674,38 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
         summary: t.header,
         consumer_implemented: t.kind == "interface",
         members,
+        doc,
+        reference,
         ..Default::default()
     }
+}
+
+/// `public static final` before `rest`, as written (annotations aren't kept).
+fn with_mods(mods: &[String], rest: &str) -> String {
+    if mods.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{} {rest}", mods.join(" "))
+    }
+}
+
+/// A member's API reference: its declaration as Java writes it (`public static String fmt(int amount, String... rest)`),
+/// its parameters, its type and line.
+fn member_reference(m: &Member, type_name: &str) -> ApiReference {
+    let simple = type_name.rsplit('.').next().unwrap_or(type_name);
+    let (declaration, params) = match &m.params {
+        Some(ps) => {
+            let written: Vec<String> = ps.iter().map(|(n, ty, va)| format!("{ty}{} {n}", if *va { "..." } else { "" })).collect();
+            let name = if m.kind == "constructor" { simple } else { m.name.as_str() };
+            let head = if m.ty.is_empty() { name.to_string() } else { format!("{} {name}", m.ty) };
+            let params = ps.iter().map(|(n, ty, va)| ApiParam { name: n.clone(), ty: Some(ty.clone()), rest: *va, ..Default::default() }).collect();
+            (with_mods(&m.mods, &format!("{head}({})", written.join(", "))), params)
+        }
+        // an enum's constant: its name
+        None if m.ty.is_empty() => (m.name.clone(), Vec::new()),
+        None => (with_mods(&m.mods, &format!("{} {}", m.ty, m.name)), Vec::new()),
+    };
+    ApiReference { declaration: Some(declaration), line: m.line, params, ty: (!m.ty.is_empty()).then(|| m.ty.clone()), decorators: m.annots.clone() }
 }
 
 #[cfg(test)]

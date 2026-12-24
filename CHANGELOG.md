@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- Python, Java and Rust components get Bit Cloud's API Reference: `tag --build` and `sign` record their API schema
+  (`artifacts/schema.json`, legacy's ExtractSchema artifact) from the language's own API reader - functions with their
+  parameters and defaults, classes, structs and records with their members, interfaces, Protocols and traits, enums,
+  constants, type aliases, doc comments - with the language's own signatures. What the schema has no node for (a
+  Rust variant's fields, trait impls, macros, decorators, annotations) is kept in fields Bit Cloud ignores today
+  (`docs/api-reference-languages.md`).
 - bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
   (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
   tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
