@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+
 ### Fixed
 
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
@@ -21,13 +26,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
   export.
-### Changed
-
-- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
-  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
-
-### Fixed
-
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
