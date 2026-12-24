@@ -146,17 +146,34 @@ function shareIdentical(ts, opts, host, group) {
     }
     return out;
   };
-  // A file that adds to declarations elsewhere - a module augmentation (`declare module './opts'`), `declare global`, a
-  // script's globals, types pulled in by `/// <reference types>` - would add to a shared file's declarations from one
-  // version only, and that addition would then be both versions': with one anywhere in either version, nothing is
-  // shared.
-  const merges = (file, text) => {
-    if (/\bdeclare\s+(module|global)\b/.test(text) || /\/\/\/\s*<reference\s+(types|path|lib)\b/.test(text)) return true;
+  // What a file adds to declarations elsewhere, read from its syntax: the modules it augments or declares (`declare
+  // module './opts'`, `module './opts'` in a .d.ts, a comment between the words - any module declaration named by a
+  // string), and whether it adds to the globals itself (`declare global`, or a script: its declarations are global).
+  // A module it augments that a file of the trees resolves to can't be shared: the augmentation is one version's, and
+  // a shared declaration would carry it into the other. (JSON adds to nothing; null: the file couldn't be read as code.)
+  const additions = (file, text) => {
+    if (/\.json$/i.test(file)) return { modules: [], globals: false };
     try {
-      return !ts.isExternalModule(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false));
+      const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+      const modules = [];
+      let globals = !ts.isExternalModule(sf);
+      for (const st of sf.statements) {
+        if (!ts.isModuleDeclaration(st)) continue;
+        if (st.flags & ts.NodeFlags.GlobalAugmentation) globals = true;
+        else if (ts.isStringLiteral(st.name)) modules.push(st.name.text);
+      }
+      return { modules, globals };
     } catch {
-      return true;
+      return null;
     }
+  };
+  // each module name a file augments, from that file: resolved below, once the old files and their counterparts are known
+  const augmented = [];
+  const note = (file, text) => {
+    const a = additions(file, text);
+    if (!a) return false;
+    for (const name of a.modules) augmented.push({ file, name });
+    return a;
   };
   // (the workspace's files the new entries reach, in the workspace and out of its installed packages: one added in the
   // new version may augment too)
@@ -173,7 +190,7 @@ function shareIdentical(ts, opts, host, group) {
       const bytes = read(f);
       if (!bytes) continue;
       const text = bytes.toString('utf8');
-      if (merges(f, text)) return shared;
+      if (!note(f, text)) return shared;
       for (const t of targets(f, text)) if (t.file && inNew(t.file) && !oldTreeOf(t.file)) queue.push(t.file);
     }
   }
@@ -194,7 +211,11 @@ function shareIdentical(ts, opts, host, group) {
       if (!bytes) continue;
     }
     const text = bytes.toString('utf8');
-    if (merges(f, text)) return shared;
+    const added = note(f, text);
+    if (!added) return shared;
+    // (a file adding to the globals - `declare global`, a script - is the version's own: the globals are one scope of
+    // the program, where each version's copy adds what it adds)
+    if (added.globals) bad.add(f);
     const fromOld = targets(f, text);
     const fromNew = node.twin && twinBytes ? new Map(targets(node.twin, text).map((t) => [t.key, t.file])) : new Map();
     for (const t of fromOld) {
@@ -206,6 +227,26 @@ function shareIdentical(ts, opts, host, group) {
         node.deps.push(t.file);
         queue.push(t.file);
       }
+    }
+  }
+  // the files the augmentations reach: not shared (an old one, or the old one a workspace file is the counterpart of);
+  // an installed package's is the same for both versions; a name that resolves nowhere may be an ambient module both
+  // versions' declarations merge into - then nothing is shared
+  const oldOfTwin = new Map();
+  for (const [f, n] of nodes) if (n.twin) oldOfTwin.set(n.twin, f);
+  for (const { file, name } of augmented) {
+    const reached = new Set();
+    for (const mode of modes) {
+      try {
+        const r = ts.resolveModuleName(name, file, opts, host, undefined, undefined, mode).resolvedModule;
+        const real = r && realOf(r.resolvedFileName);
+        if (real) reached.add(real);
+      } catch {}
+    }
+    if (!reached.size) return shared;
+    for (const t of reached) {
+      if (oldTreeOf(t)) bad.add(t);
+      else if (oldOfTwin.has(t)) bad.add(oldOfTwin.get(t));
     }
   }
   // a file importing one that isn't shared isn't either
@@ -492,8 +533,9 @@ function judge(ts, item, program) {
   // What a change takes from consumers that assignability alone misses, by the position the type is used in: a
   // shape consumers both create and read (an interface, a type alias, their members) both ways; a value consumers
   // read (a constant, a class's property) as an output; a function's parameters as inputs, its return as an output.
-  const memberLoss = (o, n, change, shape, readOnly) => {
-    const calls = (t) => checker.getSignaturesOfType(nonNull(t), ts.SignatureKind.Call);
+  // (`kind`: a class's construct signatures - its constructor's parameters - compared as a function's calls are)
+  const memberLoss = (o, n, change, shape, readOnly, kind = ts.SignatureKind.Call) => {
+    const calls = (t) => checker.getSignaturesOfType(nonNull(t), kind);
     const [oc, nc] = [calls(o), calls(n)];
     // a function, a method (an interface's too): its parameters and its return, signature by signature
     const callable = oc.length > 0 && nc.length > 0 && !objectLike(nonNull(o)) && !objectLike(nonNull(n));
@@ -534,14 +576,15 @@ function judge(ts, item, program) {
     }
     return null;
   };
-  // A class's public members (instance and static) old and new: one gone, or one whose type no longer fits as a class
-  // member is judged (a method's parameters narrowed; a property read, as the package sets it). `null` when none.
+  // A class's members old and new - public and protected (a subclass's API), instance and static - and its constructor:
+  // one gone, or one whose type no longer fits as a class member is judged (a method's or the constructor's parameters
+  // narrowed; a property read, as the package sets it). `null` when none.
   const classLoss = (name) => {
     const [os, ns] = [resolve(before.map.get(name)), resolve(after.map.get(name))];
     if (!os || !ns || !(os.flags & ts.SymbolFlags.Class) || !(ns.flags & ts.SymbolFlags.Class)) return null;
     const hidden = (p) => {
       const flags = ts.getDeclarationModifierFlagsFromSymbol ? ts.getDeclarationModifierFlagsFromSymbol(p) : 0;
-      return internalName(String(p.escapedName)) || String(p.escapedName).startsWith('_') || (flags & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0 || (p.valueDeclaration && p.valueDeclaration.name && ts.isPrivateIdentifier && ts.isPrivateIdentifier(p.valueDeclaration.name));
+      return internalName(String(p.escapedName)) || String(p.escapedName).startsWith('_') || (flags & ts.ModifierFlags.Private) !== 0 || (p.valueDeclaration && p.valueDeclaration.name && ts.isPrivateIdentifier && ts.isPrivateIdentifier(p.valueDeclaration.name));
     };
     const sides = [
       [checker.getDeclaredTypeOfSymbol(os), checker.getDeclaredTypeOfSymbol(ns), ''],
@@ -560,7 +603,8 @@ function judge(ts, item, program) {
         if (loss) return `${label}\`${name}.${member}\`: ${loss}`;
       }
     }
-    return null;
+    const ctor = memberLoss(sides[1][0], sides[1][1], { kind: 'constructor', parentKind: 'class' }, false, true, ts.SignatureKind.Construct);
+    return ctor ? `\`${name}\` constructor: ${ctor}` : null;
   };
   const out = [];
   // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its

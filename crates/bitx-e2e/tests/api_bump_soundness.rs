@@ -495,3 +495,98 @@ fn a_dependency_class_narrowed_makes_its_dependent_a_major() {
         assert_eq!(h.bitmap()["schema"]["version"], "3.0.0", "{what}: {out}");
     }
 }
+
+/// Module augmentations however they're written - `module './opts'` in a .d.ts (no `declare`), a comment between the
+/// words, `export declare module` - or reached however the augmenting file is (an import type, `import = require`),
+/// or there only in the old version: the augmented file is each version's own, and a member narrowed there is a major
+#[test]
+fn an_augmentation_however_written_or_reached_is_a_major() {
+    let opts = "export interface Options { a: string }\n";
+    let index = |import: &str, y: &str| format!("{import}\nimport type {{ Options }} from './opts';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let aug = |head: &str, b: &str| format!("export {{}};\n{head} './opts' {{\n  interface Options {{ b: {b} }}\n}}\n");
+    let cases: [(&str, &str, &str, &str); 5] = [
+        ("no declare, .d.ts", "aug.d.ts", "module", "import './aug';"),
+        ("a comment between", "aug.ts", "declare /* x */ module", "import './aug';"),
+        ("export declare, beside declare global", "aug.ts", "declare global { interface Window { q?: number } }\nexport declare /**/ module", "import './aug';"),
+        ("an import type", "aug.ts", "declare module", "type _A = typeof import('./aug');"),
+        ("import = require", "aug.ts", "declare module", "import A = require('./aug');"),
+    ];
+    for (what, file, head, import) in cases {
+        let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), (file, &aug(head, "string | number")), ("index.ts", &index(import, "string"))], &[(file, &aug(head, "string")), ("index.ts", &index(import, "string | number"))]) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+    // the augmenting file gone in the new version
+    let Some(ts) = typescript() else { return };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("ui/schema/opts.ts", opts);
+    h.write("ui/schema/aug.ts", &aug("declare module", "number"));
+    h.write("ui/schema/index.ts", &index("import './aug';", "string"));
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.remove("ui/schema/aug.ts");
+    h.write("ui/schema/index.ts", &index("", "string | number"));
+    let out = h.bit("tag -m changed --skip-build");
+    assert_eq!(h.bitmap()["schema"]["version"], "3.0.0", "old only: {out}");
+}
+
+/// An unchanged class with a private field deep in an export's options, the export's type now written out (a review
+/// for TypeScript): the files the versions share keep it one class - a patch - beside `declare global`, a theme
+/// augmentation of an installed package, or a JSON import. An augmentation of a file of the package stops only that.
+#[test]
+fn sharing_unchanged_files_survives_globals_package_augmentations_and_json() {
+    let errors = "export class HTTPError extends Error { #status = 0; get status(): number { return this.#status; } }\n";
+    let hooks = "import type { HTTPError } from './errors';\nexport type Hooks = { beforeError?: ((e: HTTPError) => HTTPError)[] };\nexport type Options = { retries?: number; hooks?: Hooks };\n";
+    let index = |extra: &str, ret: &str| format!("{extra}import type {{ Options }} from './hooks';\nexport type {{ Options }} from './hooks';\nexport {{ HTTPError }} from './errors';\nexport function f(o?: Options){ret} {{ }}\n");
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": true } }"#;
+    let cases: [(&str, Vec<(&str, &str)>, &str); 4] = [
+        ("nothing else", vec![], ""),
+        ("declare global", vec![("glob.ts", "export {};\ndeclare global { interface Window { myThing?: number } }\n")], "import './glob';\n"),
+        ("an installed package's theme", vec![("theme.ts", "export {};\ndeclare module 'some-lib' { interface Theme { color: string } }\n")], "import './theme';\n"),
+        ("a JSON import", vec![("data.json", "{ \"a\": 1 }\n")], "import data from './data.json';\nexport const size = data.a;\n"),
+    ];
+    for (what, files, extra) in cases {
+        let Some(ts) = typescript() else {
+            common::skipped_without_typescript(module_path!());
+            return;
+        };
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("node_modules/some-lib/package.json", r#"{ "name": "some-lib", "version": "1.0.0", "types": "index.d.ts" }"#);
+        h.write("node_modules/some-lib/index.d.ts", "export interface Theme {}\n");
+        h.write("ui/schema/tsconfig.json", tsconfig);
+        h.write("ui/schema/errors.ts", errors);
+        h.write("ui/schema/hooks.ts", hooks);
+        for (f, c) in &files {
+            h.write(&format!("ui/schema/{f}"), c);
+        }
+        h.write("ui/schema/index.ts", &index(extra, ""));
+        h.bit("add ui/schema");
+        h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+        h.write("ui/schema/index.ts", &index(extra, ": void"));
+        let out = h.bit("tag -m changed --skip-build");
+        assert_eq!(h.bitmap()["schema"]["version"], "2.0.1", "{what}: {out}");
+    }
+}
+
+/// A class's protected and static members and its constructor are compared too: a parameter narrowed through a `_`
+/// alias or an unexported interface, with a private field or without one, is a major
+#[test]
+fn a_class_constructor_protected_or_static_member_narrowed_is_a_major() {
+    let cases = [
+        ("protected method", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; protected set(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; protected set(m: _Mode): void {} }\n"),
+        ("static method", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; static make(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; static make(m: _Mode): void {} }\n"),
+        ("method returning a `_` type that lost a member", "interface _Res { a: string; b: number }\nexport class Base { private k = 1; get(): _Res { return null as any; } }\n", "interface _Res { a: string }\nexport class Base { private k = 1; get(): _Res { return null as any; } }\n"),
+        ("method, no private field", "type _Mode = 'a' | 'b';\nexport class Base { set(m: _Mode): void {} }\n", "type _Mode = 'a';\nexport class Base { set(m: _Mode): void {} }\n"),
+        ("constructor, `_` alias", "type _Mode = 'a' | 'b';\nexport class Base { private k = 1; constructor(m: _Mode) {} }\n", "type _Mode = 'a';\nexport class Base { private k = 1; constructor(m: _Mode) {} }\n"),
+        ("constructor, unexported interface", "interface Opts { a: string | number }\nexport class Client { private k = 1; constructor(o: Opts) {} }\n", "interface Opts { a: string }\nexport class Client { private k = 1; constructor(o: Opts) {} }\n"),
+        ("constructor, no private field", "interface Opts { a: string | number }\nexport class Client { constructor(o: Opts) {} }\n", "interface Opts { a: string }\nexport class Client { constructor(o: Opts) {} }\n"),
+        ("constructor, `_` exported interface", "export interface _Opts { a: string | number }\nexport class Client { private k = 1; constructor(o: _Opts) {} }\n", "export interface _Opts { a: string }\nexport class Client { private k = 1; constructor(o: _Opts) {} }\n"),
+    ];
+    for (what, before, after) in cases {
+        let Some((v, out)) = bump_with_typescript(before, after) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}

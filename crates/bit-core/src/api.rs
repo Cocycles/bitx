@@ -5658,6 +5658,19 @@ pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCha
                         grew = true;
                         continue;
                     }
+                    // a class's constructor naming one (`constructor(o: _Opts)`): the class compared - its constructor
+                    // with its members (a constructor isn't a member TypeScript looks up by name)
+                    if it.kind == "class" && !touched.contains(&n.name) {
+                        let ctor = it.members.iter().filter(|m| m.kind == "constructor").find(|m| o.members.iter().any(|om| om.kind == m.kind && om.signature == m.signature) && mentions(&m.signature, &others).is_some());
+                        if let Some(m) = ctor {
+                            let (_, via) = mentions(&m.signature, &others).unwrap_or_default();
+                            out.push(probe(format!("{prefix}{}", n.name), &it.kind, &it.signature, &via));
+                            probed.insert((n.name.clone(), value));
+                            reached.push((n.name.clone(), via));
+                            grew = true;
+                            continue;
+                        }
+                    }
                     // a class's or interface's own members naming one (a method taking it): each member compared
                     for m in it.members.iter().filter(|m| !m.internal && m.kind != "constructor") {
                         let full = format!("{}.{}", n.name, m.name);
@@ -6912,7 +6925,9 @@ fn refine_with(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::
         crate::progress::log(&format!("api types: their imports and those packages' versions read in {:?}", started.elapsed()));
     }
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
-        let has_review = list.iter().any(|x| x.verdict == REVIEW);
+        // (an internal declaration changed - `_Opts` narrowed - is compared too: a public export naming it, its text the
+        // same, changed with it)
+        let has_review = list.iter().any(|x| x.verdict == REVIEW || (probes && x.verdict == INTERNAL));
         if !probes && !has_review {
             continue;
         }
