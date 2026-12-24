@@ -1422,6 +1422,21 @@ fn output_tail(output: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn run_teed_returns_when_the_command_exits_though_a_process_it_left_holds_the_output() {
+        let mut cmd = std::process::Command::new("sh");
+        // (the background sleep keeps both pipes open after sh exits)
+        cmd.args(["-c", "echo out; echo err >&2; sleep 5 & exit 3"]);
+        let t = std::time::Instant::now();
+        let (ok, output) = super::run_teed(cmd, std::time::Duration::from_millis(300)).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(!ok);
+        let mut lines: Vec<(crate::tests_result::Stream, &str)> = output.iter().map(|(s, l)| (*s, l.as_str())).collect();
+        lines.sort_by_key(|(_, l)| *l);
+        assert_eq!(lines, vec![(crate::tests_result::Stream::Stderr, "err"), (crate::tests_result::Stream::Stdout, "out")]);
+    }
+
     use super::*;
 
     /// A failed run's output tail: its last 30 lines, all of a shorter one.
@@ -1570,6 +1585,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             native: true,
         };
         let out = out_root.join(lang);
+        // each component's test results (by its dir), recorded for Bit's Tests tab
+        let tests_of: std::cell::RefCell<std::collections::HashMap<String, crate::tests_result::TestsResult>> = Default::default();
         let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
         let not_asked = "not among --tasks".to_string();
         let mut build_how: &str = "build";
@@ -1598,7 +1615,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                                 return None;
                             }
                             // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
-                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+                            let mut cmd = std::process::Command::new("cargo");
+                            cmd.args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target"));
+                            let ok = if name == "test" {
+                                // (its tests' output read for their results as it's shown)
+                                let start = now();
+                                let (ok, output) = run_teed(cmd, TEED_DRAIN).unwrap_or_default();
+                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_lines(&output), ok, Some(start)));
+                                ok
+                            } else {
+                                cmd.stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success())
+                            };
                             (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
                         })
                         .collect(),
@@ -1682,15 +1709,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             // tests: the components with test files, in one run
             let start = now();
             let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
-                let specs = test_files(env, &ws.root.join(d));
+                let specs = test_files(env, &ws.root.join(d), d);
                 (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
             }).collect();
             let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
                 Vec::new()
             } else {
-                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
-                    Ok(true) => Vec::new(),
-                    Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
+                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests, true)) {
+                    Ok(run) => {
+                        tests_of.borrow_mut().extend(run.results);
+                        if run.passed { Vec::new() } else { with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect() }
+                    }
                     Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
                 }
             };
@@ -1740,7 +1769,18 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
-            set_build_data(&mut v, artifacts, pipeline, Vec::new());
+            // its test results, as legacy's TesterTask records them: the tester's aspectsData (Bit Cloud's Tests tab)
+            // and a JUnit artifact - its task the pipeline's test task that ran them (`<lang>:test`, as the wheel's is
+            // `<lang>:wheel`), not legacy's teambit.defender/tester:TestComponents, which this pipeline has no task of
+            let mut aspects_data = Vec::new();
+            if let Some(tests) = tests_of.borrow().get(dir) {
+                aspects_data.push(tests.aspect_data());
+                let full = format!("{id}@{}", v.value["version"].as_str().unwrap_or(hash));
+                let obj = RawObject::source(tests.junit_xml(&full).into_bytes());
+                repo.write(&obj)?;
+                artifacts.push(json!({ "name": "junit", "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": "test" }, "files": [{ "relativePath": crate::tests_result::JUNIT_ARTIFACT, "file": obj.hash }] }));
+            }
+            set_build_data(&mut v, artifacts, pipeline, aspects_data);
             if !failed_why.is_empty() {
                 v.value["buildStatus"] = json!("failed");
                 report.failed.push((id.clone(), failed_why.join("; ")));
@@ -1753,6 +1793,86 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     let _ = std::fs::remove_dir_all(&out_root);
     report.ms = t0.elapsed().as_millis();
     Ok(report)
+}
+
+/// How long [`run_teed`] still reads once its command exited: a process it left behind (a test's helper) may hold
+/// the output open.
+const TEED_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `cmd` run with its output shown as it comes (its stdout on bitx's stdout, its stderr on bitx's stderr) and kept
+/// as one stream, line by line in the order they came, each line with the stream it came on (cargo's announcement of a test binary before that binary's
+/// lines): whether it succeeded, and that output. Done when the command exits - what its output brings within `drain`
+/// after that is kept, a process it left holding the output doesn't hold the build.
+fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::io::Result<(bool, Vec<(crate::tests_result::Stream, String)>)> {
+    use crate::tests_result::Stream;
+    use std::io::{Read, Write};
+    use std::sync::{mpsc, Arc, Mutex};
+    type Kept = Arc<Mutex<Vec<(Stream, String)>>>;
+    // what the writer thread does: show bytes on a stream, or say it showed everything before
+    enum Show {
+        Bytes(Stream, Vec<u8>),
+        Flushed(mpsc::Sender<()>),
+    }
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let kept: Kept = Arc::default();
+    // the terminal written by its own thread: a reader never waits on a slow consumer of bitx's output, so the
+    // two streams' lines are kept in the order they came
+    let (show, shown) = mpsc::channel::<Show>();
+    std::thread::spawn(move || {
+        for m in shown {
+            match m {
+                Show::Bytes(Stream::Stderr, b) => drop(std::io::stderr().write_all(&b)),
+                Show::Bytes(_, b) => drop(std::io::stdout().write_all(&b)),
+                Show::Flushed(done) => {
+                    let _ = std::io::stdout().flush();
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    // each stream read on its own thread: its complete lines kept, each with the stream it came on, then handed to
+    // the writer
+    fn tee(mut src: impl Read + Send + 'static, stream: Stream, show: mpsc::Sender<Show>, kept: Kept) -> mpsc::Receiver<()> {
+        let (done, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut partial: Vec<u8> = Vec::new();
+            let keep = |bytes: &[u8]| {
+                let text = String::from_utf8_lossy(bytes);
+                kept.lock().unwrap_or_else(|e| e.into_inner()).extend(text.lines().map(|l| (stream, l.to_string())));
+            };
+            while let Ok(n) = src.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                partial.extend_from_slice(&buf[..n]);
+                if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
+                    keep(&partial.drain(..=end).collect::<Vec<u8>>());
+                }
+                let _ = show.send(Show::Bytes(stream, buf[..n].to_vec()));
+            }
+            if !partial.is_empty() {
+                keep(&partial);
+            }
+            let _ = done.send(());
+        });
+        rx
+    }
+    let out = child.stdout.take().map(|s| tee(s, Stream::Stdout, show.clone(), kept.clone()));
+    let err = child.stderr.take().map(|s| tee(s, Stream::Stderr, show.clone(), kept.clone()));
+    let status = child.wait();
+    let until = std::time::Instant::now() + drain;
+    for rx in [out, err].into_iter().flatten() {
+        let _ = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    }
+    // (what was read shown before bitx goes on)
+    let (done, flushed) = mpsc::channel();
+    if show.send(Show::Flushed(done)).is_ok() {
+        let _ = flushed.recv();
+    }
+    let lines = std::mem::take(&mut *kept.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok((status?.success(), lines))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,
@@ -1838,7 +1958,7 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
 }
 
 /// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
-fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
+fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path, label: &str) -> Vec<String> {
     let Some(patterns) = env.test_patterns() else { return Vec::new() };
     // (`test = false` in its manifest: its tests are the repository's own CI's)
     if env.tests_off(dir) {
@@ -1855,5 +1975,9 @@ fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
         })
         .collect();
     out.sort();
+    let (out, note) = env.select_tests(dir, out, label);
+    if let Some(n) = note {
+        eprintln!(" ℹ {n}");
+    }
     out
 }

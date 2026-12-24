@@ -57,6 +57,8 @@ pub struct ToolchainInstall {
     pub ok: bool,
     /// nothing changed since its last install: nothing ran
     pub up_to_date: bool,
+    /// why it failed, when it did
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -548,11 +550,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if (plan_only || lockfile_only) && !env.installs_when_planning() {
             continue;
         }
-        let outcome = env.install(ws, &dirs, force == Force::Repair).unwrap_or_else(|e| {
-            report.failures.push(format!("{}: {e:#}", env.install_command()));
-            crate::toolchain::Installed::Failed
-        });
-        report.toolchains.push(ToolchainInstall { toolchain: t, components: dirs.len(), ok: outcome != crate::toolchain::Installed::Failed, up_to_date: outcome == crate::toolchain::Installed::UpToDate });
+        let (outcome, error) = match env.install(ws, &dirs, force == Force::Repair) {
+            Ok(crate::toolchain::Installed::Failed) => (crate::toolchain::Installed::Failed, Some(format!("{} failed (see its output above)", env.install_command()))),
+            Ok(o) => (o, None),
+            Err(e) => {
+                report.failures.push(format!("{}: {e:#}", env.install_command()));
+                (crate::toolchain::Installed::Failed, Some(format!("{e:#}")))
+            }
+        };
+        report.toolchains.push(ToolchainInstall { toolchain: t, components: dirs.len(), ok: outcome != crate::toolchain::Installed::Failed, up_to_date: outcome == crate::toolchain::Installed::UpToDate, error });
     }
     // nothing for node_modules (e.g. a Cargo-only workspace) - unless the workspace policy declares packages
     // (they're the root's, components or not, as legacy installs them)

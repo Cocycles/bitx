@@ -757,3 +757,80 @@ fn a_gradle_settings_only_root_builds_nothing() {
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
 }
+
+/// A web framework's layout: the root project's pytest configuration names its tests (`testpaths`); example apps
+/// under it are projects of their own (not components: `examples` isn't searched), each with a conftest importing its
+/// own package. `bitx test` runs what the project's own `pytest` runs - its testpaths, never an example's tests.
+#[test]
+fn bitx_test_runs_what_the_projects_own_pytest_runs() {
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("pyproject.toml", "[project]\nname = \"webby\"\nversion = \"1.0.0\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+    h.write("src/webby/__init__.py", "def hello() -> str:\n    return 'hi'\n");
+    h.write("tests/conftest.py", "import pytest\n");
+    h.write("tests/test_app.py", "def test_app():\n    assert True\n");
+    h.write("examples/js/pyproject.toml", "[project]\nname = \"js-example\"\nversion = \"0.1.0\"\n");
+    h.write("examples/js/js_example/__init__.py", "");
+    h.write("examples/js/tests/conftest.py", "import js_example\n");
+    h.write("examples/js/tests/test_js.py", "def test_js():\n    assert True\n");
+    h.write("docs/test_snippets.py", "def test_doc():\n    assert False\n");
+    // pytest in the workspace's venv, as `bitx install` makes it
+    let venv = common::python().args(["-m", "venv", ".venv"]).current_dir(&h.ws).output().unwrap();
+    assert!(venv.status.success(), "{}", String::from_utf8_lossy(&venv.stderr));
+    let pip = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
+    let installed = Command::new(&pip).args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "pytest"]).current_dir(&h.ws).output().unwrap();
+    if !installed.status.success() {
+        eprintln!("skipped: pytest couldn't be installed (offline?): {}", String::from_utf8_lossy(&installed.stderr));
+        return;
+    }
+    let out = h.run("test -u");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("1 test file") && !out.out.contains("js_example") && !out.out.contains("test_snippets"), "{}", out.out);
+    // the nested project's tests, said not to run with it
+    assert!(out.out.contains("the tests in examples/js aren't run with it"), "{}", out.out);
+    // a file given by path runs, outside testpaths or not (as pytest runs it)
+    let out = h.run("test docs/test_snippets.py");
+    assert!(!out.ok && out.out.contains("test_snippets") && !out.out.contains("not a recognized test file"), "{}", out.out);
+}
+
+/// A project requiring another Python than the machine's default (`requires-python`): its venv is made with one
+/// that has it, found on PATH; none has it: the install says it failed, and what the project requires.
+#[test]
+fn install_makes_the_venv_with_the_python_the_project_requires() {
+    let Some((other, default)) = common::other_python() else {
+        eprintln!("skipped: only one Python on this machine");
+        return;
+    };
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    h.write("backend/pyproject.toml", &format!("[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \"=={other}.*,<4.0\"\n"));
+    h.write("backend/src/backend/__init__.py", "VERSION = 1\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    enable_languages(&h);
+    let out = h.run("install");
+    assert!(out.ok && out.out.contains("Python 1 project installed into .venv"), "{}", out.out);
+    let cfg = h.read(".venv/pyvenv.cfg");
+    let version = cfg.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| matches!(k.trim(), "version" | "version_info")).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    assert!(version.starts_with(&format!("{other}.")), "the venv is {version}, not {other} (default {default})\n{cfg}");
+    // nothing on PATH has it (and no uv to fetch one): failed, and why
+    if std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("uv").is_file()) {
+        return;
+    }
+    h.write("backend/pyproject.toml", "[project]\nname = \"backend\"\nversion = \"0.1.0\"\nrequires-python = \">=9.0\"\n");
+    let out = h.run("install");
+    assert!(!out.ok && out.out.contains("Python install failed for 1 project") && out.out.contains(">=9.0 (requires-python of backend)"), "{}", out.out);
+    assert!(!out.out.contains("installed into .venv"), "{}", out.out);
+}

@@ -19,6 +19,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- A build of Python, Java/Kotlin and Rust components (`sign`, as Ripple runs it) records each component's test results
+  as Bit records them - the tester's builder data and a `junit` artifact - so the component's Tests tab on Bit Cloud
+  and in `bitx start` lists its tests, file by file, with their failures. Read from each language's own tools: pytest's
+  JUnit report (where the repository's pytest options write one, if they do), Maven Surefire's and Gradle's reports, and `cargo test`'s output (no durations there). A repository's
+  own test command records only whether it passed.
 
 ### Changed
 
@@ -27,6 +32,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Python project's tests are what its own pytest runs: none in a folder of another project under it (an example
+  app with its own pyproject.toml declaring a project, setup.py or setup.cfg, whose conftest imports its own
+  package; a note names those folders), and only those under its configured `testpaths` - in `bitx test`,
+  `ci verify` and builds - instead of every test-named file. A test file given by path runs either way.
+- A Python venv is made with an interpreter the projects take: their `requires-python` and a `.python-version` (a
+  project's folder, else the workspace root) - `uv venv --python`, else the default Python when it has it, else the
+  newest `pythonX.Y` on PATH that does, else an error naming the requirement - in `bitx install`, imports and builds;
+  a venv on another interpreter is made again. A failed Python install says it failed, and why.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

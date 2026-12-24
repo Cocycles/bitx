@@ -1289,11 +1289,16 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         let st = Style::detect();
         for t in &r.toolchains {
             let n = t.components;
-            let line = bit_core::core_envs::of(t.toolchain).install_line(n, t.up_to_date);
-            println!(" {} {}", if t.ok { st.green("✓") } else { st.red("✖") }, st.bold(&line));
+            if t.ok {
+                println!(" {} {}", st.green("✓"), st.bold(&bit_core::core_envs::of(t.toolchain).install_line(n, t.up_to_date)));
+            } else {
+                println!(" {} {}", st.red("✖"), st.bold(&toolchain_failed_line(t)));
+            }
         }
         if r.components_linked == 0 && r.packages == 0 {
-            for f in &r.failures {
+            // (a toolchain's own failure is on its line)
+            let own = |f: &str| r.toolchains.iter().any(|t| !t.ok && f.starts_with(&format!("{}: ", bit_core::core_envs::of(t.toolchain).install_command())));
+            for f in r.failures.iter().filter(|f| !own(f)) {
                 println!("   {}", st.red(f));
             }
             return match r.toolchains.iter().find(|t| !t.ok) {
@@ -1687,6 +1692,16 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
 }
 
 /// What install says after rewriting Component objects that had a tag in both versions and orphanedVersions.
+/// A failed toolchain install's line: `Python install failed for 1 project: <why>`
+fn toolchain_failed_line(t: &bit_core::install::ToolchainInstall) -> String {
+    let n = t.components;
+    let what = format!("{} install failed for {n} {}{}", t.toolchain.language(), t.toolchain.unit_noun(), if n == 1 { "" } else { "s" });
+    match &t.error {
+        Some(e) => format!("{what}: {e}"),
+        None => what,
+    }
+}
+
 fn repaired_components_line(n: usize) -> String {
     format!("repaired {n} component record{} (duplicate orphaned versions)", if n == 1 { "" } else { "s" })
 }
@@ -4512,6 +4527,14 @@ mod test_failure_tests {
 #[cfg(test)]
 mod install_summary_tests {
     use super::*;
+
+    /// A failed Python install says it failed, and why - not that the projects were installed
+    #[test]
+    fn a_failed_toolchain_install_says_why() {
+        let t = |error: Option<&str>, components| bit_core::install::ToolchainInstall { toolchain: bit_core::toolchain::Toolchain::Python, components, ok: false, up_to_date: false, error: error.map(String::from) };
+        assert_eq!(toolchain_failed_line(&t(Some("pip install failed (see its output above)"), 1)), "Python install failed for 1 project: pip install failed (see its output above)");
+        assert_eq!(toolchain_failed_line(&t(None, 2)), "Python install failed for 2 projects");
+    }
 
     fn specs(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
