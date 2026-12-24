@@ -610,7 +610,7 @@ pub fn import_new_from_default_scope(skip_install: bool) -> Result<()> {
 
 /// Conflicts left in files or workspace.jsonc: installing would read them (legacy skips the install too).
 fn left_conflicts(r: &bit_core::checkout::CheckoutReport) -> bool {
-    let markers = r.strategy == bit_core::checkout::Strategy::Manual && r.checked.iter().any(|c| !c.conflicts.is_empty());
+    let markers = r.strategy == bit_core::checkout::Strategy::Manual && r.checked.iter().any(|c| c.conflicts.len() > c.binary_conflicts.len());
     markers || !r.config_conflicts.is_empty() || r.workspace_deps.as_ref().is_some_and(|d| !d.conflicts.is_empty())
 }
 
@@ -678,12 +678,14 @@ pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install:
             }
         }
         for f in &c.conflicts {
+            let binary = c.binary_conflicts.contains(f);
             let how = match r.strategy {
                 bit_core::checkout::Strategy::Ours => "kept ours",
                 bit_core::checkout::Strategy::Theirs => "took theirs",
+                _ if binary => "left as is: binary files can't be merged, keep the version you want",
                 _ => "conflict markers",
             };
-            println!("       {} {f}  {}", st.yellow("conflict"), st.dim(how));
+            println!("       {} {f}  {}", st.yellow(if binary { "binary conflict" } else { "conflict" }), st.dim(how));
         }
     }
     for (id, why) in &r.skipped {
@@ -776,9 +778,11 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
         let how = match c.strategy {
             bit_core::checkout::Strategy::Ours => "kept yours",
             bit_core::checkout::Strategy::Theirs => "took theirs",
+            _ if x.conflicts.len() == x.binary_conflicts.len() => "binary conflict: left as is",
             _ => "conflict markers written",
         };
-        println!("   {} {}  {}  {}", st.yellow("!"), x.id, x.conflicts.join(", "), st.dim(how));
+        let files: Vec<String> = x.conflicts.iter().map(|f| if x.binary_conflicts.contains(f) { format!("{f} (binary conflict)") } else { f.clone() }).collect();
+        println!("   {} {}  {}  {}", st.yellow("!"), x.id, files.join(", "), st.dim(how));
     }
     if verbose {
         for x in &c.checked {

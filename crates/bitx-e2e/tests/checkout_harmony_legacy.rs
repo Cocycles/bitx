@@ -1239,3 +1239,41 @@ fn env_conflict_manual_writes_the_merge_conflict_file() {
     assert!(conflict.contains("teambit.envs/env"), "{conflict}");
     assert!(conflict.contains("teambit.harmony/aspect"), "{conflict}");
 }
+
+/// comp1 tagged twice - 0.0.1 `v1`, 0.0.2 `v2` (each a map of file → content) - and checked out back to 0.0.1.
+fn at_first_of_two(v1: &[(&str, &str)], v2: &[(&str, &str)]) -> Helper {
+    let h = Helper::with_remote(R);
+    for (f, c) in v1 {
+        h.write(&format!("comp1/{f}"), c);
+    }
+    h.bit("add comp1");
+    h.bit("tag");
+    for (f, c) in v2 {
+        h.write(&format!("comp1/{f}"), c);
+    }
+    h.bit("tag");
+    h.bit("checkout 0.0.1 comp1 -x");
+    h
+}
+
+/// A CRLF working copy merges as legacy merges it: the workspace's file with LF line endings (eol.lf before git
+/// merge-file), so a change on another line merges cleanly instead of conflicting on every line.
+#[test]
+fn a_crlf_working_copy_merges_cleanly_on_checkout_head() {
+    let h = at_first_of_two(&[("index.js", "const a = 1;\nconst b = 2;\nconst c = 3;\n")], &[("index.js", "const a = 1;\nconst b = 2;\nconst c = 30;\n")]);
+    fs::write(h.path("comp1/index.js"), "const a = 10;\r\nconst b = 2;\r\nconst c = 3;\r\n").unwrap();
+    h.bit("checkout head comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/index.js")).unwrap(), "const a = 10;\nconst b = 2;\nconst c = 30;\n");
+}
+
+/// `ours` with a conflict keeps every file of the component as it is - the target's change to another file too -
+/// and only the version moves (legacy applyVersion: "keep ours" writes nothing).
+#[test]
+fn ours_with_a_conflict_keeps_every_file_of_the_component() {
+    let h = at_first_of_two(&[("index.js", "const a = 1;\n"), ("other.js", "const x = 1;\n")], &[("index.js", "const a = 2;\n"), ("other.js", "const x = 2;\n")]);
+    h.write("comp1/index.js", "const a = 3;\n");
+    h.bit("checkout head comp1 -x --auto-merge-resolve ours");
+    assert_eq!(fs::read_to_string(h.path("comp1/index.js")).unwrap(), "const a = 3;\n");
+    assert_eq!(fs::read_to_string(h.path("comp1/other.js")).unwrap(), "const x = 1;\n", "the target's change to a file without a conflict isn't written either");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}

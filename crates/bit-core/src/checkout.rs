@@ -124,6 +124,8 @@ pub struct Checked {
     pub merged: Vec<String>,
     /// files with conflicts, resolved by the strategy (`manual`: written with conflict markers)
     pub conflicts: Vec<String>,
+    /// the conflicts that are binary files (legacy's binaryConflict): no markers - left as they are, unless `theirs`
+    pub binary_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +162,8 @@ pub(crate) struct Plan {
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) merged: Vec<String>,
     pub(crate) conflicts: Vec<String>,
+    /// the conflicts that are binary files (in `conflicts` too)
+    pub(crate) binary_conflicts: Vec<String>,
     /// not in the workspace yet (new on the remote lane)
     pub(crate) new_entry: bool,
     /// files still holding conflict markers from an earlier merge (nothing is planned for the component)
@@ -179,6 +183,7 @@ impl Plan {
             writes: BTreeMap::new(),
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
             new_entry: false,
             unresolved: Vec::new(),
         }
@@ -865,6 +870,7 @@ pub(crate) fn plan_new_components(
             writes,
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
             new_entry: true,
             unresolved: Vec::new(),
         });
@@ -1001,6 +1007,7 @@ pub(crate) fn write_plans(ws: &Workspace, plans: &[Plan], bitmap: &mut crate::wo
             removed: p.writes.values().filter(|c| c.is_none()).count(),
             merged: p.merged.clone(),
             conflicts: p.conflicts.clone(),
+            binary_conflicts: p.binary_conflicts.clone(),
         });
     }
     Ok(())
@@ -1280,6 +1287,7 @@ fn plan_files(
         writes: BTreeMap::new(),
         merged: Vec::new(),
         conflicts: Vec::new(),
+        binary_conflicts: Vec::new(),
         new_entry: false,
         unresolved: Vec::new(),
     };
@@ -1326,11 +1334,13 @@ fn plan_files(
             };
             continue;
         }
-        // changed on both sides
-        let ours = match disk.get(p) {
+        // changed on both sides. Legacy merges the workspace's file with LF line endings (eol.lf, as it's versioned),
+        // so a CRLF working copy merges cleanly; a file kept as it is keeps its own bytes
+        let ours_raw = match disk.get(p) {
             Some((_, abs)) => Some(fs::read(abs)?),
             None => None,
         };
+        let ours = ours_raw.clone().map(crate::workspace::files::normalize_eol);
         let theirs = match t {
             Some(t) => Some(load(t)?),
             None => None,
@@ -1340,10 +1350,17 @@ fn plan_files(
             _ => Vec::new(),
         };
         let resolved: Option<Vec<u8>> = match (&ours, &theirs) {
-            // binary by git merge-file's rule (a NUL in the first 8000 bytes of base, ours or theirs): no line merge -
-            // the workspace's file is left as is (legacy's binaryConflict, not a conflict: nothing stops the checkout
-            // and no markers are written into it)
-            (Some(o), Some(t)) if crate::merge::binary_for_merge(&base_content, o, t) => Some(o.clone()),
+            // binary by git merge-file's rule (a NUL in the first 8000 bytes of base, ours or theirs), which legacy
+            // reports as a binaryConflict: a conflict - no line merge, no markers; the workspace's file is left as is
+            // (manual, ours), or the target's is taken (theirs). Without a strategy the checkout stops.
+            (Some(o), Some(t)) if crate::merge::binary_for_merge(&base_content, o, t) => {
+                plan.conflicts.push(p.clone());
+                plan.binary_conflicts.push(p.clone());
+                match opts.strategy {
+                    Strategy::Theirs => Some(t.clone()),
+                    _ => ours_raw.clone(),
+                }
+            }
             (Some(o), Some(t)) => {
                 match crate::merge::merge_text(&base_content, o, t, &labels.0, &labels.1) {
                     Ok(m) => {
@@ -1353,7 +1370,7 @@ fn plan_files(
                     Err(conflicted) => {
                         plan.conflicts.push(p.clone());
                         match opts.strategy {
-                            Strategy::Ours => Some(o.clone()),
+                            Strategy::Ours => ours_raw.clone(),
                             Strategy::Theirs => Some(t.clone()),
                             _ => Some(conflicted),
                         }
@@ -1364,15 +1381,21 @@ fn plan_files(
             _ => {
                 plan.conflicts.push(p.clone());
                 match opts.strategy {
-                    Strategy::Ours => ours.clone(),
+                    Strategy::Ours => ours_raw.clone(),
                     Strategy::Theirs => theirs.clone(),
-                    _ => ours.clone().or(theirs.clone()),
+                    _ => ours_raw.clone().or(theirs.clone()),
                 }
             }
         };
-        if resolved != ours {
+        if resolved != ours_raw {
             plan.writes.insert(p.clone(), resolved);
         }
+    }
+    // `ours` with conflicts keeps every file of the component on disk as it is, the clean merges and the target's
+    // own changes too (legacy applyVersion: "keep ours" writes nothing)
+    if opts.strategy == Strategy::Ours && !plan.conflicts.is_empty() && dir_exists {
+        plan.writes.clear();
+        plan.merged.clear();
     }
     // `theirs` with conflicts takes the whole target version, not only the conflicting files (legacy applyVersion)
     if opts.strategy == Strategy::Theirs && !plan.conflicts.is_empty() {

@@ -26,9 +26,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   The stat cache from an older bitx is dropped, so this shows right after the upgrade.
 - Artifact files (compiled output, previews, schemas, packages) are stored with LF line endings, as Bit stores them;
   binaries stay as they are.
-- `bitx merge` and lane merges no longer line-merge a binary file changed on both sides: it's a conflict, as in Bit,
-  that leaves the file as it is (or takes the side `--auto-merge-resolve` picks). Checkout uses git's rule (a NUL in
-  the first 8000 bytes of any side) to decide which files are binary, like `git merge-file`, which Bit calls.
+- A binary file changed both locally and on the other side is a conflict, as in Bit, in `checkout`, `switch`,
+  `bitx merge` and lane merges. They used to line-merge it, or keep the local file without a word. Without
+  `--auto-merge-resolve` nothing is written; `manual` and `ours` leave the file as it is, reported as a "binary
+  conflict", and `theirs` takes the other side's. A file is binary here by git's rule (a NUL in the first 8000 bytes
+  of any side), as with `git merge-file`, which Bit calls.
+- `checkout` merges a working copy with CRLF line endings as Bit does, with LF line endings, so a change on another
+  line merges cleanly instead of conflicting on every line.
+- `checkout --auto-merge-resolve ours` with a conflict keeps every file of the component as it is, as Bit does. It used
+  to still write the clean merges and the target's changes to other files.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
