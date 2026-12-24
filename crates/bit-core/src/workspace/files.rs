@@ -224,38 +224,112 @@ fn to_linux(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// Bit stores text files with LF line endings; binary files as-is.
+/// Bit stores text files with LF line endings; binary files as-is. Legacy's `eol.lf` (toolbox.string.eol): a buffer
+/// `isBinaryFileSync` calls binary is kept; otherwise it's decoded as UTF-8 (invalid sequences become U+FFFD, as
+/// Node's `Buffer#toString` does), every `\r\n` / `\r` becomes `\n`, and it's re-encoded - only when that changed
+/// something, i.e. when there was a `\r`.
 pub fn normalize_eol(contents: Vec<u8>) -> Vec<u8> {
     if !contents.contains(&b'\r') || is_binary(&contents) {
         return contents;
     }
-    let mut out = Vec::with_capacity(contents.len());
+    let text = match String::from_utf8(contents) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < contents.len() {
-        if contents[i] == b'\r' {
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
             out.push(b'\n');
-            if contents.get(i + 1) == Some(&b'\n') {
+            if bytes.get(i + 1) == Some(&b'\n') {
                 i += 1;
             }
         } else {
-            out.push(contents[i]);
+            out.push(bytes[i]);
         }
         i += 1;
     }
     out
 }
 
-/// Approximates the `isbinaryfile` heuristic: a NUL byte, or many non-text bytes, in the first 512 bytes.
+/// How many leading bytes `isbinaryfile` looks at.
+const BINARY_CHECK_BYTES: usize = 512;
+
+/// `isBinaryFileSync(buffer)` of isbinaryfile 4.0.6 - the version legacy Bit pins - ported line for line: the same
+/// BOM and `%PDF-` signatures, in the same order, then the same suspicious-byte count over the first 512 bytes, with
+/// its UTF-8 skipping and early exit. Hashes depend on it (a file it calls binary keeps its line endings), and legacy
+/// and bitx share scopes, so keep it identical rather than "better".
 pub fn is_binary(contents: &[u8]) -> bool {
-    let head = &contents[..contents.len().min(512)];
-    if head.contains(&0) {
-        return true;
-    }
-    if std::str::from_utf8(head).is_ok() {
+    let bytes_read = contents.len();
+    // empty file. no clue what it is.
+    if bytes_read == 0 {
         return false;
     }
-    let suspicious = head.iter().filter(|b| **b < 7 || (**b > 14 && **b < 32)).count();
-    suspicious * 10 > head.len()
+    let buf = contents;
+    let total = bytes_read.min(BINARY_CHECK_BYTES);
+    // UTF-8 BOM
+    if bytes_read >= 3 && buf[..3] == [0xef, 0xbb, 0xbf] {
+        return false;
+    }
+    // UTF-32 BE BOM
+    if bytes_read >= 4 && buf[..4] == [0x00, 0x00, 0xfe, 0xff] {
+        return false;
+    }
+    // UTF-32 LE BOM
+    if bytes_read >= 4 && buf[..4] == [0xff, 0xfe, 0x00, 0x00] {
+        return false;
+    }
+    // GB 18030 BOM
+    if bytes_read >= 4 && buf[..4] == [0x84, 0x31, 0x95, 0x33] {
+        return false;
+    }
+    // PDF. This is binary.
+    if total >= 5 && &buf[..5] == b"%PDF-" {
+        return true;
+    }
+    // UTF-16 BE BOM
+    if bytes_read >= 2 && buf[..2] == [0xfe, 0xff] {
+        return false;
+    }
+    // UTF-16 LE BOM
+    if bytes_read >= 2 && buf[..2] == [0xff, 0xfe] {
+        return false;
+    }
+    let continuation = |b: u8| (128..192).contains(&b);
+    let mut suspicious = 0usize;
+    let mut i = 0;
+    while i < total {
+        let b = buf[i];
+        if b == 0 {
+            // NULL byte--it's binary!
+            return true;
+        }
+        if (b < 7 || b > 14) && (b < 32 || b > 127) {
+            // UTF-8 detection: a lead byte with its continuation bytes isn't suspicious. Like the original, a failed
+            // check still steps past the byte after the lead (even a NUL), and counts the pair once.
+            if b > 193 && b < 224 && i + 1 < total {
+                i += 1;
+                if continuation(buf[i]) {
+                    i += 1;
+                    continue;
+                }
+            } else if b > 223 && b < 240 && i + 2 < total {
+                i += 1;
+                if continuation(buf[i]) && continuation(buf[i + 1]) {
+                    i += 2;
+                    continue;
+                }
+            }
+            suspicious += 1;
+            // Read at least 32 bytes before making a decision (`suspicious * 100 / total > 10`, without the division)
+            if i > 32 && suspicious * 100 > total * 10 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    suspicious * 100 > total * 10
 }
 
 /// The Source hash Bit would store for this file.
@@ -303,4 +377,203 @@ pub fn normalize_bitmap_for_versioning(raw: &str) -> Option<String> {
         entry.shift_remove("nextVersion");
     }
     Some(format!("{}{}", &raw[..start], crate::json::stringify_indent(&parsed, 4).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A PDF whose first 512 bytes look like text (no NUL, few high bytes), with CR/LF bytes and NULs further in.
+    fn tricky_pdf() -> Vec<u8> {
+        let mut b = b"%PDF-1.6\r%\xe2\xe3\xcf\xd3\r\n".to_vec();
+        while b.len() < 600 {
+            b.extend_from_slice(b"1 0 obj\r\n<< /Type /Catalog /Pages 2 0 R >>\r\nendobj\r\n");
+        }
+        b.extend_from_slice(b"stream\r\n\x00\x01\x02\r\r\n\x0d\x0a\xff\x00endstream\r\n%%EOF\r");
+        b
+    }
+
+    // isbinaryfile 4.0.6's own cases (test/index.test.ts), with synthetic stand-ins for its fixtures.
+
+    #[test]
+    fn a_binary_program_is_binary() {
+        let mut elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x3e\x00".to_vec();
+        elf.extend((0u8..=255).cycle().take(1000));
+        assert!(is_binary(&elf));
+    }
+
+    #[test]
+    fn an_extensionless_script_is_text() {
+        assert!(!is_binary(b"#!/usr/bin/env perl\r\nuse strict;\r\nprint \"hello\\n\";\r\n"));
+    }
+
+    #[test]
+    fn russian_text_is_text() {
+        assert!(!is_binary("Привет, мир! Это текстовый файл.\r\nВторая строка.\r\n".repeat(20).as_bytes()));
+    }
+
+    #[test]
+    fn a_zero_byte_file_is_text() {
+        assert!(!is_binary(b""));
+    }
+
+    #[test]
+    fn a_gif_is_binary() {
+        let mut gif = b"GIF89a\x10\x00\x10\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04".to_vec();
+        gif.extend((0u8..=255).rev().cycle().take(600));
+        assert!(is_binary(&gif));
+    }
+
+    #[test]
+    fn utf8_lua_is_text() {
+        assert!(!is_binary("-- ¿Qué tal? «ñandú» — 日本語\r\nlocal x = 'é'\r\nreturn x\r\n".repeat(10).as_bytes()));
+    }
+
+    #[test]
+    fn a_pdf_is_binary_even_when_its_head_looks_like_text() {
+        let pdf = tricky_pdf();
+        assert!(is_binary(&pdf));
+        // only the signature makes it binary: the same bytes without it read as text
+        assert!(!is_binary(&pdf[5..512]));
+    }
+
+    // the rest of the algorithm, branch by branch
+
+    #[test]
+    fn boms_win_over_everything_after_them() {
+        let junk: Vec<u8> = std::iter::repeat_n(0u8, 100).collect();
+        for bom in [&[0xef, 0xbb, 0xbf][..], &[0x00, 0x00, 0xfe, 0xff], &[0xff, 0xfe, 0x00, 0x00], &[0x84, 0x31, 0x95, 0x33], &[0xfe, 0xff], &[0xff, 0xfe]] {
+            assert!(!is_binary(&[bom, &junk].concat()), "{bom:x?}");
+        }
+        // the UTF-32 LE BOM is checked before %PDF-, UTF-16 after it (they can't overlap, but keep the order)
+        assert!(!is_binary(b"\xff\xfe\x00\x00%PDF-"));
+    }
+
+    #[test]
+    fn a_short_buffer_does_not_match_a_longer_bom() {
+        // `ff fe 00` is no UTF-32 LE BOM (4 bytes needed) but is the UTF-16 LE one
+        assert!(!is_binary(&[0xff, 0xfe, 0x00]));
+        // `ef bb` alone: two suspicious bytes out of two
+        assert!(is_binary(&[0xef, 0xbb]));
+    }
+
+    #[test]
+    fn a_nul_within_512_bytes_is_binary_beyond_is_not() {
+        let mut b = vec![b'a'; 511];
+        b.push(0);
+        assert!(is_binary(&b));
+        let mut b = vec![b'a'; 512];
+        b.push(0);
+        b.extend_from_slice(b"\r\n");
+        assert!(!is_binary(&b));
+    }
+
+    #[test]
+    fn a_nul_right_after_a_utf8_lead_byte_is_skipped_like_the_original() {
+        // `c3 00`: the lead byte's failed continuation check steps over the NUL and counts one suspicious byte
+        let mut b = b"\xc3\x00".to_vec();
+        b.extend(vec![b'a'; 98]);
+        assert!(!is_binary(&b));
+    }
+
+    #[test]
+    fn the_suspicious_ratio_is_more_than_ten_percent_of_the_bytes_read() {
+        // 10 non-lead high bytes in 100: exactly 10% - text; 11 - binary
+        let mut b = vec![b'a'; 90];
+        b.extend([0xa9; 10]);
+        assert!(!is_binary(&b));
+        let mut b = vec![b'a'; 89];
+        b.extend([0xa9; 11]);
+        assert!(is_binary(&b));
+        // over 512 bytes only the first 512 count: 51 of 512 is under 10%, 52 over, whatever follows
+        let mut b = vec![0x01; 51];
+        b.extend(vec![b'a'; 461]);
+        b.extend(vec![0x01; 1000]);
+        assert!(!is_binary(&b));
+        let mut b = vec![0x01; 52];
+        b.extend(vec![b'a'; 460]);
+        assert!(is_binary(&b));
+    }
+
+    #[test]
+    fn a_short_text_with_one_odd_byte_is_binary_like_the_original() {
+        // 1 suspicious byte in 6 is over 10%: legacy keeps this file as is, so must bitx
+        assert!(is_binary(b"caf\xe9\r\n"));
+        assert_eq!(normalize_eol(b"caf\xe9\r\n".to_vec()), b"caf\xe9\r\n");
+    }
+
+    #[test]
+    fn four_byte_utf8_counts_as_suspicious_like_the_original() {
+        // isbinaryfile only knows 2- and 3-byte sequences: an emoji-only file reads as binary
+        assert!(is_binary("😀".repeat(50).as_bytes()));
+        assert!(!is_binary(format!("{}{}", "a".repeat(400), "😀").as_bytes()));
+    }
+
+    #[test]
+    fn control_characters_7_to_14_and_del_are_text() {
+        let b: Vec<u8> = (7u8..=14).chain([127]).cycle().take(300).collect();
+        assert!(!is_binary(&b));
+    }
+
+    // normalize_eol: legacy's eol.lf
+
+    #[test]
+    fn a_pdf_keeps_its_line_endings() {
+        let pdf = tricky_pdf();
+        assert_eq!(normalize_eol(pdf.clone()), pdf);
+    }
+
+    #[test]
+    fn text_line_endings_become_lf() {
+        assert_eq!(normalize_eol(b"a\r\nb\rc\n\r\n\r".to_vec()), b"a\nb\nc\n\n\n");
+        assert_eq!(normalize_eol(b"no cr\n".to_vec()), b"no cr\n");
+    }
+
+    #[test]
+    fn invalid_utf8_text_with_a_cr_is_decoded_lossily_like_node() {
+        // legacy round-trips the text through a JS string, so invalid bytes become U+FFFD - only when a CR changes it
+        let text = |b: &[u8]| [&b"x".repeat(100)[..], b].concat();
+        assert_eq!(normalize_eol(text(b"caf\xe9\r\n")), text("caf\u{fffd}\n".as_bytes()));
+        assert_eq!(normalize_eol(text(b"caf\xe9\n")), text(b"caf\xe9\n"));
+    }
+
+    #[test]
+    fn ordinary_text_normalizes_as_before_but_not_all_valid_utf8() {
+        // ordinary source text (ASCII, 2- and 3-byte UTF-8) normalizes as before this port, so its hashes don't change
+        let src = "export const a = 1;\r\n// é — 日本語\r\nexport const b = 2;\r".repeat(30);
+        assert_eq!(normalize_eol(src.clone().into_bytes()), src.replace("\r\n", "\n").replace('\r', "\n").into_bytes());
+        // but valid UTF-8 can read as binary, as in legacy, and then keeps its CRLF (a new hash against an older bitx):
+        // 4-byte UTF-8 counts as 4 suspicious bytes - a dozen emoji in 512 bytes are more than 10%...
+        let few = format!("{}{}\r\nend\r\n", "x".repeat(400), "😀".repeat(6));
+        assert_eq!(normalize_eol(few.clone().into_bytes()), few.replace("\r\n", "\n").into_bytes());
+        let many = format!("{}{}\r\nend\r\n", "x".repeat(400), "😀".repeat(12));
+        assert_eq!(normalize_eol(many.clone().into_bytes()), many.into_bytes());
+        // ...and so are C0 control bytes other than 7-14 (ESC included): 11 in 100
+        let ctl = format!("{}{}\r\n", "a".repeat(87), "\x1b".repeat(11));
+        assert_eq!(normalize_eol(ctl.clone().into_bytes()), ctl.into_bytes());
+        let ctl = format!("{}{}\r\n", "a".repeat(88), "\x1b".repeat(10));
+        assert_eq!(normalize_eol(ctl.clone().into_bytes()), ctl.replace("\r\n", "\n").into_bytes());
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Parity with legacy, enforced: testdata/isbinaryfile-4.0.6.json holds inputs and what the real isbinaryfile 4.0.6
+    /// (`isBinaryFileSync`) and legacy's `eol.lf` made of them (`out`: null when unchanged) - BOMs, `%PDF-`, NULs and
+    /// UTF-8 sequences at the 512-byte boundary, the 10% threshold, emoji, control bytes, invalid UTF-8 and random
+    /// buffers. To regenerate it (or extend the cases), from that directory:
+    /// `node gen-isbinaryfile-fixture.cjs <legacy Bit's node_modules/isbinaryfile> > isbinaryfile-4.0.6.json`.
+    #[test]
+    fn matches_isbinaryfile_and_legacy_eol_lf() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("testdata/isbinaryfile-4.0.6.json")).unwrap();
+        assert!(cases.len() >= 300);
+        for c in &cases {
+            let name = c["name"].as_str().unwrap();
+            let input = unhex(c["in"].as_str().unwrap());
+            assert_eq!(is_binary(&input), c["binary"].as_bool().unwrap(), "is_binary: {name}");
+            let expected = c["out"].as_str().map(unhex).unwrap_or_else(|| input.clone());
+            assert_eq!(normalize_eol(input), expected, "normalize_eol: {name}");
+        }
+    }
 }

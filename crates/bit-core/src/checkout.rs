@@ -124,6 +124,12 @@ pub struct Checked {
     pub merged: Vec<String>,
     /// files with conflicts, resolved by the strategy (`manual`: written with conflict markers)
     pub conflicts: Vec<String>,
+    /// the conflicts that are binary files (legacy's binaryConflict): no markers - left as they are, unless `theirs`
+    pub binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other (legacy's deletedConflictFiles, not conflicts): the changed
+    /// file is kept - the workspace's, or restored from the target (keeping a locally edited file the target deleted
+    /// departs from legacy's checkout on purpose: see `plan_files`)
+    pub deleted_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +166,10 @@ pub(crate) struct Plan {
     pub(crate) writes: BTreeMap<String, Option<Vec<u8>>>,
     pub(crate) merged: Vec<String>,
     pub(crate) conflicts: Vec<String>,
+    /// the conflicts that are binary files (in `conflicts` too)
+    pub(crate) binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other, the changed one kept (not in `conflicts`)
+    pub(crate) deleted_conflicts: Vec<String>,
     /// not in the workspace yet (new on the remote lane)
     pub(crate) new_entry: bool,
     /// files still holding conflict markers from an earlier merge (nothing is planned for the component)
@@ -179,6 +189,8 @@ impl Plan {
             writes: BTreeMap::new(),
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: false,
             unresolved: Vec::new(),
         }
@@ -865,6 +877,8 @@ pub(crate) fn plan_new_components(
             writes,
             merged: Vec::new(),
             conflicts: Vec::new(),
+            binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: true,
             unresolved: Vec::new(),
         });
@@ -1001,6 +1015,8 @@ pub(crate) fn write_plans(ws: &Workspace, plans: &[Plan], bitmap: &mut crate::wo
             removed: p.writes.values().filter(|c| c.is_none()).count(),
             merged: p.merged.clone(),
             conflicts: p.conflicts.clone(),
+            binary_conflicts: p.binary_conflicts.clone(),
+            deleted_conflicts: p.deleted_conflicts.clone(),
         });
     }
     Ok(())
@@ -1280,6 +1296,8 @@ fn plan_files(
         writes: BTreeMap::new(),
         merged: Vec::new(),
         conflicts: Vec::new(),
+        binary_conflicts: Vec::new(),
+        deleted_conflicts: Vec::new(),
         new_entry: false,
         unresolved: Vec::new(),
     };
@@ -1326,24 +1344,34 @@ fn plan_files(
             };
             continue;
         }
-        // changed on both sides
-        let ours = match disk.get(p) {
+        // changed on both sides. Legacy merges the workspace's file with LF line endings (eol.lf, as it's versioned),
+        // so a CRLF working copy merges cleanly; a file kept as it is keeps its own bytes
+        let ours_raw = match disk.get(p) {
             Some((_, abs)) => Some(fs::read(abs)?),
             None => None,
         };
+        let ours = ours_raw.clone().map(crate::workspace::files::normalize_eol);
         let theirs = match t {
             Some(t) => Some(load(t)?),
             None => None,
         };
+        let base_content = match (&ours, &theirs, b) {
+            (Some(_), Some(_), Some(b)) => load(b)?,
+            _ => Vec::new(),
+        };
         let resolved: Option<Vec<u8>> = match (&ours, &theirs) {
-            // binary on either side: no line merge - the workspace's file is left as is (legacy's binaryConflict, not
-            // a conflict: nothing stops the checkout and no markers are written into it)
-            (Some(o), Some(t)) if crate::workspace::files::is_binary(o) || crate::workspace::files::is_binary(t) => Some(o.clone()),
+            // binary by git merge-file's rule (a NUL in the first 8000 bytes of base, ours or theirs), which legacy
+            // reports as a binaryConflict: a conflict - no line merge, no markers; the workspace's file is left as is
+            // (manual, ours), or the target's is taken (theirs). Without a strategy the checkout stops.
+            (Some(o), Some(t)) if crate::merge::binary_for_merge(&base_content, o, t) => {
+                plan.conflicts.push(p.clone());
+                plan.binary_conflicts.push(p.clone());
+                match opts.strategy {
+                    Strategy::Theirs => Some(t.clone()),
+                    _ => ours_raw.clone(),
+                }
+            }
             (Some(o), Some(t)) => {
-                let base_content = match b {
-                    Some(b) => load(b)?,
-                    None => Vec::new(),
-                };
                 match crate::merge::merge_text(&base_content, o, t, &labels.0, &labels.1) {
                     Ok(m) => {
                         plan.merged.push(p.clone());
@@ -1352,26 +1380,32 @@ fn plan_files(
                     Err(conflicted) => {
                         plan.conflicts.push(p.clone());
                         match opts.strategy {
-                            Strategy::Ours => Some(o.clone()),
+                            Strategy::Ours => ours_raw.clone(),
                             Strategy::Theirs => Some(t.clone()),
                             _ => Some(conflicted),
                         }
                     }
                 }
             }
-            // deleted on one side, changed on the other
+            // deleted on one side, changed on the other: not a conflict (legacy's deletedConflictFiles, which don't set
+            // hasConflicts) - the changed file is kept, whatever the strategy: the workspace's, or the target's restored.
+            // A deliberate departure from legacy's checkout, not parity: legacy is inconsistent here - its checkout
+            // DELETES a locally edited file the target deleted (applyVersion runs removeFilesIfNeeded before
+            // applyModifiedVersion), while its lane merge keeps it. bitx keeps it in both, so local work is never lost.
             _ => {
-                plan.conflicts.push(p.clone());
-                match opts.strategy {
-                    Strategy::Ours => ours.clone(),
-                    Strategy::Theirs => theirs.clone(),
-                    _ => ours.clone().or(theirs.clone()),
-                }
+                plan.deleted_conflicts.push(p.clone());
+                ours_raw.clone().or(theirs.clone())
             }
         };
-        if resolved != ours {
+        if resolved != ours_raw {
             plan.writes.insert(p.clone(), resolved);
         }
+    }
+    // `ours` with conflicts keeps every file of the component on disk as it is, the clean merges and the target's
+    // own changes too (legacy applyVersion: "keep ours" writes nothing)
+    if opts.strategy == Strategy::Ours && !plan.conflicts.is_empty() && dir_exists {
+        plan.writes.clear();
+        plan.merged.clear();
     }
     // `theirs` with conflicts takes the whole target version, not only the conflicting files (legacy applyVersion)
     if opts.strategy == Strategy::Theirs && !plan.conflicts.is_empty() {
@@ -1383,6 +1417,25 @@ fn plan_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// git merge-file's binary rule (buffer_is_binary): a NUL in the first 8000 bytes of any of the three.
+    #[test]
+    fn binary_for_merge_is_gits_rule() {
+        use crate::merge::binary_for_merge;
+        let text = b"a\r\nb\n".to_vec();
+        assert!(!binary_for_merge(&text, &text, &text));
+        let nul_at = |i: usize| {
+            let mut b = vec![b'a'; 9000];
+            b[i] = 0;
+            b
+        };
+        assert!(binary_for_merge(&nul_at(7999), &text, &text));
+        assert!(binary_for_merge(&text, &nul_at(0), &text));
+        assert!(binary_for_merge(&text, &text, &nul_at(10)));
+        assert!(!binary_for_merge(&nul_at(8000), &text, &text));
+        // a PDF without a NUL that early is text to git (isbinaryfile's `%PDF-` check is for line endings only)
+        assert!(!binary_for_merge(b"%PDF-1.6\r\n", &text, &text));
+    }
 
     #[test]
     fn parses_targets() {

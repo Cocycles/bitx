@@ -963,7 +963,7 @@ fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[P
         pipeline.extend(publish_report);
         let mut artifacts: Vec<Value> = Vec::new();
         if let Some((tar_name, bytes)) = tar {
-            let obj = RawObject::source(bytes);
+            let obj = RawObject::source(crate::workspace::files::normalize_eol(bytes));
             repo.write(&obj)?;
             artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": tar_name, "file": obj.hash }] }));
         }

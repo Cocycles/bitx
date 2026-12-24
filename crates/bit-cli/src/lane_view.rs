@@ -505,7 +505,7 @@ pub fn checkout_history(history_id: &str, revert: bool, restore_deleted: bool, s
         let mark = if c.conflicts.is_empty() { st.magenta("↻") } else { st.yellow("!") };
         println!("   {mark} {}  {}  {}", c.id, versions, st.dim(&format!("{} written", c.written)));
         for f in &c.conflicts {
-            println!("       {} {f}", st.yellow("conflict"));
+            println!("       {} {f}", st.yellow(if c.binary_conflicts.contains(f) { "binary conflict" } else { "conflict" }));
         }
     }
     for (id, why) in &r.skipped {

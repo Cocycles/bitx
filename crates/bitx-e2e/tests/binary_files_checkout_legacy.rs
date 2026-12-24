@@ -81,3 +81,102 @@ fn checkout_without_a_conflict_updates_the_binary_file() {
     let modified = h.status()["modifiedComponents"].to_string();
     assert!(!modified.contains("comp1"), "{modified}");
 }
+
+/// A binary conflict stops a checkout without a strategy, like a text one (legacy: "automatic merge has failed"):
+/// nothing is written and the component stays where it was.
+#[test]
+fn checkout_with_a_binary_conflict_and_no_strategy_is_refused() {
+    let (h, _) = setup();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("import");
+    let out = h.fails("checkout head --all");
+    assert!(out.contains("automatic merge failed") && out.contains("icon.png"), "{out}");
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3), "nothing was written");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.1", "{}", h.bitmap());
+}
+
+/// … with theirs: head's binary file replaces the local one.
+#[test]
+fn checkout_with_a_binary_conflict_and_theirs_takes_heads_file() {
+    let (h, _) = setup();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("import");
+    let out = h.bit("checkout head --all --auto-merge-resolve theirs");
+    assert!(out.contains("binary conflict"), "{out}");
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2));
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}
+
+/// … with manual: reported as a binary conflict, the local file left as is (no markers in a binary file).
+#[test]
+fn checkout_with_a_binary_conflict_and_manual_reports_it() {
+    let (h, _) = setup();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("import");
+    let out = h.bit("checkout head --all --auto-merge-resolve manual");
+    assert!(out.contains("binary conflict"), "{out}");
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3));
+    // a conflict left by manual, a binary one too, skips the dependency install (legacy's leftUnresolvedConflicts)
+    assert!(out.contains("dependencies not installed"), "{out}");
+}
+
+/// Switching to a lane whose binary file conflicts with a local change: refused without a strategy, nothing written.
+#[test]
+fn switch_with_a_binary_conflict_and_no_strategy_is_refused() {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 1);
+    fs::write(h.path("comp1/icon.png"), png(1)).unwrap();
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    fs::write(h.path("comp1/icon.png"), png(2)).unwrap();
+    h.bit("snap");
+    h.bit("export");
+    settle();
+    h.bit("switch main -x");
+    settle();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    let out = h.fails("switch dev -x");
+    assert!(out.contains("icon.png"), "{out}");
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3), "nothing was written");
+}
+
+/// A binary file changed on both sides of a lane merge (git merge-file refuses it: legacy's binaryConflict): a
+/// conflict - never a line merge spliced into the bytes. Manual leaves the lane's file as is; theirs takes main's.
+fn binary_changed_on_both_sides() -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 1);
+    fs::write(h.path("comp1/icon.png"), png(1)).unwrap();
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    fs::write(h.path("comp1/icon.png"), png(2)).unwrap();
+    h.bit("snap");
+    h.bit("export");
+    settle();
+    h.bit("switch main -x");
+    settle();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("snap");
+    h.bit("export");
+    settle();
+    h.bit("switch dev -x");
+    settle();
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2));
+    h
+}
+
+#[test]
+fn a_lane_merge_of_a_binary_changed_on_both_sides_is_a_conflict() {
+    let h = binary_changed_on_both_sides();
+    let r = h.run(&format!("lane merge {R}/main --manual -x"));
+    assert!(r.out.contains("conflict"), "{}", r.out);
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2), "the lane's binary file is left as is");
+}
+
+#[test]
+fn a_lane_merge_of_a_binary_changed_on_both_sides_takes_theirs() {
+    let h = binary_changed_on_both_sides();
+    h.bit(&format!("lane merge {R}/main --auto-merge-resolve theirs -x"));
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3));
+}

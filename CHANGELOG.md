@@ -13,6 +13,33 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A binary file whose first 512 bytes look like text, such as a PDF or an Illustrator `.ai` with its NULs further in,
+  no longer has its line endings rewritten when it's tagged, so an import gives back the same bytes. bitx now decides
+  which files are binary exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count),
+  so both store the same files with the same hashes. Some files hash differently than with an older bitx, and a
+  component tagged with one shows as modified once (tag it again):
+  - files that now count as binary keep their CRLF/CR line endings: PDFs, and valid UTF-8 text with CRLF that is more
+    than 10% "suspicious" bytes in its first 512 (about a dozen emoji, or control bytes such as ESC);
+  - text that isn't valid UTF-8 but still reads as text, with CRLF/CR line endings (a Latin-1 CSV with a few accented
+    letters, say), gets its invalid bytes replaced with U+FFFD, as Bit has always done. That's kept for parity with
+    legacy: both CLIs share scopes, so their hashes must match.
+  The stat cache from an older bitx is dropped, so this shows right after the upgrade.
+- Artifact files (compiled output, previews, schemas, packages) are stored with LF line endings, as Bit stores them;
+  binaries stay as they are.
+- A binary file changed both locally and on the other side is a conflict, as in Bit, in `checkout`, `switch`,
+  `bitx merge` and lane merges. They used to line-merge it, or keep the local file without a word. Without
+  `--auto-merge-resolve` nothing is written; `manual` and `ours` leave the file as it is, reported as a "binary
+  conflict", and `theirs` takes the other side's. A file is binary here by git's rule (a NUL in the first 8000 bytes
+  of any side), as with `git merge-file`, which Bit calls.
+- `checkout` merges a working copy with CRLF line endings as Bit does, with LF line endings, so a change on another
+  line merges cleanly instead of conflicting on every line.
+- `checkout --auto-merge-resolve ours` with a conflict keeps every file of the component as it is, as Bit does. It used
+  to still write the clean merges and the target's changes to other files.
+- `checkout` no longer treats a file deleted on one side and changed on the other as a conflict, as Bit doesn't: the
+  checkout goes ahead without `--auto-merge-resolve`, and a file deleted locally but changed in the target is restored.
+  A locally edited file that the target deleted is kept in every mode (with `theirs` it used to be deleted). That part
+  departs from Bit on purpose: Bit is inconsistent here, deleting the file on checkout but keeping it on lane merge.
+  bitx keeps it in both, so local work isn't lost.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
