@@ -267,8 +267,14 @@ fn an_unresolved_package_stops_the_sign_at_the_install() {
 
 /// The case's HOME by its real path: Bit links the core aspects into its aspect capsules (under HOME) by relative
 /// paths computed from HOME as given - through a symlinked temp dir (macOS's /var → /private/var) they'd miss.
+/// Without Windows' verbatim prefix (`\\?\C:\...`, what canonicalize returns there): no user's HOME has it, and Node
+/// can't load the `--require` preload bitx puts under it (`EISDIR: illegal operation on a directory, lstat 'C:'`).
 fn canonical_home(h: &Helper) -> PathBuf {
-    fs::canonicalize(h.root.join("home")).unwrap()
+    let home = fs::canonicalize(h.root.join("home")).unwrap();
+    match home.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => home,
+    }
 }
 
 /// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
