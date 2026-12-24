@@ -529,3 +529,61 @@ fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
     release_envs(&h);
     h.bit("export --dry-run");
 }
+
+/// A bitx upgrade (its Python env shipped at a later version) never marks a versioned component modified: the env
+/// version its Version records stays - even where the model's config doesn't propagate (a variant with `propagate:
+/// false`) - in a .bitmap and a manifest-mode workspace; a re-tag records the same pin.
+#[test]
+fn a_bitx_upgrade_keeps_the_recorded_env_version() {
+    if !has("python3") {
+        return;
+    }
+    let upgraded = [("BITX_TEST_CORE_ENV_VERSION", "99.0.0")];
+    for manifest_mode in [false, true] {
+        let h = Helper::new();
+        if manifest_mode {
+            h.remove(".bitmap");
+        }
+        h.bit("create python-lib money");
+        // (a variant that doesn't propagate: the model's non-specific config - the env's pinned entry - is skipped)
+        let ws = h.read("workspace.jsonc");
+        let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/money\": { \"propagate\": false, \"teambit.envs/envs\": { \"env\": \"cocycles.envs/python\" } }\n  },\n  ";
+        let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+        h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+        h.bit("tag --skip-build -m first");
+        let pinned = format!("cocycles.envs/python@{}", env_version("python"));
+        assert_eq!(recorded_env(&h, "my-scope/money"), pinned);
+        let r = h.run_with("status", &upgraded);
+        assert!(r.ok && !r.out.contains("modified") && !r.out.contains('●'), "manifest mode {manifest_mode}: {}", r.out);
+        let r = h.run_with("tag --skip-build --unmodified -m again", &upgraded);
+        assert!(r.ok, "{}", r.out);
+        assert_eq!(recorded_env(&h, "my-scope/money"), pinned, "manifest mode {manifest_mode}");
+    }
+}
+
+/// A Python env version asked for explicitly that this bitx doesn't ship - a variant's `env: cocycles.envs/python@0.9.0`,
+/// `env set` to a pinned version - is told, and the version this bitx runs is the one recorded.
+#[test]
+fn an_unshipped_core_env_version_is_told_and_the_shipped_one_recorded() {
+    if !has("python3") {
+        return;
+    }
+    let pinned = format!("cocycles.envs/python@{}", env_version("python"));
+    let told = format!("cocycles.envs/python@0.9.0 is configured, but this bitx runs {pinned}");
+    let h = Helper::new();
+    h.bit("create python-lib money");
+    h.bit("create python-lib bills");
+    let ws = h.read("workspace.jsonc");
+    let variants = "\"teambit.workspace/variants\": {\n    \"my-scope/money\": { \"teambit.envs/envs\": { \"env\": \"cocycles.envs/python@0.9.0\" } }\n  },\n  ";
+    let at = ws.find("\"teambit.workspace/workspace\"").unwrap();
+    h.write("workspace.jsonc", &format!("{}{variants}{}", &ws[..at], &ws[at..]));
+    let out = h.bit("tag --skip-build -m first");
+    assert!(out.contains(&told), "{out}");
+    assert_eq!(out.matches(&told).count(), 1, "told once: {out}");
+    assert_eq!(recorded_env(&h, "my-scope/money"), pinned);
+    // a versioned component set to the version explicitly
+    h.bit("env set my-scope/bills cocycles.envs/python@0.9.0");
+    let out = h.bit("tag --skip-build -m pinned");
+    assert!(out.contains(&told), "{out}");
+    assert_eq!(recorded_env(&h, "my-scope/bills"), pinned);
+}

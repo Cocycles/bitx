@@ -1165,14 +1165,31 @@ pub fn from_filesystem(
     // (an env dropped by one source and set by a later one stays)
     dropped_envs.retain(|e| !final_ext.contains_key(e));
     issues.dropped_envs = dropped_envs;
-    // one of bitx's core envs named by the envs aspect alone (a versioned Python project or Java module its manifest
-    // implies its env by id, a component set back to it): recorded at the version this bitx ships, as a new component
-    // gets it - a bare id names no version an export can check its scope for, nor one Bit resolves the env by. One its
-    // version already records (an entry with its version) keeps that version.
-    if let Some(d) = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).and_then(crate::core_envs::descriptor_of) {
-        if !final_ext.contains_key(d.id) && !removed.contains(d.id) && !crate::core_envs::is_env_component(&id) {
-            final_ext.insert(d.id.to_string(), (serde_json::json!({}), Some(d.version.to_string())));
-        }
+    // one of bitx's core envs: recorded at a version - a bare id names no version an export can check its scope for,
+    // nor one Bit resolves the env by. The version its Version records stays (whatever `propagate` let through: a
+    // bitx upgrade never marks it modified); else the one this bitx ships, as a new component gets it (a versioned
+    // Python project or Java module its manifest implies its env by id, a component set back to it). A version asked for
+    // explicitly (`env: cocycles.envs/python@0.9.0`, a pinned key) that isn't the recorded one is told, not silently
+    // replaced: bitx runs only its own env, so that's the one recorded.
+    let core_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).and_then(|e| Some((e.to_string(), crate::core_envs::descriptor_of(e)?)));
+    if let Some((env_cfg, d)) = core_env.filter(|(_, d)| !removed.contains(d.id) && !crate::core_envs::is_env_component(&id)) {
+        let shipped = crate::core_envs::shipped_version(d);
+        let model_entry = model_exts.iter().find(|e| ext_id(e).as_deref() == Some(d.id));
+        let recorded = model_entry.and_then(|e| model_ext_version(e));
+        let configured = final_ext.get(d.id).cloned();
+        let requested = env_cfg.split_once('@').map(|(_, v)| v.to_string()).or_else(|| configured.as_ref().and_then(|(_, v)| v.clone()));
+        let version = match (requested, recorded) {
+            (Some(r), Some(rec)) if r == rec => rec,
+            (Some(r), _) if r != shipped => {
+                crate::core_envs::warn_unshipped_version(d, &r, &shipped);
+                shipped
+            }
+            (Some(r), _) => r,
+            (None, Some(rec)) => rec,
+            (None, None) => shipped,
+        };
+        let cfg = configured.map(|(c, _)| c).or_else(|| model_entry.map(|e| e["config"].clone())).unwrap_or_else(|| serde_json::json!({}));
+        final_ext.insert(d.id.to_string(), (cfg, Some(version)));
     }
     // only the first env counts
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {

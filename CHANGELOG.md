@@ -42,7 +42,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   configures nothing again; a version recorded on Node with nothing configured still moves to the core env.
 - A tag that moves a component onto one of bitx's core envs - a versioned Python project or Java module recorded on
   Node, one set back to its core env - records the env at the version this bitx ships (`cocycles.envs/python@1.0.0`),
-  as a new component does, instead of a bare id the export check can't verify; a version already pinned keeps its pin.
+  as a new component does, instead of a bare id the export check can't verify; a version already pinned keeps its pin
+  (also where the model's config doesn't propagate), so a bitx upgrade never marks it modified. A core env version
+  asked for explicitly that this bitx doesn't ship (`env: cocycles.envs/python@0.9.0`) is told once, and the version it
+  runs is recorded.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

@@ -253,6 +253,21 @@ pub fn of_env(id: &str) -> Option<&'static dyn CoreEnv> {
     [Toolchain::Python, Toolchain::Java, Toolchain::Cargo].into_iter().find(|t| descriptor(*t).id == bare).map(of)
 }
 
+/// The version of a core env this bitx ships (its crate's). `BITX_TEST_CORE_ENV_VERSION` stands in for it where a
+/// component's env version is settled (crate::fs_version), so tests can play a bitx upgrade.
+pub fn shipped_version(d: &bitx_env::Descriptor) -> String {
+    std::env::var("BITX_TEST_CORE_ENV_VERSION").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.version.to_string())
+}
+
+/// A core env asked for at a version this bitx doesn't ship (`cocycles.envs/python@0.9.0` configured): said once per
+/// command - the components record the version it runs.
+pub fn warn_unshipped_version(d: &bitx_env::Descriptor, requested: &str, shipped: &str) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    if SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(format!("{}@{requested}", d.id)) {
+        crate::ui::console::get().line(&format!(" ⚠ {}@{requested} is configured, but this bitx runs {}@{shipped}: its components record {shipped}", d.id, d.id));
+    }
+}
+
 /// When a version recorded one of bitx's core envs at a version later than this bitx has (`cocycles.envs/python@1.2.0`
 /// built by a bitx whose Python env is 1.0.0): what to tell, as this bitx builds it with its own, older env.
 pub fn newer_than_this_bitx(env: &str) -> Option<String> {
