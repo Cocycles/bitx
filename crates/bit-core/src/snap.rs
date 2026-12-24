@@ -1297,13 +1297,21 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         None => std::fs::read(&f.abs)?,
                     };
                     let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
-                    // (a crate's Cargo.toml exactly as an import rewrote it to build here: the previous version's, as
-                    // its repository has it - not the import's)
-                    if f.relative_path == "Cargo.toml" {
+                    // (an imported crate's Cargo.toml, in a .bitmap workspace: as its repository has it, not as built
+                    // here - exactly the previous version's built here is that one; an edit, with what building here
+                    // rewrote undone - cargo::built_here)
+                    if f.relative_path == "Cargo.toml" && !ws.is_manifest_mode() {
                         if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
                             if let Ok(Some(rec)) = repo.load(old) {
-                                if crate::cargo::is_import_rewrite(&ws.root, &p.s.id.to_string(), old, &rec.body, &src.body) {
+                                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
+                                let dir = p.entry.root_dir();
+                                if crate::cargo::is_built_here(&rec.body, &src.body, dir, &crate_dirs) {
                                     src = RawObject::source(rec.body);
+                                } else if let (Ok(here), Ok(recorded)) = (std::str::from_utf8(&src.body), std::str::from_utf8(&rec.body)) {
+                                    let back = crate::cargo::as_recorded(here, recorded, dir, &crate_dirs);
+                                    if back != here {
+                                        src = RawObject::source(back.into_bytes());
+                                    }
                                 }
                             }
                         }

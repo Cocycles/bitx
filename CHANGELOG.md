@@ -37,18 +37,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
   importing workspace's root Cargo.toml; a crate another depends on by a relative path (`path = "../matcher"`) is placed
   where that path has it (never one the import was given a path for, nor a folder holding other components). Only what
   can't build as it is gets rewritten, and said so: a root crate's own `[workspace]` tables (it's a member here) and a
-  path into its folder. Status and snap read a Cargo.toml that is exactly the recorded one with those rewrites as the
-  recorded one; any other edit is a change.
+  path into its folder. In a `.bitmap` workspace, status and snap derive those rewrites from the recorded Cargo.toml
+  alone (on any machine, nothing kept locally) and read a Cargo.toml that is exactly the recorded one rewritten so as
+  the recorded one; any other edit is a change, and a snap of one records it with the rewrites undone (its
+  `[workspace]` and paths as its repository has them).
 - Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
   `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
 - Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
   gradle.properties their build recorded are written at the workspace root, and the settings include each project at
   its project path in its build (`project(":moshi")` resolves), its folder here; a project path another folder has
   there already is said so, not wired. A Java version's graph now records of the root gradle.properties only the keys
-  its recorded build scripts read (`findProperty("X")`, `property("X")`, `providers.gradleProperty("X")`, `$X`, ...)
+  its recorded build scripts and build logic read (`findProperty("X")`, `property("X")`, `providers.gradleProperty("X")`,
+  `extra["X"]`, `project.X`, `val X: String by project`, Groovy's `$X`)
   and a few common settings (`VERSION_NAME`, `GROUP`, `POM_*`, `kotlin.*`, `android.*`, Gradle's caching and
   parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
-  store settings, URLs with a password, known token formats), never `org.gradle.java.home`, never a gradle.properties
+  store settings, URLs with user info, webhook and Sentry endpoints, known token formats, UUIDs, random strings), never `org.gradle.java.home`, never a gradle.properties
   outside the build (a link into Gradle's user home) - so the projects build with what their script reads from it.
 - A Gradle build versioned by gradle.properties' `VERSION_NAME` (as the common publishing plugin reads it) gives its
   projects that version: a build with `VERSION_NAME` and no `version` now takes it as the base its tags bump from,

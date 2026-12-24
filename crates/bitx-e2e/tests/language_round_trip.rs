@@ -115,11 +115,23 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     b.write(&format!("{}/src/main.rs", dir("rg")), "fn main() { println!(\"{}\", grep_searcher::count(&[\"x\", \"xx\"])); }\n");
     b.bit("snap -m change --skip-build");
     let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
-    let comp = parse(b.bit("cat-component remote/rg"));
-    let v = parse(b.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
-    let file = v["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == "Cargo.toml").unwrap()["file"].as_str().unwrap().to_string();
-    let recorded = b.bit(&format!("cat-object {file}"));
-    assert_eq!(recorded.trim_end(), h.read("Cargo.toml").trim_end());
+    let recorded = || {
+        let comp = parse(b.bit("cat-component remote/rg"));
+        let v = parse(b.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+        let file = v["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == "Cargo.toml").unwrap()["file"].as_str().unwrap().to_string();
+        b.bit(&format!("cat-object {file}"))
+    };
+    assert_eq!(recorded().trim_end(), h.read("Cargo.toml").trim_end());
+    // its Cargo.toml edited here: modified, and the snap records the edit as its repository would have it - its
+    // [workspace] and its path dependency's path where they were
+    let rg_file = format!("{}/Cargo.toml", dir("rg"));
+    b.write(&rg_file, &b.read(&rg_file).replace("version = \"0.1.0\", path", "version = \"0.1\", path"));
+    assert!(b.bit("status").contains("Cargo.toml"), "{}", b.bit("status"));
+    b.bit("snap -m dep --skip-build");
+    let rec = recorded();
+    assert!(rec.contains("grep-searcher = { version = \"0.1\", path = \"crates/searcher\" }") && rec.contains("[workspace]\nmembers = [\"crates/matcher\", \"crates/searcher\"]"), "{rec}");
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED") && !status.contains("issue"), "nothing changed after the snap:\n{status}");
 }
 
 /// jackson-modules-java8's layout: modules whose version is their parent pom's, depending on one another at

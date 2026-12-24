@@ -329,7 +329,6 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
                     }
                 }
                 fs::write(&file, here)?;
-                crate::cargo::record_import_rewrite(&ws.root, &r.id.to_string(), None)?;
                 let why = if conflicts.is_empty() { format!("its workspace's {} aren't recorded", unsupplied.join(", ")) } else { format!("this workspace sets {} otherwise", conflicts.join(", ")) };
                 notes.push(format!("wrote {}/Cargo.toml with what it inherits resolved: {why}", r.root_dir));
             }
@@ -340,30 +339,11 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
                 supply.push(w);
             }
         }
-        // a root crate's own workspace: this one is the crate's now
-        let mut rewrote: Vec<String> = Vec::new();
-        let recorded_hash = crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(&r.root_dir, "Cargo.toml", crate::workspace::files::normalize_eol(text.clone().into_bytes()))).hash;
-        let mut rewrite = crate::cargo::ImportRewrite { recorded: recorded_hash, workspace: false, paths: Vec::new() };
-        if own.contains_key("workspace") {
-            text = crate::cargo::without_workspace_tables(&text);
-            rewrite.workspace = true;
-            rewrote.push("its own [workspace] (it's a member of this one)".into());
-        }
-        // a path dependency pointing where its crate isn't
-        for (krate, path) in path_deps(&own) {
-            let Some(target) = dir_of(&krate) else { continue };
-            if join_relative(&r.root_dir, &path).as_deref() == Some(target.as_str()) {
-                continue;
-            }
-            let to = relative(&r.root_dir, &target);
-            text = crate::cargo::with_path(&text, &path, &to);
-            rewrite.paths.push((path.clone(), to));
-            rewrote.push(format!("the path of {krate}"));
-        }
-        // (what was rewritten, for status and snap to read the file as the recorded one - exactly that, nothing else)
-        crate::cargo::record_import_rewrite(&ws.root, &r.id.to_string(), (!rewrote.is_empty()).then_some(rewrite))?;
+        // a root crate's own workspace (this one is the crate's now), a path dependency pointing where its crate
+        // isn't: what status and snap derive the same way (cargo::built_here)
+        let (here, rewrote) = crate::cargo::built_here(&text, &r.root_dir, &crate_dirs);
         if !rewrote.is_empty() {
-            fs::write(&file, &text)?;
+            fs::write(&file, &here)?;
             notes.push(format!("{}/Cargo.toml: rewrote {} to build here", r.root_dir, rewrote.join(", ")));
         }
     }
@@ -383,7 +363,7 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
 }
 
 /// A manifest's dependency tables: (section - `dependencies`, `target.<cfg>.dev-dependencies` - key, spec).
-fn dep_specs(m: &toml::Table) -> Vec<(String, String, toml::Value)> {
+pub(crate) fn dep_specs(m: &toml::Table) -> Vec<(String, String, toml::Value)> {
     let mut out = Vec::new();
     for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
         for (key, spec) in m.get(k).and_then(|t| t.as_table()).into_iter().flatten() {
@@ -412,7 +392,7 @@ fn dep_spec_at(m: &toml::Table, section: &str, key: &str) -> Option<toml::Value>
 }
 
 /// A manifest's path dependencies: (the crate's name, its path).
-fn path_deps(m: &toml::Table) -> Vec<(String, String)> {
+pub(crate) fn path_deps(m: &toml::Table) -> Vec<(String, String)> {
     dep_specs(m).into_iter().filter_map(|(_, key, spec)| Some((spec.get("package").and_then(|p| p.as_str()).unwrap_or(&key).to_string(), spec.get("path")?.as_str()?.to_string()))).collect()
 }
 
@@ -450,7 +430,7 @@ fn workspace_dependency(resolved: &toml::Value, own: &toml::Value, key: &str, di
 
 /// `rel` (a manifest's relative path) from the workspace-relative `base`, workspace-relative. None when it leaves the
 /// workspace.
-fn join_relative(base: &str, rel: &str) -> Option<String> {
+pub(crate) fn join_relative(base: &str, rel: &str) -> Option<String> {
     let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     for seg in rel.split(['/', '\\']) {
         match seg {
@@ -572,7 +552,7 @@ fn crate_manifest_here(manifest: &str, dir: &str, tag: Option<&str>, crate_dirs:
 }
 
 /// `to` from `from`, both workspace-relative directories.
-fn relative(from: &str, to: &str) -> String {
+pub(crate) fn relative(from: &str, to: &str) -> String {
     let f: Vec<&str> = from.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     let t: Vec<&str> = to.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     let common = f.iter().zip(&t).take_while(|(a, b)| a == b).count();

@@ -340,7 +340,7 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 Some(_) => {}
                 None => maven_inherited.push(id.to_string()),
             }
-        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)).filter(|_| !(crate::core_envs::normalize(dir).is_empty() && gradle_root_with_modules(root))) {
+        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)).filter(|_| !((crate::core_envs::normalize(dir) == ".") && gradle_root_with_modules(root))) {
             // (not the root of a build including modules: the root gradle.properties' version is its modules', below -
             // a single-project build's root is its one project)
             let props_path = root.join(dir).join("gradle.properties");
@@ -370,7 +370,7 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 }
                 let own_build = crate::java::gradle_build_file(&dir).and_then(|p| fs::read_to_string(p).ok()).is_some_and(|b| crate::java::gradle_version(&b).is_some());
                 let own_props = fs::read_to_string(dir.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some();
-                !crate::core_envs::normalize(d).is_empty() && crate::java::gradle_build_file(&dir).is_some() && !own_build && !own_props
+                crate::core_envs::normalize(d) != "." && crate::java::gradle_build_file(&dir).is_some() && !own_build && !own_props
             })
             .collect();
         let first = gradle_shared[0].2.clone();

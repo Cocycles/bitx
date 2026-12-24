@@ -1300,8 +1300,7 @@ pub fn private_build_file(rel: &str) -> bool {
 }
 
 /// A gradle.properties as a version may record it: only the keys the build's recorded scripts (`scripts`: the root and
-/// included builds' build scripts and settings) read - `findProperty("X")`, `property("X")`,
-/// `providers.gradleProperty("X")`, `extra["X"]`, `project.X`, `$X` / `${X}`, a Groovy script's bare `X` - and a few
+/// included builds' build scripts, settings and build logic sources) read ([`script_reads`]) - and a few
 /// settings any build may take (`org.gradle.caching` / `parallel` / `configuration-cache` / `daemon`, `kotlin.*`,
 /// `android.*` but `android.injected.*`, `VERSION_NAME`, `GROUP`, `POM_*`). Of those, never a key that may name a
 /// secret (a password, token, key, credential, signing or store setting ...) nor a value that looks like one (a URL with
@@ -1421,35 +1420,64 @@ fn property_recordable(key: &str, value: &str, scripts: &[(String, String)]) -> 
         || key.starts_with("kotlin.")
         || key.starts_with("POM_")
         || (key.starts_with("android.") && !key.starts_with("android.injected."));
-    fixed || scripts.iter().any(|(name, src)| script_reads(src, key, name.ends_with(".gradle")))
+    fixed || scripts.iter().filter(|(name, _)| build_logic_file(name)).any(|(name, src)| script_reads(src, key, name.ends_with(".gradle") || name.ends_with(".groovy")))
 }
 
-/// Whether a build script reads the property `key`.
+/// Whether a recorded root build file is build logic that may read a project property: a build script or settings
+/// (`*.gradle`, `*.gradle.kts`), or a Kotlin / Groovy source of buildSrc or an included build - never a README, a
+/// version catalog or a resource.
+fn build_logic_file(name: &str) -> bool {
+    name.ends_with(".gradle") || name.ends_with(".gradle.kts") || ((name.ends_with(".kt") || name.ends_with(".groovy")) && name.contains('/'))
+}
+
+/// Whether a build script reads the property `key`, in a reading context: `property("X")`, `findProperty("X")`,
+/// `providers.gradleProperty("X")`, `hasProperty("X")`, `getProperty("X")`, `extra["X"]` / `ext["X"]` /
+/// `properties["X"]`, `project.X` / `rootProject.X`, a Kotlin delegate (`val X: String by project`, `by extra`,
+/// `by rootProject`, `by settings`), and in Groovy `$X` / `${X}`.
 fn script_reads(src: &str, key: &str, groovy: bool) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let bounded_at = |at: usize, len: usize| src[at + len..].chars().next().is_none_or(|c| !ident(c) && c != '.');
+    const CALLS: &[&str] = &["property(", "findProperty(", "gradleProperty(", "hasProperty(", "getProperty(", "extra[", "ext[", "properties[", "extra.get(", "ext.get("];
     for q in ['"', '\''] {
-        if src.contains(&format!("{q}{key}{q}")) {
-            return true;
+        let needle = format!("{q}{key}{q}");
+        let mut from = 0;
+        while let Some(i) = src[from..].find(&needle).map(|i| i + from) {
+            from = i + needle.len();
+            let before = src[..i].trim_end();
+            if CALLS.iter().any(|c| before.ends_with(c)) {
+                return true;
+            }
         }
     }
-    // (a property read by name: only a name a script can write bare)
     if !key.chars().all(|c| ident(c) || c == '.') {
         return false;
+    }
+    // Kotlin delegates: the property's name is the val's
+    for line in src.lines() {
+        let l = line.trim();
+        if !["by project", "by extra", "by rootProject", "by settings"].iter().any(|d| l.contains(d)) {
+            continue;
+        }
+        if let Some(rest) = l.split("val ").nth(1) {
+            let name: String = rest.chars().take_while(|c| ident(*c)).collect();
+            if name == key {
+                return true;
+            }
+        }
     }
     let mut from = 0;
     while let Some(i) = src[from..].find(key).map(|i| i + from) {
         from = i + key.len();
-        if !bounded_at(i, key.len()) {
+        if src[i + key.len()..].chars().next().is_some_and(|c| ident(c) || c == '.') {
             continue;
         }
         let before = &src[..i];
-        let prev = before.chars().last();
-        if before.ends_with("project.") || before.ends_with("${") || before.ends_with('$') || before.ends_with("rootProject.") {
+        if before.ends_with("project.") && !before.trim_end_matches("project.").ends_with(|c: char| ident(c)) {
             return true;
         }
-        // Groovy reads a project property by its bare name (`version = VERSION_NAME`)
-        if groovy && prev.is_none_or(|c| !ident(c) && c != '.' && c != '"' && c != '\'') && !key.contains('.') {
+        if before.ends_with("rootProject.") {
+            return true;
+        }
+        if groovy && (before.ends_with("${") || (before.ends_with('$') && !before.ends_with("\\$"))) {
             return true;
         }
     }
@@ -1492,21 +1520,26 @@ fn secret_key(key: &str) -> bool {
     words.iter().any(|w| WORDS.contains(&w.as_str()) || w.starts_with("key"))
 }
 
-/// Whether a properties value looks like a secret: a URL with a user and password or a token in its query, a JVM
-/// argument setting a password, token, secret or key, a known token's prefix, a private key, or a long random string.
+/// Whether a properties value looks like a secret: a URL with any user info or a token in its query, a webhook or
+/// error-reporting endpoint, a JVM argument setting a password, token, secret, key or user, a known token's prefix (in
+/// any segment of a URL or path), a private key, a UUID, or a long random string.
 fn secret_value(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    // `scheme://user:password@host`
+    // any user info in a URL (`scheme://user:password@host`, `https://<token>@github.com`, Sentry's `<key>@...`)
     let mut rest = value;
     while let Some(i) = rest.find("://") {
         let after = &rest[i + 3..];
-        let auth = &after[..after.find(['/', ' ', '\t']).unwrap_or(after.len())];
-        if let Some(at) = auth.rfind('@') {
-            if auth[..at].contains(':') {
-                return true;
-            }
+        let auth = &after[..after.find(['/', ' ', '\t', '?', '#']).unwrap_or(after.len())];
+        if auth.rfind('@').is_some_and(|at| at > 0) {
+            return true;
         }
         rest = after;
+    }
+    // a webhook or error-reporting endpoint carries its secret in its path
+    for host in ["hooks.slack.com/", "discord.com/api/webhooks/", "discordapp.com/api/webhooks/", "ingest.sentry.io", "webhook.office.com/", "chat.googleapis.com/"] {
+        if lower.contains(host) {
+            return true;
+        }
     }
     for q in ["token=", "access_token=", "key=", "apikey=", "api_key=", "secret=", "password=", "passwd=", "auth=", "sig=", "signature="] {
         if lower.contains(&format!("?{q}")) || lower.contains(&format!("&{q}")) {
@@ -1517,25 +1550,46 @@ fn secret_value(value: &str) -> bool {
     for arg in lower.split_whitespace() {
         if let Some(def) = arg.strip_prefix("-d") {
             let name = def.split('=').next().unwrap_or_default();
-            if def.contains('=') && ["pass", "pwd", "token", "secret", "key", "cred", "auth"].iter().any(|s| name.contains(s)) {
+            let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            if def.contains('=') && (["pass", "pwd", "token", "secret", "key", "cred", "auth", "user"].iter().any(|s| name.contains(s)) || words.contains(&"pw")) {
                 return true;
             }
         }
     }
     const PREFIXES: &[&str] = &[
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "gldt-", "akia", "asia", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xapp-", "npm_", "sk-", "sk_live_", "sk_test_", "rk_live_",
-        "pk_live_", "aiza", "ya29.", "sg.", "eyj", "dop_v1_", "hf_", "pypi-", "shpat_", "-----begin",
+        "pk_live_", "aiza", "ya29", "dop_v1_", "hf_", "pypi-", "shpat_",
     ];
-    for tok in value.split(|c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '"' | '\'' | '(' | ')')) {
-        let t = tok.to_ascii_lowercase();
-        if PREFIXES.iter().any(|p| t.starts_with(p) && tok.len() >= p.len() + 8) || t.starts_with("-----begin") {
-            return true;
+    if lower.contains("-----begin") || value.split_whitespace().any(|t| t.starts_with("SG.") && t.len() > 40) {
+        return true;
+    }
+    // every token - and every segment of a URL or path - checked
+    let tokens = value.split(|c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '"' | '\'' | '(' | ')'));
+    for tok in tokens {
+        let segments = std::iter::once(tok).chain(tok.split(['/', ':', '@', '.', '?', '&', '#']));
+        for seg in segments.filter(|s| !s.is_empty()) {
+            let t = seg.to_ascii_lowercase();
+            if PREFIXES.iter().any(|p| t.starts_with(p) && seg.len() >= p.len() + 8) || (t.starts_with("eyj") && seg.len() >= 20) {
+                return true;
+            }
+            if random_string(seg) {
+                return true;
+            }
         }
-        if random_string(tok) {
+        if uuid_like(tok) {
             return true;
         }
     }
     false
+}
+
+/// Whether a string holds a UUID (`8-4-4-4-12` hex digits): the form of many API keys.
+fn uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(35)).any(|i| {
+        let w = &s[i..i + 36];
+        w.char_indices().all(|(j, c)| if matches!(j, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+    })
 }
 
 /// A long string of random-looking characters: 32+ hex digits, or 24+ letters and digits mixing upper case, lower case
@@ -1543,6 +1597,10 @@ fn secret_value(value: &str) -> bool {
 fn random_string(tok: &str) -> bool {
     let t = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     if t.len() >= 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    // 24+ lower-case letters and digits, both (an API key's form; a word or a version isn't)
+    if t.len() >= 24 && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && t.chars().filter(|c| c.is_ascii_digit()).count() >= 2 && t.chars().any(|c| c.is_ascii_lowercase()) {
         return true;
     }
     if t.len() < 24 || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-')) {
@@ -2093,13 +2151,18 @@ mod tests {
     fn a_gradle_properties_keeps_only_what_the_build_reads_and_is_no_secret() {
         let scripts = vec![
             ("build.gradle.kts".to_string(), "version = property(\"VERSION_NAME\")!!\ngroup = findProperty(\"GROUP\")\nval x = providers.gradleProperty(\"releaseChannel\")\nval y = extra[\"docsUrl\"]\nval z = project.ciMode\n".to_string()),
-            ("sub/build.gradle".to_string(), "version = libVersion\ndescription = \"${projectBlurb}\"\n".to_string()),
+            ("sub/build.gradle".to_string(), "version = project.libVersion\ndescription = \"${projectBlurb}\"\n".to_string()),
+            ("buildSrc/src/main/kotlin/Conv.kt".to_string(), "val releaseTrain: String by project\n".to_string()),
+            // (a literal elsewhere is no read: a README, a catalog, a script's own string)
+            ("README.md".to_string(), "set \"host\" in property(\"host\")\n".to_string()),
+            ("gradle/libs.versions.toml".to_string(), "url = \"url\"\n".to_string()),
+            ("settings.gradle.kts".to_string(), "val name = \"release\"\n".to_string()),
         ];
         // what the build reads, or any build may take, and no secret: kept (comments dropped)
-        let src = "# the build\nGROUP=com.acme\nVERSION_NAME=1.2.0\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\nunread=1\nandroid.injected.signing.store.file=/x\n";
+        let src = "# the build\nGROUP=com.acme\nVERSION_NAME=1.2.0\nhost=h\nurl=u\nrelease=r\nreleaseTrain=t\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\nunread=1\nandroid.injected.signing.store.file=/x\n";
         assert_eq!(
             public_properties(src, &scripts).as_deref(),
-            Some("GROUP=com.acme\nVERSION_NAME=1.2.0\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\n")
+            Some("GROUP=com.acme\nVERSION_NAME=1.2.0\nreleaseTrain=t\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\n")
         );
         // moshi's: VERSION_NAME recorded, read by the root script
         let moshi = vec![("build.gradle.kts".to_string(), "version = project.property(\"VERSION_NAME\") as String\n".to_string())];
@@ -2129,6 +2192,15 @@ mod tests {
             "release.blob=Zx9Qk2Lm8Rt4Vb7Np1Ws5Hy3Jc6Df0Ga",
             "pass\\u0077ord=hunter2",
             "org.gradle.java.home=/Library/Java/JavaVirtualMachines/jdk-17/Contents/Home",
+            "notify=https://hooks.slack.com/services/T000/B000/XXXXXXXX",
+            "chat=https://discord.com/api/webhooks/123/abcdef",
+            "mirror=https://ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789@github.com/acme/x",
+            "mirror=https://sometoken@repo.acme.dev/maven",
+            "errors=https://abc123@o1.ingest.sentry.io/42",
+            "license.id=123e4567-e89b-12d3-a456-426614174000",
+            "service.handle=k3j4h5g6f7d8s9a0q1w2e3r4t5",
+            "org.gradle.jvmargs=-Xmx1g -Drepo.user=me",
+            "org.gradle.jvmargs=-Xmx1g -Dnexus.pw=x",
         ];
         for leak in leaks {
             let key = leak.split(['=']).next().unwrap();

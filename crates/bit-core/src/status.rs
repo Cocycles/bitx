@@ -1290,12 +1290,15 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
         stored.remove(".bitmap");
     }
-    // (a crate's Cargo.toml exactly as an import rewrote it to build here: as its version's)
-    if let (Some(h), Some(stored_h)) = (hashes.get("Cargo.toml").cloned(), stored.get("Cargo.toml").cloned()) {
+    // (an imported crate's Cargo.toml, in a .bitmap workspace, exactly as its version's built here - cargo::built_here:
+    // as its version's)
+    let bitmap_ws = ignore.root().join(crate::workspace::BITMAP).exists();
+    if let (true, Some(h), Some(stored_h)) = (bitmap_ws, hashes.get("Cargo.toml").cloned(), stored.get("Cargo.toml").cloned()) {
         if h != stored_h {
             let dir = ignore.root().join(entry.root_dir());
             if let (Ok(Some(rec)), Ok(fs_src)) = (repo.load(&stored_h), std::fs::read(dir.join("Cargo.toml"))) {
-                if crate::cargo::is_import_rewrite(ignore.root(), &entry.id().to_string(), &stored_h, &rec.body, &fs_src) {
+                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ignore.root().join(d)).map(|n| (n, d.clone()))).collect();
+                if crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
                     hashes.insert("Cargo.toml".into(), stored_h);
                 }
             }

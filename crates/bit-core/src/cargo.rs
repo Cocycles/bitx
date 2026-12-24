@@ -508,56 +508,84 @@ pub fn target_dir(root: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| root.join("target"))
 }
 
-/// What an import rewrote of a crate's Cargo.toml to build in the importing workspace: the recorded file (its Source
-/// hash), its `[workspace]` tables taken out, path dependencies pointed elsewhere (old path, new path).
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct ImportRewrite {
-    pub recorded: String,
-    pub workspace: bool,
-    pub paths: Vec<(String, String)>,
-}
-
-/// The workspace's record of the imports' Cargo.toml rewrites, by component id (in its local scope: never versioned).
-fn import_rewrites_file(root: &Path) -> std::path::PathBuf {
-    crate::workspace::scope_path_for(root).join("bitx-import-rewrites.json")
-}
-
-fn import_rewrites(root: &Path) -> std::collections::BTreeMap<String, ImportRewrite> {
-    std::fs::read_to_string(import_rewrites_file(root)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
-
-/// Records what an import rewrote of the crate `id`'s Cargo.toml (None: nothing - a record from before is dropped).
-pub fn record_import_rewrite(root: &Path, id: &str, rewrite: Option<ImportRewrite>) -> Result<()> {
-    let mut all = import_rewrites(root);
-    let changed = match rewrite {
-        Some(r) => all.insert(id.to_string(), r.clone()) != Some(r),
-        None => all.remove(id).is_some(),
-    };
-    if changed {
-        let file = import_rewrites_file(root);
-        if let Some(d) = file.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(file, serde_json::to_string_pretty(&all)?)?;
-    }
-    Ok(())
-}
-
-/// Whether the crate `id`'s Cargo.toml in the workspace (`fs`) is exactly its recorded one (`recorded`, of Source hash
-/// `recorded_hash`) with what an import rewrote of it to build here applied ([`record_import_rewrite`]) - nothing
-/// else: any other edit, a comment or formatting too, is a change. Not a modification of the crate.
-pub fn is_import_rewrite(root: &Path, id: &str, recorded_hash: &str, recorded: &[u8], fs: &[u8]) -> bool {
-    let Some(rw) = import_rewrites(root).remove(id).filter(|r| r.recorded == recorded_hash) else { return false };
-    let (Ok(rec), Ok(here)) = (std::str::from_utf8(recorded), std::str::from_utf8(fs)) else { return false };
-    let mut text = rec.to_string();
-    if rw.workspace {
+/// A crate's recorded Cargo.toml (`recorded`) as it builds at `dir` in this workspace (`crate_dirs`: each tracked
+/// crate's name and folder), derived from it alone - what an import writes, and what status and snap compare with:
+/// its own `[workspace]` tables out when it isn't this workspace's root (it's a member of the root's), and each path
+/// dependency pointed at its crate's folder here when it points elsewhere. Text edits only; the rest as written. With
+/// what was rewritten, for a note.
+pub fn built_here(recorded: &str, dir: &str, crate_dirs: &[(String, String)]) -> (String, Vec<String>) {
+    let Ok(own) = toml::from_str::<toml::Table>(recorded) else { return (recorded.to_string(), Vec::new()) };
+    let mut text = recorded.to_string();
+    let mut rewrote = Vec::new();
+    let is_root = crate::core_envs::normalize(dir) == ".";
+    if own.contains_key("workspace") && !is_root {
         text = without_workspace_tables(&text);
+        rewrote.push("its own [workspace] (it's a member of this one)".to_string());
     }
-    for (old, new) in &rw.paths {
-        text = with_path(&text, old, new);
+    for (krate, old, new) in repointed(&own, dir, crate_dirs) {
+        text = with_path(&text, &old, &new);
+        rewrote.push(format!("the path of {krate}"));
     }
+    (text, rewrote)
+}
+
+/// The path dependencies of a manifest at `dir` pointing where their crate isn't here: (crate, its path, the path to
+/// its folder here).
+fn repointed(own: &toml::Table, dir: &str, crate_dirs: &[(String, String)]) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for (krate, path) in crate::import_native::path_deps(own) {
+        let Some((_, target)) = crate_dirs.iter().find(|(n, _)| *n == krate) else { continue };
+        if crate::import_native::join_relative(dir, &path).as_deref() == Some(target.as_str()) || out.iter().any(|(_, o, _): &(String, String, String)| *o == path) {
+            continue;
+        }
+        out.push((krate, path, crate::import_native::relative(dir, target)));
+    }
+    out
+}
+
+/// Whether a crate's Cargo.toml here (`fs`) is exactly its recorded one built here ([`built_here`]) - nothing else
+/// changed, a comment or formatting neither: not a modification of the crate.
+pub fn is_built_here(recorded: &[u8], fs: &[u8], dir: &str, crate_dirs: &[(String, String)]) -> bool {
+    let (Ok(rec), Ok(here)) = (std::str::from_utf8(recorded), std::str::from_utf8(fs)) else { return false };
     let eol = |s: &str| s.replace("\r\n", "\n");
-    eol(&text) == eol(here)
+    let (expected, rewrote) = built_here(rec, dir, crate_dirs);
+    !rewrote.is_empty() && eol(&expected) == eol(here)
+}
+
+/// A crate's Cargo.toml edited here (`fs`) as its repository would have it, for a snap to record: what [`built_here`]
+/// rewrote of its recorded one (`recorded`) undone - each path dependency pointed back where it was, its `[workspace]`
+/// tables back (at the end) when it has none here - its edits kept.
+pub fn as_recorded(fs: &str, recorded: &str, dir: &str, crate_dirs: &[(String, String)]) -> String {
+    let Ok(own) = toml::from_str::<toml::Table>(recorded) else { return fs.to_string() };
+    let mut text = fs.to_string();
+    for (_, old, new) in repointed(&own, dir, crate_dirs) {
+        text = with_path(&text, &new, &old);
+    }
+    let here_has_workspace = toml::from_str::<toml::Table>(fs).is_ok_and(|t| t.contains_key("workspace"));
+    if own.contains_key("workspace") && !here_has_workspace && crate::core_envs::normalize(dir) != "." {
+        let tables = workspace_tables(recorded);
+        if !tables.trim().is_empty() {
+            text = format!("{}\n\n{}\n", text.trim_end(), tables.trim());
+        }
+    }
+    text
+}
+
+/// A Cargo.toml's `[workspace]` and `[workspace.*]` tables, as text.
+fn workspace_tables(src: &str) -> String {
+    let mut out = String::new();
+    let mut keep = false;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            let name = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
+            keep = name == "workspace" || name.starts_with("workspace.");
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// A Cargo.toml without its `[workspace]` and `[workspace.*]` tables, as text (the rest as written).
@@ -1000,26 +1028,24 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cargo_purl, is_import_rewrite, record_import_rewrite, snap_version, ImportRewrite};
+    use super::{as_recorded, built_here, cargo_purl, is_built_here, snap_version};
 
     #[test]
-    fn only_the_imports_own_rewrite_of_a_manifest_reads_as_recorded() {
-        let d = std::env::temp_dir().join(format!("bitx-import-rewrite-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(d.join(".bit")).unwrap();
+    fn a_manifest_built_here_is_derived_from_the_recorded_one_alone() {
         let recorded = "[package]\nname = \"rg\"\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"crates/grep\" }\n\n[workspace]\nmembers = [\"crates/grep\"]\n";
         let here = "[package]\nname = \"rg\"\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"../grep\" }\n";
-        // nothing recorded: not the import's
-        assert!(!is_import_rewrite(&d, "s/rg", "h1", recorded.as_bytes(), here.as_bytes()));
-        record_import_rewrite(&d, "s/rg", Some(ImportRewrite { recorded: "h1".into(), workspace: true, paths: vec![("crates/grep".into(), "../grep".into())] })).unwrap();
-        assert!(is_import_rewrite(&d, "s/rg", "h1", recorded.as_bytes(), here.as_bytes()));
-        // another component, another recorded file, or any other edit (a comment, a requirement): a change
-        assert!(!is_import_rewrite(&d, "s/other", "h1", recorded.as_bytes(), here.as_bytes()));
-        assert!(!is_import_rewrite(&d, "s/rg", "h2", recorded.as_bytes(), here.as_bytes()));
-        assert!(!is_import_rewrite(&d, "s/rg", "h1", recorded.as_bytes(), format!("# mine\n{here}").as_bytes()));
-        assert!(!is_import_rewrite(&d, "s/rg", "h1", recorded.as_bytes(), here.replace("0.3", "0.4").as_bytes()));
-        record_import_rewrite(&d, "s/rg", None).unwrap();
-        assert!(!is_import_rewrite(&d, "s/rg", "h1", recorded.as_bytes(), here.as_bytes()));
-        std::fs::remove_dir_all(&d).ok();
+        let dirs = vec![("rg".to_string(), "s/rg".to_string()), ("grep".to_string(), "s/grep".to_string())];
+        assert!(is_built_here(recorded.as_bytes(), here.as_bytes(), "s/rg", &dirs));
+        // any other edit (a comment, a requirement) is a change; the same file in its own repository is no rewrite
+        assert!(!is_built_here(recorded.as_bytes(), format!("# mine\n{here}").as_bytes(), "s/rg", &dirs));
+        assert!(!is_built_here(recorded.as_bytes(), here.replace("0.3", "0.4").as_bytes(), "s/rg", &dirs));
+        let repo_dirs = vec![("rg".to_string(), ".".to_string()), ("grep".to_string(), "crates/grep".to_string())];
+        assert_eq!(built_here(recorded, ".", &repo_dirs), (recorded.to_string(), Vec::new()));
+        // an edit here, back as its repository has it: the path where it was, its [workspace] back
+        let edited = here.replace("0.3", "0.4");
+        let back = as_recorded(&edited, recorded, "s/rg", &dirs);
+        assert!(back.contains("grep = { version = \"0.4\", path = \"crates/grep\" }") && back.contains("[workspace]\nmembers = [\"crates/grep\"]"), "{back}");
+        assert_eq!(as_recorded(recorded, recorded, ".", &repo_dirs), recorded);
     }
 
     #[test]
