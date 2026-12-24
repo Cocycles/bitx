@@ -80,3 +80,30 @@ fn tag_unmodified_after_merging_a_diverged_lane_then_export() {
     h.bit("tag --unmodified");
     h.bit("export");
 }
+
+/// (bitx) merging main into a lane that main moved past fast-forwards the lane's components to main's versions: each
+/// comes with its dependency graph (the Version's flattenedEdgesRef object), not only the Version and its files.
+/// Without it Bit's runtime (`bitx run`) took the version for an incomplete one and imported it from its scope again,
+/// failing with "the remote scope was not found" where its runtime had no token for that scope.
+#[test]
+fn merging_main_into_a_lane_behind_it_brings_each_versions_dependency_graph() {
+    let h = exported_main(2);
+    h.bit("lane create dev");
+    populate(&h, 2, "v2");
+    h.bit("snap -m s1");
+    h.bit("export");
+    // main moves past the lane: another workspace merges the lane into main (no squash: main's tag follows the lane's
+    // snap) and tags it
+    let m = fresh(&h, "main-ws");
+    m.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
+    sw(&m, &format!("lane merge {R}/dev --no-squash -x"));
+    m.bit("tag --unmodified");
+    m.bit("export");
+
+    sw(&h, "lane merge main -x");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+    let hash = cat(&h, &format!("{R}/comp1"))["versions"]["0.0.2"].as_str().expect("comp1@0.0.2 in the local scope").to_string();
+    let version: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap();
+    let edges = version["flattenedEdgesRef"].as_str().unwrap_or_else(|| panic!("comp1@0.0.2 has no flattenedEdgesRef: {version}"));
+    assert!(has_object(&h, edges), "comp1@0.0.2's flattened edges ({edges}) aren't in the local scope after the merge");
+}

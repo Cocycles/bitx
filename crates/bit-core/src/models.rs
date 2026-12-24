@@ -272,6 +272,12 @@ impl Version {
         self.value["mainFile"].as_str()
     }
 
+    /// The objects holding its dependency graph (`flattenedEdgesRef`, `dependenciesGraphRef`): Bit's runtime reads
+    /// them to know the version is complete locally, and imports the version from its scope when they're missing.
+    pub fn graph_refs(&self) -> Vec<String> {
+        ["flattenedEdgesRef", "dependenciesGraphRef"].iter().filter_map(|k| self.value[*k].as_str().map(String::from)).collect()
+    }
+
     pub fn parents(&self) -> Vec<String> {
         str_array(&self.value["parents"])
     }
