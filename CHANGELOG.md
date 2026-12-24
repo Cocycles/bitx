@@ -13,6 +13,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
+  anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
+  `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
+  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- `export` checks every version it's about to send and refuses one that records a component id without a version
+  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
+- When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
+  Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
+  `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
+  export.
 - `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
   `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
   so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A

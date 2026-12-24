@@ -341,6 +341,32 @@ pub fn ext_id(ext: &Value) -> Option<String> {
     })
 }
 
+/// The component ids a Version records without a version where Bit requires one (legacy's validateVersionInstance,
+/// which bit.cloud runs when it persists an export): its dependencies and dev dependencies, its inline flattened
+/// dependencies and every component aspect (`extensionId`, e.g. a custom env). Each as `<field> <id>`; empty when the
+/// Version is valid in this respect. bit.cloud fails such a Version only after it queued the export - holding the
+/// scope's export queue - so a snap never writes one and an export never sends one.
+pub fn unversioned_component_ids(v: &Value) -> Vec<String> {
+    let id_of = |id: &Value| match id["scope"].as_str().filter(|s| !s.is_empty()) {
+        Some(s) => format!("{s}/{}", id["name"].as_str().unwrap_or_default()),
+        None => id["name"].as_str().unwrap_or_default().to_string(),
+    };
+    let lacks = |id: &Value| id["version"].as_str().is_none_or(str::is_empty);
+    let mut out = Vec::new();
+    for (key, field) in [("dependencies", "dependency"), ("devDependencies", "dev dependency")] {
+        for d in v[key].as_array().into_iter().flatten().filter(|d| lacks(&d["id"])) {
+            out.push(format!("{field} {}", id_of(&d["id"])));
+        }
+    }
+    for d in v["flattenedDependencies"].as_array().into_iter().flatten().filter(|d| lacks(d)) {
+        out.push(format!("flattened dependency {}", id_of(d)));
+    }
+    for x in v["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object())).filter(|x| lacks(x)) {
+        out.push(format!("aspect {}", id_of(x)));
+    }
+    out
+}
+
 fn dep_ids(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -398,6 +424,32 @@ mod pattern_tests {
         assert!(matches_pattern(&id, "actions/action-button"));
         assert!(matches_pattern(&id, "teambit.hope/actions/action-button@1.0.0"));
         assert!(matches_pattern(&ComponentId::new("teambit.hope", "hope"), "teambit.hope/*"));
+    }
+}
+
+#[cfg(test)]
+mod unversioned_ids_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// what legacy's validateVersionInstance refuses ("… does not have a version"): a component aspect (a custom env
+    /// configured without its version), a dependency, a flattened dependency; core aspects (`name` only) are fine
+    #[test]
+    fn component_ids_without_a_version_are_found() {
+        let ok = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b", "version": "1.0.0" } }],
+            "devDependencies": [],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b", "version": "1.0.0" }, { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }],
+            "extensions": [{ "name": "teambit.envs/envs", "config": { "env": "org.envs/my-env" }, "data": {} }, { "extensionId": { "scope": "org.envs", "name": "my-env", "version": "2.0.0" }, "config": {}, "data": {} }],
+        });
+        assert!(unversioned_component_ids(&ok).is_empty());
+        let bad = json!({
+            "dependencies": [{ "id": { "scope": "org.s", "name": "b" } }],
+            "devDependencies": [{ "id": { "scope": "org.s", "name": "c", "version": "" } }],
+            "flattenedDependencies": [{ "scope": "org.s", "name": "b" }],
+            "extensions": [{ "extensionId": { "scope": "org.envs", "name": "my-env", "version": null }, "config": {}, "data": {} }],
+        });
+        assert_eq!(unversioned_component_ids(&bad), ["dependency org.s/b", "dev dependency org.s/c", "flattened dependency org.s/b", "aspect org.envs/my-env"]);
     }
 }
 
