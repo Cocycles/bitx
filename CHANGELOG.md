@@ -6,6 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-beta.6] - 2026-12-24
+
+Safety fixes for exports since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
+env with no version is recorded at its installed version or reported, as in Bit. `install` links every peer at the
+version its package variant is named after. `run` works after `lane merge main` where Bit's runtime has no token, and
+apps get the right name when their file has several `name:` fields. Preparing a large export takes under a second.
+
 ### Changed
 
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
@@ -35,12 +43,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
   dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
   75 s to under 1 s.
-  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
-  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
-  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
-  export queue stayed busy for everyone.
-- `export` checks every version it's about to send and refuses one that records a component id without a version
-  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
@@ -2415,7 +2417,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
