@@ -785,6 +785,11 @@ pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> Re
         match impact_base(ws, &tag, Some(&pattern), true) {
             Ok(i) => {
                 for id in ids {
+                    // (its API not read on a side - its reader stopped: not compared, never "no change")
+                    if let Some(why) = i.types.as_ref().and_then(|t| t.partial.get(&id.to_string())).filter(|w| w.starts_with(crate::api_python::NOT_READ)) {
+                        out.insert(id, Err(format!("comparing with {tag}: {why}")));
+                        continue;
+                    }
                     let changes = i.api_changes.get(&id.to_string()).cloned().unwrap_or_default();
                     out.insert(id, Ok((tag.clone(), changes)));
                 }

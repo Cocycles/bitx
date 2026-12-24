@@ -236,6 +236,16 @@ pub fn unread_reason(api: &PackageApi) -> Option<String> {
     api.problems.iter().find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)).map(|(_, p)| p.clone())
 }
 
+/// How a component in a pass's `partial` is said: "not compared" when its API wasn't read at all (`unread_reason`),
+/// else `NOT_FULLY_ANALYSED`
+pub fn partial_label(why: &str) -> &'static str {
+    if why.starts_with(crate::api_python::NOT_READ) {
+        "not compared"
+    } else {
+        NOT_FULLY_ANALYSED
+    }
+}
+
 /// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
 /// them in: a type is one when it's a parameter of an exported function, of a class's method or constructor, or of
 /// a method of an interface consumers don't implement themselves (an API object they call), or a property of an

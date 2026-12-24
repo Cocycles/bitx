@@ -3113,7 +3113,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // components whose API was read only in part
     for (id, why) in types.iter().chain(dependents_pass.iter()).flat_map(|t| t.partial.iter()) {
         if r.snapped.iter().any(|s| s.id.to_string() == *id) {
-            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::NOT_FULLY_ANALYSED);
+            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::partial_label(why));
         }
     }
     // the dependents whose API changed through their dependencies, and why: said once, with what it did to them

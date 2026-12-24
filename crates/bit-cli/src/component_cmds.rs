@@ -1629,7 +1629,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {n}");
     }
     for (id, why) in r.types.iter().flat_map(|t| t.partial.iter()) {
-        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::NOT_FULLY_ANALYSED));
+        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::partial_label(why)));
     }
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
