@@ -13,6 +13,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
   `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
