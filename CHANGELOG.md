@@ -8,6 +8,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- The builds bitx runs natively - `sign`'s, the crates, Python projects and Java modules of `ci pr/merge --build` and
+  `snap/tag --build`, a snap or tag's build for a `file://` scope - show their tasks' output (the env's tester, the
+  TypeScript compiler's and the preview bundler's warnings, the linter's report of warnings, schema warnings) as it's
+  printed, the way the build through Bit's runtime already shows its tasks': in CI and other redirected output, with
+  `--log` or `BITX_BUILD_OUTPUT=all`. Each task's output is under legacy's task line
+  (`[Tester: JestTest] testing components`, a collapsible group in CI) with its result after it (`✔ [Tester: JestTest]
+  Completed successfully in 1.2s`), and a crate's, Python project's or Java module's build tasks get the same lines.
+  A failed task's output isn't printed again with the failure. The native tasks' output now goes to
+  `~/.bitx/logs/build-output.log` too, the same log as the runtime build's (a sign that builds both ways keeps both).
+  In a terminal without `--log` nothing changes.
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
 

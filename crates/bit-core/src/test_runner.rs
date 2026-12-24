@@ -229,12 +229,13 @@ pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
     Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
 }
 
-/// A tester's run: streamed to the terminal, or kept for `run_captured`.
+/// A tester's run: streamed to the terminal, or kept for `run_captured` (in a build, also its output's lines as they're
+/// printed: `build_output`).
 pub(crate) fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     if CAPTURE.with(|c| c.borrow().is_none()) {
         return crate::diag::proc::status(cmd);
     }
-    let out = crate::diag::proc::output(cmd)?;
+    let out = crate::build_output::output(cmd, "tester")?;
     CAPTURE.with(|c| {
         if let Some(buf) = c.borrow_mut().as_mut() {
             buf.push_str(&String::from_utf8_lossy(&out.stdout));

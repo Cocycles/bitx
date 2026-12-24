@@ -249,6 +249,7 @@ mod multiple_compilers_legacy;
 mod multiple_comps_same_name_on_lane_legacy;
 mod multiple_envs_legacy;
 mod multiple_testers_legacy;
+mod native_build_output;
 mod network_scope_requests;
 mod never_built_dependencies_legacy;
 mod new_component_id_exists_on_remote_legacy;

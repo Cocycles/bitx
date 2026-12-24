@@ -290,7 +290,7 @@ has no config of its own):
 | `BITX_TASK_CACHE_DIR` | Where the build and lint cache is kept, in place of the per-workspace dir under `~/.bitx/cache/tasks`: a stable path for CI to save and restore |
 | `BITX_TASK_CACHE_MAX_MB` | The build and lint cache's size cap, in MB, for all workspaces together (default 1024; `0`: no cap). Past it, the least recently used results are removed |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
-| `BITX_BUILD_OUTPUT` | `all` or `compact` |
+| `BITX_BUILD_OUTPUT` | `all`: a build shows every task and every line its tasks print, as they print it (the default in CI, other redirected output and with `--log`), whether the task runs natively or through Bit's runtime; `compact`: one line per phase, failures in full (a terminal's default). Either way the tasks' output is in `~/.bitx/logs/build-output.log` |
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
 | `BITX_NO_BACKGROUND=1` | macOS and Linux: `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict. On Windows `status` judges them itself. `install` doesn't ask the workspace's envs for their build tasks in the background either (it never does in CI): the first snap asks them |
 | `BITX_STORED_ENV_DATA=off` | A snap doesn't read an env's answer (its build tasks, dev patterns, package.json props) from the env's version: it asks the env through Bit's runtime, as before |

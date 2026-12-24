@@ -92,9 +92,14 @@ impl TaskRun {
 
     /// legacy's progress prefix: `[Pkg: PackComponents]` (the aspect's name, capitalized)
     pub fn label(&self) -> String {
-        let name = self.aspect.rsplit('/').next().unwrap_or(&self.aspect);
-        let pretty: Vec<String> = name.split('-').map(|t| t.chars().next().map(|c| c.to_uppercase().chain(t.chars().skip(1)).collect()).unwrap_or_default()).collect();
-        format!("[{}: {}]", pretty.join(" "), self.name)
+        Self::label_of(&self.aspect, &self.name)
+    }
+
+    /// [`TaskRun::label`] of a task not run yet
+    pub fn label_of(aspect: &str, name: &str) -> String {
+        let short = aspect.rsplit('/').next().unwrap_or(aspect);
+        let pretty: Vec<String> = short.split('-').map(|t| t.chars().next().map(|c| c.to_uppercase().chain(t.chars().skip(1)).collect()).unwrap_or_default()).collect();
+        format!("[{}: {name}]", pretty.join(" "))
     }
 
     pub fn failed(&self) -> impl Iterator<Item = &(ComponentId, Vec<String>)> {
@@ -281,9 +286,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             report.failed.push((id.clone(), why));
         }
     };
+    // each task's output to the build's log, and shown as it's printed when the build shows everything (CI, --log)
+    let _output = crate::build_output::session();
+    let (aspect, name, description) = COMPILER;
     // 1. compile (JS): the workspace's compile, into each package's node_modules dist; then the declarations, for the
     // components their envs compile with TypeScript
     crate::progress::phase(format!("building {} component{} (compile)", ids.len(), if ids.len() == 1 { "" } else { "s" }), 0);
+    let shown = crate::build_output::task(&TaskRun::label_of(aspect, name), description);
     let start = now();
     let mut compile_errors: Vec<(ComponentId, String)> = Vec::new();
     if opts.env_compiler {
@@ -305,8 +314,10 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     }
     for (id, why) in &compile_errors {
         fail(&mut report, id, why.clone());
+        // (the diagnostics are reported with the build's failures: in the log, not streamed)
+        crate::build_output::log(&format!("{id}: {why}"));
     }
-    let (aspect, name, description) = COMPILER;
+    shown.finish(&format!("{aspect}:{name}"), !compile_errors.is_empty());
     report.tasks.push(TaskRun {
         aspect: aspect.into(),
         name: name.into(),
@@ -329,11 +340,26 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             crate::progress::phase("building (lint)", 0);
             let start = now();
             let ids: Vec<ComponentId> = linted.iter().map(|(id, _)| id.clone()).collect();
-            let r = crate::defender::run(ws, &crate::defender::Tool::Lint { fix: false, fix_types: None }, &ids)?;
             // one task per linter task name (an env's EslintLint, OxlintLint)
             let mut names: Vec<String> = linted.iter().map(|(_, t)| t.clone()).collect();
             names.sort();
             names.dedup();
+            let shown = crate::build_output::task(&task_labels(&names), "linting components");
+            let r = crate::defender::run(ws, &crate::defender::Tool::Lint { fix: false, fix_types: None }, &ids)?;
+            // the linter's report: a component's warnings shown with the task, its errors with the build's failures
+            for res in &r.results {
+                let text = res.output.trim_end();
+                if text.is_empty() {
+                    continue;
+                }
+                if res.errors > 0 {
+                    crate::build_output::log(text);
+                } else {
+                    crate::build_output::line(text);
+                }
+            }
+            let lint_failed = r.results.iter().any(|c| c.errors > 0 && linted.iter().any(|(id, _)| c.id == id.to_string())) || linted.iter().any(|(id, _)| r.unsupported.iter().any(|(c, _, _)| c == id));
+            shown.finish(names.first().map_or("teambit.defender/linter", String::as_str), lint_failed);
             for task in names {
                 let mut components = Vec::new();
                 for (id, _) in linted.iter().filter(|(_, t)| *t == task) {
@@ -365,6 +391,11 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         if !tested.is_empty() {
             crate::progress::phase("building (test)", 0);
             let start = now();
+            let mut names: Vec<String> = tested.iter().map(|(_, t)| t.clone()).collect();
+            names.sort();
+            names.dedup();
+            let shown = crate::build_output::task(&task_labels(&names), "testing components");
+            let streamed = crate::build_output::streaming();
             let ids: Vec<String> = tested.iter().map(|(id, _)| id.to_string()).collect();
             let groups = crate::test_runner::plan(ws, &ids, true)?;
             let mut errors: std::collections::HashMap<ComponentId, Vec<String>> = std::collections::HashMap::new();
@@ -381,7 +412,8 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                 // transforms apply) - an ESM spec importing `./x.composition.js` finds it there
                 let capsuled = matches!(g.runner, crate::test_runner::Runner::Jest { .. }).then(|| jest_in_capsules(ws, &repo, &versions, g)).transpose()?;
                 let g = capsuled.as_ref().map(|(g, _)| g).unwrap_or(g);
-                // (the tester's output kept: shown with a failure, not streamed into the build's view)
+                // (the tester's output kept: streamed into the build's view when it shows everything - CI, --log -
+                // else shown with a failure)
                 let (passed, output) = crate::test_runner::run_captured(ws, g, Some(&results_file)).unwrap_or((false, String::new()));
                 let files: Vec<crate::test_runner::FileResult> = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
                 let _ = std::fs::remove_file(&results_file);
@@ -409,16 +441,17 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                         if errs.is_empty() {
                             errs.push(format!("{}: tests failed", g.label));
                         }
-                        errs.extend(output_tail(&output));
+                        // (its output already shown, streamed above: not again with the failure)
+                        if !streamed {
+                            errs.extend(output_tail(&output));
+                        }
                     }
                     if !errs.is_empty() {
                         errors.insert(c.id.clone(), errs);
                     }
                 }
             }
-            let mut names: Vec<String> = tested.iter().map(|(_, t)| t.clone()).collect();
-            names.sort();
-            names.dedup();
+            shown.finish(names.first().map_or(TESTER, String::as_str), !errors.is_empty());
             for task in names {
                 let mut components = Vec::new();
                 for (id, _) in tested.iter().filter(|(_, t)| *t == task) {
@@ -438,6 +471,9 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     let mut schemas: std::collections::HashMap<ComponentId, Vec<u8>> = std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (schema)", 0);
+        let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
+        let description = "extract api schema for a set of components";
+        let shown = crate::build_output::task(&TaskRun::label_of(aspect, name), description);
         let start = now();
         let repo_ref = &repo;
         let bitmap = ws.bitmap()?;
@@ -474,18 +510,26 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                 }
                 Err(e) => {
                     // (a warning in legacy's report, not an error: the component's build doesn't fail)
-                    crate::progress::log(&format!("schema of {id}: {e:#}"));
+                    // (shown with the task when the build shows everything, else on --log's console only)
+                    if crate::build_output::streaming() {
+                        crate::progress::log_file(&format!("schema of {id}: {e:#}"));
+                    } else {
+                        crate::progress::log(&format!("schema of {id}: {e:#}"));
+                    }
+                    crate::build_output::line(&format!("schema of {id}: {e:#}"));
                     results.push((id.clone(), Vec::new()));
                 }
             }
         }
-        let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+        shown.finish(&format!("{aspect}:{name}"), false);
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: description.into(), env: None, start, end: now(), components: results, skipped: None, native: true });
     }
     // 1c. the preview (env-compiler builds: legacy's GeneratePreview), the env's own bundler from its package
     let mut previews: std::collections::HashMap<ComponentId, Vec<(String, Vec<u8>)>> = std::collections::HashMap::new();
     if opts.env_compiler {
         crate::progress::phase("building (preview)", 0);
+        // (no result line when no env's preview is built natively: the task isn't this build's)
+        let shown = crate::build_output::task(&TaskRun::label_of("teambit.preview/preview", "GeneratePreview"), "Bundling components for preview");
         let start = now();
         let built = crate::preview_build::build(ws, &repo, &versions)?;
         let mut results = Vec::new();
@@ -505,12 +549,14 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         // (only the components it built or failed: an env whose preview isn't native has no result)
         let results: Vec<(ComponentId, Vec<String>)> = results.into_iter().filter(|(id, _)| built.contains_key(id)).collect();
         if !results.is_empty() {
+            shown.finish("teambit.preview/preview:GeneratePreview", results.iter().any(|(_, e)| !e.is_empty()));
             report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
         }
     }
     // 2. pack and store
     crate::progress::phase("building (pack)", 0);
     let (aspect, task, _) = PACK_ARTIFACT;
+    let shown = crate::build_output::task(&TaskRun::label_of(aspect, task), PACK_DESCRIPTION);
     let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true };
     for (id, hash) in &versions {
         if report.failed.iter().any(|(f, _)| f == id) {
@@ -530,11 +576,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             }
             Err(e) => {
                 fail(&mut report, id, format!("pack: {e:#}"));
+                crate::build_output::log(&format!("{id}: pack: {e:#}"));
                 pack.components.push((id.clone(), vec![format!("{e:#}")]));
             }
         }
     }
     pack.end = now();
+    shown.finish(&pack.id(), pack.failed().next().is_some());
     report.tasks.push(pack);
     report.ms = t0.elapsed().as_millis();
     Ok(report)
@@ -838,15 +886,12 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
     Ok(failed)
 }
 
+/// The TypeScript script on `input`: its results (stdout, JSON); what it prints on stderr (a warning of TypeScript's,
+/// of Node's) is the compile task's output (`build_output`).
 fn run_node(node: &Path, script: &Path, cwd: &Path, input: &Value) -> Result<Value> {
-    use std::io::Write;
     let mut cmd = crate::env_host::node_command(node);
-    cmd.arg(script).current_dir(cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let mut child = crate::diag::proc::spawn(&mut cmd).context("starting node")?;
-    let tracked = crate::diag::proc::track(&cmd, child.id());
-    child.stdin.take().expect("stdin").write_all(serde_json::to_string(input)?.as_bytes())?;
-    let out = child.wait_with_output()?;
-    tracked.finish_output(&out.status, &out.stderr);
+    cmd.arg(script).current_dir(cwd);
+    let out = crate::build_output::output_with(&mut cmd, "tsc", Some(serde_json::to_string(input)?.as_bytes()), |_| false).context("starting node")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         // node prints the throwing source line first: the message is the `Error: …` line
@@ -1413,6 +1458,11 @@ fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Legacy's progress prefix of env pipeline tasks (`aspect:name`) run as one: `[Tester: JestTest]`.
+fn task_labels(tasks: &[String]) -> String {
+    tasks.iter().map(|t| t.split_once(':').map(|(a, n)| TaskRun::label_of(a, n)).unwrap_or_else(|| format!("[{t}]"))).collect::<Vec<_>>().join(" ")
+}
+
 /// The last lines of a tester's output (what a failure that reported no file shows with it).
 fn output_tail(output: &str) -> Vec<String> {
     const TAIL: usize = 30;
@@ -1506,6 +1556,8 @@ mod tests {
 /// `only`: run just these tasks (sign's `--tasks`: `test`, `python:test`), the others recorded as skipped; empty: all.
 pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only: &[String]) -> Result<BuildReport> {
     let t0 = Instant::now();
+    // (each task's line and result in the build's view and log; its toolchain prints to the terminal itself)
+    let _output = crate::build_output::session();
     let mut report = BuildReport::default();
     let repo = Repository::open(&ws.scope_path)?;
     let out_root = ws.root.join(".bitx-core-build");
@@ -1580,6 +1632,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                     report.tasks.push(task(name, start, &[], Some(not_asked.clone())));
                     return;
                 }
+                let shown = crate::build_output::task(&TaskRun::label_of(lang, name), &format!("{} {name}", env.toolchain().language())).inherited();
                 let failed: Vec<(String, String)> = match &laid {
                     Err(e) => list.iter().map(|(_, _, d)| (d.clone(), format!("{e:#}"))).collect(),
                     Ok(l) => list
@@ -1596,6 +1649,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                         })
                         .collect(),
                 };
+                shown.finish(&format!("{lang}:{name}"), !failed.is_empty());
                 report.tasks.push(task(name, start, &failed, None));
                 errors.insert(match name { "fetch" => "install", "build" => "compile", "test" => "test", _ => "build" }, failed);
             };
@@ -1656,8 +1710,12 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             }
             // install: exactly what each version's graph recorded, where the env can (else its regular install)
             let start = now();
+            let shown = |name: &str| crate::build_output::task(&TaskRun::label_of(lang, name), &format!("{} {name}", env.toolchain().language())).inherited();
+            let finish = |line: crate::build_output::TaskLine, name: &str, failed: &[(String, String)]| line.finish(&format!("{lang}:{name}"), !failed.is_empty());
             if wants("install") {
+                let line = shown("install");
                 let install_failed = install_core(ws, &repo, env, &list, &run_dirs, &out_root, wants("test"));
+                finish(line, "install", &install_failed);
                 report.tasks.push(task("install", start, &install_failed, None));
                 errors.insert("install", install_failed);
             } else {
@@ -1666,7 +1724,9 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             // compile
             let start = now();
             if wants("compile") {
+                let line = shown("compile");
                 let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+                finish(line, "compile", &compile_failed);
                 report.tasks.push(task("compile", start, &compile_failed, None));
                 errors.insert("compile", compile_failed);
             } else {
@@ -1681,11 +1741,14 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
                 Vec::new()
             } else {
-                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
+                let line = shown("test");
+                let failed = match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
                     Ok(true) => Vec::new(),
                     Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
                     Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
-                }
+                };
+                finish(line, "test", &failed);
+                failed
             };
             let skipped = if !wants("test") { Some(not_asked.clone()) } else { with_tests.is_empty().then(|| "no test files".to_string()) };
             report.tasks.push(task("test", start, &test_failed, skipped));
@@ -1700,10 +1763,14 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 report.tasks.push(task("build", start, &[], Some(not_asked.clone())));
                 errors.insert("build", Vec::new());
             }
+            let build_line = artifact_asked.then(|| shown("build"));
             let build_failed: Vec<(String, String)> = if !artifact_asked { Vec::new() } else { match env.build(ws, &named, &out, &mut |b| built.push(b)) {
                 Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
                 Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
             } };
+            if let Some(line) = build_line {
+                finish(line, built.first().map(|b| b.how).unwrap_or("build"), &build_failed);
+            }
             if artifact_asked {
                 let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
                 report.tasks.push(task(build_how_other, start, &build_failed, None));
