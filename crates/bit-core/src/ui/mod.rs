@@ -51,6 +51,8 @@ pub enum Event {
     ComponentAdded(String),
     /// scope/name and the version it had
     ComponentRemoved(String, String),
+    /// the previews are planned (`--next` plans them after the URL): which unit previews where is known now
+    PreviewsPlanned,
 }
 
 impl Ui {
@@ -424,6 +426,7 @@ fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
         Event::ComponentChanged(id) => ("componentChanged", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
         Event::ComponentAdded(id) => ("componentAdded", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: None }),
         Event::ComponentRemoved(id, version) => ("componentRemoved", schema::SubscriptionRoot { ui: ui.clone(), component: id.clone(), removed: Some(version.clone()) }),
+        Event::PreviewsPlanned => return None,
     };
     if !query.contains(field) {
         return None;
@@ -436,7 +439,7 @@ fn event_data(ui: &Arc<Ui>, event: &Event, payload: &Value) -> Option<Value> {
 
 /// Serve the workspace UI; `on_url` gets the address once it's listening.
 /// `ready`: called once, right before the first line is printed (a caller's progress line ends there).
-pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(), mut on_url: impl FnMut(&str)) -> Result<()> {
+pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(), on_url: impl FnMut(&str)) -> Result<()> {
     if next && !next::available() {
         anyhow::bail!("this bitx was built without its workspace UI (ui/workspace-ui): build the app (npm run build there), then bitx");
     }
@@ -461,6 +464,35 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
     let listener = server::bind(port)?;
     let addr = listener.local_addr()?;
     let snap = ui.model.snapshot();
+    // bitx's own UI shows the workspace without a preview: the URL now, the previews planned behind it (asking each
+    // env how it previews is most of a start's wait - a minute on a workspace of many envs). Until then a preview
+    // shows its starting page; the app refetches when they're planned.
+    if next {
+        let n = snap.comps.len();
+        ready();
+        crate::progress::log_file(&format!("start: serving {n} components at {addr} after {:.1}s, the previews planned next", t0.elapsed().as_secs_f64()));
+        crate::diag::heartbeat_stop();
+        console.line(&format!(" {} {} {}", console.bold(crate::cmds!("{BIT} start")), console.dim("·"), console.dim(&format!("{} · {n} component{} · {:.1}s", snap.name, if n == 1 { "" } else { "s" }, t0.elapsed().as_secs_f64()))));
+        let url = format!("http://localhost:{}", addr.port());
+        console.line(&format!(" {} {}", console.green("✓"), console.cyan(&url)));
+        let planner = ui.clone();
+        std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let snap = planner.model.snapshot();
+            let previews = preview::Previews::plan(&planner.model.ws.root, &snap);
+            let warm = previews.to_warm(&snap);
+            previews.claim_prewarmed(&warm);
+            crate::progress::log_file(&format!("start: planned the previews in {} ms (after the URL)", t.elapsed().as_millis()));
+            let warm_set: std::collections::HashSet<usize> = warm.iter().copied().collect();
+            console::get().servers(previews.listing(&snap).into_iter().map(|(i, name, comps)| (name, comps, if warm_set.contains(&i) { console::State::Compiling(std::time::Instant::now()) } else { console::State::Lazy })).collect());
+            let _ = planner.previews.set(previews);
+            for i in warm {
+                start_preview(&planner, i);
+            }
+            planner.publish(Event::PreviewsPlanned);
+        });
+        return watch_and_serve(ui, listener, on_url, url);
+    }
     let previews = preview::Previews::plan(&ui.model.ws.root, &snap);
     took("planned the previews");
     let warm = previews.to_warm(&snap);
@@ -492,6 +524,12 @@ pub fn start(ws: Workspace, port: Option<u16>, next: bool, ready: impl FnOnce(),
     for i in warm {
         start_preview(&ui, i);
     }
+    watch_and_serve(ui, listener, on_url, url)
+}
+
+/// Follows the workspace (a change recompiles its components, refreshes them in the model and tells the UI), then
+/// serves until stopped.
+fn watch_and_serve(ui: Arc<Ui>, listener: std::net::TcpListener, mut on_url: impl FnMut(&str), url: String) -> Result<()> {
     // live: a change recompiles its components, refreshes them in the model and tells the UI
     let watching = ui.clone();
     std::thread::spawn(move || {

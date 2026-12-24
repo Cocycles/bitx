@@ -30,6 +30,8 @@ export type Unit = {
 export type Dependency = { id: string; component: string | null; packageName: string | null; version: string; lifecycle: string; type: string };
 
 export type UnitDetails = Unit & {
+  /** false right after start, while bitx asks the envs how they preview: no preview server is known yet */
+  previewsPlanned?: boolean;
   files: string[];
   devFiles: { aspect: string; files: string[] }[];
   dependencies: Dependency[];
@@ -157,7 +159,8 @@ export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string)
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const off = onWorkspaceEvent((e) => {
-      if (id && e.id !== id) return;
+      // (the previews planned after start: every unit's preview server is known now)
+      if (id && e.id !== id && e.type !== 'previews') return;
       clearTimeout(timer);
       timer = setTimeout(reload, 400);
     });

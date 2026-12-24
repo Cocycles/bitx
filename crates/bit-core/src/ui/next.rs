@@ -300,11 +300,7 @@ fn change_kind(c: &Comp, st: Option<&crate::status::ComponentStatus>) -> Option<
     Some(if !st.modified_reasons.is_empty() && st.modified_reasons.iter().all(deps) { "deps" } else { "config" })
 }
 
-/// what the list shows for a component
-fn summary(snap: &Snapshot, c: &Comp) -> Value {
-    summary_with(snap, c, None, None)
-}
-
+/// what the list shows for a component (`deps`: who uses it; `root`: the workspace, for its kind)
 fn summary_with(snap: &Snapshot, c: &Comp, deps: Option<&HashMap<String, Vec<String>>>, root: Option<&std::path::Path>) -> Value {
     let key = c.key();
     let st = snap.status.get(&key);
@@ -436,6 +432,8 @@ fn component(ui: &Ui, snap: &Snapshot, c: &Comp) -> Value {
     obj.insert("dependents".into(), json!(dependents));
     obj.insert("compositions".into(), Value::Array(compositions));
     obj.insert("preview".into(), json!(preview));
+    // (false right after start: no preview server is known before the previews are planned)
+    obj.insert("previewsPlanned".into(), json!(ui.previews.get().is_some()));
     obj.insert("readme".into(), json!(readme));
     obj.insert("history".into(), Value::Array(history));
     obj.insert("aspects".into(), json!(c.report.aspects.iter().filter_map(|a| a["id"].as_str()).collect::<Vec<_>>()));
@@ -881,6 +879,7 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
                 Event::ComponentChanged(id) => json!({ "type": "changed", "id": id }),
                 Event::ComponentAdded(id) => json!({ "type": "added", "id": id }),
                 Event::ComponentRemoved(id, _) => json!({ "type": "removed", "id": id }),
+                Event::PreviewsPlanned => json!({ "type": "previews" }),
             };
             if socket.send(Message::text(msg.to_string())).is_err() {
                 return;

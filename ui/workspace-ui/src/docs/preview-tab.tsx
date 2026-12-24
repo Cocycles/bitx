@@ -11,6 +11,7 @@ import { useTheme } from '../shell/theme';
 export function OverviewTab({ u }: { u: UnitDetails }) {
   const theme = useTheme();
   if (u.preview) return <LiveFrame src={previewUrl(u.preview, u.id, 'overview', undefined, theme, u.env)} title={`${u.id} overview`} toolbar={<span className="muted small">Docs</span>} />;
+  if (u.previewsPlanned === false && isJs(u)) return <Planning />;
   return <ReadmeOverview u={u} />;
 }
 
@@ -42,7 +43,7 @@ export function CompositionsTab({ u, selected }: { u: UnitDetails; selected?: st
       {u.preview ? (
         <LiveFrame src={previewUrl(u.preview, u.id, 'compositions', current.identifier, theme, u.env)} title={`${u.id} ${current.name}`} toolbar={<b className="small">{current.name}</b>} />
       ) : (
-        <NoServer u={u} />
+        u.previewsPlanned === false ? <Planning /> : <NoServer u={u} />
       )}
     </div>
   );
@@ -89,6 +90,19 @@ function NoPreviews({ u }: { u: UnitDetails }) {
         <pre className="starter-code">{code}</pre>
       </div>
       <p className="muted small">Each export is one preview. Add more for other states: empty, loading, error.</p>
+    </div>
+  );
+}
+
+const isJs = (u: UnitDetails) => u.language === 'typescript' || u.language === 'javascript';
+
+/** right after start: bitx is asking the envs how they preview (the page refetches when it knows) */
+function Planning() {
+  return (
+    <div className="page empty-state preview-empty">
+      <span className="spin" />
+      <h2>Planning previews</h2>
+      <p className="muted">bitx is asking each env how it previews. This unit's preview appears here as soon as that's done.</p>
     </div>
   );
 }
