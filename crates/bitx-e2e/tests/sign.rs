@@ -1061,6 +1061,7 @@ fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
     h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
     let out = h.bit("tag billing -m second --build");
     assert_eq!(h.read("billing/pom.xml"), pom, "the workspace's pom stays:\n{out}");
+    assert!(!h.path(".bitx-core-build/java-tree-0").exists(), "the build's copy is removed:\n{out}");
     let v = cat(&h, &h.ws, &format!("cat-component {R}/billing@0.0.2"));
     assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
     export_without_envs(&h);

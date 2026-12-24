@@ -39,7 +39,8 @@ pub struct Pom {
     pub version: Option<Spanned>,
     /// its `<parent>`'s version: its own when it declares none
     pub parent_version: Option<String>,
-    /// its `<parent>`'s artifactId, and its version's span
+    /// its `<parent>`'s groupId and artifactId, and its version's span
+    pub parent_group_id: Option<String>,
     pub parent_artifact_id: Option<String>,
     pub parent_version_span: Option<Spanned>,
     pub packaging: String,
@@ -90,6 +91,7 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         artifact_id: text_of(child(project, "artifactId")),
         version: spanned(child(project, "version"), src),
         parent_version: text_of(child(project, "parent").and_then(|p| child(p, "version"))),
+        parent_group_id: text_of(child(project, "parent").and_then(|p| child(p, "groupId"))),
         parent_artifact_id: text_of(child(project, "parent").and_then(|p| child(p, "artifactId"))),
         parent_version_span: spanned(child(project, "parent").and_then(|p| child(p, "version")), src),
         packaging: text_of(child(project, "packaging")).unwrap_or_else(|| "jar".into()),
@@ -115,6 +117,23 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
     }
     pom.plugins = project.descendants().filter(|d| d.is_element() && d.tag_name().name() == "plugin").filter_map(|p| text_of(child(p, "artifactId"))).collect();
     Some(pom)
+}
+
+/// A pom's dependencies with a literal `<version>` - its own and its dependencyManagement's, not a plugin's - by their
+/// coordinates: (groupId - the pom's own for `${project.groupId}` -, artifactId, the version and its span).
+pub fn pom_dependency_versions(src: &str) -> Vec<(String, String, Spanned)> {
+    let Ok(doc) = roxmltree::Document::parse(src) else { return Vec::new() };
+    let project = doc.root_element();
+    let own_group = text_of(child(project, "groupId")).or_else(|| text_of(child(project, "parent").and_then(|p| child(p, "groupId")))).unwrap_or_default();
+    deps_of(Some(project))
+        .into_iter()
+        .chain(deps_of(child(project, "dependencyManagement")))
+        .filter_map(|d| {
+            let g = text_of(child(d, "groupId")).map(|g| if matches!(g.as_str(), "${project.groupId}" | "${groupId}") { own_group.clone() } else { g }).unwrap_or_default();
+            let v = spanned(child(d, "version"), src).filter(|v| !v.value.contains("${"))?;
+            Some((g, text_of(child(d, "artifactId"))?, v))
+        })
+        .collect()
 }
 
 pub fn read_pom(dir: &Path) -> Option<Pom> {
@@ -401,15 +420,22 @@ pub fn gradle_projects_named(dir: &Path) -> Vec<String> {
     let projects = settings_dir.and_then(gradle_settings).map(|s| gradle_projects(&s)).unwrap_or_default();
     let dir_of = |path: &str| projects.iter().find(|p| p.path == path).map(|p| p.dir.clone()).unwrap_or_else(|| path.to_string());
     let mut out: Vec<String> = Vec::new();
-    let mut at = 0;
-    while let Some(i) = src[at..].find("project(") {
-        at += i + "project(".len();
-        let after = src[at..].trim_start();
-        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
-        let Some(end) = after[1..].find(quote) else { continue };
-        let d = dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/"));
-        if !d.is_empty() && !out.contains(&d) {
-            out.push(d);
+    // `project(":x")`, `project(path: ":x")` / `project(path = ":x")`, `findProject(":x")`, `evaluationDependsOn(":x")`
+    for call in ["project(", "findProject(", "evaluationDependsOn("] {
+        let mut at = 0;
+        while let Some(i) = src[at..].find(call) {
+            at += i + call.len();
+            let mut after = src[at..].trim_start();
+            if let Some(r) = after.strip_prefix("path") {
+                let r = r.trim_start();
+                after = r.strip_prefix(':').or_else(|| r.strip_prefix('=')).map(str::trim_start).unwrap_or(after);
+            }
+            let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+            let Some(end) = after[1..].find(quote) else { continue };
+            let d = dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/"));
+            if !d.is_empty() && !out.contains(&d) {
+                out.push(d);
+            }
         }
     }
     let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
@@ -1079,15 +1105,24 @@ fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
         return Some(script);
     }
     let installed = crate::platform::which("gradle")?;
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::write(dir.join("settings.gradle.kts"), "rootProject.name = \"bitx-gradle-wrapper\"\n").ok()?;
+    // (made in a folder of its own, then renamed into place: two builds making it at once never see half of one)
+    let tmp = dir.with_file_name(format!("{}.tmp-{}", dir.file_name()?.to_string_lossy(), uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).ok()?;
+    std::fs::write(tmp.join("settings.gradle.kts"), "rootProject.name = \"bitx-gradle-wrapper\"\n").ok()?;
     let mut c = Command::new(installed);
-    c.current_dir(&dir).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
+    c.current_dir(&tmp).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
     if let Some(s) = &sum {
         c.args(["--gradle-distribution-sha256-sum", s]);
     }
     let made = c.output().ok().is_some_and(|o| o.status.success());
-    (made && script.is_file()).then_some(script)
+    let _ = std::fs::remove_dir_all(tmp.join(".gradle"));
+    if made && std::fs::rename(&tmp, &dir).is_err() {
+        // (another build put one there first: that one)
+        let _ = std::fs::remove_dir_all(&tmp);
+    } else if !made {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    (script.is_file() && dir.join("gradle/wrapper/gradle-wrapper.jar").is_file()).then_some(script)
 }
 
 /// The build tool's command at `root`: its wrapper when the repo has one, else the installed tool.
@@ -1309,32 +1344,39 @@ pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String,
     // (every module's pom is edited - one snapped too, its dependencies on the others - but only a version is given)
     let dirs: Vec<String> = versions.iter().map(|(d, _)| normalize(d)).collect();
     let versions: Vec<(String, String)> = versions.iter().filter(|(_, v)| crate::semver::Semver::parse(v).is_some()).map(|(d, v)| (normalize(d), v.clone())).collect();
-    // every module's artifactId and the version it ends up with (its component's, else what its pom gives it now)
-    let final_of: Vec<(String, String, String)> = dirs
+    // every module's coordinates (groupId - its parent's when it has none - and artifactId) and the version it ends up
+    // with (its component's, else what its pom gives it now)
+    let final_of: Vec<(String, String, String, String)> = dirs
         .iter()
         .filter_map(|d| {
             let pom = read_pom(&root.join(d))?;
             let v = versions.iter().find(|(x, _)| x == d).map(|(_, v)| v.clone()).or_else(|| module_version(root, &root.join(d)))?;
-            Some((d.clone(), pom.artifact_id?, v))
+            Some((d.clone(), pom.group_id.unwrap_or_default(), pom.artifact_id?, v))
         })
         .collect();
-    let version_of_artifact = |a: &str| final_of.iter().find(|(_, x, _)| x == a).map(|(_, _, v)| v.clone());
-    let mut out = Vec::new();
-    for (dir, _, target) in &final_of {
+    let version_of = |g: &str, a: &str| final_of.iter().find(|(_, fg, fa, _)| fg == g && fa == a).map(|(_, _, _, v)| v.clone());
+    // (pom, its edits; whether any changes a version - only `${project.version}` made literal isn't a reason to copy)
+    let mut all: Vec<(String, String, Vec<(usize, usize, String)>)> = Vec::new();
+    let mut needed = false;
+    for (dir, group, _, target) in &final_of {
         let rel = if dir == "." || dir.is_empty() { POM.to_string() } else { format!("{dir}/{POM}") };
         let Ok(src) = std::fs::read_to_string(root.join(&rel)) else { continue };
         let Ok(doc) = roxmltree::Document::parse(&src) else { continue };
         let project = doc.root_element();
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let parent = child(project, "parent");
-        let parent_target = parent.and_then(|p| text_of(child(p, "artifactId"))).and_then(|a| version_of_artifact(&a));
+        let parent_target = parent.and_then(|p| Some((text_of(child(p, "groupId"))?, text_of(child(p, "artifactId"))?))).and_then(|(g, a)| version_of(&g, &a));
         if let (Some(t), Some(sp)) = (&parent_target, spanned(parent.and_then(|p| child(p, "version")), &src)) {
             if sp.value != *t {
                 edits.push((sp.span.0, sp.span.1, t.clone()));
+                needed = true;
             }
         }
         match spanned(child(project, "version"), &src) {
-            Some(sp) if sp.value != *target => edits.push((sp.span.0, sp.span.1, target.clone())),
+            Some(sp) if sp.value != *target => {
+                edits.push((sp.span.0, sp.span.1, target.clone()));
+                needed = true;
+            }
             Some(_) => {}
             None => {
                 let inherited = parent_target.clone().or_else(|| text_of(parent.and_then(|p| child(p, "version"))));
@@ -1342,24 +1384,38 @@ pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String,
                     // (after its artifactId: where a pom has its version)
                     let Some(at) = child(project, "artifactId").map(|n| n.range().end) else { continue };
                     edits.push((at, at, format!("<version>{target}</version>")));
+                    needed = true;
                 }
             }
         }
+        // its dependencies on the components - in dependencyManagement too, which the modules inheriting it interpolate
+        // in their own context (`${project.version}` there is each module's version, not this one's): literal versions
         for d in deps_of(Some(project)).into_iter().chain(deps_of(child(project, "dependencyManagement"))) {
-            let Some(t) = text_of(child(d, "artifactId")).and_then(|a| version_of_artifact(&a)) else { continue };
+            let dep_group = text_of(child(d, "groupId")).map(|g| if matches!(g.as_str(), "${project.groupId}" | "${groupId}") { group.clone() } else { g }).unwrap_or_default();
+            let Some(t) = text_of(child(d, "artifactId")).and_then(|a| version_of(&dep_group, &a)) else { continue };
             if let Some(sp) = spanned(child(d, "version"), &src) {
-                // (`${project.version}`: this module's version, the same when the two end up together)
-                let now = if matches!(sp.value.as_str(), "${project.version}" | "${version}") { target.clone() } else { sp.value.clone() };
-                if now != t {
+                let own = matches!(sp.value.as_str(), "${project.version}" | "${version}");
+                if own {
+                    edits.push((sp.span.0, sp.span.1, t.clone()));
+                    needed |= t != *target;
+                } else if sp.value != t {
                     edits.push((sp.span.0, sp.span.1, t));
+                    needed = true;
                 }
             }
         }
+        all.push((rel, src, edits));
+    }
+    if !needed {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (rel, src, mut edits) in all {
         if edits.is_empty() {
             continue;
         }
         edits.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut text = src.clone();
+        let mut text = src;
         for (a, b, t) in edits {
             text.replace_range(a..b, &t);
         }
@@ -1368,46 +1424,72 @@ pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String,
     out
 }
 
-/// [`jar`] of a Maven module with its build's poms at its components' versions ([`maven_overlay`]): when they
-/// differ, built in a copy of the build at `scratch` with the poms rewritten there - the build's own tree is never
-/// touched. Otherwise, or for Gradle, [`jar`] in place.
-pub fn jar_versioned(root: &Path, dir: &str, out: &Path, versions: &[(String, String)], scratch: &Path) -> Result<bool> {
-    if root_tool(root) != Some(BuildTool::Maven) {
-        return jar(root, dir, out);
-    }
-    let overlay = maven_overlay(root, versions);
-    if overlay.is_empty() {
-        return jar(root, dir, out);
-    }
-    let _ = std::fs::remove_dir_all(scratch);
-    copy_build_tree(root, scratch)?;
-    for (rel, text) in &overlay {
-        std::fs::write(scratch.join(rel), text)?;
-    }
-    jar(scratch, dir, out)
+/// A copy of a Maven build with its poms at its components' versions ([`maven_overlay`]), for the jars of its modules:
+/// made once per build, removed when dropped (on every path, an error's too). None when the poms have the versions
+/// already: the build builds in place.
+pub struct VersionedBuild {
+    pub dir: PathBuf,
 }
 
-/// The build's tree for a build in a copy: its files but its outputs, VCS data and bitx's own folders.
-fn copy_build_tree(from: &Path, to: &Path) -> Result<()> {
+impl VersionedBuild {
+    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - symlinked ones as
+    /// real copies, never a link back into the build - with the poms rewritten there. The build's own tree is never
+    /// written.
+    pub fn of(root: &Path, versions: &[(String, String)], scratch: &Path) -> Result<Option<VersionedBuild>> {
+        if root_tool(root) != Some(BuildTool::Maven) {
+            return Ok(None);
+        }
+        let overlay = maven_overlay(root, versions);
+        if overlay.is_empty() {
+            return Ok(None);
+        }
+        let _ = std::fs::remove_dir_all(scratch);
+        let copy = VersionedBuild { dir: scratch.to_path_buf() };
+        let mut seen = Vec::new();
+        copy_build_tree(root, scratch, &mut seen, 0)?;
+        for (rel, text) in &overlay {
+            let p = scratch.join(rel);
+            // (a pom in the copy is a file of its own: never written through a link)
+            if std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                anyhow::bail!("{rel} in the build's copy is a link: not written through");
+            }
+            std::fs::write(&p, text)?;
+        }
+        Ok(Some(copy))
+    }
+}
+
+impl Drop for VersionedBuild {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The build's tree for a build in a copy: its files - a symlinked file or folder copied as what it points at - but
+/// VCS data, installed packages and bitx's own folders anywhere, and a module's outputs (`target`, `build`, `.gradle`,
+/// `.idea` next to its pom or build script, not a package or resource folder of those names). `seen`: the folders
+/// copied, by their real paths (a link back up isn't followed again).
+fn copy_build_tree(from: &Path, to: &Path, seen: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
+    let real = std::fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+    if depth > 64 || seen.contains(&real) {
+        return Ok(());
+    }
+    seen.push(real);
     std::fs::create_dir_all(to)?;
+    let module_root = from.join(POM).is_file() || gradle_build_file(from).is_some() || gradle_settings(from).is_some();
     for e in std::fs::read_dir(from)?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), "target" | "build" | ".git" | "node_modules" | ".bit" | ".bitx-core-build" | ".gradle" | ".idea") {
+        if matches!(name.as_str(), ".git" | "node_modules" | ".bit" | ".bitx-core-build") || (module_root && matches!(name.as_str(), "target" | "build" | ".gradle" | ".idea")) {
             continue;
         }
-        let ft = e.file_type()?;
+        let path = e.path();
         let dest = to.join(&name);
-        if ft.is_dir() {
-            copy_build_tree(&e.path(), &dest)?;
-        } else if ft.is_file() {
-            std::fs::copy(e.path(), &dest)?;
-        } else if ft.is_symlink() {
-            if let Ok(t) = std::fs::read_link(e.path()) {
-                #[cfg(unix)]
-                let _ = std::os::unix::fs::symlink(t, &dest);
-                #[cfg(not(unix))]
-                let _ = t;
-            }
+        // (std::fs::metadata follows a link: what it points at is copied)
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            copy_build_tree(&path, &dest, seen, depth + 1)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &dest)?;
         }
     }
     Ok(())
@@ -1875,10 +1957,16 @@ fn secret_value(value: &str) -> bool {
         }
     }
     const PREFIXES: &[&str] = &[
-        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "gldt-", "akia", "asia", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xapp-", "npm_", "sk-", "sk_live_", "sk_test_", "rk_live_",
-        "pk_live_", "aiza", "ya29", "dop_v1_", "hf_", "pypi-", "shpat_", "pul-", "glsa_", "nrak-",
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "gldt-", "glptt-", "akia", "asia", "agpa", "aroa", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xoxe-", "xapp-", "npm_", "sk-",
+        "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "whsec_", "aiza", "ya29", "gocspx-", "apa91b", "dop_v1_", "doo_v1_", "hf_", "pypi-", "shpat_", "shpss_", "pul-", "glsa_",
+        "nrak-", "sg.", "sq0atp-", "sq0csp-", "ntn_", "secret_", "lin_api_", "atatt", "dckr_pat_", "sntrys_", "figd_", "pat-na1-",
     ];
     if lower.contains("-----begin") || value.split_whitespace().any(|t| t.starts_with("SG.") && t.len() > 40) {
+        return true;
+    }
+    // a JWT (`eyJ….….…`) anywhere, and base64 runs - `+`, `/` and `=` are a token's characters there (an Azure storage
+    // key, AWS's secret access key): a random-looking run of 20+ is a key
+    if jwt_like(value) || base64_runs(value).iter().any(|r| base64_secret(r)) {
         return true;
     }
     // every token - and every segment of a URL or path - checked
@@ -1899,6 +1987,65 @@ fn secret_value(value: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a string holds a JWT: `eyJ` then three base64url parts separated by dots.
+fn jwt_like(s: &str) -> bool {
+    let mut at = 0;
+    while let Some(i) = s[at..].find("eyJ") {
+        let start = at + i;
+        at = start + 3;
+        let tok: String = s[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=')).collect();
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() >= 3 && parts[0].len() >= 10 && parts[1].len() >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The runs of base64 (and base64url) characters in a string, 20 long or more, with their `=` padding.
+fn base64_runs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        let body = cur.trim_end_matches('=');
+        if body.len() >= 20 && cur.len() - body.len() <= 2 {
+            out.push(cur.clone());
+        }
+        cur.clear();
+    };
+    for c in s.chars() {
+        let pad = c == '=' && !cur.is_empty() && cur.trim_end_matches('=').len() >= 20;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-') && !cur.ends_with('=') || pad {
+            cur.push(c);
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// A base64 run that is a key: upper case, lower case and digits mixed - a random key's, never a path of words
+/// (`org/gradle/api`), a package name or a version - at a random string's entropy, or with base64's own marks (`+`,
+/// padding). When in doubt it's a secret: a dropped key breaks a build with a note naming it, a recorded one leaks.
+fn base64_secret(run: &str) -> bool {
+    let body = run.trim_end_matches('=');
+    let mixed = body.chars().any(|c| c.is_ascii_uppercase()) && body.chars().any(|c| c.is_ascii_lowercase()) && body.chars().any(|c| c.is_ascii_digit());
+    if !mixed {
+        return false;
+    }
+    if body.contains('+') || run.ends_with('=') {
+        return true;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in body.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = body.len() as f64;
+    let entropy: f64 = counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
+    entropy >= 3.5
 }
 
 /// Whether a string holds a UUID (`8-4-4-4-12` hex digits): the form of many API keys.
@@ -2044,10 +2191,24 @@ fn applied_scripts(src: &str) -> Vec<String> {
         if !(before.ends_with("apply") || before.ends_with("apply(")) {
             continue;
         }
-        let Some(v) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')).map(str::trim_start) else { continue };
+        let Some(mut v) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')).map(str::trim_start) else { continue };
+        // (`file("…")`, `rootProject.file("…")`, `project.file("…")`: the same path)
+        for f in ["rootProject.file(", "project.file(", "file("] {
+            if let Some(r) = v.strip_prefix(f) {
+                v = r.trim_start();
+                break;
+            }
+        }
         let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
         let Some(end) = v[1..].find(q) else { continue };
-        let p = &v[1..1 + end];
+        let mut p = &v[1..1 + end];
+        // (`$rootDir/gradle/x.gradle`: from the root, where these scripts are)
+        for root_ref in ["${rootDir}/", "$rootDir/", "${rootProject.projectDir}/", "$rootProject.projectDir/", "${project.rootDir}/", "$project.rootDir/"] {
+            if let Some(r) = p.strip_prefix(root_ref) {
+                p = r;
+                break;
+            }
+        }
         if !p.contains("://") && !p.contains('$') && (p.ends_with(".gradle") || p.ends_with(".gradle.kts")) {
             out.push(normalize(p));
         }
@@ -2817,6 +2978,142 @@ include 'groovy',
         }
         // base32 at its own alphabet's entropy
         assert!(secret_value("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"), "base32");
+    }
+
+    #[test]
+    fn base64_keys_jwts_and_known_prefixes_are_secrets() {
+        for v in [
+            concat!("q8Zt+fP2kL9mN4vB7xC1dE6gH3jK0wQ5rS8tU2yAbcDEfg+", "hIjKlMnOpQrStUvWxYz0123456789ab+cd=="),
+            "3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=",
+            "Xk9pL2mQ7rT4vW1yZ3aB5/cD8eF0gH6jK9lM2nP4qR7=",
+            concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            concat!("je7MtGbClwBF/", "2Zp9Utk/h3yCo8nvbEXAMPLEKEY"),
+            concat!("GOC", "SPX-AbCdEfGhIjKlMnOpQrStUvWx"),
+            concat!("AAAAabcdEfg:APA", "91bHPRgkFLJu6ckaIwBX6XRMcSzDO0yLdTbYy_hFZF0wFFb7Hx"),
+            concat!("ey", "JhbGciOiJIUzI1NiJ9.ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+            concat!("AKI", "AIOSFODNN7EXAMPLE"),
+            concat!("gh", "p_abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("github", "_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz"),
+            concat!("xo", "xb-1234567890-0987654321-AbCdEfGhIjKlMnOpQrStUvWx"),
+            concat!("sk", "_live_51HabcdEFGhijkLMNopq"),
+            concat!("AI", "zaSyD-abcdefghijklmnopqrstuvwxyz12345"),
+            concat!("gl", "pat-abcdefghij1234567890"),
+            concat!("np", "m_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ] {
+            assert!(secret_value(v), "{v}");
+        }
+        // what builds read stays
+        for v in ["1.16.0", "com.squareup.moshi", "https://github.com/square/moshi/", "scm:git:git://github.com/square/moshi.git", "-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8", "org/gradle/api/internal", "kotlin-gradle-plugin-api", "true"] {
+            assert!(!secret_value(v), "{v}");
+        }
+        let props = concat!("MAPS_VALUE=q8Zt+fP2kL9mN4vB7xC1dE6gH3jK0wQ5rS8tU2yAbcDEfg+", "hIjKlMnOpQrStUvWxYz0123456789ab+cd==\nCLIENT=wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\nENCODED=3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=\nVERSION_NAME=1.0.0\n");
+        let scripts = vec![("build.gradle".to_string(), "def a = findProperty('MAPS_VALUE')\ndef b = findProperty('CLIENT')\ndef c = findProperty('ENCODED')\nversion = findProperty('VERSION_NAME')\n".to_string())];
+        assert_eq!(public_properties(props, &scripts).as_deref(), Some("VERSION_NAME=1.0.0\n"));
+    }
+
+    /// A tree's files and links, byte for byte.
+    fn snapshot(d: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(x) = todo.pop() {
+            for e in std::fs::read_dir(&x).unwrap().flatten() {
+                let p = e.path();
+                let rel = p.strip_prefix(d).unwrap().to_string_lossy().to_string();
+                let m = std::fs::symlink_metadata(&p).unwrap();
+                if m.file_type().is_symlink() {
+                    out.push((rel, format!("-> {}", std::fs::read_link(&p).unwrap().display())));
+                } else if m.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.push((rel, String::from_utf8_lossy(&std::fs::read(&p).unwrap()).to_string()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_versioned_build_copies_links_as_files_and_never_writes_the_build() {
+        let base = std::env::temp_dir().join(format!("bitx-versioned-build-{}", uuid::Uuid::new_v4().simple()));
+        let d = base.join("repo");
+        let outside = base.join("outside");
+        let w = |p: &Path, s: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        w(&d.join(POM), "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules></project>");
+        // a: a symlinked module folder (absolute); b: a symlinked pom (relative, outside the build)
+        w(&outside.join("a").join(POM), &format!("<project>{parent}<artifactId>a</artifactId></project>"));
+        w(&outside.join("a/src/main/java/com/acme/build/Tool.java"), "package com.acme.build; public class Tool {}");
+        std::os::unix::fs::symlink(outside.join("a"), d.join("a")).unwrap();
+        w(&outside.join("b-pom.xml"), &format!("<project>{parent}<artifactId>b</artifactId></project>"));
+        std::fs::create_dir_all(d.join("b/src/main/resources/target")).unwrap();
+        w(&d.join("b/src/main/resources/target/data.txt"), "kept");
+        w(&d.join("b/target/stale.jar"), "output");
+        std::os::unix::fs::symlink("../../outside/b-pom.xml", d.join("b").join(POM)).unwrap();
+        let before_repo = snapshot(&d);
+        let before_outside = snapshot(&outside);
+        let scratch = base.join("scratch");
+        {
+            let copy = VersionedBuild::of(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.1".into()), ("b".into(), "1.0.2".into())], &scratch).unwrap().expect("the poms need the versions");
+            assert!(!std::fs::symlink_metadata(copy.dir.join("a")).unwrap().file_type().is_symlink());
+            assert!(!std::fs::symlink_metadata(copy.dir.join("b").join(POM)).unwrap().file_type().is_symlink());
+            assert!(std::fs::read_to_string(copy.dir.join("a").join(POM)).unwrap().contains("<version>1.0.1</version>"));
+            assert!(std::fs::read_to_string(copy.dir.join("b").join(POM)).unwrap().contains("<version>1.0.2</version>"));
+            // a package or resource folder named `build` / `target` is a source's; a module's `target` its output
+            assert!(copy.dir.join("a/src/main/java/com/acme/build/Tool.java").is_file());
+            assert!(copy.dir.join("b/src/main/resources/target/data.txt").is_file());
+            assert!(!copy.dir.join("b/target").exists());
+        }
+        assert!(!scratch.exists(), "the copy is removed when dropped");
+        assert_eq!(snapshot(&d), before_repo, "the build's tree is untouched");
+        assert_eq!(snapshot(&outside), before_outside, "what its links point at is untouched");
+        // (an error on the way: removed too)
+        let failing = || -> Result<()> {
+            let _copy = VersionedBuild::of(&d, &[("a".into(), "2.0.0".into())], &scratch)?;
+            anyhow::bail!("the build failed")
+        };
+        assert!(failing().is_err());
+        assert!(!scratch.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_maven_overlay_matches_coordinates_and_makes_managed_versions_literal() {
+        let d = std::env::temp_dir().join(format!("bitx-maven-overlay2-{}", uuid::Uuid::new_v4().simple()));
+        let w = |p: &str, s: &str| {
+            std::fs::create_dir_all(d.join(p).parent().unwrap()).unwrap();
+            std::fs::write(d.join(p), s).unwrap();
+        };
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        w(POM, "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>");
+        w("a/pom.xml", &format!("<project>{parent}<artifactId>a</artifactId></project>"));
+        w("b/pom.xml", &format!("<project>{parent}<artifactId>b</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency><dependency><groupId>com.other</groupId><artifactId>a</artifactId><version>9.9.9</version></dependency></dependencies></project>"));
+        let o = maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.0".into()), ("b".into(), "1.0.1".into())]);
+        let root = &o.iter().find(|(p, _)| p == POM).unwrap().1;
+        assert!(root.contains("<artifactId>a</artifactId><version>1.0.0</version></dependency>"), "the managed version is literal: {root}");
+        let b = &o.iter().find(|(p, _)| p == "b/pom.xml").unwrap().1;
+        assert!(b.contains("<version>9.9.9</version>"), "another group's artifact of that name isn't the module: {b}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn scripts_name_projects_and_apply_scripts_in_every_form() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-named-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("settings.gradle"), "include ':a', ':b', ':c', ':d'\n").unwrap();
+        std::fs::write(d.join("build.gradle"), "dependencies { implementation project(path: ':a', configuration: 'x') }\nevaluationDependsOn(':b')\ndef c = findProject(':c')\nproject(path = \":d\")\n").unwrap();
+        let mut named = gradle_projects_named(&d);
+        named.sort();
+        assert_eq!(named, vec!["a", "b", "c", "d"]);
+        std::fs::remove_dir_all(&d).ok();
+        assert_eq!(
+            applied_scripts("apply from: file('gradle/a.gradle')\napply from: rootProject.file(\"gradle/b.gradle\")\napply from: \"$rootDir/gradle/c.gradle\"\napply from: \"${rootDir}/gradle/d.gradle\"\n"),
+            ["gradle/a.gradle", "gradle/b.gradle", "gradle/c.gradle", "gradle/d.gradle"]
+        );
     }
 
     #[test]

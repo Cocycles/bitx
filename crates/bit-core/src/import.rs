@@ -1195,7 +1195,8 @@ fn keep_source_nesting(repo: &Repository, by_scope: &BTreeMap<String, Vec<(Compo
             let want = if parent_src == "." { rest.to_string() } else { format!("{parent_src}/{rest}") };
             rec(&orig[j].0).is_some_and(|d| d == want)
         });
-        if nested_as_there {
+        // (and only to a folder no other component of this import has: else the legacy rule's)
+        if nested_as_there && !(0..planned.len()).any(|j| j != i && planned[j].1 == *o) {
             planned[i].1 = o.clone();
             kept.insert(id.clone());
             // (and the nested ones stay inside it, written after it or before)

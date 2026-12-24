@@ -132,8 +132,8 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     assert!(rec.contains("grep-searcher = { version = \"0.1\", path = \"crates/searcher\" }") && rec.contains("[workspace]\nmembers = [\"crates/matcher\", \"crates/searcher\"]"), "{rec}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("issue"), "nothing changed after the snap:\n{status}");
-    // the import's mark lost (legacy Bit writes .bitmap entries back without it): the root crate's Cargo.toml - its
-    // [workspace] out, in a folder here - still reads as its version's
+    // the import's mark lost (legacy Bit writes .bitmap entries back without it): the root crate reads as it is -
+    // modified, its [workspace] out - never guessed; importing it again with bitx marks it
     b.write(&rg_file, &b.read(&rg_file).replace("version = \"0.1\", path", "version = \"0.1.0\", path"));
     b.bit("snap -m back --skip-build");
     let map = b.read(".bitmap");
@@ -145,7 +145,11 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     }
     b.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
     let status = b.bit("status");
-    assert!(!status.contains("CHANGED"), "without the mark:\n{status}");
+    assert!(status.contains("rg") && status.contains("Cargo.toml"), "without the mark:\n{status}");
+    b.bit("import remote/rg --override");
+    assert!(b.read(".bitmap").contains("importedCrate"), "{}", b.read(".bitmap"));
+    let status = b.bit("status");
+    assert!(!status.contains("CHANGED"), "imported again:\n{status}");
 }
 
 /// jackson-modules-java8's layout: modules whose version is their parent pom's, depending on one another at

@@ -529,16 +529,13 @@ pub fn is_imported_crate(entry: &serde_json::Value) -> bool {
     entry.get(IMPORTED_CRATE) == Some(&serde_json::Value::Bool(true))
 }
 
-/// Whether the crate at `dir` may have its Cargo.toml read as built here ([`built_here`]): marked imported, else -
-/// the mark lost (legacy Bit writes .bitmap entries back without it) - when its recorded Cargo.toml (`recorded`) can
-/// only be an import's: it has `[workspace]` tables while the crate isn't this workspace's root (a member crate of its
-/// own repository has none; that repository's root crate is at its root). A recorded path that doesn't resolve here
-/// says nothing alone: a crate moved in its own repository leaves the same.
-pub fn may_be_built_here(entry: &serde_json::Value, recorded: &[u8], dir: &str) -> bool {
-    if is_imported_crate(entry) {
-        return true;
-    }
-    crate::core_envs::normalize(dir) != "." && std::str::from_utf8(recorded).ok().and_then(|s| toml::from_str::<toml::Table>(s).ok()).is_some_and(|t| t.contains_key("workspace"))
+/// Whether the crate at `dir` may have its Cargo.toml read as built here ([`built_here`]): only when marked imported.
+/// Without the mark (legacy Bit writes .bitmap entries back without it) a crate is read as it is - never guessed from
+/// its recorded Cargo.toml: a standalone nested crate of a repository's own (cargo-fuzz's `fuzz/`, an empty
+/// `[workspace]` opting out) records `[workspace]` too, and a user's edit to it must read as one. An imported crate whose
+/// mark was lost reads modified until it's imported again with bitx.
+pub fn may_be_built_here(entry: &serde_json::Value, _recorded: &[u8], _dir: &str) -> bool {
+    is_imported_crate(entry)
 }
 
 /// A crate's recorded Cargo.toml (`recorded`) as it builds at `dir` in this workspace (`crate_dirs`: each tracked
@@ -1095,16 +1092,17 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_without_its_mark_is_read_as_built_here_only_when_it_can_only_be_an_imports() {
+    fn a_crate_without_its_mark_is_read_as_it_is() {
         use super::{may_be_built_here, IMPORTED_CRATE};
         let root_crate = b"[package]\nname = \"rg\"\n\n[workspace]\nmembers = [\"crates/grep\"]\n";
+        let fuzz = b"[package]\nname = \"rg-fuzz\"\npublish = false\n\n[dependencies]\nlibfuzzer-sys = \"0.4\"\n\n[workspace]\nmembers = [\".\"]\n";
         let member = b"[package]\nname = \"app\"\n\n[dependencies]\nutil = { path = \"../crates/util\" }\n";
         let none = serde_json::json!({});
         // marked: always
         assert!(may_be_built_here(&serde_json::json!({ IMPORTED_CRATE: true }), member, "app"));
-        // a root crate's [workspace] in a folder: an import's (legacy dropped the mark)
-        assert!(may_be_built_here(&none, root_crate, "remote/rg"));
-        // at the root (its own repository), or a member whose path no longer resolves (moved there): never
+        // unmarked: never - a cargo-fuzz crate's own [workspace] in its folder is the user's, an edit removing it a change
+        assert!(!may_be_built_here(&none, fuzz, "fuzz"));
+        assert!(!may_be_built_here(&none, root_crate, "remote/rg"));
         assert!(!may_be_built_here(&none, root_crate, "."));
         assert!(!may_be_built_here(&none, member, "app"));
     }
