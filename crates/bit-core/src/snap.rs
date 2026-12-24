@@ -1297,10 +1297,10 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         None => std::fs::read(&f.abs)?,
                     };
                     let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
-                    // (an imported crate's Cargo.toml, in a .bitmap workspace: as its repository has it, not as built
+                    // (a crate an import wrote (cargo::IMPORTED_CRATE), its Cargo.toml: as its repository has it, not as built
                     // here - exactly the previous version's built here is that one; an edit, with what building here
                     // rewrote undone - cargo::built_here)
-                    if f.relative_path == "Cargo.toml" && !ws.is_manifest_mode() {
+                    if f.relative_path == "Cargo.toml" && crate::cargo::is_imported_crate(&p.entry.value) {
                         if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
                             if let Ok(Some(rec)) = repo.load(old) {
                                 let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
@@ -1525,7 +1525,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
                     // (the root build files as this tag writes them: a lockstep version moved in gradle.properties or
                     // a parent pom is the one the modules build with)
-                    let bytes = crate::java::with_edited_root_files(bytes, &|key: &str| edited.get(&rel_key(&ws.root.join(key))).map(|c| c.to_string()));
+                    let bytes = crate::java::with_edited_root_files(bytes, &ws.root, &|key: &str| edited.get(&rel_key(&ws.root.join(key))).map(|c| c.to_string()));
                     let src = RawObject::source(bytes);
                     b.v["dependenciesGraphRef"] = src.hash.clone().into();
                     b.sources.push(src);

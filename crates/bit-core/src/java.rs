@@ -1433,7 +1433,7 @@ fn build_logic_file(name: &str) -> bool {
 /// Whether a build script reads the property `key`, in a reading context: `property("X")`, `findProperty("X")`,
 /// `providers.gradleProperty("X")`, `hasProperty("X")`, `getProperty("X")`, `extra["X"]` / `ext["X"]` /
 /// `properties["X"]`, `project.X` / `rootProject.X`, a Kotlin delegate (`val X: String by project`, `by extra`,
-/// `by rootProject`, `by settings`), and in Groovy `$X` / `${X}`.
+/// `by rootProject`, `by settings`), and in Groovy `$X` / `${X}` and a bare name ([`groovy_bare_read`]).
 fn script_reads(src: &str, key: &str, groovy: bool) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     const CALLS: &[&str] = &["property(", "findProperty(", "gradleProperty(", "hasProperty(", "getProperty(", "extra[", "ext[", "properties[", "extra.get(", "ext.get("];
@@ -1481,7 +1481,97 @@ fn script_reads(src: &str, key: &str, groovy: bool) -> bool {
             return true;
         }
     }
+    groovy && groovy_bare_read(src, key)
+}
+
+/// Whether a Groovy script reads the project property `key` by its bare name (`versionCode VERSION_CODE`,
+/// `compileSdkVersion COMPILE_SDK`, `version = VERSION_NAME`): a plain identifier, a whole word outside strings and
+/// comments, not a member (`x.KEY`), a declaration (`def KEY`, `String KEY`), an assignment to it (`KEY = `), a call
+/// (`KEY(`) or a block (`KEY {`).
+fn groovy_bare_read(src: &str, key: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || !key.chars().all(ident) {
+        return false;
+    }
+    let code = groovy_code(src);
+    let mut from = 0;
+    while let Some(i) = code[from..].find(key).map(|i| i + from) {
+        from = i + key.len();
+        let (before, after) = (&code[..i], &code[i + key.len()..]);
+        if before.ends_with(ident) || after.starts_with(ident) {
+            continue;
+        }
+        let prev = before.trim_end();
+        if prev.ends_with('.') || prev.ends_with('$') {
+            continue;
+        }
+        let prev_word: String = prev.chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        let declares = matches!(prev_word.as_str(), "def" | "var" | "final" | "static" | "private" | "public" | "protected" | "int" | "long" | "short" | "byte" | "float" | "double" | "boolean" | "char" | "void")
+            || prev_word.starts_with(|c: char| c.is_ascii_uppercase());
+        if declares {
+            continue;
+        }
+        let next = after.trim_start();
+        if (next.starts_with('=') && !next.starts_with("==")) || next.starts_with('(') || next.starts_with('{') {
+            continue;
+        }
+        return true;
+    }
     false
+}
+
+/// A Groovy script with its comments and string literals blanked (their length kept).
+fn groovy_code(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let rest = |i: usize, n: usize| b[i..].iter().take(n).collect::<String>();
+        if rest(i, 2) == "//" {
+            while i < b.len() && b[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if rest(i, 2) == "/*" {
+            while i < b.len() && rest(i, 2) != "*/" {
+                out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            for _ in 0..2.min(b.len() - i) {
+                out.push(' ');
+                i += 1;
+            }
+        } else if b[i] == '"' || b[i] == '\'' {
+            let q = b[i];
+            let triple = rest(i, 3) == q.to_string().repeat(3);
+            let close = if triple { q.to_string().repeat(3) } else { q.to_string() };
+            let open = close.chars().count();
+            for _ in 0..open {
+                out.push(' ');
+                i += 1;
+            }
+            while i < b.len() && !(b[i..].iter().take(open).collect::<String>() == close) {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    out.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                if b[i] == '\n' && !triple {
+                    break;
+                }
+                out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            for _ in 0..open.min(b.len() - i) {
+                out.push(' ');
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Whether a properties key may name a secret: by its words (`GH_PAT`, `githubPat`, `gpr.pat`, `mavenPw`), or by a
@@ -1558,7 +1648,7 @@ fn secret_value(value: &str) -> bool {
     }
     const PREFIXES: &[&str] = &[
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "gldt-", "akia", "asia", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xapp-", "npm_", "sk-", "sk_live_", "sk_test_", "rk_live_",
-        "pk_live_", "aiza", "ya29", "dop_v1_", "hf_", "pypi-", "shpat_",
+        "pk_live_", "aiza", "ya29", "dop_v1_", "hf_", "pypi-", "shpat_", "pul-", "glsa_", "nrak-",
     ];
     if lower.contains("-----begin") || value.split_whitespace().any(|t| t.starts_with("SG.") && t.len() > 40) {
         return true;
@@ -1592,22 +1682,16 @@ fn uuid_like(s: &str) -> bool {
     })
 }
 
-/// A long string of random-looking characters: 32+ hex digits, or 24+ letters and digits mixing upper case, lower case
-/// and digits at a high entropy.
+/// A long string of random-looking characters: 24+ of `[A-Za-z0-9_-]` of at least two kinds (upper case, lower case,
+/// digits, `_` / `-`), with a digit unless 32+ long, at a high entropy.
 fn random_string(tok: &str) -> bool {
-    let t = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    if t.len() >= 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
-        return true;
-    }
-    // 24+ lower-case letters and digits, both (an API key's form; a word or a version isn't)
-    if t.len() >= 24 && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && t.chars().filter(|c| c.is_ascii_digit()).count() >= 2 && t.chars().any(|c| c.is_ascii_lowercase()) {
-        return true;
-    }
-    if t.len() < 24 || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-')) {
+    let t = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    if t.len() < 24 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return false;
     }
-    let (up, low, dig) = (t.chars().any(|c| c.is_ascii_uppercase()), t.chars().any(|c| c.is_ascii_lowercase()), t.chars().any(|c| c.is_ascii_digit()));
-    if !(up && low && dig) {
+    let classes = [t.chars().any(|c| c.is_ascii_uppercase()), t.chars().any(|c| c.is_ascii_lowercase()), t.chars().any(|c| c.is_ascii_digit()), t.chars().any(|c| c == '_' || c == '-')];
+    // (a digit, or a long one: words joined - `HeapDumpOnOutOfMemoryError`, `kotlin-gradle-plugin-api` - aren't keys)
+    if classes.iter().filter(|c| **c).count() < 2 || !(classes[2] || t.len() >= 32) {
         return false;
     }
     let mut counts = std::collections::HashMap::new();
@@ -1615,10 +1699,13 @@ fn random_string(tok: &str) -> bool {
         *counts.entry(c).or_insert(0usize) += 1;
     }
     let n = t.len() as f64;
-    let entropy: f64 = counts.values().map(|&k| {
-        let p = k as f64 / n;
-        -p * p.log2()
-    }).sum();
+    let entropy: f64 = counts
+        .values()
+        .map(|&k| {
+            let p = k as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
     entropy >= 3.5
 }
 
@@ -1687,6 +1774,31 @@ impl BuildFileFilter {
         }
         Some(rel)
     }
+}
+
+/// The root gradle.properties as a version records it ([`public_properties`]): what the recorded root files
+/// (`recorded`) and the build scripts of the modules laid out (`modules`: their folders) read. None when it may not be
+/// recorded or nothing is left.
+fn root_properties(root: &Path, filter: &BuildFileFilter, recorded: &[(String, String)], modules: &[&str]) -> Option<(String, String)> {
+    let key = filter.root_properties_key()?;
+    let src = std::fs::read_to_string(root.join(&key)).ok()?;
+    let mut scripts: Vec<(String, String)> = recorded.iter().filter(|(k, _)| *k != key).cloned().collect();
+    scripts.extend(module_scripts(root, modules, &|_| None));
+    public_properties(&src, &scripts).map(|p| (key, p))
+}
+
+/// The build scripts of the modules at `dirs` (not the root's), by their paths from the root: as `edited` has them,
+/// else as they are.
+fn module_scripts(root: &Path, dirs: &[&str], edited: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for d in dirs.iter().map(|d| normalize(d)).filter(|d| !d.is_empty() && d != ".") {
+        let Some(file) = gradle_build_file(&root.join(&d)) else { continue };
+        let key = format!("{d}/{}", file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        if let Some(src) = edited(&key).or_else(|| std::fs::read_to_string(&file).ok()) {
+            out.push((key, src));
+        }
+    }
+    out
 }
 
 /// The build files a module needs from outside its own directory, by their paths from the root: Maven's poms from
@@ -1772,10 +1884,8 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
             // the root gradle.properties: only what the scripts recorded read, never what may be a secret
             // ([`public_properties`]) - a file of the root as any other (not a symlink out of it, not in Gradle's
             // user home, not ignored), and no other gradle.properties
-            if let Some(key) = filter.root_properties_key() {
-                if let Some(public) = std::fs::read_to_string(root.join(&key)).ok().and_then(|s| public_properties(&s, &out)) {
-                    out.push((key, public));
-                }
+            if let Some(public) = root_properties(root, &filter, &out, &[dir]) {
+                out.push(public);
             }
         }
         None => {}
@@ -1798,6 +1908,14 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
             }
         }
     }
+    // (the root gradle.properties: what any module laid out reads of it)
+    if files.iter().any(|(k, _)| k == "gradle.properties") {
+        files.retain(|(k, _)| k != "gradle.properties");
+        let dirs: Vec<&str> = std::iter::once(dir).chain(deps.iter().map(|(_, d)| d.as_str())).collect();
+        if let Some(p) = root_properties(root, &BuildFileFilter::new(root), &files, &dirs) {
+            files.push(p);
+        }
+    }
     files.sort();
     if files.is_empty() {
         return None;
@@ -1814,12 +1932,15 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
 }
 
 /// A Java version graph ([`version_graph`]) with its root build files as `edited` has them (a tag's manifest edits,
-/// by their keys), gradle.properties without its secrets as ever.
-pub fn with_edited_root_files(bytes: Vec<u8>, edited: &dyn Fn(&str) -> Option<String>) -> Vec<u8> {
+/// by their keys from `root`), gradle.properties as [`public_properties`] keeps it as ever.
+pub fn with_edited_root_files(bytes: Vec<u8>, root: &Path, edited: &dyn Fn(&str) -> Option<String>) -> Vec<u8> {
     let Ok(mut g) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return bytes };
     let mut changed = false;
-    // (the scripts as recorded: what gradle.properties keeps is what they read)
-    let scripts: Vec<(String, String)> = g["workspace"].as_object().into_iter().flatten().filter(|(k, _)| *k != "gradle.properties").filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    // (the scripts as recorded and the laid-out modules' as the tag writes them: what gradle.properties keeps is what
+    // they read)
+    let mut scripts: Vec<(String, String)> = g["workspace"].as_object().into_iter().flatten().filter(|(k, _)| *k != "gradle.properties").filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    let dirs: Vec<String> = g["packages"].as_object().into_iter().flatten().filter_map(|(_, n)| n["dir"].as_str().map(String::from)).collect();
+    scripts.extend(module_scripts(root, &dirs.iter().map(String::as_str).collect::<Vec<_>>(), edited));
     if let Some(files) = g["workspace"].as_object_mut() {
         for (key, v) in files.iter_mut() {
             let Some(new) = edited(key) else { continue };
@@ -2376,6 +2497,56 @@ include 'groovy',
         assert!(files.contains(&"settings.gradle.kts".to_string()) && files.contains(&"buildSrc/src/Conv.kt".to_string()), "{files:?}");
         assert!(!files.iter().any(|f| f.ends_with("gradle.properties") || f.starts_with(".gradle/") || f == "gradle/local.versions.toml"), "{files:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_gradle_properties_keeps_what_the_laid_out_modules_read() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-modules-{}", uuid::Uuid::new_v4().simple()));
+        for sub in ["app", "lib", "other"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle.kts", "include(\":app\", \":lib\", \":other\")\n");
+        w("build.gradle.kts", "subprojects { group = \"com.acme\" }\n");
+        w("gradle.properties", "ANDROID_MIN_SDK=21\nCOMPILE_SDK=34\nOTHER_ONLY=1\nmavenPassword=hunter2\n");
+        w("app/build.gradle.kts", "val min = providers.gradleProperty(\"ANDROID_MIN_SDK\").get()\n");
+        w("lib/build.gradle", "android {\n  compileSdkVersion COMPILE_SDK\n}\n");
+        w("other/build.gradle.kts", "val o = property(\"OTHER_ONLY\")\n");
+        // at record time: the module's and its dependencies' scripts read them (not a module it doesn't lay out)
+        let graph = String::from_utf8(version_graph(&d, "app", "acme.x/app", &[("acme.x/lib@1.0.0".into(), "lib".into())]).unwrap()).unwrap();
+        assert!(graph.contains("ANDROID_MIN_SDK=21") && graph.contains("COMPILE_SDK=34") && !graph.contains("OTHER_ONLY") && !graph.contains("hunter"), "{graph}");
+        // at tag time: the edited gradle.properties as they read it
+        let edited = "ANDROID_MIN_SDK=23\nCOMPILE_SDK=35\nOTHER_ONLY=2\n".to_string();
+        let out = String::from_utf8(with_edited_root_files(graph.into_bytes(), &d, &|k: &str| (k == "gradle.properties").then(|| edited.clone()))).unwrap();
+        assert!(out.contains("ANDROID_MIN_SDK=23") && out.contains("COMPILE_SDK=35") && !out.contains("OTHER_ONLY"), "{out}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_groovy_script_reads_a_property_by_its_bare_name() {
+        let src = "android {\n  defaultConfig {\n    versionCode VERSION_CODE\n    minSdk = MIN_SDK as int\n  }\n  compileSdkVersion COMPILE_SDK\n}\nversion = VERSION_NAME\ndef LOCAL = 1\nString TYPED = 'x'\next.MEMBER = 2\nprintln 'IN_STRING'\n// COMMENTED\n/* BLOCK_COMMENT */\nASSIGNED = 3\nCALLED()\nBLOCK {\n}\nif (CMP == 1) {}\n";
+        for k in ["VERSION_CODE", "COMPILE_SDK", "VERSION_NAME", "MIN_SDK", "CMP"] {
+            assert!(groovy_bare_read(src, k), "{k}");
+        }
+        for k in ["LOCAL", "TYPED", "MEMBER", "IN_STRING", "COMMENTED", "BLOCK_COMMENT", "ASSIGNED", "CALLED", "BLOCK", "VERSION", "not.plain"] {
+            assert!(!groovy_bare_read(src, k), "{k}");
+        }
+        // recorded through it, never a secret
+        let scripts = vec![("build.gradle".to_string(), "versionCode VERSION_CODE\nsigningConfig SIGNING_PASSWORD\n".to_string())];
+        assert_eq!(public_properties("VERSION_CODE=7\nSIGNING_PASSWORD=x\nUNREAD=1\n", &scripts).as_deref(), Some("VERSION_CODE=7\n"));
+        // (a Kotlin script names nothing bare)
+        let kts = vec![("build.gradle.kts".to_string(), "versionCode = VERSION_CODE\n".to_string())];
+        assert_eq!(public_properties("VERSION_CODE=7\n", &kts), None);
+    }
+
+    #[test]
+    fn a_random_token_is_a_secret_and_joined_words_are_not() {
+        for v in ["pul-0123456789abcdef0123", "glsa_AbCdEf0123456789xyzw", "NRAK-ABCDEF0123456789GHIJ", "nrak-abcdef0123456789ghij", "aB3_xY9-qW7eR5tY1uI8oP2s", "k3j4h5g6f7d8s9a0q1w2e3r4t5", "0123456789abcdef0123456789abcdef"] {
+            assert!(secret_value(v), "{v}");
+        }
+        for v in ["-Xmx2g -XX:+HeapDumpOnOutOfMemoryError", "kotlin-gradle-plugin-api", "com.squareup.moshi", "2.0.0-SNAPSHOT", "-Dfile.encoding=UTF-8"] {
+            assert!(!secret_value(v), "{v}");
+        }
     }
 
     #[test]

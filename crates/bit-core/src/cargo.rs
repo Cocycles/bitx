@@ -508,6 +508,15 @@ pub fn target_dir(root: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| root.join("target"))
 }
 
+/// The .bitmap / bit.lock flag of a crate an import wrote into this workspace: its Cargo.toml may be built here
+/// ([`built_here`]); a crate of the repository's own never is (a path it moved is its change).
+pub const IMPORTED_CRATE: &str = "importedCrate";
+
+/// Whether a workspace entry is a crate an import wrote ([`IMPORTED_CRATE`]).
+pub fn is_imported_crate(entry: &serde_json::Value) -> bool {
+    entry.get(IMPORTED_CRATE) == Some(&serde_json::Value::Bool(true))
+}
+
 /// A crate's recorded Cargo.toml (`recorded`) as it builds at `dir` in this workspace (`crate_dirs`: each tracked
 /// crate's name and folder), derived from it alone - what an import writes, and what status and snap compare with:
 /// its own `[workspace]` tables out when it isn't this workspace's root (it's a member of the root's), and each path

@@ -241,3 +241,53 @@ fn a_single_project_gradle_library_gets_its_version_written() {
     let out = h.bit("tag -m first --skip-build");
     assert_eq!(h.read("gradle.properties"), "group=com.acme\nversion=2.0.1\n", "{out}");
 }
+
+/// The Cargo.toml a version records, of `id` at its head.
+fn recorded_cargo_toml(b: &Helper, id: &str) -> String {
+    let parse = |out: String| -> serde_json::Value { serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap() };
+    let comp = parse(b.bit(&format!("cat-component {id}")));
+    let v = parse(b.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())));
+    let file = v["files"].as_array().unwrap().iter().find(|f| f["relativePath"] == "Cargo.toml").unwrap()["file"].as_str().unwrap().to_string();
+    b.bit(&format!("cat-object {file}"))
+}
+
+/// In the crates' own .bitmap repository (not imported), a crate moved and the path to it edited: the Cargo.toml
+/// depending on it is modified, and a snap records the new path - never read as an import's rewrite.
+#[test]
+fn a_crate_moved_in_its_own_repository_is_a_change() {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"crates/util\"]\nresolver = \"2\"\n");
+    h.write("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { version = \"0.1.0\", path = \"../crates/util\" }\n");
+    h.write("app/src/lib.rs", "pub fn two() -> i32 { util::one() * 2 }\n");
+    h.write("crates/util/Cargo.toml", "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("crates/util/src/lib.rs", "pub fn one() -> i32 { 1 }\n");
+    h.bit("add app --main src/lib.rs");
+    h.bit("add crates/util --main src/lib.rs");
+    h.bit("snap --skip-build -m first");
+    h.bit("move crates/util libs/util");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"libs/util\"]\nresolver = \"2\"\n");
+    h.write("app/Cargo.toml", &h.read("app/Cargo.toml").replace("../crates/util", "../libs/util"));
+    let status = h.bit("status");
+    assert!(status.contains("app") && status.contains("Cargo.toml"), "app's Cargo.toml changed:\n{status}");
+    h.bit("snap --skip-build -m moved");
+    let rec = recorded_cargo_toml(&h, &format!("{R}/app"));
+    assert!(rec.contains("path = \"../libs/util\""), "{rec}");
+}
+
+/// The crates imported into a manifest-mode workspace (no .bitmap; bit.lock): clean, as in a .bitmap one - the import's
+/// mark is committed with bit.lock.
+#[test]
+fn an_imported_cargo_workspace_is_clean_in_a_manifest_mode_workspace() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = cargo_workspace();
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.remove(".bitmap");
+    let out = b.bit(&format!("import {R}/rg {R}/grep-searcher {R}/grep-matcher -x"));
+    assert!(b.read("bit.lock").contains("importedCrate"), "{}", b.read("bit.lock"));
+    let status = b.status();
+    assert!(status["modifiedComponents"].as_array().is_some_and(|m| m.is_empty()) && status["componentsWithIssues"].as_array().is_none_or(|m| m.is_empty()), "{status}\n{out}");
+    run_ok(&b.ws, "cargo", &["test", "-q", "-j", "2"]);
+}

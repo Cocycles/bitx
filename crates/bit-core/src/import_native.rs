@@ -262,6 +262,23 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
             break;
         }
     }
+    // the imported crates marked so (in .bitmap, or bit.lock: committed with the workspace) - what lets status and
+    // snap read a Cargo.toml built here as the recorded one, never a crate of the repository's own (cargo::built_here)
+    {
+        let mut bitmap = ws.bitmap()?;
+        let mut marked = false;
+        for e in bitmap.entries.iter_mut().filter(|e| crates.iter().any(|&c| results[c].id == e.id())) {
+            if e.value.get(crate::cargo::IMPORTED_CRATE) != Some(&serde_json::Value::Bool(true)) {
+                if let Some(o) = e.value.as_object_mut() {
+                    o.insert(crate::cargo::IMPORTED_CRATE.into(), serde_json::Value::Bool(true));
+                    marked = true;
+                }
+            }
+        }
+        if marked {
+            ws.write_bitmap(&bitmap)?;
+        }
+    }
     // every tracked crate's dir by its crate name (to point at)
     let bitmap = ws.bitmap()?;
     let crate_dirs: Vec<(String, String)> = bitmap.entries.iter().filter_map(|e| name_of(e.root_dir()).map(|n| (n, e.root_dir().to_string()))).collect();
