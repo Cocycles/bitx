@@ -307,17 +307,21 @@ fn groups_following(id: &str, deps: &[&String]) -> String {
 }
 
 /// A peer group (`webpack@5.106.2(postcss@8.4.19)`) as the node it names (`webpack@5.106.2(postcss@8.5.14)(…)`):
-/// the node's version, and each nested group the node has too at the node's - the group's other nested groups and its
-/// order kept, so a group that already agrees is unchanged.
+/// the node's version, and each nested group at the node's - in the group's order, so a group that already agrees is
+/// unchanged. A nested group the node has none of goes: the node was laid out where nothing provides that peer
+/// (`webpack@5.106.2(postcss@8.4.19)` naming the `webpack@5.106.2` a context without postcss made - the slot it links
+/// has no postcss 8.4.19, and the name would say it has).
 fn group_following(group: &str, node: &str) -> String {
     let (gbase, nested) = split_node_id(group);
     let (nbase, node_groups) = split_node_id(node);
     let mut out = if Pass::name(gbase) == Pass::name(nbase) { nbase.to_string() } else { gbase.to_string() };
     for h in nested {
         let name = Pass::name(h);
-        out.push('(');
-        out.push_str(&node_groups.iter().find(|x| Pass::name(x) == name).map_or_else(|| h.to_string(), |x| group_following(h, x)));
-        out.push(')');
+        if let Some(x) = node_groups.iter().find(|x| Pass::name(x) == name) {
+            out.push('(');
+            out.push_str(&group_following(h, x));
+            out.push(')');
+        }
     }
     out
 }
@@ -496,10 +500,36 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_peer_the_linked_variant_has_none_of_leaves_the_name() {
+        // a graph recorded the middleware where css 8.4 was the bundler's context; at the root nothing provides css, so
+        // its bundler is the variant with none (the app's, beside its css, the one with 8.4) - and the middleware's id,
+        // which nests it, names it so
+        let edges = graph(&[
+            ("app@1.0.0", &["bundler@5.0.0(css@8.4.0)", "css@8.4.0"]),
+            ("middleware@5.0.0(bundler@5.0.0(css@8.4.0))", &["bundler@5.0.0(css@8.4.0)"]),
+            ("bundler@5.0.0(css@8.4.0)", &["minifier@5.0.0(bundler@5.0.0(css@8.4.0))(css@8.4.0)"]),
+            ("minifier@5.0.0(bundler@5.0.0(css@8.4.0))(css@8.4.0)", &["bundler@5.0.0(css@8.4.0)", "css@8.4.0"]),
+        ]);
+        let optional = [("minifier@5.0.0", &["css"][..])];
+        let r = run(&edges, &optional, &[("app", "app@1.0.0"), ("middleware", "middleware@5.0.0(bundler@5.0.0(css@8.4.0))")], &[]);
+        let middleware = r.renamed.get("middleware@5.0.0(bundler@5.0.0(css@8.4.0))").cloned().unwrap_or_else(|| panic!("{:#?}", r.edges));
+        assert_eq!(middleware, "middleware@5.0.0(bundler@5.0.0)", "{:#?}", r.edges);
+        assert_eq!(r.edges[&middleware], ["bundler@5.0.0".to_string()].into(), "{:#?}", r.edges);
+        assert_eq!(r.edges["bundler@5.0.0"], ["minifier@5.0.0(bundler@5.0.0)".to_string()].into(), "{:#?}", r.edges);
+        // (the app's bundler: css 8.4 in its context, and so in the minifier's id)
+        assert!(r.edges["app@1.0.0"].contains("bundler@5.0.0(css@8.4.0)"), "{:#?}", r.edges);
+        assert!(r.edges["bundler@5.0.0(css@8.4.0)"].contains("minifier@5.0.0(bundler@5.0.0(css@8.4.0))(css@8.4.0)"), "{:#?}", r.edges);
+    }
+
+    #[test]
     fn a_group_follows_only_what_the_node_has() {
         assert_eq!(group_following("webpack@5.0.0(postcss@8.4.0)", "webpack@5.0.0(esbuild@0.14.0)(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)");
-        // (agreeing already: unchanged, its other nested groups kept)
-        assert_eq!(group_following("webpack@5.0.0(postcss@8.5.0)(zod@3.0.0)", "webpack@5.0.0(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)(zod@3.0.0)");
+        // (agreeing already: unchanged)
+        assert_eq!(group_following("webpack@5.0.0(postcss@8.5.0)", "webpack@5.0.0(esbuild@0.14.0)(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)");
+        // (a nested peer the node has none of - laid out where nothing provides it - goes, at every depth)
+        assert_eq!(group_following("webpack@5.0.0(postcss@8.5.0)(zod@3.0.0)", "webpack@5.0.0(postcss@8.5.0)"), "webpack@5.0.0(postcss@8.5.0)");
+        assert_eq!(group_following("webpack@5.0.0(postcss@8.4.0)", "webpack@5.0.0"), "webpack@5.0.0");
+        assert_eq!(group_following("plugin@1.0.0(webpack@5.0.0(postcss@8.4.0))", "plugin@1.0.0(webpack@5.0.0)"), "plugin@1.0.0(webpack@5.0.0)");
         assert_eq!(group_following("webpack@5.0.0", "webpack@5.0.0(postcss@8.5.0)"), "webpack@5.0.0");
         let deps = ["react@19.0.0".to_string(), "react-dom@19.0.0(react@19.0.0)".to_string()];
         let deps: Vec<&String> = deps.iter().collect();

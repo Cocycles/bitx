@@ -381,8 +381,7 @@ fn node_dir(id: &str) -> String {
 /// for (`@ci/a@1.0.0(@ci/b@2.0.0)`, from the installed graph), or none. By id, not parsed from the slot's name: a long
 /// name is cut and hashed (Windows cuts at 60 characters), and what's left of it may not name a peer's version.
 fn case_slots(h: &Helper) -> Vec<(String, Option<String>)> {
-    let graph: Value = serde_json::from_str(&h.read("node_modules/.bitx-graph.json")).unwrap();
-    let by_dir: std::collections::HashMap<String, String> = graph["nodes"].as_object().into_iter().flatten().map(|(id, _)| (node_dir(id), id.clone())).collect();
+    let by_dir = slot_ids(h);
     let mut slots: Vec<(String, Option<String>)> = std::fs::read_dir(h.path("node_modules/.pnpm"))
         .unwrap()
         .filter_map(|e| e.ok())
@@ -395,6 +394,19 @@ fn case_slots(h: &Helper) -> Vec<(String, Option<String>)> {
         .collect();
     slots.sort();
     slots
+}
+
+/// Every installed node's `.pnpm` slot → its node id (from the installed graph).
+fn slot_ids(h: &Helper) -> std::collections::HashMap<String, String> {
+    let graph: Value = serde_json::from_str(&h.read("node_modules/.bitx-graph.json")).unwrap();
+    graph["nodes"].as_object().into_iter().flatten().map(|(id, _)| (node_dir(id), id.clone())).collect()
+}
+
+/// `name@version(groups)` → its name and version (`@ci/a@1.0.0(@ci/b@2.0.0)` → `@ci/a`, `1.0.0`).
+fn name_version(id: &str) -> (&str, &str) {
+    let base = &id[..id.find('(').unwrap_or(id.len())];
+    let at = base.rfind('@').filter(|i| *i > 0).unwrap_or(base.len());
+    (&base[..at], base.get(at + 1..).unwrap_or_default())
 }
 
 /// A node id's top-level peer groups (`a@1(b@2(c@3))(d@4)` → `b@2(c@3)`, `d@4`).
@@ -420,27 +432,43 @@ fn peer_groups(id: &str) -> Vec<&str> {
     groups
 }
 
-/// Every `.pnpm` slot of the case's whose node pins a peer (`@ci/a@1.0.0(@ci/b@2.0.0)`, nested ones too): the version
-/// its link to that peer resolves to, where it differs from the pinned one; and a slot no installed node names.
+/// Every `.pnpm` slot of the case's whose node pins a peer (`@ci/a@1.0.0(@ci/b@2.0.0(@ci/c@3.0.0))`): the slot its link
+/// to that peer resolves to, where that slot's node is another version than the pinned one, or doesn't have the peers
+/// the pin nests at the versions it names (`@ci/b@2.0.0(@ci/c@3.0.0)` linking the `@ci/b@2.0.0` slot laid out without
+/// `@ci/c`; it may have more peers of its own); and a slot no installed node names.
 fn mislinked_slots(h: &Helper) -> Vec<String> {
     let store = h.path("node_modules/.pnpm");
+    let real_store = std::fs::canonicalize(&store).unwrap();
+    let ids = slot_ids(h);
     let mut bad = Vec::new();
     for (slot, id) in case_slots(h) {
         let Some(id) = id else {
             bad.push(format!("{slot}: no installed node is laid out here"));
             continue;
         };
-        for pinned in id.split(['(', ')']).skip(1).filter(|p| !p.is_empty()) {
-            let Some(at) = pinned.rfind('@').filter(|i| *i > 0) else { continue };
-            let (name, version) = (&pinned[..at], &pinned[at + 1..]);
+        for group in peer_groups(&id) {
+            let (name, version) = name_version(group);
             if !name.starts_with("@ci/") || name.starts_with("@ci/envs.") {
                 continue;
             }
-            let link = store.join(&slot).join("node_modules").join(name).join("package.json");
-            let Ok(pj) = std::fs::read_to_string(&link) else { continue };
-            let linked = serde_json::from_str::<Value>(&pj).unwrap()["version"].as_str().unwrap_or_default().to_string();
-            if linked != version {
+            let link = store.join(&slot).join("node_modules").join(name);
+            if !link.is_symlink() {
+                continue;
+            }
+            let target = std::fs::canonicalize(&link).unwrap();
+            let linked_slot = target.strip_prefix(&real_store).ok().and_then(|p| p.components().next()).map(|c| c.as_os_str().to_string_lossy().to_string());
+            let Some(linked) = linked_slot.as_ref().and_then(|s| ids.get(s)) else {
+                bad.push(format!("{slot} ({id}): pins {group}, links {} (no installed node's slot)", target.display()));
+                continue;
+            };
+            if name_version(linked).1 != version {
                 bad.push(format!("{slot} ({id}): pins {name}@{version}, links {linked}"));
+                continue;
+            }
+            let has: Vec<(&str, &str)> = peer_groups(linked).into_iter().map(name_version).collect();
+            let off: Vec<&str> = peer_groups(group).into_iter().filter(|g| !has.contains(&name_version(g))).collect();
+            if !off.is_empty() {
+                bad.push(format!("{slot} ({id}): pins {group}, links {linked} (its {} differ)", off.join(", ")));
             }
         }
     }
@@ -462,6 +490,7 @@ fn a_long_node_id_names_its_slot_as_bitx_cuts_it() {
     assert_eq!(node_dir_at("a@1.0.0(b@2.0.0(c@3.0.0))(d@4.0.0)", 120), "a@1.0.0_b@2.0.0_c@3.0.0__d@4.0.0");
     assert_eq!(node_dir_at("JSONStream@1.3.5", 120), "JSONStream@1.3.5_fb8f73c374dcf7070ffed90b688edabd");
     assert_eq!(peer_groups("a@1(b@2(c@3))(d@4)"), vec!["b@2(c@3)", "d@4"]);
+    assert_eq!(name_version("@ci/a@1.0.0(@ci/b@2.0.0(@ci/c@3.0.0))"), ("@ci/a", "1.0.0"));
 }
 
 /// A rootComponents workspace whose policy pins a compiler at 5.0.0 and a core at 7.28.0, a component on another env
@@ -656,6 +685,7 @@ const MINIFIER: &str = "@ci/minifier";
 const CSS: &str = "@ci/css";
 const POSTCSS: &str = "@ci/postcss";
 const CSS_LOADER: &str = "@ci/css-loader";
+const MIDDLEWARE: &str = "@ci/middleware";
 
 /// Every stored dependency graph in `objects_dir` (a scope's `objects`) whose edges name the node `from`, with that
 /// node named `to` instead (its edge and the references to it; its package entry stays) - the object's header length
@@ -701,16 +731,19 @@ fn rename_graph_node(objects_dir: &std::path::Path, from: &str, to: &str) -> usi
 /// CSS minifier's engine: `@types/node` 18 beside 22, cssnano's 6 beside 7) and giving its components a bundler and a
 /// CSS loader (webpack, css-loader). The bundler peers on the types optionally and depends on a minifier
 /// (terser-webpack-plugin) that peers on the bundler and, optionally, on the engine and on a CSS processor (postcss);
-/// the loader peers on the bundler and depends on the CSS processor itself, at 2.1.0. comp1 is snapped on the env - its
-/// stored graph records variants of its context (`@ci/minifier@1.0.0(@ci/css@1.0.0)`), and the loader as a graph legacy
-/// recorded names it, its peer's own peers nested in its group (`@ci/css-loader@1.0.0(@ci/bundler@1.0.0(@ci/postcss@2.0.0))`)
-/// - then moves to a core env. The installs after resolve those variants in other contexts, and every slot links the
-/// versions its name pins, nested ones too. Before: a variant reached in one context kept the id its graph recorded
-/// while its optional peer resolved to another version (`@ci+minifier@1.0.0_@ci+css@1.0.0` linking the engine 1.1.0,
-/// as a large workspace's vite named after `@types/node` 18 linked 22), and one whose peer was laid out as another
-/// variant kept the group it had (`@ci+css-loader@1.0.0_@ci+bundler@1.0.0_@ci+postcss@2.0.0_` linking the bundler built
-/// with the processor 2.1.0, as css-loader's slot named after postcss 8.4 in webpack's group linked the webpack built
-/// with 8.5).
+/// the loader peers on the bundler and depends on the CSS processor itself, at 2.1.0; a dev-server middleware peers on
+/// the bundler only. comp1 is snapped on the env - its stored graph records variants of its context
+/// (`@ci/minifier@1.0.0(@ci/css@1.0.0)`), and the loader and the middleware as a graph legacy recorded them, their
+/// peer's own peers nested in their group (`@ci/css-loader@1.0.0(@ci/bundler@1.0.0(@ci/postcss@2.0.0))`) - then moves to
+/// a core env. The installs after resolve those variants in other contexts, and every slot links the versions its name
+/// pins, nested ones too. Before: a variant reached in one context kept the id its graph recorded while its optional
+/// peer resolved to another version (`@ci+minifier@1.0.0_@ci+css@1.0.0` linking the engine 1.1.0, as a large
+/// workspace's vite named after `@types/node` 18 linked 22); one whose peer was laid out as another variant kept the
+/// group it had (`@ci+css-loader@1.0.0_@ci+bundler@1.0.0_@ci+postcss@2.0.0_` linking the bundler built with the processor
+/// 2.1.0, as css-loader's slot named after postcss 8.4 in webpack's group linked the webpack built with 8.5); and one
+/// whose peer was laid out where nothing provides the processor kept naming it
+/// (`@ci+middleware@1.0.0_@ci+bundler@1.0.0_@ci+postcss@2.0.0_` linking the root's bundler, built with none - as
+/// webpack-dev-middleware's slot named after postcss 8.4 in webpack's group linked the webpack without postcss).
 #[test]
 fn a_variants_peer_groups_name_the_versions_it_links() {
     let h = Helper::new();
@@ -733,11 +766,12 @@ fn a_variants_peer_groups_name_the_versions_it_links() {
         &Package::new(BUNDLER, "1.0.0").manifest(json!({ "dependencies": { MINIFIER: "1.0.0" }, "peerDependencies": { NODE_TYPES: "*" }, "peerDependenciesMeta": { NODE_TYPES: optional } })),
     );
     reg.publish(&h, &Package::new(CSS_LOADER, "1.0.0").manifest(json!({ "dependencies": { POSTCSS: "2.1.0" }, "peerDependencies": { BUNDLER: "^1.0.0" } })));
+    reg.publish(&h, &Package::new(MIDDLEWARE, "1.0.0").manifest(json!({ "peerDependencies": { BUNDLER: "^1.0.0" } })));
     let peer = |n: &str, v: &str| json!({ "name": n, "version": v, "supportedRange": format!("^{v}") });
     let env_jsonc = json!({
         "policy": {
             "peers": [peer(NODE_TYPES, "1.0.0"), peer(CSS, "1.0.0")],
-            "dev": [{ "name": BUNDLER, "version": "^1.0.0" }, { "name": CSS_LOADER, "version": "^1.0.0" }]
+            "dev": [{ "name": BUNDLER, "version": "^1.0.0" }, { "name": CSS_LOADER, "version": "^1.0.0" }, { "name": MIDDLEWARE, "version": "^1.0.0" }]
         }
     });
     reg.publish(
@@ -756,7 +790,7 @@ fn a_variants_peer_groups_name_the_versions_it_links() {
     });
     h.bit("install @ci/envs.old-tools@1.0.0");
     // (the loader only comp1's: the root has no copy of it to dedupe the legacy-named one into)
-    for (c, env, uses) in [("comp1", "ci.envs/old-tools@1.0.0", vec![BUNDLER, CSS_LOADER, NODE_TYPES, CSS]), ("comp2", "teambit.harmony/node", vec![BUNDLER, NODE_TYPES, CSS])] {
+    for (c, env, uses) in [("comp1", "ci.envs/old-tools@1.0.0", vec![BUNDLER, CSS_LOADER, MIDDLEWARE, NODE_TYPES, CSS]), ("comp2", "teambit.harmony/node", vec![BUNDLER, NODE_TYPES, CSS])] {
         h.write(&format!("{c}/index.js"), "module.exports = 1;\n");
         h.write(&format!("{c}/index.spec.js"), &uses.iter().map(|p| format!("require('{p}');\n")).collect::<String>());
         h.bit(&format!("add {c}"));
@@ -774,9 +808,12 @@ fn a_variants_peer_groups_name_the_versions_it_links() {
         match step {
             "snapped" => {
                 h.bit("snap --skip-build -m first");
-                // (the loader as legacy's graph names it: its peer with that peer's own peers, nested)
-                let (bitx_id, legacy_id) = (format!("{CSS_LOADER}@1.0.0"), format!("{CSS_LOADER}@1.0.0({BUNDLER}@1.0.0({POSTCSS}@2.0.0))"));
-                assert!(rename_graph_node(&h.path(".bit/objects"), &bitx_id, &legacy_id) > 0, "no stored graph records {bitx_id}");
+                // (the loader and the middleware as legacy's graph names them: their peer with that peer's own peers,
+                // nested)
+                for pkg in [CSS_LOADER, MIDDLEWARE] {
+                    let (bitx_id, legacy_id) = (format!("{pkg}@1.0.0"), format!("{pkg}@1.0.0({BUNDLER}@1.0.0({POSTCSS}@2.0.0))"));
+                    assert!(rename_graph_node(&h.path(".bit/objects"), &bitx_id, &legacy_id) > 0, "no stored graph records {bitx_id}");
+                }
             }
             "moved" => {
                 h.bit("env set comp1 teambit.harmony/node");
