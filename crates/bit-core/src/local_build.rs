@@ -1819,11 +1819,13 @@ fn run_teed(mut cmd: std::process::Command, drain: std::time::Duration) -> std::
                 if n == 0 {
                     break;
                 }
-                show(&buf[..n]);
+                // (kept before it's shown: a slow reader of the output mustn't let the other stream's next lines in
+                // ahead of these)
                 partial.extend_from_slice(&buf[..n]);
                 if let Some(end) = partial.iter().rposition(|b| *b == b'\n') {
                     kept.lock().unwrap_or_else(|e| e.into_inner()).extend(partial.drain(..=end));
                 }
+                show(&buf[..n]);
             }
             if !partial.is_empty() {
                 partial.push(b'\n');

@@ -701,7 +701,7 @@ impl CoreEnv for Java {
         for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
             ok &= crate::java::test(&root, &rels)?;
         }
-        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), since), ok, Some(start)))).collect() };
+        let results = if !record { Vec::new() } else { dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d), gradle_module(d), (!ok).then_some(since)), ok, Some(start)))).collect() };
         Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {

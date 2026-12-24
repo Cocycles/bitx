@@ -340,62 +340,123 @@ fn ini_value(src: &str, section: &str, key: &str) -> Option<String> {
     found_section.then(|| value.unwrap_or_default())
 }
 
-/// `dir`'s pytest configuration file, as pytest picks one there (pytest.ini, .pytest.ini, pyproject.toml with
-/// `[tool.pytest.ini_options]` / `[tool.pytest]`, tox.ini with `[pytest]`, setup.cfg with `[tool:pytest]`): its addopts.
-fn config_in(dir: &Path) -> Option<Vec<String>> {
-    let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
-    for f in ["pytest.ini", ".pytest.ini"] {
-        if let Some(src) = read(f) {
-            return Some(ini_value(&src, "pytest", "addopts").map(|v| shell_words(&v)).unwrap_or_default());
+/// The pytest options a configuration file sets (`addopts`), read as pytest reads that file - by its name, else
+/// (one given with `-c`) its suffix; None when it isn't pytest's configuration (a tox.ini without `[pytest]`, a
+/// pyproject.toml without `[tool.pytest]` / `[tool.pytest.ini_options]`). pytest.toml, .pytest.toml, pytest.ini and
+/// .pytest.ini always are, even empty.
+fn load_config(path: &Path) -> Option<Vec<String>> {
+    let src = std::fs::read_to_string(path).ok()?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let toml_addopts = |t: &toml::Value| match t.get("addopts") {
+        Some(toml::Value::String(s)) => shell_words(s),
+        Some(toml::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    let tool_pytest = |doc: &toml::Value| {
+        let tool = doc.get("tool").and_then(|t| t.get("pytest"))?;
+        Some(toml_addopts(tool.get("ini_options").unwrap_or(tool)))
+    };
+    let ini = |section: &str| ini_value(&src, section, "addopts").map(|v| shell_words(&v));
+    match name.as_str() {
+        "pytest.toml" | ".pytest.toml" => Some(toml::from_str::<toml::Value>(&src).ok().and_then(|d| d.get("pytest").map(toml_addopts)).unwrap_or_default()),
+        "pytest.ini" | ".pytest.ini" => Some(ini("pytest").unwrap_or_default()),
+        "pyproject.toml" => tool_pytest(&toml::from_str(&src).ok()?),
+        "tox.ini" => ini("pytest"),
+        "setup.cfg" => ini("tool:pytest"),
+        _ => match path.extension().and_then(|x| x.to_str()) {
+            Some("ini") => ini("pytest"),
+            Some("cfg") => ini("tool:pytest"),
+            Some("toml") => {
+                let doc: toml::Value = toml::from_str(&src).ok()?;
+                tool_pytest(&doc).or_else(|| doc.get("pytest").map(toml_addopts))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The configuration files pytest looks for in a directory, in its order (CONFIG_LOADERS_BY_NAME).
+const PYTEST_CONFIG_NAMES: &[&str] = &["pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"];
+
+/// pytest's `locate_config`: from each of `dirs` up, the first directory with a configuration file - the rootdir,
+/// and its options; else the first pyproject.toml it passed, without one, as the rootdir.
+fn locate_config(dirs: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, Vec<String>)> {
+    let mut pyproject: Option<std::path::PathBuf> = None;
+    for dir in dirs {
+        for base in dir.ancestors() {
+            for name in PYTEST_CONFIG_NAMES {
+                let p = base.join(name);
+                if !p.is_file() {
+                    continue;
+                }
+                if *name == "pyproject.toml" && pyproject.is_none() {
+                    pyproject = Some(base.to_path_buf());
+                }
+                if let Some(opts) = load_config(&p) {
+                    return Some((base.to_path_buf(), opts));
+                }
+            }
         }
     }
-    if let Some(toml) = read("pyproject.toml").and_then(|s| toml::from_str::<toml::Value>(&s).ok()) {
-        let tool = toml.get("tool").and_then(|t| t.get("pytest"));
-        let table = tool.and_then(|p| p.get("ini_options")).or(tool);
-        if let Some(t) = table {
-            return Some(match t.get("addopts") {
-                Some(toml::Value::String(s)) => shell_words(s),
-                Some(toml::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-                _ => Vec::new(),
-            });
-        }
-    }
-    for (f, section) in [("tox.ini", "pytest"), ("setup.cfg", "tool:pytest")] {
-        if let Some(v) = read(f).and_then(|src| ini_value(&src, section, "addopts")) {
-            return Some(shell_words(&v));
-        }
-    }
-    None
+    pyproject.map(|d| (d, Vec::new()))
 }
 
 /// pytest's rootdir and configured options for a run of `specs` (relative to the workspace `root`, run from it), as
-/// pytest determines them: the first configuration file from the specs' common ancestor up, its directory the
-/// rootdir; without one, the first directory up with a setup.py, else with a pyproject.toml, else the common
-/// ancestor. `PYTEST_ADDOPTS` adds options, and a `--rootdir` among them wins.
+/// pytest's `determine_setup` finds them. `PYTEST_ADDOPTS` comes first: its `-c`/`--config-file` names the
+/// configuration (its directory the rootdir), its `--rootdir` sets the rootdir - an ini file's own `--rootdir`
+/// doesn't. Else the configuration from the specs' common ancestor up (or the nearest pyproject.toml without one);
+/// else the nearest setup.py's directory; else the configuration from each spec's directory up; else the common
+/// ancestor of the workspace and the specs' ancestor.
 pub fn pytest_config(root: &Path, specs: &[String]) -> PytestConfig {
+    pytest_config_with(root, specs, std::env::var("PYTEST_ADDOPTS").ok().as_deref())
+}
+
+/// [`pytest_config`] with `PYTEST_ADDOPTS` given.
+fn pytest_config_with(root: &Path, specs: &[String], env_addopts: Option<&str>) -> PytestConfig {
+    let env = env_addopts.map(shell_words).unwrap_or_default();
+    let value_of = |flags: &[&str]| -> Option<String> {
+        let mut found = None;
+        for (i, w) in env.iter().enumerate() {
+            for f in flags {
+                if let Some(v) = w.strip_prefix(&format!("{f}=")) {
+                    found = Some(v.to_string());
+                } else if w == f {
+                    found = env.get(i + 1).cloned();
+                } else if f.len() == 2 && w.starts_with(f) && w.len() > 2 {
+                    // (`-cfile`)
+                    found = Some(w[2..].to_string());
+                }
+            }
+        }
+        found
+    };
+    let dirs: Vec<std::path::PathBuf> = specs.iter().filter_map(|s| root.join(s).parent().map(Path::to_path_buf)).filter(|d| d.is_dir()).collect();
     let mut ancestor: Option<std::path::PathBuf> = None;
-    for s in specs {
-        let dir = root.join(s).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+    for dir in &dirs {
         ancestor = Some(match ancestor {
-            None => dir,
+            None => dir.clone(),
             Some(a) => a.ancestors().find(|x| dir.starts_with(x)).map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf()),
         });
     }
     let ancestor = ancestor.unwrap_or_else(|| root.to_path_buf());
-    let found = ancestor.ancestors().find_map(|d| config_in(d).map(|o| (d.to_path_buf(), o)));
-    let (mut rootdir, mut addopts) = match found {
-        Some(f) => f,
-        None => {
-            let up = |f: &str| ancestor.ancestors().find(|d| d.join(f).is_file()).map(Path::to_path_buf);
-            (up("setup.py").or_else(|| up("pyproject.toml")).unwrap_or_else(|| ancestor.clone()), Vec::new())
-        }
+    let (mut rootdir, mut addopts) = if let Some(file) = value_of(&["-c", "--config-file"]) {
+        let file = root.join(file);
+        let opts = load_config(&file).unwrap_or_default();
+        (if file.is_file() { file.parent().map(Path::to_path_buf).unwrap_or_else(|| ancestor.clone()) } else { ancestor.clone() }, opts)
+    } else if let Some(found) = locate_config(std::slice::from_ref(&ancestor)) {
+        found
+    } else if let Some(d) = ancestor.ancestors().find(|d| d.join("setup.py").is_file()) {
+        (d.to_path_buf(), Vec::new())
+    } else if let Some(found) = (dirs.len() > 1 || dirs.first() != Some(&ancestor)).then(|| locate_config(&dirs)).flatten() {
+        found
+    } else {
+        let common = root.ancestors().find(|x| ancestor.starts_with(x)).map(Path::to_path_buf);
+        (common.filter(|c| c.parent().is_some()).unwrap_or_else(|| ancestor.clone()), Vec::new())
     };
-    addopts.extend(std::env::var("PYTEST_ADDOPTS").ok().map(|v| shell_words(&v)).unwrap_or_default());
-    for (i, w) in addopts.iter().enumerate() {
-        if let Some(d) = w.strip_prefix("--rootdir=").map(String::from).or_else(|| (w == "--rootdir").then(|| addopts.get(i + 1).cloned()).flatten()) {
-            rootdir = root.join(d);
-        }
+    if let Some(d) = value_of(&["--rootdir"]) {
+        rootdir = root.join(d);
     }
+    addopts.extend(env);
     PytestConfig { rootdir, addopts }
 }
 
@@ -596,17 +657,18 @@ pub fn clear_surefire_reports(module: &Path) {
     }
 }
 
-/// A module's results from the JUnit reports its test run wrote (`since` it started: an earlier run's - a test task
-/// that didn't run this time - aren't this build's): each class's tests in its source file (under the module's
-/// `src`, a test source root first; the class's path when there's none), nested classes as ancestors. A report that
-/// can't be read is its class's file's error.
-pub fn jvm_results(module: &Path, gradle: bool, since: std::time::SystemTime) -> Vec<TestsFile> {
+/// A module's results from its JUnit reports: each class's tests in its source file (under the module's `src`, a test
+/// source root first; the class's path when there's none), nested classes as ancestors. A report that can't be read
+/// is its class's file's error. `since`: only reports written since then - a run that failed takes only what it
+/// wrote (a test task that didn't run, its compile broken, left an earlier run's); one that passed takes the
+/// module's reports as they are (Gradle's test task up to date or from its cache: its inputs and reports unchanged).
+pub fn jvm_results(module: &Path, gradle: bool, since: Option<std::time::SystemTime>) -> Vec<TestsFile> {
     let sources = source_files(&module.join("src"));
     let file_of = |class_path: &str| {
         let found: Vec<&String> = sources.iter().filter(|s| [".java", ".kt"].iter().any(|x| *s == &format!("{class_path}{x}") || s.ends_with(&format!("/{class_path}{x}")))).collect();
         found.iter().find(|s| s.starts_with("test/")).or(found.first()).map(|s| format!("src/{s}"))
     };
-    let mut reports: Vec<_> = std::fs::read_dir(jvm_report_dir(module, gradle)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).filter(|p| written_since(p, since)).collect();
+    let mut reports: Vec<_> = std::fs::read_dir(jvm_report_dir(module, gradle)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("TEST-")) && p.extension().is_some_and(|x| x == "xml")).filter(|p| since.is_none_or(|t| written_since(p, t))).collect();
     reports.sort();
     let mut cases: Vec<JunitCase> = Vec::new();
     let mut unreadable: Vec<TestsFile> = Vec::new();
@@ -680,41 +742,62 @@ fn cargo_target(line: &str) -> Option<(String, bool)> {
     t.starts_with("Doc-tests ").then(|| (String::new(), true))
 }
 
-/// A crate's results from `cargo test`'s output, its stdout and stderr in one stream in the order they came: cargo's
-/// `Running <file> (…)` / `Doc-tests` line starts each test binary's run - its file - then libtest's `test <name> ...
-/// ok|FAILED|ignored` lines, a failure's text in its `---- <name> stdout ----` block (doc tests named `<file> - <item>
-/// (line n)`). A binary with no libtest run (`harness = false`) just has no tests; what a test printed is only ever
-/// inside its failure's block. No durations (libtest reports none).
+/// A crate's results from `cargo test`'s output, its stdout and stderr in one stream in the order they came. Each
+/// libtest run - from its `running N tests` to its `test result:` - is the binary cargo announced last before it
+/// (`Running <file> (…)`, `Doc-tests`: its file), so an announcement that came early doesn't move a run's results;
+/// in it, `test <name> ... ok|FAILED|ignored` lines (doc tests named `<file> - <item> (line n)`), and each failed
+/// test's `---- <name> stdout ----` block, its text up to the next failed test's block or libtest's list of the
+/// failures - what a test printed never ends it. A binary with no libtest run (`harness = false`) just has no tests.
+/// No durations (libtest reports none).
 pub fn libtest_results(output: &str) -> Vec<TestsFile> {
     let output = crate::test_runner::strip_ansi(output);
+    let lines: Vec<&str> = output.lines().collect();
+    // (file, (raw name, ancestor, short name, status))
     let mut items: Vec<(String, (String, Vec<String>, String, &'static str))> = Vec::new();
+    // (file, raw name, text)
     let mut failures: Vec<(String, String, String)> = Vec::new();
-    let mut file = String::new();
-    let mut doc = false;
-    let mut block: Option<(String, Vec<String>)> = None;
-    let flush = |block: &mut Option<(String, Vec<String>)>, failures: &mut Vec<(String, String, String)>, file: &str| {
-        if let Some((name, lines)) = block.take() {
-            failures.push((file.to_string(), name, lines.join("\n").trim().to_string()));
-        }
-    };
-    for line in output.lines() {
-        if block.is_some() {
-            // (a failure's block: what the test printed, whatever it looks like, until libtest's next section)
-            let ends = line == "failures:" || line.starts_with("test result: ") || (line.starts_with("---- ") && (line.ends_with(" stdout ----") || line.ends_with(" stderr ----")));
-            if !ends {
-                if let Some((_, lines)) = block.as_mut() {
-                    lines.push(line.to_string());
-                }
-                continue;
-            }
-            flush(&mut block, &mut failures, &file);
-        }
+    // the most recent target cargo announced, and the libtest run in progress: its file, whether doc tests, and the
+    // tests it reported failed
+    let mut announced: (String, bool) = (String::new(), false);
+    let mut run: Option<(String, bool, Vec<String>)> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         if let Some(t) = cargo_target(line) {
-            (file, doc) = t;
+            announced = t;
             continue;
         }
-        if let Some(name) = line.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----").or_else(|| l.strip_suffix(" stderr ----"))) {
-            block = Some((name.to_string(), Vec::new()));
+        // a run starts with libtest's `running N tests`: it's the binary cargo announced last
+        if line.strip_prefix("running ").is_some_and(|r| r.split_whitespace().next().is_some_and(|n| n.parse::<u64>().is_ok()) && (r.ends_with(" tests") || r.ends_with(" test"))) {
+            run = Some((announced.0.clone(), announced.1, Vec::new()));
+            continue;
+        }
+        let Some((file, doc, failed)) = run.as_mut() else { continue };
+        if line.starts_with("test result: ") {
+            run = None;
+            continue;
+        }
+        let header = |l: &str| l.strip_prefix("---- ").and_then(|l| l.strip_suffix(" stdout ----").or_else(|| l.strip_suffix(" stderr ----"))).map(String::from);
+        if let Some(name) = header(line).filter(|n| failed.contains(n)) {
+            // a failure's block: what the test printed - whatever it looks like - until the next failed test's block,
+            // or libtest's `failures:` list of the failed tests that follows the blocks
+            let ends_at = |j: usize| -> bool {
+                if header(lines[j]).is_some_and(|n| failed.contains(&n)) {
+                    return true;
+                }
+                lines[j] == "failures:" && lines[j + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with("    ") && failed.iter().any(|f| f == l.trim()))
+            };
+            let mut text: Vec<&str> = Vec::new();
+            while i < lines.len() && !ends_at(i) {
+                // (cargo's announcement of the next binary may come in between: it's cargo's, not the test's)
+                match cargo_target(lines[i]) {
+                    Some(t) => announced = t,
+                    None => text.push(lines[i]),
+                }
+                i += 1;
+            }
+            failures.push((file.clone(), name, text.join("\n").trim().to_string()));
             continue;
         }
         let Some(rest) = line.strip_prefix("test ") else { continue };
@@ -725,7 +808,10 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
             o if o.starts_with("ignored") => "skipped",
             _ => continue,
         };
-        let (test_file, full) = if doc {
+        if status == "failed" {
+            failed.push(name.to_string());
+        }
+        let (test_file, full) = if *doc {
             // `src/lib.rs - add (line 1)`
             match name.split_once(" - ") {
                 Some((f, item)) => (f.trim().replace('\\', "/"), item.trim().to_string()),
@@ -734,7 +820,7 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
         } else {
             (file.clone(), name.strip_suffix(" - should panic").unwrap_or(name).to_string())
         };
-        let (ancestor, short) = if doc {
+        let (ancestor, short) = if *doc {
             (Vec::new(), full.clone())
         } else {
             let mut parts: Vec<String> = full.split("::").map(String::from).collect();
@@ -743,7 +829,6 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
         };
         items.push((test_file, (name.to_string(), ancestor, short, status)));
     }
-    flush(&mut block, &mut failures, &file);
     let mut files: Vec<TestsFile> = Vec::new();
     for (f, cases) in by_file(items) {
         let tests = cases
@@ -897,7 +982,7 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         let ours = ws.join("ours.xml");
         let specs = vec!["money/tests/test_a.py".to_string(), "other/tests/test_b.py".to_string()];
         let report = |specs: &[String]| {
-            let c = pytest_config(&ws, specs);
+            let c = pytest_config_with(&ws, specs, None);
             (pytest_report(&c, &ws, ours.clone()), c.rootdir)
         };
         // (no configuration: the specs' common ancestor is the rootdir)
@@ -912,9 +997,36 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         std::fs::write(ws.join("money/pytest.ini"), "[pytest]\naddopts:\n    -ra\n    -p no:junitxml\n").unwrap();
         assert_eq!(report(&specs).0, PytestReport::Theirs(ws.join("out.xml")));
         assert_eq!(report(&specs[..1]), (PytestReport::Off, ws.join("money")));
-        // a trailing flag with no value reads nothing
-        std::fs::write(ws.join("other/tox.ini"), "[pytest]\naddopts = -q --junitxml\n").unwrap();
+        // a trailing flag with no value reads nothing; an ini file's --rootdir doesn't set the rootdir
+        std::fs::write(ws.join("other/tox.ini"), "[pytest]\naddopts = -q --rootdir=elsewhere --junitxml\n").unwrap();
         assert_eq!(report(&specs[1..]), (PytestReport::Ours(ours.clone()), ws.join("other")));
+        // pytest.toml comes before pytest.ini in a directory
+        std::fs::write(ws.join("money/pytest.toml"), "[pytest]\naddopts = [\"--junitxml=m.xml\"]\n").unwrap();
+        assert_eq!(report(&specs[..1]), (PytestReport::Theirs(ws.join("m.xml")), ws.join("money")));
+        // PYTEST_ADDOPTS: its -c names the configuration, its --rootdir the rootdir
+        std::fs::write(ws.join("ci.ini"), "[pytest]\naddopts = --junitxml=ci.xml\n").unwrap();
+        let c = pytest_config_with(&ws, &specs, Some("-c ci.ini"));
+        assert_eq!((pytest_report(&c, &ws, ours.clone()), c.rootdir), (PytestReport::Theirs(ws.join("ci.xml")), ws.clone()));
+        assert_eq!(pytest_config_with(&ws, &specs, Some("--rootdir=money")).rootdir, ws.join("money"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pytest_rootdir_without_configuration_above_the_specs() {
+        let dir = std::env::temp_dir().join(format!("bitx-pytest-root-{}", uuid::Uuid::new_v4().simple()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("money/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("other/tests")).unwrap();
+        let specs = vec!["money/tests/test_a.py".to_string(), "other/tests/test_b.py".to_string()];
+        // nothing from the common ancestor up, no setup.py: each spec's directory up (money's pytest.ini)
+        std::fs::write(ws.join("money/pytest.ini"), "[pytest]\n").unwrap();
+        assert_eq!(pytest_config_with(&ws, &specs, None).rootdir, ws.join("money"));
+        // a setup.py above comes first
+        std::fs::write(dir.join("setup.py"), "").unwrap();
+        assert_eq!(pytest_config_with(&ws, &specs, None).rootdir, dir);
+        // and a pyproject.toml without pytest's table before that (pytest 8.1+)
+        std::fs::write(ws.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        assert_eq!(pytest_config_with(&ws, &specs, None).rootdir, ws);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -964,26 +1076,28 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         std::fs::write(dir.join("src/main/kotlin/com/acme/CalcTest.kt"), "").unwrap();
         std::fs::write(reports.join("TEST-com.acme.CalcTest.xml"), GRADLE).unwrap();
         let start = std::time::SystemTime::now();
-        let files = jvm_results(&dir, true, start);
+        let files = jvm_results(&dir, true, Some(start));
         assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
         // (Gradle's reports kept: its test task stays up to date)
         clear_surefire_reports(&dir);
-        assert_eq!(jvm_results(&dir, true, start).len(), 1);
+        assert_eq!(jvm_results(&dir, true, Some(start)).len(), 1);
         // a report an earlier run wrote (this run's test task didn't run - its compile failed) isn't this build's
         let old = std::fs::File::options().write(true).open(reports.join("TEST-com.acme.CalcTest.xml")).unwrap();
         old.set_modified(start - std::time::Duration::from_secs(3600)).unwrap();
         drop(old);
-        assert!(jvm_results(&dir, true, start).is_empty());
+        assert!(jvm_results(&dir, true, Some(start)).is_empty());
+        // ... unless the run passed: an up-to-date test task's reports are its inputs' results
+        assert_eq!(jvm_results(&dir, true, None).len(), 1);
         // Maven's: read from Surefire's dir, cleared before a run; one it can't read is its class's file's error
         let surefire = dir.join("target/surefire-reports");
         std::fs::create_dir_all(&surefire).unwrap();
         std::fs::write(surefire.join("TEST-com.acme.CalcTest.xml"), "<testsuite><testcase").unwrap();
-        let files = jvm_results(&dir, false, start);
+        let files = jvm_results(&dir, false, Some(start));
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file, "src/test/kotlin/com/acme/CalcTest.kt");
         assert!(files[0].error_str.as_deref().unwrap().contains("TEST-com.acme.CalcTest.xml couldn't be read"), "{files:?}");
         clear_surefire_reports(&dir);
-        assert!(jvm_results(&dir, false, start).is_empty());
+        assert!(jvm_results(&dir, false, Some(start)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1017,6 +1131,19 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
         assert_eq!(got, vec![("src/lib.rs", vec!["a"]), ("tests/api.rs", vec!["b"])]);
         assert!(files[0].tests[0].error.as_deref().unwrap().contains("test fake ... ok"));
+    }
+
+    #[test]
+    fn a_failing_tests_output_cant_end_its_block_nor_move_the_next_run() {
+        // (a test printing `failures:` and `test result:`; the next target announced before this run's last lines, as
+        // a slow reader of stdout may see it)
+        let out = "     Running unittests src/lib.rs (target/debug/deps/x-1)\n\nrunning 2 tests\ntest a ... FAILED\ntest b ... FAILED\n\nfailures:\n\n---- a stdout ----\nfailures:\ntest result: ok. made up\nreal panic of a\n\n---- b stdout ----\npanic of b\n\n     Running tests/api.rs (target/debug/deps/api-3)\n\nfailures:\n    a\n    b\n\ntest result: FAILED. 0 passed; 2 failed\n\n\nrunning 1 test\ntest c ... ok\n\ntest result: ok. 1 passed\n";
+        let files = libtest_results(out);
+        let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
+        assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
+        let a = files[0].tests[0].error.as_deref().unwrap();
+        assert!(a.starts_with("failures:\ntest result: ok. made up\nreal panic of a"), "{a}");
+        assert!(files[0].tests[1].error.as_deref().unwrap().starts_with("panic of b"));
     }
 
     #[test]
