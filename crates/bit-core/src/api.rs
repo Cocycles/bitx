@@ -374,16 +374,88 @@ fn typed_entry(dir: &Path, main_file: &str, pj: &Value) -> String {
     declaration_beside(main_file).into_iter().chain(declared).find(|f| dir.join(f).is_file()).unwrap_or_else(|| main_file.to_string())
 }
 
-/// Where the package's own TypeScript build writes its declarations, relative to `dir`: its tsconfig.json's
-/// `declarationDir` and `outDir` (`./types-out` → `types-out`). Empty without one.
+/// Where the package's own TypeScript builds write their declarations, relative to `dir`: the `declarationDir` and
+/// `outDir` of its tsconfig.json and of its build configs beside it (`tsconfig.build.json`, `tsconfig.dist.json`…),
+/// each with what it `extends` - a path in a config is relative to the config that sets it, `${configDir}` the
+/// package's. Empty without one.
 fn declaration_output_dirs(dir: &Path) -> Vec<String> {
-    let Some(tsconfig) = std::fs::read_to_string(dir.join("tsconfig.json")).ok().and_then(|t| crate::workspace::jsonc::parse(&t).ok()) else { return Vec::new() };
-    ["declarationDir", "outDir"]
-        .iter()
-        .filter_map(|k| tsconfig["compilerOptions"][*k].as_str())
-        .map(|d| d.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string())
-        .filter(|d| !d.is_empty() && d != "." && !d.starts_with(".."))
-        .collect()
+    let mut configs: Vec<PathBuf> = ["tsconfig.json", "tsconfig.build.json", "tsconfig.dist.json", "tsconfig.lib.json", "tsconfig.esm.json", "tsconfig.cjs.json", "tsconfig.types.json"].iter().map(|f| dir.join(f)).filter(|p| p.is_file()).collect();
+    configs.dedup();
+    // (by the paths as written, not the disk's: an old version's output directory isn't there)
+    let base = normalize_path(dir);
+    let mut out = Vec::new();
+    for config in configs {
+        for key in ["declarationDir", "outDir"] {
+            let Some(abs) = tsconfig_option_path(&config, dir, key, 0) else { continue };
+            let Ok(rel) = abs.strip_prefix(&base) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if !rel.is_empty() && !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    }
+    out
+}
+
+/// A tsconfig's path option `key` (`outDir`), absolute: set by it, else by the config it `extends` (the first of a
+/// list that sets it, as TypeScript reads them: the last one wins), relative to the config that sets it.
+fn tsconfig_option_path(config: &Path, package_dir: &Path, key: &str, depth: usize) -> Option<PathBuf> {
+    if depth > 8 {
+        return None;
+    }
+    let v = crate::workspace::jsonc::parse(&std::fs::read_to_string(config).ok()?).ok()?;
+    let here = config.parent()?;
+    if let Some(p) = v["compilerOptions"][key].as_str() {
+        let p = p.replace('\\', "/");
+        let abs = match p.strip_prefix("${configDir}") {
+            Some(rest) => package_dir.join(rest.trim_start_matches('/')),
+            None => here.join(&p),
+        };
+        return Some(normalize_path(&abs));
+    }
+    let extends: Vec<String> = match &v["extends"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    extends.iter().rev().filter_map(|e| extended_tsconfig(here, e)).find_map(|parent| tsconfig_option_path(&parent, package_dir, key, depth + 1))
+}
+
+/// The file a tsconfig's `extends` names, from the config's directory `here`: a path, or a package's config (its
+/// `tsconfig.json`, or the file named) found in the node_modules above.
+fn extended_tsconfig(here: &Path, name: &str) -> Option<PathBuf> {
+    let with_json = |p: PathBuf| if p.is_file() { Some(p) } else { let j = PathBuf::from(format!("{}.json", p.display())); j.is_file().then_some(j) };
+    if name.starts_with('.') || Path::new(name).is_absolute() {
+        return with_json(here.join(name));
+    }
+    let mut at = Some(here);
+    while let Some(d) = at {
+        let p = d.join("node_modules").join(name);
+        if p.is_dir() {
+            if let Some(f) = with_json(p.join("tsconfig.json")) {
+                return Some(f);
+            }
+        } else if let Some(f) = with_json(p) {
+            return Some(f);
+        }
+        at = d.parent();
+    }
+    None
+}
+
+/// `p` with its `.` and `..` segments resolved, without touching the disk.
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The names the package's own TypeScript implements (`class X implements A, ns.B<T>` → `A`, `B`), from its source
@@ -3224,15 +3296,25 @@ mod tests {
     #[test]
     fn a_source_entry_is_read_from_source_when_types_names_its_build() {
         let dir = std::env::temp_dir().join(format!("bitx-api-built-types-{}", uuid::Uuid::new_v4().simple()));
-        for (pkg, out_dir, tsconfig) in [("distribution", "distribution", None), ("types-out", "types-out", Some(r#"{ "compilerOptions": { "outDir": "./types-out" } }"#))] {
+        // (the output directory: a known build directory; the tsconfig's `outDir`; a build config's; one set by the
+        // config it extends, relative to that config; a shared config's, by `${configDir}`)
+        let cases: [(&str, &str, &[(&str, &str)]); 5] = [
+            ("distribution", "distribution", &[]),
+            ("own", "types-out", &[("tsconfig.json", r#"{ "compilerOptions": { "outDir": "./types-out" } }"#)]),
+            ("build", "types-out", &[("tsconfig.json", "{}"), ("tsconfig.build.json", r#"{ "compilerOptions": { "declarationDir": "types-out" } }"#)]),
+            ("extends", "types-out", &[("tsconfig.json", r#"{ "extends": "./config/base.json" }"#), ("config/base.json", r#"{ "compilerOptions": { "outDir": "../types-out" } }"#)]),
+            ("shared", "types-out", &[("tsconfig.json", r#"{ "extends": "@acme/tsconfig" }"#), ("node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "outDir": "${configDir}/types-out" } }"#)]),
+        ];
+        for (pkg, out_dir, configs) in cases {
             let d = dir.join(pkg);
             std::fs::create_dir_all(d.join("source")).unwrap();
             std::fs::create_dir_all(d.join(out_dir)).unwrap();
             std::fs::write(d.join("source/index.ts"), "export const load = (n: number) => n;\n").unwrap();
             std::fs::write(d.join(out_dir).join("index.d.ts"), "export declare const load: (n: number) => number;\n").unwrap();
             std::fs::write(d.join("package.json"), format!(r#"{{ "name": "lib", "types": "./{out_dir}/index.d.ts" }}"#)).unwrap();
-            if let Some(t) = tsconfig {
-                std::fs::write(d.join("tsconfig.json"), t).unwrap();
+            for (f, t) in configs {
+                std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+                std::fs::write(d.join(f), t).unwrap();
             }
             let a = package_api("x", &d, "source/index.ts");
             assert_eq!(a.main_file, "source/index.ts", "{pkg}");
@@ -5971,6 +6053,8 @@ pub fn typescript_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCh
 const DEPENDENT_PROBE_PREFIX: &str = "references `";
 /// What a dependent probe TypeScript found changed says, before TypeScript's reason: `through \`X\`: …`
 const DEPENDENT_LABEL: &str = "through `";
+/// What the TypeScript worker says of a comparison that crossed types it compares by identity (api_types.js)
+const IDENTITY_REASON: &str = "TypeScript compares the types it names by identity across the two versions";
 
 /// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
 pub fn inferred_names(api: &PackageApi) -> Vec<String> {
@@ -6064,6 +6148,9 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
                 REVIEW if c.reason.as_deref() == Some(INTERNAL_PROBE_REASON) => false,
                 // an export naming a changed declaration that TypeScript didn't compare: the change itself is listed
                 REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_PROBE_PREFIX)) => false,
+                // (nor one it couldn't compare because that declaration is a class - compared by identity across the two
+                // versions: what changed is the declaration, listed with its own verdict)
+                REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) && r.contains(IDENTITY_REASON)) => false,
                 // one it found changed through that declaration: a change of its own, its reason saying through what
                 _ if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) || r.strip_prefix(&format!("{INTERNAL_LABEL}: ")).is_some_and(|r| r.starts_with(DEPENDENT_LABEL))) => {
                     c.probe = false;
@@ -6163,7 +6250,15 @@ fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[Api
         return Vec::new();
     }
     // (a declaration added changes nothing until an export names it - and then that export's text changed)
-    let changes: Vec<ApiChange> = diff(&before.locals, &now.locals).into_iter().filter(|c| c.change != "added" || c.name.contains('.')).collect();
+    // (compared by a name no convention reads: `_` marks an export as internal API, while a declaration that isn't
+    // exported is no API of its own whatever its name - `type _Mode` narrowed narrows the export naming it)
+    const LOCAL: &str = "local ";
+    let unmarked = |l: &[ApiItem]| -> Vec<ApiItem> { l.iter().map(|i| ApiItem { name: format!("{LOCAL}{}", i.name), ..i.clone() }).collect() };
+    let changes: Vec<ApiChange> = diff(&unmarked(&before.locals), &unmarked(&now.locals))
+        .into_iter()
+        .map(|c| ApiChange { name: c.name.strip_prefix(LOCAL).unwrap_or(&c.name).to_string(), ..c })
+        .filter(|c| c.change != "added" || c.name.contains('.'))
+        .collect();
     if changes.is_empty() {
         return Vec::new();
     }

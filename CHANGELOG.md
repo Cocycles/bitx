@@ -16,9 +16,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx tag` and `bitx api --diff` no longer find a false breaking change in a TypeScript package whose `types`
   names its own build's declarations (`"types": "./distribution/index.d.ts"`, a tsconfig `outDir`). The working
   tree's built `.d.ts` was compared with the release's source, so an unchanged API read as "`options`: Options |
-  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source;
-  a class with private members deep inside an options type is recognized as compared by identity; and a type that
-  reads the same in both versions is never "no longer accepted" because of such a class (review at most).
+  undefined no longer accepted (now Options | undefined)" and bumped a major. Both sides are now read from source
+  (the build's output directory found through the tsconfig, its `extends` and its build configs too), and the
+  files a version has byte for byte - with everything they import - are one declaration for both versions, so an
+  unchanged class with private members compares as itself.
+- API verdicts no longer miss breaking changes next to a class with private members: a type that only reads the
+  same is no longer "the same type" for naming one, the members beside such a class are still compared, and a
+  non-exported `_`-named type that an export includes counts like any other.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
