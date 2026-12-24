@@ -564,6 +564,12 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     if let Some(l) = &lane_id {
         by_scope.entry(l.scope.clone()).or_default();
     }
+    // a Version bit.cloud can't store - a component id recorded without a version (a custom env configured without
+    // one) - is refused here, before anything goes: bit.cloud finds it only when it persists the export it queued,
+    // and the scope's export queue stays held by it (every later export of the scope queues behind it)
+    if opts.resume.is_none() {
+        throw_for_unversioned_ids(&repo, &plans)?;
+    }
     // bit.cloud scopes that don't exist yet: created (when the user may, and says so) or a message - before anything
     // is sent, so a refused scope leaves the whole export unsent
     if !dry_run && opts.resume.is_none() {
@@ -735,6 +741,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     let entries: Vec<(String, Vec<u8>)> = objects.iter().map(|o| (format!("{scope}/{}", o.hash), o.compressed.clone())).collect();
                     IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
                     let push_options = crate::remote::push_options_header_from(opts.origin.unwrap_or("export"), opts.git.as_ref());
+                    let push_started = crate::lane::now_ms().parse::<u64>().unwrap_or_default();
                     let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     // queued behind another export of the scope: waited for (`busy_wait`, CI) - sent again until
@@ -772,7 +779,17 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                             })?;
                             Value::Null
                         }
-                        Err(e) => return Err(e),
+                        // queued behind an export this workspace sent that bit.cloud failed to store: that export
+                        // won't complete - said, instead of "bit.cloud will complete yours after it"
+                        Err(e) if e.downcast_ref::<crate::remote::ExportQueued>().is_some() => {
+                            let mut q = e.downcast::<crate::remote::ExportQueued>().expect("queued");
+                            q.own_failed = own_failed_export(&repo, scope, &q.current);
+                            return Err(anyhow::Error::new(q));
+                        }
+                        Err(e) => {
+                            record_failed_export(&repo, scope, push_started, &format!("{e:#}"));
+                            return Err(e);
+                        }
                     };
                     // the Ripple CI jobs bit.cloud started (legacy reads `metadata.jobs`)
                     let jobs = data["metadata"]["jobs"].as_array().or(data["rippleJobs"].as_array());
@@ -996,6 +1013,57 @@ fn in_parallel<J: Sync, T: Send>(jobs: &[J], f: impl Fn(&J) -> Result<T> + Sync)
     use rayon::prelude::*;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build()?;
     pool.install(|| jobs.par_iter().map(&f).collect())
+}
+
+/// Where an export to bit.cloud that failed is remembered, by scope (`{started, ended, error}`, epoch ms): a later
+/// export queued behind an export of the scope that began then is queued behind this workspace's own failed one.
+const FAILED_EXPORTS: &str = "failed-exports.json";
+
+fn record_failed_export(repo: &Repository, scope: &str, started_ms: u64, error: &str) {
+    let path = repo.path.join(FAILED_EXPORTS);
+    let mut all = read_json_opt(&path).ok().flatten().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let ended = crate::lane::now_ms().parse::<u64>().unwrap_or_default();
+    all[scope] = json!({ "started": started_ms, "ended": ended, "error": error });
+    if let Ok(b) = serde_json::to_vec_pretty(&all) {
+        let _ = fs::write(&path, b);
+    }
+}
+
+/// The export holding `scope` (`current`: `<epoch ms it began>-<random>`), when it's one this workspace sent and saw
+/// fail ([`record_failed_export`]): it began while that export was being sent (a few seconds' leeway for the clocks).
+/// Its failure, as bitx reported it.
+fn own_failed_export(repo: &Repository, scope: &str, current: &str) -> Option<String> {
+    let began: u64 = current.split('-').next()?.parse().ok()?;
+    let all = read_json_opt(&repo.path.join(FAILED_EXPORTS)).ok().flatten()?;
+    let f = &all[scope];
+    const LEEWAY: u64 = 30_000;
+    let (started, ended) = (f["started"].as_u64()?, f["ended"].as_u64()?);
+    (began + LEEWAY >= started && began <= ended + LEEWAY).then(|| f["error"].as_str().unwrap_or_default().to_string())
+}
+
+/// Each version to export, local, recording no component id without a version ([`crate::models::unversioned_component_ids`]:
+/// legacy's validateVersionInstance, which bit.cloud runs only when it persists an export it already queued - a
+/// failure there holds the scope's export queue). Else nothing is exported, with which version and how to redo it.
+fn throw_for_unversioned_ids(repo: &Repository, plans: &[Plan]) -> Result<()> {
+    for p in plans {
+        for v in &p.versions {
+            let Some(version) = repo.load(v)?.and_then(|o| o.json_value().ok()) else { continue };
+            let unversioned = crate::models::unversioned_component_ids(&version);
+            if unversioned.is_empty() {
+                continue;
+            }
+            let id = format!("{}@{}", p.id, p.model.display_version(v));
+            let aspect = unversioned.iter().find_map(|u| u.strip_prefix("aspect ")).unwrap_or("<env>");
+            bail!(
+                "{id} records {} without a version: {} - bit.cloud can't store it, nothing was exported.\n  Undo the snap ({BIT} reset {}), pin the version where it's configured (for an env: {BIT} env set {} {aspect}, which sets it at its latest version), then snap and export again.",
+                if unversioned.len() == 1 { "a component id" } else { "component ids" },
+                unversioned.join(", "),
+                p.id,
+                p.id,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Every object about to be sent is what it claims: it decompresses, is of its kind, and (where an id comes from
@@ -1761,6 +1829,28 @@ pub fn push_signed(scope_path: &Path, remote: &crate::remote::Remote, repo: &Rep
         remote.push_hub_with(&hub, options.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod failed_export_tests {
+    use super::*;
+
+    /// An export queued behind one that began while this workspace sent an export bit.cloud failed is queued behind
+    /// that failed one (its failure said); behind one that began later, or another scope's, it isn't
+    #[test]
+    fn a_queue_held_by_this_workspaces_failed_export_is_recognized() {
+        let dir = std::env::temp_dir().join(format!("bitx-failed-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        let repo = Repository::open(&dir).unwrap();
+        let now: u64 = crate::lane::now_ms().parse().unwrap();
+        record_failed_export(&repo, "org.s", now - 5_000, "org.s: Persist failed: unable to save Version abc");
+        assert_eq!(own_failed_export(&repo, "org.s", &format!("{}-3384443", now - 4_000)).as_deref(), Some("org.s: Persist failed: unable to save Version abc"));
+        assert_eq!(own_failed_export(&repo, "org.s", &format!("{}-1", now + 10 * 60_000)), None);
+        assert_eq!(own_failed_export(&repo, "org.other", &format!("{}-1", now - 4_000)), None);
+        assert_eq!(own_failed_export(&repo, "org.s", "another export"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

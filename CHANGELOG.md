@@ -25,6 +25,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
   same is no longer "the same type" for naming one, the members beside such a class are still compared, a changed
   class is compared member by member, and a non-exported `_`-named type that an export includes counts like any
   other.
+- `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
+  anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
+  `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
+  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- `export` checks every version it's about to send and refuses one that records a component id without a version
+  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
+- When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
+  Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
+  `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
+  export.
+- `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
+  `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
+  so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
+  version the workspace moves to now comes with its dependency graph.
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
+  peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
+  built with no postcss). Installs made before are planned again.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
@@ -54,6 +77,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
+  named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
+  helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
+  now read from the object the file exports (`export const X = {…}`, `export default {…}`, `X.from({…})`,
+  `new X({…})`), its own properties only, as Bit does; a file without one keeps the old lookup.
 - Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
   import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
   second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a

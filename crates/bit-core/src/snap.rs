@@ -1305,7 +1305,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 }
                 let built = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?;
                 let mut v = built.value;
-                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.env.as_deref());
+                // (an env configured without a version, installed: this Version records it at the installed version)
+                if let Some(installed) = built.issues.installed_env.as_deref() {
+                    crate::version_builder::pin_installed_env(&mut v, installed);
+                }
+                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.installed_env.as_deref().or(built.issues.env.as_deref()));
                 // the resolved package tree (legacy dependenciesGraphRef): computed below, once every version is built
                 v.as_object_mut().unwrap().shift_remove("dependenciesGraphRef");
                 Ok(BuiltVersion { v, base, sources, files: files.len() })
@@ -2190,6 +2194,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do ({BIT} install, then snap again)"
                 ));
             }
+        }
+        // a component id without a version (a custom env or aspect configured without one): bit.cloud refuses such a
+        // Version only after queuing its export, holding the scope's queue - so it's never written (nothing is, yet)
+        let unversioned = crate::models::unversioned_component_ids(&v);
+        if !unversioned.is_empty() {
+            bail!("{}", unversioned_ids_message(&p.s.id, &unversioned, "nothing was snapped"));
         }
         txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);
 
@@ -3280,7 +3290,8 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
     if configured == recorded {
         return;
     }
-    // the env with the version its extension entry pins (a custom env), else as configured (a core env)
+    // the env with the version its extension entry pins (a custom env), else the version the config resolved to (an
+    // installed env configured without one, at its installed version), else as configured (a core env)
     let env = exts
         .iter()
         .find_map(|e| {
@@ -3289,6 +3300,7 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
                 .then(|| x["version"].as_str().map(|ver| format!("{configured}@{ver}")))
                 .flatten()
         })
+        .or_else(|| calculated.filter(|c| c.contains('@') && bare(c) == configured).map(String::from))
         .unwrap_or_else(|| configured.clone());
     // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
     // its data is read; one at a time, so components realigned to the same env share one answer
@@ -3909,6 +3921,17 @@ mod version_order_tests {
     }
 }
 
+/// A Version of `id` recording component ids without a version ([`crate::models::unversioned_component_ids`]): which,
+/// and how to pin them (`outcome`: what didn't happen).
+pub(crate) fn unversioned_ids_message(id: &ComponentId, unversioned: &[String], outcome: &str) -> String {
+    let aspect = unversioned.iter().find_map(|u| u.strip_prefix("aspect ")).unwrap_or("<env>");
+    format!(
+        "{id} records {} without a version: {}. bit.cloud can't store a version like that, {outcome}.\n  Pin the version where it's configured (.bitmap, component.json or workspace.jsonc variants): for an env, `{BIT} env set {id} {aspect}` sets it at its latest version (or `{aspect}@<version>`); for another aspect, `{BIT} aspect set {id} {aspect}@<version>`.",
+        if unversioned.len() == 1 { "a component id" } else { "component ids" },
+        unversioned.join(", ")
+    )
+}
+
 #[allow(dead_code)]
 fn ensure(cond: bool, msg: &str) -> Result<()> {
     if !cond {
@@ -3935,7 +3958,7 @@ pub(crate) fn blocking_issues_message(blocked: &[(ComponentId, Vec<(&'static str
             let description = if description == "issue" { *t } else { description };
             let noun = match *t {
                 "MissingPackagesDependenciesOnFs" | "MissingManuallyConfiguredPackages" => "packages",
-                "NonLoadedEnv" | "MultipleEnvs" | "RemovedEnv" => "envs",
+                "NonLoadedEnv" | "ExternalEnvWithoutVersion" | "MultipleEnvs" | "RemovedEnv" => "envs",
                 _ => "",
             };
             match data.len() {
