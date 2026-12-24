@@ -1,6 +1,7 @@
 //! Embeds bitx's workspace UI (ui/workspace-ui/dist, `npm run build` there) for `bitx start --next`: a list of
 //! (relative path, include_bytes!) in OUT_DIR. Without a built app the list is empty and `--next` says so - a
-//! plain `cargo build` needs no Node.
+//! plain `cargo build` needs no Node. A build that ships (the release scripts, CI) sets BITX_REQUIRE_UI=1: then a
+//! missing app fails the build instead of shipping a bitx without it (scripts/build-ui.sh builds it).
 
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,10 @@ fn main() {
     let dist = app.join("dist");
     // the app's directory always exists (its sources are committed): a new or removed dist changes its mtime
     println!("cargo:rerun-if-changed={}", app.display());
+    println!("cargo:rerun-if-env-changed=BITX_REQUIRE_UI");
+    if std::env::var("BITX_REQUIRE_UI").is_ok_and(|v| !v.is_empty() && v != "0") && !dist.join("index.html").is_file() {
+        panic!("BITX_REQUIRE_UI is set and {} has no index.html: run scripts/build-ui.sh first", dist.display());
+    }
     let mut files = Vec::new();
     if dist.join("index.html").is_file() {
         println!("cargo:rerun-if-changed={}", dist.display());
