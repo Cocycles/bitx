@@ -1034,6 +1034,40 @@ async function reachedCompileOnly(workspace, depResolver, from, candidates) {
 }
 
 /**
+ * The components' own aspects (their extensions: an app type's aspect, a scanner's) loaded, as legacy's sign loads
+ * them before it builds. Bit's loader logs an aspect it can't load and goes on (throwOnError or not), so each one is
+ * checked loaded after: one that isn't throws, naming it - a build without it would skip what it adds (an app's build)
+ * and still pass. Core aspects and the component's env aren't checked (an env that didn't load is warnUnloadedEnvs').
+ */
+async function loadComponentsAspects(harmony, workspace, envs, components) {
+  for (const c of components) {
+    const extensions = c.state._consumer.extensions;
+    try {
+      await workspace.loadComponentsExtensions(extensions, c.id, { throwOnError: true });
+    } catch (e) {
+      throw new Error(`couldn't load the aspects of ${c.id.toString()}: ${errorText(e)}`);
+    }
+    let env;
+    try {
+      env = String(envs.getEnvId(c)).split('@')[0];
+    } catch {}
+    const missing = [];
+    for (const ext of extensions) {
+      if (!ext.extensionId) continue;
+      const id = (await workspace.resolveComponentId(ext.extensionId)).toString();
+      if (id.split('@')[0] === env) continue;
+      const loadedExt = harmony.extensions.get(id) || harmony.extensions.get(id.split('@')[0]);
+      if (!loadedExt || !loadedExt.loaded) missing.push(id);
+    }
+    if (missing.length) {
+      throw new Error(
+        `couldn't load the aspects of ${c.id.toString()}: ${missing.join(', ')} (Bit's runtime logged why: see its debug log). A build without them would skip what they add to it - an app type's build_application among them`
+      );
+    }
+  }
+}
+
+/**
  * The compile-only components, each with its own env loaded (`expected`: bare id → `<env>@<version>`, as bitx resolves
  * it). One the build reached as an aspect first (an env component a build component imports) was loaded without its
  * env's aspect - Bit's default env in its place, which can't compile it: that env is loaded, and the component again.
@@ -2512,6 +2546,12 @@ async function run(job) {
 
   const ids = await workspace.resolveMultipleComponentIds(job.ids);
   const loaded = await workspace.getMany(ids);
+  // (a sign: the components' own aspects, as legacy's sign loads them before it builds - the workspace's getMany
+  // doesn't, and a sign's workspace configures none: an app type one of them registers would be unknown, and
+  // build_application would build nothing. One that can't be loaded fails the build: Bit's loader only logs a
+  // failure (throwOnError or not), so each is checked loaded after. The env isn't checked here: an env that didn't
+  // load is reported as always, warnUnloadedEnvs)
+  if (job.loadComponentsAspects) await loadComponentsAspects(harmony, workspace, envs, loaded);
   // dependencies first: the envs (their first-seen order) and each env's capsules follow it - a TypeScript compile
   // without project references (an env whose capsules have a cycle) builds them in this order
   const depResolver = harmony.get('teambit.dependencies/dependency-resolver');

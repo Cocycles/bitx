@@ -13,13 +13,22 @@ const { createRequire } = require('module');
 const fs = require('fs');
 const path = require('path');
 
+// TypeScript's compiler API: `typescript` 7 is the native compiler, whose package exports its version only (no
+// `createProgram`, no `ScriptTarget` - "Cannot read properties of undefined (reading 'ES2022')"), so a root whose
+// `typescript` is 7 gives way to its JavaScript compiler installed beside it (`@typescript/typescript6`), then to the
+// next root's
+const TS_API = ['typescript', '@typescript/typescript6', 'typescript6'];
 function loadTypeScript(roots) {
   let last;
   for (const root of roots) {
-    try {
-      return createRequire(path.join(root, 'package.json'))('typescript');
-    } catch (e) {
-      last = e;
+    for (const name of TS_API) {
+      try {
+        const ts = createRequire(path.join(root, 'package.json'))(name);
+        if (ts && typeof ts.createProgram === 'function') return ts;
+        if (name === 'typescript') last = new Error(`${root}'s typescript ${(ts && ts.version) || ''} has no compiler API (TypeScript 7 is native)`);
+      } catch (e) {
+        if (name === 'typescript') last = e;
+      }
     }
   }
   for (const root of roots) {
@@ -35,6 +44,8 @@ function loadTypeScript(roots) {
 }
 
 const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const TYPED = /\.(ts|tsx|mts|cts)$/;
+const DECL = /\.d\.(ts|mts|cts)$/;
 const realCache = new Map();
 function real(p) {
   let r = realCache.get(p);
@@ -72,7 +83,10 @@ function run(ts, req) {
   const t0 = Date.now();
   const wsRoot = real(req.wsRoot);
   const overlays = req.overlays.map((o) => ({ dir: real(o.dir), files: new Map(Object.entries(o.files)) }));
-  const packages = req.packages.map(([name, dir, main]) => ({ name, dir: real(dir), main: main && path.join(real(dir), main) }));
+  const packages = req.packages.map(([name, dir, main, subpaths]) => ({ name, dir: real(dir), main: main && path.join(real(dir), main), subpaths: new Map(Object.entries(subpaths || {}).map(([s, f]) => [s, path.join(real(dir), f)])) }));
+  // a path inside a node_modules folder below `dir`: an installed package, never the code at `dir` itself (a library
+  // repository's own node_modules holds older copies of it, installed for its tooling)
+  const installedBelow = (p, dir) => under(p, dir) && p.slice(dir.length).split(/[\\/]/).includes('node_modules');
   // the old source of a path in a changed component: its text, null (not a file then), or undefined (not overlaid)
   const overlaid = (p) => {
     if (!CODE.test(p)) return undefined;
@@ -82,6 +96,7 @@ function run(ts, req) {
         const rp = real(p);
         if (under(rp, o.dir)) r = rp;
       }
+      if (r !== undefined && installedBelow(r, o.dir)) r = undefined;
       if (r !== undefined) {
         const rel = path.relative(o.dir, r).split(path.sep).join('/');
         return o.files.has(rel) ? o.files.get(rel) : null;
@@ -89,7 +104,7 @@ function run(ts, req) {
     }
     return undefined;
   };
-  const inOverlay = (p) => overlays.some((o) => under(p, o.dir));
+  const inOverlay = (p) => overlays.some((o) => under(p, o.dir) && !installedBelow(p, o.dir));
 
   // the consumer's files by their compiler options: the nearest tsconfig.json up to its root
   const root = real(req.root);
@@ -129,20 +144,30 @@ function run(ts, req) {
   for (const f of req.files) {
     const rf = real(f);
     given.set(rf, f);
-    const opts = fixed(optionsFor(rf) || defaults);
+    let opts = fixed(optionsFor(rf) || defaults);
+    // plain JavaScript (a published package's build output) checked as JavaScript - its types inferred; a declaration
+    // file checked at all (`skipLibCheck` skips every one)
+    if (!TYPED.test(rf)) opts = { ...opts, allowJs: true, checkJs: true };
+    if (DECL.test(rf)) opts = { ...opts, skipLibCheck: false };
     const key = JSON.stringify(opts, Object.keys(opts).sort());
     if (!groups.has(key)) groups.set(key, { options: opts, files: [] });
     groups.get(key).files.push(rf);
   }
 
   const sourceCache = new Map();
+  const unreached = new Set();
   const out = { version: ts.version, checked: [], diags: [], ms: {} };
-  for (const [k, g] of groups) judgeGroup(g, k);
+  for (const g of groups.values()) judgeGroup(g);
+  out.unreached = [...unreached].sort();
   out.ms.total = Date.now() - t0;
   return out;
 
-  function makeHost(options, before, edges, gkey) {
+  function makeHost(options, before, edges) {
     const host = ts.createCompilerHost(options, true);
+    // a file parses (and binds) the same in every program with these options: one copy across the consumer's
+    // tsconfig groups, not one per group - a repository with dozens of tsconfigs (nest) held @types/node dozens of
+    // times over and ran out of memory
+    const parseKey = [options.target, options.module, options.jsx, !!options.allowJs, !!options.checkJs, !!(options.strict || options.alwaysStrict), options.moduleDetection, !!options.verbatimModuleSyntax, !!options.experimentalDecorators].join('|');
     const fileExists = (p) => {
       if (before) {
         const o = overlaid(p);
@@ -167,7 +192,8 @@ function run(ts, req) {
         return undefined;
       }
       const format = typeof languageVersion === 'object' ? languageVersion.impliedNodeFormat : undefined;
-      const key = `${gkey}\u0000${fileName}\u0000${format}`;
+      // (an old source has a slot of its own: the next group's new program doesn't parse the new one again)
+      const key = `${parseKey}\u0000${before && overlaid(fileName) !== undefined ? 'old' : ''}\u0000${fileName}\u0000${format}`;
       const hit = sourceCache.get(key);
       if (hit && hit.text === text) return hit.sf;
       const sf = ts.createSourceFile(fileName, text, languageVersion, true);
@@ -192,23 +218,31 @@ function run(ts, req) {
       let r = ts.resolveModuleName(name, containingFile, options, resolutionHost, cache, redirected, mode);
       const pkg = name.startsWith('.') ? undefined : workspacePackage(name);
       if (pkg) {
+        // the workspace's own code: under its root, not build output, and not an installed copy in a node_modules
+        // below it (an unbuilt library repository's node_modules often holds an older release of the library itself,
+        // for its tooling - resolving to it judged a consumer against the wrong version)
+        const ours = (f) => f && under(f, wsRoot) && !installedBelow(f, wsRoot) && !intoBuildOf(f, pkg);
         const got = r.resolvedModule && real(r.resolvedModule.resolvedFileName);
-        const intoBuild = got && intoBuildOf(got, pkg);
-        if (!got || !under(got, wsRoot) || intoBuild) {
+        if (!ours(got)) {
           let alt = ts.resolveModuleName(name, path.join(wsRoot, '__bitx_consumer__.ts'), options, resolutionHost, undefined, undefined, mode);
           const altFile = alt.resolvedModule && real(alt.resolvedModule.resolvedFileName);
-          if (!altFile || !under(altFile, wsRoot) || intoBuildOf(altFile, pkg)) {
+          if (!ours(altFile)) {
             alt = undefined;
-            if (name === pkg.name && pkg.main && fileExists(pkg.main)) {
-              alt = { resolvedModule: { resolvedFileName: pkg.main, extension: extensionOf(pkg.main), isExternalLibraryImport: false } };
+            const sub = name === pkg.name ? '.' : name.slice(pkg.name.length + 1);
+            const file = sub === '.' ? pkg.main : pkg.subpaths.get(sub);
+            if (file && fileExists(file)) {
+              alt = { resolvedModule: { resolvedFileName: file, extension: extensionOf(file), isExternalLibraryImport: false } };
             } else {
-              const sub = name === pkg.name ? '.' : './' + name.slice(pkg.name.length + 1);
-              const a = ts.resolveModuleName(sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
-              if (a.resolvedModule) alt = a;
+              const a = ts.resolveModuleName(sub === '.' ? '.' : './' + sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
+              if (a.resolvedModule && ours(real(a.resolvedModule.resolvedFileName))) alt = a;
             }
           }
           if (alt && alt.resolvedModule) {
             r = { ...alt, resolvedModule: { ...alt.resolvedModule, isExternalLibraryImport: false } };
+          } else {
+            // (the changed code couldn't be reached from the consumer: what it imports is another copy, and both
+            // programs read that one - said, not taken for "nothing breaks")
+            unreached.add(name);
           }
         }
       }
@@ -236,12 +270,12 @@ function run(ts, req) {
     return host;
   }
 
-  function judgeGroup(g, gkey) {
+  function judgeGroup(g) {
     const edges = new Map();
     let t = Date.now();
     // the files whose imports reach a changed component, through any number of others: their imports read without
     // parsing (and not into installed packages), so only those files go into the programs
-    const host = makeHost(g.options, false, edges, gkey);
+    const host = makeHost(g.options, false, edges);
     const seen = new Set();
     const queue = [...g.files];
     const ESM = ts.ModuleKind.ESNext;
@@ -292,7 +326,7 @@ function run(ts, req) {
     if (!now.size) return;
     // the files with errors now, against the old sources: an error both have isn't the change's
     t = Date.now();
-    const before = ts.createProgram(candidates, g.options, makeHost(g.options, true, new Map(), gkey));
+    const before = ts.createProgram(candidates, g.options, makeHost(g.options, true, new Map()));
     const checker = after.getTypeChecker();
     for (const [f, ds] of now) {
       const sf = before.getSourceFile(f);
@@ -309,17 +343,61 @@ function run(ts, req) {
           continue;
         }
         const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
+        const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
         out.diags.push({
           file: given.get(f) || f,
           line: d.file.getLineAndCharacterOfPosition(d.start).line + 1,
           code: d.code,
-          msg: ts.flattenDiagnosticMessageText(d.messageText, ' ').slice(0, 300),
+          msg: msg.slice(0, 300),
           spec,
           export: exp,
+          erased: !TYPED.test(f) && erased(d.file, d.start, d.code, checker),
         });
       }
     }
     out.ms.before = (out.ms.before || 0) + Date.now() - t;
+  }
+
+  // Whether an error in plain JavaScript rests on a type JavaScript erased - a generic's type argument
+  // (`new Observable<void>` is `new Observable`: its `T` is `unknown`, and `subscriber.next()` misses an argument
+  // typed code never had to pass), a contextual type, an `unknown`/`any` inferred where typed code had one. An export
+  // or module that's gone doesn't; a member gone from a type that names nothing inferred doesn't; a call short of an
+  // argument doesn't when no parameter of the function it calls is typed by a type parameter.
+  function erased(sf, pos, code, checker) {
+    if ([2305, 2307, 2614, 2724].includes(code)) return false;
+    const inferred = (s) => /\b(unknown|any)\b/.test(s);
+    let n = nodeAt(sf, pos);
+    try {
+      if (code === 2339 || code === 2551) {
+        while (n && n !== sf && !ts.isPropertyAccessExpression(n)) n = n.parent;
+        if (!n || n === sf) return true;
+        const t = checker.getTypeAtLocation(n.expression);
+        return !t || hasTypeParameter(t, 0) || !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || inferred(checker.typeToString(t));
+      }
+      if (code === 2554 || code === 2555) {
+        while (n && n !== sf && !ts.isCallExpression(n) && !ts.isNewExpression(n)) n = n.parent;
+        if (!n || n === sf) return true;
+        const sig = checker.getResolvedSignature(n);
+        const decl = sig && sig.declaration;
+        if (!decl || !decl.parameters) return true;
+        const generic = checker.getSignatureFromDeclaration(decl);
+        if (!generic) return true;
+        if (generic.typeParameters && generic.typeParameters.length) return true;
+        return generic.parameters.some((p) => hasTypeParameter(checker.getTypeOfSymbolAtLocation(p, decl), 0));
+      }
+    } catch {
+      return true;
+    }
+    return true;
+  }
+
+  // a type parameter in a type - the type itself, a union's or intersection's member, a type argument
+  function hasTypeParameter(t, depth) {
+    if (!t || depth > 3) return false;
+    if (t.flags & ts.TypeFlags.TypeParameter) return true;
+    if (t.types && t.types.some((x) => hasTypeParameter(x, depth + 1))) return true;
+    const args = t.aliasTypeArguments || t.resolvedTypeArguments || [];
+    return args.some((x) => hasTypeParameter(x, depth + 1));
   }
 
   // what the error is a use of: the nearest import (from a module that reaches a change) named around it - the

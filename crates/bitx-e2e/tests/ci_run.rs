@@ -2109,7 +2109,8 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     // (comp1 is 0.0.1: below 1.0 a breaking change bumps the minor, in the headline as in the Bump column)
     assert!(body.contains("### bitx · 🔴 1 API change · 1 breaking (minor, 0.x)") && body.contains("(0.x: a breaking change bumps the minor)"), "{body}");
     assert!(body.contains(&format!("#### API changes · since `main @ {base}`")) && body.contains("| `ci-scope/comp1` | `legacy` "), "{body}");
-    assert!(body.contains("🔴 **Breaks [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- `legacy` was removed · 2 uses: "), "{body}");
+    // (no TypeScript here: the uses syntax found are to review, said first - never "Breaks")
+    assert!(body.contains("> ⚠️ TypeScript didn't run (TypeScript isn't installed in the workspace): syntax only, can't tell what breaks\n\n⚠️ **May break [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- can't tell without a type check: `legacy` was removed · 2 uses: "), "{body}");
     assert!(body.contains(&format!("[`src/pay.ts:1`](https://github.com/acme/storefront/blob/{sha}/src/pay.ts#L1), [`src/pay.ts:3`]")), "{body}");
     assert!(body.contains("```diff\n- legacy()\n```"), "{body}");
     assert!(body.contains("[job log](https://github.com/acme/shop/actions/runs/42)"), "{body}");
