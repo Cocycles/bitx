@@ -1290,6 +1290,17 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
         stored.remove(".bitmap");
     }
+    // (a crate's Cargo.toml as an import wrote it to build here, saying what its version's does: as its version's)
+    if let (Some(h), Some(stored_h)) = (hashes.get("Cargo.toml").cloned(), stored.get("Cargo.toml").cloned()) {
+        if h != stored_h {
+            let dir = ignore.root().join(entry.root_dir());
+            if let (Ok(Some(rec)), Ok(fs_src)) = (repo.load(&stored_h), std::fs::read(dir.join("Cargo.toml"))) {
+                if crate::cargo::same_manifest_here(&rec.body, &fs_src, &dir) {
+                    hashes.insert("Cargo.toml".into(), stored_h);
+                }
+            }
+        }
+    }
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),

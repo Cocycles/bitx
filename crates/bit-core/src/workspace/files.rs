@@ -35,6 +35,11 @@ pub struct WorkspaceIgnore {
 }
 
 impl WorkspaceIgnore {
+    /// The workspace root the rules apply under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// `track_all_files`: also the files Bit generates - asked for here, or by workspace.jsonc's
     /// `teambit.workspace/workspace.trackAllFiles`.
     pub fn new(root: &Path, track_all_files: bool) -> Result<Self> {

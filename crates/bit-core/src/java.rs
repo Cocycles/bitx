@@ -828,7 +828,11 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
     }
     let build = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     gradle_version(&build).map(|v| v.value).or_else(|| {
-        let prop = |d: &Path| properties_file(d).into_iter().find(|(k, _)| k == "version").map(|(_, v)| v);
+        // (`VERSION_NAME`: what the common Gradle publishing plugin reads, and builds set their version from)
+        let prop = |d: &Path| {
+            let props = properties_file(d);
+            ["version", "VERSION_NAME"].iter().find_map(|key| props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+        };
         prop(dir).or_else(|| prop(root))
     })
     // the root build script's own, then the one version the build's convention plugins set (okhttp's
@@ -1294,6 +1298,38 @@ pub fn private_build_file(rel: &str) -> bool {
     rel.split('/').any(|s| s == ".gradle") || rel.rsplit('/').next() == Some("gradle.properties")
 }
 
+/// A gradle.properties without the keys that may be secrets (`signing.password`, `ossrhUsername`, `apiToken`, any key
+/// naming a password, secret, token, credential, key, signing, user or auth): what a version may record of it. None
+/// when nothing is left.
+pub fn public_properties(src: &str) -> Option<String> {
+    const SECRET: &[&str] = &["pass", "pwd", "secret", "token", "credential", "key", "sign", "user", "login", "auth", "private", "cert", "ossrh", "sonatype", "mavencentral", "nexus", "repository"];
+    let mut out = String::new();
+    let mut dropping = false;
+    for line in src.lines() {
+        // (a value continued on the next line: `key=a \` follows the key)
+        let continued = line.trim_end().ends_with('\\');
+        if dropping {
+            dropping = continued;
+            continue;
+        }
+        let t = line.trim_start();
+        if !(t.is_empty() || t.starts_with('#') || t.starts_with('!')) {
+            let key = t.split(['=', ':']).next().unwrap_or_default().trim().to_ascii_lowercase();
+            if SECRET.iter().any(|s| key.contains(s)) {
+                dropping = continued;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    let kept = out.lines().any(|l| {
+        let t = l.trim_start();
+        !t.is_empty() && !t.starts_with('#') && !t.starts_with('!')
+    });
+    kept.then_some(out)
+}
+
 /// Which of a build's root files a version may record: inside the root (a symlink's target too), never a private
 /// one ([`private_build_file`]), Gradle's user home or a file the workspace ignores - by the rules its file listing
 /// applies, in a git repository or not (the root .bitignore / .gitignore, `ignoredFiles`, Bit's own lists), and by
@@ -1399,10 +1435,16 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
             }
         }
         Some(BuildTool::Gradle) => {
-            // (never gradle.properties: it holds the build's signing and publishing passwords)
             for f in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"] {
                 if root.join(f).is_file() {
                     add(&mut out, &root.join(f));
+                }
+            }
+            // the root gradle.properties' keys the build reads that are no secret (`VERSION_NAME`, `GROUP`, JVM
+            // arguments) - never one of its signing or publishing credentials, nor another gradle.properties
+            if filter.ignore.as_ref().is_some_and(|i| !i.is_ignored("gradle.properties")) {
+                if let Some(public) = std::fs::read_to_string(root.join("gradle.properties")).ok().and_then(|s| public_properties(&s)) {
+                    out.push(("gradle.properties".into(), public));
                 }
             }
             for e in std::fs::read_dir(root.join("gradle")).into_iter().flatten().flatten() {
@@ -1464,6 +1506,27 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
     let workspace: serde_json::Map<String, serde_json::Value> = files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
     let graph = serde_json::json!({ "schemaVersion": "bitx/1", "root": format!("module:{dir}"), "packages": packages, "workspace": workspace });
     serde_json::to_vec(&crate::toolchain::canonical(graph)).ok()
+}
+
+/// A Java version graph ([`version_graph`]) with its root build files as `edited` has them (a tag's manifest edits,
+/// by their keys), gradle.properties without its secrets as ever.
+pub fn with_edited_root_files(bytes: Vec<u8>, edited: &dyn Fn(&str) -> Option<String>) -> Vec<u8> {
+    let Ok(mut g) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return bytes };
+    let mut changed = false;
+    if let Some(files) = g["workspace"].as_object_mut() {
+        for (key, v) in files.iter_mut() {
+            let Some(new) = edited(key) else { continue };
+            let new = if key.rsplit('/').next() == Some("gradle.properties") { public_properties(&new).unwrap_or_default() } else { new };
+            if v.as_str() != Some(new.as_str()) {
+                *v = serde_json::Value::String(new);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return bytes;
+    }
+    serde_json::to_vec(&crate::toolchain::canonical(g)).unwrap_or(bytes)
 }
 
 /// A path a version's graph names, as one that stays inside the folder it's laid out in: relative, `/`-separated,
@@ -1563,7 +1626,9 @@ fn keep_present_projects(src: &str, root: &Path) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str("\n// bitx sign: the modules laid out for this build\n");
+    if !kept.is_empty() {
+        out.push_str("\n// bitx sign: the modules laid out for this build\n");
+    }
     for p in &kept {
         let path = format!(":{}", p.path.replace('/', ":"));
         out.push_str(&format!("include(\"{path}\")\n"));
@@ -1610,6 +1675,90 @@ pub fn bring_root_in_place(root: &Path, files: &[(String, String)]) -> Result<Ve
         written.push(rel);
     }
     Ok(written)
+}
+
+/// Whether a Java graph's root build files (`files`, [`graph_layout`]) are a Gradle build's.
+pub fn is_gradle_layout(files: &[(String, String)]) -> bool {
+    files.iter().any(|(k, _)| GRADLE_SETTINGS.contains(&k.as_str()))
+}
+
+/// Imported Gradle projects (`modules`: (their folder here, their folder in their build)) made projects of this
+/// workspace's Gradle build, their own build files as exported: the root build files their graphs recorded (`files`)
+/// written at the root, those it doesn't have - the root build script its projects take their configuration from,
+/// version catalogs, gradle.properties, included builds - and each project included in the settings (made from the
+/// recorded ones, without their projects, when the workspace has none) at the project path it has in its build
+/// (`project(":moshi")` resolves as there), its folder here. What was written or changed.
+pub fn bring_gradle_build(root: &Path, files: &[(String, String)], modules: &[(String, String)]) -> Result<Vec<String>> {
+    let mut written = bring_root_in_place(root, files)?;
+    let Some((name, recorded)) = files.iter().find(|(k, _)| GRADLE_SETTINGS.contains(&k.as_str())) else { return Ok(written) };
+    let existing = GRADLE_SETTINGS.iter().map(|f| root.join(f)).find(|p| p.is_file());
+    let (path, mut text) = match &existing {
+        Some(p) => (p.clone(), std::fs::read_to_string(p)?),
+        None => (root.join(name), keep_present_projects(recorded, root)),
+    };
+    let kts = path.extension().is_some_and(|e| e == "kts");
+    let projects = gradle_projects(recorded);
+    let before = text.clone();
+    for (dir, original) in modules {
+        if original.is_empty() || original == "." {
+            continue;
+        }
+        let project = projects.iter().find(|p| p.dir == *original).map(|p| p.path.clone()).unwrap_or_else(|| original.clone());
+        if gradle_projects(&text).iter().any(|p| p.path == project) {
+            continue;
+        }
+        let p = format!(":{}", project.replace('/', ":"));
+        let lines = if kts { format!("include(\"{p}\")\nproject(\"{p}\").projectDir = file(\"{dir}\")\n") } else { format!("include '{p}'\nproject('{p}').projectDir = file('{dir}')\n") };
+        text = format!("{}\n{lines}", text.trim_end());
+    }
+    if existing.is_none() || text != before {
+        std::fs::write(&path, &text)?;
+        written.push(path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+    }
+    Ok(written)
+}
+
+/// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
+/// module's repository, where the module was at `original`), written where the module's own `<relativePath>` (Maven's
+/// default `../pom.xml`) points from its folder here - its `<modules>` only those present there, its own parent in
+/// turn - so the module's pom stays as exported. None when that can't be: no parent in the recorded build, a path
+/// leaving the workspace or into a component (`taken`: the workspace's component folders), or another pom there.
+/// What was written (empty: the pom there is that parent already).
+pub fn bring_parent_in_place(root: &Path, dir: &str, original: &str, files: &[(String, String)], taken: &[String]) -> Option<Vec<String>> {
+    let src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
+    let rp = parent_relative_path(&src)?;
+    let with_pom = |p: String| if p.ends_with(".xml") { p } else { normalize(&format!("{p}/{POM}")) };
+    let key = with_pom(normalize(&format!("{original}/{rp}")));
+    let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
+    // (its path from the module's folder, inside the workspace: `..` beyond the root names no folder here)
+    let depth = dir.split('/').filter(|s| !s.is_empty() && *s != ".").count();
+    let ups = rp.replace('\\', "/").split('/').filter(|s| *s == "..").count();
+    if ups > depth {
+        return None;
+    }
+    let target = with_pom(normalize(&format!("{dir}/{rp}")));
+    let target_dir = target.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    if target_dir.is_empty() || taken.iter().any(|t| t != "." && (*t == target_dir || target_dir.starts_with(&format!("{t}/")))) {
+        return None;
+    }
+    let path = root.join(&target);
+    let out = keep_present_modules(parent_src, &root.join(&target_dir));
+    let mut written = Vec::new();
+    match std::fs::read_to_string(&path) {
+        Ok(existing) if existing == out || existing == *parent_src => {}
+        Ok(_) => return None,
+        Err(_) => {
+            std::fs::create_dir_all(root.join(&target_dir)).ok()?;
+            std::fs::write(&path, &out).ok()?;
+            written.push(target.clone());
+        }
+    }
+    // its own parent, from where it was
+    let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    if let Some(more) = bring_parent_in_place(root, &target_dir, &parent_original, files, taken) {
+        written.extend(more);
+    }
+    Some(written)
 }
 
 /// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
@@ -1670,6 +1819,13 @@ fn with_relative_path(src: &str, relative: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gradle_properties_keeps_only_what_is_no_secret() {
+        let src = "# the build\nGROUP=com.acme\nVERSION_NAME=1.2.0\nsigning.keyId=ABCD\nmavenCentralPassword=hunter2\nossrhUsername=me\napiToken=a \\\n  b\norg.gradle.jvmargs=-Xmx1g\n";
+        assert_eq!(public_properties(src).as_deref(), Some("# the build\nGROUP=com.acme\nVERSION_NAME=1.2.0\norg.gradle.jvmargs=-Xmx1g\n"));
+        assert_eq!(public_properties("signing.password=x\n"), None);
+    }
 
     #[test]
     fn a_pom_reads_its_own_version_modules_and_pins() {

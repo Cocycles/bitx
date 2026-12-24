@@ -324,7 +324,7 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     let VersionWrite { root, tagged, dirs_all, edits, notes, .. } = w;
     // Maven modules by artifactId
     let mut maven_names: HashMap<String, Semver> = HashMap::new();
-    let mut gradle_shared: Vec<String> = Vec::new();
+    let mut gradle_shared: Vec<(String, String, String)> = Vec::new();
     let mut maven_inherited: Vec<String> = Vec::new();
     for (id, dir, v, version) in &tagged {
         let version = version.clone();
@@ -340,7 +340,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 Some(_) => {}
                 None => maven_inherited.push(id.to_string()),
             }
-        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)) {
+        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)).filter(|_| !crate::core_envs::normalize(dir).is_empty()) {
+            // (not the build's root component: the root gradle.properties' version is its modules', below)
             let props_path = root.join(dir).join("gradle.properties");
             if let Some(own) = crate::java::gradle_version(&build) {
                 if own.value != version {
@@ -352,10 +353,38 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                     edits.set(&props_path, format!("{}{version}{}", &props[..span.0], &props[span.1..]));
                 }
             } else if fs::read_to_string(root.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some() {
-                gradle_shared.push(id.to_string());
+                gradle_shared.push((id.to_string(), dir.clone(), version.clone()));
             }
         }
     }
+    // the root gradle.properties' version (`version=`, `VERSION_NAME=`), shared by the modules with none of their own:
+    // moved when the tag moves every one of them to the same version (a lockstep build), else left as it was
+    if !gradle_shared.is_empty() {
+        let props_path = root.join("gradle.properties");
+        let sharing: Vec<&String> = dirs_all
+            .iter()
+            .filter(|d| {
+                let dir = root.join(d);
+                if dir.join(crate::java::POM).is_file() {
+                    return false;
+                }
+                let own_build = crate::java::gradle_build_file(&dir).and_then(|p| fs::read_to_string(p).ok()).is_some_and(|b| crate::java::gradle_version(&b).is_some());
+                let own_props = fs::read_to_string(dir.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some();
+                !crate::core_envs::normalize(d).is_empty() && crate::java::gradle_build_file(&dir).is_some() && !own_build && !own_props
+            })
+            .collect();
+        let first = gradle_shared[0].2.clone();
+        let lockstep = gradle_shared.iter().all(|(_, _, v)| *v == first) && sharing.iter().all(|d| gradle_shared.iter().any(|(_, t, _)| crate::core_envs::normalize(t) == crate::core_envs::normalize(d)));
+        if let (true, Some(props)) = (lockstep, edits.load(&props_path)) {
+            if let Some((old, span)) = properties_version(&props) {
+                if old != first {
+                    edits.set(&props_path, format!("{}{first}{}", &props[..span.0], &props[span.1..]));
+                }
+            }
+            gradle_shared.clear();
+        }
+    }
+    let gradle_shared: Vec<String> = gradle_shared.into_iter().map(|(id, _, _)| id).collect();
     if !maven_inherited.is_empty() {
         notes.push(format!("pom.xml version not changed: {} take their parent's (give a module a <version> of its own to version it apart)", maven_inherited.join(", ")));
     }
@@ -390,14 +419,15 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     Ok(())
 }
 
-/// `version=1.2.0` in a gradle.properties: the version and its span
+/// `version=1.2.0` (or `VERSION_NAME=1.2.0`) in a gradle.properties: the version and its span
 fn properties_version(src: &str) -> Option<(String, (usize, usize))> {
     let mut off = 0;
     for line in src.split_inclusive('\n') {
         let at = off;
         off += line.len();
         let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim() != "version" || line.trim_start().starts_with('#') {
+        // (`VERSION_NAME`: the version the common Gradle publishing plugin reads, and builds set theirs from)
+        if !matches!(k.trim(), "version" | "VERSION_NAME") || line.trim_start().starts_with('#') {
             continue;
         }
         let value = v.trim();

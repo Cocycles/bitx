@@ -403,6 +403,8 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     // .bitmap as the loop leaves it (each component added is written, and kept here: read again for each component,
     // with workspace.jsonc, it was most of placing them)
     let mut bitmap_now = ws.bitmap()?;
+    // (what the workspace tracked before this import: the rest is new here, placed by the import)
+    let tracked_before: std::collections::BTreeSet<ComponentId> = bitmap_now.entries.iter().map(|e| e.id()).collect();
     let took = std::time::Instant::now();
     for (scope, comps) in by_scope {
         // counted once per scope (on its first component), so totals add up
@@ -419,7 +421,10 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 }
             };
             let lane_head = ws_lane.as_ref().and_then(|l| l.components.get(&id).cloned()).or_else(|| remote_lane_heads.get(&id).cloned());
-            let Some(head) = lane_head.clone().or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)) else {
+            // (a lane-only component asked at its snap - what `bitx sign --lane` checks out - has no main head: the
+            // snap asked is the one written, main's ref left alone)
+            let asked_snap = version.as_deref().filter(|v| crate::hash::is_hash(v)).and_then(|v| model.resolve(v)).filter(|_| lane_head.is_none() && model.head().is_none() && model.latest_tag().is_none());
+            let Some(head) = lane_head.clone().or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)).or_else(|| asked_snap.clone()) else {
                 // fetching main heads (checkout, switch): a lane-only component has none, that's fine
                 if opts.objects_only {
                     continue;
@@ -436,6 +441,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                 }
                 // (a component only the lane's scope returned: main's ref stays as it was)
                 _ if !from_own_scope.contains(&model.hash) && lane_scope.is_some() => {}
+                _ if asked_snap.is_some() => {}
                 _ => pending.refs.push((id.clone(), remote_head.get(&model.hash).unwrap_or(&head).clone())),
             }
 
@@ -584,7 +590,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     // crates and Python projects: built here by their own tools (their manifest as it builds outside its repository,
     // what they depend on brought along, registered as members)
     let took = std::time::Instant::now();
-    let native = crate::import_native::after_import(ws, remote, &repo, &mut results, opts)?;
+    let native = crate::import_native::after_import(ws, remote, &repo, &mut results, &tracked_before, opts)?;
     IMPORT_NOTES.lock().unwrap().extend(native);
     if !written.is_empty() {
         update_policy_after_import(ws, &written)?;

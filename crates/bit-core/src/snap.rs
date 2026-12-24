@@ -1296,7 +1296,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Some(c) => c.as_bytes().to_vec(),
                         None => std::fs::read(&f.abs)?,
                     };
-                    let src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    // (a crate's Cargo.toml as an import wrote it to build here, saying what the previous version's
+                    // does: that one, as its repository has it - not the import's)
+                    if f.relative_path == "Cargo.toml" {
+                        if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
+                            if let Ok(Some(rec)) = repo.load(old) {
+                                if crate::cargo::same_manifest_here(&rec.body, &src.body, &ws.root.join(p.entry.root_dir())) {
+                                    src = RawObject::source(rec.body);
+                                }
+                            }
+                        }
+                    }
                     hashes.insert(f.relative_path.clone(), src.hash.clone());
                     let name = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path).to_string();
                     let test = old_files.get(&f.relative_path).and_then(|o| o["test"].as_bool()).unwrap_or(false);
@@ -1504,6 +1515,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     }
                 }
                 if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
+                    // (the root build files as this tag writes them: a lockstep version moved in gradle.properties or
+                    // a parent pom is the one the modules build with)
+                    let bytes = crate::java::with_edited_root_files(bytes, &|key: &str| edited.get(&rel_key(&ws.root.join(key))).map(|c| c.to_string()));
                     let src = RawObject::source(bytes);
                     b.v["dependenciesGraphRef"] = src.hash.clone().into();
                     b.sources.push(src);

@@ -1476,7 +1476,9 @@ pub fn from_filesystem(
     // project's or a Java module's: their manifests say what they depend on, and a script or web asset they carry
     // (a bundled UI, a minified app.js) isn't an npm package's code
     let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
-    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
+    // (nor one imported into a folder of another workspace: a repository's root build, its docs and site with it)
+    let root_version = crate::import::is_workspace_root_version(model);
+    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component || root_version { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     // manifest mode: a file in a folder with its own package.json (a project template create-vite ships, a test
     // fixture package) belongs to that package - its imports aren't this one's dependencies

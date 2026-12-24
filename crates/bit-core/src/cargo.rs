@@ -240,9 +240,10 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
         let mut m: toml::Table = toml::from_str(manifest)?;
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
-        // its version: the tag's (a snap's hash isn't one Cargo takes)
+        // its version: the tag's; a snap's (on a lane) is legacy's package version of a snap, `0.0.0-<hash>` - the hash
+        // itself isn't one Cargo takes
         let model = ModelComponent::load(repo, &id)?;
-        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| "0.0.0".to_string());
+        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| snap_version(&hash));
         // (a vendored crate's recorded manifest keeps upstream's version; anyone else's gets its tag's back)
         let version = match m.get("package").and_then(|p| p.get("version")).and_then(|v| v.as_str()) {
             Some(own) => own.to_string(),
@@ -297,7 +298,7 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         // the graph's packages (its own node at this version), and the workspace crates it names, laid out too
         let root = graph["root"].as_str().unwrap_or_default().to_string();
         for (purl, node) in graph["packages"].as_object().into_iter().flatten() {
-            let purl = if *purl == root { format!("{root}@{version}") } else { purl.clone() };
+            let purl = if *purl == root { format!("{root}@{version}") } else { cargo_purl(purl) };
             packages.entry(purl).or_insert_with(|| node.clone());
             if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
                 let (cid, ver) = ComponentId::parse(c);
@@ -306,6 +307,46 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
                 let h = model.resolve(&ver).ok_or_else(|| anyhow::anyhow!("{id} depends on {c}, whose version isn't in the scope"))?;
                 todo.push((model.id(), h, false));
             }
+        }
+    }
+    // each path dependency on a laid-out crate requires the version it has here (a snap's `0.0.0-<hash>` meets no
+    // requirement the repository wrote)
+    for (name, _) in &crates {
+        let file = out.join(name).join("Cargo.toml");
+        let mut m: toml::Table = toml::from_str(&std::fs::read_to_string(&file)?)?;
+        let mut changed = false;
+        let mut pin = |t: &mut toml::Table| {
+            for (key, spec) in t.iter_mut() {
+                let Some(spec) = spec.as_table_mut() else { continue };
+                if !spec.contains_key("path") {
+                    continue;
+                }
+                let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(key).to_string();
+                if let Some(v) = crates.get(&krate) {
+                    let req = toml::Value::String(format!("={v}"));
+                    if spec.get("version") != Some(&req) {
+                        spec.insert("version".into(), req);
+                        changed = true;
+                    }
+                }
+            }
+        };
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
+                pin(t);
+            }
+        }
+        if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
+            for (_, t) in targets.iter_mut() {
+                for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
+                        pin(t);
+                    }
+                }
+            }
+        }
+        if changed {
+            std::fs::write(&file, toml::to_string(&m)?)?;
         }
     }
     // the workspace: exactly these crates, with what the root's own Cargo.toml set for them (`[patch]`,
@@ -467,6 +508,67 @@ pub fn target_dir(root: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| root.join("target"))
 }
 
+/// Whether a crate's Cargo.toml in the workspace (`fs`, the crate at `dir`) says what its version's (`recorded`) does,
+/// as an import writes it to build here: the same but for the root crate's own `[workspace]` tables taken out (the
+/// crate is a member of the importing workspace) and path dependencies pointing at the same crates where they are here.
+/// Not a modification of the crate.
+pub fn same_manifest_here(recorded: &[u8], fs: &[u8], dir: &Path) -> bool {
+    let parse = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| toml::from_str::<toml::Table>(s).ok());
+    let (Some(mut rec), Some(mut here)) = (parse(recorded), parse(fs)) else { return false };
+    if !here.contains_key("workspace") {
+        rec.remove("workspace");
+    }
+    fn each_spec(m: &mut toml::Table, f: &mut dyn FnMut(&str, &mut toml::Table)) {
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            for (key, spec) in m.get_mut(k).and_then(|t| t.as_table_mut()).into_iter().flatten() {
+                if let Some(t) = spec.as_table_mut() {
+                    f(&format!("{k}.{key}"), t);
+                }
+            }
+        }
+        for (cfg, t) in m.get_mut("target").and_then(|t| t.as_table_mut()).into_iter().flatten() {
+            for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                for (key, spec) in t.get_mut(k).and_then(|t| t.as_table_mut()).into_iter().flatten() {
+                    if let Some(t) = spec.as_table_mut() {
+                        f(&format!("target.{cfg}.{k}.{key}"), t);
+                    }
+                }
+            }
+        }
+    }
+    // the path dependencies here that point at the crate they name
+    let mut pointing: std::collections::HashSet<String> = Default::default();
+    each_spec(&mut here, &mut |at, spec| {
+        let Some(p) = spec.get("path").and_then(|p| p.as_str()) else { return };
+        let krate = spec.get("package").and_then(|x| x.as_str()).map(String::from).unwrap_or_else(|| at.rsplit('.').next().unwrap_or_default().to_string());
+        if crate_name(&dir.join(p)).is_some_and(|n| n == krate) {
+            pointing.insert(at.to_string());
+            spec.remove("path");
+        }
+    });
+    each_spec(&mut rec, &mut |at, spec| {
+        if pointing.contains(at) {
+            spec.remove("path");
+        }
+    });
+    rec == here
+}
+
+/// The Cargo version of a snap of a crate: legacy's package version of a snap, `0.0.0-<hash>` (a snap's own version is
+/// its hash, which no Cargo.toml or Cargo.lock takes).
+pub fn snap_version(hash: &str) -> String {
+    format!("0.0.0-{hash}")
+}
+
+/// A graph's `pkg:cargo/<name>@<version>` as Cargo locks it: a workspace crate snapped on a lane, recorded at its
+/// snap's hash, at [`snap_version`].
+fn cargo_purl(purl: &str) -> String {
+    match purl.rsplit_once('@') {
+        Some((p, v)) if crate::hash::is_hash(v) => format!("{p}@{}", snap_version(v)),
+        _ => purl.to_string(),
+    }
+}
+
 /// A Cargo.lock from graph nodes (purl → node): every package sorted by name and version; the laid-out crates
 /// (`crates`: name → version) without a source; registry ones with crates.io's (or their recorded) source and
 /// checksum; each dependency by name, with its version (and source) only where several are locked.
@@ -504,7 +606,7 @@ fn lockfile(packages: &BTreeMap<String, serde_json::Value>, crates: &BTreeMap<St
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|e| parse(e["id"].as_str()?))
+            .filter_map(|e| parse(&cargo_purl(e["id"].as_str()?)))
             .map(|(n, v)| if count(&n) > 1 { format!("{n} {v}") } else { n })
             .collect();
         deps.sort();
@@ -853,6 +955,31 @@ pub fn rustc_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{cargo_purl, same_manifest_here, snap_version};
+
+    #[test]
+    fn a_manifest_written_to_build_here_says_what_its_version_does() {
+        let d = std::env::temp_dir().join(format!("bitx-same-manifest-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("rg")).unwrap();
+        std::fs::create_dir_all(d.join("grep")).unwrap();
+        std::fs::write(d.join("grep/Cargo.toml"), "[package]\nname = \"grep\"\n").unwrap();
+        let recorded = "[package]\nname = \"rg\"\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"crates/grep\" }\n\n[workspace]\nmembers = [\"crates/grep\"]\n";
+        let here = "[package]\nname = \"rg\"\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"../grep\" }\n";
+        assert!(same_manifest_here(recorded.as_bytes(), here.as_bytes(), &d.join("rg")));
+        // another requirement, or a path at no such crate, is a change
+        assert!(!same_manifest_here(recorded.as_bytes(), here.replace("0.3", "0.4").as_bytes(), &d.join("rg")));
+        assert!(!same_manifest_here(recorded.as_bytes(), here.replace("../grep", "../nope").as_bytes(), &d.join("rg")));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_snaps_crate_version_is_a_valid_cargo_version() {
+        let h = "6e1c5b0f9a2d4c3b8e7f6a5d4c3b2a1f0e9d8c7b";
+        assert_eq!(cargo_purl(&format!("pkg:cargo/core@{h}")), format!("pkg:cargo/core@0.0.0-{h}"));
+        assert_eq!(cargo_purl("pkg:cargo/serde@1.0.200"), "pkg:cargo/serde@1.0.200");
+        assert!(crate::semver::Semver::parse(&snap_version(h)).is_some());
+    }
+
     #[test]
     fn a_dependency_changed_is_a_new_manifests_state() {
         let d = std::env::temp_dir().join(format!("bitx-cargo-state-{}", std::process::id()));

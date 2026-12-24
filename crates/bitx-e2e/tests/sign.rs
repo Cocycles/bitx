@@ -611,6 +611,39 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }
 
+/// A crate snapped on a lane (its version a hash, no tag) builds from its version: its Cargo version is a snap's,
+/// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
+#[test]
+fn sign_builds_a_crate_snapped_on_a_lane() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("lane create dev");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["cli"]["version"].as_str().unwrap().to_string();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/cli@{hash} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/cli@{hash}"));
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(&format!("cli-0.0.0-{hash}.crate")), "{krate}");
+}
+
 #[test]
 fn an_imported_crate_builds_in_the_importing_workspace() {
     if !cargo_available() {
@@ -625,8 +658,11 @@ fn an_imported_crate_builds_in_the_importing_workspace() {
     assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
     let root = b.read("Cargo.toml");
     assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
-    let cli = b.read(&format!("{R}/cli/Cargo.toml"));
-    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    // cli's own Cargo.toml, as exported: what it inherits comes from this workspace's root
+    assert_eq!(b.read(&format!("{R}/cli/Cargo.toml")), h.read("cli/Cargo.toml"));
+    assert!(root.contains("[workspace.package]\nedition = \"2021\"") && root.contains("[workspace.dependencies]\ncore = ") && root.contains(&format!("path = \"{R}/core\"")), "{root}");
+    let status = b.bit("status");
+    assert!(status.contains("clean"), "{status}");
     let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }

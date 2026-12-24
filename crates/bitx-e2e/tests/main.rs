@@ -208,6 +208,7 @@ mod lane_multiple_scopes_legacy;
 mod lane_snapping_legacy;
 mod lanes;
 mod lanes_with_issues_legacy;
+mod language_round_trip;
 mod lazy_runtime;
 mod legacy_short_flags;
 mod link_as_bit;
