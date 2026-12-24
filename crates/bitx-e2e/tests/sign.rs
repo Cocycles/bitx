@@ -512,6 +512,10 @@ fn sign_writes_a_python_projects_readme_as_its_overview() {
     }
     let readme = "# acme-money\n\nMoney, **formatted**.\n\n![logo](docs/logo.png)\n\n## Usage\n\n```python\nfrom acme_money import fmt\nprint(fmt(5))\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<p onclick=\"x()\">hi<script>alert(1)</script></p>\n";
     let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/README.md", readme), ("money/docs/logo.png", "PNG")]);
+    // the preview data is the version's own, exported with it (bit.cloud keeps a version's aspects as exported)
+    let exported = cat(&h, &h.ws, &format!("cat-component {id}"));
+    let at_export = exported["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data at export: {exported}"));
+    assert_eq!(at_export["data"]["strategyName"], "env", "{at_export}");
     let scope = signer(&h, "signer");
     let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
     assert!(ok, "{out}");
