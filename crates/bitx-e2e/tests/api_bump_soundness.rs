@@ -394,3 +394,104 @@ fn a_recursive_generic_is_judged_quickly() {
         assert_eq!(v, "2.1.0", "b={b}: a parameter only widened: {out}");
     }
 }
+
+/// As `bump_with_typescript`, with `ui/schema`'s files: `before` written and tagged 2.0.0, then `after` written over
+/// them and tagged
+fn bump_files_with_typescript(before: &[(&str, &str)], after: &[(&str, &str)]) -> Option<(String, String)> {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return None;
+    };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    for (f, c) in before {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    for (f, c) in after {
+        h.write(&format!("ui/schema/{f}"), c);
+    }
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    Some((b["schema"]["version"].as_str().unwrap_or_default().to_string(), out))
+}
+
+/// A module augmentation that narrowed (or lost) a member of an interface declared in a file both versions have byte
+/// for byte: that file isn't one declaration for both - each version's augmentation is its own
+#[test]
+fn an_augmentation_narrowed_into_an_unchanged_file_is_a_major() {
+    let opts = "export interface Options { a: string }\n";
+    let index = |y: &str| format!("import './aug';\nimport type {{ Options }} from './opts';\nexport type {{ Options }} from './opts';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let aug = |members: &str| format!("export {{}};\ndeclare module './opts' {{\n  interface Options {{ {members} }}\n}}\n");
+    for (b0, b1) in [("b: string | number", "b: string"), ("b: string", "c: number")] {
+        let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), ("aug.ts", &aug(b0)), ("index.ts", &index("string"))], &[("aug.ts", &aug(b1)), ("index.ts", &index("string | number"))]) else { return };
+        assert_eq!(v, "3.0.0", "{b0} → {b1}: {out}");
+    }
+}
+
+/// A member narrowed far down a large graph of interfaces: the look for classes runs out of its budget, and the
+/// types are compared by assignability (not left to an identity review that's then dropped)
+#[test]
+fn a_member_narrowed_past_the_walk_budget_is_a_major() {
+    let graph = |n: usize, last: &str| {
+        let mut s = String::new();
+        for i in 0..n {
+            let props: String = (1..=8).map(|k| format!("p{k}: T{}; ", (i * 7 + k * 131) % n)).collect();
+            let extra = if i == n - 1 { format!("z: {last}; ") } else { String::new() };
+            s.push_str(&format!("interface T{i} {{ {props}{extra}}}\n"));
+        }
+        s
+    };
+    for n in [300, 1000] {
+        let src = |last: &str| format!("{}export interface _Root {{ r: T0 }}\nexport function f(x: _Root): void {{}}\n", graph(n, last));
+        let Some((v, out)) = bump_with_typescript(&src("string | number"), &src("string")) else { return };
+        assert_eq!(v, "3.0.0", "_Root, n={n}: {out}");
+    }
+    let src = |last: &str| format!("{}export function f(x: T0): void {{}}\n", graph(1500, last));
+    let Some((v, out)) = bump_with_typescript(&src("string | number"), &src("string")) else { return };
+    assert_eq!(v, "3.0.0", "unexported: {out}");
+}
+
+/// A class with a private member that changed: its members are compared one by one - a method's parameter narrowed
+/// through a `_` alias, a property narrowed in a class callers create, a method gone - each a major
+#[test]
+fn a_changed_class_compared_by_identity_is_compared_member_by_member() {
+    let cases = [
+        ("_ alias in a method", "type _Mode = 'a' | 'b';\nexport class Client { private k = 1; set(m: _Mode): void {} }\nexport function use(c: Client): void {}\n", "type _Mode = 'a';\nexport class Client { private k = 1; set(m: _Mode): void {} }\nexport function use(c: Client): void {}\n"),
+        ("_ class", "export class _Config { private k = 1; a: string | number = 1; }\nexport const version: string = '1';\nexport class Client {\n  _make = (c: _Config): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n", "export class _Config { private k = 1; a: string = ''; }\nexport const version: string | number = '1';\nexport class Client {\n  _make = (c: _Config, n?: number): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n"),
+        ("local class", "class Config { private k = 1; a: string | number = 1; }\nexport function f(c: Config): void {}\n", "class Config { private k = 1; a: string = ''; }\nexport function f(c: Config): void {}\n"),
+        ("local class method removed", "class Config { private k = 1; run(): void {} }\nexport function make(): Config { return new Config(); }\n", "class Config { private k = 1; }\nexport function make(): Config { return new Config(); }\n"),
+    ];
+    for (what, before, after) in cases {
+        let Some((v, out)) = bump_with_typescript(before, after) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+}
+
+/// A dependency's class narrowed (a field) or with a method gone: the dependent taking or returning it is a major
+#[test]
+fn a_dependency_class_narrowed_makes_its_dependent_a_major() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    for (what, dep_before, dep_after, schema) in [
+        ("param", "export class Config { private k = 1; a: string | number = 1; }\n", "export class Config { private k = 1; a: string = ''; }\n", "import { Config } from '@my-scope/dep';\nexport function make(c: Config): void {}\n"),
+        ("return, method removed", "export class Config { private k = 1; run(): void {} }\n", "export class Config { private k = 1; }\n", "import { Config } from '@my-scope/dep';\nexport function make(): Config { return new Config(); }\n"),
+    ] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/dep/index.ts", dep_before);
+        h.write("ui/schema/index.ts", schema);
+        h.bit("add ui/dep");
+        h.bit("add ui/schema");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/dep/index.ts", dep_after);
+        let out = h.bit("tag -m changed --skip-build");
+        assert_eq!(h.bitmap()["schema"]["version"], "3.0.0", "{what}: {out}");
+    }
+}

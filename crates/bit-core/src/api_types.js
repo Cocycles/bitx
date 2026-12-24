@@ -146,6 +146,37 @@ function shareIdentical(ts, opts, host, group) {
     }
     return out;
   };
+  // A file that adds to declarations elsewhere - a module augmentation (`declare module './opts'`), `declare global`, a
+  // script's globals, types pulled in by `/// <reference types>` - would add to a shared file's declarations from one
+  // version only, and that addition would then be both versions': with one anywhere in either version, nothing is
+  // shared.
+  const merges = (file, text) => {
+    if (/\bdeclare\s+(module|global)\b/.test(text) || /\/\/\/\s*<reference\s+(types|path|lib)\b/.test(text)) return true;
+    try {
+      return !ts.isExternalModule(ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false));
+    } catch {
+      return true;
+    }
+  };
+  // (the workspace's files the new entries reach, in the workspace and out of its installed packages: one added in the
+  // new version may augment too)
+  {
+    const newRoots = trees.map(([, n]) => n);
+    const inNew = (f) => newRoots.some((n) => f.startsWith(`${n}/`) && !f.slice(n.length).includes('/node_modules/'));
+    const seen = new Set();
+    const queue = group.map((i) => realOf(i.newMain)).filter((f) => f && inNew(f));
+    while (queue.length) {
+      const f = queue.pop();
+      if (seen.has(f)) continue;
+      if (seen.size >= MAX_SHARED_FILES) return shared;
+      seen.add(f);
+      const bytes = read(f);
+      if (!bytes) continue;
+      const text = bytes.toString('utf8');
+      if (merges(f, text)) return shared;
+      for (const t of targets(f, text)) if (t.file && inNew(t.file) && !oldTreeOf(t.file)) queue.push(t.file);
+    }
+  }
   // the old trees' files reached from their entries, each with its counterpart and the old tree files it imports
   const nodes = new Map();
   const bad = new Set();
@@ -163,6 +194,7 @@ function shareIdentical(ts, opts, host, group) {
       if (!bytes) continue;
     }
     const text = bytes.toString('utf8');
+    if (merges(f, text)) return shared;
     const fromOld = targets(f, text);
     const fromNew = node.twin && twinBytes ? new Map(targets(node.twin, text).map((t) => [t.key, t.file])) : new Map();
     for (const t of fromOld) {
@@ -233,7 +265,8 @@ function options(ts, project) {
   return { ...opts, strictFunctionTypes: true, strictNullChecks: opts.strictNullChecks !== false, noEmit: true, skipLibCheck: true, allowJs: true, declaration: false, composite: false, incremental: false, tsBuildInfoFile: undefined };
 }
 
-// how many types a look for declarations compared by identity visits before it gives up (and says it found one)
+// how many types a look for declarations compared by identity visits before it gives up (finding none: the types are
+// then compared by assignability)
 const WALK_BUDGET = 4000;
 
 function judge(ts, item, program) {
@@ -310,50 +343,58 @@ function judge(ts, item, program) {
   // (asked of the same types over and over - each member of each export: answered once per type, for every item with
   // these two trees - the answer is the type's alone)
   const answered = treeTypesMemo(`${oldRoot}\0${newRoot}`);
-  // (bounded by the types it visits, not their depth: a type it couldn't see all of - a recursive generic's ever new
-  // instantiations - counts as naming one: assignability across the two versions isn't trusted for it)
+  // (bounded by the types it visits, not their depth - a recursive generic's ever new instantiations: one it couldn't
+  // see all of names none it found, and is compared by assignability as any other - at worst a false "breaking", never
+  // a break let through as an identity review)
   const namesTreeTypes = (t) => {
     if (!t) return false;
     let r = answered.get(t);
     if (r === undefined) {
-      const budget = { left: WALK_BUDGET };
-      r = walkTreeTypes(t, new Set(), 0, budget) || budget.left <= 0;
+      r = walkTreeTypes(t) === true;
       answered.set(t, r);
     }
     return r;
   };
-  const walkTreeTypes = (t, seen, depth, budget) => {
-    if (!t || seen.has(t) || budget.left <= 0) return false;
-    if (--budget.left <= 0 || depth > 200) {
-      budget.left = 0;
-      return false;
+  // true when it finds one, false when there's none, 'exhausted' when it ran out of its budget first
+  // (an explicit stack, not recursion: no depth to cap)
+  const walkTreeTypes = (start) => {
+    const seen = new Set();
+    const stack = [start];
+    let left = WALK_BUDGET;
+    while (stack.length) {
+      const t = stack.pop();
+      if (!t || seen.has(t)) continue;
+      if (--left < 0) return 'exhausted';
+      seen.add(t);
+      // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
+      if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
+      // (a type parameter declared in either tree: one of an installed package - a lib's generic, a polymorphic `this` -
+      // is the same declaration for both)
+      if (t.flags & ts.TypeFlags.TypeParameter) {
+        if (!t.symbol || (t.symbol.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
+        continue;
+      }
+      for (const sym of [t.aliasSymbol, t.symbol]) {
+        if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
+      }
+      // (`keyof D`, `D[K]`: the type parameter inside an index or indexed-access type counts too - two declarations'
+      // `keyof D` never match, `keyof D no longer accepted (now keyof D)`)
+      stack.push(...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []), ...[t.type, t.objectType, t.indexType].filter((x) => x && typeof x === 'object' && 'flags' in x));
+      // an object type's properties: a class inside an interface is still compared by identity
+      // (only for types declared in the two trees: a lib type's - Promise's - own members aren't the change)
+      const declaredInTrees = [t.aliasSymbol, t.symbol].some((sym) => sym && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName)));
+      if (t.flags & ts.TypeFlags.Object && declaredInTrees) {
+        for (const p of checker.getPropertiesOfType(t)) stack.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
+      }
+      for (const sig of [...checker.getSignaturesOfType(t, ts.SignatureKind.Call), ...checker.getSignaturesOfType(t, ts.SignatureKind.Construct)]) {
+        stack.push(checker.getReturnTypeOfSignature(sig));
+        // (a type guard's type too: `obj is Observable<unknown>` returns a boolean)
+        const predicate = checker.getTypePredicateOfSignature && checker.getTypePredicateOfSignature(sig);
+        if (predicate && predicate.type) stack.push(predicate.type);
+        for (const p of sig.parameters) stack.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
+      }
     }
-    seen.add(t);
-    // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
-    if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
-    // (a type parameter declared in either tree: one of an installed package - a lib's generic, a polymorphic `this` -
-    // is the same declaration for both)
-    if (t.flags & ts.TypeFlags.TypeParameter) return !t.symbol || (t.symbol.declarations || []).some((d) => inTrees(d.getSourceFile().fileName));
-    for (const sym of [t.aliasSymbol, t.symbol]) {
-      if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
-    }
-    // (`keyof D`, `D[K]`: the type parameter inside an index or indexed-access type counts too - two declarations'
-    // `keyof D` never match, `keyof D no longer accepted (now keyof D)`)
-    const parts = [...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []), ...[t.type, t.objectType, t.indexType].filter((x) => x && typeof x === 'object' && 'flags' in x)];
-    // an object type's properties: a class inside an interface is still compared by identity
-    // (only for types declared in the two trees: a lib type's - Promise's - own members aren't the change)
-    const declaredInTrees = [t.aliasSymbol, t.symbol].some((sym) => sym && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName)));
-    if (t.flags & ts.TypeFlags.Object && declaredInTrees) {
-      for (const p of checker.getPropertiesOfType(t)) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
-    }
-    for (const sig of [...checker.getSignaturesOfType(t, ts.SignatureKind.Call), ...checker.getSignaturesOfType(t, ts.SignatureKind.Construct)]) {
-      parts.push(checker.getReturnTypeOfSignature(sig));
-      // (a type guard's type too: `obj is Observable<unknown>` returns a boolean)
-      const predicate = checker.getTypePredicateOfSignature && checker.getTypePredicateOfSignature(sig);
-      if (predicate && predicate.type) parts.push(predicate.type);
-      for (const p of sig.parameters) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
-    }
-    return parts.some((x) => walkTreeTypes(x, seen, depth + 1, budget));
+    return false;
   };
   // a type as its reasons show it: by the names it's written with, no paths
   const shown = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation);
@@ -493,6 +534,34 @@ function judge(ts, item, program) {
     }
     return null;
   };
+  // A class's public members (instance and static) old and new: one gone, or one whose type no longer fits as a class
+  // member is judged (a method's parameters narrowed; a property read, as the package sets it). `null` when none.
+  const classLoss = (name) => {
+    const [os, ns] = [resolve(before.map.get(name)), resolve(after.map.get(name))];
+    if (!os || !ns || !(os.flags & ts.SymbolFlags.Class) || !(ns.flags & ts.SymbolFlags.Class)) return null;
+    const hidden = (p) => {
+      const flags = ts.getDeclarationModifierFlagsFromSymbol ? ts.getDeclarationModifierFlagsFromSymbol(p) : 0;
+      return internalName(String(p.escapedName)) || String(p.escapedName).startsWith('_') || (flags & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0 || (p.valueDeclaration && p.valueDeclaration.name && ts.isPrivateIdentifier && ts.isPrivateIdentifier(p.valueDeclaration.name));
+    };
+    const sides = [
+      [checker.getDeclaredTypeOfSymbol(os), checker.getDeclaredTypeOfSymbol(ns), ''],
+      [checker.getTypeOfSymbolAtLocation(os, before.sf), checker.getTypeOfSymbolAtLocation(ns, after.sf), 'static '],
+    ];
+    for (const [ot0, nt0, label] of sides) {
+      for (const p of checker.getPropertiesOfType(ot0)) {
+        if (hidden(p) || String(p.escapedName) === 'prototype') continue;
+        const member = String(p.escapedName);
+        const q = checker.getPropertyOfType(nt0, member);
+        if (!q) return `${label}\`${name}.${member}\` removed`;
+        const [pt, qt] = [typeOfProp(p), typeOfProp(q)];
+        if (pt === qt) continue;
+        const kind = p.flags & ts.SymbolFlags.Method ? 'method' : 'property';
+        const loss = memberLoss(pt, qt, { kind, parentKind: 'class' }, false, true);
+        if (loss) return `${label}\`${name}.${member}\`: ${loss}`;
+      }
+    }
+    return null;
+  };
   const out = [];
   // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its
   // own verdict)
@@ -583,6 +652,15 @@ function judge(ts, item, program) {
     const hasCalls = (t) => checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call).length > 0;
     if (!(owner && change.implementedBy === 'consumers' && hasCalls(o) && hasCalls(n))) {
       const loss = memberLoss(o, n, change, isShape, owner && change.implementedBy === 'package');
+      if (loss) {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
+        continue;
+      }
+    }
+    // a class as a whole (its text the same, a type it names changed - a `_` alias its method takes): compared by
+    // identity, so not by assignability - its public members are, one by one, as a member change would be
+    if (!owner && change.kind === 'class') {
+      const loss = classLoss(change.name);
       if (loss) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
         continue;
