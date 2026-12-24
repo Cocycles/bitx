@@ -50,6 +50,7 @@ fn register_slot(v: i32) {
 }
 
 /// How long registered children get after the SIGTERM before they're killed
+/// (the run_app e2e tests bound a stop by it: their `STOP_GRACE`)
 const GRACE_MS: u32 = 3000;
 
 /// SIGTERM to every registered child, and to every process of each registered group (a negative slot is a group:
