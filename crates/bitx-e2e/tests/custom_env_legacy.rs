@@ -808,6 +808,8 @@ fn an_installed_env_without_a_version_is_recorded_at_the_installed_version() {
     w.bit("snap -m upgrade");
     assert_eq!(recorded_env_version(&w).as_deref(), Some("0.0.2"));
     assert_eq!(recorded_env_dependency_version(&w).as_deref(), Some("0.0.2 0.0.2"));
+    // (and compared at it: nothing left modified after the snap)
+    assert_eq!(w.status()["modifiedComponents"].as_array().map_or(0, |a| a.len()), 0, "{}", w.status());
 }
 
 /// The same through the variants' envs aspect alone: the env dependency is at the installed version.
@@ -816,6 +818,7 @@ fn an_installed_variants_env_without_a_version_is_recorded_at_the_installed_vers
     let (_h, w) = env_configured_without_version(true, |w| add_ext_to_variant(w, "comp1", ENVS, json!({ "env": env_id() }), false));
     w.bit("snap -m upgrade");
     assert_eq!(recorded_env_dependency_version(&w).as_deref(), Some("0.0.2 0.0.2"));
+    assert_eq!(w.status()["modifiedComponents"].as_array().map_or(0, |a| a.len()), 0, "{}", w.status());
 }
 
 /// A Version recording its env without a version (as bitx 0.1.0-beta.5's snap wrote it) is refused by export before

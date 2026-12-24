@@ -1305,7 +1305,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 }
                 let built = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?;
                 let mut v = built.value;
-                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.env.as_deref());
+                // (an env configured without a version, installed: this Version records it at the installed version)
+                if let Some(installed) = built.issues.installed_env.as_deref() {
+                    crate::version_builder::pin_installed_env(&mut v, installed);
+                }
+                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.installed_env.as_deref().or(built.issues.env.as_deref()));
                 // the resolved package tree (legacy dependenciesGraphRef): computed below, once every version is built
                 v.as_object_mut().unwrap().shift_remove("dependenciesGraphRef");
                 Ok(BuiltVersion { v, base, sources, files: files.len() })
