@@ -349,28 +349,119 @@ const CORE_PLUGIN: &str = "@ci/core-plugin";
 const TRANSFORM: &str = "@ci/transform";
 const LOADER: &str = "@ci/loader";
 
-/// Every `.pnpm` slot whose name pins a peer of the case's (`@ci/a@1.0.0_@ci+b@2.0.0`): the version its link to that
-/// peer resolves to, where it differs from the pinned one.
+/// A node's `.pnpm` directory as bitx names it (bit-core's `install::node_dir`): pnpm's `depPathToFilename` at Bit's
+/// virtual store limit, 120 characters, 60 on Windows - peers `_`-joined (`a@1(b@2)` → `a@1_b@2`), path characters `+`,
+/// and a longer name, or one with capitals, cut and suffixed with a hash of the whole (`a@1_b@_<32 hex>`).
+fn node_dir_at(id: &str, max: usize) -> String {
+    use sha2::Digest;
+    let unescaped = match id.strip_prefix("file:") {
+        Some(rest) => format!("file+{rest}"),
+        None => id.strip_prefix('/').unwrap_or(id).to_string(),
+    };
+    let mut f: String = unescaped.chars().map(|c| if "\\/:*?\"<>|#".contains(c) { '+' } else { c }).collect();
+    if f.contains('(') {
+        if f.ends_with(')') {
+            f.pop();
+        }
+        f = f.replace(")(", "_").replace(['(', ')'], "_");
+    }
+    if f.chars().count() > max || (f != f.to_lowercase() && !f.starts_with("file+")) {
+        let hash: String = sha2::Sha256::digest(f.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let head: String = f.chars().take(max - 33).collect();
+        return format!("{head}_{}", &hash[..32]);
+    }
+    f
+}
+
+fn node_dir(id: &str) -> String {
+    node_dir_at(id, if cfg!(windows) { 60 } else { 120 })
+}
+
+/// The `.pnpm` slots of the case's own packages (`@ci/…`, not its envs), each with the node id the install laid it out
+/// for (`@ci/a@1.0.0(@ci/b@2.0.0)`, from the installed graph), or none. By id, not parsed from the slot's name: a long
+/// name is cut and hashed (Windows cuts at 60 characters), and what's left of it may not name a peer's version.
+fn case_slots(h: &Helper) -> Vec<(String, Option<String>)> {
+    let graph: Value = serde_json::from_str(&h.read("node_modules/.bitx-graph.json")).unwrap();
+    let by_dir: std::collections::HashMap<String, String> = graph["nodes"].as_object().into_iter().flatten().map(|(id, _)| (node_dir(id), id.clone())).collect();
+    let mut slots: Vec<(String, Option<String>)> = std::fs::read_dir(h.path("node_modules/.pnpm"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|slot| slot.starts_with("@ci+") && !slot.starts_with("@ci+envs."))
+        .map(|slot| {
+            let id = by_dir.get(&slot).cloned();
+            (slot, id)
+        })
+        .collect();
+    slots.sort();
+    slots
+}
+
+/// A node id's top-level peer groups (`a@1(b@2(c@3))(d@4)` → `b@2(c@3)`, `d@4`).
+fn peer_groups(id: &str) -> Vec<&str> {
+    let (mut groups, mut depth, mut start) = (Vec::new(), 0, 0);
+    for (i, c) in id.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.push(&id[start..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    groups
+}
+
+/// Every `.pnpm` slot of the case's whose node pins a peer (`@ci/a@1.0.0(@ci/b@2.0.0)`, nested ones too): the version
+/// its link to that peer resolves to, where it differs from the pinned one; and a slot no installed node names.
 fn mislinked_slots(h: &Helper) -> Vec<String> {
     let store = h.path("node_modules/.pnpm");
     let mut bad = Vec::new();
-    for slot in std::fs::read_dir(&store).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()) {
-        for pinned in slot.split('_').skip(1) {
+    for (slot, id) in case_slots(h) {
+        let Some(id) = id else {
+            bad.push(format!("{slot}: no installed node is laid out here"));
+            continue;
+        };
+        for pinned in id.split(['(', ')']).skip(1).filter(|p| !p.is_empty()) {
             let Some(at) = pinned.rfind('@').filter(|i| *i > 0) else { continue };
-            let (name, version) = (pinned[..at].replace('+', "/"), &pinned[at + 1..]);
+            let (name, version) = (&pinned[..at], &pinned[at + 1..]);
             if !name.starts_with("@ci/") || name.starts_with("@ci/envs.") {
                 continue;
             }
-            let link = store.join(&slot).join("node_modules").join(&name).join("package.json");
+            let link = store.join(&slot).join("node_modules").join(name).join("package.json");
             let Ok(pj) = std::fs::read_to_string(&link) else { continue };
             let linked = serde_json::from_str::<Value>(&pj).unwrap()["version"].as_str().unwrap_or_default().to_string();
             if linked != version {
-                bad.push(format!("{slot}: pins {name}@{version}, links {linked}"));
+                bad.push(format!("{slot} ({id}): pins {name}@{version}, links {linked}"));
             }
         }
     }
     bad.sort();
     bad
+}
+
+/// Slot names as bitx cuts them past the limit: Windows' 60 characters (as a Windows CI run laid them out), so the
+/// checks above read the ids behind them on every OS.
+#[test]
+fn a_long_node_id_names_its_slot_as_bitx_cuts_it() {
+    for (id, dir) in [
+        ("@ci/minifier@1.0.0(@ci/css@1.0.0)(@ci/node-types@1.0.0)(@ci/postcss@2.1.0)", "@ci+minifier@1.0.0_@ci+css@_c57abc39921280e42e3ce63821c9e5aa"),
+        ("@ci/minifier@1.0.0(@ci/css@1.1.0)(@ci/node-types@2.0.0)(@ci/postcss@2.1.0)", "@ci+minifier@1.0.0_@ci+css@_6c107095c8ac5e60783ed5dcffae713c"),
+    ] {
+        assert_eq!(node_dir_at(id, 60), dir);
+        assert_eq!(node_dir_at(id, 120), id.replace('/', "+").replace(")(", "_").replace('(', "_").trim_end_matches(')'));
+    }
+    assert_eq!(node_dir_at("a@1.0.0(b@2.0.0(c@3.0.0))(d@4.0.0)", 120), "a@1.0.0_b@2.0.0_c@3.0.0__d@4.0.0");
+    assert_eq!(node_dir_at("JSONStream@1.3.5", 120), "JSONStream@1.3.5_fb8f73c374dcf7070ffed90b688edabd");
+    assert_eq!(peer_groups("a@1(b@2(c@3))(d@4)"), vec!["b@2(c@3)", "d@4"]);
 }
 
 /// A rootComponents workspace whose policy pins a compiler at 5.0.0 and a core at 7.28.0, a component on another env
@@ -484,12 +575,12 @@ fn slots(h: &Helper) -> Vec<String> {
     all
 }
 
-/// The case's `.pnpm` slots whose peer groups aren't in pnpm's order (sorted).
+/// The case's `.pnpm` slots whose node's peer groups aren't in pnpm's order (sorted), or that no installed node names.
 fn unsorted_slots(h: &Helper) -> Vec<String> {
-    slots(h)
+    case_slots(h)
         .into_iter()
-        .filter(|slot| slot.starts_with("@ci+") && !slot.starts_with("@ci+envs."))
-        .filter(|slot| slot.split('_').skip(1).collect::<Vec<_>>().windows(2).any(|w| w[0] > w[1]))
+        .filter(|(_, id)| id.as_deref().is_none_or(|id| peer_groups(id).windows(2).any(|w| w[0] > w[1])))
+        .map(|(slot, _)| slot)
         .collect()
 }
 
