@@ -1740,6 +1740,18 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
+            // its overview on Bit Cloud: the README as a static page, the preview the scope serves (lang_overview) -
+            // unless --tasks leaves it out (`GeneratePreview`, `teambit.preview/preview:GeneratePreview`)
+            let mut pipeline = pipeline;
+            crate::lang_overview::set_preview_data(&mut v.value);
+            let preview_task = crate::lang_overview::PREVIEW_TASK;
+            if only.is_empty() || only.iter().any(|t| t == preview_task || *t == format!("{}:{preview_task}", crate::lang_overview::PREVIEW_ASPECT)) {
+                let start = now();
+                let overview = RawObject::source(crate::lang_overview::page_for(&ws.root.join(dir), &v.value).into_bytes());
+                repo.write(&overview)?;
+                artifacts.push(crate::lang_overview::artifact(&overview.hash));
+                pipeline.push(json!({ "taskId": crate::lang_overview::PREVIEW_ASPECT, "taskName": preview_task, "taskDescription": "the README as the overview page", "startTime": start, "endTime": now(), "errors": [], "warnings": [] }));
+            }
             set_build_data(&mut v, artifacts, pipeline, Vec::new());
             if !failed_why.is_empty() {
                 v.value["buildStatus"] = json!("failed");
