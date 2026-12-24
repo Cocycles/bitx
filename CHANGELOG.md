@@ -35,6 +35,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   line merges cleanly instead of conflicting on every line.
 - `checkout --auto-merge-resolve ours` with a conflict keeps every file of the component as it is, as Bit does. It used
   to still write the clean merges and the target's changes to other files.
+- `checkout` no longer treats a file deleted on one side and changed on the other as a conflict, as Bit doesn't: the
+  changed file is kept (the workspace's, or the target's restored) and the checkout goes ahead without
+  `--auto-merge-resolve`. With `theirs` it used to delete a locally edited file the target had dropped.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates

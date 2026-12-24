@@ -116,6 +116,8 @@ fn checkout_with_a_binary_conflict_and_manual_reports_it() {
     let out = h.bit("checkout head --all --auto-merge-resolve manual");
     assert!(out.contains("binary conflict"), "{out}");
     assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3));
+    // a conflict left by manual, a binary one too, skips the dependency install (legacy's leftUnresolvedConflicts)
+    assert!(out.contains("dependencies not installed"), "{out}");
 }
 
 /// Switching to a lane whose binary file conflicts with a local change: refused without a strategy, nothing written.

@@ -1277,3 +1277,58 @@ fn ours_with_a_conflict_keeps_every_file_of_the_component() {
     assert_eq!(fs::read_to_string(h.path("comp1/other.js")).unwrap(), "const x = 1;\n", "the target's change to a file without a conflict isn't written either");
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
 }
+
+/// comp1 at 0.0.1 (index.js, a.js, b.js) with a.js edited locally; 0.0.2 deletes a.js and changes b.js. Not a
+/// conflict (legacy's deletedConflictFiles): the edited file is kept and b.js written, in every mode.
+fn at_first_of_two_deleting_a() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", "const i = 1;\n");
+    h.write("comp1/a.js", "const a = 1;\n");
+    h.write("comp1/b.js", "const b = 1;\n");
+    h.bit("add comp1");
+    h.bit("tag");
+    h.remove("comp1/a.js");
+    h.write("comp1/b.js", "const b = 2;\n");
+    h.bit("tag");
+    h.bit("checkout 0.0.1 comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 1;\n");
+    h.write("comp1/a.js", "const a = 10;\n");
+    h
+}
+
+fn assert_edited_kept_and_other_written(h: &Helper) {
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 10;\n", "the locally edited file head deletes is kept");
+    assert_eq!(fs::read_to_string(h.path("comp1/b.js")).unwrap(), "const b = 2;\n", "head's change to another file is written");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}
+
+#[test]
+fn edited_here_deleted_in_head_proceeds_without_a_strategy() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x");
+    assert_edited_kept_and_other_written(&h);
+}
+
+#[test]
+fn edited_here_deleted_in_head_with_ours() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x --auto-merge-resolve ours");
+    assert_edited_kept_and_other_written(&h);
+}
+
+#[test]
+fn edited_here_deleted_in_head_with_theirs() {
+    let h = at_first_of_two_deleting_a();
+    h.bit("checkout head comp1 -x --auto-merge-resolve theirs");
+    assert_edited_kept_and_other_written(&h);
+}
+
+/// The other way round: a file deleted locally that head changes is restored from head.
+#[test]
+fn deleted_here_changed_in_head_is_restored() {
+    let h = at_first_of_two(&[("index.js", "const i = 1;\n"), ("a.js", "const a = 1;\n")], &[("a.js", "const a = 2;\n")]);
+    h.remove("comp1/a.js");
+    h.bit("checkout head comp1 -x");
+    assert_eq!(fs::read_to_string(h.path("comp1/a.js")).unwrap(), "const a = 2;\n");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+}

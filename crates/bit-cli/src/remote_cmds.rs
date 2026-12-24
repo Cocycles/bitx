@@ -608,9 +608,10 @@ pub fn import_new_from_default_scope(skip_install: bool) -> Result<()> {
     import_ext(new, None, false, false, false, skip_install, false, false, false, false, None)
 }
 
-/// Conflicts left in files or workspace.jsonc: installing would read them (legacy skips the install too).
+/// Conflicts left in files or workspace.jsonc: installing would read them (legacy skips the install for any conflict
+/// left by `manual`, a binary one too).
 fn left_conflicts(r: &bit_core::checkout::CheckoutReport) -> bool {
-    let markers = r.strategy == bit_core::checkout::Strategy::Manual && r.checked.iter().any(|c| c.conflicts.len() > c.binary_conflicts.len());
+    let markers = r.strategy == bit_core::checkout::Strategy::Manual && r.checked.iter().any(|c| !c.conflicts.is_empty());
     markers || !r.config_conflicts.is_empty() || r.workspace_deps.as_ref().is_some_and(|d| !d.conflicts.is_empty())
 }
 
@@ -686,6 +687,9 @@ pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install:
                 _ => "conflict markers",
             };
             println!("       {} {f}  {}", st.yellow(if binary { "binary conflict" } else { "conflict" }), st.dim(how));
+        }
+        for f in &c.deleted_conflicts {
+            println!("       {} {f}  {}", st.dim("kept"), st.dim("deleted on one side, changed on the other: the changed file is kept"));
         }
     }
     for (id, why) in &r.skipped {

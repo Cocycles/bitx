@@ -126,6 +126,9 @@ pub struct Checked {
     pub conflicts: Vec<String>,
     /// the conflicts that are binary files (legacy's binaryConflict): no markers - left as they are, unless `theirs`
     pub binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other (legacy's deletedConflictFiles, not conflicts): the changed
+    /// file is kept - the workspace's, or restored from the target
+    pub deleted_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -164,6 +167,8 @@ pub(crate) struct Plan {
     pub(crate) conflicts: Vec<String>,
     /// the conflicts that are binary files (in `conflicts` too)
     pub(crate) binary_conflicts: Vec<String>,
+    /// files deleted on one side and changed on the other, the changed one kept (not in `conflicts`)
+    pub(crate) deleted_conflicts: Vec<String>,
     /// not in the workspace yet (new on the remote lane)
     pub(crate) new_entry: bool,
     /// files still holding conflict markers from an earlier merge (nothing is planned for the component)
@@ -184,6 +189,7 @@ impl Plan {
             merged: Vec::new(),
             conflicts: Vec::new(),
             binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: false,
             unresolved: Vec::new(),
         }
@@ -871,6 +877,7 @@ pub(crate) fn plan_new_components(
             merged: Vec::new(),
             conflicts: Vec::new(),
             binary_conflicts: Vec::new(),
+            deleted_conflicts: Vec::new(),
             new_entry: true,
             unresolved: Vec::new(),
         });
@@ -1008,6 +1015,7 @@ pub(crate) fn write_plans(ws: &Workspace, plans: &[Plan], bitmap: &mut crate::wo
             merged: p.merged.clone(),
             conflicts: p.conflicts.clone(),
             binary_conflicts: p.binary_conflicts.clone(),
+            deleted_conflicts: p.deleted_conflicts.clone(),
         });
     }
     Ok(())
@@ -1288,6 +1296,7 @@ fn plan_files(
         merged: Vec::new(),
         conflicts: Vec::new(),
         binary_conflicts: Vec::new(),
+        deleted_conflicts: Vec::new(),
         new_entry: false,
         unresolved: Vec::new(),
     };
@@ -1377,14 +1386,11 @@ fn plan_files(
                     }
                 }
             }
-            // deleted on one side, changed on the other
+            // deleted on one side, changed on the other: not a conflict (legacy's deletedConflictFiles, which don't set
+            // hasConflicts) - the changed file is kept, whatever the strategy: the workspace's, or the target's restored
             _ => {
-                plan.conflicts.push(p.clone());
-                match opts.strategy {
-                    Strategy::Ours => ours_raw.clone(),
-                    Strategy::Theirs => theirs.clone(),
-                    _ => ours_raw.clone().or(theirs.clone()),
-                }
+                plan.deleted_conflicts.push(p.clone());
+                ours_raw.clone().or(theirs.clone())
             }
         };
         if resolved != ours_raw {
