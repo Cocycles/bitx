@@ -34,6 +34,10 @@ pub const ARTIFACT_NAME: &str = "preview";
 pub const INDEX_PATH: &str = "artifacts/preview/index.html";
 /// an image a README shows from the component's files is inlined up to this size; a larger one is left out
 const MAX_IMAGE: usize = 2 * 1024 * 1024;
+/// the data a page inlines in all (its images' data URIs); an image past it is left out
+const MAX_PAGE_IMAGES: usize = 8 * 1024 * 1024;
+/// a README larger than this isn't rendered
+const MAX_README: usize = 4 * 1024 * 1024;
 
 /// The component's `teambit.preview/preview` data for its overview: legacy's env strategy, scaling to the page.
 pub fn preview_data() -> Value {
@@ -74,14 +78,79 @@ pub fn readme_path<'a>(docs_file: Option<&'a str>, files: impl Iterator<Item = &
     files.iter().find(|f| **f == crate::previews::README_DOCS).or_else(|| files.iter().find(|f| f.eq_ignore_ascii_case("readme.md"))).map(|f| f.to_string())
 }
 
+/// An image as the page shows it: its `src` (a web URL, or a data URI the first time a file of the component is
+/// shown) and, for a file of the component, its key - the page's script gives a repeated image the `src` of its first
+/// showing, so each file is inlined once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImgSrc {
+    pub src: Option<String>,
+    pub key: Option<usize>,
+}
+
+impl ImgSrc {
+    pub fn url(src: impl Into<String>) -> Self {
+        ImgSrc { src: Some(src.into()), key: None }
+    }
+
+    /// its attributes on an `<img>`
+    fn attrs(&self) -> String {
+        let mut out = String::new();
+        if let Some(s) = &self.src {
+            out.push_str(&format!(" src=\"{}\"", escape(s)));
+        }
+        if let Some(k) = self.key {
+            out.push_str(&format!(" data-img=\"{k}\""));
+        }
+        out
+    }
+}
+
+/// The images a page inlines from the component's files: each file once, up to `MAX_PAGE_IMAGES` of data in all.
+struct Inliner<'a> {
+    base: &'a str,
+    read: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    seen: std::cell::RefCell<HashMap<String, usize>>,
+    total: std::cell::Cell<usize>,
+}
+
+impl Inliner<'_> {
+    fn image(&self, src: &str) -> Option<ImgSrc> {
+        let s = src.trim();
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            return Some(ImgSrc::url(s));
+        }
+        let rel = component_image_path(self.base, s)?;
+        if let Some(k) = self.seen.borrow().get(&rel) {
+            return Some(ImgSrc { src: None, key: Some(*k) });
+        }
+        let mime = image_mime(&rel)?;
+        let bytes = (self.read)(&rel)?;
+        if bytes.len() > MAX_IMAGE {
+            return None;
+        }
+        use base64::Engine;
+        let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        // (past the page's budget: left out - its alt text shows)
+        if self.total.get() + uri.len() > MAX_PAGE_IMAGES {
+            return None;
+        }
+        self.total.set(self.total.get() + uri.len());
+        let key = self.seen.borrow().len();
+        self.seen.borrow_mut().insert(rel, key);
+        Some(ImgSrc { src: Some(uri), key: Some(key) })
+    }
+}
+
 /// The overview page: `readme` (its path in the component, and its text) rendered, its relative images read with
-/// `read` (a path in the component → its bytes).
+/// `read` (a path in the component → its bytes, None for a file it may not show).
 pub fn page(readme: Option<(&str, &str)>, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> String {
     let body = match readme {
         Some((path, md)) => {
             let md = crate::previews::without_title(md).unwrap_or_else(|| md.to_string());
             let base = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let html = render_markdown(&md, &|src| resolve_image(base, src, read));
+            let inliner = Inliner { base, read, seen: Default::default(), total: Default::default() };
+            let html = render_markdown(&md, &|src| inliner.image(src));
             if html.trim().is_empty() { empty_note() } else { html }
         }
         None => empty_note(),
@@ -92,63 +161,90 @@ pub fn page(readme: Option<(&str, &str)>, read: &dyn Fn(&str) -> Option<Vec<u8>>
 }
 
 /// The overview page of a component built from `dir` (its files on disk) at Version `v` (its JSON): its README - the
-/// docs file it records, else a README.md among its files - with its images read from `dir`.
+/// docs file it records, else a README.md among its files - with its images read from `dir`: only files the Version
+/// has, regular files inside `dir` (not through a symlink out of it), up to `MAX_IMAGE` each.
 pub fn page_for(dir: &std::path::Path, v: &Value) -> String {
     let docs_file = v["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::env_aspects::DOCS_ASPECT)).and_then(|e| e["data"]["doc"]["filePath"].as_str());
-    let files: Vec<&str> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str()).collect();
-    let readme = readme_path(docs_file, files.iter().copied()).and_then(|p| std::fs::read_to_string(dir.join(&p)).ok().map(|md| (p, md)));
-    // (only files of the component: `normalize` keeps paths inside it, and one that resolves elsewhere - a symlink out
-    // of it - isn't read)
-    let root = dir.canonicalize().ok();
-    let read = |rel: &str| {
-        let p = dir.join(rel).canonicalize().ok()?;
-        root.as_ref().filter(|r| p.starts_with(r))?;
-        std::fs::read(p).ok()
-    };
+    let files: std::collections::HashSet<&str> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str()).collect();
+    let readme = readme_path(docs_file, files.iter().copied()).and_then(|p| read_component_file(dir, &p, MAX_README).and_then(|b| String::from_utf8(b).ok()).map(|md| (p, md)));
+    let read = |rel: &str| if files.contains(rel) { read_component_file(dir, rel, MAX_IMAGE) } else { None };
     page(readme.as_ref().map(|(p, md)| (p.as_str(), md.as_str())), &read)
+}
+
+/// A file of the component at `dir` (`rel`), when it's a regular file inside it - a symlink resolving outside it, a
+/// FIFO or a device isn't read - of at most `max` bytes (checked before reading).
+fn read_component_file(dir: &std::path::Path, rel: &str, max: usize) -> Option<Vec<u8>> {
+    let root = dir.canonicalize().ok()?;
+    let p = dir.join(rel).canonicalize().ok()?;
+    if !p.starts_with(&root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&p).ok()?;
+    if !meta.is_file() || meta.len() > max as u64 {
+        return None;
+    }
+    std::fs::read(p).ok().filter(|b| b.len() <= max)
 }
 
 fn empty_note() -> String {
     "<p class=\"empty\">This component has no README.md yet. Add one at its root: the overview shows it as its docs.</p>".to_string()
 }
 
+/// What rendering a README keeps track of across its events.
+#[derive(Default)]
+struct Render {
+    slugs: HashMap<String, usize>,
+    /// what each open link became: an `<a>` or nothing (a link to a file of the component, or an unsafe URL)
+    links: Vec<bool>,
+    /// the tags the README's inline HTML opened in the current block (closed at its end)
+    inline_open: Vec<String>,
+    /// the tags its HTML blocks opened (a `<details>` around Markdown spans blocks; closed at the end)
+    block_open: Vec<String>,
+}
+
 /// GitHub-flavored Markdown as sanitized HTML: tables, task lists, strikethrough, footnotes, alerts; headings with
 /// anchors; code highlighted; links to the web open outside the page; images through `image` (a README's `src` →
-/// the URL to show, None: left out).
-pub fn render_markdown(md: &str, image: &dyn Fn(&str) -> Option<String>) -> String {
+/// how the page shows it, None: left out).
+pub fn render_markdown(md: &str, image: &dyn Fn(&str) -> Option<ImgSrc>) -> String {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     let events: Vec<Event> = Parser::new_ext(md, opts).collect();
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
-    let mut slugs: HashMap<String, usize> = HashMap::new();
-    // what each open link became: an `<a>` or nothing (a link to a file of the component, or an unsafe URL)
-    let mut links: Vec<bool> = Vec::new();
+    let mut r = Render::default();
     let mut i = 0;
     while i < events.len() {
         match &events[i] {
             Event::Start(Tag::Heading { level, .. }) => {
                 let end = (i + 1..events.len()).find(|j| matches!(events[*j], Event::End(TagEnd::Heading(_)))).unwrap_or(events.len());
                 let text: String = events[i + 1..end].iter().filter_map(|e| match e { Event::Text(t) | Event::Code(t) => Some(t.as_ref()), _ => None }).collect();
-                let slug = unique_slug(&mut slugs, &slugify(&text));
+                let slug = unique_slug(&mut r.slugs, &slugify(&text));
                 let n = heading_number(*level);
                 out.push(Event::Html(CowStr::from(format!("<h{n} id=\"{slug}\"><a class=\"anchor\" href=\"#{slug}\" aria-hidden=\"true\">#</a>", slug = escape(&slug)))));
                 // (its content as any other: links, code, HTML)
-                let inner = render_markdown_events(&events[i + 1..end], image, &mut links);
-                out.extend(inner);
+                out.extend(render_markdown_events(&events[i + 1..end], image, &mut r));
+                close_all(&mut out, &mut r.inline_open);
                 out.push(Event::Html(CowStr::from(format!("</h{n}>\n"))));
                 i = end + 1;
             }
             _ => {
-                let start = i;
                 // up to the next heading
                 let end = (i..events.len()).find(|j| matches!(events[*j], Event::Start(Tag::Heading { .. }))).unwrap_or(events.len());
-                out.extend(render_markdown_events(&events[start..end], image, &mut links));
+                out.extend(render_markdown_events(&events[i..end], image, &mut r));
                 i = end;
             }
         }
     }
+    close_all(&mut out, &mut r.inline_open);
+    close_all(&mut out, &mut r.block_open);
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, out.into_iter());
     html
+}
+
+/// Closes the tags in `open`, innermost first.
+fn close_all(out: &mut Vec<Event>, open: &mut Vec<String>) {
+    while let Some(t) = open.pop() {
+        out.push(Event::Html(CowStr::from(format!("</{t}>"))));
+    }
 }
 
 fn heading_number(level: HeadingLevel) -> usize {
@@ -162,25 +258,33 @@ fn heading_number(level: HeadingLevel) -> usize {
     }
 }
 
+/// Whether an end event closes an inline element (the README's inline HTML stays open across it).
+fn inline_end(e: &TagEnd) -> bool {
+    matches!(e, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Superscript | TagEnd::Subscript | TagEnd::Link | TagEnd::Image)
+}
+
 /// Events with links, images, code blocks and raw HTML made safe (as `Html` events); the rest as they are.
-fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Option<String>, links: &mut Vec<bool>) -> Vec<Event<'a>> {
+fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Option<ImgSrc>, r: &mut Render) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
+    // the dropped-with-content tags found unclosed in the current block (none closes later in it either)
+    let mut unclosed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut i = 0;
     while i < events.len() {
         match &events[i] {
-            Event::Start(Tag::Link { dest_url, title, .. }) => {
-                match link_href(dest_url) {
+            Event::Start(Tag::Link { link_type, dest_url, title, .. }) => {
+                let url = if *link_type == pulldown_cmark::LinkType::Email && !dest_url.to_ascii_lowercase().starts_with("mailto:") { format!("mailto:{dest_url}") } else { dest_url.to_string() };
+                match link_href(&url) {
                     Some((href, external)) => {
                         let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", escape(title)) };
                         let target = if external { " target=\"_blank\" rel=\"noopener noreferrer\"" } else { "" };
                         out.push(Event::Html(CowStr::from(format!("<a href=\"{}\"{title}{target}>", escape(&href)))));
-                        links.push(true);
+                        r.links.push(true);
                     }
-                    None => links.push(false),
+                    None => r.links.push(false),
                 }
             }
             Event::End(TagEnd::Link) => {
-                if links.pop().unwrap_or(false) {
+                if r.links.pop().unwrap_or(false) {
                     out.push(Event::Html(CowStr::from("</a>")));
                 }
             }
@@ -188,9 +292,9 @@ fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Opti
                 let end = (i + 1..events.len()).find(|j| matches!(events[*j], Event::End(TagEnd::Image))).unwrap_or(events.len());
                 let alt: String = events[i + 1..end].iter().filter_map(|e| match e { Event::Text(t) | Event::Code(t) => Some(t.as_ref()), _ => None }).collect();
                 match image(dest_url) {
-                    Some(src) => {
+                    Some(img) => {
                         let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", escape(title)) };
-                        out.push(Event::Html(CowStr::from(format!("<img src=\"{}\" alt=\"{}\"{title}>", escape(&src), escape(&alt)))));
+                        out.push(Event::Html(CowStr::from(format!("<img{} alt=\"{}\"{title}>", img.attrs(), escape(&alt)))));
                     }
                     None if !alt.is_empty() => out.push(Event::Html(CowStr::from(format!("<span class=\"missing-image\">{}</span>", escape(&alt))))),
                     None => {}
@@ -221,17 +325,45 @@ fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Opti
                     raw.push_str(h);
                     i += 1;
                 }
-                out.push(Event::Html(CowStr::from(sanitize_html(&raw, image))));
+                out.push(Event::Html(CowStr::from(sanitize_html(&raw, image, &mut r.block_open))));
                 continue;
             }
             Event::InlineHtml(h) => {
-                // an inline `<script>` (`<style>`, …): dropped with what's up to its closing tag
-                if let Some(tag) = parse_tag(h).filter(|t| !t.closing && !t.self_closing && DROPPED_WITH_CONTENT.contains(&t.name.as_str()) && !h.to_ascii_lowercase().contains(&format!("</{}", t.name))) {
-                    let close = format!("</{}", tag.name);
-                    i = (i + 1..events.len()).find(|j| matches!(&events[*j], Event::InlineHtml(c) if c.to_ascii_lowercase().contains(&close))).map(|j| j + 1).unwrap_or(events.len());
-                    continue;
+                // an inline `<script>` (`<style>`, …): dropped with what's up to its closing tag in the same block -
+                // never past an element's start or end; unclosed there, only the tag itself is dropped
+                if let TagParse::Tag(tag) = parse_tag(h) {
+                    if !tag.closing && !tag.self_closing && DROPPED_WITH_CONTENT.contains(&tag.name.as_str()) {
+                        let close = format!("</{}", tag.name);
+                        let found = if unclosed.contains(&tag.name) {
+                            None
+                        } else {
+                            (i + 1..events.len())
+                                .take_while(|j| !matches!(events[*j], Event::Start(_) | Event::End(_)))
+                                .find(|j| matches!(&events[*j], Event::InlineHtml(c) if c.to_ascii_lowercase().starts_with(&close)))
+                        };
+                        match found {
+                            Some(j) => i = j + 1,
+                            None => {
+                                unclosed.insert(tag.name);
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
                 }
-                out.push(Event::InlineHtml(CowStr::from(sanitize_html(h, image))));
+                out.push(Event::InlineHtml(CowStr::from(sanitize_html(h, image, &mut r.inline_open))));
+            }
+            Event::Start(_) => {
+                unclosed.clear();
+                out.push(events[i].clone());
+            }
+            Event::End(e) => {
+                unclosed.clear();
+                // (the inline HTML a block opened ends with it)
+                if !inline_end(e) {
+                    close_all(&mut out, &mut r.inline_open);
+                }
+                out.push(events[i].clone());
             }
             e => out.push(e.clone()),
         }
@@ -254,29 +386,17 @@ fn link_href(url: &str) -> Option<(String, bool)> {
     None
 }
 
-/// The URL an image shows from: a web image as it is, one of the component's files (relative to the README's folder,
-/// `base`) inlined as a data URI; None for anything else.
-fn resolve_image(base: &str, src: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+/// The path in the component of an image a README shows from its files (relative to the README's folder, `base`);
+/// None for a URL with a scheme (data:, javascript:, file:), a protocol-relative one, or one leaving the component.
+fn component_image_path(base: &str, src: &str) -> Option<String> {
     let s = src.trim();
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        return Some(s.to_string());
-    }
-    // a scheme (data:, javascript:, file:) or a protocol-relative URL: left out
     if s.starts_with("//") || has_scheme(s) {
         return None;
     }
     let path = s.split(['?', '#']).next().unwrap_or("");
     let path = percent_decode(path);
     let joined = if path.starts_with('/') { path.trim_start_matches('/').to_string() } else if base.is_empty() { path } else { format!("{base}/{path}") };
-    let rel = normalize(&joined)?;
-    let mime = image_mime(&rel)?;
-    let bytes = read(&rel)?;
-    if bytes.len() > MAX_IMAGE {
-        return None;
-    }
-    use base64::Engine;
-    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    normalize(&joined)
 }
 
 /// Whether a URL starts with a scheme (`name:` before any `/`, `?` or `#`).
@@ -358,10 +478,14 @@ fn allowed_attr(tag: &str, attr: &str) -> bool {
 }
 
 /// A README's raw HTML, made safe for the page: only `ALLOWED_TAGS` with their allowed attributes; scripts, styles
-/// and frames dropped with their content; links and images through the same rules as Markdown's; comments dropped.
-pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<String>) -> String {
+/// and frames dropped with their content (unclosed: the tag alone); links and images through the same rules as
+/// Markdown's; comments dropped. `open`: the tags opened and not closed yet - a closing tag nothing opened is dropped.
+/// One pass over `raw`: an unterminated tag at its end drops the rest, as a browser does.
+pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<ImgSrc>, open: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(raw.len());
     let lower = raw.to_ascii_lowercase();
+    // the dropped-with-content tags with no closing tag after where they were last looked for
+    let mut unclosed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut i = 0;
     while i < raw.len() {
         let rest = &raw[i..];
@@ -370,54 +494,73 @@ pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<String>) -> Strin
             continue;
         }
         if rest.starts_with('<') {
-            if let Some(tag) = parse_tag(rest) {
-                if DROPPED_WITH_CONTENT.contains(&tag.name.as_str()) {
+            match parse_tag(rest) {
+                TagParse::Unterminated => break,
+                TagParse::NotATag => {}
+                TagParse::Tag(tag) => {
                     i += tag.len;
-                    if !tag.closing && !tag.self_closing {
-                        let close = format!("</{}", tag.name);
-                        i = lower[i..].find(&close).map(|e| i + e).map(|at| at + raw[at..].find('>').map(|g| g + 1).unwrap_or(raw.len() - at)).unwrap_or(raw.len());
+                    if DROPPED_WITH_CONTENT.contains(&tag.name.as_str()) {
+                        if !tag.closing && !tag.self_closing && !unclosed.contains(&tag.name) {
+                            let close = format!("</{}", tag.name);
+                            match lower[i..].find(&close) {
+                                Some(e) => i += e + raw[i + e..].find('>').map(|g| g + 1).unwrap_or(raw.len() - i - e),
+                                None => {
+                                    unclosed.insert(tag.name);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if !ALLOWED_TAGS.contains(&tag.name.as_str()) {
+                        continue;
+                    }
+                    if tag.closing {
+                        // (closing what's open - and whatever it holds that's still open; nothing open: dropped)
+                        if let Some(at) = open.iter().rposition(|t| *t == tag.name) {
+                            while open.len() > at {
+                                out.push_str(&format!("</{}>", open.pop().unwrap()));
+                            }
+                        }
+                        continue;
+                    }
+                    out.push('<');
+                    out.push_str(&tag.name);
+                    let mut external = false;
+                    for (name, value) in &tag.attrs {
+                        if !allowed_attr(&tag.name, name) {
+                            continue;
+                        }
+                        let value = match name.as_str() {
+                            "href" => match link_href(&decode_entities(value)) {
+                                Some((h, ext)) => {
+                                    external = ext;
+                                    h
+                                }
+                                None => continue,
+                            },
+                            "src" => {
+                                if let Some(img) = image(&decode_entities(value)) {
+                                    out.push_str(&img.attrs());
+                                }
+                                continue;
+                            }
+                            "srcset" => match srcset(&decode_entities(value), image) {
+                                Some(s) => s,
+                                None => continue,
+                            },
+                            _ => decode_entities(value),
+                        };
+                        out.push_str(&format!(" {name}=\"{}\"", escape(&value)));
+                    }
+                    if tag.name == "a" && external {
+                        out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
+                    }
+                    out.push('>');
+                    if !tag.self_closing && !VOID_TAGS.contains(&tag.name.as_str()) {
+                        open.push(tag.name);
                     }
                     continue;
                 }
-                if ALLOWED_TAGS.contains(&tag.name.as_str()) {
-                    if tag.closing {
-                        out.push_str(&format!("</{}>", tag.name));
-                    } else {
-                        out.push('<');
-                        out.push_str(&tag.name);
-                        let mut external = false;
-                        for (name, value) in &tag.attrs {
-                            if !allowed_attr(&tag.name, name) {
-                                continue;
-                            }
-                            let value = match name.as_str() {
-                                "href" => match link_href(&decode_entities(value)) {
-                                    Some((h, ext)) => {
-                                        external = ext;
-                                        h
-                                    }
-                                    None => continue,
-                                },
-                                "src" => match image(&decode_entities(value)) {
-                                    Some(s) => s,
-                                    None => continue,
-                                },
-                                "srcset" => match srcset(&decode_entities(value), image) {
-                                    Some(s) => s,
-                                    None => continue,
-                                },
-                                _ => decode_entities(value),
-                            };
-                            out.push_str(&format!(" {name}=\"{}\"", escape(&value)));
-                        }
-                        if tag.name == "a" && external {
-                            out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
-                        }
-                        out.push('>');
-                    }
-                }
-                i += tag.len;
-                continue;
             }
         }
         // text: entities kept, markup characters escaped
@@ -433,12 +576,16 @@ pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<String>) -> Strin
     out
 }
 
-/// An `<img srcset>` / `<source srcset>`: each candidate's URL through `image`; None when one is left out.
-fn srcset(value: &str, image: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// the allowed tags that have no closing tag
+const VOID_TAGS: &[&str] = &["br", "col", "hr", "img", "source", "wbr"];
+
+/// An `<img srcset>` / `<source srcset>`: each candidate's URL through `image`; None when one is left out (or is an
+/// image the page already showed: its `src` comes from the script).
+fn srcset(value: &str, image: &dyn Fn(&str) -> Option<ImgSrc>) -> Option<String> {
     let mut out = Vec::new();
     for candidate in value.split(", ").map(str::trim).filter(|c| !c.is_empty()) {
         let (url, size) = candidate.split_once(char::is_whitespace).map(|(u, s)| (u, Some(s.trim()))).unwrap_or((candidate, None));
-        let resolved = image(url)?;
+        let resolved = image(url)?.src?;
         out.push(match size {
             Some(s) if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') => format!("{resolved} {s}"),
             _ => resolved,
@@ -500,8 +647,16 @@ struct ParsedTag {
     len: usize,
 }
 
-/// The tag at the start of `s` (`<name attr="v">`, `</name>`); None when it isn't one.
-fn parse_tag(s: &str) -> Option<ParsedTag> {
+enum TagParse {
+    Tag(ParsedTag),
+    /// a `<` that doesn't start a tag (`a < b`, `<3`): text
+    NotATag,
+    /// a tag the input ends inside (no `>`, an open quote)
+    Unterminated,
+}
+
+/// The tag at the start of `s` (`<name attr="v">`, `</name>`). One forward scan, never past its end.
+fn parse_tag(s: &str) -> TagParse {
     let b = s.as_bytes();
     let mut i = 1;
     let closing = b.get(i) == Some(&b'/');
@@ -513,7 +668,7 @@ fn parse_tag(s: &str) -> Option<ParsedTag> {
         i += 1;
     }
     if i == start || !b[start].is_ascii_alphabetic() {
-        return None;
+        return TagParse::NotATag;
     }
     let name = s[start..i].to_ascii_lowercase();
     let mut attrs = Vec::new();
@@ -522,7 +677,8 @@ fn parse_tag(s: &str) -> Option<ParsedTag> {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
-        match b.get(i)? {
+        let Some(c) = b.get(i) else { return TagParse::Unterminated };
+        match c {
             b'>' => {
                 i += 1;
                 break;
@@ -548,15 +704,16 @@ fn parse_tag(s: &str) -> Option<ParsedTag> {
             while i < b.len() && b[i].is_ascii_whitespace() {
                 i += 1;
             }
-            match b.get(i)? {
-                q @ (b'"' | b'\'') => {
+            match b.get(i) {
+                None => return TagParse::Unterminated,
+                Some(q @ (b'"' | b'\'')) => {
                     let q = *q;
                     let vs = i + 1;
-                    let ve = vs + s[vs..].find(q as char)?;
-                    value = s[vs..ve].to_string();
-                    i = ve + 1;
+                    let Some(len) = s[vs..].find(q as char) else { return TagParse::Unterminated };
+                    value = s[vs..vs + len].to_string();
+                    i = vs + len + 1;
                 }
-                _ => {
+                Some(_) => {
                     let vs = i;
                     while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
                         i += 1;
@@ -566,12 +723,14 @@ fn parse_tag(s: &str) -> Option<ParsedTag> {
             }
         }
         if attr.is_empty() {
-            i += 1;
+            if i == an {
+                i += 1;
+            }
             continue;
         }
         attrs.push((attr, value));
     }
-    Some(ParsedTag { name, closing, self_closing, attrs, len: i })
+    TagParse::Tag(ParsedTag { name, closing, self_closing, attrs, len: i })
 }
 
 /// GitHub's heading anchors: lower-cased, punctuation dropped, spaces as `-`.
@@ -628,7 +787,7 @@ details{padding:8px 12px;border:1px solid var(--border);border-radius:6px}summar
 
 /// The page's only script: the theme from the iframe's URL, the size reports to the overview (legacy's preview
 /// runtime's contract: a penpal v6 child, `pub("teambit.preview/preview", preview-size)`, `_DOM_LOADED_`), and the
-/// code blocks' copy buttons.
+/// code blocks' copy buttons, and a repeated image's `src` from its first showing (each file is inlined once).
 const SCRIPT: &str = r#"
 (function(){
 var h=location.hash||'';
@@ -647,6 +806,7 @@ if(framed)post({event:'_DOM_LOADED_'},'*');
 var m=document.getElementById('docs');
 if(window.ResizeObserver&&m)new ResizeObserver(function(){requestAnimationFrame(report)}).observe(m);
 window.addEventListener('load',report);
+Array.prototype.forEach.call(document.querySelectorAll('img[data-img]:not([src])'),function(i){var f=document.querySelector('img[data-img="'+i.getAttribute('data-img')+'"][src]');if(f)i.src=f.src});
 Array.prototype.forEach.call(document.querySelectorAll('.code-block .copy'),function(b){b.addEventListener('click',function(){
 var c=b.parentNode.querySelector('code');if(!c||!navigator.clipboard)return;navigator.clipboard.writeText(c.textContent).then(function(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1200)},function(){})})});
 });
@@ -657,7 +817,7 @@ var c=b.parentNode.querySelector('code');if(!c||!navigator.clipboard)return;navi
 mod tests {
     use super::*;
 
-    fn no_images(_: &str) -> Option<String> {
+    fn no_images(_: &str) -> Option<ImgSrc> {
         None
     }
 
@@ -731,7 +891,7 @@ mod tests {
     fn raw_html_keeps_layout_tags_and_drops_scripts_handlers_and_unsafe_urls() {
         let html = render_markdown(
             "<p align=\"center\"><img src=\"logo.png\" width=\"32\" onerror=\"alert(1)\"></p>\n\n<script>alert('x')</script>\n\n<div onclick=\"x()\" style=\"color:red\">hi <a href=\"javascript:alert(1)\">x</a> <a href=\"jav&#x61;script:alert(1)\">y</a> <a href=\"https://ok.dev\">z</a></div>\n\n<iframe src=\"https://evil\"></iframe>\n\n<details open><summary>More</summary>text</details>\n\ninline <img src=x onerror=alert(1)> <svg><script>alert(1)</script></svg> done <!-- c -->\n",
-            &|src| (src == "logo.png").then(|| "data:image/png;base64,AA".to_string()),
+            &|src| (src == "logo.png").then(|| ImgSrc::url("data:image/png;base64,AA")),
         );
         assert!(html.contains("<p align=\"center\"><img src=\"data:image/png;base64,AA\" width=\"32\"></p>"), "{html}");
         for bad in ["<script", "alert(", "onerror", "onclick", "style=", "javascript", "<iframe", "<svg", "<!--"] {
@@ -755,7 +915,8 @@ mod tests {
             "big.png" => Some(vec![0; MAX_IMAGE + 1]),
             _ => None,
         };
-        let img = |src: &str| resolve_image("", src, &read);
+        let src = |base: &str, s: &str| Inliner { base, read: &read, seen: Default::default(), total: Default::default() }.image(s).and_then(|i| i.src);
+        let img = |s: &str| src("", s);
         assert_eq!(img("docs/logo.png").as_deref(), Some("data:image/png;base64,AQID"));
         assert_eq!(img("./docs/logo.png?raw=true").as_deref(), Some("data:image/png;base64,AQID"));
         assert_eq!(img("/docs/logo.png").as_deref(), Some("data:image/png;base64,AQID"));
@@ -768,8 +929,104 @@ mod tests {
         assert_eq!(img("data:image/svg+xml,<svg onload=alert(1)>"), None);
         assert_eq!(img("//evil.dev/x.png"), None);
         // relative to the README's folder
-        assert_eq!(resolve_image("docs", "logo.png", &read).as_deref(), Some("data:image/png;base64,AQID"));
-        assert_eq!(resolve_image("docs", "%6Cogo.png", &read).as_deref(), Some("data:image/png;base64,AQID"));
+        assert_eq!(src("docs", "logo.png").as_deref(), Some("data:image/png;base64,AQID"));
+        assert_eq!(src("docs", "%6Cogo.png").as_deref(), Some("data:image/png;base64,AQID"));
+    }
+
+    #[test]
+    fn each_image_is_inlined_once_and_the_page_has_a_budget() {
+        // (files of 1.9 MB each: their data URIs are 2.5 MB, three fit the 8 MB budget)
+        let big = vec![7u8; 1900 * 1024];
+        let read = |p: &str| matches!(p, "a.png" | "b.png" | "c.png" | "d.png").then(|| big.clone());
+        let md = "![a](a.png) ![again](a.png) ![b](b.png) ![c](c.png) ![d](d.png)";
+        let html = page(Some(("README.md", md)), &read);
+        assert_eq!(html.matches("data:image/png;base64,").count(), 3, "a once, b, c; d past the budget");
+        assert!(html.contains("<img data-img=\"0\" alt=\"again\">"), "the repeat refers to the first");
+        assert!(html.contains("<span class=\"missing-image\">d</span>"), "past the budget: its alt text");
+        assert!(html.contains("img[data-img]"), "the script fills in repeats");
+    }
+
+    /// Prose naming a tag that's dropped with its content (`the <select> element`) loses only the tag: the rest of the
+    /// README stays, and the HTML stays balanced.
+    #[test]
+    fn an_unclosed_dropped_tag_drops_only_itself() {
+        for name in DROPPED_WITH_CONTENT {
+            let md = format!("Use the <{name}> element here.\n\nNext paragraph stays.\n\n- an [item](https://x.dev)\n\n<div>\nblock <{name}> mention\n</div>\n\nLast words.\n");
+            let html = render_markdown(&md, &no_images);
+            for kept in ["Use the", "element here.", "Next paragraph stays.", "<a href=\"https://x.dev\"", "block", "mention", "Last words."] {
+                assert!(html.contains(kept), "<{name}>: {kept} lost in {html}");
+            }
+            assert!(!html.to_ascii_lowercase().contains(&format!("<{name}")), "<{name}> kept: {html}");
+            assert_eq!(html.matches("<p>").count(), html.matches("</p>").count(), "<{name}>: unbalanced {html}");
+            assert_eq!(html.matches("<a ").count(), html.matches("</a>").count(), "<{name}>: unbalanced {html}");
+            assert_eq!(html.matches("<div>").count(), html.matches("</div>").count(), "<{name}>: unbalanced {html}");
+        }
+        // closed in the same paragraph: dropped with what's inside
+        let html = render_markdown("a <select>secret</select> b", &no_images);
+        assert!(html.contains("a ") && html.contains(" b") && !html.contains("secret"), "{html}");
+    }
+
+    #[test]
+    fn the_readmes_html_is_balanced() {
+        let html = render_markdown("text <b>bold <i>both\n\nnext</b> </span>\n\n<details>\n\n**inside**\n\n", &no_images);
+        for t in ["b", "i", "details"] {
+            assert_eq!(html.matches(&format!("<{t}>")).count(), html.matches(&format!("</{t}>")).count(), "<{t}>: {html}");
+        }
+        assert!(!html.contains("</span>"), "a closing tag nothing opened is dropped: {html}");
+        assert!(html.contains("<strong>inside</strong>"), "{html}");
+    }
+
+    #[test]
+    fn email_autolinks_are_mailto_links() {
+        let html = render_markdown("write to <dev@example.com>", &no_images);
+        assert!(html.contains("<a href=\"mailto:dev@example.com\""), "{html}");
+    }
+
+    /// Malformed HTML costs one pass: 1 MB of unterminated tags and quotes.
+    #[test]
+    fn malformed_html_is_sanitized_in_linear_time() {
+        let mut open = Vec::new();
+        for unit in ["<a b='", "<div <a b=\"x\" ", "<script>", "<p <!--", "< a <3 "] {
+            let raw = format!("<div{}", unit.repeat(1024 * 1024 / unit.len()));
+            let t = std::time::Instant::now();
+            let _ = sanitize_html(&raw, &no_images, &mut open);
+            let _ = render_markdown(&raw, &no_images);
+            // (a debug build; a release one is far faster)
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "{unit:?}: {:?}", t.elapsed());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn page_for_reads_only_the_versions_regular_files_inside_the_component() {
+        let tmp = std::env::temp_dir().join(format!("bitx-lang-overview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("comp");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(tmp.join("secret.png"), b"SECRET").unwrap();
+        std::fs::write(dir.join("ok.png"), b"OK").unwrap();
+        std::fs::write(dir.join("untracked.png"), b"UNTRACKED").unwrap();
+        std::fs::write(dir.join("big.png"), vec![0u8; MAX_IMAGE + 1]).unwrap();
+        std::os::unix::fs::symlink(tmp.join("secret.png"), dir.join("link.png")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("fifo.png").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        std::fs::write(dir.join("README.md"), "![ok](ok.png) ![link](link.png) ![fifo](fifo.png) ![big](big.png) ![untracked](untracked.png)\n").unwrap();
+        let files: Vec<Value> = ["README.md", "ok.png", "link.png", "fifo.png", "big.png"].iter().map(|f| json!({ "relativePath": f })).collect();
+        let v = json!({ "files": files, "extensions": [] });
+        // (a FIFO read would block: done in a thread, so a regression fails instead of hanging)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || tx.send(page_for(&d, &v)).unwrap());
+        let html = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("page_for hung");
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        assert!(html.contains(&b64(b"OK")), "{html}");
+        assert!(!html.contains(&b64(b"SECRET")), "a symlink out of the component is never read");
+        assert!(!html.contains(&b64(b"UNTRACKED")), "only the Version's files");
+        for alt in ["link", "fifo", "big", "untracked"] {
+            assert!(html.contains(&format!("<span class=\"missing-image\">{alt}</span>")), "{alt}: {html}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

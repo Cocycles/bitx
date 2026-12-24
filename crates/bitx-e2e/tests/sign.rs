@@ -537,6 +537,21 @@ fn sign_writes_a_python_projects_readme_as_its_overview() {
     assert!(page.contains("type:'preview-size'") && page.contains("_DOM_LOADED_"), "{page}");
 }
 
+/// A JS component's version records no language overview data (that's a Python, Java or Rust component's own).
+#[test]
+fn a_js_components_version_records_no_language_overview_data() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.write("comp1/README.md", "# comp1\n\nA JS component.\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/comp1@{head}"));
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview");
+    assert!(preview.is_none_or(|p| p["data"]["strategyName"] != "env"), "{preview:?}");
+}
+
 /// `tag --build` writes the same overview as the sign: the README page and the preview data.
 #[test]
 fn tag_build_writes_a_python_projects_readme_as_its_overview() {
@@ -598,6 +613,12 @@ fn sign_runs_only_the_tasks_asked_for() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
+    // (the overview page is a task too: not asked for, not written)
+    assert!(!data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{data}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --rebuild --tasks python:install,GeneratePreview"));
+    assert!(ok, "{out}");
+    let data = builder_data(&version(&h, &scope, &id));
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{data}");
 }
 
 #[test]
