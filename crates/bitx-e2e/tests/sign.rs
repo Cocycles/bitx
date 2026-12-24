@@ -64,6 +64,14 @@ fn cat(h: &Helper, dir: &Path, line: &str) -> Value {
     serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
 }
 
+/// An object's content in `scope` (`bitx cat-object <hash>`: a Source's bytes as they are).
+fn cat_raw(h: &Helper, scope: &Path, hash: &str) -> Vec<u8> {
+    let home = h.root.join("home");
+    let out = Command::new(bin()).current_dir(scope).args(["cat-object", hash]).env("HOME", &home).env("USERPROFILE", &home).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    assert!(out.status.success(), "cat-object {hash}: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
 fn version(h: &Helper, scope: &Path, id: &str) -> Value {
     cat(h, scope, &format!("cat-component {id} --scope {}", scope.display()))
 }
@@ -489,9 +497,85 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.preview/preview:GeneratePreview"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
     assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+}
+
+/// The overview Bit Cloud shows of a Python component: its README as a static page - the `GeneratePreview` artifact
+/// the scope serves as its preview - with the `teambit.preview/preview` data that points the overview at it.
+#[test]
+fn sign_writes_a_python_projects_readme_as_its_overview() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let readme = "# acme-money\n\nMoney, **formatted**.\n\n![logo](docs/logo.png)\n\n## Usage\n\n```python\nfrom acme_money import fmt\nprint(fmt(5))\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<p onclick=\"x()\">hi<script>alert(1)</script></p>\n";
+    let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/README.md", readme), ("money/docs/logo.png", "PNG")]);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data: {v}"));
+    assert_eq!(preview["data"]["strategyName"], "env", "{preview}");
+    assert_eq!(preview["data"]["doesScaling"], true, "{preview}");
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    assert_eq!(artifact["task"], serde_json::json!({ "id": "teambit.preview/preview", "name": "GeneratePreview" }), "{artifact}");
+    assert_eq!(artifact["files"][0]["relativePath"], "artifacts/preview/index.html", "{artifact}");
+    let page = String::from_utf8(cat_raw(&h, &scope, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("Money, <strong>formatted</strong>.") && !page.contains("acme-money</h1>"), "{page}");
+    assert!(page.contains("<h2 id=\"usage\">") && page.contains("<span class=\"tok-k\">from</span>") && page.contains("<td>1</td>"), "{page}");
+    // the README's image inlined from the component's files; its HTML without the handler and script
+    assert!(page.contains("src=\"data:image/png;base64,UE5H\""), "{page}");
+    assert!(!page.contains("onclick") && !page.contains("alert(1)"), "{page}");
+    assert!(page.contains("type:'preview-size'") && page.contains("_DOM_LOADED_"), "{page}");
+}
+
+/// `tag --build` writes the same overview as the sign: the README page and the preview data.
+#[test]
+fn tag_build_writes_a_python_projects_readme_as_its_overview() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return str(amount)\n");
+    h.write("money/README.md", "# acme-money\n\nBuilt **locally**.\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    let (ok, out) = bitx(&h, &h.ws, "tag --build -m first");
+    assert!(ok, "{out}");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/money@{head}"));
+    let preview = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.preview/preview").unwrap_or_else(|| panic!("no preview data: {v}"));
+    assert_eq!(preview["data"]["strategyName"], "env", "{preview}");
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    let page = String::from_utf8(cat_raw(&h, &h.ws, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("Built <strong>locally</strong>."), "{page}");
+}
+
+/// A Python project with no README still gets a page: the overview says there's none.
+#[test]
+fn sign_writes_an_overview_without_a_readme() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let artifact = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "preview").unwrap_or_else(|| panic!("no preview artifact: {data}"));
+    let page = String::from_utf8(cat_raw(&h, &scope, artifact["files"][0]["file"].as_str().unwrap())).unwrap();
+    assert!(page.contains("has no README.md"), "{page}");
 }
 
 /// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
@@ -606,7 +690,7 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.preview/preview:GeneratePreview"], "{data}");
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }

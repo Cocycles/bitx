@@ -47,6 +47,8 @@ toml = "1.1.8"
 roxmltree = "0.21"
 yaml-rust2 = "0.13.0"
 diffy = "0.5.2"
+# a language component's README, rendered to its overview page at build time (GFM)
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 notify = "8"
 httparse = "1.10"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

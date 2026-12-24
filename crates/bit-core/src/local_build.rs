@@ -1740,6 +1740,14 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
+            // its overview on Bit Cloud: the README as a static page, the preview the scope serves (lang_overview)
+            let mut pipeline = pipeline;
+            let start = now();
+            let overview = RawObject::source(crate::lang_overview::page_for(&ws.root.join(dir), &v.value).into_bytes());
+            repo.write(&overview)?;
+            artifacts.push(crate::lang_overview::artifact(&overview.hash));
+            crate::lang_overview::set_preview_data(&mut v.value);
+            pipeline.push(json!({ "taskId": crate::lang_overview::PREVIEW_ASPECT, "taskName": crate::lang_overview::PREVIEW_TASK, "taskDescription": "the README as the overview page", "startTime": start, "endTime": now(), "errors": [], "warnings": [] }));
             set_build_data(&mut v, artifacts, pipeline, Vec::new());
             if !failed_why.is_empty() {
                 v.value["buildStatus"] = json!("failed");
