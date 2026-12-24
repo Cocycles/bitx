@@ -1160,6 +1160,39 @@ pub fn from_filesystem(
     if let Some((cfg, _)) = final_ext.get(ENVS_ASPECT) {
         env_seen = cfg["env"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string());
     }
+    // an external env (neither core nor a workspace component) configured without a version but installed: at the
+    // version installed, as legacy records it - it loads the env from its package (the package.json's componentId) and
+    // registers it at that version; only an env that doesn't load is its ExternalEnvWithoutVersion issue (below)
+    let installed_version = |e: &str| -> Option<String> {
+        let cid = ctx.parse_id(e).0;
+        if cid.scope.is_empty() || crate::env_policy::is_core_env(e) || is_core_aspect_id(e) || ctx.components.contains_key(&cid) {
+            return None;
+        }
+        let pj = ctx.package_json(&comp_dir, &component_package_name(&cid))?;
+        let same = pj["componentId"]["scope"].as_str().is_none_or(|s| s == cid.scope) && pj["componentId"]["name"].as_str().is_none_or(|n| n == cid.name);
+        same.then(|| pj["componentId"]["version"].as_str().or(pj["version"].as_str()).filter(|v| !v.is_empty()).map(String::from)).flatten()
+    };
+    let configured_env_bare = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).filter(|e| !e.contains('@')).map(String::from);
+    let mut env_installed_at: Option<(String, String)> = None;
+    if let Some(env) = configured_env_bare.filter(|e| final_ext.get(e).is_none_or(|(_, v)| v.is_none())) {
+        if let Some(v) = installed_version(&env) {
+            if let Some(entry) = final_ext.get_mut(&env) {
+                entry.1 = Some(v.clone());
+            }
+            env_installed_at = Some((env, v));
+        }
+    }
+    // (an env configured by its id as an aspect key without `@version`, with no envs config: the same)
+    if final_ext.get(ENVS_ASPECT).is_none_or(|(cfg, _)| cfg["env"].as_str().is_none()) {
+        let unversioned: Vec<String> = final_ext.iter().filter(|(_, (_, v))| v.is_none()).map(|(k, _)| k.clone()).collect();
+        for k in unversioned {
+            if let Some(v) = installed_version(&k).filter(|_| ctx.is_env_id(&k)) {
+                if let Some(entry) = final_ext.get_mut(&k) {
+                    entry.1 = Some(v);
+                }
+            }
+        }
+    }
     // a core aspect configured by its own aspect (teambit.envs/envs's env, dependency-resolver's policy)
     // keeps that entry, like legacy
     for (eid, (cfg, ver)) in &final_ext {
@@ -1306,14 +1339,16 @@ pub fn from_filesystem(
     // (the envs aspect's `env` may name the version itself: `{ "env": "org.envs/my-env@1.0.0" }`)
     let configured_env = final_ext.get(ENVS_ASPECT).and_then(|(cfg, _)| cfg["env"].as_str()).map(String::from);
     let configured_env_version = configured_env.as_deref().and_then(|s| s.split_once('@')).map(|(_, v)| v.to_string()).filter(|v| !v.is_empty());
-    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())).or(configured_env_version) {
+    let installed_env_version = env_installed_at.and_then(|(env, v)| (Some(&env) == env_id.as_ref()).then_some(v));
+    issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())).or(configured_env_version).or(installed_env_version) {
         Some(v) if !e.contains('@') => format!("{e}@{v}"),
         _ => e.clone(),
     });
     // legacy's ExternalEnvWithoutVersion (a snap blocker): the env configured now (the envs aspect, or an env aspect
-    // key) is neither core nor a workspace component, and no source gives it a version - `"env": "org.envs/my-env"`
-    // in variants or component.json, a `.bitmap` key without its `@version`. Its Version would record the env without
-    // one, which bit.cloud refuses (only after queuing the export)
+    // key) is neither core nor a workspace component, no source gives it a version, and it isn't installed (an installed
+    // one is at its installed version, above) - `"env": "org.envs/my-env"` in variants or component.json, a `.bitmap`
+    // key without its `@version`. Its Version would record the env without one, which bit.cloud refuses (only after
+    // queuing the export)
     issues.env_without_version = issues.env.as_deref().filter(|e| {
         !e.contains('@')
             && (configured_env.is_some() || final_ext.contains_key(*e))

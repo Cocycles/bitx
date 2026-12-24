@@ -736,16 +736,28 @@ fn core_env_then_custom_env_no_multiple_envs() {
 
 // ---------------------------------------------------------------- bitx: an external env without a version
 
-/// The exported env set on comp2 (pinned at its latest, 0.0.2, and installed - as another component of a workspace
-/// has it) and comp1 tagged on the core node env, then comp1's env configured by `configure` without a version.
-fn env_configured_without_version(configure: impl FnOnce(&Helper)) -> (Helper, Helper) {
+/// comp1 (requiring comp2) tagged on the core node env, then its env configured by `configure` without a version.
+/// `installed`: the exported env is set on comp2 first (pinned at its latest, 0.0.2) and installed - as another
+/// component of a workspace has it; else it's installed nowhere.
+fn env_configured_without_version(installed: bool, configure: impl FnOnce(&Helper)) -> (Helper, Helper) {
     let (h, w) = exported_env(R);
     populate(&w, 2, true);
     w.bit("tag -m first");
-    w.bit(&format!("envs set comp2 {}", env_id()));
+    if installed {
+        w.bit(&format!("envs set comp2 {}", env_id()));
+    }
     configure(&w);
-    w.bit("install");
+    if installed {
+        w.bit("install");
+    }
     (h, w)
+}
+
+/// `.bitmap`'s env key with its `@version` dropped (`"remote-scope/node-env": {}`), as an "upgrade to the latest".
+fn env_key_without_version(w: &Helper) {
+    let mut b = w.bitmap();
+    b["comp1"]["config"] = json!({ ENVS: { "env": env_id() }, env_id(): {} });
+    w.write(".bitmap", &serde_json::to_string_pretty(&b).unwrap());
 }
 
 /// The version comp1's latest Version records on the env's own extension entry (None: no entry, or no version).
@@ -754,31 +766,56 @@ fn recorded_env_version(w: &Helper) -> Option<String> {
     comp["extensions"].as_array().into_iter().flatten().find(|e| e["extensionId"]["name"] == "node-env").and_then(|e| e["extensionId"]["version"].as_str().map(String::from))
 }
 
-/// An env "upgraded" by dropping its version from .bitmap's key (`"remote-scope/node-env": {}`): the snap is refused
-/// with legacy's ExternalEnvWithoutVersion - the Version would record the env without a version, which bit.cloud
-/// refuses only after it queued the export (holding the scope's export queue). `envs set` pins it, and the snap
-/// records the version.
+/// The version comp1's latest Version records on its env dependency (the dependency-resolver's extension entry).
+fn recorded_env_dependency_version(w: &Helper) -> Option<String> {
+    let comp = w.json("cat-component comp1@latest");
+    let dr = comp["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.dependencies/dependency-resolver")?;
+    let dep = dr["data"]["dependencies"].as_array().into_iter().flatten().find(|d| d["componentId"]["name"] == "node-env")?;
+    Some(format!("{} {}", dep["version"].as_str().unwrap_or("-"), dep["componentId"]["version"].as_str().unwrap_or("-")))
+}
+
+/// An env "upgraded" by dropping its version from .bitmap's key, not installed: the snap is refused with legacy's
+/// ExternalEnvWithoutVersion (the Version would record the env without a version, which bit.cloud refuses only after
+/// it queued the export, holding the scope's export queue). `envs set` pins it, and the snap records the version.
 #[test]
 fn an_env_key_without_a_version_blocks_the_snap() {
-    let (_h, w) = env_configured_without_version(|w| {
-        let mut b = w.bitmap();
-        b["comp1"]["config"] = json!({ ENVS: { "env": env_id() }, env_id(): {} });
-        w.write(".bitmap", &serde_json::to_string_pretty(&b).unwrap());
-    });
-    assert!(issue_types(&w).contains(&"ExternalEnvWithoutVersion".to_string()), "{}", w.status());
+    let (_h, w) = env_configured_without_version(false, env_key_without_version);
+    let issues = issue_types(&w);
+    assert!(issues.contains(&"ExternalEnvWithoutVersion".to_string()) && !issues.contains(&"NonLoadedEnv".to_string()), "{}", w.status());
     let out = w.fails("snap -m upgrade");
     assert!(out.contains("failed loading env - external env without a version") && out.contains(&env_id()), "{out}");
     w.bit(&format!("envs set comp1 {}", env_id()));
+    w.bit("install");
     w.bit("snap -m upgrade");
     assert_eq!(recorded_env_version(&w).as_deref(), Some("0.0.2"));
 }
 
-/// The same env set by the variants' envs aspect alone (`"env": "remote-scope/node-env"`, no version anywhere).
+/// The same env set by the variants' envs aspect alone (`"env": "remote-scope/node-env"`, no version anywhere), not
+/// installed.
 #[test]
 fn a_variants_env_without_a_version_blocks_the_snap() {
-    let (_h, w) = env_configured_without_version(|w| add_ext_to_variant(w, "comp1", ENVS, json!({ "env": env_id() }), false));
+    let (_h, w) = env_configured_without_version(false, |w| add_ext_to_variant(w, "comp1", ENVS, json!({ "env": env_id() }), false));
     let out = w.fails("snap -m upgrade");
     assert!(out.contains("failed loading env - external env without a version") && out.contains(&env_id()), "{out}");
+}
+
+/// An env configured without a version but installed (at 0.0.2) loads, as in legacy: no issue, and the snap records
+/// the installed version - on the env's extension entry and its dependency.
+#[test]
+fn an_installed_env_without_a_version_is_recorded_at_the_installed_version() {
+    let (_h, w) = env_configured_without_version(true, env_key_without_version);
+    assert!(!issue_types(&w).contains(&"ExternalEnvWithoutVersion".to_string()), "{}", w.status());
+    w.bit("snap -m upgrade");
+    assert_eq!(recorded_env_version(&w).as_deref(), Some("0.0.2"));
+    assert_eq!(recorded_env_dependency_version(&w).as_deref(), Some("0.0.2 0.0.2"));
+}
+
+/// The same through the variants' envs aspect alone: the env dependency is at the installed version.
+#[test]
+fn an_installed_variants_env_without_a_version_is_recorded_at_the_installed_version() {
+    let (_h, w) = env_configured_without_version(true, |w| add_ext_to_variant(w, "comp1", ENVS, json!({ "env": env_id() }), false));
+    w.bit("snap -m upgrade");
+    assert_eq!(recorded_env_dependency_version(&w).as_deref(), Some("0.0.2 0.0.2"));
 }
 
 /// A Version recording its env without a version (as bitx 0.1.0-beta.5's snap wrote it) is refused by export before
