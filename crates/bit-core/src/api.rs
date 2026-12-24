@@ -56,7 +56,11 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
-    /// what the API reference shows beyond what's compared (its doc comment, its declaration as written): the core
+    /// its doc comment's text (`/** … */`, the leading `*`s gone, tags kept): what it's for, for whoever reads the
+    /// API. Never compared - a reworded comment isn't an API change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// what the API reference shows beyond what's compared (its declaration as written, its parameters): the core
     /// envs' readers fill it in, never part of a verdict
     #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
     pub reference: ApiReference,
@@ -79,6 +83,9 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// its doc comment's text, as an item's (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     /// what the API reference shows beyond what's compared (`ApiItem::reference`)
     #[serde(default, skip_serializing_if = "ApiReference::is_empty")]
     pub reference: ApiReference,
@@ -88,9 +95,6 @@ pub struct ApiMember {
 /// with the rest by the language's own reader - nothing here is compared or decides a verdict.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ApiReference {
-    /// its doc comment as text (a docstring, a Javadoc, `///` lines), markup and comment markers stripped
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
     /// the declaration as the language writes it (`def fmt(amount: int, *, sep: str = '.') -> str`, `public static
     /// String fmt(int amount)`) where `signature` is bitx's comparison form; none: `signature` is already it
     #[serde(default, skip_serializing_if = "Option::is_none")]

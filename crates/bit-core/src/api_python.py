@@ -301,6 +301,11 @@ def main():
     for i in items:
         for k in ("members",):
             i.setdefault(k, [])
+        # (the doc comment is the item's and each member's own field, beside the reference)
+        for x in [i] + i["members"]:
+            d = x.get("reference", {}).pop("doc", None)
+            if d:
+                x["doc"] = d
     print(json.dumps({"items": items, "problems": problems}))
 
 

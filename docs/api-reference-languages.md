@@ -112,6 +112,69 @@ bitx's tests check these schemas with legacy's own deserializer.
 | `implementedByConsumers` | an interface, Protocol or trait that consumers implement |
 | `target` | what a re-export names |
 
+## bitx's own API model: `api.json`
+
+Beside `schema.json`, each build records the API in bitx's own model. The workspace UI's API tab renders this model
+(`start --next`), so a scope UI can reuse that tab's components as they are.
+
+| | |
+|---|---|
+| Artifact | `api` |
+| File | `artifacts/api.json` |
+| Task | `teambit.semantics/schema` / `ExtractApi` |
+| Recorded by | `tag --build` and `sign`, for Python, Java and Rust; for JavaScript and TypeScript in builds bitx compiles itself |
+
+`ExtractApi` is a task name of its own because legacy reads the first file of the `ExtractSchema` task's artifacts as
+the schema.
+
+```json
+{
+  "format": "bitx-api/1",
+  "language": "python",
+  "mainFile": "src/acme_ledger/__init__.py",
+  "items": [
+    {
+      "name": "Amount", "kind": "class", "signature": "class Amount", "summary": "class Amount",
+      "file": "src/acme_ledger/__init__.py", "typeOnly": false,
+      "doc": "An amount of money, in cents.", "release": null,
+      "members": [
+        { "name": "add", "kind": "method", "signature": "add(other: 'Amount'): 'Amount'", "static": false, "internal": false,
+          "from": null, "release": null, "doc": "Adds two amounts of the same currency.",
+          "reference": { "declaration": "def add(self, other: 'Amount') -> 'Amount'", "line": 22,
+                         "params": [{ "name": "other", "type": "'Amount'" }], "type": "'Amount'" } }
+      ],
+      "reference": { "declaration": "@dataclass\nclass Amount", "line": 16, "decorators": ["@dataclass"] }
+    }
+  ],
+  "problems": []
+}
+```
+
+Item fields:
+
+- `name`, `kind`, `signature`, `summary`, `file`, `typeOnly`, `doc`, `release` and `members`: the workspace UI's
+  `ApiItem`. `kind` is the reader's: `function`, `class`, `interface`, `enum`, `variable`, `type`, plus Rust's
+  `struct`, `trait`, `macro` and `re-export`.
+- `consumerImplemented` (optional): an interface, Protocol or trait that consumers implement.
+
+Member fields:
+
+- `name`, `kind`, `signature`, `static`, `internal`, `from`, `release` and `doc`: the workspace UI's `ApiMember`.
+  Member kinds: `constructor`, `method`, `getter`, `property`, plus Rust's `field`, `variant`, `member`, `impl` and
+  `required`.
+
+Always present:
+
+- `signature`: bitx's comparison form (`name(a: T, b?: U): R`). For Rust it is the declaration itself.
+
+Optional:
+
+- `reference.declaration`: the declaration as the language writes it.
+- `reference.line`.
+- `reference.params`: each with `name`, `type`, `default`, `optional` and `rest`.
+- `reference.type`: a function's return type, or a field's type.
+- `reference.decorators`.
+
 ## Proposal: what Bit Cloud's API Reference would need
 
 The scope UI is being redone, so these are small additions to the schema and its renderers. All of them are backward

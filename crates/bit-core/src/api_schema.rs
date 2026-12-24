@@ -40,6 +40,44 @@ pub fn api_schema(component: &Value, main_file: &str, language: &str, items: &[A
     })
 }
 
+/// bitx's API artifact (`artifacts/api.json`, task `ExtractApi` of teambit.semantics/schema): the API in bitx's own
+/// model, as the workspace UI's API tab reads it (`start --next`'s `/api` - the same fields, so a scope UI can render
+/// it with the workspace UI's components), with the component's `language` and each item's and member's
+/// `reference` (its declaration as written, line, parameters, type, decorators) beside. Format `bitx-api/1`.
+pub const API_ARTIFACT: (&str, &str, &str) = ("api", "ExtractApi", "artifacts/api.json");
+
+/// The `api.json` model (`API_ARTIFACT`): `language` is the component's (`python`, `java`, `rust`, `typescript`,
+/// `javascript`).
+pub fn api_model(language: &str, main_file: &str, items: &[ApiItem], problems: &[(String, String)]) -> Value {
+    let reference = |r: &ApiReference| if r.is_empty() { Value::Null } else { serde_json::to_value(r).unwrap_or(Value::Null) };
+    json!({
+        "format": "bitx-api/1",
+        "language": language,
+        "mainFile": main_file,
+        "items": items.iter().map(|i| {
+            let mut v = json!({
+                "name": i.name, "kind": i.kind, "signature": i.signature, "summary": i.summary, "file": i.file, "typeOnly": i.type_only,
+                "doc": i.doc, "release": i.release,
+                "members": i.members.iter().map(|m| {
+                    let mut v = json!({ "name": m.name, "kind": m.kind, "signature": m.signature, "static": m.is_static, "internal": m.internal, "from": m.from, "release": m.release, "doc": m.doc });
+                    if !m.reference.is_empty() {
+                        v["reference"] = reference(&m.reference);
+                    }
+                    v
+                }).collect::<Vec<_>>(),
+            });
+            if i.consumer_implemented {
+                v["consumerImplemented"] = json!(true);
+            }
+            if !i.reference.is_empty() {
+                v["reference"] = reference(&i.reference);
+            }
+            v
+        }).collect::<Vec<_>>(),
+        "problems": problems,
+    })
+}
+
 /// The schema text as legacy's task writes it: `JSON.stringify(schema, null, 2)`.
 pub fn api_schema_text(component: &Value, main_file: &str, language: &str, items: &[ApiItem]) -> String {
     crate::json::stringify_indent(&api_schema(component, main_file, language, items), 2).unwrap_or_default()
@@ -102,7 +140,7 @@ fn params(ps: &[ApiParam], loc: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn function(name: &str, signature: String, r: &ApiReference, file: &str, modifiers: &[&str]) -> Value {
+fn function(name: &str, signature: String, r: &ApiReference, doc: Option<&str>, file: &str, modifiers: &[&str]) -> Value {
     let loc = location(file, r.line);
     let node = json!({
         "__schema": "FunctionLikeSchema",
@@ -113,7 +151,7 @@ fn function(name: &str, signature: String, r: &ApiReference, file: &str, modifie
         "returnType": type_node(r.ty.as_deref(), &loc),
         "modifiers": modifiers,
     });
-    with_doc(node, r.doc.as_deref(), &loc)
+    with_doc(node, doc, &loc)
 }
 
 /// The declaration as written, else bitx's comparison form (a Rust item's is already its own).
@@ -153,7 +191,7 @@ fn item_node(item: &ApiItem, component_language: &str) -> Value {
     let class_members = || -> Vec<Value> { visible().filter_map(|m| class_member(m, &item.file, name, language)).collect() };
     let mut extra = json!({});
     let node = match item.kind.as_str() {
-        "function" => function(name, signature, r, &item.file, &[]),
+        "function" => function(name, signature, r, item.doc.as_deref(), &item.file, &[]),
         "class" | "struct" => json!({ "__schema": "ClassSchema", "location": loc, "signature": signature, "name": name, "members": class_members() }),
         "interface" | "trait" => json!({ "__schema": "InterfaceSchema", "location": loc, "signature": signature, "name": name, "members": class_members() }),
         // its constants as enum members, then its methods, fields and implemented traits as a class's (the reference
@@ -177,7 +215,7 @@ fn item_node(item: &ApiItem, component_language: &str) -> Value {
     if item.consumer_implemented {
         extra["implementedByConsumers"] = json!(true);
     }
-    let node = with_doc(node, r.doc.as_deref(), &loc);
+    let node = with_doc(node, item.doc.as_deref(), &loc);
     with_native(node, language, &native_kind(item, language), r, extra)
 }
 
@@ -204,7 +242,7 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
                 "modifiers": [],
             })
         }
-        "method" | "required" if m.signature.contains('(') => function(&m.name, member_signature("method", owner, &decl), r, file, if m.is_static { &["static"] } else { &[] }),
+        "method" | "required" if m.signature.contains('(') => function(&m.name, member_signature("method", owner, &decl), r, m.doc.as_deref(), file, if m.is_static { &["static"] } else { &[] }),
         "getter" => json!({ "__schema": "GetAccessorSchema", "location": loc, "signature": member_signature("getter", owner, &decl), "name": m.name, "type": type_node(r.ty.as_deref(), &loc) }),
         // `impl Trait for Type`: the trait, as its type
         "impl" => {
@@ -222,7 +260,7 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
     if m.is_static {
         extra["static"] = json!(true);
     }
-    let node = with_doc(node, r.doc.as_deref(), &loc);
+    let node = with_doc(node, m.doc.as_deref(), &loc);
     Some(with_native(node, language, &m.kind, r, extra))
 }
 
@@ -250,7 +288,7 @@ fn enum_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Option
         // (a `#[non_exhaustive]` enum's variants are `member`s: matches elsewhere can't be exhaustive)
         extra["exhaustive"] = json!(true);
     }
-    let node = with_doc(node, r.doc.as_deref(), &loc);
+    let node = with_doc(node, m.doc.as_deref(), &loc);
     Some(with_native(node, language, if language == "rust" { "variant" } else { "constant" }, r, extra))
 }
 
@@ -457,5 +495,14 @@ mod tests {
         assert_eq!(member(pricing, "price")["native"]["required"], true);
         assert!(member(pricing, "discount")["native"]["required"].is_null());
         assert_eq!(export(&schema, "join")["native"]["kind"], "macro");
+
+        // bitx's own model (`api.json`): the workspace UI's API tab's fields, the reference beside
+        let model = api_model("rust", "src/lib.rs", &items, &[]);
+        assert_eq!((model["format"].as_str(), model["language"].as_str(), model["mainFile"].as_str()), (Some("bitx-api/1"), Some("rust"), Some("src/lib.rs")));
+        let item = model["items"].as_array().unwrap().iter().find(|i| i["name"] == "Money").unwrap();
+        assert_eq!((item["kind"].as_str(), item["doc"].as_str(), item["typeOnly"].as_bool()), (Some("struct"), Some("An amount of money."), Some(false)));
+        let add = item["members"].as_array().unwrap().iter().find(|m| m["name"] == "add").unwrap();
+        assert_eq!((add["signature"].as_str(), add["static"].as_bool(), add["doc"].as_str()), (Some("fn add(&self, other: &Money) -> Money"), Some(false), Some("Adds two amounts.")));
+        assert_eq!(add["reference"]["params"][0]["name"], "other");
     }
 }

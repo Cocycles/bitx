@@ -661,10 +661,11 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
                 None if m.ty.is_empty() => key.clone(),
                 None => format!("{key}: {}", m.ty),
             };
-            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None, reference: member_reference(m, &t.name) }
+            ApiMember { name: key, kind: m.kind.to_string(), signature, is_static: m.is_static, internal: false, from: None, release: None, doc: m.doc.clone(), reference: member_reference(m, &t.name) }
         })
         .collect();
-    let reference = ApiReference { doc: t.doc.clone(), declaration: Some(with_mods(&t.mods, t.written.as_deref().unwrap_or(&t.header))), line: t.line, decorators: t.annots.clone(), ..Default::default() };
+    let doc = t.doc.clone();
+    let reference = ApiReference { declaration: Some(with_mods(&t.mods, t.written.as_deref().unwrap_or(&t.header))), line: t.line, decorators: t.annots.clone(), ..Default::default() };
     ApiItem {
         name: t.name,
         kind: t.kind.to_string(),
@@ -673,6 +674,7 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
         summary: t.header,
         consumer_implemented: t.kind == "interface",
         members,
+        doc,
         reference,
         ..Default::default()
     }
@@ -688,7 +690,7 @@ fn with_mods(mods: &[String], rest: &str) -> String {
 }
 
 /// A member's API reference: its declaration as Java writes it (`public static String fmt(int amount, String... rest)`),
-/// its parameters, its type, its Javadoc and line.
+/// its parameters, its type and line.
 fn member_reference(m: &Member, type_name: &str) -> ApiReference {
     let simple = type_name.rsplit('.').next().unwrap_or(type_name);
     let (declaration, params) = match &m.params {
@@ -703,7 +705,7 @@ fn member_reference(m: &Member, type_name: &str) -> ApiReference {
         None if m.ty.is_empty() => (m.name.clone(), Vec::new()),
         None => (with_mods(&m.mods, &format!("{} {}", m.ty, m.name)), Vec::new()),
     };
-    ApiReference { doc: m.doc.clone(), declaration: Some(declaration), line: m.line, params, ty: (!m.ty.is_empty()).then(|| m.ty.clone()), decorators: m.annots.clone() }
+    ApiReference { declaration: Some(declaration), line: m.line, params, ty: (!m.ty.is_empty()).then(|| m.ty.clone()), decorators: m.annots.clone() }
 }
 
 #[cfg(test)]
