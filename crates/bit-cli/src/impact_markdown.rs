@@ -415,7 +415,7 @@ fn types_notes(r: &Impact) -> String {
             md.push_str(&format!("> ⚠️ {} with inferred types {} compared: {}\n\n", plural(n, "export"), if n == 1 { "wasn't" } else { "weren't" }, list.join(", ")));
         }
         for (id, why) in &t.partial {
-            md.push_str(&format!("> ⚠️ {}: API {} ({})\n\n", code(bare(id)), bit_core::api::NOT_FULLY_ANALYSED, text(why)));
+            md.push_str(&format!("> ⚠️ {}: API {} ({})\n\n", code(bare(id)), bit_core::api::partial_label(why), text(why)));
         }
     }
     md

@@ -16,6 +16,20 @@ ROOT = sys.argv[1]
 MAIN = sys.argv[2]
 problems = []
 parsed = {}
+EMPTY = ({}, None, {})
+# each module's API, read once: a package's modules import each other many times over (`from .core import a`,
+# `from .core import b`...), and re-reading the target per import is exponential in the import depth
+apis = {}
+# the modules being read. An import cycle back into one reads what it has so far (`provisional`, empty at first), and
+# the module the cycle returns to is read again until that stops changing - every module of the cycle then sees
+# the others' names whatever the order they're imported in. A result that read a module of a cycle still being read
+# isn't final: kept only while nothing it read has changed since (`tentative`, by `generation`)
+reading = set()
+provisional = {}
+tentative = {}
+generation = [0]
+# per module being read: the modules still being read its result depends on
+cuts = []
 
 
 def rel(path):
@@ -145,10 +159,58 @@ def module_file(base_dir, module, level):
     return None
 
 
-def module_api(path, depth=0):
+def depends_on(modules):
+    if cuts:
+        cuts[-1].update(modules)
+
+
+def module_api(path):
     """name -> item for what the module defines and re-exports from its own package; and its __all__."""
+    key = os.path.realpath(path)
+    if key in apis:
+        return apis[key]
+    if key in reading:
+        depends_on({key})
+        return provisional.get(key, EMPTY)
+    t = tentative.get(key)
+    if t is not None and t[0] == generation[0]:
+        depends_on(t[2])
+        return t[1]
+    reading.add(key)
+    cycled = False
+    try:
+        # (a cycle's names settle within a few rounds - one per module of it at most: bounded all the same)
+        for _ in range(32):
+            cuts.append(set())
+            try:
+                result = read_module_api(path)
+            finally:
+                on = cuts.pop()
+            if key in on:
+                cycled = True
+                if result != provisional.get(key, EMPTY):
+                    provisional[key] = result
+                    generation[0] += 1
+                    continue
+            break
+    finally:
+        reading.discard(key)
+        provisional.pop(key, None)
+    on.discard(key)
+    if cycled:
+        # (what was read while it was provisional is stale now)
+        generation[0] += 1
+    if on:
+        tentative[key] = (generation[0], result, on)
+        depends_on(on)
+    else:
+        apis[key] = result
+    return result
+
+
+def read_module_api(path):
     tree = parse(path)
-    if tree is None or depth > 8:
+    if tree is None:
         return {}, None, {}
     defs = {}
     foreign = {}
@@ -187,7 +249,7 @@ def module_api(path, depth=0):
                     if sub is not None:
                         defs[a.asname or a.name] = {"name": a.asname or a.name, "kind": "module", "signature": "module " + (a.asname or a.name), "file": rel(sub), "summary": "module"}
                 continue
-            sub_defs, sub_all, _ = module_api(target, depth + 1)
+            sub_defs, sub_all, _ = module_api(target)
             for a in s.names:
                 if a.name == "*":
                     names = sub_all if sub_all is not None else [n for n in sub_defs if not n.startswith("_")]
@@ -225,7 +287,12 @@ def main():
     for i in items:
         for k in ("members",):
             i.setdefault(k, [])
-    print(json.dumps({"items": items, "problems": problems}))
+    # (a module of an import cycle is read more than once: its problems said once)
+    said = []
+    for p in problems:
+        if p not in said:
+            said.append(p)
+    print(json.dumps({"items": items, "problems": said}))
 
 
 main()

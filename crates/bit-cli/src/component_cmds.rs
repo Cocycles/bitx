@@ -1238,12 +1238,23 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
                 p.finish();
             }
             let r = r?;
-            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> =
-                r.seeds.iter().map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default()))).collect();
+            // (a component whose API wasn't read - its reader stopped - couldn't be compared: said, not "no change")
+            let unread: Vec<(String, String)> = r.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
+            let changes: Vec<(bit_core::models::ComponentId, Option<Vec<bit_core::api::ApiChange>>)> = r
+                .seeds
+                .iter()
+                .filter(|id| !unread.iter().any(|(u, _)| *u == id.to_string()))
+                .map(|id| (id.clone(), Some(r.api_changes.get(&id.to_string()).cloned().unwrap_or_default())))
+                .collect();
+            if !json_out {
+                for (id, why) in &unread {
+                    println!(" {} {}", st.yellow("⚠"), format!("{id}: API not compared - {why}"));
+                }
+            }
             if changes.is_empty() {
                 if json_out {
                     println!("[]");
-                } else {
+                } else if unread.is_empty() {
                     println!(" {} {}", st.dim("·"), st.dim(&format!("no component changed since {label}")));
                 }
                 return Ok(());
@@ -1618,7 +1629,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("\n {n}");
     }
     for (id, why) in r.types.iter().flat_map(|t| t.partial.iter()) {
-        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::NOT_FULLY_ANALYSED));
+        println!("\n {} {}", st.yellow("⚠"), format!("{id}: API {} - {why}", bit_core::api::partial_label(why)));
     }
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
