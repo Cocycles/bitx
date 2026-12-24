@@ -16,6 +16,11 @@ ROOT = sys.argv[1]
 MAIN = sys.argv[2]
 problems = []
 parsed = {}
+# each module's API, read once: a package's modules import each other many times over (`from .core import a`,
+# `from .core import b`...), and re-reading the target per import is exponential in the import depth
+apis = {}
+# the modules being read: an import cycle back into one reads it as empty, rather than recursing
+reading = set()
 
 
 def rel(path):
@@ -145,10 +150,24 @@ def module_file(base_dir, module, level):
     return None
 
 
-def module_api(path, depth=0):
+def module_api(path):
     """name -> item for what the module defines and re-exports from its own package; and its __all__."""
+    key = os.path.realpath(path)
+    if key in apis:
+        return apis[key]
+    if key in reading:
+        return {}, None, {}
+    reading.add(key)
+    try:
+        apis[key] = read_module_api(path)
+    finally:
+        reading.discard(key)
+    return apis[key]
+
+
+def read_module_api(path):
     tree = parse(path)
-    if tree is None or depth > 8:
+    if tree is None:
         return {}, None, {}
     defs = {}
     foreign = {}
@@ -187,7 +206,7 @@ def module_api(path, depth=0):
                     if sub is not None:
                         defs[a.asname or a.name] = {"name": a.asname or a.name, "kind": "module", "signature": "module " + (a.asname or a.name), "file": rel(sub), "summary": "module"}
                 continue
-            sub_defs, sub_all, _ = module_api(target, depth + 1)
+            sub_defs, sub_all, _ = module_api(target)
             for a in s.names:
                 if a.name == "*":
                     names = sub_all if sub_all is not None else [n for n in sub_defs if not n.startswith("_")]

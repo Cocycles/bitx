@@ -277,9 +277,10 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
             python_names.insert(normalize_python_name(&name), v.clone());
         }
         if let Some((old, span)) = pyproject_version(&src) {
-            // (one that isn't semver - dagster's `1!0+dev` placeholder its release sets, pinned by its other projects
-            // as it is - stays: bitx's version is recorded, not written)
-            if old != version && crate::semver::Semver::parse(&old).is_some() {
+            // (one that isn't semver, or PEP 440 said in it - dagster's `1!0+dev` placeholder its release sets, pinned
+            // by its other projects as it is - stays: bitx's version is recorded, not written)
+            let said = crate::pep440::to_semver(&old).unwrap_or_else(|| old.clone());
+            if said != version && crate::semver::Semver::parse(&said).is_some() {
                 edits.set(&pyproject_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
             }
             continue;

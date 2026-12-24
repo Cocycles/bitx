@@ -119,6 +119,21 @@ fn a_tag_writes_pyproject_versions_and_the_pins_on_them_follow() {
 }
 
 #[test]
+fn a_pep440_pre_release_version_is_tagged_from_not_from_scratch() {
+    let h = mixed_workspace();
+    // a release candidate, as Python writes it: read as 1.3.0-rc.1, not as a version that isn't one
+    h.write("py/money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.3.0rc1\" # the release\n");
+    git(&h, &["commit", "-qam", "rc"]);
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/acme-money")["version"], "1.3.0-rc.1", "{v}");
+    // its first tag: the release it's a candidate for, written back
+    let out = h.bit("tag -m first");
+    assert!(out.contains("1.3.0") && !out.contains("0.0.1"), "{out}");
+    let money = h.read("py/money/pyproject.toml");
+    assert!(money.contains("version = \"1.3.0\" # the release"), "{money}");
+}
+
+#[test]
 fn a_python_projects_generated_files_are_not_its_files() {
     let h = mixed_workspace();
     // what an editable install and running it leave behind, with no .gitignore to say so

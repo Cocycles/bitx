@@ -7224,6 +7224,11 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
             let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            // a reader stopped (a Python project's past its time limit): nothing read isn't an API with nothing in it -
+            // compared, every export would read as removed
+            if let Some((_, why)) = now.problems.iter().chain(before.problems.iter()).find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)) {
+                return Err(unreadable(why.clone()));
+            }
             Ok((id, Some(package_diff(&before, &now))))
         })
         .collect::<Result<Vec<_>>>()?;

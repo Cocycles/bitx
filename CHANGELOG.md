@@ -11,6 +11,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
 
+### Fixed
+
+- Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
+  import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
+  second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
+  minute, it stops and says so, and `tag` asks for the release type (`--patch`, `--minor`, `--major`) rather than
+  reading the API as empty.
+- Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
+  is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
+  `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`
+  (`2.0.0+post.1`), so the next tag comes after it (`2.0.1`) rather than before it.
+
 ## [0.1.0-beta.5] - 2026-12-23
 
 Speed and install correctness from large workspaces since beta.4. `lint` lints envs side by side, `run` starts without
