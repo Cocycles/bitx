@@ -32,6 +32,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Python project's tests are what its own pytest runs: none in a folder of another project under it (an example
+  app with its own pyproject.toml, setup.py or setup.cfg, whose conftest imports its own package), and only those
+  under its configured `testpaths` - in `bitx test`, `ci verify` and builds - instead of every test-named file.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

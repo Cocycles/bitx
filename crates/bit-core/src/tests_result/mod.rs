@@ -297,6 +297,15 @@ pub enum PytestReport {
 pub struct PytestConfig {
     pub rootdir: std::path::PathBuf,
     pub addopts: Vec<String>,
+    /// where its configuration says its tests are (`testpaths`: relative to the rootdir, globs allowed)
+    pub testpaths: Vec<String>,
+}
+
+/// What bitx reads of a pytest configuration file.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Settings {
+    addopts: Vec<String>,
+    testpaths: Vec<String>,
 }
 
 /// `key` of `[section]` in an ini file (`key = value` or `key: value`, continuation lines indented); None when the
@@ -344,19 +353,23 @@ fn ini_value(src: &str, section: &str, key: &str) -> Option<String> {
 /// (one given with `-c`) its suffix; None when it isn't pytest's configuration (a tox.ini without `[pytest]`, a
 /// pyproject.toml without `[tool.pytest]` / `[tool.pytest.ini_options]`). pytest.toml, .pytest.toml, pytest.ini and
 /// .pytest.ini always are, even empty.
-fn load_config(path: &Path) -> Option<Vec<String>> {
+fn load_config(path: &Path) -> Option<Settings> {
     let src = std::fs::read_to_string(path).ok()?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let toml_addopts = |t: &toml::Value| match t.get("addopts") {
-        Some(toml::Value::String(s)) => shell_words(s),
+    let toml_list = |t: &toml::Value, key: &str, split: fn(&str) -> Vec<String>| match t.get(key) {
+        Some(toml::Value::String(s)) => split(s),
         Some(toml::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         _ => Vec::new(),
     };
+    let toml_addopts = |t: &toml::Value| Settings { addopts: toml_list(t, "addopts", shell_words), testpaths: toml_list(t, "testpaths", |s| s.split_whitespace().map(String::from).collect()) };
     let tool_pytest = |doc: &toml::Value| {
         let tool = doc.get("tool").and_then(|t| t.get("pytest"))?;
         Some(toml_addopts(tool.get("ini_options").unwrap_or(tool)))
     };
-    let ini = |section: &str| ini_value(&src, section, "addopts").map(|v| shell_words(&v));
+    let ini = |section: &str| {
+        let addopts = ini_value(&src, section, "addopts")?;
+        Some(Settings { addopts: shell_words(&addopts), testpaths: ini_value(&src, section, "testpaths").unwrap_or_default().split_whitespace().map(String::from).collect() })
+    };
     match name.as_str() {
         "pytest.toml" | ".pytest.toml" => Some(toml::from_str::<toml::Value>(&src).ok().and_then(|d| d.get("pytest").map(toml_addopts)).unwrap_or_default()),
         "pytest.ini" | ".pytest.ini" => Some(ini("pytest").unwrap_or_default()),
@@ -380,7 +393,7 @@ const PYTEST_CONFIG_NAMES: &[&str] = &["pytest.toml", ".pytest.toml", "pytest.in
 
 /// pytest's `locate_config`: from each of `dirs` up, the first directory with a configuration file - the rootdir,
 /// and its options; else the first pyproject.toml it passed, without one, as the rootdir.
-fn locate_config(dirs: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, Vec<String>)> {
+fn locate_config(dirs: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, Settings)> {
     let mut pyproject: Option<std::path::PathBuf> = None;
     for dir in dirs {
         for base in dir.ancestors() {
@@ -398,7 +411,7 @@ fn locate_config(dirs: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, Vec
             }
         }
     }
-    pyproject.map(|d| (d, Vec::new()))
+    pyproject.map(|d| (d, Settings::default()))
 }
 
 /// pytest's rootdir and configured options for a run of `specs` (relative to the workspace `root`, run from it), as
@@ -439,26 +452,27 @@ fn pytest_config_with(root: &Path, specs: &[String], env_addopts: Option<&str>) 
         });
     }
     let ancestor = ancestor.unwrap_or_else(|| root.to_path_buf());
-    let (mut rootdir, mut addopts) = if let Some(file) = value_of(&["-c", "--config-file"]) {
+    let (mut rootdir, settings) = if let Some(file) = value_of(&["-c", "--config-file"]) {
         let file = root.join(file);
         let opts = load_config(&file).unwrap_or_default();
         (if file.is_file() { file.parent().map(Path::to_path_buf).unwrap_or_else(|| ancestor.clone()) } else { ancestor.clone() }, opts)
     } else if let Some(found) = locate_config(std::slice::from_ref(&ancestor)) {
         found
     } else if let Some(d) = ancestor.ancestors().find(|d| d.join("setup.py").is_file()) {
-        (d.to_path_buf(), Vec::new())
+        (d.to_path_buf(), Settings::default())
     } else if let Some(found) = (dirs.len() > 1 || dirs.first() != Some(&ancestor)).then(|| locate_config(&dirs)).flatten() {
         found
     } else {
         let common = root.ancestors().find(|x| ancestor.starts_with(x)).map(Path::to_path_buf);
-        (common.filter(|c| c.parent().is_some()).unwrap_or_else(|| ancestor.clone()), Vec::new())
+        (common.filter(|c| c.parent().is_some()).unwrap_or_else(|| ancestor.clone()), Settings::default())
     };
     if let Some(d) = value_of(&["--rootdir"]) {
         // (environment variables in it expanded, as pytest does)
         rootdir = root.join(expand_vars(&d, &|k| std::env::var(k).ok()));
     }
+    let Settings { mut addopts, testpaths } = settings;
     addopts.extend(env);
-    PytestConfig { rootdir, addopts }
+    PytestConfig { rootdir, addopts, testpaths }
 }
 
 /// `$NAME` and `${NAME}` replaced by their values (`var`), as Python's os.path.expandvars: an unknown one left as it is.
@@ -547,6 +561,45 @@ pub fn pytest_report(config: &PytestConfig, root: &Path, ours: std::path::PathBu
         Some(p) => PytestReport::Theirs(root.join(p)),
         None => PytestReport::Ours(ours),
     }
+}
+
+/// The test files of a Python project in `dir` (relative to it) its own pytest runs: none in a folder of another project
+/// under it (its own pyproject.toml, setup.py or setup.cfg - an example app, a component or not: its tests need its
+/// own install, its conftest imports its own package), and only those under its configuration's `testpaths` when
+/// that configuration is the project's own (its rootdir the project's folder, where pytest applies testpaths).
+pub fn pytest_collects(dir: &Path, files: Vec<String>) -> Vec<String> {
+    let nested_project = |f: &str| {
+        let mut p = Path::new(f).parent();
+        while let Some(d) = p.filter(|d| !d.as_os_str().is_empty()) {
+            if ["pyproject.toml", "setup.py", "setup.cfg"].iter().any(|m| dir.join(d).join(m).is_file()) {
+                return true;
+            }
+            p = d.parent();
+        }
+        false
+    };
+    let files: Vec<String> = files.into_iter().filter(|f| !nested_project(f)).collect();
+    if files.is_empty() {
+        return files;
+    }
+    let config = pytest_config(dir, &files);
+    if config.testpaths.is_empty() || config.rootdir != dir {
+        return files;
+    }
+    let under: Vec<globset::GlobMatcher> = config.testpaths.iter().filter_map(|t| globset::Glob::new(t.trim_start_matches("./").trim_end_matches('/')).ok().map(|g| g.compile_matcher())).collect();
+    files
+        .into_iter()
+        .filter(|f| {
+            let mut p = Some(Path::new(f.as_str()));
+            while let Some(x) = p.filter(|x| !x.as_os_str().is_empty()) {
+                if under.iter().any(|g| g.is_match(x)) {
+                    return true;
+                }
+                p = x.parent();
+            }
+            false
+        })
+        .collect()
 }
 
 /// `to` relative to the directory `from`, `..` where it's outside (both absolute, compared as written).
@@ -1136,6 +1189,32 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         std::fs::write(ws.join("money/.pytest.toml"), "[pytest]\naddopts = \"-p no:junitxml\"\n").unwrap();
         let c = pytest_config_with(&ws, &specs, None);
         assert_eq!((c.rootdir.clone(), pytest_report(&c, &ws, ours.clone())), (ws.join("money"), PytestReport::Off));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_python_projects_tests_are_what_its_own_pytest_runs() {
+        // (a web framework's layout: the root project's tests under its testpaths; example apps, each its own project
+        // with a conftest importing its own package, under it; a docs folder with a test-named file)
+        let dir = std::env::temp_dir().join(format!("bitx-pytest-collects-{}", uuid::Uuid::new_v4().simple()));
+        for f in ["tests/test_app.py", "tests/conftest.py", "examples/js/tests/test_js.py", "examples/js/tests/conftest.py", "examples/tutorial/tests/test_t.py", "docs/test_doc.py"] {
+            std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        std::fs::write(dir.join("examples/js/pyproject.toml"), "[project]\nname = \"js\"\n").unwrap();
+        std::fs::write(dir.join("examples/tutorial/setup.py"), "").unwrap();
+        let files = || ["docs/test_doc.py", "examples/js/tests/test_js.py", "examples/tutorial/tests/test_t.py", "tests/test_app.py"].map(String::from).to_vec();
+        // no testpaths: all but the nested projects'
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"web\"\n").unwrap();
+        assert_eq!(pytest_collects(&dir, files()), vec!["docs/test_doc.py", "tests/test_app.py"]);
+        // its testpaths
+        std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"web\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n").unwrap();
+        assert_eq!(pytest_collects(&dir, files()), vec!["tests/test_app.py"]);
+        std::fs::write(dir.join("pytest.ini"), "[pytest]\ntestpaths = te*\n    docs\n").unwrap();
+        assert_eq!(pytest_collects(&dir, files()), vec!["docs/test_doc.py", "tests/test_app.py"]);
+        // a configuration above the project (its rootdir not the project's folder): its testpaths don't apply here
+        let sub = dir.join("docs");
+        assert_eq!(pytest_collects(&sub, vec!["test_doc.py".to_string()]), vec!["test_doc.py"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

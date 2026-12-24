@@ -1975,5 +1975,5 @@ fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
         })
         .collect();
     out.sort();
-    out
+    env.select_tests(dir, out)
 }

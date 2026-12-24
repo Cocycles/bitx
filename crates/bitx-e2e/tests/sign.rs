@@ -1119,3 +1119,40 @@ fn sign_records_a_maven_modules_test_results() {
     assert_eq!(files[0]["pass"], 1);
     junit_artifact(&h, &scope, &data);
 }
+
+/// The root project of a web framework's layout (its testpaths; example apps under it, projects of their own whose
+/// conftest imports their own package): its build runs and records only what its own pytest runs.
+#[test]
+fn sign_records_only_the_tests_the_projects_own_pytest_runs() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("pyproject.toml", "[project]\nname = \"webby\"\nversion = \"1.0.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+    h.write("src/webby/__init__.py", "def hello() -> str:\n    return 'hi'\n");
+    h.write("tests/test_app.py", "from webby import hello\n\n\ndef test_hello():\n    assert hello() == 'hi'\n");
+    h.write("examples/js/pyproject.toml", "[project]\nname = \"js-example\"\nversion = \"0.1.0\"\n");
+    h.write("examples/js/js_example/__init__.py", "");
+    h.write("examples/js/tests/conftest.py", "import js_example\n");
+    h.write("examples/js/tests/test_js.py", "def test_js():\n    assert True\n");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/webby"));
+    let id = format!("{R}/webby@{}", comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")));
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let tests = recorded_tests(&builder_data(&v));
+    let files: Vec<&str> = tests["testFiles"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap()).collect();
+    assert_eq!(files, vec!["tests/test_app.py"], "{tests}");
+    assert_eq!(tests["success"], true, "{tests}");
+}

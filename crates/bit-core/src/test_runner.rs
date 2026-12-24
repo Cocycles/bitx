@@ -169,6 +169,11 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
             // a `components` glob's - which runs with its own component)
             .filter(|f| entry.root_dir() != "." || !root_dirs.iter().any(|d| d != "." && f.starts_with(&format!("{d}/"))))
             .collect();
+        // (those its own test runner runs: a Python project's, not a nested project's, under its `testpaths`)
+        let all_specs = match core {
+            Some(e) => e.select_tests(&dir, all_specs),
+            None => all_specs,
+        };
         // a file given by path must be one of its component's spec files (legacy getComponentsByTestFiles)
         for (arg, rel, _) in given.iter().filter(|(_, _, owner)| owner == entry.root_dir()) {
             let in_comp = if entry.root_dir() == "." { rel.as_str() } else { &rel[prefix.len()..] };

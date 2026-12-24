@@ -757,3 +757,41 @@ fn a_gradle_settings_only_root_builds_nothing() {
     assert!(out.ok && out.out.contains("nothing to build in shop"), "{}", out.out);
     assert!(!out.out.contains("build pipeline") && !out.out.contains("loading Bit"), "{}", out.out);
 }
+
+/// A web framework's layout: the root project's pytest configuration names its tests (`testpaths`); example apps
+/// under it are projects of their own (not components: `examples` isn't searched), each with a conftest importing its
+/// own package. `bitx test` runs what the project's own `pytest` runs - its testpaths, never an example's tests.
+#[test]
+fn bitx_test_runs_what_the_projects_own_pytest_runs() {
+    if !has_python() {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    if h.path("package.json").exists() {
+        h.remove("package.json");
+    }
+    enable_languages(&h);
+    h.write("pyproject.toml", "[project]\nname = \"webby\"\nversion = \"1.0.0\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n");
+    h.write("src/webby/__init__.py", "def hello() -> str:\n    return 'hi'\n");
+    h.write("tests/conftest.py", "import pytest\n");
+    h.write("tests/test_app.py", "def test_app():\n    assert True\n");
+    h.write("examples/js/pyproject.toml", "[project]\nname = \"js-example\"\nversion = \"0.1.0\"\n");
+    h.write("examples/js/js_example/__init__.py", "");
+    h.write("examples/js/tests/conftest.py", "import js_example\n");
+    h.write("examples/js/tests/test_js.py", "def test_js():\n    assert True\n");
+    h.write("docs/test_snippets.py", "def test_doc():\n    assert False\n");
+    // pytest in the workspace's venv, as `bitx install` makes it
+    let venv = common::python().args(["-m", "venv", ".venv"]).current_dir(&h.ws).output().unwrap();
+    assert!(venv.status.success(), "{}", String::from_utf8_lossy(&venv.stderr));
+    let pip = if cfg!(windows) { h.ws.join(".venv/Scripts/python.exe") } else { h.ws.join(".venv/bin/python") };
+    let installed = Command::new(&pip).args(["-m", "pip", "install", "-q", "--disable-pip-version-check", "pytest"]).current_dir(&h.ws).output().unwrap();
+    if !installed.status.success() {
+        eprintln!("skipped: pytest couldn't be installed (offline?): {}", String::from_utf8_lossy(&installed.stderr));
+        return;
+    }
+    let out = h.run("test -u");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("1 test file") && !out.out.contains("js_example") && !out.out.contains("test_snippets"), "{}", out.out);
+}
