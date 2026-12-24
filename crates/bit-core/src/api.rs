@@ -359,14 +359,31 @@ fn typed_entry(dir: &Path, main_file: &str, pj: &Value) -> String {
     let declared = ["types", "typings"].iter().filter_map(|k| pj[*k].as_str()).map(|t| t.trim_start_matches("./").to_string());
     if !js {
         // a TypeScript source entry whose package ships hand-written declarations instead (`"types":
-        // "types/index.d.ts"`, checked in, outside the build's output): those are what consumers compile against
-        const BUILD_DIRS: &[&str] = &["dist", "lib", "build", "out", "es", "esm", "cjs", "umd", "dts", "typings-out"];
+        // "types/index.d.ts"`, checked in, outside the build's output): those are what consumers compile against.
+        // Not the build's own declarations (`"types": "distribution/index.d.ts"`, emitted from the source): a tree
+        // without a build (a git revision, a version's files) reads the source, so this one must too - else the two
+        // sides of a comparison are two kinds of entry, and every type they name is a different declaration
+        const BUILD_DIRS: &[&str] = &["dist", "distribution", "lib", "build", "out", "es", "esm", "cjs", "umd", "dts", "typings-out"];
+        let outputs = declaration_output_dirs(dir);
         let hand_written = declared
             .filter(|t| t.ends_with(".d.ts") && !BUILD_DIRS.contains(&t.split('/').next().unwrap_or_default()) && t.contains('/'))
+            .filter(|t| !outputs.iter().any(|o| t.starts_with(&format!("{o}/"))))
             .find(|t| dir.join(t).is_file());
         return hand_written.unwrap_or_else(|| main_file.to_string());
     }
     declaration_beside(main_file).into_iter().chain(declared).find(|f| dir.join(f).is_file()).unwrap_or_else(|| main_file.to_string())
+}
+
+/// Where the package's own TypeScript build writes its declarations, relative to `dir`: its tsconfig.json's
+/// `declarationDir` and `outDir` (`./types-out` → `types-out`). Empty without one.
+fn declaration_output_dirs(dir: &Path) -> Vec<String> {
+    let Some(tsconfig) = std::fs::read_to_string(dir.join("tsconfig.json")).ok().and_then(|t| crate::workspace::jsonc::parse(&t).ok()) else { return Vec::new() };
+    ["declarationDir", "outDir"]
+        .iter()
+        .filter_map(|k| tsconfig["compilerOptions"][*k].as_str())
+        .map(|d| d.replace('\\', "/").trim_start_matches("./").trim_end_matches('/').to_string())
+        .filter(|d| !d.is_empty() && d != "." && !d.starts_with(".."))
+        .collect()
 }
 
 /// The names the package's own TypeScript implements (`class X implements A, ns.B<T>` → `A`, `B`), from its source
@@ -3199,6 +3216,28 @@ mod tests {
         assert!(!new.private);
         let d = package_diff(&old, &new);
         assert_eq!(summary(&d), vec![("Options".to_string(), "removed".to_string(), BREAKING.to_string())], "{d:#?}");
+    }
+
+    /// A TypeScript source entry whose `types` names its own build's declarations (sindresorhus' `distribution/`, a
+    /// tsconfig `outDir`): read from the source whether the build is there or not - a git revision or a version's
+    /// files have no build, and two kinds of entry compared name every type from a different declaration
+    #[test]
+    fn a_source_entry_is_read_from_source_when_types_names_its_build() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-built-types-{}", uuid::Uuid::new_v4().simple()));
+        for (pkg, out_dir, tsconfig) in [("distribution", "distribution", None), ("types-out", "types-out", Some(r#"{ "compilerOptions": { "outDir": "./types-out" } }"#))] {
+            let d = dir.join(pkg);
+            std::fs::create_dir_all(d.join("source")).unwrap();
+            std::fs::create_dir_all(d.join(out_dir)).unwrap();
+            std::fs::write(d.join("source/index.ts"), "export const load = (n: number) => n;\n").unwrap();
+            std::fs::write(d.join(out_dir).join("index.d.ts"), "export declare const load: (n: number) => number;\n").unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{ "name": "lib", "types": "./{out_dir}/index.d.ts" }}"#)).unwrap();
+            if let Some(t) = tsconfig {
+                std::fs::write(d.join("tsconfig.json"), t).unwrap();
+            }
+            let a = package_api("x", &d, "source/index.ts");
+            assert_eq!(a.main_file, "source/index.ts", "{pkg}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// required type parameters added to a class, interface or type alias break references written without them; ones

@@ -50,9 +50,10 @@ process.stdin.on('end', () => {
   }
   for (const [project, group] of groups) {
     let program;
+    let opts;
     const started = Date.now();
     try {
-      const opts = options(ts, project || null);
+      opts = options(ts, project || null);
       program = ts.createProgram(group.flatMap((i) => [i.oldMain, i.newMain]), opts, cachingHost(ts, opts));
     } catch (e) {
       for (const item of group) errors.push({ id: item.id, error: String((e && e.stack) || e) });
@@ -62,7 +63,7 @@ process.stdin.on('end', () => {
     timings.program += judging - started;
     for (const item of group) {
       try {
-        results.push(...judge(ts, item, program));
+        results.push(...judge(ts, item, program, outputDirs(opts, project || null, item.newRoot)));
       } catch (e) {
         errors.push({ id: item.id, error: String((e && e.stack) || e) });
       }
@@ -110,7 +111,20 @@ function options(ts, project) {
   return { ...opts, strictFunctionTypes: true, strictNullChecks: opts.strictNullChecks !== false, noEmit: true, skipLibCheck: true, allowJs: true, declaration: false, composite: false, incremental: false, tsBuildInfoFile: undefined };
 }
 
-function judge(ts, item, program) {
+// The project's build output directories and the source directory they're emitted from, relative to the workspace
+// root (`[["distribution", "source"]]`): a type one tree names from its declarations (`<root>/distribution/types/hooks`)
+// is the type the other names from its source (`<root>/source/types/hooks`)
+function outputDirs(opts, project, root) {
+  if (!opts || !root) return [];
+  const rel = (p) => {
+    const r = path.relative(root, p).replace(/\\/g, '/');
+    return r && !r.startsWith('..') && !path.isAbsolute(r) ? r : null;
+  };
+  const source = opts.rootDir ? rel(opts.rootDir) : project ? rel(path.dirname(project)) : null;
+  return [opts.declarationDir, opts.outDir].filter(Boolean).map(rel).filter((o) => o && o !== source).map((o) => [o, source]);
+}
+
+function judge(ts, item, program, outputs = []) {
   const checker = program.getTypeChecker();
   if (typeof checker.isTypeAssignableTo !== 'function') throw new Error(`typescript ${ts.version} has no isTypeAssignableTo`);
   const exportsOf = (file) => {
@@ -168,7 +182,8 @@ function judge(ts, item, program) {
   const text = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType | ts.TypeFormatFlags.InTypeAlias);
   // both versions are whole trees: their paths mean nothing to a comparison (`import("<old tree>/x").A` is `A` there)
   const roots = [item.oldRoot, item.newRoot].filter(Boolean).map((r) => r.replace(/\\/g, '/'));
-  const norm = (t) => roots.reduce((acc, r) => acc.split(`import("${r}/`).join('import("<root>/'), t);
+  // (and a build's declarations named as the source they're emitted from: `<root>/distribution/x` is `<root>/source/x`)
+  const norm = (t) => outputs.reduce((acc, [o, s]) => acc.split(`import("<root>/${o}/`).join(s ? `import("<root>/${s}/` : 'import("<root>/'), roots.reduce((acc, r) => acc.split(`import("${r}/`).join('import("<root>/'), t));
   // a type naming a declaration of either tree that TypeScript compares by identity, not shape - an enum, a
   // class (private members), a unique symbol - or any named declaration made of them: the old one and the new one
   // never match, even unchanged. Only "it fits" can be trusted across the two copies.
@@ -191,8 +206,12 @@ function judge(ts, item, program) {
     }
     return r;
   };
-  const walkTreeTypes = (t, seen, depth) => {
-    if (!t || depth > 5 || seen.has(t)) return false;
+  // (deeper still, without the memo: only for a type that reads the same in both versions yet doesn't fit)
+  const namesTreeTypesDeep = (t) => !!t && walkTreeTypes(t, new Set(), 0, 40);
+  const walkTreeTypes = (t, seen, depth, limit = 12) => {
+    // (deep enough for a class inside an options object's hooks: `Options` → `hooks` → `Hooks` → `beforeError` → the
+    // array → the hook → its `HTTPError` parameter - each type is walked once, `seen`)
+    if (!t || depth > limit || seen.has(t)) return false;
     seen.add(t);
     // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
     if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
@@ -218,7 +237,7 @@ function judge(ts, item, program) {
       if (predicate && predicate.type) parts.push(predicate.type);
       for (const p of sig.parameters) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
     }
-    return parts.some((x) => walkTreeTypes(x, seen, depth + 1));
+    return parts.some((x) => walkTreeTypes(x, seen, depth + 1, limit));
   };
   // a type as its reasons show it: by the names it's written with, no paths
   const shown = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation);
@@ -342,6 +361,10 @@ function judge(ts, item, program) {
         // each parameter compared contravariantly here: TypeScript compares a method's parameters both ways (method
         // bivariance), so `forHeat(heat: Heat)` → `forHeat(heat: Heat.Low)` passes its assignability
         if (opt !== npt && !namesTreeTypes(opt) && !namesTreeTypes(npt) && !checker.isTypeAssignableTo(opt, npt)) {
+          // the same type written in both trees, its paths aside, naming a type compared by identity deeper than looked:
+          // not "no longer accepted (now the same)" - for a person to judge. (Reading the same without one, an alias it
+          // names changed - `_Config` narrowed: a break)
+          if (canon(norm(text(opt))) === canon(norm(text(npt))) && (namesTreeTypesDeep(opt) || namesTreeTypesDeep(npt))) return { review: `${label}: ${short(shown(opt))} reads the same in both versions; TypeScript compares a type it names by identity across the two versions` };
           return `${label}: ${short(shown(opt))} no longer accepted (now ${short(shown(npt))})`;
         }
         const loss = acceptLoss(opt, npt);
@@ -443,6 +466,10 @@ function judge(ts, item, program) {
     const hasCalls = (t) => checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call).length > 0;
     if (!(owner && change.implementedBy === 'consumers' && hasCalls(o) && hasCalls(n))) {
       const loss = memberLoss(o, n, change, isShape, owner && change.implementedBy === 'package');
+      if (loss && typeof loss === 'object') {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `${loss.review} (TypeScript)`, before: short(ot), after: short(nt) });
+        continue;
+      }
       if (loss) {
         out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
         continue;
