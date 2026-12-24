@@ -1146,20 +1146,7 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
     ws_config?.as_object()?.keys().find(|k| k.split('@').next() == Some(env) && k.contains('@')).cloned()
 }
 
-/// The env (without a version) a versioned component's version records, from the local scope: None when it can't be
-/// read.
-fn recorded_env(scope_path: &Path, id: &crate::models::ComponentId, version: &str) -> Option<String> {
-    if version.is_empty() {
-        return None;
-    }
-    let repo = crate::repo::Repository::open(scope_path).ok()?;
-    let model = crate::models::ModelComponent::load(&repo, id).ok()??;
-    let v = crate::models::Version::load(&repo, &model.resolve(version)?).ok()??;
-    crate::snap::env_of(&v.value).map(|e| e.split('@').next().unwrap_or(&e).to_string())
-}
-
-/// `recorded`: the env a versioned component's version records ([`recorded_env`]), None when new or unknown.
-fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, ws_config: Option<&Value>, new: bool, recorded: Option<&str>) -> Vec<(String, Value)> {
+fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, ws_config: Option<&Value>, new: bool) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     // a Java build's workspace-root component: legacy's root env (its files are built by its modules' builds)
     if d.source == JAVA_ROOT {
@@ -1174,10 +1161,9 @@ fn implied_config(root: &Path, d: &Discovered, id: &crate::models::ComponentId, 
     // core env, a crate what it recorded before bitx had core envs - its version's env stays as it was
     // (not over an env its component.json or a variant aimed at it sets: as before core envs had versions, then)
     // (an env set elsewhere is left to it: neither the implied env nor the bare core id written over it)
-    // (nor over another env its version records - `bitx env set` to Node, then a tag: it stays on the env it recorded)
     let elsewhere = core_t.is_some() && crate::core_envs::env_configured_elsewhere(root, ws_config, id, &d.path);
     let implied_core = if new && core_t.is_some() && !elsewhere { Some(crate::core_envs::implied_env_config(root, &root.join(&d.path), true)).filter(|c| !c.is_empty()) } else { None };
-    let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id).filter(|c| new || recorded.is_none_or(|r| r == c));
+    let core = core_t.filter(|t| *t != crate::toolchain::Toolchain::Cargo && !elsewhere).map(crate::core_envs::env_id);
     let env = if implied_core.is_some() { None } else { core.or_else(|| pj["bit"]["env"].as_str().map(String::from)) };
     out.extend(implied_core.unwrap_or_default());
     let env = env.or_else(|| {
@@ -1605,8 +1591,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         let Some(e) = entries.get_mut(&d.path) else { continue };
         let new = e.value["version"].as_str().is_none_or(|v| v.is_empty()) && e.value["scope"].as_str().is_none_or(|v| v.is_empty());
         let new = new && !crate::core_envs::is_env_component(&e.id());
-        let recorded = if new { None } else { recorded_env(scope_path, &e.id(), e.value["version"].as_str().unwrap_or_default()) };
-        let implied = implied_config(root, d, &e.id(), ws_config, new, recorded.as_deref());
+        let implied = implied_config(root, d, &e.id(), ws_config, new);
         if implied.is_empty() {
             continue;
         }
@@ -1666,11 +1651,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         let implied: Vec<(String, Value)> = discovered
             .iter()
             .find(|d| d.path == e.root_dir())
-            .map(|d| {
-                let new = e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id());
-                let recorded = if new { None } else { recorded_env(scope_path, &e.id(), e.version()) };
-                implied_config(root, d, &e.id(), ws_config, new, recorded.as_deref())
-            })
+            .map(|d| implied_config(root, d, &e.id(), ws_config, e.version().is_empty() && e.scope().is_empty() && !crate::core_envs::is_env_component(&e.id())))
             .unwrap_or_default()
             .into_iter()
             .map(|(k, mut v)| {

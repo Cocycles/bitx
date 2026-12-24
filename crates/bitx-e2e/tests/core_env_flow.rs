@@ -446,9 +446,9 @@ fn an_env_change_records_the_new_envs_badge() {
     }
 }
 
-/// Manifest mode (a bit.lock workspace): a versioned Python project tagged on another env stays on it - its manifest
-/// implies its core env only while it records that one - and nothing reads modified; set back to Python, its next tag
-/// records the Python env and its badge.
+/// Manifest mode (a bit.lock workspace): a versioned Python project set to another env stays on it across its tag - the
+/// choice stays in bit.lock, over the core env its manifest implies - and nothing reads modified; set back to Python,
+/// bit.lock configures nothing again and its next tag records the Python env and its badge.
 #[test]
 fn a_manifest_component_tagged_on_another_env_stays_on_it() {
     if !has("python3") {
@@ -483,4 +483,35 @@ fn a_manifest_component_tagged_on_another_env_stays_on_it() {
     assert_eq!(recorded_env(&h, "my-scope/money"), format!("cocycles.envs/python@{}", env_version("python")));
     assert_eq!(env_of(&h, "money"), "cocycles.envs/python");
     clean(&h, "after the Python tag");
+    assert!(!h.read("bit.lock").contains("teambit.harmony/node"), "{}", h.read("bit.lock"));
+}
+
+/// The upgrade path, manifest mode: a versioned Python project whose version records the Node env (an earlier bitx's
+/// default for it) with nothing configured in bit.lock moves to its core env - its next tag records the Python env.
+#[test]
+fn a_manifest_component_recorded_on_node_moves_to_its_core_env() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.bit("create python-lib money");
+    h.bit("env set my-scope/money teambit.harmony/node");
+    h.bit("tag --skip-build --ignore-issues * -m node");
+    assert_eq!(aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs")["id"], "teambit.harmony/node");
+    // (as an earlier bitx left it: the version on Node, bit.lock configuring no env)
+    let lock = h.read("bit.lock");
+    let at = lock.find('{').unwrap();
+    let mut v: Value = serde_json::from_str(&lock[at..]).unwrap();
+    for (_, c) in v["components"].as_object_mut().unwrap() {
+        c.as_object_mut().unwrap().remove("config");
+    }
+    h.write("bit.lock", &format!("{}{}\n", &lock[..at], serde_json::to_string_pretty(&v).unwrap()));
+    let list = h.json("list");
+    assert_eq!(list[0]["env"], "cocycles.envs/python", "{list}");
+    h.bit("tag --skip-build --ignore-issues * --unmodified -m upgrade");
+    let envs = aspect_data(&head_version(&h, "my-scope/money"), "teambit.envs/envs").clone();
+    assert_eq!((envs["id"].as_str(), envs["type"].as_str()), (Some("cocycles.envs/python"), Some("python")), "{envs}");
+    let status = h.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "{status}");
 }

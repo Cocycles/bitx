@@ -270,6 +270,30 @@ pub fn env_configured_elsewhere(root: &Path, ws_config: Option<&serde_json::Valu
     in_component_json || ws_config.is_some_and(|c| crate::fs_version::variant_sets_env(c, id, rel))
 }
 
+/// In manifest mode, a language component's env config (`config`: its bit.lock entry's) naming another env than its
+/// own core env (`bitx env set` / `env replace` to Node): the env keys - the envs aspect and the env's entry - that a
+/// tag keeps in bit.lock. The user's choice stays configured, as the manifest implies a versioned Python project or Java
+/// module its core env otherwise; set back to its core env (or unset), nothing is kept and it's implied again. None
+/// otherwise (a .bitmap workspace's version records the env, as legacy's).
+pub fn chosen_env_config(ws: &Workspace, root_dir: &str, config: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !ws.is_manifest_mode() {
+        return None;
+    }
+    let env = config.get(crate::fs_version::ENVS_ASPECT)?.get("env")?.as_str()?;
+    let bare = env.split('@').next().unwrap_or(env);
+    let own = for_dir(&ws.root, &ws.root.join(root_dir))?;
+    if descriptor(own.toolchain()).id == bare {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in config.as_object()? {
+        if k == crate::fs_version::ENVS_ASPECT || k.split('@').next() == Some(bare) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Some(out)
+}
+
 /// Whether `id` is one of the core envs' own components (`cocycles.envs/rust`, the contract `cocycles.envs/env`): no
 /// implied core env for those - an env isn't its own env (Bit Cloud refuses a version that records itself as its env,
 /// and the contract and the Rust env would be each other's) - they keep the env a crate had before core envs.

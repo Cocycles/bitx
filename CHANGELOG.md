@@ -36,9 +36,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `env set <component> cocycles.envs/<lang>` (and `env replace` to it) on a versioned Python project, Java module or
   crate keeps the env configured, so the next tag records it, instead of the .bitmap write dropping it as the
   implied env of a never-versioned component and leaving the component on the env its version recorded.
-- In a manifest-mode (bit.lock) workspace, a versioned Python project or Java module tagged on another env (`env set`
-  to Node, then a tag) stays on it, instead of its manifest implying its core env again and showing it modified: the
-  core env is implied only while its version records it.
+- In a manifest-mode (bit.lock) workspace, a Python project, Java module or crate set to another env than its core env
+  (`env set` / `env replace` to Node) keeps that choice in bit.lock across its tag, so it stays on it instead of its
+  manifest implying its core env again and showing it modified. Set back to its core env (or unset), bit.lock
+  configures nothing again; a version recorded on Node with nothing configured still moves to the core env.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
