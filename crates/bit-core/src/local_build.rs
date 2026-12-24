@@ -1548,6 +1548,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         split.extend(sets.into_iter().map(|(items, _)| (env, items)));
     }
     for (env, list) in split {
+        // (this group's tasks: from here on in the report)
+        let tasks_from = report.tasks.len();
         let lang = env.toolchain().name();
         let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
         let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
@@ -1579,6 +1581,19 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             build_how = "crate";
             let targets: Vec<(ComponentId, String)> = list.iter().map(|(id, h, _)| (id.clone(), h.clone())).collect();
             let laid = crate::cargo::lay_out_from_versions(&repo, &targets, &out_root.join("cargo-workspace"));
+            // (a layout cargo can't read - a manifest it refuses, a second workspace root - fails every crate's every
+            // task with cargo's own error, not each crate's `cargo build` failing without one)
+            let laid = laid.and_then(|l| {
+                let read = std::process::Command::new("cargo").args(["metadata", "--format-version", "1", "--no-deps"]).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).output();
+                match read {
+                    Ok(o) if !o.status.success() => {
+                        let err = String::from_utf8_lossy(&o.stderr);
+                        let err: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                        Err(anyhow::anyhow!("cargo can't read the crates laid out: {}", err.join(" ")))
+                    }
+                    _ => Ok(l),
+                }
+            });
             let crate_of = |id: &ComponentId| laid.as_ref().ok().and_then(|l| l.targets.iter().find(|(c, _)| c == id).map(|(_, n)| n.clone()));
             // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
             let run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
@@ -1592,7 +1607,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                     Ok(l) => list
                         .iter()
                         .filter_map(|(id, _, d)| {
-                            let krate = crate_of(id)?;
+                            let Some(krate) = crate_of(id) else { return Some((d.clone(), format!("{id} wasn't laid out with the crates it builds with"))) };
                             // (`test = false` in its manifest: its tests are the repository's CI's)
                             if name == "test" && env.tests_off(&ws.root.join(d)) {
                                 return None;
@@ -1721,8 +1736,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
             let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
-            let failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
-            let pipeline: Vec<Value> = report.tasks.iter().rev().take(4).rev().map(|t| {
+            // (what failed it: its errors by folder, and any error its group's tasks recorded on it - a component
+            // never reads built with a task failing it)
+            let mut failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
+            for t in &report.tasks[tasks_from..] {
+                for e in t.components.iter().filter(|(c, _)| c == id).flat_map(|(_, e)| e) {
+                    if !failed_why.contains(e) {
+                        failed_why.push(e.clone());
+                    }
+                }
+            }
+            let pipeline: Vec<Value> = report.tasks[tasks_from..].iter().map(|t| {
                 let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
                 json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
             }).collect();

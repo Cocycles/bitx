@@ -323,7 +323,7 @@ fn java(ws: &Workspace, comps: &[(ComponentId, String)], out: &mut NativeLint) {
                     "ktlint" => "ktlintCheck",
                     _ => "detekt",
                 })
-                .flat_map(|t| crate::java::tasks(&[rel.clone()], t))
+                .flat_map(|t| crate::java::tasks(&root, &[rel.clone()], t))
                 .collect();
             cmd.args(tasks).arg("--continue");
         }

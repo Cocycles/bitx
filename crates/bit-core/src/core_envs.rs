@@ -662,13 +662,28 @@ impl CoreEnv for Java {
         Ok(ok)
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
+        // (the components' versions: a module's jar carries its own - the poms rewritten in one copy per build where
+        // they differ, removed after)
+        let entries: Vec<(std::path::PathBuf, String)> = ws.bitmap().map(|b| b.entries.iter().map(|e| (ws.root.join(e.root_dir()), e.version().to_string())).collect()).unwrap_or_default();
+        let mut copies: Vec<(std::path::PathBuf, Option<crate::java::VersionedBuild>)> = Vec::new();
         for (dir, name) in dirs {
             let abs = ws.root.join(dir);
             let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
             let rel = abs.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.clone());
             let rel = if rel.is_empty() { ".".to_string() } else { rel };
-            let (ok, secs) = timed(|| crate::java::jar(&root, &rel, &out.join(name)))?;
-            done(Built { name: name.clone(), ok, how: "jar", secs });
+            if !copies.iter().any(|(r, _)| *r == root) {
+                let versions: Vec<(String, String)> = entries
+                    .iter()
+                    .filter_map(|(d, v)| {
+                        let r = d.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+                        Some((if r.is_empty() { ".".to_string() } else { r }, v.clone()))
+                    })
+                    .collect();
+                let scratch = ws.root.join(".bitx-core-build").join(format!("java-tree-{}", copies.len()));
+                copies.push((root.clone(), crate::java::VersionedBuild::of(&root, &versions, &scratch)?));
+            }
+            let built_in = copies.iter().find(|(r, _)| *r == root).and_then(|(_, c)| c.as_ref().map(|c| c.dir.clone())).unwrap_or_else(|| root.clone());
+            let (ok, secs) = timed(|| crate::java::jar(&built_in, &rel, &out.join(name)))?;            done(Built { name: name.clone(), ok, how: "jar", secs });
         }
         Ok(())
     }

@@ -2790,8 +2790,13 @@ pub(crate) fn run_local_build(ws: &Workspace, st: &Style, versions: &[(bit_core:
             bit_core::ci_format::annotate(&a);
         }
     }
-    if !r.built.is_empty() {
+    // (a component a task failed is never counted built; with failures, the count says so)
+    if !r.built.is_empty() && r.failed.is_empty() {
         println!(" {} {}  {}", st.green("✓"), st.bold(&format!("built {} component{} locally", r.built.len(), if r.built.len() == 1 { "" } else { "s" })), st.dim(&format!("{} ms", r.ms)));
+    } else if !r.failed.is_empty() {
+        println!(" {} {}  {}", st.red("✗"), st.bold(&format!("{} of {} component{} failed to build", r.failed.len(), r.failed.len() + r.built.len(), if r.failed.len() + r.built.len() == 1 { "" } else { "s" })), st.dim(&format!("{} ms", r.ms)));
+    }
+    if !r.built.is_empty() {
         for (_, pkg) in &r.built {
             println!("   {} {}", st.cyan("▣"), pkg);
         }

@@ -1290,6 +1290,19 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
         stored.remove(".bitmap");
     }
+    // (a crate an import wrote - cargo::may_be_built_here - its Cargo.toml exactly as its version's built here: as its
+    // version's)
+    if let (Some(h), Some(stored_h)) = (hashes.get("Cargo.toml").cloned(), stored.get("Cargo.toml").cloned()) {
+        if h != stored_h {
+            let dir = ignore.root().join(entry.root_dir());
+            if let (Ok(Some(rec)), Ok(fs_src)) = (repo.load(&stored_h), std::fs::read(dir.join("Cargo.toml"))) {
+                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ignore.root().join(d)).map(|n| (n, d.clone()))).collect();
+                if crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
+                    hashes.insert("Cargo.toml".into(), stored_h);
+                }
+            }
+        }
+    }
     for (path, hash) in &hashes {
         match stored.remove(path) {
             None => changes.push(FileChange::Added(path.clone())),

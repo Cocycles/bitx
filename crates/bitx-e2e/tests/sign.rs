@@ -611,6 +611,112 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }
 
+/// A bare scope connected to the language round trip's remote (`remote`).
+fn signer_of_round_trip(h: &Helper) -> PathBuf {
+    let dir = h.root.join("signer");
+    fs::create_dir_all(&dir).unwrap();
+    let out = bitx(h, &dir, "init --bare signer");
+    assert!(out.0, "{}", out.1);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    let remote = crate::language_round_trip::R;
+    v["remotes"][remote] = Value::String(format!("file://{}", h.root.join(remote).display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// The round trip's crates by `id@head`, as the remote has them.
+fn round_trip_crates(h: &Helper) -> Vec<String> {
+    let remote = crate::language_round_trip::R;
+    ["rg", "grep-searcher", "grep-matcher"]
+        .iter()
+        .map(|n| {
+            let comp = cat(h, &h.ws, &format!("cat-component {remote}/{n}"));
+            format!("{remote}/{n}@{}", comp["head"].as_str().unwrap_or_else(|| panic!("{comp}")))
+        })
+        .collect()
+}
+
+/// ripgrep's layout - its root crate is its workspace root, the members inherit from it - signed from a bare scope:
+/// the root crate a member of the generated workspace like the others (its [workspace] out, what it inherits written
+/// in), every crate built and tested.
+#[test]
+fn sign_builds_a_workspace_whose_root_is_a_crate_from_a_bare_scope() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    let (ok, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    assert!(ok && !out.contains("multiple workspace roots"), "{out}");
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "succeed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let test = data["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "test").unwrap_or_else(|| panic!("no test task: {data}"));
+        assert!(test["errors"].as_array().is_some_and(|e| e.is_empty()), "{id}: {test}");
+    }
+}
+
+/// A cargo step every crate shares failing (here cargo can't read its configuration): its error recorded on every
+/// crate, each failed - none failed without one.
+#[test]
+fn a_shared_cargo_failure_is_recorded_on_every_crate() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = crate::language_round_trip::cargo_workspace();
+    let ids = round_trip_crates(&h);
+    let scope = signer_of_round_trip(&h);
+    // (a configuration cargo reads in every folder below the scope - the build's - and can't parse)
+    fs::create_dir_all(scope.join(".cargo")).unwrap();
+    fs::write(scope.join(".cargo/config.toml"), "this is [not toml\n").unwrap();
+    let (_, out) = bitx(&h, &scope, &format!("sign {} --save-locally", ids.join(" ")));
+    for id in &ids {
+        let v = version(&h, &scope, id);
+        assert_eq!(v["buildStatus"], "failed", "{id}\n{out}");
+        let data = builder_data(&v);
+        let errors: Vec<String> = data["pipeline"].as_array().unwrap().iter().flat_map(|t| t["errors"].as_array().cloned().unwrap_or_default()).filter_map(|e| e.as_str().map(String::from)).collect();
+        assert!(errors.iter().any(|e| e.contains("cargo")), "{id}: no error recorded\n{data}\n{out}");
+    }
+}
+
+/// A crate snapped on a lane (its version a hash, no tag) builds from its version: its Cargo version is a snap's,
+/// `0.0.0-<hash>`, in its Cargo.toml and the Cargo.lock its graph lays out - never the hash, which Cargo refuses.
+#[test]
+fn sign_builds_a_crate_snapped_on_a_lane() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("lane create dev");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["cli"]["version"].as_str().unwrap().to_string();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/cli@{hash} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/cli@{hash}"));
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(&format!("cli-0.0.0-{hash}.crate")), "{krate}");
+}
+
 #[test]
 fn an_imported_crate_builds_in_the_importing_workspace() {
     if !cargo_available() {
@@ -625,8 +731,11 @@ fn an_imported_crate_builds_in_the_importing_workspace() {
     assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
     let root = b.read("Cargo.toml");
     assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
-    let cli = b.read(&format!("{R}/cli/Cargo.toml"));
-    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    // cli's own Cargo.toml, as exported: what it inherits comes from this workspace's root
+    assert_eq!(b.read(&format!("{R}/cli/Cargo.toml")), h.read("cli/Cargo.toml"));
+    assert!(root.contains("[workspace.package]\nedition = \"2021\"") && root.contains("[workspace.dependencies]\ncore = ") && root.contains(&format!("path = \"{R}/core\"")), "{root}");
+    let status = b.bit("status");
+    assert!(status.contains("clean"), "{status}");
     let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
     assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
 }
@@ -907,6 +1016,88 @@ fn exported_unbuilt_maven() -> (Helper, String) {
     (h, format!("{R}/billing@{head}"))
 }
 
+/// A Maven build whose modules take their version from the parent pom (1.0.0), billing depending on money at
+/// `${project.version}`: tagged (0.0.1 each, a `.bitmap` workspace) and exported unbuilt.
+fn exported_inheriting_maven() -> Helper {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"java\"],", 1));
+    let props = "<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>";
+    let parent = "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version></parent>";
+    h.write("pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><packaging>pom</packaging>{props}<modules><module>money</module><module>billing</module></modules></project>\n"));
+    h.write("money/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>money</artifactId></project>\n"));
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"$\" + cents / 100; }\n}\n");
+    h.write("billing/pom.xml", &format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion>{parent}<artifactId>billing</artifactId><dependencies><dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>${{project.version}}</version></dependency></dependencies></project>\n"));
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return Money.format(cents); }\n}\n");
+    h.bit("add money");
+    h.bit("add billing");
+    h.bit("tag --skip-build -m first");
+    export_without_envs(&h);
+    h
+}
+
+/// The jar files of a version's `jar` artifact.
+fn jar_files(v: &Value) -> Vec<String> {
+    let data = builder_data(v);
+    data["artifacts"].as_array().into_iter().flatten().filter(|a| a["name"] == "jar").flat_map(|a| a["files"].as_array().cloned().unwrap_or_default()).filter_map(|f| f["relativePath"].as_str().map(String::from)).collect()
+}
+
+/// A module that takes its version from its parent pom builds a jar of its own tagged version - in sign and in a local
+/// `--build`, tagged with its sibling or apart from it - its poms rewritten only in the build's copy.
+#[test]
+fn maven_jars_carry_the_tagged_version_of_a_module_inheriting_its_parents() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.1 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.1"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.1.jar".to_string()], "{out}");
+    // billing alone moves on (a partial move: money and the parent stay)
+    let pom = h.read("billing/pom.xml");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    let out = h.bit("tag billing -m second --build");
+    assert_eq!(h.read("billing/pom.xml"), pom, "the workspace's pom stays:\n{out}");
+    assert!(!h.path(".bitx-core-build/java-tree-0").exists(), "the build's copy is removed:\n{out}");
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+    export_without_envs(&h);
+    let scope = signer(&h, "signer2");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {R}/billing@0.0.2 --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &format!("{R}/billing@0.0.2"));
+    assert_eq!(jar_files(&v), vec!["jar/billing-0.0.2.jar".to_string()], "{out}");
+}
+
+/// A Maven module snapped on a lane whose reactor sibling it depends on isn't on it: sign lays the sibling out at its
+/// main version, and Maven's reactor builds them together.
+#[test]
+fn sign_builds_a_maven_module_on_a_lane_with_a_sibling_from_main() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let h = exported_inheriting_maven();
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"lane \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    assert_eq!(jar_files(&v).len(), 1, "{out}");
+}
+
 #[test]
 fn sign_builds_a_maven_module_from_its_version_without_the_repository() {
     if !tool_available("mvn") {
@@ -959,6 +1150,60 @@ fn sign_builds_a_gradle_project_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "jar"), "{data}");
+}
+
+/// A Gradle project snapped on a lane whose project dependency isn't on it (billing changed, money only on main), in a
+/// build whose root script names another project (tax): sign lays both out at their main versions under the settings,
+/// so Gradle finds `:money` and `:tax`.
+#[test]
+fn sign_builds_a_gradle_project_on_a_lane_with_a_dependency_from_main() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    // (a project only the root build script names: Gradle needs it there to configure the build)
+    h.write("settings.gradle.kts", "rootProject.name = \"shop\"\ninclude(\"money\", \"billing\", \"tax\")\n");
+    let root = h.read("build.gradle.kts");
+    h.write("build.gradle.kts", &format!("{root}\nproject(\":tax\") {{\n  group = \"com.acme.tax\"\n}}\n"));
+    h.write("tax/build.gradle.kts", "version = \"0.1.0\"\n");
+    h.write("tax/src/main/java/com/acme/tax/Tax.java", "package com.acme.tax;\n\npublic final class Tax {\n  public static long of(long cents) { return cents / 10; }\n}\n");
+    h.bit("add tax");
+    h.bit("tag --skip-build -m tax");
+    export_without_envs(&h);
+    h.bit("lane create dev");
+    h.write("billing/src/main/java/com/acme/billing/Invoice.java", "package com.acme.billing;\n\nimport com.acme.money.Money;\n\npublic final class Invoice {\n  public static String total(long cents) { return \"total \" + Money.format(cents); }\n}\n");
+    h.bit("snap --skip-build -m change");
+    export_without_envs(&h);
+    let map = h.read(".bitmap");
+    let map: Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    let hash = map["billing"]["version"].as_str().unwrap().to_string();
+    assert!(!hash.contains('.'), "billing is snapped on the lane: {map}");
+    let scope = signer(&h, "signer");
+    let id = format!("{R}/billing@{hash}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --lane {R}/dev --save-locally"));
+    assert!(ok && !out.contains("could not be found"), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+}
+
+/// A local `--build` collects the jars its build makes, not one an earlier build left in build/libs.
+#[test]
+fn a_local_build_stores_only_the_jars_it_built() {
+    if !tool_available("gradle") {
+        eprintln!("skipped: no gradle on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_gradle();
+    h.write("money/build/libs/money-2.0.0-SNAPSHOT.jar", "stale");
+    h.write("money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static String format(long cents) { return \"USD \" + cents / 100; }\n}\n");
+    let out = h.bit("tag -m second --build");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let v = cat(&h, &h.ws, &format!("cat-component {R}/money@{}", comp["head"].as_str().unwrap()));
+    let data = builder_data(&v);
+    let jar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "jar").unwrap_or_else(|| panic!("no jar artifact: {data}\n{out}"));
+    let files: Vec<&str> = jar["files"].as_array().unwrap().iter().filter_map(|f| f["relativePath"].as_str()).collect();
+    assert!(files.len() == 1 && !files[0].contains("SNAPSHOT"), "{files:?}\n{out}");
 }
 
 #[test]

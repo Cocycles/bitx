@@ -39,6 +39,10 @@ pub struct Pom {
     pub version: Option<Spanned>,
     /// its `<parent>`'s version: its own when it declares none
     pub parent_version: Option<String>,
+    /// its `<parent>`'s groupId and artifactId, and its version's span
+    pub parent_group_id: Option<String>,
+    pub parent_artifact_id: Option<String>,
+    pub parent_version_span: Option<Spanned>,
     pub packaging: String,
     pub modules: Vec<String>,
     /// `<properties>`: name → value
@@ -87,6 +91,9 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
         artifact_id: text_of(child(project, "artifactId")),
         version: spanned(child(project, "version"), src),
         parent_version: text_of(child(project, "parent").and_then(|p| child(p, "version"))),
+        parent_group_id: text_of(child(project, "parent").and_then(|p| child(p, "groupId"))),
+        parent_artifact_id: text_of(child(project, "parent").and_then(|p| child(p, "artifactId"))),
+        parent_version_span: spanned(child(project, "parent").and_then(|p| child(p, "version")), src),
         packaging: text_of(child(project, "packaging")).unwrap_or_else(|| "jar".into()),
         ..Default::default()
     };
@@ -110,6 +117,23 @@ pub fn parse_pom(src: &str) -> Option<Pom> {
     }
     pom.plugins = project.descendants().filter(|d| d.is_element() && d.tag_name().name() == "plugin").filter_map(|p| text_of(child(p, "artifactId"))).collect();
     Some(pom)
+}
+
+/// A pom's dependencies with a literal `<version>` - its own and its dependencyManagement's, not a plugin's - by their
+/// coordinates: (groupId - the pom's own for `${project.groupId}` -, artifactId, the version and its span).
+pub fn pom_dependency_versions(src: &str) -> Vec<(String, String, Spanned)> {
+    let Ok(doc) = roxmltree::Document::parse(src) else { return Vec::new() };
+    let project = doc.root_element();
+    let own_group = text_of(child(project, "groupId")).or_else(|| text_of(child(project, "parent").and_then(|p| child(p, "groupId")))).unwrap_or_default();
+    deps_of(Some(project))
+        .into_iter()
+        .chain(deps_of(child(project, "dependencyManagement")))
+        .filter_map(|d| {
+            let g = text_of(child(d, "groupId")).map(|g| if matches!(g.as_str(), "${project.groupId}" | "${groupId}") { own_group.clone() } else { g }).unwrap_or_default();
+            let v = spanned(child(d, "version"), src).filter(|v| !v.value.contains("${"))?;
+            Some((g, text_of(child(d, "artifactId"))?, v))
+        })
+        .collect()
 }
 
 pub fn read_pom(dir: &Path) -> Option<Pom> {
@@ -381,6 +405,48 @@ pub fn gradle_project_refs(dir: &Path) -> Vec<(String, bool)> {
         if let Some(root_src) = gradle_build_file(root).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
             for block in project_blocks(&root_src, &path) {
                 project_refs_in(block, &projects, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Every project a Gradle build file names, as directories - `project(":x")` wherever it is (a dependency, a
+/// `project(":x") { … }` block, a task's `from(project(":x"))`) and `projects.x` accessors: what Gradle must find in the
+/// settings to configure that script.
+pub fn gradle_projects_named(dir: &Path) -> Vec<String> {
+    let Some(src) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) else { return Vec::new() };
+    let settings_dir = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some());
+    let projects = settings_dir.and_then(gradle_settings).map(|s| gradle_projects(&s)).unwrap_or_default();
+    let dir_of = |path: &str| projects.iter().find(|p| p.path == path).map(|p| p.dir.clone()).unwrap_or_else(|| path.to_string());
+    let mut out: Vec<String> = Vec::new();
+    // `project(":x")`, `project(path: ":x")` / `project(path = ":x")`, `findProject(":x")`, `evaluationDependsOn(":x")`
+    for call in ["project(", "findProject(", "evaluationDependsOn("] {
+        let mut at = 0;
+        while let Some(i) = src[at..].find(call) {
+            at += i + call.len();
+            let mut after = src[at..].trim_start();
+            if let Some(r) = after.strip_prefix("path") {
+                let r = r.trim_start();
+                after = r.strip_prefix(':').or_else(|| r.strip_prefix('=')).map(str::trim_start).unwrap_or(after);
+            }
+            let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+            let Some(end) = after[1..].find(quote) else { continue };
+            let d = dir_of(&after[1..1 + end].trim_start_matches(':').replace(':', "/"));
+            if !d.is_empty() && !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(i) = src[at..].find("projects.") {
+        at += i + "projects.".len();
+        let path: String = src[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_').collect();
+        let wanted: Vec<String> = path.split('.').map(key).collect();
+        if let Some(p) = projects.iter().find(|p| p.path.split('/').map(key).collect::<Vec<_>>() == wanted) {
+            if !out.contains(&p.dir) {
+                out.push(p.dir.clone());
             }
         }
     }
@@ -828,7 +894,11 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
     }
     let build = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     gradle_version(&build).map(|v| v.value).or_else(|| {
-        let prop = |d: &Path| properties_file(d).into_iter().find(|(k, _)| k == "version").map(|(_, v)| v);
+        // (`VERSION_NAME`: what the common Gradle publishing plugin reads, and builds set their version from)
+        let prop = |d: &Path| {
+            let props = properties_file(d);
+            ["version", "VERSION_NAME"].iter().find_map(|key| props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+        };
         prop(dir).or_else(|| prop(root))
     })
     // the root build script's own, then the one version the build's convention plugins set (okhttp's
@@ -994,6 +1064,67 @@ pub fn source_package_dir(file: &str) -> String {
     }
 }
 
+/// Where the Gradle wrapper says which Gradle builds the repository.
+const GRADLE_WRAPPER_PROPERTIES: &str = "gradle/wrapper/gradle-wrapper.properties";
+
+/// The `distributionUrl` of the build's wrapper properties: `…/gradle-9.5.1-bin.zip`.
+fn wrapper_distribution(root: &Path) -> Option<String> {
+    let src = std::fs::read_to_string(root.join(GRADLE_WRAPPER_PROPERTIES)).ok()?;
+    let url = src.lines().find_map(|l| l.trim().strip_prefix("distributionUrl")?.trim_start().strip_prefix('=').map(|v| v.trim().replace("\\:", ":")))?;
+    url.ends_with(".zip").then_some(url)
+}
+
+/// The Gradle the build's wrapper properties pin, when the repository's wrapper script isn't there (an imported
+/// build, one sign lays out): that distribution's `gradle` in Gradle's user home, where any wrapper run put it, else
+/// the script of a wrapper the installed Gradle makes for that distribution (`gradle wrapper
+/// --gradle-distribution-url`) in bitx's cache, outside the workspace - it downloads the distribution into Gradle's
+/// user home as any wrapper does, and runs it on the build in its working directory. None without wrapper properties or a way to that version: the
+/// installed Gradle builds it then.
+fn wrapper_gradle(root: &Path) -> Option<PathBuf> {
+    let url = wrapper_distribution(root)?;
+    let file = url.rsplit('/').next()?;
+    let stem = file.strip_suffix(".zip")?;
+    // gradle-9.5.1-bin → gradle-9.5.1
+    let home_dir = stem.strip_suffix("-bin").or_else(|| stem.strip_suffix("-all")).unwrap_or(stem);
+    let user_home = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).unwrap_or_else(|| crate::platform::home_dir().join(".gradle"));
+    let exe = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+    for e in std::fs::read_dir(user_home.join("wrapper").join("dists").join(stem)).into_iter().flatten().flatten() {
+        let g = e.path().join(home_dir).join("bin").join(exe);
+        if g.is_file() {
+            return Some(g);
+        }
+    }
+    let sum = std::fs::read_to_string(root.join(GRADLE_WRAPPER_PROPERTIES)).ok().and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("distributionSha256Sum")?.trim_start().strip_prefix('=').map(|v| v.trim().to_string())));
+    // (made in bitx's own cache, one per distribution - never in the workspace: the script runs Gradle on the build in
+    // its working directory, the workspace)
+    use sha2::Digest;
+    let key: String = sha2::Sha256::digest(format!("{url}\n{}", sum.as_deref().unwrap_or("")).as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let dir = crate::platform::bitx_dir().join("cache").join("gradle-wrapper").join(format!("{home_dir}-{key}"));
+    let script = dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    if script.is_file() && dir.join("gradle/wrapper/gradle-wrapper.jar").is_file() {
+        return Some(script);
+    }
+    let installed = crate::platform::which("gradle")?;
+    // (made in a folder of its own, then renamed into place: two builds making it at once never see half of one)
+    let tmp = dir.with_file_name(format!("{}.tmp-{}", dir.file_name()?.to_string_lossy(), uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).ok()?;
+    std::fs::write(tmp.join("settings.gradle.kts"), "rootProject.name = \"bitx-gradle-wrapper\"\n").ok()?;
+    let mut c = Command::new(installed);
+    c.current_dir(&tmp).stdin(Stdio::null()).args(["-q", "--console=plain", "wrapper", "--gradle-distribution-url", &url]);
+    if let Some(s) = &sum {
+        c.args(["--gradle-distribution-sha256-sum", s]);
+    }
+    let made = c.output().ok().is_some_and(|o| o.status.success());
+    let _ = std::fs::remove_dir_all(tmp.join(".gradle"));
+    if made && std::fs::rename(&tmp, &dir).is_err() {
+        // (another build put one there first: that one)
+        let _ = std::fs::remove_dir_all(&tmp);
+    } else if !made {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    (script.is_file() && dir.join("gradle/wrapper/gradle-wrapper.jar").is_file()).then_some(script)
+}
+
 /// The build tool's command at `root`: its wrapper when the repo has one, else the installed tool.
 fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     let (wrapper, name) = match t {
@@ -1001,7 +1132,12 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
         BuildTool::Gradle => (if cfg!(windows) { "gradlew.bat" } else { "gradlew" }, "gradle"),
     };
     let w = root.join(wrapper);
-    let mut cmd = if w.is_file() {
+    // (no wrapper script, but the wrapper's properties - an imported build's, a signed one's: the Gradle version the
+    // repository builds with - that version, from Gradle's own distributions)
+    let pinned = if t == BuildTool::Gradle && !w.is_file() { wrapper_gradle(root) } else { None };
+    let mut cmd = if let Some(g) = pinned {
+        Command::new(g)
+    } else if w.is_file() {
         // (a wrapper checked out without its executable bit - from a version, or a zip - runs through sh)
         #[cfg(unix)]
         {
@@ -1034,8 +1170,18 @@ fn gradle_path(dir: &str) -> String {
     if dir == "." { String::new() } else { format!(":{}", dir.replace('/', ":")) }
 }
 
-fn gradle_tasks(dirs: &[String], task: &str) -> Vec<String> {
-    dirs.iter().map(|d| format!("{}:{task}", gradle_path(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
+/// The Gradle tasks `task` of the projects at `dirs`, by the paths the build's settings give them (a project
+/// included as `:moshi` with its `projectDir` elsewhere - an imported one - is `:moshi`, not its folder's path).
+fn gradle_tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
+    let projects = gradle_settings(root).map(|s| gradle_projects(&s)).unwrap_or_default();
+    let path_of = |d: &String| {
+        let d = normalize(d);
+        match projects.iter().find(|p| normalize(&p.dir) == d) {
+            Some(p) => format!(":{}", p.path.replace('/', ":")),
+            None => gradle_path(&d),
+        }
+    };
+    dirs.iter().map(|d| format!("{}:{task}", path_of(d))).map(|t| t.trim_start_matches(':').to_string()).map(|t| if t.contains(':') { format!(":{t}") } else { t }).collect()
 }
 
 /// Maven's `-pl` list
@@ -1103,7 +1249,7 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     match t {
         BuildTool::Maven => cmd.args(["dependency:go-offline"]),
         // (the dependency reports themselves aren't wanted, the downloads are)
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "dependencies")).stdout(Stdio::null()),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "dependencies")).stdout(Stdio::null()),
     };
     let ok = cmd.status().context("running the build tool")?.success();
     // (Maven's go-offline asks the repositories for the reactor's own modules - a multi-module build's
@@ -1130,7 +1276,7 @@ pub fn compile(root: &Path, dirs: &[String]) -> Result<Vec<String>> {
     let mut cmd = tool(root, t)?;
     match t {
         BuildTool::Maven => cmd.args(["-DskipTests", "compile", "-am", "-pl"]).arg(maven_projects(dirs)),
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "classes")),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "classes")),
     };
     let (ok, out) = run_kept(&mut cmd, "the build tool")?;
     Ok(if ok { Vec::new() } else { failed_modules(root, &out, dirs) })
@@ -1145,7 +1291,7 @@ pub fn test(root: &Path, dirs: &[String]) -> Result<bool> {
     let mut cmd = tool(root, t)?;
     match t {
         BuildTool::Maven => cmd.args(["test", "-Dsurefire.failIfNoSpecifiedTests=false", "-am", "-pl"]).arg(maven_projects(dirs)),
-        BuildTool::Gradle => cmd.args(gradle_tasks(dirs, "test")),
+        BuildTool::Gradle => cmd.args(gradle_tasks(root, dirs, "test")),
     };
     // (its output streamed: test reports are long)
     Ok(cmd.stdout(Stdio::from(std::io::stderr())).status().context("running the build tool")?.success())
@@ -1161,10 +1307,17 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
             "target"
         }
         BuildTool::Gradle => {
-            cmd.args(gradle_tasks(&[dir.to_string()], "jar"));
+            cmd.args(gradle_tasks(root, &[dir.to_string()], "jar"));
             "build/libs"
         }
     };
+    // (only the jars this build makes: those an earlier build left there - a SNAPSHOT jar of a `gradle test`, another
+    // version's - removed first, so the build tool writes its own anew and nothing else is collected)
+    for e in std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".jar") && e.path().is_file() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let (ok, _) = run_kept(&mut cmd, "the build tool")?;
     if !ok {
         return Ok(false);
@@ -1179,6 +1332,167 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
         }
     }
     Ok(copied > 0)
+}
+
+/// A Maven build's poms as its components' versions have them, where they don't already (`versions`: each component's
+/// folder in the build at `root` and its version; a snap's hash isn't a Maven version and is left out): each module's
+/// own `<version>` (added when it inherited another), its `<parent><version>` when the parent is one of them, and the
+/// `<version>` of its dependencies on them (`${project.version}` too) - so a module tagged apart from the parent it takes
+/// its version from builds a jar of its tagged version. (pom path relative to `root`, its content) for each pom that
+/// changes; empty when every pom has its versions already.
+pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String, String)> {
+    // (every module's pom is edited - one snapped too, its dependencies on the others - but only a version is given)
+    let dirs: Vec<String> = versions.iter().map(|(d, _)| normalize(d)).collect();
+    let versions: Vec<(String, String)> = versions.iter().filter(|(_, v)| crate::semver::Semver::parse(v).is_some()).map(|(d, v)| (normalize(d), v.clone())).collect();
+    // every module's coordinates (groupId - its parent's when it has none - and artifactId) and the version it ends up
+    // with (its component's, else what its pom gives it now)
+    let final_of: Vec<(String, String, String, String)> = dirs
+        .iter()
+        .filter_map(|d| {
+            let pom = read_pom(&root.join(d))?;
+            let v = versions.iter().find(|(x, _)| x == d).map(|(_, v)| v.clone()).or_else(|| module_version(root, &root.join(d)))?;
+            Some((d.clone(), pom.group_id.unwrap_or_default(), pom.artifact_id?, v))
+        })
+        .collect();
+    let version_of = |g: &str, a: &str| final_of.iter().find(|(_, fg, fa, _)| fg == g && fa == a).map(|(_, _, _, v)| v.clone());
+    // (pom, its edits; whether any changes a version - only `${project.version}` made literal isn't a reason to copy)
+    let mut all: Vec<(String, String, Vec<(usize, usize, String)>)> = Vec::new();
+    let mut needed = false;
+    for (dir, group, _, target) in &final_of {
+        let rel = if dir == "." || dir.is_empty() { POM.to_string() } else { format!("{dir}/{POM}") };
+        let Ok(src) = std::fs::read_to_string(root.join(&rel)) else { continue };
+        let Ok(doc) = roxmltree::Document::parse(&src) else { continue };
+        let project = doc.root_element();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let parent = child(project, "parent");
+        let parent_target = parent.and_then(|p| Some((text_of(child(p, "groupId"))?, text_of(child(p, "artifactId"))?))).and_then(|(g, a)| version_of(&g, &a));
+        if let (Some(t), Some(sp)) = (&parent_target, spanned(parent.and_then(|p| child(p, "version")), &src)) {
+            if sp.value != *t {
+                edits.push((sp.span.0, sp.span.1, t.clone()));
+                needed = true;
+            }
+        }
+        match spanned(child(project, "version"), &src) {
+            Some(sp) if sp.value != *target => {
+                edits.push((sp.span.0, sp.span.1, target.clone()));
+                needed = true;
+            }
+            Some(_) => {}
+            None => {
+                let inherited = parent_target.clone().or_else(|| text_of(parent.and_then(|p| child(p, "version"))));
+                if inherited.as_deref() != Some(target.as_str()) {
+                    // (after its artifactId: where a pom has its version)
+                    let Some(at) = child(project, "artifactId").map(|n| n.range().end) else { continue };
+                    edits.push((at, at, format!("<version>{target}</version>")));
+                    needed = true;
+                }
+            }
+        }
+        // its dependencies on the components - in dependencyManagement too, which the modules inheriting it interpolate
+        // in their own context (`${project.version}` there is each module's version, not this one's): literal versions
+        for d in deps_of(Some(project)).into_iter().chain(deps_of(child(project, "dependencyManagement"))) {
+            let dep_group = text_of(child(d, "groupId")).map(|g| if matches!(g.as_str(), "${project.groupId}" | "${groupId}") { group.clone() } else { g }).unwrap_or_default();
+            let Some(t) = text_of(child(d, "artifactId")).and_then(|a| version_of(&dep_group, &a)) else { continue };
+            if let Some(sp) = spanned(child(d, "version"), &src) {
+                let own = matches!(sp.value.as_str(), "${project.version}" | "${version}");
+                if own {
+                    edits.push((sp.span.0, sp.span.1, t.clone()));
+                    needed |= t != *target;
+                } else if sp.value != t {
+                    edits.push((sp.span.0, sp.span.1, t));
+                    needed = true;
+                }
+            }
+        }
+        all.push((rel, src, edits));
+    }
+    if !needed {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (rel, src, mut edits) in all {
+        if edits.is_empty() {
+            continue;
+        }
+        edits.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut text = src;
+        for (a, b, t) in edits {
+            text.replace_range(a..b, &t);
+        }
+        out.push((rel, text));
+    }
+    out
+}
+
+/// A copy of a Maven build with its poms at its components' versions ([`maven_overlay`]), for the jars of its modules:
+/// made once per build, removed when dropped (on every path, an error's too). None when the poms have the versions
+/// already: the build builds in place.
+pub struct VersionedBuild {
+    pub dir: PathBuf,
+}
+
+impl VersionedBuild {
+    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - symlinked ones as
+    /// real copies, never a link back into the build - with the poms rewritten there. The build's own tree is never
+    /// written.
+    pub fn of(root: &Path, versions: &[(String, String)], scratch: &Path) -> Result<Option<VersionedBuild>> {
+        if root_tool(root) != Some(BuildTool::Maven) {
+            return Ok(None);
+        }
+        let overlay = maven_overlay(root, versions);
+        if overlay.is_empty() {
+            return Ok(None);
+        }
+        let _ = std::fs::remove_dir_all(scratch);
+        let copy = VersionedBuild { dir: scratch.to_path_buf() };
+        let mut seen = Vec::new();
+        copy_build_tree(root, scratch, &mut seen, 0)?;
+        for (rel, text) in &overlay {
+            let p = scratch.join(rel);
+            // (a pom in the copy is a file of its own: never written through a link)
+            if std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                anyhow::bail!("{rel} in the build's copy is a link: not written through");
+            }
+            std::fs::write(&p, text)?;
+        }
+        Ok(Some(copy))
+    }
+}
+
+impl Drop for VersionedBuild {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The build's tree for a build in a copy: its files - a symlinked file or folder copied as what it points at - but
+/// VCS data, installed packages and bitx's own folders anywhere, and a module's outputs (`target`, `build`, `.gradle`,
+/// `.idea` next to its pom or build script, not a package or resource folder of those names). `seen`: the folders
+/// copied, by their real paths (a link back up isn't followed again).
+fn copy_build_tree(from: &Path, to: &Path, seen: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
+    let real = std::fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+    if depth > 64 || seen.contains(&real) {
+        return Ok(());
+    }
+    seen.push(real);
+    std::fs::create_dir_all(to)?;
+    let module_root = from.join(POM).is_file() || gradle_build_file(from).is_some() || gradle_settings(from).is_some();
+    for e in std::fs::read_dir(from)?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | "node_modules" | ".bit" | ".bitx-core-build") || (module_root && matches!(name.as_str(), "target" | "build" | ".gradle" | ".idea")) {
+            continue;
+        }
+        let path = e.path();
+        let dest = to.join(&name);
+        // (std::fs::metadata follows a link: what it points at is copied)
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            copy_build_tree(&path, &dest, seen, depth + 1)?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
 }
 
 /// The builds Gradle settings include (`includeBuild("build-logic")`, `includeBuild 'plugins'`), by their paths.
@@ -1209,8 +1523,8 @@ pub fn command(root: &Path, t: BuildTool) -> Result<Command> {
 }
 
 /// Gradle task paths for `dirs` (relative to the build root).
-pub fn tasks(dirs: &[String], task: &str) -> Vec<String> {
-    gradle_tasks(dirs, task)
+pub fn tasks(root: &Path, dirs: &[String], task: &str) -> Vec<String> {
+    gradle_tasks(root, dirs, task)
 }
 
 /// Whether a Gradle project applies (or configures) the application plugin: `gradle run` runs it.
@@ -1287,11 +1601,495 @@ fn parent_relative_path(src: &str) -> Option<String> {
     }
 }
 
-/// A file no version records (`rel` from a build's root): Gradle's `gradle.properties` - where a build keeps its
-/// signing and publishing passwords - and anything in a `.gradle` folder (Gradle's project cache, `~/.gradle`).
+/// A file no version records as it is (`rel` from a build's root): Gradle's `gradle.properties` - where a build keeps
+/// its signing and publishing passwords; a graph records only what [`public_properties`] keeps of the root one - and
+/// anything in a `.gradle` folder (Gradle's project cache, `~/.gradle`).
 pub fn private_build_file(rel: &str) -> bool {
     let rel = rel.replace('\\', "/");
     rel.split('/').any(|s| s == ".gradle") || rel.rsplit('/').next() == Some("gradle.properties")
+}
+
+/// A gradle.properties as a version may record it: only the keys the build's recorded scripts (`scripts`: the root and
+/// included builds' build scripts, settings and build logic sources) read ([`script_reads`]) - and a few
+/// settings any build may take (`org.gradle.caching` / `parallel` / `configuration-cache` / `daemon`, `kotlin.*`,
+/// `android.*` but `android.injected.*`, `VERSION_NAME`, `GROUP`, `POM_*`). Of those, never a key that may name a
+/// secret (a password, token, key, credential, signing or store setting ...) nor a value that looks like one (a URL with
+/// a user and password or a token query, a `-D...password=` JVM argument, a known token's prefix, a long random
+/// string); never `org.gradle.java.home` (a machine's path) and `org.gradle.jvmargs` only when its value passes.
+/// Comments are dropped (they may say anything). None when nothing is left.
+pub fn public_properties(src: &str, scripts: &[(String, String)]) -> Option<String> {
+    let mut out = String::new();
+    for entry in properties_entries(src) {
+        if property_recordable(&entry.key, &entry.value, scripts) {
+            out.push_str(&entry.raw);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A gradle.properties entry: its key and value as Java reads them (escapes decoded, continuation lines joined), and
+/// its lines as written.
+struct PropertyEntry {
+    key: String,
+    value: String,
+    raw: String,
+}
+
+/// The entries of a Java properties file (comments and blank lines skipped).
+fn properties_entries(src: &str) -> Vec<PropertyEntry> {
+    let mut out = Vec::new();
+    let mut lines = src.split_inclusive('\n').peekable();
+    while let Some(first) = lines.next() {
+        let t = first.trim_start_matches([' ', '\t', '\x0c']);
+        if t.trim().is_empty() || t.starts_with('#') || t.starts_with('!') {
+            continue;
+        }
+        // a logical line: continued while it ends with an odd number of backslashes
+        let mut raw = first.to_string();
+        let mut logical = t.trim_end_matches(['\r', '\n']).to_string();
+        let continues = |s: &str| s.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+        while continues(&logical) {
+            logical.pop();
+            let Some(next) = lines.next() else { break };
+            raw.push_str(next);
+            logical.push_str(next.trim_start_matches([' ', '\t', '\x0c']).trim_end_matches(['\r', '\n']));
+        }
+        if !raw.ends_with('\n') {
+            raw.push('\n');
+        }
+        let (key, rest) = unescape_until_separator(&logical);
+        let rest = rest.trim_start_matches([' ', '\t', '\x0c']);
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest).trim_start_matches([' ', '\t', '\x0c']);
+        let value = unescape_all(rest);
+        out.push(PropertyEntry { key, value, raw });
+    }
+    out
+}
+
+/// A properties key: decoded up to its first unescaped separator (`=`, `:` or whitespace); the rest of the line.
+fn unescape_until_separator(s: &str) -> (String, &str) {
+    let mut key = String::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '\\' => {
+                let Some((_, e)) = it.next() else { break };
+                match e {
+                    'u' => {
+                        let hex: String = (0..4).filter_map(|_| it.next().map(|(_, h)| h)).collect();
+                        if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                            key.push(ch);
+                        }
+                    }
+                    't' => key.push('\t'),
+                    'n' => key.push('\n'),
+                    'r' => key.push('\r'),
+                    'f' => key.push('\x0c'),
+                    other => key.push(other),
+                }
+            }
+            '=' | ':' | ' ' | '\t' | '\x0c' => return (key, &s[i..]),
+            c => key.push(c),
+        }
+    }
+    (key, "")
+}
+
+/// A properties value, its escapes decoded.
+fn unescape_all(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('u') => {
+                let hex: String = it.by_ref().take(4).collect();
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Whether a gradle.properties entry may be recorded ([`public_properties`]).
+fn property_recordable(key: &str, value: &str, scripts: &[(String, String)]) -> bool {
+    if key.is_empty() || key == "org.gradle.java.home" || secret_key(key) || secret_value(value) {
+        return false;
+    }
+    let fixed = matches!(key, "org.gradle.caching" | "org.gradle.parallel" | "org.gradle.configuration-cache" | "org.gradle.daemon" | "org.gradle.jvmargs" | "VERSION_NAME" | "GROUP")
+        || key.starts_with("kotlin.")
+        || key.starts_with("POM_")
+        || (key.starts_with("android.") && !key.starts_with("android.injected."));
+    fixed || scripts.iter().filter(|(name, _)| build_logic_file(name)).any(|(name, src)| script_reads(src, key, name.ends_with(".gradle") || name.ends_with(".groovy")))
+}
+
+/// Whether a recorded root build file is build logic that may read a project property: a build script or settings
+/// (`*.gradle`, `*.gradle.kts`), or a Kotlin / Groovy source of buildSrc or an included build - never a README, a
+/// version catalog or a resource.
+fn build_logic_file(name: &str) -> bool {
+    name.ends_with(".gradle") || name.ends_with(".gradle.kts") || ((name.ends_with(".kt") || name.ends_with(".groovy")) && name.contains('/'))
+}
+
+/// Whether a build script reads the property `key`, in a reading context: `property("X")`, `findProperty("X")`,
+/// `providers.gradleProperty("X")`, `hasProperty("X")`, `getProperty("X")`, `extra["X"]` / `ext["X"]` /
+/// `properties["X"]`, `project.X` / `rootProject.X`, a Kotlin delegate (`val X: String by project`, `by extra`,
+/// `by rootProject`, `by settings`), and in Groovy `$X` / `${X}` and a bare name ([`groovy_bare_read`]).
+fn script_reads(src: &str, key: &str, groovy: bool) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    const CALLS: &[&str] = &["property(", "findProperty(", "gradleProperty(", "hasProperty(", "getProperty(", "extra[", "ext[", "properties[", "extra.get(", "ext.get("];
+    for q in ['"', '\''] {
+        let needle = format!("{q}{key}{q}");
+        let mut from = 0;
+        while let Some(i) = src[from..].find(&needle).map(|i| i + from) {
+            from = i + needle.len();
+            let before = src[..i].trim_end();
+            if CALLS.iter().any(|c| before.ends_with(c)) {
+                return true;
+            }
+        }
+    }
+    if !key.chars().all(|c| ident(c) || c == '.') {
+        return false;
+    }
+    // Kotlin delegates: the property's name is the val's
+    for line in src.lines() {
+        let l = line.trim();
+        if !["by project", "by extra", "by rootProject", "by settings"].iter().any(|d| l.contains(d)) {
+            continue;
+        }
+        if let Some(rest) = l.split("val ").nth(1) {
+            let name: String = rest.chars().take_while(|c| ident(*c)).collect();
+            if name == key {
+                return true;
+            }
+        }
+    }
+    let mut from = 0;
+    while let Some(i) = src[from..].find(key).map(|i| i + from) {
+        from = i + key.len();
+        if src[i + key.len()..].chars().next().is_some_and(|c| ident(c) || c == '.') {
+            continue;
+        }
+        let before = &src[..i];
+        if before.ends_with("project.") && !before.trim_end_matches("project.").ends_with(|c: char| ident(c)) {
+            return true;
+        }
+        if before.ends_with("rootProject.") {
+            return true;
+        }
+        if groovy && (before.ends_with("${") || (before.ends_with('$') && !before.ends_with("\\$"))) {
+            return true;
+        }
+    }
+    groovy && groovy_bare_read(src, key)
+}
+
+/// Whether a Groovy script reads the project property `key` by its bare name (`versionCode VERSION_CODE`,
+/// `compileSdkVersion COMPILE_SDK`, `version = VERSION_NAME`): a plain identifier, a whole word outside strings and
+/// comments, not a member (`x.KEY`), a declaration (`def KEY`, `String KEY`), an assignment to it (`KEY = `), a call
+/// (`KEY(`) or a block (`KEY {`).
+fn groovy_bare_read(src: &str, key: &str) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || !key.chars().all(ident) {
+        return false;
+    }
+    let code = groovy_code(src);
+    let mut from = 0;
+    while let Some(i) = code[from..].find(key).map(|i| i + from) {
+        from = i + key.len();
+        let (before, after) = (&code[..i], &code[i + key.len()..]);
+        if before.ends_with(ident) || after.starts_with(ident) {
+            continue;
+        }
+        let prev = before.trim_end();
+        if prev.ends_with('.') || prev.ends_with('$') {
+            continue;
+        }
+        let prev_word: String = prev.chars().rev().take_while(|c| ident(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+        let declares = matches!(prev_word.as_str(), "def" | "var" | "final" | "static" | "private" | "public" | "protected" | "int" | "long" | "short" | "byte" | "float" | "double" | "boolean" | "char" | "void")
+            || prev_word.starts_with(|c: char| c.is_ascii_uppercase());
+        if declares {
+            continue;
+        }
+        let next = after.trim_start();
+        if (next.starts_with('=') && !next.starts_with("==")) || next.starts_with('(') || next.starts_with('{') {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// A Groovy script with its comments and string literals blanked (their length kept).
+fn groovy_code(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let rest = |i: usize, n: usize| b[i..].iter().take(n).collect::<String>();
+        if rest(i, 2) == "//" {
+            while i < b.len() && b[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if rest(i, 2) == "/*" {
+            while i < b.len() && rest(i, 2) != "*/" {
+                out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            for _ in 0..2.min(b.len() - i) {
+                out.push(' ');
+                i += 1;
+            }
+        } else if b[i] == '"' || b[i] == '\'' {
+            let q = b[i];
+            let triple = rest(i, 3) == q.to_string().repeat(3);
+            let close = if triple { q.to_string().repeat(3) } else { q.to_string() };
+            let open = close.chars().count();
+            for _ in 0..open {
+                out.push(' ');
+                i += 1;
+            }
+            while i < b.len() && !(b[i..].iter().take(open).collect::<String>() == close) {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    out.push_str("  ");
+                    i += 2;
+                    continue;
+                }
+                if b[i] == '\n' && !triple {
+                    break;
+                }
+                out.push(if b[i] == '\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+            for _ in 0..open.min(b.len() - i) {
+                out.push(' ');
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether a properties key may name a secret: by its words (`GH_PAT`, `githubPat`, `gpr.pat`, `mavenPw`), or by a
+/// word it contains anywhere (`ossrhPassword`, `RELEASE_STORE_FILE`).
+fn secret_key(key: &str) -> bool {
+    const ANYWHERE: &[&str] = &[
+        "pass", "pwd", "secret", "token", "credential", "cred", "auth", "login", "user", "private", "cert", "ossrh", "sonatype", "mavencentral", "nexus", "repository", "bearer", "jwt", "dsn",
+        "webhook", "cookie", "session", "salt", "hmac", "seed", "store", "sign", "apikey", "access", "connection",
+    ];
+    const WORDS: &[&str] = &["pat", "pw", "key", "keys", "otp", "pin"];
+    let lower = key.to_ascii_lowercase();
+    if ANYWHERE.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    // words: split on punctuation and camelCase
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words.iter().any(|w| WORDS.contains(&w.as_str()) || w.starts_with("key"))
+}
+
+/// Whether a properties value looks like a secret: a URL with any user info or a token in its query, a webhook or
+/// error-reporting endpoint, a JVM argument setting a password, token, secret, key or user, a known token's prefix (in
+/// any segment of a URL or path), a private key, a UUID, or a long random string.
+fn secret_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    // any user info in a URL (`scheme://user:password@host`, `https://<token>@github.com`, Sentry's `<key>@...`)
+    let mut rest = value;
+    while let Some(i) = rest.find("://") {
+        let after = &rest[i + 3..];
+        let auth = &after[..after.find(['/', ' ', '\t', '?', '#']).unwrap_or(after.len())];
+        if auth.rfind('@').is_some_and(|at| at > 0) {
+            return true;
+        }
+        rest = after;
+    }
+    // a webhook or error-reporting endpoint carries its secret in its path
+    for host in ["hooks.slack.com/", "discord.com/api/webhooks/", "discordapp.com/api/webhooks/", "ingest.sentry.io", "webhook.office.com/", "chat.googleapis.com/"] {
+        if lower.contains(host) {
+            return true;
+        }
+    }
+    for q in ["token=", "access_token=", "key=", "apikey=", "api_key=", "secret=", "password=", "passwd=", "auth=", "sig=", "signature="] {
+        if lower.contains(&format!("?{q}")) || lower.contains(&format!("&{q}")) {
+            return true;
+        }
+    }
+    // `-Dsigning.password=...`
+    for arg in lower.split_whitespace() {
+        if let Some(def) = arg.strip_prefix("-d") {
+            let name = def.split('=').next().unwrap_or_default();
+            let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            if def.contains('=') && (["pass", "pwd", "token", "secret", "key", "cred", "auth", "user"].iter().any(|s| name.contains(s)) || words.contains(&"pw")) {
+                return true;
+            }
+        }
+    }
+    const PREFIXES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "gldt-", "glptt-", "akia", "asia", "agpa", "aroa", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xoxe-", "xapp-", "npm_", "sk-",
+        "sk_live_", "sk_test_", "rk_live_", "rk_test_", "pk_live_", "whsec_", "aiza", "ya29", "gocspx-", "apa91b", "dop_v1_", "doo_v1_", "hf_", "pypi-", "shpat_", "shpss_", "pul-", "glsa_",
+        "nrak-", "sg.", "sq0atp-", "sq0csp-", "ntn_", "secret_", "lin_api_", "atatt", "dckr_pat_", "sntrys_", "figd_", "pat-na1-",
+    ];
+    if lower.contains("-----begin") || value.split_whitespace().any(|t| t.starts_with("SG.") && t.len() > 40) {
+        return true;
+    }
+    // a JWT (`eyJ….….…`) anywhere, and base64 runs - `+`, `/` and `=` are a token's characters there (an Azure storage
+    // key, AWS's secret access key): a random-looking run of 20+ is a key
+    if jwt_like(value) || base64_runs(value).iter().any(|r| base64_secret(r)) {
+        return true;
+    }
+    // every token - and every segment of a URL or path - checked
+    let tokens = value.split(|c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';' | '"' | '\'' | '(' | ')'));
+    for tok in tokens {
+        let segments = std::iter::once(tok).chain(tok.split(['/', ':', '@', '.', '?', '&', '#']));
+        for seg in segments.filter(|s| !s.is_empty()) {
+            let t = seg.to_ascii_lowercase();
+            if PREFIXES.iter().any(|p| t.starts_with(p) && seg.len() >= p.len() + 8) || (t.starts_with("eyj") && seg.len() >= 20) {
+                return true;
+            }
+            if random_string(seg) {
+                return true;
+            }
+        }
+        if uuid_like(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a string holds a JWT: `eyJ` then three base64url parts separated by dots.
+fn jwt_like(s: &str) -> bool {
+    let mut at = 0;
+    while let Some(i) = s[at..].find("eyJ") {
+        let start = at + i;
+        at = start + 3;
+        let tok: String = s[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=')).collect();
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() >= 3 && parts[0].len() >= 10 && parts[1].len() >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The runs of base64 (and base64url) characters in a string, 20 long or more, with their `=` padding.
+fn base64_runs(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        let body = cur.trim_end_matches('=');
+        if body.len() >= 20 && cur.len() - body.len() <= 2 {
+            out.push(cur.clone());
+        }
+        cur.clear();
+    };
+    for c in s.chars() {
+        let pad = c == '=' && !cur.is_empty() && cur.trim_end_matches('=').len() >= 20;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-') && !cur.ends_with('=') || pad {
+            cur.push(c);
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// A base64 run that is a key: upper case, lower case and digits mixed - a random key's, never a path of words
+/// (`org/gradle/api`), a package name or a version - at a random string's entropy, or with base64's own marks (`+`,
+/// padding). When in doubt it's a secret: a dropped key breaks a build with a note naming it, a recorded one leaks.
+fn base64_secret(run: &str) -> bool {
+    let body = run.trim_end_matches('=');
+    let mixed = body.chars().any(|c| c.is_ascii_uppercase()) && body.chars().any(|c| c.is_ascii_lowercase()) && body.chars().any(|c| c.is_ascii_digit());
+    if !mixed {
+        return false;
+    }
+    if body.contains('+') || run.ends_with('=') {
+        return true;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in body.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = body.len() as f64;
+    let entropy: f64 = counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
+    entropy >= 3.5
+}
+
+/// Whether a string holds a UUID (`8-4-4-4-12` hex digits): the form of many API keys.
+fn uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(35)).any(|i| {
+        let w = &s[i..i + 36];
+        w.char_indices().all(|(j, c)| if matches!(j, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+    })
+}
+
+/// A long string of random-looking characters: 32+ hex digits; or 24+ of `[A-Za-z0-9_-]` of at least two kinds (upper
+/// case, lower case, digits, `_` / `-`), with a digit unless 32+ long, at a high entropy for its alphabet.
+fn random_string(tok: &str) -> bool {
+    let t = tok.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+    if t.len() < 24 || !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return false;
+    }
+    // 32+ hex digits: a key, whatever its entropy (a random 32-digit one can repeat enough to look low)
+    let hex = t.chars().all(|c| c.is_ascii_hexdigit());
+    if hex && t.len() >= 32 {
+        return true;
+    }
+    let classes = [t.chars().any(|c| c.is_ascii_uppercase()), t.chars().any(|c| c.is_ascii_lowercase()), t.chars().any(|c| c.is_ascii_digit()), t.chars().any(|c| c == '_' || c == '-')];
+    // (a digit, or a long one: words joined - `HeapDumpOnOutOfMemoryError`, `kotlin-gradle-plugin-api` - aren't keys)
+    if classes.iter().filter(|c| **c).count() < 2 || !(classes[2] || t.len() >= 32) {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in t.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = t.len() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&k| {
+            let p = k as f64 / n;
+            -p * p.log2()
+        })
+        .sum();
+    // (the threshold scaled to the alphabet: hex digits and base32 can't reach a 62-letter one's)
+    let base32 = t.chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)) || t.chars().all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c));
+    let threshold = if hex { 3.0 } else if base32 { 3.2 } else { 3.5 };
+    entropy >= threshold
 }
 
 /// Which of a build's root files a version may record: inside the root (a symlink's target too), never a private
@@ -1319,9 +2117,20 @@ impl BuildFileFilter {
 
     /// `path`'s key (its path from the root) when a version may record it.
     fn key(&self, path: &Path) -> Option<String> {
+        self.key_of(path, false)
+    }
+
+    /// The root gradle.properties' key, when a version may record what [`public_properties`] keeps of it: as any root
+    /// build file's (inside the root - a symlink's target too - never in Gradle's user home, not ignored).
+    fn root_properties_key(&self) -> Option<String> {
+        self.key_of(&self.root.join("gradle.properties"), true).filter(|k| k == "gradle.properties")
+    }
+
+    fn key_of(&self, path: &Path, root_properties: bool) -> Option<String> {
         let rel = path.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
         let canonical = path.canonicalize().ok()?;
-        if rel.is_empty() || private_build_file(&rel) || !canonical.starts_with(&self.root_c) || self.gradle_home.as_ref().is_some_and(|h| canonical.starts_with(h)) {
+        let private = private_build_file(&rel) && !(root_properties && rel == "gradle.properties");
+        if rel.is_empty() || private || !canonical.starts_with(&self.root_c) || self.gradle_home.as_ref().is_some_and(|h| canonical.starts_with(h)) {
             return None;
         }
         if self.ignore.as_ref().is_none_or(|i| i.is_ignored(&rel)) {
@@ -1350,10 +2159,82 @@ impl BuildFileFilter {
     }
 }
 
+/// The root gradle.properties as a version records it ([`public_properties`]): what the recorded root files
+/// (`recorded`) and the build scripts of the modules laid out (`modules`: their folders) read. None when it may not be
+/// recorded or nothing is left.
+fn root_properties(root: &Path, filter: &BuildFileFilter, recorded: &[(String, String)], modules: &[&str]) -> Option<(String, String)> {
+    let key = filter.root_properties_key()?;
+    let src = std::fs::read_to_string(root.join(&key)).ok()?;
+    let mut scripts: Vec<(String, String)> = recorded.iter().filter(|(k, _)| *k != key).cloned().collect();
+    scripts.extend(module_scripts(root, modules, &|_| None));
+    // (the scripts the root build applies - `apply from: 'gradle/publish.gradle'` - read them too)
+    let applied: Vec<String> = scripts.iter().filter(|(k, _)| !k.contains('/')).flat_map(|(_, src)| applied_scripts(src)).collect();
+    for rel in applied {
+        let path = root.join(&rel);
+        if let (Some(k), Ok(src)) = (filter.key(&path), std::fs::read_to_string(&path)) {
+            if !scripts.iter().any(|(s, _)| *s == k) {
+                scripts.push((k, src));
+            }
+        }
+    }
+    public_properties(&src, &scripts).map(|p| (key, p))
+}
+
+/// The local scripts a build script applies: `apply from: 'x.gradle'`, `apply(from = "x.gradle.kts")` (not a URL).
+fn applied_scripts(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("from") {
+        let after = rest[i + 4..].trim_start();
+        let before = rest[..i].trim_end();
+        rest = &rest[i + 4..];
+        if !(before.ends_with("apply") || before.ends_with("apply(")) {
+            continue;
+        }
+        let Some(mut v) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')).map(str::trim_start) else { continue };
+        // (`file("…")`, `rootProject.file("…")`, `project.file("…")`: the same path)
+        for f in ["rootProject.file(", "project.file(", "file("] {
+            if let Some(r) = v.strip_prefix(f) {
+                v = r.trim_start();
+                break;
+            }
+        }
+        let Some(q) = v.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+        let Some(end) = v[1..].find(q) else { continue };
+        let mut p = &v[1..1 + end];
+        // (`$rootDir/gradle/x.gradle`: from the root, where these scripts are)
+        for root_ref in ["${rootDir}/", "$rootDir/", "${rootProject.projectDir}/", "$rootProject.projectDir/", "${project.rootDir}/", "$project.rootDir/"] {
+            if let Some(r) = p.strip_prefix(root_ref) {
+                p = r;
+                break;
+            }
+        }
+        if !p.contains("://") && !p.contains('$') && (p.ends_with(".gradle") || p.ends_with(".gradle.kts")) {
+            out.push(normalize(p));
+        }
+    }
+    out
+}
+
+/// The build scripts of the modules at `dirs` (not the root's), by their paths from the root: as `edited` has them,
+/// else as they are.
+fn module_scripts(root: &Path, dirs: &[&str], edited: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for d in dirs.iter().map(|d| normalize(d)).filter(|d| !d.is_empty() && d != ".") {
+        let Some(file) = gradle_build_file(&root.join(&d)) else { continue };
+        let key = format!("{d}/{}", file.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        if let Some(src) = edited(&key).or_else(|| std::fs::read_to_string(&file).ok()) {
+            out.push((key, src));
+        }
+    }
+    out
+}
+
 /// The build files a module needs from outside its own directory, by their paths from the root: Maven's poms from
 /// the root down to the module and its `<parent>` chain (by relativePath); Gradle's settings, root build script and
-/// version catalogs, and its included builds' files. Never `gradle.properties` nor a file the workspace ignores
-/// ([`BuildFileFilter`]): the graph is uploaded with the version.
+/// version catalogs, its included builds' files, and of the root gradle.properties only what [`public_properties`]
+/// keeps (never another gradle.properties). Never a file the workspace ignores ([`BuildFileFilter`]): the graph is
+/// uploaded with the version.
 pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let filter = BuildFileFilter::new(root);
@@ -1399,7 +2280,6 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
             }
         }
         Some(BuildTool::Gradle) => {
-            // (never gradle.properties: it holds the build's signing and publishing passwords)
             for f in ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "build.gradle"] {
                 if root.join(f).is_file() {
                     add(&mut out, &root.join(f));
@@ -1410,6 +2290,8 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
                     add(&mut out, &e.path());
                 }
             }
+            // the Gradle version the build's wrapper runs: where it's laid out or imported, the same one builds it
+            add(&mut out, &root.join(GRADLE_WRAPPER_PROPERTIES));
             // the builds the settings include (`includeBuild("build-logic")`: convention plugins) and buildSrc:
             // every file of theirs but their outputs
             let settings = gradle_settings(root).unwrap_or_default();
@@ -1429,6 +2311,12 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
                         add(&mut out, e.path());
                     }
                 }
+            }
+            // the root gradle.properties: only what the scripts recorded read, never what may be a secret
+            // ([`public_properties`]) - a file of the root as any other (not a symlink out of it, not in Gradle's
+            // user home, not ignored), and no other gradle.properties
+            if let Some(public) = root_properties(root, &filter, &out, &[dir]) {
+                out.push(public);
             }
         }
         None => {}
@@ -1451,6 +2339,14 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
             }
         }
     }
+    // (the root gradle.properties: what any module laid out reads of it)
+    if files.iter().any(|(k, _)| k == "gradle.properties") {
+        files.retain(|(k, _)| k != "gradle.properties");
+        let dirs: Vec<&str> = std::iter::once(dir).chain(deps.iter().map(|(_, d)| d.as_str())).collect();
+        if let Some(p) = root_properties(root, &BuildFileFilter::new(root), &files, &dirs) {
+            files.push(p);
+        }
+    }
     files.sort();
     if files.is_empty() {
         return None;
@@ -1464,6 +2360,32 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
     let workspace: serde_json::Map<String, serde_json::Value> = files.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
     let graph = serde_json::json!({ "schemaVersion": "bitx/1", "root": format!("module:{dir}"), "packages": packages, "workspace": workspace });
     serde_json::to_vec(&crate::toolchain::canonical(graph)).ok()
+}
+
+/// A Java version graph ([`version_graph`]) with its root build files as `edited` has them (a tag's manifest edits,
+/// by their keys from `root`), gradle.properties as [`public_properties`] keeps it as ever.
+pub fn with_edited_root_files(bytes: Vec<u8>, root: &Path, edited: &dyn Fn(&str) -> Option<String>) -> Vec<u8> {
+    let Ok(mut g) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return bytes };
+    let mut changed = false;
+    // (the scripts as recorded and the laid-out modules' as the tag writes them: what gradle.properties keeps is what
+    // they read)
+    let mut scripts: Vec<(String, String)> = g["workspace"].as_object().into_iter().flatten().filter(|(k, _)| *k != "gradle.properties").filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+    let dirs: Vec<String> = g["packages"].as_object().into_iter().flatten().filter_map(|(_, n)| n["dir"].as_str().map(String::from)).collect();
+    scripts.extend(module_scripts(root, &dirs.iter().map(String::as_str).collect::<Vec<_>>(), edited));
+    if let Some(files) = g["workspace"].as_object_mut() {
+        for (key, v) in files.iter_mut() {
+            let Some(new) = edited(key) else { continue };
+            let new = if key == "gradle.properties" { public_properties(&new, &scripts).unwrap_or_default() } else { new };
+            if v.as_str() != Some(new.as_str()) {
+                *v = serde_json::Value::String(new);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return bytes;
+    }
+    serde_json::to_vec(&crate::toolchain::canonical(g)).unwrap_or(bytes)
 }
 
 /// A path a version's graph names, as one that stays inside the folder it's laid out in: relative, `/`-separated,
@@ -1563,7 +2485,9 @@ fn keep_present_projects(src: &str, root: &Path) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str("\n// bitx sign: the modules laid out for this build\n");
+    if !kept.is_empty() {
+        out.push_str("\n// bitx sign: the modules laid out for this build\n");
+    }
     for p in &kept {
         let path = format!(":{}", p.path.replace('/', ":"));
         out.push_str(&format!("include(\"{path}\")\n"));
@@ -1610,6 +2534,110 @@ pub fn bring_root_in_place(root: &Path, files: &[(String, String)]) -> Result<Ve
         written.push(rel);
     }
     Ok(written)
+}
+
+/// Whether a Java graph's root build files (`files`, [`graph_layout`]) are a Gradle build's.
+pub fn is_gradle_layout(files: &[(String, String)]) -> bool {
+    files.iter().any(|(k, _)| GRADLE_SETTINGS.contains(&k.as_str()))
+}
+
+/// Imported Gradle projects (`modules`: (their folder here, their folder in their build)) made projects of this
+/// workspace's Gradle build, their own build files as exported: the root build files their graphs recorded (`files`)
+/// written at the root, those it doesn't have - the root build script its projects take their configuration from,
+/// version catalogs, gradle.properties, included builds - and each project included in the settings (made from the
+/// recorded ones, without their projects, when the workspace has none) at the project path it has in its build
+/// (`project(":moshi")` resolves as there), its folder here. What was written or changed.
+pub fn bring_gradle_build(root: &Path, files: &[(String, String)], modules: &[(String, String)]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut written = bring_root_in_place(root, files)?;
+    let mut warnings = Vec::new();
+    let Some((name, recorded)) = files.iter().find(|(k, _)| GRADLE_SETTINGS.contains(&k.as_str())) else { return Ok((written, warnings)) };
+    let existing = GRADLE_SETTINGS.iter().map(|f| root.join(f)).find(|p| p.is_file());
+    let (path, mut text) = match &existing {
+        Some(p) => (p.clone(), std::fs::read_to_string(p)?),
+        None => (root.join(name), keep_present_projects(recorded, root)),
+    };
+    let kts = path.extension().is_some_and(|e| e == "kts");
+    let projects = gradle_projects(recorded);
+    let before = text.clone();
+    for (dir, original) in modules {
+        if original.is_empty() || original == "." {
+            continue;
+        }
+        let project = projects.iter().find(|p| p.dir == *original).map(|p| p.path.clone()).unwrap_or_else(|| original.clone());
+        // (a project of that path already: this one when it's at this folder; another's - a project of this build or
+        // of another imported build - never wired to this folder, and said so)
+        if let Some(existing) = gradle_projects(&text).into_iter().find(|p| p.path == project) {
+            if normalize(&existing.dir) != normalize(dir) {
+                warnings.push(format!("{dir} isn't in {}: its project path :{} is {}'s there (include it under another path to build it)", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), project.replace('/', ":"), existing.dir));
+            }
+            continue;
+        }
+        let p = format!(":{}", project.replace('/', ":"));
+        let lines = if kts { format!("include(\"{p}\")\nproject(\"{p}\").projectDir = file(\"{dir}\")\n") } else { format!("include '{p}'\nproject('{p}').projectDir = file('{dir}')\n") };
+        text = format!("{}\n{lines}", text.trim_end());
+    }
+    if existing.is_none() || text != before {
+        std::fs::write(&path, &text)?;
+        written.push(path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+    }
+    Ok((written, warnings))
+}
+
+/// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
+/// module's repository, where the module was at `original`), written where the module's own `<relativePath>` (Maven's
+/// default `../pom.xml`) points from its folder here - its `<modules>` only those present there, its own parent in
+/// turn - so the module's pom stays as exported. None when that can't be: no parent in the recorded build, a path
+/// leaving the workspace or into a component (`taken`: the workspace's component folders), or another pom there.
+/// What was written (empty: the pom there is that parent already).
+pub fn bring_parent_in_place(root: &Path, dir: &str, original: &str, files: &[(String, String)], taken: &[String]) -> Option<Vec<String>> {
+    bring_parent_chain(root, dir, original, files, taken, &mut Vec::new())
+}
+
+/// [`bring_parent_in_place`], `seen` the poms of the chain written so far (a parent chain of 16 at most, never back to
+/// one of them: `<relativePath>.</relativePath>`, two poms each other's parent).
+fn bring_parent_chain(root: &Path, dir: &str, original: &str, files: &[(String, String)], taken: &[String], seen: &mut Vec<String>) -> Option<Vec<String>> {
+    if seen.len() >= 16 {
+        return None;
+    }
+    let src = std::fs::read_to_string(root.join(dir).join(POM)).ok()?;
+    let rp = parent_relative_path(&src)?;
+    let with_pom = |p: String| if p.ends_with(".xml") { p } else { normalize(&format!("{p}/{POM}")) };
+    let key = with_pom(normalize(&format!("{original}/{rp}")));
+    let (_, parent_src) = files.iter().find(|(k, _)| *k == key)?;
+    // (its path from the module's folder, inside the workspace: `..` beyond the root names no folder here)
+    let depth = dir.split('/').filter(|s| !s.is_empty() && *s != ".").count();
+    let ups = rp.replace('\\', "/").split('/').filter(|s| *s == "..").count();
+    if ups > depth {
+        return None;
+    }
+    let target = with_pom(normalize(&format!("{dir}/{rp}")));
+    let own = with_pom(normalize(&format!("{dir}/{POM}")));
+    if target == own || seen.contains(&target) {
+        return None;
+    }
+    seen.push(own);
+    let target_dir = target.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    if target_dir.is_empty() || taken.iter().any(|t| t != "." && (*t == target_dir || target_dir.starts_with(&format!("{t}/")))) {
+        return None;
+    }
+    let path = root.join(&target);
+    let out = keep_present_modules(parent_src, &root.join(&target_dir));
+    let mut written = Vec::new();
+    match std::fs::read_to_string(&path) {
+        Ok(existing) if existing == out || existing == *parent_src => {}
+        Ok(_) => return None,
+        Err(_) => {
+            std::fs::create_dir_all(root.join(&target_dir)).ok()?;
+            std::fs::write(&path, &out).ok()?;
+            written.push(target.clone());
+        }
+    }
+    // its own parent, from where it was
+    let parent_original = key.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+    if let Some(more) = bring_parent_chain(root, &target_dir, &parent_original, files, taken, seen) {
+        written.extend(more);
+    }
+    Some(written)
 }
 
 /// An imported Maven module's parent pom, from the root build its graph recorded (`files`, by their paths in the
@@ -1672,6 +2700,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gradle_properties_keeps_only_what_the_build_reads_and_is_no_secret() {
+        let scripts = vec![
+            ("build.gradle.kts".to_string(), "version = property(\"VERSION_NAME\")!!\ngroup = findProperty(\"GROUP\")\nval x = providers.gradleProperty(\"releaseChannel\")\nval y = extra[\"docsUrl\"]\nval z = project.ciMode\n".to_string()),
+            ("sub/build.gradle".to_string(), "version = project.libVersion\ndescription = \"${projectBlurb}\"\n".to_string()),
+            ("buildSrc/src/main/kotlin/Conv.kt".to_string(), "val releaseTrain: String by project\n".to_string()),
+            // (a literal elsewhere is no read: a README, a catalog, a script's own string)
+            ("README.md".to_string(), "set \"host\" in property(\"host\")\n".to_string()),
+            ("gradle/libs.versions.toml".to_string(), "url = \"url\"\n".to_string()),
+            ("settings.gradle.kts".to_string(), "val name = \"release\"\n".to_string()),
+        ];
+        // what the build reads, or any build may take, and no secret: kept (comments dropped)
+        let src = "# the build\nGROUP=com.acme\nVERSION_NAME=1.2.0\nhost=h\nurl=u\nrelease=r\nreleaseTrain=t\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\nunread=1\nandroid.injected.signing.store.file=/x\n";
+        assert_eq!(
+            public_properties(src, &scripts).as_deref(),
+            Some("GROUP=com.acme\nVERSION_NAME=1.2.0\nreleaseTrain=t\nreleaseChannel=stable\ndocsUrl=https://docs.acme.dev/x\nciMode=false\nlibVersion=3\nprojectBlurb=money\norg.gradle.jvmargs=-Xmx1g -Dfile.encoding=UTF-8\norg.gradle.caching=true\nkotlin.code.style=official\nandroid.useAndroidX=true\nPOM_NAME=Money\n")
+        );
+        // moshi's: VERSION_NAME recorded, read by the root script
+        let moshi = vec![("build.gradle.kts".to_string(), "version = project.property(\"VERSION_NAME\") as String\n".to_string())];
+        assert_eq!(public_properties("# Memory for Dokka\norg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n\nVERSION_NAME=2.0.0-SNAPSHOT\n", &moshi).as_deref(), Some("org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nVERSION_NAME=2.0.0-SNAPSHOT\n"));
+        // never a secret, even one the build reads by name
+        let leaks = [
+            "GH_PAT=abc",
+            "githubPat=abc",
+            "gpr.pat=abc",
+            "mavenCreds=abc",
+            "mavenPw=abc",
+            "bearer=abc",
+            "CI_JOB_JWT=abc",
+            "sentryDsn=abc",
+            "slackWebhook=abc",
+            "connectionString=abc",
+            "awsAccessId=abc",
+            "RELEASE_STORE_FILE=release.jks",
+            "signing.password=x",
+            "ossrhUsername=me",
+            "apiToken=a \\\n  b",
+            "org.gradle.jvmargs=-Xmx1g -Dsigning.password=hunter2",
+            "repoUrl=https://me:hunter2@repo.acme.dev/maven",
+            "feedUrl=https://repo.acme.dev/maven?token=hunter2",
+            "mirror=ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789",
+            "build.handle=AKIAIOSFODNN7EXAMPLE",
+            "release.blob=Zx9Qk2Lm8Rt4Vb7Np1Ws5Hy3Jc6Df0Ga",
+            "pass\\u0077ord=hunter2",
+            "org.gradle.java.home=/Library/Java/JavaVirtualMachines/jdk-17/Contents/Home",
+            "notify=https://hooks.slack.com/services/T000/B000/XXXXXXXX",
+            "chat=https://discord.com/api/webhooks/123/abcdef",
+            "mirror=https://ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789@github.com/acme/x",
+            "mirror=https://sometoken@repo.acme.dev/maven",
+            "errors=https://abc123@o1.ingest.sentry.io/42",
+            "license.id=123e4567-e89b-12d3-a456-426614174000",
+            "service.handle=k3j4h5g6f7d8s9a0q1w2e3r4t5",
+            "org.gradle.jvmargs=-Xmx1g -Drepo.user=me",
+            "org.gradle.jvmargs=-Xmx1g -Dnexus.pw=x",
+        ];
+        for leak in leaks {
+            let key = leak.split(['=']).next().unwrap();
+            let reads = vec![("build.gradle.kts".to_string(), format!("val a = property(\"{key}\")\nval b = findProperty(\"{}\")\n", key.replace("\\u0077", "w")))];
+            assert_eq!(public_properties(&format!("{leak}\n"), &reads), None, "{leak}");
+        }
+        assert_eq!(public_properties("signing.password=x\n", &scripts), None);
+    }
+
+    #[test]
     fn a_pom_reads_its_own_version_modules_and_pins() {
         let src = r#"<?xml version="1.0"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -1702,7 +2793,7 @@ mod tests {
         let s = "rootProject.name = \"shop\"\ninclude(\"app\", \":libs:money\")\ninclude ':libs:tax'\n// include(\"old\")\nincludeBuild(\"build-logic\")\ninclude(\n    \"services:billing\",\n)\n";
         assert_eq!(gradle_includes(s), vec!["app", "libs/money", "libs/tax", "services/billing"]);
         assert_eq!(gradle_root_name(s).as_deref(), Some("shop"));
-        assert_eq!(gradle_tasks(&["libs/money".into(), ".".into()], "classes"), vec![":libs:money:classes", "classes"]);
+        assert_eq!(gradle_tasks(Path::new("/nonexistent"), &["libs/money".into(), ".".into()], "classes"), vec![":libs:money:classes", "classes"]);
     }
 
     #[test]
@@ -1782,7 +2873,7 @@ include 'groovy',
     }
 
     #[test]
-    fn a_graph_never_records_gradle_properties_nor_ignored_files() {
+    fn a_graph_records_no_secret_nor_ignored_file() {
         // (a temp folder: no git repository - the workspace's own ignore rules apply all the same)
         let d = std::env::temp_dir().join(format!("bitx-java-private-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -1793,7 +2884,7 @@ include 'groovy',
         w("settings.gradle.kts", "rootProject.name = \"shop\"\nincludeBuild(\"build-logic\")\ninclude(\":money\")\n");
         w("build.gradle.kts", "plugins { java }\n");
         w("money/build.gradle.kts", "plugins { `java-library` }\n");
-        w("gradle.properties", "signing.password=hunter2\nossrhPassword=hunter3\n");
+        w("gradle.properties", "signing.password=hunter2\nossrhPassword=hunter3\nVERSION_NAME=1.0.0\n");
         w("gradle/libs.versions.toml", "[versions]\n");
         w("gradle/local.versions.toml", "[versions]\n");
         w(".gitignore", "gradle/local.versions.toml\nbuildSrc/secret.txt\n");
@@ -1807,9 +2898,25 @@ include 'groovy',
         w("build-logic/gradle.properties", "key=hunter7\n");
         w(".gradle/8.10/cache.properties", "hunter8\n");
         let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
-        assert_eq!(keys, ["build-logic/build.gradle.kts", "build.gradle.kts", "buildSrc/build.gradle.kts", "buildSrc/src/Conv.kt", "gradle/libs.versions.toml", "settings.gradle.kts"], "{keys:?}");
+        assert_eq!(keys, ["build-logic/build.gradle.kts", "build.gradle.kts", "buildSrc/build.gradle.kts", "buildSrc/src/Conv.kt", "gradle.properties", "gradle/libs.versions.toml", "settings.gradle.kts"], "{keys:?}");
+        // of the root gradle.properties only what is no secret; no other gradle.properties
         let graph = String::from_utf8(version_graph(&d, "money", "acme.shop/money", &[]).unwrap()).unwrap();
-        assert!(!graph.contains("hunter") && !graph.contains("gradle.properties"), "{graph}");
+        assert!(!graph.contains("hunter") && graph.contains("VERSION_NAME=1.0.0") && !graph.contains("buildSrc/gradle.properties"), "{graph}");
+        // a root gradle.properties that is a link out of the build (Gradle's user home's, holding its credentials):
+        // never read
+        #[cfg(unix)]
+        {
+            let home = d.with_extension("home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("gradle.properties"), "VERSION_NAME=9.9.9-hunter9\n").unwrap();
+            std::fs::rename(d.join("gradle.properties"), d.join("gradle.properties.bak")).unwrap();
+            std::os::unix::fs::symlink(home.join("gradle.properties"), d.join("gradle.properties")).unwrap();
+            let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
+            assert!(!keys.contains(&"gradle.properties".to_string()), "{keys:?}");
+            std::fs::remove_file(d.join("gradle.properties")).unwrap();
+            std::fs::rename(d.join("gradle.properties.bak"), d.join("gradle.properties")).unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+        }
         // a root build file the workspace ignores isn't recorded either (its .bitignore replaces its .gitignore)
         w(".bitignore", "build.gradle.kts\n");
         let keys: Vec<String> = root_build_files(&d, "money").into_iter().map(|(k, _)| k).collect();
@@ -1821,6 +2928,286 @@ include 'groovy',
         assert!(files.contains(&"settings.gradle.kts".to_string()) && files.contains(&"buildSrc/src/Conv.kt".to_string()), "{files:?}");
         assert!(!files.iter().any(|f| f.ends_with("gradle.properties") || f.starts_with(".gradle/") || f == "gradle/local.versions.toml"), "{files:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_gradle_properties_keeps_what_the_laid_out_modules_read() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-modules-{}", uuid::Uuid::new_v4().simple()));
+        for sub in ["app", "lib", "other"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle.kts", "include(\":app\", \":lib\", \":other\")\n");
+        w("build.gradle.kts", "subprojects { group = \"com.acme\" }\n");
+        w("gradle.properties", "ANDROID_MIN_SDK=21\nCOMPILE_SDK=34\nOTHER_ONLY=1\nmavenPassword=hunter2\n");
+        w("app/build.gradle.kts", "val min = providers.gradleProperty(\"ANDROID_MIN_SDK\").get()\n");
+        w("lib/build.gradle", "android {\n  compileSdkVersion COMPILE_SDK\n}\n");
+        w("other/build.gradle.kts", "val o = property(\"OTHER_ONLY\")\n");
+        // at record time: the module's and its dependencies' scripts read them (not a module it doesn't lay out)
+        let graph = String::from_utf8(version_graph(&d, "app", "acme.x/app", &[("acme.x/lib@1.0.0".into(), "lib".into())]).unwrap()).unwrap();
+        assert!(graph.contains("ANDROID_MIN_SDK=21") && graph.contains("COMPILE_SDK=34") && !graph.contains("OTHER_ONLY") && !graph.contains("hunter"), "{graph}");
+        // at tag time: the edited gradle.properties as they read it
+        let edited = "ANDROID_MIN_SDK=23\nCOMPILE_SDK=35\nOTHER_ONLY=2\n".to_string();
+        let out = String::from_utf8(with_edited_root_files(graph.into_bytes(), &d, &|k: &str| (k == "gradle.properties").then(|| edited.clone()))).unwrap();
+        assert!(out.contains("ANDROID_MIN_SDK=23") && out.contains("COMPILE_SDK=35") && !out.contains("OTHER_ONLY"), "{out}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_groovy_script_reads_a_property_by_its_bare_name() {
+        let src = "android {\n  defaultConfig {\n    versionCode VERSION_CODE\n    minSdk = MIN_SDK as int\n  }\n  compileSdkVersion COMPILE_SDK\n}\nversion = VERSION_NAME\ndef LOCAL = 1\nString TYPED = 'x'\next.MEMBER = 2\nprintln 'IN_STRING'\n// COMMENTED\n/* BLOCK_COMMENT */\nASSIGNED = 3\nCALLED()\nBLOCK {\n}\nif (CMP == 1) {}\n";
+        for k in ["VERSION_CODE", "COMPILE_SDK", "VERSION_NAME", "MIN_SDK", "CMP"] {
+            assert!(groovy_bare_read(src, k), "{k}");
+        }
+        for k in ["LOCAL", "TYPED", "MEMBER", "IN_STRING", "COMMENTED", "BLOCK_COMMENT", "ASSIGNED", "CALLED", "BLOCK", "VERSION", "not.plain"] {
+            assert!(!groovy_bare_read(src, k), "{k}");
+        }
+        // recorded through it, never a secret
+        let scripts = vec![("build.gradle".to_string(), "versionCode VERSION_CODE\nsigningConfig SIGNING_PASSWORD\n".to_string())];
+        assert_eq!(public_properties("VERSION_CODE=7\nSIGNING_PASSWORD=x\nUNREAD=1\n", &scripts).as_deref(), Some("VERSION_CODE=7\n"));
+        // (a Kotlin script names nothing bare)
+        let kts = vec![("build.gradle.kts".to_string(), "versionCode = VERSION_CODE\n".to_string())];
+        assert_eq!(public_properties("VERSION_CODE=7\n", &kts), None);
+    }
+
+    #[test]
+    fn a_random_hex_key_is_a_secret_whatever_its_entropy() {
+        // (random 32-digit keys - one repeating enough to fall under a mixed alphabet's entropy)
+        for v in ["9f3a1c77e0b2d4a8c6f19e2b7d03a5c4", "a7a1e3e9a7c1e3a9c7e1a3a9e7c1a3e9", "3e8b5d1f2a9c4e7b6d0f1a8c3e5b9d2f71c0", "dd5aa1f0e3c2bb9e4f7a0d1c6e8b2a3f"] {
+            assert!(secret_value(v), "{v}");
+        }
+        // base32 at its own alphabet's entropy
+        assert!(secret_value("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"), "base32");
+    }
+
+    #[test]
+    fn base64_keys_jwts_and_known_prefixes_are_secrets() {
+        for v in [
+            concat!("q8Zt+fP2kL9mN4vB7xC1dE6gH3jK0wQ5rS8tU2yAbcDEfg+", "hIjKlMnOpQrStUvWxYz0123456789ab+cd=="),
+            "3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=",
+            "Xk9pL2mQ7rT4vW1yZ3aB5/cD8eF0gH6jK9lM2nP4qR7=",
+            concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            concat!("je7MtGbClwBF/", "2Zp9Utk/h3yCo8nvbEXAMPLEKEY"),
+            concat!("GOC", "SPX-AbCdEfGhIjKlMnOpQrStUvWx"),
+            concat!("AAAAabcdEfg:APA", "91bHPRgkFLJu6ckaIwBX6XRMcSzDO0yLdTbYy_hFZF0wFFb7Hx"),
+            concat!("ey", "JhbGciOiJIUzI1NiJ9.ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+            concat!("AKI", "AIOSFODNN7EXAMPLE"),
+            concat!("gh", "p_abcdefghijklmnopqrstuvwxyz0123456789"),
+            concat!("github", "_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz"),
+            concat!("xo", "xb-1234567890-0987654321-AbCdEfGhIjKlMnOpQrStUvWx"),
+            concat!("sk", "_live_51HabcdEFGhijkLMNopq"),
+            concat!("AI", "zaSyD-abcdefghijklmnopqrstuvwxyz12345"),
+            concat!("gl", "pat-abcdefghij1234567890"),
+            concat!("np", "m_abcdefghijklmnopqrstuvwxyz0123456789"),
+        ] {
+            assert!(secret_value(v), "{v}");
+        }
+        // what builds read stays
+        for v in ["1.16.0", "com.squareup.moshi", "https://github.com/square/moshi/", "scm:git:git://github.com/square/moshi.git", "-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8", "org/gradle/api/internal", "kotlin-gradle-plugin-api", "true"] {
+            assert!(!secret_value(v), "{v}");
+        }
+        let props = concat!("MAPS_VALUE=q8Zt+fP2kL9mN4vB7xC1dE6gH3jK0wQ5rS8tU2yAbcDEfg+", "hIjKlMnOpQrStUvWxYz0123456789ab+cd==\nCLIENT=wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\nENCODED=3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=\nVERSION_NAME=1.0.0\n");
+        let scripts = vec![("build.gradle".to_string(), "def a = findProperty('MAPS_VALUE')\ndef b = findProperty('CLIENT')\ndef c = findProperty('ENCODED')\nversion = findProperty('VERSION_NAME')\n".to_string())];
+        assert_eq!(public_properties(props, &scripts).as_deref(), Some("VERSION_NAME=1.0.0\n"));
+    }
+
+    /// A tree's files and links, byte for byte.
+    fn snapshot(d: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut todo = vec![d.to_path_buf()];
+        while let Some(x) = todo.pop() {
+            for e in std::fs::read_dir(&x).unwrap().flatten() {
+                let p = e.path();
+                let rel = p.strip_prefix(d).unwrap().to_string_lossy().to_string();
+                let m = std::fs::symlink_metadata(&p).unwrap();
+                if m.file_type().is_symlink() {
+                    out.push((rel, format!("-> {}", std::fs::read_link(&p).unwrap().display())));
+                } else if m.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.push((rel, String::from_utf8_lossy(&std::fs::read(&p).unwrap()).to_string()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_versioned_build_copies_links_as_files_and_never_writes_the_build() {
+        let base = std::env::temp_dir().join(format!("bitx-versioned-build-{}", uuid::Uuid::new_v4().simple()));
+        let d = base.join("repo");
+        let outside = base.join("outside");
+        let w = |p: &Path, s: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        w(&d.join(POM), "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules></project>");
+        // a: a symlinked module folder (absolute); b: a symlinked pom (relative, outside the build)
+        w(&outside.join("a").join(POM), &format!("<project>{parent}<artifactId>a</artifactId></project>"));
+        w(&outside.join("a/src/main/java/com/acme/build/Tool.java"), "package com.acme.build; public class Tool {}");
+        std::os::unix::fs::symlink(outside.join("a"), d.join("a")).unwrap();
+        w(&outside.join("b-pom.xml"), &format!("<project>{parent}<artifactId>b</artifactId></project>"));
+        std::fs::create_dir_all(d.join("b/src/main/resources/target")).unwrap();
+        w(&d.join("b/src/main/resources/target/data.txt"), "kept");
+        w(&d.join("b/target/stale.jar"), "output");
+        std::os::unix::fs::symlink("../../outside/b-pom.xml", d.join("b").join(POM)).unwrap();
+        let before_repo = snapshot(&d);
+        let before_outside = snapshot(&outside);
+        let scratch = base.join("scratch");
+        {
+            let copy = VersionedBuild::of(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.1".into()), ("b".into(), "1.0.2".into())], &scratch).unwrap().expect("the poms need the versions");
+            assert!(!std::fs::symlink_metadata(copy.dir.join("a")).unwrap().file_type().is_symlink());
+            assert!(!std::fs::symlink_metadata(copy.dir.join("b").join(POM)).unwrap().file_type().is_symlink());
+            assert!(std::fs::read_to_string(copy.dir.join("a").join(POM)).unwrap().contains("<version>1.0.1</version>"));
+            assert!(std::fs::read_to_string(copy.dir.join("b").join(POM)).unwrap().contains("<version>1.0.2</version>"));
+            // a package or resource folder named `build` / `target` is a source's; a module's `target` its output
+            assert!(copy.dir.join("a/src/main/java/com/acme/build/Tool.java").is_file());
+            assert!(copy.dir.join("b/src/main/resources/target/data.txt").is_file());
+            assert!(!copy.dir.join("b/target").exists());
+        }
+        assert!(!scratch.exists(), "the copy is removed when dropped");
+        assert_eq!(snapshot(&d), before_repo, "the build's tree is untouched");
+        assert_eq!(snapshot(&outside), before_outside, "what its links point at is untouched");
+        // (an error on the way: removed too)
+        let failing = || -> Result<()> {
+            let _copy = VersionedBuild::of(&d, &[("a".into(), "2.0.0".into())], &scratch)?;
+            anyhow::bail!("the build failed")
+        };
+        assert!(failing().is_err());
+        assert!(!scratch.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_maven_overlay_matches_coordinates_and_makes_managed_versions_literal() {
+        let d = std::env::temp_dir().join(format!("bitx-maven-overlay2-{}", uuid::Uuid::new_v4().simple()));
+        let w = |p: &str, s: &str| {
+            std::fs::create_dir_all(d.join(p).parent().unwrap()).unwrap();
+            std::fs::write(d.join(p), s).unwrap();
+        };
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        w(POM, "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>${project.version}</version></dependency></dependencies></dependencyManagement></project>");
+        w("a/pom.xml", &format!("<project>{parent}<artifactId>a</artifactId></project>"));
+        w("b/pom.xml", &format!("<project>{parent}<artifactId>b</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency><dependency><groupId>com.other</groupId><artifactId>a</artifactId><version>9.9.9</version></dependency></dependencies></project>"));
+        let o = maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.0".into()), ("b".into(), "1.0.1".into())]);
+        let root = &o.iter().find(|(p, _)| p == POM).unwrap().1;
+        assert!(root.contains("<artifactId>a</artifactId><version>1.0.0</version></dependency>"), "the managed version is literal: {root}");
+        let b = &o.iter().find(|(p, _)| p == "b/pom.xml").unwrap().1;
+        assert!(b.contains("<version>9.9.9</version>"), "another group's artifact of that name isn't the module: {b}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn scripts_name_projects_and_apply_scripts_in_every_form() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-named-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("settings.gradle"), "include ':a', ':b', ':c', ':d'\n").unwrap();
+        std::fs::write(d.join("build.gradle"), "dependencies { implementation project(path: ':a', configuration: 'x') }\nevaluationDependsOn(':b')\ndef c = findProject(':c')\nproject(path = \":d\")\n").unwrap();
+        let mut named = gradle_projects_named(&d);
+        named.sort();
+        assert_eq!(named, vec!["a", "b", "c", "d"]);
+        std::fs::remove_dir_all(&d).ok();
+        assert_eq!(
+            applied_scripts("apply from: file('gradle/a.gradle')\napply from: rootProject.file(\"gradle/b.gradle\")\napply from: \"$rootDir/gradle/c.gradle\"\napply from: \"${rootDir}/gradle/d.gradle\"\n"),
+            ["gradle/a.gradle", "gradle/b.gradle", "gradle/c.gradle", "gradle/d.gradle"]
+        );
+    }
+
+    #[test]
+    fn a_property_read_by_a_script_the_root_applies_is_kept() {
+        assert_eq!(applied_scripts("apply from: 'gradle/publish.gradle'\napply(from = \"gradle/ci.gradle.kts\")\napply from: \"https://x/y.gradle\"\n"), ["gradle/publish.gradle", "gradle/ci.gradle.kts"]);
+        let d = std::env::temp_dir().join(format!("bitx-gradle-apply-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("gradle")).unwrap();
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        let w = |p: &str, s: &str| std::fs::write(d.join(p), s).unwrap();
+        w("settings.gradle", "include ':lib'\n");
+        w("build.gradle", "apply from: 'gradle/publish.gradle'\n");
+        w("gradle/publish.gradle", "group = findProperty('PUBLISH_GROUP')\n");
+        w("gradle.properties", "PUBLISH_GROUP=com.acme\nUNREAD=1\n");
+        w("lib/build.gradle", "\n");
+        let props: String = root_build_files(&d, "lib").into_iter().filter(|(k, _)| k == "gradle.properties").map(|(_, v)| v).collect();
+        assert_eq!(props, "PUBLISH_GROUP=com.acme\n");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_random_token_is_a_secret_and_joined_words_are_not() {
+        for v in ["pul-0123456789abcdef0123", "glsa_AbCdEf0123456789xyzw", "NRAK-ABCDEF0123456789GHIJ", "nrak-abcdef0123456789ghij", "aB3_xY9-qW7eR5tY1uI8oP2s", "k3j4h5g6f7d8s9a0q1w2e3r4t5", "0123456789abcdef0123456789abcdef"] {
+            assert!(secret_value(v), "{v}");
+        }
+        for v in ["-Xmx2g -XX:+HeapDumpOnOutOfMemoryError", "kotlin-gradle-plugin-api", "com.squareup.moshi", "2.0.0-SNAPSHOT", "-Dfile.encoding=UTF-8"] {
+            assert!(!secret_value(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_parent_chain_ends_at_a_cycle() {
+        let d = std::env::temp_dir().join(format!("bitx-java-cycle-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("r/m")).unwrap();
+        let pom = |rp: &str| format!("<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version><relativePath>{rp}</relativePath></parent><artifactId>m</artifactId></project>");
+        // its own folder as its parent
+        std::fs::write(d.join("r/m/pom.xml"), pom(".")).unwrap();
+        assert_eq!(bring_parent_in_place(&d, "r/m", "m", &[("m/pom.xml".into(), pom("."))], &["r/m".into()]), None);
+        // two poms each other's parent: the one written, then no further
+        std::fs::write(d.join("r/m/pom.xml"), pom("../pom.xml")).unwrap();
+        let files = vec![("pom.xml".to_string(), pom("m/pom.xml")), ("m/pom.xml".to_string(), pom("../pom.xml"))];
+        let written = bring_parent_in_place(&d, "r/m", "m", &files, &["r/m".into()]).unwrap();
+        assert_eq!(written, ["r/pom.xml"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn gradle_tasks_address_projects_by_the_settings_paths_and_scripts_name_any_project() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-paths-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("acme/moshi_1")).unwrap();
+        std::fs::write(d.join("settings.gradle.kts"), "rootProject.name = \"ws\"\ninclude(\":moshi\")\nproject(\":moshi\").projectDir = file(\"acme/moshi_1\")\ninclude(\":moshi:japicmp\")\nproject(\":moshi:japicmp\").projectDir = file(\"acme/moshi/japicmp\")\ninclude(\":tax\")\n").unwrap();
+        let dirs = vec!["acme/moshi_1".to_string(), "acme/moshi/japicmp".to_string(), "other".to_string()];
+        assert_eq!(gradle_tasks(&d, &dirs, "jar"), vec![":moshi:jar", ":moshi:japicmp:jar", ":other:jar"]);
+        std::fs::write(d.join("build.gradle.kts"), "project(\":tax\") {\n  group = \"t\"\n}\ntasks.register(\"all\") { from(project(\":moshi\").tasks.named(\"jar\")) }\n").unwrap();
+        assert_eq!(gradle_projects_named(&d), vec!["tax", "acme/moshi_1"]);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_maven_overlay_gives_each_module_its_components_version() {
+        let d = std::env::temp_dir().join(format!("bitx-maven-overlay-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
+        std::fs::write(d.join(POM), "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules></project>").unwrap();
+        std::fs::write(d.join("a").join(POM), format!("<project>{parent}<artifactId>a</artifactId></project>")).unwrap();
+        std::fs::write(d.join("b").join(POM), format!("<project>{parent}<artifactId>b</artifactId><dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>${{project.version}}</version></dependency></dependencies></project>")).unwrap();
+        // the poms at their versions already: nothing
+        assert!(maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.0".into()), ("b".into(), "1.0.0".into())]).is_empty());
+        // b tagged apart (1.0.1), a snapped (a hash: its pom's version stays)
+        let o = maven_overlay(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "0123456789abcdef0123456789abcdef01234567".into()), ("b".into(), "1.0.1".into())]);
+        assert_eq!(o.len(), 1, "{o:?}");
+        assert_eq!(o[0].0, "b/pom.xml");
+        assert!(o[0].1.contains("<artifactId>b</artifactId><version>1.0.1</version>") && o[0].1.contains("<artifactId>a</artifactId><version>1.0.0</version>"), "{}", o[0].1);
+        // the root a component of its own, a module snapped
+        let o = maven_overlay(&d, &[("a".into(), "0123456789abcdef0123456789abcdef01234567".into()), (".".into(), "0.0.1".into())]);
+        assert!(o.iter().any(|(p, t)| p == "pom.xml" && t.contains("<artifactId>root</artifactId><version>0.0.1</version>")), "{o:?}");
+        // the parent moved too: its children's <parent><version>
+        let o = maven_overlay(&d, &[(".".into(), "2.0.0".into()), ("a".into(), "2.0.0".into()), ("b".into(), "2.0.0".into())]);
+        let a = &o.iter().find(|(p, _)| p == "a/pom.xml").unwrap().1;
+        assert!(a.contains("<version>2.0.0</version></parent>") && !a.contains("<artifactId>a</artifactId><version>"), "{a}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_gradle_project_path_taken_is_never_wired_to_another_folder() {
+        let d = std::env::temp_dir().join(format!("bitx-gradle-clash-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("libs/core")).unwrap();
+        std::fs::write(d.join("settings.gradle.kts"), "rootProject.name = \"ws\"\ninclude(\":core\")\nproject(\":core\").projectDir = file(\"libs/core\")\n").unwrap();
+        let files = vec![("settings.gradle.kts".to_string(), "include(\":core\")\n".to_string())];
+        let (_, warnings) = bring_gradle_build(&d, &files, &[("remote/core".into(), "core".into())]).unwrap();
+        let settings = std::fs::read_to_string(d.join("settings.gradle.kts")).unwrap();
+        assert!(!settings.contains("remote/core"), "{settings}");
+        assert!(warnings.len() == 1 && warnings[0].contains(":core") && warnings[0].contains("libs/core"), "{warnings:?}");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

@@ -1296,7 +1296,26 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Some(c) => c.as_bytes().to_vec(),
                         None => std::fs::read(&f.abs)?,
                     };
-                    let src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
+                    // (a crate an import wrote (cargo::may_be_built_here), its Cargo.toml: as its repository has it, not as built
+                    // here - exactly the previous version's built here is that one; an edit, with what building here
+                    // rewrote undone - cargo::built_here)
+                    if f.relative_path == "Cargo.toml" {
+                        if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
+                            if let Some(rec) = repo.load(old).ok().flatten().filter(|rec| crate::cargo::may_be_built_here(&p.entry.value, &rec.body, p.entry.root_dir())) {
+                                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
+                                let dir = p.entry.root_dir();
+                                if crate::cargo::is_built_here(&rec.body, &src.body, dir, &crate_dirs) {
+                                    src = RawObject::source(rec.body);
+                                } else if let (Ok(here), Ok(recorded)) = (std::str::from_utf8(&src.body), std::str::from_utf8(&rec.body)) {
+                                    let back = crate::cargo::as_recorded(here, recorded, dir, &crate_dirs);
+                                    if back != here {
+                                        src = RawObject::source(back.into_bytes());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     hashes.insert(f.relative_path.clone(), src.hash.clone());
                     let name = f.relative_path.rsplit('/').next().unwrap_or(&f.relative_path).to_string();
                     let test = old_files.get(&f.relative_path).and_then(|o| o["test"].as_bool()).unwrap_or(false);
@@ -1495,8 +1514,35 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Some((format!("{dep}@{version}"), crate::core_envs::normalize(entry.root_dir())))
                     })
                     .collect();
-                // (the workspace-root component - the root build's files - at the version it has after this snap)
                 let mut deps = deps;
+                // a Gradle build: also the projects its scripts name (`project(":moshi-kotlin")` in the module's script,
+                // the root's, and theirs in turn) - Gradle configures every script it's given, and a project one names
+                // must be there, a dependency in the components' graph or not (a lane's snap: those at their main versions)
+                if crate::java::root_tool(&ws.root) == Some(crate::java::BuildTool::Gradle) {
+                    let own = crate::core_envs::normalize(p.entry.root_dir());
+                    let mut todo: Vec<String> = vec![own.clone(), ".".to_string()];
+                    let mut seen: Vec<String> = Vec::new();
+                    while let Some(d) = todo.pop() {
+                        if seen.contains(&d) {
+                            continue;
+                        }
+                        seen.push(d.clone());
+                        for r in crate::java::gradle_projects_named(&ws.root.join(&d)) {
+                            let r = crate::core_envs::normalize(&r);
+                            if r == own || deps.iter().any(|(_, x)| *x == r) {
+                                todo.push(r);
+                                continue;
+                            }
+                            let Some(e) = bitmap.entries.iter().find(|e| crate::core_envs::normalize(e.root_dir()) == r) else { continue };
+                            let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
+                            if !version.is_empty() {
+                                deps.push((format!("{}@{version}", e.id()), r.clone()));
+                            }
+                            todo.push(r);
+                        }
+                    }
+                }
+                // (the workspace-root component - the root build's files - at the version it has after this snap)
                 if let Some(r) = bitmap.entries.iter().find(|e| e.is_workspace_root()).filter(|_| crate::java::root_tool(&ws.root).is_some()) {
                     let version = version_of.get(&r.id()).cloned().unwrap_or_else(|| r.version().to_string());
                     if !version.is_empty() {
@@ -1504,6 +1550,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     }
                 }
                 if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
+                    // (the root build files as this tag writes them: a lockstep version moved in gradle.properties or
+                    // a parent pom is the one the modules build with)
+                    let bytes = crate::java::with_edited_root_files(bytes, &ws.root, &|key: &str| edited.get(&rel_key(&ws.root.join(key))).map(|c| c.to_string()));
                     let src = RawObject::source(bytes);
                     b.v["dependenciesGraphRef"] = src.hash.clone().into();
                     b.sources.push(src);
