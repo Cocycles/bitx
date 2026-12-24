@@ -751,7 +751,31 @@ fn cargo_target(line: &str) -> Option<(String, bool)> {
 /// No durations (libtest reports none).
 pub fn libtest_results(output: &str) -> Vec<TestsFile> {
     let output = crate::test_runner::strip_ansi(output);
-    let lines: Vec<&str> = output.lines().collect();
+    parse_libtest(&output.lines().map(|l| (Stream::Either, l)).collect::<Vec<_>>())
+}
+
+/// The stream an output line came on: cargo announces its test binaries on stderr, libtest reports on stdout (a
+/// test's captured output in its failure's block too). `Either`: one stream with both, told apart by their text only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+    Either,
+}
+
+/// [`libtest_results`] of lines each with the stream it came on (`cargo test`'s stdout and stderr in the order they
+/// came): only a stderr line is cargo's announcement, only stdout lines libtest's - a test printing a line like
+/// cargo's can't be taken for it.
+pub fn libtest_lines(output: &[(Stream, String)]) -> Vec<TestsFile> {
+    let stripped: Vec<(Stream, String)> = output.iter().map(|(s, l)| (*s, crate::test_runner::strip_ansi(l))).collect();
+    parse_libtest(&stripped.iter().map(|(s, l)| (*s, l.as_str())).collect::<Vec<_>>())
+}
+
+fn parse_libtest(tagged: &[(Stream, &str)]) -> Vec<TestsFile> {
+    let lines: Vec<&str> = tagged.iter().map(|(_, l)| *l).collect();
+    // cargo's lines and libtest's, by the stream they came on (either, in one stream)
+    let cargo = |i: usize| tagged[i].0 != Stream::Stdout;
+    let libtest = |i: usize| tagged[i].0 != Stream::Stderr;
     // (file, (raw name, ancestor, short name, status))
     let mut items: Vec<(String, (String, Vec<String>, String, &'static str))> = Vec::new();
     // (file, raw name, text)
@@ -763,9 +787,13 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        let at = i;
         i += 1;
-        if let Some(t) = cargo_target(line) {
+        if let Some(t) = cargo_target(line).filter(|_| cargo(at)) {
             announced = t;
+            continue;
+        }
+        if !libtest(at) {
             continue;
         }
         // a run starts with libtest's `running N tests`: it's the binary cargo announced last
@@ -783,17 +811,27 @@ pub fn libtest_results(output: &str) -> Vec<TestsFile> {
             // a failure's block: what the test printed - whatever it looks like - until the next failed test's block,
             // or libtest's `failures:` list of the failed tests that follows the blocks
             let ends_at = |j: usize| -> bool {
+                if !libtest(j) {
+                    return false;
+                }
                 if header(lines[j]).is_some_and(|n| failed.contains(&n)) {
                     return true;
                 }
-                lines[j] == "failures:" && lines[j + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with("    ") && failed.iter().any(|f| f == l.trim()))
+                lines[j] == "failures:" && (j + 1..lines.len()).filter(|&k| libtest(k)).map(|k| lines[k]).find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with("    ") && failed.iter().any(|f| f == l.trim()))
             };
             let mut text: Vec<&str> = Vec::new();
             while i < lines.len() && !ends_at(i) {
-                // (cargo's announcement of the next binary may come in between: it's cargo's, not the test's)
-                match cargo_target(lines[i]) {
-                    Some(t) => announced = t,
-                    None => text.push(lines[i]),
+                // (cargo's announcement of the next binary may come in between - on stderr, or in one stream by its
+                // text: cargo's, not the test's; a stderr line that isn't one isn't the test's captured output either)
+                if cargo(i) {
+                    if let Some(t) = cargo_target(lines[i]) {
+                        announced = t;
+                        i += 1;
+                        continue;
+                    }
+                }
+                if libtest(i) {
+                    text.push(lines[i]);
                 }
                 i += 1;
             }
@@ -1144,6 +1182,47 @@ E   ModuleNotFoundError: No module named 'nonexistent_module'</error></testcase>
         let a = files[0].tests[0].error.as_deref().unwrap();
         assert!(a.starts_with("failures:\ntest result: ok. made up\nreal panic of a"), "{a}");
         assert!(files[0].tests[1].error.as_deref().unwrap().starts_with("panic of b"));
+    }
+
+    #[test]
+    fn a_line_like_cargos_a_test_printed_is_the_tests_with_the_streams_known() {
+        // (on stdout, a test's failure output with a line exactly like cargo's announcement; cargo's real one on
+        // stderr, early)
+        use Stream::{Stderr as E, Stdout as O};
+        let tagged: Vec<(Stream, String)> = [
+            (E, "     Running unittests src/lib.rs (target/debug/deps/x-1)"),
+            (O, ""),
+            (O, "running 2 tests"),
+            (O, "test a ... FAILED"),
+            (O, "test b ... ok"),
+            (O, ""),
+            (O, "failures:"),
+            (O, ""),
+            (O, "---- a stdout ----"),
+            (O, "     Running tests/fake.rs (target/debug/deps/fake-9)"),
+            (E, "     Running tests/api.rs (target/debug/deps/api-3)"),
+            (O, "the real panic"),
+            (O, ""),
+            (O, "failures:"),
+            (O, "    a"),
+            (O, ""),
+            (O, "test result: FAILED. 1 passed; 1 failed"),
+            (O, ""),
+            (O, "running 1 test"),
+            (O, "test c ... ok"),
+            (O, ""),
+            (O, "test result: ok. 1 passed"),
+        ]
+        .into_iter()
+        .map(|(s, l)| (s, l.to_string()))
+        .collect();
+        let files = libtest_lines(&tagged);
+        let got: Vec<(&str, Vec<&str>)> = files.iter().map(|f| (f.file.as_str(), f.tests.iter().map(|t| t.name.as_str()).collect())).collect();
+        assert_eq!(got, vec![("src/lib.rs", vec!["a", "b"]), ("tests/api.rs", vec!["c"])]);
+        assert_eq!(files[0].tests[0].error.as_deref(), Some("Running tests/fake.rs (target/debug/deps/fake-9)\nthe real panic"));
+        // the same lines as one stream: told apart by their text (the fake line then taken for cargo's)
+        let merged: String = tagged.iter().map(|(_, l)| format!("{l}\n")).collect();
+        assert_eq!(libtest_results(&merged).iter().map(|f| f.tests.len()).sum::<usize>(), 3);
     }
 
     #[test]
