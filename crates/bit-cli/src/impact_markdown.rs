@@ -446,28 +446,33 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
     if let Some(e) = &c.error {
         return format!("⚠️ **{name}** couldn't be read: {}\n\n", text(e));
     }
-    if c.uses.is_empty() {
-        return if c.imports_nothing() {
+    // the type check failed: said first - what follows is syntax's, and none of it is a "breaks"
+    let failed = c.typescript.as_ref().filter(|t| !t.ran).map(|t| format!("> ⚠️ TypeScript didn't run ({}): syntax only, can't tell what breaks\n\n", text(&crate::component_cmds::typescript_why(t.skipped.as_deref().unwrap_or("unknown"))))).unwrap_or_default();
+    let findings: Vec<&Use> = c.findings().collect();
+    if findings.is_empty() {
+        let line = if c.imports_nothing() {
             format!("✅ **{name}** doesn't import what changed\n\n")
         } else {
             // (TypeScript's files when syntax saw no import: a package reached under another name)
             let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
             format!("✅ **{name}** is safe: {} {}, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") }, c.the_packages())
         };
+        return format!("{failed}{line}");
     }
     // the repository once, with its worst verdict and every use; then one line per reason, what breaks first
     let mut groups: Vec<(&str, &str, &str, Vec<&Use>)> = Vec::new();
-    for u in &c.uses {
+    for u in findings.iter().copied() {
         match groups.iter_mut().find(|(v, e, n, _)| *v == u.verdict && *e == u.export && *n == u.note) {
             Some(g) => g.3.push(u),
             None => groups.push((&u.verdict, &u.export, &u.note, vec![u])),
         }
     }
     groups.sort_by_key(|(v, _, _, _)| *v != "breaks");
-    let breaks = c.uses.iter().any(|u| u.verdict == "breaks");
-    let mixed = breaks && c.uses.iter().any(|u| u.verdict != "breaks");
+    let breaks = findings.iter().any(|u| u.verdict == "breaks");
+    let mixed = breaks && findings.iter().any(|u| u.verdict != "breaks");
     let (mark, verb) = if breaks { ("🔴", "Breaks") } else { ("⚠️", "May break") };
-    let mut md = format!("{mark} **{verb} {name}** · {}\n\n", plural(c.uses.len(), "use"));
+    let tier = if breaks && c.confidence == bit_core::consumers::INFERRED_FROM_JS { " (inferred from JavaScript)" } else { "" };
+    let mut md = format!("{failed}{mark} **{verb} {name}**{tier} · {}\n\n", plural(findings.len(), "use"));
     const LOCATIONS: usize = 5;
     let items: Vec<String> = groups
         .into_iter()
@@ -698,7 +703,7 @@ mod tests {
     }
 
     fn use_(file: &str, line: usize, export: &str, verdict: &str, note: &str) -> Use {
-        Use { file: file.into(), line, package: "@acme/shop.price".into(), export: export.into(), verdict: verdict.into(), note: note.into() }
+        Use { file: file.into(), line, package: "@acme/shop.price".into(), export: export.into(), verdict: verdict.into(), note: note.into(), confidence: bit_core::consumers::TYPE_CHECKED.into() }
     }
 
     #[test]

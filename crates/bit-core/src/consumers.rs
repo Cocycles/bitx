@@ -26,7 +26,22 @@ pub struct Use {
     pub verdict: String,
     /// why, in this use's terms: "`PaymentError` was removed", "passes 1 argument, `attempts` is now required"
     pub note: String,
+    /// what the verdict rests on: `type-checked` (TypeScript on typed code: .ts, .d.ts), `inferred-from-js`
+    /// (TypeScript on plain JavaScript, its types inferred - type arguments erased) or `syntax-only` (no type check:
+    /// never a "breaks")
+    pub confidence: String,
 }
+
+/// TypeScript checked typed code (.ts, .tsx, .d.ts): the only confidence a public count of breaks rests on
+pub const TYPE_CHECKED: &str = "type-checked";
+/// TypeScript checked plain JavaScript, its types inferred: type arguments are erased (`new Observable<void>` is
+/// `new Observable`), so only what doesn't depend on one is a "breaks"
+pub const INFERRED_FROM_JS: &str = "inferred-from-js";
+/// No type check: what syntax saw, never a "breaks" (it can't tell a call's receiver, nor a type argument)
+pub const SYNTAX_ONLY: &str = "syntax-only";
+/// A use's verdict where the code touches what changed and nothing there breaks: listed, so who uses a changed export
+/// can be told (not a finding: `ConsumerReport::findings`)
+pub const SAFE: &str = "safe";
 
 /// What the changes do to one consumer
 #[derive(Debug, Clone, Default, Serialize)]
@@ -57,9 +72,23 @@ pub struct ConsumerReport {
     /// are then syntax's)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typescript: Option<ConsumerTypes>,
+    /// (a package) its source repository, from its package.json: `--repo` it for a verdict wholly type-checked
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// (a package without declarations of its own) the `@types/<name>@<version>` its declarations came from
+    #[serde(rename = "typesFrom", skip_serializing_if = "Option::is_none")]
+    pub types_from: Option<String>,
     /// how many changed packages it was checked for (0: not said)
     #[serde(skip)]
     pub packages: usize,
+    /// what the verdict rests on - the weakest of its uses' (`Use::confidence`), or for a safe one, the check it
+    /// passed: a public count of breaks takes only `type-checked`
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub confidence: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The TypeScript pass over a consumer's code
@@ -70,8 +99,15 @@ pub struct ConsumerTypes {
     pub version: String,
     /// files whose imports reach a change, type-checked (against the new code, and those with errors against the old)
     pub checked: usize,
+    /// of those, plain JavaScript: checked as JavaScript, its types inferred
+    #[serde(rename = "checkedJs", skip_serializing_if = "is_zero")]
+    pub checked_js: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// changed packages whose code TypeScript couldn't reach from the consumer (its imports found another copy): their
+    /// uses are syntax's
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreached: Vec<String>,
     pub ms: u64,
 }
 
@@ -102,6 +138,34 @@ impl ConsumerReport {
     /// Whether none of the consumer's files imports a changed package: neither syntax nor TypeScript found one
     pub fn imports_nothing(&self) -> bool {
         self.files_using == 0 && self.typescript.as_ref().is_none_or(|t| t.checked == 0)
+    }
+
+    /// The uses to act on - what breaks, what to review, what re-exports a change - not those listed as safe
+    pub fn findings(&self) -> impl Iterator<Item = &Use> {
+        self.uses.iter().filter(|u| u.verdict != SAFE)
+    }
+
+    /// What the verdict rests on: the weakest confidence among the uses that make it, else (safe) the check the code
+    /// passed - TypeScript's on typed code, on JavaScript, or none
+    fn settle_confidence(&mut self) {
+        let rank = |c: &str| match c {
+            TYPE_CHECKED => 2,
+            INFERRED_FROM_JS => 1,
+            _ => 0,
+        };
+        let verdict = self.verdict();
+        let making: Vec<&str> = self.uses.iter().filter(|u| u.verdict == verdict || (verdict == "review" && u.verdict == REEXPORTS)).map(|u| u.confidence.as_str()).collect();
+        self.confidence = if self.error.is_some() {
+            String::new()
+        } else if let Some(weakest) = making.iter().min_by_key(|c| rank(c)) {
+            weakest.to_string()
+        } else {
+            match &self.typescript {
+                Some(t) if t.ran && t.unreached.is_empty() && t.checked_js == 0 => TYPE_CHECKED.into(),
+                Some(t) if t.ran && t.unreached.is_empty() => INFERRED_FROM_JS.into(),
+                _ => SYNTAX_ONLY.into(),
+            }
+        };
     }
 
     /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
@@ -141,12 +205,22 @@ impl Targets {
     }
 }
 
-/// What TypeScript reads to judge a consumer: the workspace's packages (name, directory, main file) and, for each
-/// changed component, its old code files (relative path → text) - read in place of the new ones.
+/// What TypeScript reads to judge a consumer: the workspace's packages and, for each changed component, its old code
+/// files (relative path → text) - read in place of the new ones.
 struct Judge {
     ws_root: PathBuf,
-    packages: Vec<(String, PathBuf, String)>,
+    packages: Vec<JudgePackage>,
     overlays: Vec<(PathBuf, BTreeMap<String, String>)>,
+}
+
+/// A workspace package as TypeScript resolves it from a consumer: its name, directory, main file, and each `exports`
+/// subpath's source file (`./operators` → `src/operators/index.ts`) - an unbuilt repository's manifest names build
+/// output that isn't there, and a consumer's import must reach the source, never another copy of the package
+struct JudgePackage {
+    name: String,
+    dir: PathBuf,
+    main: String,
+    subpaths: Vec<(String, String)>,
 }
 
 /// `api_changes` (by component id) as `Targets`: each component's package name (its package.json `name` in a
@@ -165,14 +239,17 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
         Err(e) => return Targets { error: Some(format!("the workspace's .bitmap couldn't be read, so the changed packages' names aren't known: {e:#}")), ..Default::default() },
     };
     let mut out = Targets::default();
-    let mut packages: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut packages: Vec<JudgePackage> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
     for e in &bitmap.entries {
         let id = e.id().to_string();
         match package_name(&ws.root, e) {
             Ok(n) => {
                 if !e.is_workspace_root() {
-                    packages.push((n.clone(), ws.root.join(e.root_dir()), e.main_file().to_string()));
+                    let dir = ws.root.join(e.root_dir());
+                    let pj: serde_json::Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+                    let subpaths = crate::workspace::manifest::npm_subpath_entries(&dir, &pj).into_iter().map(|(sub, file)| (sub.trim_start_matches("./").to_string(), file)).collect();
+                    packages.push(JudgePackage { name: n.clone(), main: e.main_file().to_string(), dir, subpaths });
                 }
                 names.insert(id, n);
             }
@@ -277,16 +354,56 @@ fn old_sources_at(dir: &Path, rev: &str) -> Option<BTreeMap<String, String>> {
         let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).stderr(std::process::Stdio::null()).output().ok()?;
         o.status.success().then_some(o.stdout)
     };
-    let list = git(&["ls-tree", "-r", "-z", "--name-only", rev, "--", "."])?;
-    let mut out = BTreeMap::new();
-    for rel in list.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()) {
-        if !is_code_file(&rel) || rel.split('/').any(|s| s == "node_modules") {
+    // each blob's id and path, then every blob read by one `git cat-file --batch` (not a `git show` a file: a library
+    // repository's thousands of files took half a minute)
+    let list = git(&["ls-tree", "-r", "-z", rev, "--", "."])?;
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for entry in list.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()) {
+        // `<mode> blob <id>\t<path>`
+        let Some((meta, rel)) = entry.split_once('\t') else { continue };
+        let mut parts = meta.split(' ');
+        let (_, kind, id) = (parts.next(), parts.next(), parts.next());
+        if kind != Some("blob") || !is_code_file(rel) || rel.split('/').any(|s| s == "node_modules") {
             continue;
         }
-        let body = git(&["show", &format!("{rev}:./{rel}")])?;
-        out.insert(rel, String::from_utf8_lossy(&body).into_owned());
+        if let Some(id) = id {
+            wanted.push((id.to_string(), rel.to_string()));
+        }
     }
-    (!out.is_empty()).then_some(out)
+    if wanted.is_empty() {
+        return None;
+    }
+    let bodies = cat_blobs(dir, wanted.iter().map(|(id, _)| id.as_str())).filter(|b| b.len() == wanted.len())?;
+    Some(wanted.into_iter().map(|(_, rel)| rel).zip(bodies).collect())
+}
+
+/// The text of each git blob `ids` names, in order, read by one `git cat-file --batch`; None when one can't be read
+fn cat_blobs<'a>(dir: &Path, ids: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+    use std::io::{BufRead, Read, Write};
+    let input: String = ids.map(|id| format!("{id}\n")).collect();
+    let mut child = std::process::Command::new("git").arg("-C").arg(dir).args(["cat-file", "--batch"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    // (written from another thread: git answers as it reads, and a full pipe both ways would stall)
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut reader = std::io::BufReader::new(child.stdout.take()?);
+    let mut out = Vec::new();
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if reader.read_line(&mut header).ok()? == 0 {
+            break;
+        }
+        // `<id> blob <size>`, the body, then a newline - or `<id> missing`
+        let size: usize = header.trim_end().rsplit(' ').next()?.parse().ok()?;
+        let mut body = vec![0u8; size + 1];
+        reader.read_exact(&mut body).ok()?;
+        body.pop();
+        out.push(String::from_utf8_lossy(&body).into_owned());
+    }
+    let _ = writer.join();
+    child.wait().ok()?.success().then_some(out)
 }
 
 /// Whether a component's code files now differ from `old` (one edited, added or removed).
@@ -398,6 +515,10 @@ pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
 
 /// `bitx impact --package <name>[@version]`: what `targets` do to a published npm package - its tarball from the
 /// registry (as the workspace resolves registries), read whole: a package's code is often its build output
+///
+/// Its types decide what a verdict rests on: its own declarations (.d.ts, a `types`/`typings` entry) are
+/// type-checked, else a matching `@types/<name>`'s; its JavaScript is checked as JavaScript (`INFERRED_FROM_JS`).
+/// Its `repository`, when the verdict isn't wholly type-checked, is named: `--repo` it for one that is.
 pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerReport {
     let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "package".into(), error: Some(e), ..Default::default() };
     // `name`, `name@version`, `@scope/name@version`
@@ -405,42 +526,83 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (spec.to_string(), None),
     };
-    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
-    let dl = crate::install::registry::Downloader::new();
-    let registry = regs.registry_for(&name);
-    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-    let meta = match dl.get_json(&regs, &registry, &url) {
-        Ok(m) => m,
-        Err(e) => return fail(format!("{e:#}")),
+    let (dir, version) = match fetch_package(ws_root, &name, wanted.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return fail(e),
     };
-    let version = match wanted {
-        Some(v) if meta["versions"][v.as_str()].is_object() => v,
-        Some(tag) => match meta["dist-tags"][tag.as_str()].as_str() {
-            Some(v) => v.to_string(),
-            None => return fail(format!("{name} has no version or tag {tag}")),
-        },
-        None => match meta["dist-tags"]["latest"].as_str() {
-            Some(v) => v.to_string(),
-            None => return fail(format!("{name} has no latest version")),
-        },
-    };
-    let Some(integrity) = meta["versions"][version.as_str()]["dist"]["integrity"].as_str().map(String::from) else {
-        return fail(format!("{name}@{version} has no integrity in the registry"));
-    };
-    let store = match crate::install::registry::Store::open() {
-        Ok(s) => s,
-        Err(e) => return fail(format!("{e:#}")),
-    };
-    if !store.has(&integrity) {
-        if let Err(e) = dl.fetch_into_store(&regs, &store, &name, &version, &integrity, true) {
-            return fail(format!("{e:#}"));
+    let mut report = ConsumerReport { kind: "package".into(), ..check_tree(&dir, &format!("{name}@{version}"), targets, true) };
+    let pj: serde_json::Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    report.source = repository_url(&pj);
+    // no declarations of its own: DefinitelyTyped's for its major version, type-checked the same way
+    if !has_declarations(&dir, &pj) && !name.starts_with("@types/") {
+        let types_name = format!("@types/{}", name.trim_start_matches('@').replacen('/', "__", 1));
+        let major = version.split('.').next().unwrap_or("");
+        if let Ok((types_dir, types_version)) = fetch_package(ws_root, &types_name, Some(&format!("^{major}"))).or_else(|_| fetch_package(ws_root, &types_name, None)) {
+            let t = check_tree(&types_dir, &format!("{types_name}@{types_version}"), targets, true);
+            report.uses.extend(t.uses.into_iter().map(|u| Use { file: format!("{types_name}/{}", u.file), ..u }));
+            report.files_using += t.files_using;
+            report.files_safe += t.files_safe;
+            report.types_from = Some(format!("{types_name}@{types_version}"));
+            report.settle_confidence();
         }
     }
-    let dir = match store.path_for(&integrity) {
-        Ok(d) => d,
-        Err(e) => return fail(format!("{e:#}")),
+    report
+}
+
+/// Whether a package has declarations of its own: a `types`/`typings` entry, or a .d.ts anywhere in it
+fn has_declarations(dir: &Path, pj: &serde_json::Value) -> bool {
+    if pj["types"].is_string() || pj["typings"].is_string() {
+        return true;
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files, true, &mut Vec::new());
+    files.iter().any(|f| {
+        let s = f.to_string_lossy();
+        s.ends_with(".d.ts") || s.ends_with(".d.mts") || s.ends_with(".d.cts")
+    })
+}
+
+/// A package.json's `repository` as a URL to clone (`git+https://github.com/o/r.git`, `github:o/r`, `o/r`, an
+/// object's `url`)
+fn repository_url(pj: &serde_json::Value) -> Option<String> {
+    let raw = pj["repository"].as_str().or_else(|| pj["repository"]["url"].as_str())?.trim();
+    let url = raw.trim_start_matches("git+").trim_end_matches(".git");
+    let url = if let Some(r) = url.strip_prefix("github:") {
+        format!("https://github.com/{r}")
+    } else if !url.contains(':') && url.split('/').count() == 2 {
+        format!("https://github.com/{url}")
+    } else {
+        url.replacen("git://", "https://", 1).replacen("ssh://git@", "https://", 1)
     };
-    ConsumerReport { kind: "package".into(), ..check_tree(&dir, &format!("{name}@{version}"), targets, true) }
+    Some(url).filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+}
+
+/// A published package's tarball in bitx's store (fetched once, as the workspace resolves registries): its directory
+/// and version - `wanted` a version, a dist-tag, or a range (`^4`: its highest match), else `latest`
+fn fetch_package(ws_root: &Path, name: &str, wanted: Option<&str>) -> Result<(PathBuf, String), String> {
+    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
+    let dl = crate::install::registry::Downloader::new();
+    let registry = regs.registry_for(name);
+    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+    let meta = dl.get_json(&regs, &registry, &url).map_err(|e| format!("{e:#}"))?;
+    let version = match wanted {
+        Some(v) if meta["versions"][v].is_object() => v.to_string(),
+        Some(tag) => match meta["dist-tags"][tag].as_str() {
+            Some(v) => v.to_string(),
+            None => {
+                let range = crate::install::range::Range::parse(tag).ok_or_else(|| format!("{name} has no version or tag {tag}"))?;
+                range.max_satisfying(meta["versions"].as_object().into_iter().flat_map(|o| o.keys()).map(String::as_str)).map(String::from).ok_or_else(|| format!("{name} has no version or tag {tag}"))?
+            }
+        },
+        None => meta["dist-tags"]["latest"].as_str().map(String::from).ok_or_else(|| format!("{name} has no latest version"))?,
+    };
+    let integrity = meta["versions"][version.as_str()]["dist"]["integrity"].as_str().map(String::from).ok_or_else(|| format!("{name}@{version} has no integrity in the registry"))?;
+    let store = crate::install::registry::Store::open().map_err(|e| format!("{e:#}"))?;
+    if !store.has(&integrity) {
+        dl.fetch_into_store(&regs, &store, name, &version, &integrity, true).map_err(|e| format!("{e:#}"))?;
+    }
+    let dir = store.path_for(&integrity).map_err(|e| format!("{e:#}"))?;
+    Ok((dir, version))
 }
 
 /// A use's verdict for a re-export: the file passes the change on (what imports it from there feels it) and itself
@@ -465,11 +627,23 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
     let mut unreadable_dirs = Vec::new();
     collect(dir, &mut files, whole, &mut unreadable_dirs);
     files.sort();
+    // (a repository's JavaScript beside its TypeScript source - `router.js` next to `router.ts` - is its build output:
+    // the source is what's judged, not a second copy of each use)
+    if !whole {
+        let typed: std::collections::HashSet<PathBuf> = files.iter().filter(|f| is_typed_file(&f.to_string_lossy()) && !f.to_string_lossy().contains(".d.")).map(|f| f.with_extension("")).collect();
+        files.retain(|f| {
+            let s = f.to_string_lossy();
+            let stem = if s.ends_with(".d.ts") { PathBuf::from(s.trim_end_matches(".d.ts")) } else { f.with_extension("") };
+            !((!is_typed_file(&s) || s.ends_with(".d.ts")) && typed.contains(&stem))
+        });
+    }
     // (a directory that couldn't be read: "safe" would rest on part of the tree - listed as unreadable)
     report.unreadable.extend(unreadable_dirs.iter().map(|d| format!("{}/", rel(dir, d))));
     // each file importing a changed package, with syntax's uses (and whether each is a changed value's: TypeScript
     // can't see that one)
     let mut per_file: BTreeMap<String, Vec<(Use, bool)>> = BTreeMap::new();
+    // where each file touches what changed (listed as safe uses where nothing there breaks)
+    let mut touched: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for f in &files {
         let Ok(src) = std::fs::read_to_string(f) else {
             report.unreadable.push(rel(dir, f));
@@ -479,55 +653,85 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         if !targets.changes.keys().any(|spec| src.contains(spec.as_str())) {
             continue;
         }
-        match scan(f, &src, &targets.changes) {
-            Some((imports, uses)) => {
+        match scan_file(f, &src, &targets.changes) {
+            Some((imports, uses, touches)) => {
                 if imports == 0 {
                     continue;
                 }
                 let file = rel(dir, f);
                 per_file.insert(file.clone(), uses.into_iter().map(|(u, v)| (Use { file: file.clone(), ..u }, v)).collect());
+                touched.insert(file.clone(), touches.into_iter().map(|u| Use { file: file.clone(), ..u }).collect());
             }
             None => report.unreadable.push(rel(dir, f)),
         }
     }
     // TypeScript: what of the code whose imports reach a change no longer compiles, use by use - the files it checked
     // take its verdicts (a change's value still read where syntax saw it, a re-export still passing a change on)
-    if let Some(j) = targets.judge.as_ref().filter(|j| !whole && !j.overlays.is_empty()) {
+    // (a package too: its declarations type-checked, its JavaScript checked as JavaScript - `diag_use`)
+    let mut typed: Vec<Use> = Vec::new();
+    // the files TypeScript checked whole (none of their packages unreached): their safe uses are as sure as that check
+    let mut checked_files: BTreeSet<String> = BTreeSet::new();
+    if let Some(j) = targets.judge.as_ref().filter(|j| !j.overlays.is_empty()) {
         let started = std::time::Instant::now();
         match run_judge(j, dir, &files) {
             Ok(out) => {
                 let checked: BTreeSet<String> = out.checked.iter().cloned().collect();
-                // (what syntax judged breaking is TypeScript's to say; a change syntax left to review stays one)
+                let unreached = |spec: &str| out.unreached.iter().any(|u| spec == u || spec.strip_prefix(u.as_str()).is_some_and(|r| r.starts_with('/')));
+                // (what syntax judged breaking is TypeScript's to say; a change syntax left to review stays one - and a
+                // package TypeScript couldn't reach the changed code of stays syntax's)
                 for (file, uses) in per_file.iter_mut() {
                     if checked.contains(file) {
-                        uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review");
+                        uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review" || unreached(&u.package));
                     }
                 }
-                for d in &out.diags {
-                    let file = d.file.clone();
-                    let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
-                    let u = Use { file: file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: "breaks".into(), note: format!("{what}{} (TS{})", d.msg, d.code) };
-                    let list = per_file.entry(file).or_default();
-                    if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
-                        list.push((u, false));
-                    }
-                }
-                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, ms: started.elapsed().as_millis() as u64 });
+                typed.extend(out.diags.iter().map(diag_use));
+                let checked_js = checked.iter().filter(|f| !is_typed_file(f)).count();
+                checked_files = checked.iter().filter(|f| !touched.get(*f).is_some_and(|t| t.iter().any(|u| unreached(&u.package)))).cloned().collect();
+                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), checked_js, skipped: None, unreached: out.unreached, ms: started.elapsed().as_millis() as u64 });
             }
             Err(e) => {
-                crate::progress::log(&format!("impact --repo {label}: TypeScript didn't judge it: {e}"));
+                crate::progress::log(&format!("impact {label}: TypeScript didn't judge it: {e}"));
                 report.typescript = Some(ConsumerTypes { skipped: Some(e), ms: started.elapsed().as_millis() as u64, ..Default::default() });
             }
         }
     }
+    // what no type check confirmed can't be a "breaks": syntax can't tell a call's receiver (`.next()` on an iterator,
+    // on a `Subject<void>`) nor a type argument - a review, saying why
+    for uses in per_file.values_mut() {
+        for (u, _) in uses.iter_mut().filter(|(u, _)| u.verdict == "breaks") {
+            u.verdict = "review".into();
+            u.note = format!("can't tell without a type check: {}", u.note);
+        }
+    }
+    // TypeScript's errors: typed code's breaks, confirmed; plain JavaScript's by what they rest on
+    for u in typed {
+        let list = per_file.entry(u.file.clone()).or_default();
+        if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
+            list.push((u, false));
+        }
+    }
     report.files_using = per_file.len();
-    for (_, mut uses) in per_file {
+    for (file, mut uses) in per_file {
         if uses.is_empty() {
             report.files_safe += 1;
+        }
+        // where the file touches what changed and nothing there breaks: a safe use, as sure as the check it passed
+        let confidence = if !checked_files.contains(&file) {
+            SYNTAX_ONLY
+        } else if is_typed_file(&file) {
+            TYPE_CHECKED
+        } else {
+            INFERRED_FROM_JS
+        };
+        for t in touched.remove(&file).unwrap_or_default() {
+            if !uses.iter().any(|(u, _)| u.line == t.line && u.export == t.export) {
+                uses.push((Use { confidence: confidence.into(), ..t }, false));
+            }
         }
         uses.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.export.cmp(&b.0.export)));
         report.uses.extend(uses.into_iter().map(|(u, _)| u));
     }
+    report.settle_confidence();
     report
 }
 
@@ -540,6 +744,8 @@ struct JudgeOut {
     checked: Vec<String>,
     #[serde(default)]
     diags: Vec<JudgeDiag>,
+    #[serde(default)]
+    unreached: Vec<String>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -556,6 +762,30 @@ struct JudgeDiag {
     spec: String,
     #[serde(default)]
     export: String,
+    /// (plain JavaScript) whether the error rests on a type JavaScript erased: a generic's type argument, a
+    /// contextual type, an `unknown`/`any` inferred where typed code had a type
+    #[serde(default)]
+    erased: bool,
+}
+
+/// TypeScript's errors in plain JavaScript that don't depend on a type argument: an export or module that's gone
+/// (2305, 2307, 2614, 2724), a member gone from a known class or module (2339, 2551), a call to a non-generic
+/// function passing fewer arguments than it now requires (2554, 2555) - the worker says when the type involved was
+/// erased (`JudgeDiag::erased`)
+const JS_ROBUST: &[u32] = &[2305, 2307, 2614, 2724, 2339, 2551, 2554, 2555];
+
+/// A TypeScript error in a consumer's file, as a use: typed code's is a type-checked "breaks"; plain JavaScript's only
+/// when it doesn't rest on an erased type (else a review: likely, not confirmed)
+fn diag_use(d: &JudgeDiag) -> Use {
+    let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
+    let (verdict, confidence, note) = if is_typed_file(&d.file) {
+        ("breaks", TYPE_CHECKED, format!("{what}{} (TS{})", d.msg, d.code))
+    } else if JS_ROBUST.contains(&d.code) && !d.erased {
+        ("breaks", INFERRED_FROM_JS, format!("{what}{} (TS{}, plain JavaScript)", d.msg, d.code))
+    } else {
+        ("review", INFERRED_FROM_JS, format!("likely, not confirmed (no types: plain JavaScript erases type arguments): {what}{} (TS{})", d.msg, d.code))
+    };
+    Use { file: d.file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: verdict.into(), note, confidence: confidence.into() }
 }
 
 const CONSUMER_TYPES_SCRIPT: &str = include_str!("consumers_types.js");
@@ -564,7 +794,8 @@ const CONSUMER_TYPES_SCRIPT: &str = include_str!("consumers_types.js");
 /// workspace now and with the changed components' old sources (`consumers_types.js`).
 fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, String> {
     use std::io::Write;
-    let ts_files: Vec<&PathBuf> = files.iter().filter(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| f.to_string_lossy().ends_with(x))).collect();
+    // (typed code type-checked; plain JavaScript checked as JavaScript, its verdicts by confidence: `diag_use`)
+    let ts_files: Vec<&PathBuf> = files.iter().filter(|f| is_code_file(&f.to_string_lossy())).collect();
     if ts_files.is_empty() {
         return Ok(JudgeOut::default());
     }
@@ -578,7 +809,7 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
         "wsRoot": ws_root,
         "outside": !root.starts_with(&ws_root),
         "files": ts_files.iter().map(|f| abs(f)).collect::<Vec<_>>(),
-        "packages": j.packages.iter().map(|(n, d, m)| serde_json::json!([n, d, m])).collect::<Vec<_>>(),
+        "packages": j.packages.iter().map(|p| serde_json::json!([p.name, p.dir, p.main, p.subpaths.iter().cloned().collect::<BTreeMap<_, _>>()])).collect::<Vec<_>>(),
         "overlays": j.overlays.iter().map(|(d, files)| serde_json::json!({ "dir": abs(d), "files": files })).collect::<Vec<_>>(),
     });
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
@@ -599,7 +830,9 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     let _ = writer.join();
     let _ = std::fs::remove_file(&script);
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("TypeScript failed").to_string());
+        let err = String::from_utf8_lossy(&out.stderr);
+        crate::progress::log(&format!("impact --repo: the TypeScript worker exited with {}: {err}", out.status));
+        return Err(worker_failure(&err, out.status.code()));
     }
     let mut r: JudgeOut = serde_json::from_slice(&out.stdout).map_err(|e| format!("TypeScript's answer couldn't be read: {e}"))?;
     if let Some(e) = &r.error {
@@ -613,6 +846,27 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
     }
     crate::progress::log(&format!("impact --repo: TypeScript {} checked {} of {} files ({} errors from the changes): {}", r.version, r.checked.len(), ts_files.len(), r.diags.len(), r.ms));
     Ok(r)
+}
+
+/// Why the TypeScript worker died, in a reader's terms: Node's own fatal line (`FATAL ERROR: … heap out of memory`,
+/// `RangeError: Maximum call stack size exceeded`), not the last line of a native stack trace (`start [/usr/lib/dyld]`)
+fn worker_failure(stderr: &str, code: Option<i32>) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let fatal = lines.iter().find(|l| l.contains("FATAL ERROR") || l.contains("out of memory") || l.contains("Maximum call stack"));
+    let error = lines.iter().find(|l| l.starts_with("Error") || l.starts_with("TypeError") || l.starts_with("RangeError") || l.contains("Error: "));
+    match fatal.or(error) {
+        Some(l) if l.contains("heap") || l.contains("out of memory") => format!("the TypeScript worker ran out of memory ({l})"),
+        Some(l) => format!("the TypeScript worker crashed: {l}"),
+        None => match code {
+            Some(c) => format!("the TypeScript worker exited with code {c}"),
+            None => "the TypeScript worker was killed by a signal".to_string(),
+        },
+    }
+}
+
+/// TypeScript source or declarations - typed code, as opposed to plain JavaScript
+fn is_typed_file(f: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| f.ends_with(x))
 }
 
 fn rel(root: &Path, f: &Path) -> String {
@@ -1170,7 +1424,14 @@ impl Visit for Scan<'_> {
 
 /// One file: how many imports of a changed package it has, and its uses of what changed (each marked when it's a
 /// changed value's: compiling doesn't settle that one). None when it doesn't parse.
+#[cfg(test)]
 fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Option<(usize, Vec<(Use, bool)>)> {
+    scan_file(path, src, targets).map(|(n, u, _)| (n, u))
+}
+
+/// `scan`, and where the file touches what changed at all (`touches`): a changed export (or its owner) imported, a
+/// changed member called - the uses listed as safe when nothing there breaks
+fn scan_file(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Option<(usize, Vec<(Use, bool)>, Vec<Use>)> {
     let name = path.to_string_lossy().to_string();
     let syntax = if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") {
         Syntax::Typescript(TsSyntax { decorators: true, dts: name.ends_with(".d.ts"), ..Default::default() })
@@ -1218,7 +1479,36 @@ fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Op
             s.member_calls.push((m, l, n));
         }
     }
-    Some((s.imports, judge(&s)))
+    Some((s.imports, judge(&s), touches(&s)))
+}
+
+/// Where a file touches what changed: each changed export (or a changed member's owner) it imports, and each call of
+/// a changed member's name - as `safe` uses, kept where no finding is (`check_tree`)
+fn touches(s: &Scan) -> Vec<Use> {
+    let mut out: Vec<Use> = Vec::new();
+    let mut push = |spec: &str, export: &str, line: usize, note: String| {
+        if !out.iter().any(|u| u.line == line && u.export == export) {
+            out.push(Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: SAFE.into(), note, confidence: SYNTAX_ONLY.into() });
+        }
+    };
+    for (spec, changes) in s.targets {
+        for c in changes {
+            let (owner, member) = match c.name.split_once('.') {
+                Some((o, m)) => (o, Some(m)),
+                None => (c.name.as_str(), None),
+            };
+            for (_, _, l, _) in s.imported.iter().filter(|(sp, e, _, reexport)| sp == spec && e == owner && !reexport) {
+                push(spec, &c.name, *l, format!("imports `{owner}`"));
+            }
+            let Some(m) = member else { continue };
+            for (_, l, n) in s.member_calls.iter().filter(|(mm, _, _)| mm == m) {
+                let args = if *n == usize::MAX { String::new() } else { format!(", {n} argument{}", if *n == 1 { "" } else { "s" }) };
+                push(spec, &c.name, *l, format!("calls `.{m}(…)`{args}"));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.line.cmp(&b.line).then(a.export.cmp(&b.export)));
+    out
 }
 
 /// "passes 2 arguments: <reason>" (a spread's count isn't known: the reason alone)
@@ -1331,7 +1621,7 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
             out.push((u, value));
         }
     };
-    let use_of = |spec: &str, export: &str, line: usize, verdict: &str, note: String| Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: verdict.to_string(), note };
+    let use_of = |spec: &str, export: &str, line: usize, verdict: &str, note: String| Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: verdict.to_string(), note, confidence: SYNTAX_ONLY.to_string() };
     // the bindings standing for an export of `spec`: local names (and `ns.Export` through a namespace)
     let names_of = |spec: &str, export: &str| -> Vec<String> {
         let mut v: Vec<String> = s.bindings.iter().filter(|(_, b)| b.spec == spec && b.export.as_deref() == Some(export)).map(|(n, _)| n.clone()).collect();
@@ -1869,6 +2159,16 @@ mod tests {
         let u = judged(vec![c], src, "a.ts");
         let lines: Vec<usize> = u.iter().filter(|x| x.2 == "breaks").map(|x| x.0).collect();
         assert_eq!(lines, [2, 3, 4, 5], "{u:?}");
+    }
+
+    /// a worker that died says why in Node's words - not the last frame of a native stack trace
+    #[test]
+    fn a_crashed_worker_says_why() {
+        let oom = "<--- Last few GCs --->\nFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory\n----- Native stack trace -----\n 1: 0x1001 node::Abort()\n135: 0x18d9f3e00 start [/usr/lib/dyld]\n";
+        assert!(worker_failure(oom, None).starts_with("the TypeScript worker ran out of memory (FATAL ERROR"), "{}", worker_failure(oom, None));
+        let thrown = "/tmp/w.js:120\n    target: ts.ScriptTarget.ES2022,\nTypeError: Cannot read properties of undefined (reading 'ES2022')\n    at run (/tmp/w.js:120:29)\n";
+        assert_eq!(worker_failure(thrown, Some(1)), "the TypeScript worker crashed: TypeError: Cannot read properties of undefined (reading 'ES2022')");
+        assert_eq!(worker_failure("", Some(3)), "the TypeScript worker exited with code 3");
     }
 
     #[test]
