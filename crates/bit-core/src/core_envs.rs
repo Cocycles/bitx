@@ -530,11 +530,18 @@ impl CoreEnv for Python {
             return run_repo_command(&ws.root, &cmd);
         }
         let python = crate::python::pytest(&ws.root)?;
-        let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
-        let status = crate::test_runner::exec(
-            std::process::Command::new(python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root),
-        )?;
-        Ok(status.success())
+        // each project's tests from its own folder, as its own `pytest` runs them: what its code and tests read
+        // relative to the working directory (a settings file `../.env`, fixtures) is found
+        let mut codes = Vec::new();
+        for (dir, specs) in components {
+            let prefix = format!("{}/", dir.trim_end_matches('/'));
+            let specs: Vec<&str> = specs.iter().map(|s| s.strip_prefix(prefix.as_str()).unwrap_or(s)).collect();
+            let status = crate::test_runner::exec(
+                std::process::Command::new(&python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(ws.root.join(dir)),
+            )?;
+            codes.push(status.code());
+        }
+        Ok(pytest_runs_passed(&codes))
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
@@ -572,6 +579,15 @@ impl CoreEnv for Python {
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
         crate::api_python::project_api(dir, main_file, problems)
     }
+}
+
+/// Whether the projects' pytest runs (their exit codes) passed, as one run of all of them would have: a project whose
+/// files collected no test (pytest's 5 - fixture-only `test_*.py` files, an `addopts` marker deselecting them all)
+/// passes when another project's tests ran; every run collecting none is pytest's own failure.
+fn pytest_runs_passed(codes: &[Option<i32>]) -> bool {
+    const NO_TESTS: i32 = 5;
+    let all_empty = !codes.is_empty() && codes.iter().all(|c| *c == Some(NO_TESTS));
+    !all_empty && codes.iter().all(|c| matches!(c, Some(0) | Some(NO_TESTS)))
 }
 
 // ---- java ------------------------------------------------------------------------------------------------------
@@ -1126,6 +1142,17 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_collecting_no_test_passes_beside_ones_that_ran() {
+        assert!(pytest_runs_passed(&[Some(0), Some(5)]));
+        assert!(pytest_runs_passed(&[Some(0)]));
+        assert!(!pytest_runs_passed(&[Some(5)]), "nothing collected anywhere: pytest's own failure");
+        assert!(!pytest_runs_passed(&[Some(5), Some(5)]));
+        assert!(!pytest_runs_passed(&[Some(0), Some(1)]));
+        assert!(!pytest_runs_passed(&[Some(5), Some(2)]));
+        assert!(!pytest_runs_passed(&[Some(0), None]), "killed by a signal");
+    }
 
     /// `test = false` in a component's own manifest turns its tests off for bitx, in each language's place for Bit
     /// settings; anything else leaves them on

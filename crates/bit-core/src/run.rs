@@ -59,8 +59,23 @@ fn run_core(ws: &Workspace, app: &App, t: crate::toolchain::Toolchain, port: Opt
         }
         Toolchain::Python => {
             let v = crate::python::read_pyproject(&dir).ok_or_else(|| anyhow!("{}: no pyproject.toml", app.id))?;
-            let script = v.get("project").and_then(|p| p.get("scripts")).and_then(|s| s.as_table()).and_then(|s| s.iter().next()).map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()));
-            let (name, target) = script.ok_or_else(|| anyhow!("{}: its pyproject.toml has no [project.scripts] entry to run", app.id))?;
+            let script = python_script(&v);
+            let Some((name, target)) = script else {
+                // a web service without a script: its framework's own server, as its docs run it
+                let framework = python_framework(&dir).ok_or_else(|| anyhow!("{}: its pyproject.toml has no [project.scripts] entry to run, and no Flask, FastAPI or Django app it serves", app.id))?;
+                if matches!(crate::python::install(&ws.root, std::slice::from_ref(&app.root_dir), false)?, crate::toolchain::Installed::Failed) {
+                    bail!("{}: installing it into the workspace's .venv failed (the installer's output above)", app.id);
+                }
+                let python = crate::python::python(&ws.root)?;
+                let importable = |m: &str| std::process::Command::new(&python).args(["-c", &format!("import {m}")]).current_dir(&dir).output().is_ok_and(|o| o.status.success());
+                let args = framework_server(&dir, framework, port, &importable).ok_or_else(|| anyhow!("{}: FastAPI serves it, but neither its CLI nor uvicorn is installed: add `fastapi[standard]` (or uvicorn) to its dependencies", app.id))?;
+                let mut c = std::process::Command::new(&python);
+                c.args(&args).current_dir(&dir);
+                if let Some(p) = port {
+                    c.env("PORT", p.to_string());
+                }
+                return run_foreground(&mut c, &app.name);
+            };
             match crate::tools::find(Tool::Uv) {
                 Some(uv) => {
                     let mut c = std::process::Command::new(uv);
@@ -86,6 +101,77 @@ fn run_core(ws: &Workspace, app: &App, t: crate::toolchain::Toolchain, port: Opt
         cmd.env("PORT", p.to_string());
     }
     run_foreground(&mut cmd, &app.name)
+}
+
+/// A Python project's first script (`[project.scripts]`, else Poetry's `[tool.poetry.scripts]`): its name and its
+/// `module:function`.
+fn python_script(v: &toml::Value) -> Option<(String, String)> {
+    let table = v.get("project").and_then(|p| p.get("scripts")).or_else(|| v.get("tool")?.get("poetry")?.get("scripts")).and_then(|s| s.as_table())?;
+    let (name, target) = table.iter().next()?;
+    // (Poetry's long form: `{ callable = "pkg.cli:main" }`, `{ reference = … }`)
+    let target = target.as_str().or_else(|| target.get("callable").or_else(|| target.get("reference")).and_then(|t| t.as_str())).unwrap_or_default();
+    Some((name.clone(), target.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Framework {
+    Django,
+    FastApi,
+    Flask,
+}
+
+/// The web framework a Python project serves with, from its runtime dependencies (not its extras or dev groups).
+fn python_framework(dir: &std::path::Path) -> Option<Framework> {
+    let deps: Vec<String> = crate::python::requirements(dir).into_iter().filter(|(_, optional)| !optional).map(|(n, _)| n).collect();
+    let uses = |n: &str| deps.iter().any(|d| d == n);
+    if dir.join("manage.py").is_file() && uses("django") {
+        Some(Framework::Django)
+    } else if uses("fastapi") {
+        Some(Framework::FastApi)
+    } else if uses("flask") {
+        Some(Framework::Flask)
+    } else {
+        None
+    }
+}
+
+/// The interpreter's arguments serving a Python web service that declares no script, by its framework: Django's
+/// `manage.py runserver`, FastAPI's `fastapi run` (it finds `main.py`, `app.py`, `app/main.py`…) - else uvicorn on the
+/// module such a file is - and Flask's `flask --app <package> run`, the package named after the project first.
+/// `importable`: whether a module imports in the project's interpreter. None when FastAPI has no server installed.
+fn framework_server(dir: &std::path::Path, framework: Framework, port: Option<u16>, importable: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    let port_args = |flag: &str| port.map(|p| vec![flag.to_string(), p.to_string()]).unwrap_or_default();
+    let own = crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_name).map(|n| crate::python::import_name(&n));
+    let mut args: Vec<String>;
+    match framework {
+        Framework::Django => {
+            args = vec!["manage.py".into(), "runserver".into()];
+            args.extend(port.map(|p| p.to_string()));
+        }
+        Framework::FastApi if importable("fastapi_cli") => {
+            args = vec!["-m".into(), "fastapi".into(), "run".into()];
+            args.extend(port_args("--port"));
+        }
+        Framework::FastApi => {
+            if !importable("uvicorn") {
+                return None;
+            }
+            // (the files `fastapi run` looks in, then the project's own package's main.py)
+            let mut candidates: Vec<String> = ["main.py", "app.py", "api.py", "app/main.py", "app/app.py", "app/api.py"].iter().map(|s| s.to_string()).collect();
+            candidates.extend(own.iter().flat_map(|p| [format!("{p}/main.py"), format!("src/{p}/main.py")]));
+            let file = candidates.into_iter().find(|f| dir.join(f).is_file())?;
+            let module = file.trim_start_matches("src/").trim_end_matches(".py").replace('/', ".");
+            args = vec!["-m".into(), "uvicorn".into(), format!("{module}:app")];
+            args.extend(port_args("--port"));
+        }
+        Framework::Flask => {
+            let modules = crate::python::top_level_modules(dir);
+            let module = own.iter().chain(["app".to_string(), "wsgi".to_string()].iter()).find(|m| modules.contains(m)).cloned().or_else(|| modules.into_iter().next())?;
+            args = vec!["-m".into(), "flask".into(), "--app".into(), module, "run".into()];
+            args.extend(port_args("--port"));
+        }
+    }
+    Some(args)
 }
 
 fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>) -> Result<i32> {
@@ -268,6 +354,50 @@ mod tests {
     fn write(p: &Path, s: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn a_python_service_without_a_script_runs_its_frameworks_server() {
+        use super::{framework_server, python_framework, python_script, Framework};
+        let root = std::env::temp_dir().join(format!("bitx-run-framework-{}", uuid::Uuid::new_v4().simple()));
+        let all = |_: &str| true;
+        // Flask: the package named after the project, not the first module alphabetically (config.py)
+        let flask = root.join("blog");
+        write(&flask.join("pyproject.toml"), "[project]\nname = \"blog\"\ndependencies = [\"flask>=3\"]\n");
+        write(&flask.join("blog/__init__.py"), "def create_app(): ...\n");
+        write(&flask.join("config.py"), "DEBUG = False\n");
+        assert_eq!(python_framework(&flask), Some(Framework::Flask));
+        assert_eq!(framework_server(&flask, Framework::Flask, Some(5100), &all).unwrap(), ["-m", "flask", "--app", "blog", "run", "--port", "5100"]);
+        // ... else `app`
+        let other = root.join("site-x");
+        write(&other.join("pyproject.toml"), "[project]\nname = \"site-x\"\ndependencies = [\"flask\"]\n");
+        write(&other.join("app.py"), "");
+        write(&other.join("config.py"), "");
+        assert_eq!(framework_server(&other, Framework::Flask, None, &all).unwrap(), ["-m", "flask", "--app", "app", "run"]);
+        // FastAPI: its CLI, else uvicorn on the module `fastapi run` would find, else nothing
+        let api = root.join("api");
+        write(&api.join("pyproject.toml"), "[project]\nname = \"api\"\ndependencies = [\"fastapi[standard]<1.0\"]\n");
+        write(&api.join("app/main.py"), "app = None\n");
+        assert_eq!(python_framework(&api), Some(Framework::FastApi));
+        assert_eq!(framework_server(&api, Framework::FastApi, None, &all).unwrap(), ["-m", "fastapi", "run"]);
+        let uvicorn_only = |m: &str| m == "uvicorn";
+        assert_eq!(framework_server(&api, Framework::FastApi, Some(8000), &uvicorn_only).unwrap(), ["-m", "uvicorn", "app.main:app", "--port", "8000"]);
+        assert_eq!(framework_server(&api, Framework::FastApi, None, &|_| false), None);
+        let site = root.join("site");
+        write(&site.join("pyproject.toml"), "[project]\nname = \"site\"\ndependencies = [\"Django\"]\n");
+        write(&site.join("manage.py"), "");
+        assert_eq!(python_framework(&site), Some(Framework::Django));
+        assert_eq!(framework_server(&site, Framework::Django, Some(8001), &all).unwrap(), ["manage.py", "runserver", "8001"]);
+        // only runtime dependencies say: Flask in an extra or a dev group doesn't
+        let lib = root.join("lib");
+        write(&lib.join("pyproject.toml"), "[project]\nname = \"lib\"\ndependencies = [\"httpx\"]\n\n[project.optional-dependencies]\nweb = [\"flask\"]\n\n[dependency-groups]\ndev = [\"fastapi\"]\n");
+        assert_eq!(python_framework(&lib), None);
+        // Poetry's scripts are scripts
+        let v: toml::Value = toml::from_str("[tool.poetry]\nname = \"cli\"\n\n[tool.poetry.scripts]\ncli = \"cli.main:run\"\n").unwrap();
+        assert_eq!(python_script(&v), Some(("cli".to_string(), "cli.main:run".to_string())));
+        let v: toml::Value = toml::from_str("[tool.poetry.scripts]\ncli = { callable = \"cli.main:run\" }\n").unwrap();
+        assert_eq!(python_script(&v), Some(("cli".to_string(), "cli.main:run".to_string())));
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// An aspect Bit loads from its scope capsules (no dependencies installed there) resolves at the workspace's

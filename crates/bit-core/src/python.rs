@@ -502,13 +502,23 @@ pub fn source_layout(v: &toml::Value) -> (Vec<String>, Vec<String>) {
 /// The top-level modules a project provides for import: its packages (directories with an `__init__.py`) and
 /// modules, under `src/` (src layout) else at its root - not its tests, docs or scripts.
 pub fn top_level_modules(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = source_paths(dir).iter().filter_map(|p| p.rsplit('/').next()).map(|n| n.strip_suffix(".py").unwrap_or(n).to_string()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Where a project's top-level modules are (`top_level_modules`), relative to it: `src/acme`, `acme`, `cli.py`.
+pub fn source_paths(dir: &Path) -> Vec<String> {
     const SKIP: &[&str] = &["tests", "test", "docs", "examples", "scripts", "build", "dist", "venv", ".venv", "node_modules"];
     let v = read_pyproject(dir);
     let (roots, packages) = v.as_ref().map(source_layout).unwrap_or_else(|| (vec!["src".into(), String::new()], Vec::new()));
     let imp = v.as_ref().and_then(project_name).map(|n| import_name(&n));
     // the packages its backend names; else the first source root that exists (a declared one, `src/`, its directory)
-    let mut out: Vec<String> = packages.iter().filter_map(|p| p.rsplit('/').next().map(String::from)).collect();
-    let base = roots.iter().map(|r| if r.is_empty() { dir.to_path_buf() } else { dir.join(r) }).find(|d| d.is_dir()).unwrap_or_else(|| dir.to_path_buf());
+    let mut out: Vec<String> = packages.clone();
+    let base_rel = roots.iter().find(|r| if r.is_empty() { dir.is_dir() } else { dir.join(r).is_dir() }).cloned().unwrap_or_default();
+    let base = if base_rel.is_empty() { dir.to_path_buf() } else { dir.join(&base_rel) };
+    let rel = |name: &str| if base_rel.is_empty() { name.to_string() } else { format!("{base_rel}/{name}") };
     for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || name.starts_with('_') || SKIP.contains(&name.as_str()) {
@@ -517,9 +527,9 @@ pub fn top_level_modules(dir: &Path) -> Vec<String> {
         let p = e.path();
         // (a namespace package - no __init__.py - when it's the project's import name)
         if p.is_dir() && (p.join("__init__.py").is_file() || imp.as_deref() == Some(name.as_str())) {
-            out.push(name);
-        } else if let Some(m) = name.strip_suffix(".py").filter(|m| !matches!(*m, "setup" | "conftest" | "noxfile" | "manage") && !m.starts_with("test_")) {
-            out.push(m.to_string());
+            out.push(rel(&name));
+        } else if name.strip_suffix(".py").is_some_and(|m| !matches!(m, "setup" | "conftest" | "noxfile" | "manage") && !m.starts_with("test_")) {
+            out.push(rel(&name));
         }
     }
     out.sort();
@@ -622,11 +632,11 @@ fn run(cmd: &mut Command, cwd: &Path, what: &str) -> Result<bool> {
 }
 
 /// What decides the venv's contents: the projects, their manifests, the workspace's root manifest and lock, and
-/// which installer.
+/// which installer (`v2`: the `test` / `tests` groups installed too).
 fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
     let mut dirs = dirs.to_vec();
     dirs.sort();
-    let mut buf = format!("v1 uv={with_uv}\n");
+    let mut buf = format!("v2 uv={with_uv}\n");
     for f in [PYPROJECT, "uv.lock"].iter().map(|f| root.join(f)).chain(dirs.iter().map(|d| root.join(d).join(PYPROJECT))) {
         buf.push_str(&f.to_string_lossy());
         buf.push('\n');
@@ -635,14 +645,39 @@ fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
     crate::hash::sha1_hex(buf.as_bytes())
 }
 
-/// What a project develops with, as `uv sync` installs it: its `dev` dependency group, and its `dev` / `test` /
-/// `tests` extras (optional dependencies).
-fn dev_dependencies(dir: &Path) -> (Vec<&'static str>, bool) {
-    let Some(v) = read_pyproject(dir) else { return (Vec::new(), false) };
-    let extras = v.get("project").and_then(|p| p.get("optional-dependencies")).and_then(|o| o.as_table());
-    let extras: Vec<&'static str> = ["dev", "test", "tests"].into_iter().filter(|e| extras.is_some_and(|t| t.contains_key(*e))).collect();
-    let group = v.get("dependency-groups").and_then(|g| g.get("dev")).is_some();
-    (extras, group)
+/// What a project develops and tests with: its `dev` / `test` / `tests` dependency groups (`uv sync` installs `dev`;
+/// many projects keep pytest in a `tests` group) and extras (optional dependencies) - (extras, groups).
+fn dev_dependencies(dir: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+    let Some(v) = read_pyproject(dir) else { return (Vec::new(), Vec::new()) };
+    let named = |t: Option<&toml::Value>| -> Vec<&'static str> {
+        let t = t.and_then(|t| t.as_table());
+        ["dev", "test", "tests"].into_iter().filter(|e| t.is_some_and(|t| t.contains_key(*e))).collect()
+    };
+    (named(v.get("project").and_then(|p| p.get("optional-dependencies"))), named(v.get("dependency-groups")))
+}
+
+/// `uv sync`'s arguments for a uv workspace: every member, and the `test` / `tests` dependency groups and `dev` /
+/// `test` / `tests` extras the projects (or the root) define - `uv sync` installs only the `dev` group by itself, and
+/// refuses a group or extra no project defines.
+fn uv_sync_args(root: &Path, dirs: &[String]) -> Vec<String> {
+    let mut groups: Vec<&'static str> = Vec::new();
+    let mut extras: Vec<&'static str> = Vec::new();
+    for d in std::iter::once(".").chain(dirs.iter().map(String::as_str)) {
+        let (e, g) = dev_dependencies(&root.join(d));
+        groups.extend(g.into_iter().filter(|g| *g != "dev"));
+        extras.extend(e);
+    }
+    let mut args = vec!["sync".to_string(), "--all-packages".to_string()];
+    for (flag, names) in [("--group", groups), ("--extra", extras)] {
+        let mut names = names;
+        names.sort();
+        names.dedup();
+        for n in names {
+            args.push(flag.to_string());
+            args.push(n.to_string());
+        }
+    }
+    args
 }
 
 /// pip installs dependency groups (`--group`) from 25.1
@@ -668,15 +703,15 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
     let editables = |cmd: &mut Command, groups: bool| {
         for d in dirs {
             let path = if d == "." { ".".to_string() } else { format!("./{d}") };
-            let (extras, group) = dev_dependencies(&root.join(d));
+            let (extras, dev_groups) = dev_dependencies(&root.join(d));
             cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
-            if group && groups {
-                cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:dev"));
+            for g in dev_groups.iter().filter(|_| groups) {
+                cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:{g}"));
             }
         }
     };
     let ok = match &uv {
-        Some(uv) if uv_workspace(root).is_some() => run(Command::new(uv).args(["sync", "--all-packages"]), root, "uv sync")?,
+        Some(uv) if uv_workspace(root).is_some() => run(Command::new(uv).args(uv_sync_args(root, dirs)), root, "uv sync")?,
         Some(uv) => {
             let created = venv_python(root).is_some() || run(Command::new(uv).args(["venv", "--quiet", VENV]), root, "uv venv")?;
             let mut cmd = Command::new(uv);
@@ -1159,8 +1194,14 @@ fn requirement_line(name: &str, version: &str, hashes: &[String], marker: &str) 
 /// never into the sources.
 pub fn compile(root: &Path, dirs: &[String], cache: &Path) -> Result<Vec<String>> {
     let mut cmd = Command::new(python(root)?);
-    cmd.args(["-m", "compileall", "-q", "-x", r"[/\\](\.venv|venv|\.tox|\.nox|node_modules|build|dist)[/\\]"]);
-    cmd.args(dirs.iter().map(|d| if d == "." { ".".to_string() } else { d.clone() }));
+    // (`-f`: compileall takes a file whose bytecode records the same modification second as up to date - an edit
+    // within a second of the last compile, a syntax error included, passed unchecked)
+    cmd.args(["-m", "compileall", "-q", "-f", "-x", r"[/\\](\.venv|venv|\.tox|\.nox|node_modules|build|dist)[/\\]"]);
+    let args: Vec<String> = dirs.iter().flat_map(|d| if d == "." { root_compile_paths(root, dirs) } else { vec![d.clone()] }).collect();
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
+    cmd.args(&args);
     cmd.env("PYTHONPYCACHEPREFIX", cache);
     let out = cmd.current_dir(root).stdin(Stdio::null()).output().context("running python -m compileall")?;
     // (its report is on stdout: shown on stderr, bitx's stdout stays its own)
@@ -1169,6 +1210,19 @@ pub fn compile(root: &Path, dirs: &[String], cache: &Path) -> Result<Vec<String>
         return Ok(Vec::new());
     }
     Ok(failed_projects(&String::from_utf8_lossy(&out.stdout), dirs))
+}
+
+/// What compile byte-compiles of a project at the workspace's root: its own modules (`source_paths`) - not the
+/// whole repository, whose test fixtures, vendored or Python 2 files and other projects (`dirs`, compiled on their
+/// own) aren't its code - nor what the repository ignores.
+fn root_compile_paths(root: &Path, dirs: &[String]) -> Vec<String> {
+    let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
+    source_paths(root)
+        .into_iter()
+        .filter(|p| !dirs.iter().any(|d| d != "." && (p == d || p.starts_with(&format!("{d}/")) || d.starts_with(&format!("{p}/")))))
+        // (a folder by a path inside it: a `generated/` pattern names folders only)
+        .filter(|p| !ignore.as_ref().is_some_and(|i| if root.join(p).is_dir() { i.is_ignored(&format!("{p}/__init__.py")) } else { i.is_ignored(p) }))
+        .collect()
 }
 
 /// The projects (of `dirs`) compileall's report names a file of (`*** Error compiling 'py/money/x.py'...`): the
@@ -1198,7 +1252,7 @@ pub fn pytest(root: &Path) -> Result<PathBuf> {
     let python = python(root)?;
     let ok = Command::new(&python).args(["-c", "import pytest"]).current_dir(root).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !ok {
-        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev` dependency group, or optional dependencies), then {BIT} install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
+        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev`, `test` or `tests` dependency group or extra), then {BIT} install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
     }
     Ok(python)
 }
@@ -1261,6 +1315,59 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bitx-python-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn has_python() -> bool {
+        system_python().is_ok_and(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+    }
+
+    #[test]
+    fn what_a_project_tests_with_comes_from_its_dev_and_test_groups_and_extras() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"cli\"\n\n[project.optional-dependencies]\ntest = [\"pytest\"]\nfast = [\"uvloop\"]\n\n[dependency-groups]\ndev = [\"ruff\"]\ntests = [\"pytest\"]\ndocs = [\"sphinx\"]\n").unwrap();
+        assert_eq!(dev_dependencies(&d), (vec!["test"], vec!["dev", "tests"]));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"cli\"\n").unwrap();
+        assert_eq!(dev_dependencies(&d), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_uv_workspace_syncs_the_test_groups_and_extras_its_projects_define() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[tool.uv.workspace]\nmembers = [\"libs/*\"]\n\n[dependency-groups]\ndev = [\"ruff\"]\n").unwrap();
+        std::fs::create_dir_all(d.join("libs/money")).unwrap();
+        std::fs::create_dir_all(d.join("libs/ledger")).unwrap();
+        std::fs::write(d.join("libs/money/pyproject.toml"), "[project]\nname = \"money\"\n\n[project.optional-dependencies]\ntest = [\"hypothesis\"]\n\n[dependency-groups]\ntests = [\"pytest\"]\n").unwrap();
+        std::fs::write(d.join("libs/ledger/pyproject.toml"), "[project]\nname = \"ledger\"\n\n[dependency-groups]\ntests = [\"pytest\"]\ntest = [\"pytest-mock\"]\n").unwrap();
+        let dirs = vec!["libs/money".to_string(), "libs/ledger".to_string()];
+        assert_eq!(uv_sync_args(&d, &dirs), ["sync", "--all-packages", "--group", "test", "--group", "tests", "--extra", "test"]);
+        // (none defined: `uv sync` would refuse an undefined one)
+        assert_eq!(uv_sync_args(&d, &[]), ["sync", "--all-packages"]);
+    }
+
+    #[test]
+    fn a_root_project_compiles_its_own_modules_only() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"acme-parser\"\n").unwrap();
+        std::fs::write(d.join(".gitignore"), "generated/\n").unwrap();
+        for f in ["src/acme_parser/__init__.py", "tests/fixtures/invalid.py", "services/api/api/__init__.py", "generated/__init__.py"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        std::fs::write(d.join("tests/fixtures/invalid.py"), "def broken(:\n").unwrap();
+        let dirs = vec![".".to_string(), "services/api".to_string()];
+        assert_eq!(root_compile_paths(&d, &dirs), ["src/acme_parser"]);
+        // flat layout: its package and modules at the root, not the nested project nor what git ignores
+        std::fs::remove_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("acme_parser")).unwrap();
+        std::fs::write(d.join("acme_parser/__init__.py"), "").unwrap();
+        std::fs::write(d.join("cli.py"), "").unwrap();
+        std::fs::create_dir_all(d.join("services/__init__.py").parent().unwrap()).unwrap();
+        std::fs::write(d.join("services/__init__.py"), "").unwrap();
+        assert_eq!(root_compile_paths(&d, &dirs), ["acme_parser", "cli.py"]);
+        if has_python() {
+            let failed = compile(&d, &dirs[..1], &d.join(".cache")).unwrap();
+            assert!(failed.is_empty(), "the invalid fixture isn't compiled: {failed:?}");
+        }
     }
 
     #[test]
