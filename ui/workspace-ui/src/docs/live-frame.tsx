@@ -17,11 +17,35 @@ const starting = (f: HTMLIFrameElement) => {
   }
 };
 
+/// The app's colour scheme on a same-origin frame's page: an iframe whose page doesn't declare the embedder's
+/// scheme gets an opaque white canvas in Chrome - white below short docs, and a flash while it loads
+export function matchScheme(f: HTMLIFrameElement) {
+  try {
+    const doc = f.contentDocument;
+    if (!doc?.head) return;
+    const scheme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+    let el = doc.getElementById('bitx-scheme') as HTMLStyleElement | null;
+    if (!el) {
+      el = doc.createElement('style');
+      el.id = 'bitx-scheme';
+      doc.head.appendChild(el);
+    }
+    el.textContent = `:root{color-scheme:${scheme}}`;
+  } catch {
+    // another origin: its own scheme
+  }
+}
+
 export function LiveFrame({ src, title, toolbar }: { src: string; title: string; toolbar?: React.ReactNode }) {
   const [vp, setVp] = useState<string>('100%');
   const [loaded, setLoaded] = useState(false);
   const [nonce, setNonce] = useState(0);
-  useEffect(() => setLoaded(false), [src, nonce]);
+  // hidden (over the themed stage) until its page loaded and took the app's colour scheme: no white flash
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    setLoaded(false);
+    setShown(false);
+  }, [src, nonce]);
   return (
     <div className="live">
       <div className="canvas-toolbar">
@@ -46,7 +70,19 @@ export function LiveFrame({ src, title, toolbar }: { src: string; title: string;
       </div>
       <div className={`live-stage${vp === '100%' ? ' bleed' : ''}`}>
         <div className="frame" style={{ width: vp }}>
-          <iframe key={`${src}#${nonce}`} title={title} src={src} onLoad={(e) => setLoaded(!starting(e.currentTarget))} />
+          <iframe
+            key={`${src}#${nonce}`}
+            title={title}
+            src={src}
+            className={shown ? 'shown' : ''}
+            onLoad={(e) => {
+              const f = e.currentTarget;
+              matchScheme(f);
+              // bitx's starting page is themed already; the preview shows once it has painted in the app's scheme
+              setLoaded(!starting(f));
+              requestAnimationFrame(() => setShown(true));
+            }}
+          />
         </div>
       </div>
     </div>
@@ -54,73 +90,126 @@ export function LiveFrame({ src, title, toolbar }: { src: string; title: string;
 }
 
 // Gallery thumbnails load one at a time, and only once on screen: each frame runs the env's whole bundle.
-const queue: (() => void)[] = [];
-let running = 0;
-const MAX = 2;
+/*
+ * The lobby's thumbnails, lazily: a card's preview loads only while it's on screen (a card scrolled past before its
+ * turn leaves the queue), at most LOADING at a time, and at most LIVE stay mounted - each is a whole preview app with
+ * its own hot-reload socket. One scrolled far away (KEEP) or the oldest off-screen past LIVE unloads to its
+ * placeholder, and loads again when it's back.
+ */
+const LOADING = 2;
+const LIVE = 12;
+const KEEP = '150%';
+
+type Slot = { start: () => void; unload: () => void; visible: boolean; seen: number };
+const waiting: Slot[] = [];
+const live: Slot[] = [];
+let loading = 0;
+
 function pump() {
-  while (running < MAX && queue.length) {
-    running++;
-    queue.shift()!();
+  while (loading < LOADING && waiting.length) {
+    const slot = waiting.shift()!;
+    loading++;
+    live.push(slot);
+    slot.start();
+  }
+  // over the cap: the off-screen ones seen longest ago go first
+  if (live.length > LIVE) {
+    const off = live.filter((s) => !s.visible).sort((a, b) => a.seen - b.seen);
+    for (const s of off.slice(0, live.length - LIVE)) s.unload();
   }
 }
-const done = () => {
-  running = Math.max(0, running - 1);
+const loaded = () => {
+  loading = Math.max(0, loading - 1);
   pump();
+};
+const remove = (slot: Slot) => {
+  const w = waiting.indexOf(slot);
+  if (w >= 0) waiting.splice(w, 1);
+  const l = live.indexOf(slot);
+  if (l >= 0) live.splice(l, 1);
 };
 
 export function Thumb({ src, title }: { src: string; title: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [go, setGo] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const released = useRef(false);
+  const [shown, setShown] = useState(false);
+  const slot = useRef<Slot | null>(null);
+  const counted = useRef(false);
   const release = () => {
-    if (released.current) return;
-    released.current = true;
-    done();
+    if (!counted.current) return;
+    counted.current = false;
+    loaded();
   };
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    let queued: (() => void) | null = null;
-    const io = new IntersectionObserver(
+    const s: Slot = {
+      visible: false,
+      seen: 0,
+      start: () => {
+        counted.current = true;
+        setGo(true);
+      },
+      unload: () => {
+        remove(s);
+        release();
+        setGo(false);
+        setShown(false);
+      },
+    };
+    slot.current = s;
+    const mounted = () => live.includes(s);
+    // on screen (with a margin): queue it; off before its turn: out of the queue
+    const near = new IntersectionObserver(
       ([e]) => {
-        if (!e.isIntersecting || queued) return;
-        queued = () => setGo(true);
-        queue.push(queued);
-        pump();
-        io.disconnect();
+        s.visible = e.isIntersecting;
+        if (e.isIntersecting) {
+          s.seen = Date.now();
+          if (!mounted() && !waiting.includes(s)) {
+            waiting.push(s);
+            pump();
+          }
+        } else {
+          const w = waiting.indexOf(s);
+          if (w >= 0) waiting.splice(w, 1);
+        }
       },
       { rootMargin: '200px' },
     );
-    io.observe(el);
+    // far away: unloaded to its placeholder
+    const keep = new IntersectionObserver(([e]) => !e.isIntersecting && mounted() && s.unload(), { rootMargin: KEEP });
+    near.observe(el);
+    keep.observe(el);
     return () => {
-      io.disconnect();
-      const i = queued ? queue.indexOf(queued) : -1;
-      if (i >= 0) queue.splice(i, 1);
+      near.disconnect();
+      keep.disconnect();
+      remove(s);
+      release();
+      pump();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  // a frame that never fires load (a dev server still starting) gives its slot back
+  // a frame that never loads (a dev server still starting) gives its loading turn back
   useEffect(() => {
     if (!go) return;
     const t = setTimeout(release, 15000);
-    return () => {
-      clearTimeout(t);
-      release();
-    };
+    return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [go]);
   return (
-    <div ref={ref} className={`thumb${loaded ? ' loaded' : ''}`}>
+    <div ref={ref} className={`thumb${shown ? ' loaded' : ''}`}>
       {go && (
         <iframe
           title={title}
           src={src}
           tabIndex={-1}
           onLoad={(e) => {
+            const f = e.currentTarget;
+            matchScheme(f);
             // the starting page reloads itself into the preview: wait for that
-            if (starting(e.currentTarget)) return;
-            setLoaded(true);
+            if (starting(f)) return;
             release();
+            requestAnimationFrame(() => setShown(true));
           }}
         />
       )}

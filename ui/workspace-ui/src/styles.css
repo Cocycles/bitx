@@ -489,6 +489,8 @@ body.resizing iframe { pointer-events: none; }
 .live-stage { flex: 1; min-height: 0; display: flex; justify-content: center; padding: 16px; background: var(--bg); }
 .live-stage .frame { height: 100%; box-shadow: 0 0 0 1px var(--line2); border-radius: 10px; }
 .live-stage .frame iframe { min-height: 0; height: 100%; }
+/* a preview frame shows once its page has loaded in the app's colour scheme (live-frame.tsx): never a white flash */
+.live-stage .frame iframe { opacity: 0; transition: opacity .18s; } .live-stage .frame iframe.shown { opacity: 1; }
 .comps { display: flex; flex: 1; min-height: 0; }
 .comp-list { width: 220px; flex: none; overflow: auto; border-right: 1px solid var(--line); padding: 10px 8px; }
 .comp-list-head { padding: 2px 8px 8px; }
