@@ -678,7 +678,8 @@ fn data_to_init_scm() -> Result<Value> {
 /// What the modified components' public API changes do, for the IDE to mark in the code: each change where it's
 /// declared now, the workspace components that use the component (transitively), and each place a direct dependent
 /// uses what changed in a way that breaks it or needs a look. `remote`: also bit.cloud's dependents (a network call).
-/// Paths are absolute, lines and columns 1-based.
+/// Paths are absolute, lines and columns 1-based. `notRead` (when there are any): the components whose API couldn't be read
+/// (their reader stopped), id → why - not compared, so not among the changes.
 ///
 /// What the changes are measured from, as `bitx impact`: `base` (a git revision) when given; else, in a workspace whose
 /// packages were never versioned, where the branch left the default branch; else each component's last version. A
@@ -705,6 +706,8 @@ fn api_impact(options: &Value) -> Result<Value> {
         None => crate::component_cmds::default_base(&ws),
     };
     // the changes, and the exports TypeScript couldn't compare (types left to inference: a change behind them can't be seen)
+    // (and the components whose API wasn't read - their reader stopped: not compared, id → why)
+    let mut not_read: BTreeMap<String, String> = BTreeMap::new();
     let (st, mut api, not_compared): (bit_core::status::StatusReport, BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>>, BTreeMap<String, Vec<String>>) = match &base {
         Some((commit, _)) => {
             // the comparison with the revision and the status don't need each other: side by side
@@ -716,6 +719,7 @@ fn api_impact(options: &Value) -> Result<Value> {
             let since = since?;
             let ids: HashMap<String, &ComponentId> = by_id.keys().map(|id| (id.to_string(), id)).collect();
             let api = since.api_changes.into_iter().filter_map(|(id, c)| ids.get(&id).map(|i| ((*i).clone(), c))).collect();
+            not_read = since.types.partial.iter().filter(|(_, why)| why.starts_with(bit_core::api_python::NOT_READ)).map(|(id, why)| (id.clone(), why.clone())).collect();
             (st??, api, since.types.uncompared)
         }
         None => {
@@ -727,7 +731,11 @@ fn api_impact(options: &Value) -> Result<Value> {
     api.retain(|_, c| !c.is_empty());
     let base_label = base.as_ref().map(|(_, label)| label.clone());
     if api.is_empty() {
-        return Ok(json!({ "components": [], "base": base_label }));
+        let mut out = json!({ "components": [], "base": base_label });
+        if !not_read.is_empty() {
+            out["notRead"] = json!(not_read);
+        }
+        return Ok(out);
     }
     let seeds: Vec<ComponentId> = api.keys().cloned().collect();
     // dependent → the changed components it reaches (components pending import included: an impact view, as
@@ -820,6 +828,9 @@ fn api_impact(options: &Value) -> Result<Value> {
         }
     }
     let mut out = json!({ "components": components, "base": base_label, "packages": packages });
+    if !not_read.is_empty() {
+        out["notRead"] = json!(not_read);
+    }
     match remote_impact {
         // the breakdown: your scope, the rest of your organization (by scope), other organizations
         Some(Ok(r)) => {
