@@ -140,18 +140,19 @@ fn started_run(h: &Helper) -> (std::process::Child, Vec<u32>) {
     }
 }
 
-/// What of `pids` is still running after 10 s (killed then, so nothing is left behind).
-#[cfg(unix)]
 /// How long bitx gives its children after a SIGTERM before it kills them (bit-core's `children::GRACE_MS`).
+#[cfg(unix)]
 const STOP_GRACE: Duration = Duration::from_millis(3000);
 
 /// How long a stop may take: the grace, and a margin for a loaded CI machine (a macOS runner took 8.1s, the grace
 /// 3s of it). A stop that hangs - the grace never ending, the kill never sent - fails at it, rather than leaving the
 /// test waiting on bitx for good.
+#[cfg(unix)]
 const STOP_BOUND: Duration = Duration::from_millis(STOP_GRACE.as_millis() as u64 + 12_000);
 
 /// Waits for `child` to exit, at most `bound`: how long it took, or None - then it's killed (SIGKILL) and reaped, so
 /// the test fails on it instead of hanging.
+#[cfg(unix)]
 fn exited_within(child: &mut std::process::Child, bound: Duration) -> Option<Duration> {
     let started = Instant::now();
     loop {
@@ -167,6 +168,8 @@ fn exited_within(child: &mut std::process::Child, bound: Duration) -> Option<Dur
     }
 }
 
+/// What of `pids` is still running after 10 s (killed then, so nothing is left behind).
+#[cfg(unix)]
 fn left_running(pids: &[u32]) -> Vec<u32> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while pids.iter().any(|&p| kill("-0", p)) && Instant::now() < deadline {
