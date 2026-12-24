@@ -46,7 +46,13 @@ async function main() {
   // in CI (where a missing snapshot fails the test)
   const { results } = await runCLI({ config: JSON.stringify(config), watchman: false, passWithNoTests: true }, [wsRoot]);
   if (process.env.BITX_TEST_RESULTS) writeResults(process.env.BITX_TEST_RESULTS, results);
-  if (process.env.BITX_TEST_LEGACY_JSON) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, results, config, jestDir);
+  if (process.env.BITX_TEST_LEGACY_JSON) {
+    try {
+      writeLegacy(process.env.BITX_TEST_LEGACY_JSON, results, config, jestDir);
+    } catch (e) {
+      process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
+    }
+  }
   // failed as legacy's JestTester counts it: a failed test, or a test file that didn't run (its exec error / failure
   // message). Jest's `success` is also false for a missed coverage threshold, which legacy doesn't fail a run on.
   const failed =
