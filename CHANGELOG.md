@@ -19,6 +19,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- A build of Python, Java/Kotlin and Rust components (`sign`, as Ripple runs it) records each component's test results
+  as Bit records them - the tester's builder data and a `junit` artifact - so the component's Tests tab on Bit Cloud
+  and in `bitx start` lists its tests, file by file, with their failures. Read from each language's own tools: pytest's
+  JUnit report, Maven Surefire's and Gradle's reports, and `cargo test`'s output (no durations there). A repository's
+  own test command records only whether it passed.
 
 ### Changed
 

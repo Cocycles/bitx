@@ -1016,3 +1016,106 @@ fn sign_lays_out_the_workspace_root_component_a_maven_module_builds_with() {
     assert!(kept.join("repo/money/target/classes/currencies.txt").is_file(), "{out}");
     assert!(!kept.join("repo/bit.lock").exists() && !kept.join("repo/workspace.jsonc").exists(), "bitx's own files aren't the build's");
 }
+
+/// The tester's results a build recorded (`aspectsData` `teambit.defender/tester`, what Bit Cloud's Tests tab reads).
+fn recorded_tests(data: &Value) -> Value {
+    data["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == "teambit.defender/tester").map(|a| a["data"]["tests"].clone()).unwrap_or_else(|| panic!("no tester aspectsData: {data}"))
+}
+
+/// The build's JUnit artifact (legacy's `__bit_artifacts/__bit_junit.xml`), read from the scope.
+fn junit_artifact(h: &Helper, scope: &Path, data: &Value) -> String {
+    let art = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "junit").unwrap_or_else(|| panic!("no junit artifact: {data}"));
+    assert_eq!(art["files"][0]["relativePath"], "__bit_artifacts/__bit_junit.xml", "{art}");
+    let (ok, out) = bitx(h, scope, &format!("cat-object {} --scope {}", art["files"][0]["file"].as_str().unwrap(), scope.display()));
+    assert!(ok, "{out}");
+    out
+}
+
+#[test]
+fn sign_records_a_python_projects_test_results() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[project.optional-dependencies]\ndev = [\"pytest\"]\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write("money/tests/test_fmt.py", "import pytest\nfrom acme_money import fmt\n\n\ndef test_formats():\n    assert fmt(5) == \"$5\"\n\n\ndef test_wrong():\n    assert fmt(5) == \"5\", \"no dollar\"\n\n\n@pytest.mark.skip(reason=\"later\")\ndef test_later():\n    pass\n\n\nclass TestCents:\n    def test_zero(self):\n        assert fmt(0) == \"$0\"\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    export_without_envs(&h);
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let id = format!("{R}/money@{}", comp["head"].as_str().unwrap());
+    let scope = signer(&h, "signer");
+    // (a failing test fails the build; its results are recorded all the same)
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], false, "{tests}");
+    assert!(tests["start"].as_u64().is_some(), "{tests}");
+    let files = tests["testFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{tests}");
+    let f = &files[0];
+    assert_eq!(f["file"], "tests/test_fmt.py", "{tests}");
+    assert_eq!((f["pass"].as_u64(), f["failed"].as_u64(), f["pending"].as_u64()), (Some(2), Some(1), Some(1)), "{tests}");
+    let t = |name: &str| f["tests"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {tests}"));
+    assert_eq!(t("test_formats")["status"], "passed");
+    assert!(t("test_formats")["duration"].is_number(), "{tests}");
+    assert_eq!(t("test_later")["status"], "skipped");
+    assert_eq!(t("test_zero")["ancestor"], serde_json::json!(["TestCents"]));
+    assert_eq!(t("test_wrong")["status"], "failed");
+    assert!(t("test_wrong")["error"].as_str().unwrap().contains("no dollar"), "{tests}");
+    let xml = junit_artifact(&h, &scope, &data);
+    assert!(xml.contains(&format!("<testsuite name=\"{R}/money@")) && xml.contains("name=\"test_wrong\"") && xml.contains("<failure message="), "{xml}");
+}
+
+#[test]
+fn sign_records_a_crates_test_results() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_crates();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    // (cargo's test output still shown)
+    assert!(out.contains("test tests::adds ... ok"), "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], true, "{tests}");
+    let lib = tests["testFiles"].as_array().unwrap().iter().find(|f| f["file"] == "src/lib.rs").cloned().unwrap_or_else(|| panic!("{tests}"));
+    assert_eq!(lib["tests"][0], serde_json::json!({ "ancestor": ["tests"], "name": "adds", "status": "passed" }), "{tests}");
+    assert_eq!(lib["pass"], 1);
+    let xml = junit_artifact(&h, &scope, &data);
+    assert!(xml.contains("<testcase classname=\"src/lib.rs\" name=\"adds\"/>"), "{xml}");
+}
+
+#[test]
+fn sign_records_a_maven_modules_test_results() {
+    if !tool_available("mvn") {
+        eprintln!("skipped: no mvn on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_maven();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    let data = builder_data(&v);
+    let tests = recorded_tests(&data);
+    assert_eq!(tests["success"], true, "{tests}");
+    let files = tests["testFiles"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{tests}");
+    assert_eq!(files[0]["file"], "src/test/java/com/acme/billing/InvoiceTest.java", "{tests}");
+    assert_eq!(files[0]["tests"][0]["name"], "formats", "{tests}");
+    assert_eq!(files[0]["tests"][0]["status"], "passed", "{tests}");
+    assert_eq!(files[0]["pass"], 1);
+    junit_artifact(&h, &scope, &data);
+}

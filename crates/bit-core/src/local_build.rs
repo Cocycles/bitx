@@ -1570,6 +1570,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             native: true,
         };
         let out = out_root.join(lang);
+        // each component's test results (by its dir), recorded for Bit's Tests tab
+        let tests_of: std::cell::RefCell<std::collections::HashMap<String, crate::tests_result::TestsResult>> = Default::default();
         let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
         let not_asked = "not among --tasks".to_string();
         let mut build_how: &str = "build";
@@ -1598,7 +1600,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                                 return None;
                             }
                             // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
-                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+                            let mut cmd = std::process::Command::new("cargo");
+                            cmd.args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target"));
+                            let ok = if name == "test" {
+                                // (its tests' output read for their results as it's shown)
+                                let start = now();
+                                let (ok, output) = run_teed(cmd).unwrap_or((false, String::new()));
+                                tests_of.borrow_mut().insert(d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::libtest_results(&output), ok, Some(start)));
+                                ok
+                            } else {
+                                cmd.stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success())
+                            };
                             (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
                         })
                         .collect(),
@@ -1689,8 +1701,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 Vec::new()
             } else {
                 match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
-                    Ok(true) => Vec::new(),
-                    Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
+                    Ok(run) => {
+                        tests_of.borrow_mut().extend(run.results);
+                        if run.passed { Vec::new() } else { with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect() }
+                    }
                     Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
                 }
             };
@@ -1740,7 +1754,17 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
-            set_build_data(&mut v, artifacts, pipeline, Vec::new());
+            // its test results, as legacy's TesterTask records them: the tester's aspectsData (Bit Cloud's Tests tab)
+            // and a JUnit artifact
+            let mut aspects_data = Vec::new();
+            if let Some(tests) = tests_of.borrow().get(dir) {
+                aspects_data.push(tests.aspect_data());
+                let full = format!("{id}@{}", v.value["version"].as_str().unwrap_or(hash));
+                let obj = RawObject::source(tests.junit_xml(&full).into_bytes());
+                repo.write(&obj)?;
+                artifacts.push(json!({ "name": "junit", "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": "test" }, "files": [{ "relativePath": crate::tests_result::JUNIT_ARTIFACT, "file": obj.hash }] }));
+            }
+            set_build_data(&mut v, artifacts, pipeline, aspects_data);
             if !failed_why.is_empty() {
                 v.value["buildStatus"] = json!("failed");
                 report.failed.push((id.clone(), failed_why.join("; ")));
@@ -1753,6 +1777,28 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
     let _ = std::fs::remove_dir_all(&out_root);
     report.ms = t0.elapsed().as_millis();
     Ok(report)
+}
+
+/// `cmd` run with its stdout and stderr in one stream, shown (on stderr, as it comes) and kept: whether it succeeded,
+/// and its output.
+fn run_teed(mut cmd: std::process::Command) -> std::io::Result<(bool, String)> {
+    use std::io::{BufRead, Write};
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdin(std::process::Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
+    let mut child = cmd.spawn()?;
+    // (the command's copies of the pipe's writing end closed: the read ends with the child's output)
+    drop(cmd);
+    let mut kept = Vec::new();
+    let mut reader = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut err = std::io::stderr();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        let _ = err.write_all(&line);
+        kept.extend_from_slice(&line);
+        line.clear();
+    }
+    let status = child.wait()?;
+    Ok((status.success(), String::from_utf8_lossy(&kept).into_owned()))
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

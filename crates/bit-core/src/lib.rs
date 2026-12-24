@@ -12,6 +12,7 @@ pub mod verify;
 pub mod workspace;
 pub mod status;
 pub mod test_runner;
+pub mod tests_result;
 pub mod heads;
 pub mod deps;
 pub mod deps_graph;

@@ -44,6 +44,22 @@ pub enum Ref {
     Name(String),
 }
 
+/// A core env's test run: whether it passed, and the results of the components it reported on (by their directory,
+/// as given), recorded in their builds for Bit's Tests tab.
+#[derive(Debug, Default)]
+pub struct TestRun {
+    pub passed: bool,
+    pub results: Vec<(String, crate::tests_result::TestsResult)>,
+}
+
+impl TestRun {
+    /// A run that says only whether it passed (the repository's own test command): each component with no test files
+    /// reported, its success the run's.
+    fn unreported(passed: bool, components: &[(String, Vec<String>)], start: u64) -> Self {
+        TestRun { passed, results: components.iter().map(|(d, _)| (d.clone(), crate::tests_result::TestsResult::new(Vec::new(), passed, Some(start)))).collect() }
+    }
+}
+
 pub trait CoreEnv: Sync {
     /// The toolchain it is (its manifest, its name in reports).
     fn toolchain(&self) -> Toolchain;
@@ -172,9 +188,9 @@ pub trait CoreEnv: Sync {
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
         Ok(())
     }
-    /// Run the components' tests (`specs`: per component, its test files relative to the workspace): `Ok(true)`
-    /// when they passed.
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool>;
+    /// Run the components' tests (`specs`: per component, its test files relative to the workspace): whether they
+    /// passed, and each component's results as its tool reported them.
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun>;
 
     /// The isolated builds of the components into `out` (as CI and Ripple build them; `dirs`: rootDir and unit
     /// name), each result handed to `done` as it finishes.
@@ -451,17 +467,30 @@ impl CoreEnv for Python {
     fn test_ready(&self, ws: &Workspace) -> Result<()> {
         crate::python::pytest(&ws.root).map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
         // (the repository's own test command, when its root pyproject.toml declares one)
+        let start = crate::local_build::now();
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Python, components)) {
-            return run_repo_command(&ws.root, &cmd);
+            return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
         let python = crate::python::pytest(&ws.root)?;
         let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
+        // (pytest's JUnit report too - xunit1 keeps each case's file - split into the components' results)
+        let junit = std::env::temp_dir().join(format!("bitx-pytest-{}.xml", uuid::Uuid::new_v4().simple()));
         let status = crate::test_runner::exec(
-            std::process::Command::new(python).args(["-m", "pytest"]).args(specs).env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache")).current_dir(&ws.root),
+            std::process::Command::new(python)
+                .args(["-m", "pytest"])
+                .args(specs)
+                .arg(format!("--junitxml={}", junit.display()))
+                .args(["-o", "junit_family=xunit1"])
+                .env("PYTHONPYCACHEPREFIX", ws.scope_path.join("tmp").join("pycache"))
+                .current_dir(&ws.root),
         )?;
-        Ok(status.success())
+        let xml = std::fs::read_to_string(&junit).unwrap_or_default();
+        let _ = std::fs::remove_file(&junit);
+        let passed = status.success();
+        let results = crate::tests_result::pytest_results(&xml, components).into_iter().map(|(d, files)| (d, crate::tests_result::TestsResult::new(files, passed, Some(start)))).collect();
+        Ok(TestRun { passed, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
@@ -637,13 +666,19 @@ impl CoreEnv for Java {
     fn test_label(&self, ws: &Workspace) -> String {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
+        let start = crate::local_build::now();
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
+        // (each module's JUnit reports - Surefire's, Gradle's - read after the run: earlier runs' removed first)
+        for d in &dirs {
+            crate::tests_result::clear_jvm_reports(&ws.root.join(d));
+        }
         let mut ok = true;
         for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
             ok &= crate::java::test(&root, &rels)?;
         }
-        Ok(ok)
+        let results = dirs.iter().map(|d| (d.clone(), crate::tests_result::TestsResult::new(crate::tests_result::jvm_results(&ws.root.join(d)), ok, Some(start)))).collect();
+        Ok(TestRun { passed: ok, results })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
@@ -854,10 +889,11 @@ impl CoreEnv for Cargo {
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
         crate::tools::require(crate::tools::Tool::Cargo, "building and testing crates").map(|_| ())
     }
-    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<TestRun> {
+        let start = crate::local_build::now();
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
         if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Cargo, components)) {
-            return run_repo_command(&ws.root, &cmd);
+            return run_repo_command(&ws.root, &cmd).map(|ok| TestRun::unreported(ok, components, start));
         }
         // one `cargo test` of the crates, in the Cargo workspace
         let mut cmd = std::process::Command::new("cargo");
@@ -865,7 +901,8 @@ impl CoreEnv for Cargo {
         for name in components.iter().filter_map(|(d, _)| crate::cargo::crate_name(&ws.root.join(d))) {
             cmd.arg("-p").arg(name);
         }
-        Ok(crate::test_runner::exec(&mut cmd)?.success())
+        // (streamed as cargo prints it: `bitx test` records no results - a build's run does, crate by crate)
+        Ok(TestRun { passed: crate::test_runner::exec(&mut cmd)?.success(), results: Vec::new() })
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
