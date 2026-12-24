@@ -3806,7 +3806,7 @@ fn print_watch_event(st: &Style, e: bit_core::watch::Event) {
                 }
             }
         }
-        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) => {}
+        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) | bit_core::watch::Event::Bitmap => {}
         bit_core::watch::Event::Ipc { name, compiled } => {
             let what = if compiled > 0 { format!("{compiled} component{} recompiled", if compiled == 1 { "" } else { "s" }) } else { "event from another process".into() };
             eprintln!(" {} {name} {}", st.magenta("⇣"), st.dim(&what));
