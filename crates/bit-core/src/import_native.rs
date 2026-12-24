@@ -102,7 +102,9 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
     // leaves that to the outer one, which places them all together)
     let mut cargo_members: Vec<String> = Vec::new();
     if !ALONG.with(|a| a.get()) {
-        cargo_members = crates_here(ws, repo, results, &graphs, tracked_before, &mut notes)?;
+        // (a component the import was told where to write stays there)
+        let explicit = |id: &ComponentId| opts.path.is_some() || opts.path_per_id.contains_key(&ComponentId::new(&id.scope, &id.name).to_string());
+        cargo_members = crates_here(ws, repo, results, &graphs, tracked_before, &explicit, &mut notes)?;
     }
     let mut python_members: Vec<String> = Vec::new();
     for r in results.iter() {
@@ -163,9 +165,11 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         java_modules.push((r.root_dir.clone(), r.id.scope.clone()));
     }
     if !gradle_projects.is_empty() {
-        for f in crate::java::bring_gradle_build(&ws.root, &gradle_files, &gradle_projects)? {
+        let (written, warnings) = crate::java::bring_gradle_build(&ws.root, &gradle_files, &gradle_projects)?;
+        for f in written {
             notes.push(format!("wrote {f} (from the Gradle build the imported projects were in)"));
         }
+        notes.extend(warnings);
     }
     if let Some((_, scope)) = java_modules.first() {
         let ws_name = ws.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into());
@@ -197,7 +201,7 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
 ///   `[workspace]` tables (a second workspace root), an inherited value this workspace sets otherwise.
 ///
 /// The crates' directories, for the workspace's members.
-fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], graphs: &[Option<(Version, serde_json::Value)>], tracked_before: &BTreeSet<ComponentId>, notes: &mut Vec<String>) -> Result<Vec<String>> {
+fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], graphs: &[Option<(Version, serde_json::Value)>], tracked_before: &BTreeSet<ComponentId>, explicit: &dyn Fn(&ComponentId) -> bool, notes: &mut Vec<String>) -> Result<Vec<String>> {
     let is_crate = |r: &Imported| crate::cargo::crate_name(&ws.root.join(&r.root_dir)).is_some() && crate::cargo::is_package(&ws.root.join(&r.root_dir));
     // (each once: a component both asked for and brought along by another is in the results twice)
     let mut crates: Vec<usize> = Vec::new();
@@ -222,10 +226,14 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
                 let Some(expected) = join_relative(&x_dir, &path) else { continue };
                 let old = results[d].root_dir.clone();
                 // (only one this import placed; never into the crate depending on it, nor the workspace root)
-                if expected == old || tracked_before.contains(&results[d].id) || expected.is_empty() || expected.starts_with(&format!("{x_dir}/")) {
+                if expected == old || tracked_before.contains(&results[d].id) || explicit(&results[d].id) || expected.is_empty() || expected.starts_with(&format!("{x_dir}/")) {
                     continue;
                 }
                 let mut bitmap = ws.bitmap()?;
+                // (never a folder holding other components)
+                if bitmap.entries.iter().any(|e| e.root_dir().starts_with(&format!("{old}/"))) {
+                    continue;
+                }
                 let clash = bitmap.entries.iter().filter(|e| e.root_dir() != old && e.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR).any(|e| {
                     let r = e.root_dir();
                     r == expected || expected.starts_with(&format!("{r}/")) || r.starts_with(&format!("{expected}/"))
@@ -321,6 +329,7 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
                     }
                 }
                 fs::write(&file, here)?;
+                crate::cargo::record_import_rewrite(&ws.root, &r.id.to_string(), None)?;
                 let why = if conflicts.is_empty() { format!("its workspace's {} aren't recorded", unsupplied.join(", ")) } else { format!("this workspace sets {} otherwise", conflicts.join(", ")) };
                 notes.push(format!("wrote {}/Cargo.toml with what it inherits resolved: {why}", r.root_dir));
             }
@@ -333,8 +342,11 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
         }
         // a root crate's own workspace: this one is the crate's now
         let mut rewrote: Vec<String> = Vec::new();
+        let recorded_hash = crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(&r.root_dir, "Cargo.toml", crate::workspace::files::normalize_eol(text.clone().into_bytes()))).hash;
+        let mut rewrite = crate::cargo::ImportRewrite { recorded: recorded_hash, workspace: false, paths: Vec::new() };
         if own.contains_key("workspace") {
-            text = without_workspace_tables(&text);
+            text = crate::cargo::without_workspace_tables(&text);
+            rewrite.workspace = true;
             rewrote.push("its own [workspace] (it's a member of this one)".into());
         }
         // a path dependency pointing where its crate isn't
@@ -343,9 +355,13 @@ fn crates_here(ws: &Workspace, repo: &Repository, results: &mut [Imported], grap
             if join_relative(&r.root_dir, &path).as_deref() == Some(target.as_str()) {
                 continue;
             }
-            text = with_path(&text, &path, &relative(&r.root_dir, &target));
+            let to = relative(&r.root_dir, &target);
+            text = crate::cargo::with_path(&text, &path, &to);
+            rewrite.paths.push((path.clone(), to));
             rewrote.push(format!("the path of {krate}"));
         }
+        // (what was rewritten, for status and snap to read the file as the recorded one - exactly that, nothing else)
+        crate::cargo::record_import_rewrite(&ws.root, &r.id.to_string(), (!rewrote.is_empty()).then_some(rewrite))?;
         if !rewrote.is_empty() {
             fs::write(&file, &text)?;
             notes.push(format!("{}/Cargo.toml: rewrote {} to build here", r.root_dir, rewrote.join(", ")));
@@ -448,45 +464,6 @@ fn join_relative(base: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// A Cargo.toml without its `[workspace]` and `[workspace.*]` tables, as text (the rest as written).
-fn without_workspace_tables(src: &str) -> String {
-    let mut out = String::new();
-    let mut skip = false;
-    for line in src.split_inclusive('\n') {
-        let t = line.trim_start();
-        if t.starts_with('[') {
-            let name = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
-            skip = name == "workspace" || name.starts_with("workspace.");
-        }
-        if !skip {
-            out.push_str(line);
-        }
-    }
-    let trimmed = out.trim_end();
-    format!("{trimmed}\n")
-}
-
-/// A Cargo.toml with each `path = "<old>"` set to `new`, as text.
-fn with_path(src: &str, old: &str, new: &str) -> String {
-    let mut out = src.to_string();
-    for q in ['"', '\''] {
-        let needle = format!("{q}{old}{q}");
-        let mut from = 0;
-        while let Some(i) = out[from..].find(&needle).map(|i| i + from) {
-            let before = out[..i].trim_end();
-            let is_path = before.strip_suffix('=').is_some_and(|b| b.trim_end().ends_with("path"));
-            if is_path {
-                let with = format!("{q}{new}{q}");
-                out.replace_range(i..i + needle.len(), &with);
-                from = i + with.len();
-            } else {
-                from = i + needle.len();
-            }
-        }
-    }
-    out
-}
-
 /// A TOML text with `entries` added to its `[section]` table (made at the end when it has none), as text.
 fn with_table_entries(src: &str, section: &str, entries: &[(String, toml::Value)]) -> String {
     let bare = |k: &str| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -498,22 +475,57 @@ fn with_table_entries(src: &str, section: &str, entries: &[(String, toml::Value)
         })
         .collect();
     let header = format!("[{section}]");
+    // a header line as TOML reads it: `[ workspace.package ]  # shared`
+    let header_of = |line: &str| -> Option<String> {
+        let t = line.trim();
+        if !t.starts_with('[') || t.starts_with("[[") {
+            return None;
+        }
+        let end = t.find(']')?;
+        Some(format!("[{}]", t[1..end].split('.').map(|p| p.trim()).collect::<Vec<_>>().join(".")))
+    };
     let mut at = None;
     let mut pos = 0;
     for line in src.split_inclusive('\n') {
         pos += line.len();
-        if line.trim() == header {
+        if header_of(line).as_deref() == Some(header.as_str()) {
             at = Some(pos);
             break;
         }
     }
-    match at {
+    let parsed = |s: &str| toml::from_str::<toml::Table>(s).ok();
+    // the section already there another way (`package.edition = ...` under `[workspace]`, an inline table): a table
+    // header would define it twice
+    let defined = parsed(src).is_some_and(|t| section.split('.').try_fold(toml::Value::Table(t), |v, k| v.get(k).cloned().ok_or(())).is_ok());
+    let text = match at {
         Some(i) => {
             let sep = if src[..i].ends_with('\n') { "" } else { "\n" };
-            format!("{}{sep}{lines}{}", &src[..i], &src[i..])
+            Some(format!("{}{sep}{lines}{}", &src[..i], &src[i..]))
         }
-        None => format!("{}\n\n{header}\n{lines}", src.trim_end()),
+        None if !defined => Some(format!("{}\n\n{header}\n{lines}", src.trim_end())),
+        None => None,
+    };
+    let has_all = |s: &str| {
+        parsed(s).is_some_and(|t| {
+            let sec = section.split('.').try_fold(toml::Value::Table(t), |v, k| v.get(k).cloned().ok_or(()));
+            sec.is_ok_and(|sec| entries.iter().all(|(k, v)| sec.get(k) == Some(v)))
+        })
+    };
+    if let Some(text) = text.filter(|t| has_all(t)) {
+        return text;
     }
+    // (else the document edited as data: its comments lost, never a table twice)
+    let Some(mut doc) = parsed(src) else { return src.to_string() };
+    let mut t = &mut doc;
+    for k in section.split('.') {
+        let next = t.entry(k.to_string()).or_insert_with(|| toml::Value::Table(Default::default()));
+        let Some(tbl) = next.as_table_mut() else { return src.to_string() };
+        t = tbl;
+    }
+    for (k, v) in entries {
+        t.insert(k.clone(), v.clone());
+    }
+    toml::to_string(&doc).unwrap_or_else(|_| src.to_string())
 }
 
 /// A crate's recorded manifest as it builds at `dir` here: its version back (a vendored crate's stays upstream's),
@@ -623,7 +635,7 @@ mod tests {
     #[test]
     fn a_crates_own_manifest_is_edited_as_text_only_where_it_cant_build() {
         let rg = "[package]\nname = \"rg\" # the binary\nedition.workspace = true\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"crates/grep\" }\n\n[workspace]\nmembers = [\n  \"crates/grep\",\n]\n\n[workspace.package]\nedition = \"2021\"\n\n[profile.release]\ndebug = 1\n";
-        let out = with_path(&without_workspace_tables(rg), "crates/grep", "../grep");
+        let out = crate::cargo::with_path(&crate::cargo::without_workspace_tables(rg), "crates/grep", "../grep");
         assert_eq!(out, "[package]\nname = \"rg\" # the binary\nedition.workspace = true\n\n[dependencies]\ngrep = { version = \"0.3\", path = \"../grep\" }\n\n[profile.release]\ndebug = 1\n");
         assert_eq!(join_relative("s/searcher", "../matcher").as_deref(), Some("s/matcher"));
         assert_eq!(join_relative("s", "../../x"), None);
@@ -637,6 +649,25 @@ mod tests {
         let own: toml::Value = toml::from_str::<toml::Table>("d = { workspace = true, features = [\"b\"], optional = true }").unwrap()["d"].clone();
         let w = workspace_dependency(&resolved, &own, "core", &|_| Some("s/core".into()), &|_| Some("0.3.0".into())).unwrap();
         assert_eq!(w.to_string(), toml::from_str::<toml::Table>("d = { version = \"0.3.0\", path = \"s/core\", features = [\"a\"] }").unwrap()["d"].to_string());
+    }
+
+    #[test]
+    fn root_entries_go_into_the_section_however_the_root_writes_it() {
+        let e = |k: &str, v: &str| vec![(k.to_string(), toml::Value::String(v.into()))];
+        let get = |s: &str, k: &str| toml::from_str::<toml::Table>(s).unwrap_or_else(|e| panic!("{e}\n{s}"))["workspace"]["package"][k].as_str().map(String::from);
+        // a header with spaces and a comment: the same table, comments kept
+        let out = with_table_entries("[workspace]\nmembers = []\n\n[ workspace . package ]  # shared\nlicense = \"MIT\"\n", "workspace.package", &e("edition", "2021"));
+        assert_eq!(get(&out, "edition").as_deref(), Some("2021"));
+        assert!(out.contains("# shared") && out.matches("package").count() == 1, "{out}");
+        // dotted keys under [workspace]: never a second definition
+        let out = with_table_entries("[workspace]\nmembers = []\npackage.license = \"MIT\"\n", "workspace.package", &e("edition", "2021"));
+        assert_eq!((get(&out, "edition").as_deref(), get(&out, "license").as_deref()), (Some("2021"), Some("MIT")), "{out}");
+        // an inline table
+        let out = with_table_entries("[workspace]\nmembers = []\npackage = { license = \"MIT\" }\n", "workspace.package", &e("edition", "2021"));
+        assert_eq!((get(&out, "edition").as_deref(), get(&out, "license").as_deref()), (Some("2021"), Some("MIT")), "{out}");
+        // none yet: the table made at the end
+        let out = with_table_entries("[workspace]\nmembers = []\n", "workspace.package", &e("edition", "2021"));
+        assert!(out.ends_with("[workspace.package]\nedition = \"2021\"\n"), "{out}");
     }
 
     #[test]

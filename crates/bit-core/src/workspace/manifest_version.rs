@@ -340,17 +340,17 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 Some(_) => {}
                 None => maven_inherited.push(id.to_string()),
             }
-        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)).filter(|_| !crate::core_envs::normalize(dir).is_empty()) {
-            // (not the build's root component: the root gradle.properties' version is its modules', below)
+        } else if let Some(build) = gradle_path.as_ref().and_then(|p| edits.load(p)).filter(|_| !(crate::core_envs::normalize(dir).is_empty() && gradle_root_with_modules(root))) {
+            // (not the root of a build including modules: the root gradle.properties' version is its modules', below -
+            // a single-project build's root is its one project)
             let props_path = root.join(dir).join("gradle.properties");
             if let Some(own) = crate::java::gradle_version(&build) {
                 if own.value != version {
                     edits.set(gradle_path.as_ref().unwrap(), format!("{}{version}{}", &build[..own.span.0], &build[own.span.1..]));
                 }
             } else if let Some(props) = edits.load(&props_path).filter(|p| properties_version(p).is_some()) {
-                let (old, span) = properties_version(&props).unwrap();
-                if old != version {
-                    edits.set(&props_path, format!("{}{version}{}", &props[..span.0], &props[span.1..]));
+                if let Some(edited) = with_properties_version(&props, &version) {
+                    edits.set(&props_path, edited);
                 }
             } else if fs::read_to_string(root.join("gradle.properties")).ok().as_deref().and_then(properties_version).is_some() {
                 gradle_shared.push((id.to_string(), dir.clone(), version.clone()));
@@ -376,10 +376,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
         let first = gradle_shared[0].2.clone();
         let lockstep = gradle_shared.iter().all(|(_, _, v)| *v == first) && sharing.iter().all(|d| gradle_shared.iter().any(|(_, t, _)| crate::core_envs::normalize(t) == crate::core_envs::normalize(d)));
         if let (true, Some(props)) = (lockstep, edits.load(&props_path)) {
-            if let Some((old, span)) = properties_version(&props) {
-                if old != first {
-                    edits.set(&props_path, format!("{}{first}{}", &props[..span.0], &props[span.1..]));
-                }
+            if let Some(edited) = with_properties_version(&props, &first) {
+                edits.set(&props_path, edited);
             }
             gradle_shared.clear();
         }
@@ -419,22 +417,53 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     Ok(())
 }
 
-/// `version=1.2.0` (or `VERSION_NAME=1.2.0`) in a gradle.properties: the version and its span
-fn properties_version(src: &str) -> Option<(String, (usize, usize))> {
+/// Whether the workspace root is a Gradle build including modules (its settings include projects): its root is not a
+/// project of its own versions are written to.
+fn gradle_root_with_modules(root: &Path) -> bool {
+    ["settings.gradle.kts", "settings.gradle"].iter().filter_map(|f| fs::read_to_string(root.join(f)).ok()).any(|s| !crate::java::gradle_includes(&s).is_empty())
+}
+
+/// The version entries of a gradle.properties - `version=1.2.0`, `VERSION_NAME=1.2.0` (what the common Gradle
+/// publishing plugin reads, and builds set their version from) - each with its value's span.
+fn properties_versions(src: &str) -> Vec<(&'static str, String, (usize, usize))> {
+    let mut out = Vec::new();
     let mut off = 0;
     for line in src.split_inclusive('\n') {
         let at = off;
         off += line.len();
         let Some((k, v)) = line.split_once('=') else { continue };
-        // (`VERSION_NAME`: the version the common Gradle publishing plugin reads, and builds set theirs from)
-        if !matches!(k.trim(), "version" | "VERSION_NAME") || line.trim_start().starts_with('#') {
+        if line.trim_start().starts_with('#') || line.trim_start().starts_with('!') {
             continue;
         }
+        let key = match k.trim() {
+            "version" => "version",
+            "VERSION_NAME" => "VERSION_NAME",
+            _ => continue,
+        };
         let value = v.trim();
         let start = at + k.len() + 1 + (v.len() - v.trim_start().len());
-        return Some((value.to_string(), (start, start + value.len())));
+        out.push((key, value.to_string(), (start, start + value.len())));
     }
-    None
+    out
+}
+
+/// The version a gradle.properties gives: its `version`, else its `VERSION_NAME`; with its span.
+fn properties_version(src: &str) -> Option<(String, (usize, usize))> {
+    let all = properties_versions(src);
+    all.iter().find(|(k, _, _)| *k == "version").or_else(|| all.first()).map(|(_, v, span)| (v.clone(), *span))
+}
+
+/// A gradle.properties with every version entry ([`properties_versions`]) set to `version`; None when none changes.
+fn with_properties_version(src: &str, version: &str) -> Option<String> {
+    let mut out = src.to_string();
+    let mut changed = false;
+    for (_, old, (s, e)) in properties_versions(src).into_iter().rev() {
+        if old != version {
+            out.replace_range(s..e, version);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
 }
 
 /// PEP 503: `Acme_Money.core` → `acme-money-core`
@@ -735,6 +764,14 @@ fn cargo_req_for(req: &str, v: &Semver) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gradle_properties_version_is_written_wherever_it_is() {
+        let src = "group=x\nversion=1.0.0\nVERSION_NAME=1.0.0\n";
+        assert_eq!(super::properties_version(src).map(|(v, _)| v).as_deref(), Some("1.0.0"));
+        assert_eq!(super::with_properties_version(src, "1.1.0").as_deref(), Some("group=x\nversion=1.1.0\nVERSION_NAME=1.1.0\n"));
+        assert_eq!(super::with_properties_version("VERSION_NAME=2.0.0\n", "2.0.0"), None);
+    }
+
     use super::*;
 
     fn sv(s: &str) -> Semver {

@@ -147,8 +147,8 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     // .gitignore says)
     let core = crate::core_envs::for_dir(&ws.root, &base);
     // the workspace-root component of a Java build whose root is only the build (not a module itself): never its
-    // gradle.properties (the build's signing and publishing passwords) nor Gradle's caches - what a Java version's
-    // graph never records either (java::root_build_files). (A root that is a module keeps its gradle.properties as
+    // gradle.properties (the build's signing and publishing passwords) nor Gradle's caches - a Java version's graph
+    // records only the keys of the root one java::public_properties keeps (java::root_build_files). (A root that is a module keeps its gradle.properties as
     // any module does: its own `version` / `bit.*` settings, unless ignored.)
     let java_root = is_root && core.is_none() && crate::java::root_tool(&ws.root).is_some();
     let mut out = Vec::new();

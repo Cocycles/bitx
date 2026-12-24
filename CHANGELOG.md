@@ -35,18 +35,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
   status is clean right after the import and a snap there records the Cargo.toml its repository has. What it inherits
   from its workspace (`edition.workspace = true`, `{ workspace = true }` dependencies, `[lints]`) comes from the
   importing workspace's root Cargo.toml; a crate another depends on by a relative path (`path = "../matcher"`) is placed
-  where that path has it. Only what can't build as it is gets rewritten, and said so: a root crate's own `[workspace]`
-  tables (it's a member here) and a path into its folder - which status and snap read as the recorded Cargo.toml.
+  where that path has it (never one the import was given a path for, nor a folder holding other components). Only what
+  can't build as it is gets rewritten, and said so: a root crate's own `[workspace]` tables (it's a member here) and a
+  path into its folder. Status and snap read a Cargo.toml that is exactly the recorded one with those rewrites as the
+  recorded one; any other edit is a change.
 - Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
   `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
 - Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
   gradle.properties their build recorded are written at the workspace root, and the settings include each project at
-  its project path in its build (`project(":moshi")` resolves), its folder here. A Java version's graph now records the
-  root gradle.properties without any key that may be a secret (password, token, key, signing, user, credentials), so the
-  projects build with what their build script reads from it (`VERSION_NAME`, `GROUP`).
+  its project path in its build (`project(":moshi")` resolves), its folder here; a project path another folder has
+  there already is said so, not wired. A Java version's graph now records of the root gradle.properties only the keys
+  its recorded build scripts read (`findProperty("X")`, `property("X")`, `providers.gradleProperty("X")`, `$X`, ...)
+  and a few common settings (`VERSION_NAME`, `GROUP`, `POM_*`, `kotlin.*`, `android.*`, Gradle's caching and
+  parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
+  store settings, URLs with a password, known token formats), never `org.gradle.java.home`, never a gradle.properties
+  outside the build (a link into Gradle's user home) - so the projects build with what their script reads from it.
 - A Gradle build versioned by gradle.properties' `VERSION_NAME` (as the common publishing plugin reads it) gives its
-  projects that version, and a tag moving all of them to one version writes it back (a lockstep build); the graphs
-  record the root build files as the tag writes them.
+  projects that version: a build with `VERSION_NAME` and no `version` now takes it as the base its tags bump from,
+  where it had none before. A tag moving all of them to one version writes it back (a lockstep build), to `version`
+  and `VERSION_NAME` both when the file has both; the graphs record the root build files as the tag writes them. A
+  single-project Gradle build's version is written as before.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to

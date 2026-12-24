@@ -202,3 +202,30 @@ fn imported_gradle_projects_keep_their_build_and_version() {
     run_ok(&b.ws, "gradle", &["-q", "test"]);
     assert!(b.path(&format!("{R}/moshi-adapters/build/test-results/test")).is_dir(), "the project's tests ran");
 }
+
+/// A single-project Gradle library (its root is its one project): a tag writes its version where it has it - its build
+/// file, else its gradle.properties.
+#[test]
+fn a_single_project_gradle_library_gets_its_version_written() {
+    let lib = |extra: &[(&'static str, &'static str)]| {
+        let mut files = vec![
+            ("settings.gradle.kts", "rootProject.name = \"acme-money\"\n"),
+            ("src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n  public static int cents(int d) { return d * 100; }\n}\n"),
+            (".gitignore", "build\n.gradle\n"),
+        ];
+        files.extend_from_slice(extra);
+        let h = repository(&files);
+        // (the root is the library's project, not an npm package)
+        if h.path("package.json").exists() {
+            h.remove("package.json");
+            git(&h, &["commit", "-qam", "no package.json"]);
+        }
+        h
+    };
+    let h = lib(&[("build.gradle.kts", "plugins { `java-library` }\n\ngroup = \"com.acme\"\nversion = \"1.0.0\"\n")]);
+    let out = h.bit("tag -m first --skip-build");
+    assert!(h.read("build.gradle.kts").contains("version = \"1.0.1\""), "{out}\n{}", h.read("build.gradle.kts"));
+    let h = lib(&[("build.gradle.kts", "plugins { `java-library` }\n"), ("gradle.properties", "group=com.acme\nversion=2.0.0\n")]);
+    let out = h.bit("tag -m first --skip-build");
+    assert_eq!(h.read("gradle.properties"), "group=com.acme\nversion=2.0.1\n", "{out}");
+}

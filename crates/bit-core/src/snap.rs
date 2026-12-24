@@ -1297,12 +1297,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         None => std::fs::read(&f.abs)?,
                     };
                     let mut src = RawObject::source(crate::workspace::files::contents_for_versioning(p.entry.root_dir(), &f.relative_path, normalize_eol(raw)));
-                    // (a crate's Cargo.toml as an import wrote it to build here, saying what the previous version's
-                    // does: that one, as its repository has it - not the import's)
+                    // (a crate's Cargo.toml exactly as an import rewrote it to build here: the previous version's, as
+                    // its repository has it - not the import's)
                     if f.relative_path == "Cargo.toml" {
                         if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
                             if let Ok(Some(rec)) = repo.load(old) {
-                                if crate::cargo::same_manifest_here(&rec.body, &src.body, &ws.root.join(p.entry.root_dir())) {
+                                if crate::cargo::is_import_rewrite(&ws.root, &p.s.id.to_string(), old, &rec.body, &src.body) {
                                     src = RawObject::source(rec.body);
                                 }
                             }
