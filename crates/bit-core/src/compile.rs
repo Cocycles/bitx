@@ -147,8 +147,11 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    // (a component deleted locally has no files to compile: its package, if installed, is its scope's)
-    let entries: Vec<_> = bitmap.available_on_lane().filter(|e| e.root_dir() != ".").collect();
+    // (a component deleted locally has no files to compile: its package, if installed, is its scope's. The root's
+    // package.json is the repository's tooling, but a crate, Python project or Java module at the root - a
+    // single-project repository's, a Cargo workspace's root crate - is a component its toolchain compiles)
+    let root_core = crate::core_envs::for_dir(&ws.root, &ws.root).is_some();
+    let entries: Vec<_> = bitmap.available_on_lane().filter(|e| e.root_dir() != "." || root_core).collect();
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
