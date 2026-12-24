@@ -468,6 +468,29 @@ fn source_of(policy: &[crate::env_policy::PolicyEntry], name: &str, detected: &s
 
 /// A component dependency's `id`, `version` and `componentId` as legacy records them: an unversioned (new)
 /// dependency is `latest`, its id and componentId without a version.
+/// A Version a snap makes, of a component whose env is configured without a version and installed (`installed`:
+/// `id@<installed version>`, [`FsIssues::installed_env`]): the env at that version where the Version names it without
+/// one - its extension entry and its dependency - as legacy records the env it loaded from the package. Only the snap
+/// does this: the Version `show` builds (what start's preview servers and the UI read) keeps the env as configured.
+pub(crate) fn pin_installed_env(v: &mut Value, installed: &str) {
+    let Some((env, version)) = installed.split_once('@') else { return };
+    let same = |x: &Value| format!("{}/{}", x["scope"].as_str().unwrap_or_default(), x["name"].as_str().unwrap_or_default()) == env;
+    let lacks = |x: &Value| x["version"].as_str().is_none_or(str::is_empty);
+    for e in v["extensions"].as_array_mut().into_iter().flatten() {
+        if let Some(x) = e.get_mut("extensionId").filter(|x| x.is_object() && same(x) && lacks(x)) {
+            x["version"] = version.into();
+        }
+        if ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT) {
+            for d in e["data"]["dependencies"].as_array_mut().into_iter().flatten().filter(|d| d["__type"] == "component" && same(&d["componentId"]) && lacks(&d["componentId"])) {
+                let (id, ver, cid) = comp_dep_fields(&ComponentId::parse_scoped(env).0, version);
+                d["id"] = id.into();
+                d["version"] = ver.into();
+                d["componentId"] = cid;
+            }
+        }
+    }
+}
+
 fn comp_dep_fields(id: &ComponentId, version: &str) -> (String, String, Value) {
     if version.is_empty() {
         (id.to_string(), "latest".into(), json!({ "scope": id.scope, "name": id.name }))
