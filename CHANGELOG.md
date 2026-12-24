@@ -13,6 +13,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A binary file whose first 512 bytes look like text - a PDF or an Illustrator `.ai` with its NULs further in - no
+  longer has its line endings rewritten when it's tagged, so it comes back from an import byte for byte. bitx now tells
+  binary files from text exactly as Bit does (isbinaryfile 4.0.6: its BOM and `%PDF-` checks, then its byte count), so
+  both store the same files with the same hashes. A component already tagged with such a file shows as modified once:
+  tag it again to store the file intact.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
