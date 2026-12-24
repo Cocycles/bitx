@@ -10,7 +10,7 @@ import { useTheme } from '../shell/theme';
 
 export function OverviewTab({ u }: { u: UnitDetails }) {
   const theme = useTheme();
-  if (u.preview) return <LiveFrame src={previewUrl(u.preview, u.id, 'overview', undefined, theme, u.env)} title={`${u.id} overview`} toolbar={<span className="muted small">Docs</span>} />;
+  if (u.preview) return <LiveFrame src={previewUrl(u.preview, u.id, 'overview', undefined, theme, u.env)} title={`${u.id} overview`} toolbar={<span className="muted small">Docs</span>} fit />;
   if (u.previewsPlanned === false && isJs(u)) return <Planning />;
   return <ReadmeOverview u={u} />;
 }

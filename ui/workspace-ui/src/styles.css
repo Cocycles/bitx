@@ -489,6 +489,11 @@ body.resizing iframe { pointer-events: none; }
 .live-stage { flex: 1; min-height: 0; display: flex; justify-content: center; padding: 16px; background: var(--bg); }
 .live-stage .frame { height: 100%; box-shadow: 0 0 0 1px var(--line2); border-radius: 10px; }
 .live-stage .frame iframe { min-height: 0; height: 100%; }
+/* docs (fit): the frame as tall as the page's content, the stage scrolls - no env-painted white below short docs */
+.live-stage.fit { overflow: auto; align-items: flex-start; }
+.live-stage.fit .frame { height: auto; flex: none; }
+.live-stage.fit .frame iframe { flex: none; }
+.frame-empty { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 24px; color: var(--fg2); background: var(--bg); }
 /* a preview frame shows once its page has loaded in the app's colour scheme (live-frame.tsx): never a white flash */
 .live-stage .frame iframe { opacity: 0; transition: opacity .18s; } .live-stage .frame iframe.shown { opacity: 1; }
 .comps { display: flex; flex: 1; min-height: 0; }

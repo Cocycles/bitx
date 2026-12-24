@@ -36,16 +36,84 @@ export function matchScheme(f: HTMLIFrameElement) {
   }
 }
 
-export function LiveFrame({ src, title, toolbar }: { src: string; title: string; toolbar?: React.ReactNode }) {
+/// The bottom of a same-origin page's content (not its body's box: a docs page whose body is `min-height: 100%`
+/// would otherwise keep the frame as tall as it is); None: another origin, or nothing laid out yet
+function contentHeight(f: HTMLIFrameElement): number | undefined {
+  try {
+    const doc = f.contentDocument;
+    if (!doc?.body) return;
+    // nothing to read or see (a component without docs: the env's docs template renders an empty block)
+    if (!doc.body.innerText.trim() && !doc.body.querySelector('img, svg, canvas, video, iframe, input, button')) return 0;
+    let bottom = 0;
+    for (const el of Array.from(doc.body.children)) {
+      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      const r = el.getBoundingClientRect();
+      if (r.height) bottom = Math.max(bottom, r.bottom + (doc.defaultView?.scrollY ?? 0));
+    }
+    const pad = parseFloat(doc.defaultView?.getComputedStyle(doc.body).paddingBottom || '0') + parseFloat(doc.defaultView?.getComputedStyle(doc.body).marginBottom || '0');
+    return Math.ceil(bottom + pad);
+  } catch {
+    return;
+  }
+}
+
+/// `fit`: the frame as tall as its page's content (docs): an env's docs page paints its own (often white)
+/// background, which would otherwise fill the whole stage below short docs. A composition keeps the stage.
+export function LiveFrame({ src, title, toolbar, fit }: { src: string; title: string; toolbar?: React.ReactNode; fit?: boolean }) {
   const [vp, setVp] = useState<string>('100%');
   const [loaded, setLoaded] = useState(false);
   const [nonce, setNonce] = useState(0);
   // hidden (over the themed stage) until its page loaded and took the app's colour scheme: no white flash
   const [shown, setShown] = useState(false);
+  const [height, setHeight] = useState<number>();
+  const frame = useRef<HTMLIFrameElement | null>(null);
   useEffect(() => {
     setLoaded(false);
     setShown(false);
+    setHeight(undefined);
   }, [src, nonce]);
+  // follows the page as it renders and hot-reloads (the docs render after load, and grow as they do)
+  useEffect(() => {
+    if (!fit || !loaded) return;
+    const f = frame.current;
+    const win = f?.contentWindow as (Window & typeof globalThis) | null | undefined;
+    if (!f || !win) return;
+    const measure = () => {
+      const h = contentHeight(f);
+      if (h !== undefined) setHeight(h);
+    };
+    measure();
+    let ro: ResizeObserver | undefined;
+    let mo: MutationObserver | undefined;
+    try {
+      ro = new win.ResizeObserver(measure);
+      ro.observe(win.document.body);
+      for (const el of Array.from(win.document.body.children)) ro.observe(el);
+      mo = new win.MutationObserver(() => {
+        measure();
+        for (const el of Array.from(win.document.body.children)) ro?.observe(el);
+      });
+      mo.observe(win.document.body, { childList: true, subtree: true });
+    } catch {
+      // another origin: the stage's height
+    }
+    const t = setInterval(measure, 1000);
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+      clearInterval(t);
+    };
+  }, [fit, loaded, src, nonce]);
+  const fitted = fit && loaded && height !== undefined;
+  // (only once the page had time to render: a docs page is empty for a moment after load)
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    setSettled(false);
+    if (!loaded) return;
+    const t = setTimeout(() => setSettled(true), 1500);
+    return () => clearTimeout(t);
+  }, [loaded, src, nonce]);
+  const empty = fitted && settled && height === 0;
   return (
     <div className="live">
       <div className="canvas-toolbar">
@@ -68,9 +136,11 @@ export function LiveFrame({ src, title, toolbar }: { src: string; title: string;
           <ExternalIcon size={15} />
         </a>
       </div>
-      <div className={`live-stage${vp === '100%' ? ' bleed' : ''}`}>
+      <div className={`live-stage${vp === '100%' ? ' bleed' : ''}${fitted ? ' fit' : ''}`}>
         <div className="frame" style={{ width: vp }}>
           <iframe
+            ref={frame}
+            style={fitted ? (empty ? { height: 0, position: 'absolute' } : { height: Math.max(height!, 48) }) : undefined}
             key={`${src}#${nonce}`}
             title={title}
             src={src}
@@ -83,6 +153,12 @@ export function LiveFrame({ src, title, toolbar }: { src: string; title: string;
               requestAnimationFrame(() => setShown(true));
             }}
           />
+          {empty && (
+            <div className="frame-empty">
+              <b>No docs yet</b>
+              <span className="muted small">Add a README.md or a *.docs.mdx to the component: it shows here as you write it.</span>
+            </div>
+          )}
         </div>
       </div>
     </div>

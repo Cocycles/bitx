@@ -3,7 +3,7 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 
 export type Change = 'code' | 'deps' | 'config';
 export type Status = { new: boolean; modified: boolean; staged: number; outdated: string | null; issues: string[]; reasons: string[]; files: number; change: Change | null };
-export type Kind = 'app' | 'service' | 'library' | 'aspect' | string;
+export type Kind = 'app' | 'service' | 'library' | 'module' | 'aspect' | string;
 
 export type Unit = {
   id: string;

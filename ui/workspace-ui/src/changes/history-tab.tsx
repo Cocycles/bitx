@@ -41,11 +41,13 @@ export function HistoryTab({ u }: { u: UnitDetails }) {
         .filter((e) => !q || `${e.message} ${e.tag ?? ''} ${e.hash} ${e.username} ${e.displayName ?? ''}`.toLowerCase().includes(q.toLowerCase())),
     [all, show, q],
   );
-  const local = list.filter((e) => !e.remote);
-  const remote = list.filter((e) => e.remote);
+  // a version the local scope lacks is listed with the rest once its scope told its details (date, author, message)
+  const detailed = (e: HistoryEntry) => !e.remote || !!e.date;
+  const local = list.filter(detailed);
+  const remote = list.filter((e) => !detailed(e));
   const groups = useMemo(() => {
     const out: [string, HistoryEntry[]][] = [];
-    for (const e of list.filter((x) => !x.remote).slice(0, limit)) {
+    for (const e of local.slice(0, limit)) {
       const d = day(when(e.date));
       const last = out[out.length - 1];
       last && last[0] === d ? last[1].push(e) : out.push([d, [e]]);
@@ -122,7 +124,7 @@ function Entry({ e, u, current, head }: { e: HistoryEntry; u: UnitDetails; curre
           {head && !current && <span className="chip">head</span>}
         </div>
         {body.filter(Boolean).length > 0 && <div className="hbody muted small">{body.filter(Boolean).join(' ')}</div>}
-        {!e.remote && <div className="hmeta muted small">
+        {(!e.remote || !!e.date) && <div className="hmeta muted small">
           {e.profileImage ? <img className="havatar" src={e.profileImage} alt="" /> : <span className="havatar plain">{(who || '?')[0]!.toUpperCase()}</span>}
           <span>{who === 'unknown' ? 'unknown author' : who}</span>
           {t && <span title={t.toLocaleString()}>· {ago(t)}</span>}

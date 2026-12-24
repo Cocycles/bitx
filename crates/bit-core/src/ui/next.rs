@@ -104,7 +104,14 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
                     let seen: std::collections::HashSet<String> = entries.iter().filter_map(|e| e["hash"].as_str().map(String::from)).collect();
                     let mut rest: Vec<(String, String)> = c.model.as_ref().map(|m| m.tags()).unwrap_or_default().into_iter().filter(|(_, h)| !seen.contains(h)).collect();
                     rest.sort_by(|a, b| crate::semver::Semver::parse(&b.0).cmp(&crate::semver::Semver::parse(&a.0)));
-                    entries.extend(rest.into_iter().map(|(tag, hash)| json!({ "hash": hash, "tag": tag, "message": "", "username": "", "displayName": null, "profileImage": null, "date": null, "parents": [], "remote": true })));
+                    // their message, author and date from the component's scope (legacy's UI shows them too)
+                    let remote = if rest.is_empty() { HashMap::new() } else { remote_logs(&c.id, head.as_deref().unwrap_or_default()) };
+                    entries.extend(rest.into_iter().map(|(tag, hash)| match remote.get(&hash) {
+                        Some(l) => json!({ "hash": hash, "tag": tag, "message": l["message"], "username": l["username"], "displayName": null, "profileImage": null, "date": l["date"], "parents": [], "remote": true }),
+                        None => json!({ "hash": hash, "tag": tag, "message": "", "username": "", "displayName": null, "profileImage": null, "date": null, "parents": [], "remote": true }),
+                    }));
+                    // newest first, by date where known (a remote entry's date fills its place)
+                    entries.sort_by(|a, b| date_ms(b).cmp(&date_ms(a)));
                     Response::json(&json!({ "head": head, "current": c.version, "entries": entries }))
                 }
                 None => Response::not_found(),
@@ -278,14 +285,18 @@ fn kind(ws_root: &std::path::Path, c: &Comp, importers: usize) -> &'static str {
     if !compositions_of(c).is_empty() || (react && c.report.files.iter().any(tsx)) {
         return "ui component";
     }
-    match &c.root_dir {
-        Some(dir) => match crate::units::detect_kind(&ws_root.join(dir), dir, importers).kind {
-            Some(k) => k,
-            None => crate::units::LIBRARY,
-        },
+    let js = matches!(language(&c.main_file), "typescript" | "javascript");
+    let detected = c.root_dir.as_ref().and_then(|dir| crate::units::detect_kind(&ws_root.join(dir), dir, importers).kind);
+    match detected {
+        // a JS/TS Bit component with no UI: Bit's "module" (`bit create module`); "library" stays the name of a
+        // crate's, a Python or Java package's unit
+        None | Some(crate::units::LIBRARY) if js && c.report.env.is_some() => MODULE,
+        Some(k) => k,
         None => crate::units::LIBRARY,
     }
 }
+
+const MODULE: &str = "module";
 
 fn change_kind(c: &Comp, st: Option<&crate::status::ComponentStatus>) -> Option<&'static str> {
     let st = st?;
@@ -617,6 +628,37 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
+/// The history a component's scope has (its `getLogs`), by hash - for the versions the local scope never imported
+/// (an import brings the head's). Asked once per component and head; a scope that can't answer (offline, no
+/// access) leaves them as tags.
+fn remote_logs(id: &crate::models::ComponentId, head: &str) -> HashMap<String, Value> {
+    static LOGS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, HashMap<String, Value>>>> = std::sync::OnceLock::new();
+    let key = format!("{id}@{head}");
+    let cache = LOGS.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return hit.clone();
+    }
+    if id.scope.is_empty() {
+        return HashMap::new();
+    }
+    let remote = crate::remote::Remote::new();
+    let logs = remote
+        .graphql(&id.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": id.to_string() }), "read")
+        .map(|d| d["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
+        .unwrap_or_else(|e| {
+            crate::progress::log_file(&format!("ui: no history from {} for {id}: {e:#}", id.scope));
+            Vec::new()
+        });
+    let map: HashMap<String, Value> = logs.into_iter().filter_map(|l| Some((l["hash"].as_str()?.to_string(), l))).collect();
+    cache.lock().unwrap().insert(key, map.clone());
+    map
+}
+
+/// An entry's date in epoch ms (local entries carry a number, a scope's a string; none: last)
+fn date_ms(e: &Value) -> i64 {
+    e["date"].as_i64().or_else(|| e["date"].as_str().and_then(|d| d.parse().ok())).unwrap_or(i64::MIN)
+}
+
 static CONTRACTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, ApiDiff)>>> = std::sync::OnceLock::new();
 
 fn api_diff(ui: &Ui, snap: &Snapshot, c: &Comp) -> ApiDiff {
