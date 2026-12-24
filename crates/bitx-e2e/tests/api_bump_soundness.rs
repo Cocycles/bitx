@@ -590,3 +590,34 @@ fn a_class_constructor_protected_or_static_member_narrowed_is_a_major() {
         assert_eq!(v, "3.0.0", "{what}: {out}");
     }
 }
+
+/// An augmentation of a module that re-exports the interface (`export *`, `export { Options }`, one level or two, or
+/// the entry itself - a plugin registry's shape) adds to the declaration where it is: that file, unchanged, is each
+/// version's own too, and a member narrowed there is a major
+#[test]
+fn an_augmentation_of_a_reexporting_module_is_a_major() {
+    let opts = "export interface Options { a: string }\n";
+    let aug = |target: &str, b: &str| format!("export {{}};\ndeclare module '{target}' {{\n  interface Options {{ b: {b} }}\n}}\n");
+    let index = |from: &str, y: &str| format!("import './aug';\nimport type {{ Options }} from '{from}';\nexport type {{ Options }} from '{from}';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let star = "export * from './opts';\n";
+    let named = "export type { Options } from './opts';\n";
+    let cases: Vec<(&str, Vec<(&str, &str)>, &str)> = vec![
+        ("export *", vec![("api.ts", star)], "./api"),
+        ("export { Options }", vec![("api.ts", named)], "./api"),
+        ("export * twice", vec![("api.ts", star), ("top.ts", "export * from './api';\n")], "./top"),
+        ("export { Options } twice", vec![("api.ts", named), ("top.ts", "export type { Options } from './api';\n")], "./top"),
+        ("export * then export { Options }", vec![("api.ts", star), ("top.ts", "export type { Options } from './api';\n")], "./top"),
+    ];
+    for (what, files, target) in cases {
+        let mut before: Vec<(&str, String)> = vec![("opts.ts", opts.to_string()), ("aug.ts", aug(target, "string | number")), ("index.ts", index(target, "string"))];
+        before.extend(files.iter().map(|(f, c)| (*f, c.to_string())));
+        let after: Vec<(&str, String)> = vec![("aug.ts", aug(target, "string")), ("index.ts", index(target, "string | number"))];
+        let (before, after): (Vec<(&str, &str)>, Vec<(&str, &str)>) = (before.iter().map(|(f, c)| (*f, c.as_str())).collect(), after.iter().map(|(f, c)| (*f, c.as_str())).collect());
+        let Some((v, out)) = bump_files_with_typescript(&before, &after) else { return };
+        assert_eq!(v, "3.0.0", "{what}: {out}");
+    }
+    // the entry itself augmented, re-exporting the interface
+    let index = |y: &str| format!("import './aug';\nimport type {{ Options }} from './opts';\nexport * from './opts';\nexport function f(o: Options, y: {y}): void {{}}\n");
+    let Some((v, out)) = bump_files_with_typescript(&[("opts.ts", opts), ("aug.ts", &aug("./index", "string | number")), ("index.ts", &index("string"))], &[("aug.ts", &aug("./index", "string")), ("index.ts", &index("string | number"))]) else { return };
+    assert_eq!(v, "3.0.0", "the entry: {out}");
+}

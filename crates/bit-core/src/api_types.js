@@ -234,6 +234,36 @@ function shareIdentical(ts, opts, host, group) {
   // versions' declarations merge into - then nothing is shared
   const oldOfTwin = new Map();
   for (const [f, n] of nodes) if (n.twin) oldOfTwin.set(n.twin, f);
+  // an old file and every old file it imports or re-exports, transitively: not shared
+  const unshareFrom = (start) => {
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const f = stack.pop();
+      if (seen.has(f)) continue;
+      seen.add(f);
+      bad.add(f);
+      const n = nodes.get(f);
+      if (n) stack.push(...n.deps);
+    }
+  };
+  // a workspace file and every workspace file it imports or re-exports, transitively: the old files they're the
+  // counterparts of aren't shared (false: too many to follow - nothing is shared then)
+  const unshareNewFrom = (start) => {
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const f = stack.pop();
+      if (seen.has(f)) continue;
+      if (seen.size >= MAX_SHARED_FILES) return false;
+      seen.add(f);
+      if (oldOfTwin.has(f)) unshareFrom(oldOfTwin.get(f));
+      const bytes = read(f);
+      if (!bytes) continue;
+      for (const t of targets(f, bytes.toString('utf8'))) if (t.file && !oldTreeOf(t.file) && !seen.has(t.file) && trees.some(([, n]) => t.file.startsWith(`${n}/`) && !t.file.slice(n.length).includes('/node_modules/'))) stack.push(t.file);
+    }
+    return true;
+  };
   for (const { file, name } of augmented) {
     const reached = new Set();
     for (const mode of modes) {
@@ -244,9 +274,12 @@ function shareIdentical(ts, opts, host, group) {
       } catch {}
     }
     if (!reached.size) return shared;
+    // (and what it reaches depends on: an augmentation of a module that re-exports - `export *`, `export { X }` - adds
+    // to the declaration where it is, in a file of its own)
     for (const t of reached) {
-      if (oldTreeOf(t)) bad.add(t);
-      else if (oldOfTwin.has(t)) bad.add(oldOfTwin.get(t));
+      if (oldTreeOf(t)) unshareFrom(t);
+      else if (oldOfTwin.has(t)) unshareFrom(oldOfTwin.get(t));
+      if (!oldTreeOf(t) && !unshareNewFrom(t)) return shared;
     }
   }
   // a file importing one that isn't shared isn't either
