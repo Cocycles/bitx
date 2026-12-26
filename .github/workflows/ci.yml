@@ -30,6 +30,11 @@ concurrency:
 
 jobs:
   test:
+    # (bitx's own pull request report below: its comment and check run)
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +42,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # (the pull request's base commit: bitx compares the pull request's API with it)
+          fetch-depth: 0
       # (Linux runners have little free disk: three builds of bitx, then Bit's runtime and the cases' installs filled it and
       # the runner was shut down mid-job - the preinstalled toolchains bitx never uses go first)
       - name: free disk space (Linux)
@@ -58,6 +66,17 @@ jobs:
         run: cargo build --release
       - name: build the developers' debug commands
         run: cargo check --release -p bit-cli --features dev-tools
+
+      # bitx on bitx: the pull request's own build reports on it - the bitx comment and check with what the change
+      # does to the crates' public APIs and who uses them. Nothing is exported (--no-export), the tests above already
+      # ran (--no-verify), and it never fails the pull request: a report, not a gate
+      - name: bitx ci run (bitx's report on this pull request)
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BITX_BIT_CLOUD: "off"
+        run: target/release/bit ci run --no-export --no-verify --skip-install --fail-on never
 
       # the installers and the Homebrew formula: shellcheck, install.sh against a fake release of this build (served on
       # loopback), get.bit.dev's publishing against a fake bucket, install.ps1 parsed, the formula rendered from a fake
