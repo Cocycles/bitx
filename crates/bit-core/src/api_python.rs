@@ -77,7 +77,10 @@ fn run_reader(python: &Path, script: &Path, dir: &Path, main_file: &str, (limit,
             None
         }
         Ok((None, _, _)) => {
-            *stopped_at.lock().unwrap() = Some(Instant::now());
+            // (a read on its own - a build's - doesn't skip the reads after it, the build's or a later command's)
+            if !ON_ITS_OWN.with(|o| o.get()) {
+                *stopped_at.lock().unwrap() = Some(Instant::now());
+            }
             problems.push((main_file.to_string(), format!("{NOT_READ}: reading it took over {}s, and was stopped", limit.as_secs())));
             None
         }
@@ -288,5 +291,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read.map(|o| String::from_utf8_lossy(&o).trim().to_string()), Some("{}".to_string()), "{inside:?}");
         assert!(!ON_ITS_OWN.with(|o| o.get()), "restored");
+    }
+
+    #[test]
+    fn a_builds_stopped_read_doesnt_skip_later_reads() {
+        let Some(python) = interpreter(&std::env::temp_dir()) else {
+            eprintln!("skipped: no Python on this machine");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("bitx-api-py-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slow, fast) = (dir.join("slow.py"), dir.join("fast.py"));
+        std::fs::write(&slow, "import time\ntime.sleep(30)\n").unwrap();
+        std::fs::write(&fast, "print('{}')\n").unwrap();
+        let stopped_at = Mutex::new(None);
+        let mut problems = Vec::new();
+        // a build's read past its limit
+        let slow_read = each_read_on_its_own(|| run_reader(&python, &slow, &dir, "m/__init__.py", (Duration::from_secs(1), Duration::ZERO), &stopped_at, &mut problems));
+        assert!(slow_read.is_none() && problems.iter().any(|(_, w)| w.contains("was stopped")), "{problems:?}");
+        assert!(stopped_at.lock().unwrap().is_none(), "a build's stopped read leaves no skip behind");
+        // a normal read right after, with the regular skip window: run
+        let mut later = Vec::new();
+        let read = run_reader(&python, &fast, &dir, "m/__init__.py", (Duration::from_secs(10), SKIP_AFTER_STOP), &stopped_at, &mut later);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read.map(|o| String::from_utf8_lossy(&o).trim().to_string()), Some("{}".to_string()), "{later:?}");
     }
 }
