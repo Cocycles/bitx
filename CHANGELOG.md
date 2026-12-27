@@ -6,13 +6,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-## [0.1.0-beta.6] - 2026-12-24
+## [0.1.0-beta.6] - 2026-12-27
 
-Safety fixes for exports since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+Safety and security fixes since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
 writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
-env with no version is recorded at its installed version or reported, as in Bit. `install` links every peer at the
-version its package variant is named after. `run` works after `lane merge main` where Bit's runtime has no token, and
-apps get the right name when their file has several `name:` fields. Preparing a large export takes under a second.
+env with no version is recorded at its installed version or reported, as in Bit. The bit.cloud token is saved readable
+by you alone, and Bit's runtime uses bitx's login, so one `bitx login` is enough. `run` no longer fails on an env
+saved without its files, after `lane merge main`, or in a sandbox that runs as root without CAP_CHOWN. `install` links
+every peer at the version its package variant is named after and lists every package whose install scripts didn't
+run. Apps get the right name when their file has several `name:` fields, and preparing a large export takes under a
+second.
 
 ### Changed
 
