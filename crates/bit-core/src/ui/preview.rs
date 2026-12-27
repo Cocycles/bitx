@@ -351,10 +351,25 @@ impl Previews {
         let lock = probe_lock(root);
         let mut cache = ProbeCache::load(root);
         let (mut answers, mut ask): (Vec<Value>, Vec<(String, PathBuf)>) = (Vec::new(), Vec::new());
+        // a bitx upgraded since (its probe script is another): the last answers now, asked again behind start
+        let mut recheck: Vec<(String, PathBuf, Value)> = Vec::new();
         for (e, d) in &jobs {
             match cache.get(e, d) {
                 Some(a) => answers.push(a),
-                None => ask.push((e.clone(), d.clone())),
+                None => match cache.get_stale(e, d) {
+                    Some(a) => {
+                        answers.push(a.clone());
+                        recheck.push((e.clone(), d.clone(), a));
+                    }
+                    None => ask.push((e.clone(), d.clone())),
+                },
+            }
+        }
+        if !recheck.is_empty() {
+            crate::progress::log_file(&format!("preview: {} env(s) planned from the previous bitx's answers, asked again in the background", recheck.len()));
+            if let Some(node) = self.node.clone() {
+                let (script, root) = (self.script.clone(), self.root.clone());
+                std::thread::spawn(move || recheck_answers(&node, &script, &root, recheck));
             }
         }
         let dirs: HashMap<String, PathBuf> = jobs.into_iter().collect();
@@ -989,6 +1004,9 @@ struct ProbeCache {
     file: PathBuf,
     install: String,
     entries: serde_json::Map<String, Value>,
+    /// the answers a previous bitx kept for this same install (a bitx upgrade changes the probe script's key, not
+    /// what the envs answer, as a rule): used at once, asked again behind start - see [`Previews::add`]
+    stale: serde_json::Map<String, Value>,
     changed: bool,
 }
 
@@ -1051,13 +1069,19 @@ impl ProbeCache {
 {}", env!("CARGO_PKG_VERSION")).as_bytes());
         let install = format!("{script}:{}", install_key(&nm.join(crate::install::GRAPH_FILE)));
         let file = nm.join(".cache/bitx/preview-probes.json");
-        let entries = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .filter(|v| v["install"] == install.as_str())
-            .and_then(|v| v["entries"].as_object().cloned())
-            .unwrap_or_default();
-        ProbeCache { file, install, entries, changed: false }
+        let saved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let saved_install = saved.as_ref().and_then(|v| v["install"].as_str().map(String::from)).unwrap_or_default();
+        let answers = || saved.as_ref().and_then(|v| v["entries"].as_object().cloned()).unwrap_or_default();
+        let graph = |k: &str| k.split_once(':').map(|(_, g)| g.to_string());
+        let (entries, stale) = if saved_install == install {
+            (answers(), Default::default())
+        } else if graph(&saved_install).is_some() && graph(&saved_install) == graph(&install) {
+            // (another bitx's script, the same install)
+            (Default::default(), answers())
+        } else {
+            Default::default()
+        };
+        ProbeCache { file, install, entries, stale, changed: false }
     }
 
     /// `env` in `dir`, as its built env file is now - else, for an env without one (written as a Bit aspect, or
@@ -1071,6 +1095,11 @@ impl ProbeCache {
 
     fn get(&self, env: &str, dir: &Path) -> Option<Value> {
         self.entries.get(&Self::key(env, dir)?).cloned()
+    }
+
+    /// a previous bitx's answer for `env`, as it is now: only one that found a preview (a failure is asked again)
+    fn get_stale(&self, env: &str, dir: &Path) -> Option<Value> {
+        self.stale.get(&Self::key(env, dir)?).filter(|a| a["devEnvId"].is_string()).cloned()
     }
 
     /// an answer worth keeping: an env's preview, its having none, or a failure its install decides - a package it
@@ -1139,6 +1168,29 @@ fn interrupted(server: &Server) -> bool {
     }
     std::thread::sleep(Duration::from_millis(250));
     crate::children::shutting_down()
+}
+
+/// Ask again the envs a start planned from a previous bitx's answers, and keep what they answer now for the next
+/// start; one whose dev server changed is said - this start goes on with the plan it has (restart to apply).
+fn recheck_answers(node: &Path, script: &Path, root: &Path, recheck: Vec<(String, PathBuf, Value)>) {
+    let t = std::time::Instant::now();
+    let fresh = probe(node, script, root, recheck.iter().map(|(e, d, _)| (e.clone(), d.clone())).collect());
+    let lock = probe_lock(root);
+    let mut cache = ProbeCache::load(root);
+    let mut changed = Vec::new();
+    for a in &fresh {
+        let Some((env, dir, before)) = a["id"].as_str().and_then(|id| recheck.iter().find(|(e, _, _)| e == id)) else { continue };
+        cache.put(a, dir);
+        if a["devEnvId"] != before["devEnvId"] {
+            changed.push(env.clone());
+        }
+    }
+    cache.save();
+    drop(lock);
+    crate::progress::log_file(&format!("preview: asked {} env(s) again in the background in {} ms ({} changed)", fresh.len(), t.elapsed().as_millis(), changed.len()));
+    if !changed.is_empty() {
+        super::console::get().detail(&format!("{} no longer preview{} the way {} did before this bitx: restart start to apply", changed.join(" and "), if changed.len() == 1 { "s" } else { "" }, if changed.len() == 1 { "it" } else { "they" }));
+    }
 }
 
 /// The name of `env`'s dev-server caches: the env id with what a directory name can't hold as `_`
@@ -1439,6 +1491,40 @@ mod tests {
     }
 
     /// A module an env can't find is kept (an install changes the key); a timeout isn't
+    /// A bitx upgrade (another probe script) keeps the last answers that found a preview, as stale: planned from at
+    /// once, asked again behind start. Another install doesn't.
+    #[test]
+    fn a_bitx_upgrade_plans_from_the_last_answers() {
+        let root = std::env::temp_dir().join(format!("bitx-probe-stale-{}", uuid::Uuid::new_v4().simple()));
+        let nm = root.join("node_modules");
+        let env = nm.join("@my/env");
+        let other = nm.join("@my/other");
+        for d in [&env, &other] {
+            std::fs::create_dir_all(d.join("dist")).unwrap();
+            std::fs::write(d.join("dist/x.bit-env.js"), "module.exports = {};").unwrap();
+        }
+        let graph = nm.join(crate::install::GRAPH_FILE);
+        std::fs::write(&graph, r#"{"nodes":{"a@1.0.0":[]},"roots":{"a":"a@1.0.0"}}"#).unwrap();
+        let mut cache = ProbeCache::load(&root);
+        cache.put(&json!({ "id": "my.scope/env@1.0.0", "devEnvId": "my.scope/env" }), &env);
+        cache.put(&json!({ "id": "my.scope/other@1.0.0", "error": "Error: Cannot find module '@teambit/builder'" }), &other);
+        cache.save();
+        // as an older bitx wrote it: another script's key, the same install
+        let file = nm.join(".cache/bitx/preview-probes.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let install = saved["install"].as_str().unwrap().to_string();
+        saved["install"] = json!(format!("0ld{}", &install[install.find(':').unwrap()..]));
+        std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let c = ProbeCache::load(&root);
+        assert!(c.get("my.scope/env@1.0.0", &env).is_none(), "not a current answer");
+        assert!(c.get_stale("my.scope/env@1.0.0", &env).is_some(), "the last answer, to plan from");
+        assert!(c.get_stale("my.scope/other@1.0.0", &other).is_none(), "a failure is asked again");
+        // another install: nothing from before
+        std::fs::write(&graph, r#"{"nodes":{"a@2.0.0":[]},"roots":{"a":"a@2.0.0"}}"#).unwrap();
+        assert!(ProbeCache::load(&root).get_stale("my.scope/env@1.0.0", &env).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn keeps_failures_the_install_decides() {
         assert!(settled_failure("Error: Cannot find module '@teambit/builder'\nRequire stack: ..."));
