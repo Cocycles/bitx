@@ -93,6 +93,10 @@ pub struct Artifacts {
 }
 
 /// The size cap of each artifact: `BITX_API_SCHEMA_MAX_MB` megabytes (default 16).
+fn mb(n: usize) -> String {
+    format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
+}
+
 pub fn size_cap() -> usize {
     let mb: f64 = std::env::var("BITX_API_SCHEMA_MAX_MB").ok().and_then(|v| v.parse().ok()).filter(|v: &f64| *v > 0.0).unwrap_or(16.0);
     (mb * 1024.0 * 1024.0) as usize
@@ -103,7 +107,6 @@ pub fn size_cap() -> usize {
 /// functions' parameters and doc comments - each step a warning.
 pub fn artifacts(component: &Value, main_file: &str, language: &str, items: &[ApiItem], problems: &[(String, String)], cap: usize) -> Artifacts {
     let mut warnings = Vec::new();
-    let mb = |n: usize| format!("{:.1} MB", n as f64 / 1024.0 / 1024.0);
     let mut schema = api_schema(component, main_file, language, items);
     let mut bytes = serde_json::to_vec(&schema).unwrap_or_default();
     for (level, what) in [(1, "members"), (2, "members, parameters and doc comments")] {
@@ -117,6 +120,15 @@ pub fn artifacts(component: &Value, main_file: &str, language: &str, items: &[Ap
         bytes = serde_json::to_vec(&schema).unwrap_or_default();
         warnings.push(format!("the API schema is {} (over the {} cap, BITX_API_SCHEMA_MAX_MB): written without {what}, {}", mb(was), mb(cap), mb(bytes.len())));
     }
+    let (api, more) = model_artifact(language, main_file, items, problems, cap);
+    warnings.extend(more);
+    Artifacts { schema: bytes, api, warnings }
+}
+
+/// `api_model` alone (a component whose schema another extractor writes: JavaScript's), compact, within `cap`
+/// bytes as [`artifacts`] fits it: its items' members left out, then their references and docs - each a warning.
+pub fn model_artifact(language: &str, main_file: &str, items: &[ApiItem], problems: &[(String, String)], cap: usize) -> (Vec<u8>, Vec<String>) {
+    let mut warnings = Vec::new();
     let mut model = api_model(language, main_file, items, problems);
     let mut api = serde_json::to_vec(&model).unwrap_or_default();
     for (level, what) in [(1, "members"), (2, "members, references and doc comments")] {
@@ -136,7 +148,7 @@ pub fn artifacts(component: &Value, main_file: &str, language: &str, items: &[Ap
         api = serde_json::to_vec(&model).unwrap_or_default();
         warnings.push(format!("the API model is {} (over the {} cap, BITX_API_SCHEMA_MAX_MB): written without {what}, {}", mb(was), mb(cap), mb(api.len())));
     }
-    Artifacts { schema: bytes, api, warnings }
+    (api, warnings)
 }
 
 /// A top-level node with less: its members gone (1), also its parameters, doc and `native` (2).
@@ -256,44 +268,132 @@ fn word_at(s: &str, i: usize, name: &str) -> bool {
 }
 
 /// A member's signature as tsserver's quick info writes one, which the reference groups members by:
-/// `(kind) Owner.name<what follows the name in its declaration>` - `(method) Money.add(&self, other: &Money) ->
-/// Money`, `(property) Money.cents: i64`. The owner by its own name (the reference drops what's before the first
-/// dot), the declaration on one line without its decorators; `ty` follows a name its declaration ends with (Java's
-/// `public long cents` is `(property) Money.cents: long`).
+/// `(kind) Owner.name<what follows the name in its declaration>` - `(method) Money.add(other: &Money) -> Money`,
+/// `(property) Money.cents: i64`. The owner by its own name (the reference drops what's before the first dot), the
+/// declaration on one line ([`one_line`]) without its receiver ([`split_receiver`]: the reference shows what follows
+/// the name's first occurrence, and `f(&self)` would show as `(&sel`); `ty` follows a name its declaration ends with
+/// (Java's `public long cents` is `(property) Money.cents: long`).
 fn member_signature(kind: &str, owner: &str, name: &str, declaration: &str, ty: Option<&str>) -> String {
     let owner = owner.rsplit("::").next().unwrap_or(owner);
     let owner = owner.rsplit('.').next().unwrap_or(owner);
-    let lines: Vec<&str> = declaration.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let body: Vec<&str> = lines.iter().copied().skip_while(|l| l.starts_with('@') && lines.len() > 1).collect();
-    let body = body.join(" ");
-    let rest = body.match_indices(name).find(|(i, _)| word_at(&body, *i, name)).map(|(i, _)| body[i + name.len()..].trim_end().to_string());
-    let rest = match rest {
-        Some(r) if r.is_empty() => ty.filter(|t| !t.is_empty()).map(|t| format!(": {t}")).unwrap_or_default(),
-        // (the reference shows what follows the name's first occurrence: a receiver naming it again - `f(&self)`,
-        // `c(cls)` - is left out, the declaration keeps it)
-        Some(r) if r.contains(name) => without_receiver(&r).filter(|w| !w.contains(name)).unwrap_or(r),
-        Some(r) => r,
+    match member_rest(name, declaration) {
+        Some((r, _)) if r.is_empty() => format!("({kind}) {owner}.{name}{}", ty.filter(|t| !t.is_empty()).map(|t| format!(": {t}")).unwrap_or_default()),
+        Some((r, _)) => format!("({kind}) {owner}.{name}{r}"),
         // (a declaration that doesn't name it - an `impl` - as it is)
-        None => return format!("({kind}) {owner}.{body}"),
-    };
-    format!("({kind}) {owner}.{name}{rest}")
+        None => format!("({kind}) {owner}.{}", one_line(declaration)),
+    }
 }
 
-/// `(&self, a: u8) -> X` without its receiver (Rust's `self`, `&self`, `&mut self`, `&'a self`, `self: Box<Self>`;
-/// Python's `self`, `cls`): `(a: u8) -> X`; none without one.
-fn without_receiver(rest: &str) -> Option<String> {
-    let inner = rest.strip_prefix('(')?;
-    let end = inner.find([',', ')'])?;
-    let first = inner[..end].trim();
-    let bare = first.trim_start_matches('&').trim_start();
-    let bare = if bare.starts_with('\'') { bare.split_once(' ').map(|(_, b)| b).unwrap_or(bare) } else { bare };
-    let bare = bare.strip_prefix("mut ").unwrap_or(bare).trim();
-    if !(bare == "self" || bare == "cls" || bare.starts_with("self:")) {
-        return None;
+/// What follows `name` in its declaration, on one line, without its receiver - and whether it had one.
+fn member_rest(name: &str, declaration: &str) -> Option<(String, bool)> {
+    let body = one_line(declaration);
+    let i = body.match_indices(name).map(|(i, _)| i).find(|i| word_at(&body, *i, name))?;
+    Some(split_receiver(body[i + name.len()..].trim_end()))
+}
+
+/// A declaration on one line: its decorator lines left out, whitespace runs one space, none inside brackets' edges
+/// or before a comma, no trailing comma (`def f(\n    self,\n    a,\n)` is `def f(self, a)`).
+fn one_line(declaration: &str) -> String {
+    let lines: Vec<&str> = declaration.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let body = lines.iter().copied().skip_while(|l| l.starts_with('@') && lines.len() > 1).collect::<Vec<_>>().join(" ");
+    let mut out = String::with_capacity(body.len());
+    for c in body.chars() {
+        let last = out.chars().next_back();
+        match c {
+            c if c.is_whitespace() => {
+                if !matches!(last, None | Some(' ' | '(' | '[' | '<')) {
+                    out.push(' ');
+                }
+            }
+            ')' | ']' | ',' => {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                // (a trailing comma: `a, )` is `a)`)
+                if c != ',' && out.ends_with(',') {
+                    out.pop();
+                }
+                out.push(c);
+            }
+            c => out.push(c),
+        }
     }
-    let after = &inner[end..];
-    let after = after.strip_prefix(',').map(str::trim_start).unwrap_or(after);
-    Some(format!("({after}"))
+    out.trim().to_string()
+}
+
+/// The byte index of the first `,` or `)` at depth 0 of `s` (after an opening parenthesis).
+fn param_end(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' | '<' | '{' => depth += 1,
+            ']' | '>' | '}' => depth -= 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' | ',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a parameter is a receiver: Rust's `self`, `&self`, `&mut self`, `&'a self`, `mut self: Box<Self>`,
+/// `self: Pin<&mut Self>`, `self : T`; Python's `self`, `cls`.
+fn is_receiver(param: &str) -> bool {
+    let p = param.trim().trim_start_matches('&').trim_start();
+    let p = if p.starts_with('\'') { p.split_once(' ').map(|(_, b)| b).unwrap_or("") } else { p };
+    let p = p.strip_prefix("mut ").unwrap_or(p).trim_start();
+    let rest = p.strip_prefix("self").or_else(|| p.strip_prefix("cls"));
+    rest.is_some_and(|r| r.trim().is_empty() || r.trim_start().starts_with(':'))
+}
+
+/// `<'a>(&'a self, a: u8) -> X` without its receiver - `<'a>(a: u8) -> X` - and whether it had one (Python's
+/// `self, /` goes with it: a positional-only marker with nothing before it).
+fn split_receiver(rest: &str) -> (String, bool) {
+    // (generic parameters first: `fn g<'a>(&'a self)`)
+    let mut open = 0;
+    if rest.starts_with('<') {
+        let mut depth = 0;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(inner) = rest[open..].strip_prefix('(') else { return (rest.to_string(), false) };
+    let Some(end) = param_end(inner) else { return (rest.to_string(), false) };
+    if !is_receiver(&inner[..end]) {
+        return (rest.to_string(), false);
+    }
+    let mut after = inner[end..].strip_prefix(',').map(str::trim_start).unwrap_or(&inner[end..]);
+    if let Some(next) = param_end(after).filter(|e| after[..*e].trim() == "/") {
+        after = after[next..].strip_prefix(',').map(str::trim_start).unwrap_or(&after[next..]);
+    }
+    (format!("{}({after}", &rest[..open]), true)
+}
+
+/// A callable member's own kind: `static method` (Java's `static`, Python's `@staticmethod`), `class method`
+/// (`@classmethod`), `associated function` (a Rust function without a receiver), else `method`. Its signature's
+/// kind stays `method`: the reference renders a member's parameters and return type only in its `methods` group
+/// (any other kind is a group of variables: the name and a type); `modifiers` and `native.kind` say which.
+fn callable_kind(m: &ApiMember, declaration: &str, language: &str) -> &'static str {
+    let decorated = |d: &str| m.reference.decorators.iter().any(|x| x == d) || declaration.lines().any(|l| l.trim() == d);
+    if decorated("@classmethod") {
+        "class method"
+    } else if decorated("@staticmethod") || (m.is_static && language != "rust") {
+        "static method"
+    } else if language == "rust" && !member_rest(&m.name, declaration).is_some_and(|(_, receiver)| receiver) {
+        "associated function"
+    } else {
+        "method"
+    }
 }
 
 /// An item's own kind in its language: a Java type's keyword (`record`, `@interface`), a Python Protocol or ABC's
@@ -355,10 +455,12 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
     let required = m.kind == "required";
     let mut extra = json!({});
     let sig = |kind: &str| member_signature(kind, owner, &m.name, &decl, r.ty.as_deref());
+    let mut own_kind: &str = &m.kind;
     let node = match m.kind.as_str() {
         "constructor" => {
             // (`constructor(…)`: its summary shows what follows the word - the parameters as declared)
-            let ps = decl.find('(').map(|i| &decl[i..]).unwrap_or("()");
+            let line = one_line(&decl);
+            let ps = split_receiver(line.find('(').map(|i| &line[i..]).unwrap_or("()")).0;
             json!({
                 "__schema": "ConstructorSchema",
                 "location": loc,
@@ -369,7 +471,15 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
                 "modifiers": [],
             })
         }
-        "method" | "required" if m.signature.contains('(') => function(&m.name, sig("method"), r, None, file, if m.is_static { &["static"] } else { &[] }),
+        "method" | "required" if m.signature.contains('(') => {
+            let own = callable_kind(m, &decl, language);
+            own_kind = own;
+            function(&m.name, sig("method"), r, None, file, match own {
+                "method" => &[],
+                "class method" => &["static", "classmethod"],
+                _ => &["static"],
+            })
+        }
         "getter" => json!({ "__schema": "GetAccessorSchema", "location": loc, "signature": sig("getter"), "name": m.name, "type": type_node(r.ty.as_deref()) }),
         // `impl Trait for Type`: the trait, as its type
         "impl" => {
@@ -388,7 +498,7 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
         extra["static"] = json!(true);
     }
     let node = with_doc(node, m.doc.as_deref());
-    Some(with_native(node, language, &m.kind, r, Some(&decl), extra))
+    Some(with_native(node, language, own_kind, r, Some(&decl), extra))
 }
 
 /// A Rust variant, a Java enum's constant or a Python enum's member (a property with no type of its own).
@@ -506,11 +616,11 @@ mod tests {
         assert_eq!((money["__schema"].as_str(), money["signature"].as_str(), money["doc"]["comment"].as_str()), (Some("ClassSchema"), Some("@dataclass\nclass Money"), Some("An amount.")));
         assert_eq!(member(money, "constructor")["__schema"], "ConstructorSchema");
         assert_eq!(member(money, "constructor")["params"][1]["defaultValue"], "'USD'");
-        assert_eq!(member(money, "add")["signature"], "(method) Money.add(self, other: 'Money') -> 'Money'");
+        assert_eq!(member(money, "add")["signature"], "(method) Money.add(other: 'Money') -> 'Money'");
         // (the forward reference unquoted: it links to the class)
         assert_eq!(member(money, "add")["returnType"]["name"], "Money");
-        assert_eq!(member(money, "constructor")["signature"], "constructor(self, cents: int, currency: str = 'USD')");
-        assert_eq!(member(money, "dollars")["signature"], "(getter) Money.dollars(self) -> float");
+        assert_eq!(member(money, "constructor")["signature"], "constructor(cents: int, currency: str = 'USD')");
+        assert_eq!(member(money, "dollars")["signature"], "(getter) Money.dollars() -> float");
         assert_eq!(member(money, "dollars")["__schema"], "GetAccessorSchema");
         assert_eq!(member(money, "cents")["__schema"], "VariableLikeSchema");
         // (`_raw`: internal, as in the API diffs)
@@ -596,7 +706,7 @@ mod tests {
         let cents = member(money, "cents");
         assert_eq!((cents["__schema"].as_str(), cents["type"]["name"].as_str(), cents["doc"]["comment"].as_str()), (Some("VariableLikeSchema"), Some("i64"), Some("The cents.")));
         let add = member(money, "add");
-        assert_eq!((add["__schema"].as_str(), add["signature"].as_str(), add["doc"]["comment"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.add(&self, other: &Money) -> Money"), Some("Adds two amounts.")));
+        assert_eq!((add["__schema"].as_str(), add["signature"].as_str(), add["doc"]["comment"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.add(other: &Money) -> Money"), Some("Adds two amounts.")));
         assert_eq!(add["params"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["other"]);
         assert!(money["members"].as_array().unwrap().iter().all(|m| m["name"] != "private" && m["name"] != "secret"));
         let fmt = export(&schema, "fmt");
@@ -644,13 +754,13 @@ mod tests {
         let schema = api_schema(&id(), "src/lib.rs", "rust", &items);
         assert_schema(&schema);
         let s = export(&schema, "S");
-        // (`f(&self)` would show as `(&sel`: the receiver is left out where it names the member again)
+        // (`f(&self)` would show as `(&sel`: receivers are left out, the declaration keeps them)
         assert_eq!(member(s, "f")["signature"], "(method) S.f()");
         assert_eq!(member(s, "f")["native"]["declaration"], "fn f(&self)");
-        assert_eq!(member(s, "i")["signature"], "(method) S.i(&self, s: &str) -> u8");
+        assert_eq!(member(s, "i")["signature"], "(method) S.i(s: &str) -> u8");
         let summary = |sig: &str, name: &str| sig.split_once(") ").unwrap().1.split_once('.').unwrap().1.split(name).nth(1).unwrap().to_string();
         assert_eq!(summary(member(s, "f")["signature"].as_str().unwrap(), "f"), "()");
-        assert_eq!(summary(member(s, "i")["signature"].as_str().unwrap(), "i"), "(&self, s: &str) -> u8");
+        assert_eq!(summary(member(s, "i")["signature"].as_str().unwrap(), "i"), "(s: &str) -> u8");
 
         let dir = project(&[("src/main/java/x/Foo.java", "package x;\n\npublic class Foo {\n    public static Foo at(int i) { return null; }\n    public long l() { return 0; }\n    public int at;\n}\n")]);
         let mut problems = Vec::new();
@@ -672,9 +782,9 @@ mod tests {
     #[test]
     fn member_signatures() {
         assert_eq!(member_signature("method", "a::b::S", "new", "pub fn new() -> Self", None), "(method) S.new() -> Self");
-        assert_eq!(member_signature("getter", "Money", "dollars", "@property\ndef dollars(self) -> float", None), "(getter) Money.dollars(self) -> float");
+        assert_eq!(member_signature("getter", "Money", "dollars", "@property\ndef dollars(self) -> float", None), "(getter) Money.dollars() -> float");
         assert_eq!(member_signature("property", "Money", "cents", "public final long cents", Some("long")), "(property) Money.cents: long");
-        assert_eq!(member_signature("method", "X", "self_", "def self_(self)", None), "(method) X.self_(self)");
+        assert_eq!(member_signature("method", "X", "self_", "def self_(self)", None), "(method) X.self_()");
         assert_eq!(member_signature("method", "X", "e", "def e(self, n: int) -> int", None), "(method) X.e(n: int) -> int");
         assert_eq!(member_signature("method", "X", "l", "fn l(&'a mut self) -> u8", None), "(method) X.l() -> u8");
         assert_eq!(member_signature("method", "X", "c", "def c(cls)", None), "(method) X.c()");
@@ -766,8 +876,9 @@ mod tests {
         let dir = project(&[("index.ts", "/** Formats. */\nexport function fmt(cents: number, sep?: string): string { return ''; }\nexport class Money {\n  constructor(public cents: number) {}\n  add(other: Money): Money { return this; }\n}\n")]);
         let api = crate::api::package_api("org.scope/money", &dir, "index.ts");
         let _ = std::fs::remove_dir_all(&dir);
-        let a = artifacts(&json!({}), &api.main_file, "typescript", &api.items, &api.problems, size_cap());
-        let model: Value = serde_json::from_slice(&a.api).unwrap();
+        let (bytes, warnings) = model_artifact("typescript", &api.main_file, &api.items, &api.problems, size_cap());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let model: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!((model["format"].as_str(), model["language"].as_str()), (Some("bitx-api/1"), Some("typescript")));
         let fmt = model["items"].as_array().unwrap().iter().find(|i| i["name"] == "fmt").unwrap_or_else(|| panic!("{model:#}"));
         assert_eq!((fmt["kind"].as_str(), fmt["signature"].as_str()), (Some("function"), Some("function fmt(cents: number, sep?: string): string")));
@@ -812,5 +923,66 @@ mod tests {
             let changes = crate::api::diff(&old, &new);
             assert!(changes.is_empty(), "{lang}: {changes:?}");
         }
+    }
+
+    #[test]
+    fn receivers_are_left_out() {
+        let sig = |name: &str, decl: &str| member_signature("method", "X", name, decl, None);
+        for (name, decl, want) in [
+            ("a", "fn a(self)", "(method) X.a()"),
+            ("a", "fn a(&mut self, n: u8)", "(method) X.a(n: u8)"),
+            ("a", "fn a(&'a self) -> &'a str", "(method) X.a() -> &'a str"),
+            ("a", "fn a(&'a mut self)", "(method) X.a()"),
+            ("a", "fn a(mut self: Box<Self>, n: u8)", "(method) X.a(n: u8)"),
+            ("a", "fn a(self: Pin<&mut Self>)", "(method) X.a()"),
+            ("a", "fn a(self : Rc<Self>)", "(method) X.a()"),
+            ("g", "fn g<'a>(&'a self, x: &'a str)", "(method) X.g<'a>(x: &'a str)"),
+            ("s", "fn s<T: Into<String>>(&self, t: T)", "(method) X.s<T: Into<String>>(t: T)"),
+            ("m", "def m(cls, n: int) -> 'X'", "(method) X.m(n: int) -> 'X'"),
+            ("p", "def p(self, /, a, *, b=1)", "(method) X.p(a, *, b=1)"),
+            ("p", "def p(self, /)", "(method) X.p()"),
+            ("q", "def q(\n    self,\n    a: int,\n    b: str = 'x',\n) -> None", "(method) X.q(a: int, b: str = 'x') -> None"),
+            ("r", "def r( selfish, a )", "(method) X.r(selfish, a)"),
+            ("t", "public static Foo t(int i)", "(method) X.t(int i)"),
+        ] {
+            assert_eq!(sig(name, decl), want, "{decl}");
+        }
+    }
+
+    /// Static, class and associated functions: `(method)` (their parameters render only in the reference's methods
+    /// group), told apart by `modifiers` and `native.kind` - an instance method never says static.
+    #[test]
+    fn callable_kinds() {
+        let dir = project(&[("src/lib.rs", "pub struct S;\nimpl S {\n    pub fn new() -> S { S }\n    pub fn get(&self) -> u8 { 0 }\n}\n")]);
+        let mut problems = Vec::new();
+        let items = crate::api_rust::crate_api(&dir, "src/lib.rs", &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = api_schema(&id(), "src/lib.rs", "rust", &items);
+        let s = export(&schema, "S");
+        assert_eq!((member(s, "new")["signature"].as_str(), member(s, "new")["native"]["kind"].as_str(), member(s, "new")["modifiers"].clone()), (Some("(method) S.new() -> S"), Some("associated function"), json!(["static"])));
+        assert_eq!((member(s, "get")["native"]["kind"].as_str(), member(s, "get")["modifiers"].clone()), (Some("method"), json!([])));
+
+        let dir = project(&[("src/main/java/x/Foo.java", "package x;\n\npublic class Foo {\n    public static Foo of(int i) { return null; }\n    public int size() { return 0; }\n}\n")]);
+        let mut problems = Vec::new();
+        let items = crate::api_java::module_api(&dir, &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = api_schema(&id(), "src/main/java/x/Foo.java", "java", &items);
+        let foo = export(&schema, "Foo");
+        assert_eq!((member(foo, "of")["native"]["kind"].as_str(), member(foo, "of")["modifiers"].clone()), (Some("static method"), json!(["static"])));
+        assert_eq!(member(foo, "size")["native"]["kind"], "method");
+
+        let dir = project(&[("src/m/__init__.py", "class C:\n    @classmethod\n    def make(cls, n: int) -> 'C':\n        return cls()\n\n    @staticmethod\n    def check(n: int) -> bool:\n        return True\n\n    def run(self) -> None:\n        pass\n")]);
+        let mut problems = Vec::new();
+        let items = crate::api_python::project_api(&dir, "src/m/__init__.py", &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        if problems.iter().any(|(_, w)| w.contains("isn't installed")) {
+            return;
+        }
+        let schema = api_schema(&id(), "src/m/__init__.py", "python", &items);
+        assert_schema(&schema);
+        let c = export(&schema, "C");
+        assert_eq!((member(c, "make")["signature"].as_str(), member(c, "make")["native"]["kind"].as_str()), (Some("(method) C.make(n: int) -> 'C'"), Some("class method")));
+        assert_eq!((member(c, "check")["signature"].as_str(), member(c, "check")["native"]["kind"].as_str()), (Some("(method) C.check(n: int) -> bool"), Some("static method")));
+        assert_eq!((member(c, "run")["signature"].as_str(), member(c, "run")["native"]["kind"].as_str(), member(c, "run")["modifiers"].clone()), (Some("(method) C.run() -> None"), Some("method"), json!([])));
     }
 }

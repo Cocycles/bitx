@@ -422,6 +422,37 @@ fn push_over_http_records_the_build_on_the_scope_server() {
 
 /// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
 /// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
+/// A reader that panics (`BITX_FAULT=api-panic`: injected in the caught section) is the ExtractApi task's warning:
+/// the sign succeeds, says no crash, and bitx.log ends with its normal exit line.
+#[test]
+fn a_panicking_api_reader_is_a_warning_not_a_crash() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let home = h.root.join("home");
+    let report = h.root.join("report.json");
+    let run = |extra: &str| {
+        let line = format!("sign {id} --partial --always-succeed {extra}");
+        let out = Command::new(bin()).current_dir(&scope).args(line.split_whitespace()).env("HOME", &home).env("USERPROFILE", &home).env("LOCALAPPDATA", home.join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env("BITX_FAULT", "api-panic").env_remove("BITX_DEBUG").output().unwrap();
+        (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    };
+    let (ok, out) = run(&format!("--save-report-file {}", report.display()));
+    assert!(ok, "{out}");
+    assert!(!out.contains("bitx crashed") && !out.contains("panicked at"), "{out}");
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let api = r["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "teambit.semantics/schema:ExtractApi").unwrap_or_else(|| panic!("{r}"));
+    let warnings = api["components"][0]["warnings"].to_string();
+    assert!(warnings.contains("its API reader failed: injected fault: api-panic"), "{r}");
+    let log = fs::read_to_string(home.join(".bitx/logs/bitx.log")).unwrap();
+    assert!(log.contains("warning: a caught panic") && log.contains("injected fault: api-panic"), "{log}");
+    assert!(!log.contains("exit 101 (panic)"), "{log}");
+    let last_exit = log.lines().rev().find(|l| l.contains("exit ") && l.contains(" after ")).unwrap_or_default();
+    assert!(last_exit.contains("exit 0 after"), "{log}");
+    // (Ripple's lines: legacy's tasks, ExtractApi's warning on a line of its own)
+    let (ok, out) = run("--rebuild --legacy-output");
+    assert!(ok, "{out}");
+    assert!(out.contains("⚠ [Schema: ExtractApi]") && out.contains("injected fault: api-panic") && out.contains("total 3 tasks"), "{out}");
+}
+
 #[test]
 fn the_default_view_the_legacy_lines_and_the_report() {
     let (h, id) = exported_unbuilt();

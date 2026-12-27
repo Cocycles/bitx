@@ -234,7 +234,12 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
-    let read = move || typescript_package_api(&id, &dir, &main_file, &packages);
+    // (a caller catching its panics catches them on this stack too: `diag::caught`)
+    let caught = crate::diag::in_caught();
+    let read = move || {
+        let _section = caught.then(crate::diag::Caught::enter);
+        typescript_package_api(&id, &dir, &main_file, &packages)
+    };
     match std::thread::Builder::new().name("api".into()).stack_size(EXTRACT_STACK).spawn(read.clone()) {
         Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
         Err(_) => read(),

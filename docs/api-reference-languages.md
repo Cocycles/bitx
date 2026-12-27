@@ -47,14 +47,25 @@ Top-level signatures are the language's own, for example:
 - `fn add(&self, other: &Money) -> Money`
 
 The tab groups a class's members by tsserver's quick-info prefix. A member without that prefix isn't listed at all. So a
-member's signature is `(kind) Owner.<name><the rest of its declaration after the name>`, for example
-`(method) Money.add(self, other: 'Money') -> 'Money'` or `(property) Money.cents: long`. Decorators are left out of it.
-The tab shows what follows the first occurrence of the member's name (`signature.split(name)[1]`), so the signature
-names the member once, right after its owner. A receiver that would repeat a short name (`f(&self)`, `c(cls)`) is
-left out of the signature. The declaration as written stays in `native.declaration`.
+member's signature is `(kind) Owner.<name><the rest of its declaration after the name>`, on one line, for example
+`(method) Money.add(other: 'Money') -> 'Money'` or `(property) Money.cents: long`. Decorators and receivers (`self`,
+`&self`, `&mut self`, `self: Box<Self>`, `cls`) are left out of it. The declaration as written stays in
+`native.declaration`.
 
-One limit remains, the same one TypeScript members have: a name that occurs again later in the rest (a method `i`
-returning `i64`) cuts the summary short there.
+Every callable member is a `(method)`, because the tab renders parameters and return types only in its methods group.
+Any other kind becomes a group of variables, which shows only a name and a type. Static methods (Java's `static`, Python's
+`@staticmethod`), class methods (`@classmethod`) and Rust functions without a receiver get `modifiers: ["static"]`.
+`native.kind` names which of these a member is: `static method`, `class method` or `associated function`.
+
+**Bit Cloud cuts a member's summary at the first repeat of its name.** The tab shows `signature.split(name)[1]`: the
+text between the first and second occurrence of the name, anywhere in the signature. So these show cut short:
+
+- `name(String name)` shows as `(String `.
+- `get(self, target)` shows as `(tar` (its receiver left out).
+- `fn s(&self, s: &str)` shows as `(`.
+
+Leaving out receivers avoids the most common case (`f(&self)`), but not a name that occurs again in a parameter or a
+type. TypeScript members have the same problem. The full signature is always in `native.declaration`.
 
 ### Size
 
@@ -266,3 +277,12 @@ PyPI or Maven Central: `language` decides which.
 - **Modules as namespaces:** render a nested `ModuleSchema` (with `namespace`) as a section rather than flattening it,
   so a crate's `net::send` lists under `net`.
 - **Macros:** a `MacroSchema` (name, declaration, doc), or render `native.kind: "macro"` under its own heading.
+
+## Bit Cloud follow-up
+
+- **Member summaries.** In the member summary (`function-node-summary.tsx`), take the text after the signature's first
+  `Owner.name` prefix (or after the first `) ` plus `Owner.name`) instead of `transformSignature(node).split(name)[1]`.
+  That fixes cut summaries for every language, TypeScript included (`name(String name)`, `get(self, target)`).
+- **Static members.** A `static methods` group rendered like the methods group (with parameters and return type) would let
+  members keep their own kind in the signature. Today only `modifiers` and `native.kind` say it.
+

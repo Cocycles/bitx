@@ -37,8 +37,11 @@ pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, Stri
         }
     }
     // (-I: isolated - the project's own modules can't shadow the standard library's; -B: no bytecode written)
-    let child = Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let out = match child.map(|c| wait_with_timeout(c, timeout())) {
+    let mut cmd = Command::new(&python);
+    cmd.args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // (a tree of its own: a timeout stops what it started too)
+    crate::children::own_tree(&mut cmd);
+    let out = match cmd.spawn().map(|c| wait_with_timeout(c, timeout())) {
         Ok(Ok(Some(o))) if o.status.success() => o,
         Ok(Ok(Some(o))) => {
             let err = String::from_utf8_lossy(&o.stderr);
@@ -75,39 +78,49 @@ fn timeout() -> std::time::Duration {
     std::time::Duration::from_secs(std::env::var("BITX_API_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|s: &u64| *s > 0).unwrap_or(60))
 }
 
-/// The child's output, or none when it ran past `limit` (then killed). Its pipes are read as it runs: a reader
-/// writing more than a pipe holds doesn't block.
+/// The child's output, or none when it ran past `limit` (then it and what it started - its tree: started with
+/// `children::own_tree` - killed and reaped). Its pipes are read as it runs (a reader writing more than a pipe holds
+/// doesn't block), and waited for no longer than a moment once it ended: a pipe a stray grandchild still holds isn't
+/// waited on.
 fn wait_with_timeout(mut child: std::process::Child, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
     use std::io::Read;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = stderr.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    crate::children::register_tree(&child);
+    let pipe = |r: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut b);
+            }
+            let _ = tx.send(b);
+        });
+        rx
     };
-    Ok(Some(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }))
+    let out = pipe(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err = pipe(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let start = std::time::Instant::now();
+    let stop = |child: &mut std::process::Child| {
+        crate::children::kill_tree(child);
+        let _ = child.wait();
+        crate::children::unregister_tree(child.id());
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= limit => {
+                stop(&mut child);
+                return Ok(None);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                stop(&mut child);
+                return Err(e);
+            }
+        }
+    };
+    crate::children::unregister_tree(child.id());
+    let grace = std::time::Duration::from_secs(2);
+    Ok(Some(std::process::Output { status, stdout: out.recv_timeout(grace).unwrap_or_default(), stderr: err.recv_timeout(grace).unwrap_or_default() }))
 }
 
 #[cfg(test)]
@@ -174,10 +187,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_reader_past_its_timeout_is_killed() {
-        let child = Command::new("sleep").arg("30").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // (a reader that started a child of its own: the tree is stopped, nothing waits on the pipe it holds)
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        crate::children::own_tree(&mut cmd);
+        let child = cmd.spawn().unwrap();
+        let pgid = child.id() as i32;
         let t = std::time::Instant::now();
-        assert!(wait_with_timeout(child, std::time::Duration::from_millis(200)).unwrap().is_none());
-        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert!(wait_with_timeout(child, std::time::Duration::from_millis(300)).unwrap().is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1, "the reader's group is gone");
         let child = Command::new("sh").args(["-c", "echo out; echo err >&2"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let o = wait_with_timeout(child, std::time::Duration::from_secs(10)).unwrap().unwrap();
         assert_eq!((o.stdout.as_slice(), o.stderr.as_slice(), o.status.success()), (&b"out\n"[..], &b"err\n"[..], true));

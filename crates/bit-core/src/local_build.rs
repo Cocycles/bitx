@@ -453,10 +453,8 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         let bitmap = ws.bitmap()?;
         let mut results = Vec::new();
         let mut formatters: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-        let mut api_results = Vec::new();
-        let mut api_warnings = Vec::new();
+        let mut schema_warnings = Vec::new();
         for (id, hash) in &versions {
-            let mut api_warning: Option<String> = None;
             let warning = (|| -> Result<Vec<u8>> {
                 let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
                 let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't checked out"))?;
@@ -478,42 +476,55 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                 capsule_tsconfig(ws, id, &dir)?;
                 let deps = schema_deps(&v);
                 let formatter = snippet_formatter(ws, &v, &mut formatters);
-                // (bitx's reader failing - a panic included - is a warning on its own task, never a failed sign)
-                let root = ws.root.join(entry.root_dir());
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::api::package_api(&id.to_string(), &root, &main))) {
-                    Ok(api) => {
-                        let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
-                        let a = crate::api_schema::artifacts(&json!({}), &api.main_file, language, &api.items, &api.problems, crate::api_schema::size_cap());
-                        // (only the model: the schema is legacy's extractor's, below)
-                        let warnings: Vec<String> = a.warnings.into_iter().filter(|w| w.starts_with("the API model")).collect();
-                        if !warnings.is_empty() {
-                            api_warning = Some(warnings.join("; "));
-                        }
-                        apis.insert(id.clone(), a.api);
-                    }
-                    Err(p) => api_warning = Some(format!("its API reader failed: {}", panic_text(&p))),
-                }
                 Ok(crate::ui::artifacts::extract_component_schema(&ws.root, &dir, &main, &files, &json!({ "scope": id.scope, "name": id.name, "version": version }), &deps, &formatter)?.into_bytes())
             })();
-            if let Some(w) = api_warning {
-                crate::progress::log(&format!("api of {id}: {w}"));
-                api_warnings.push((id.clone(), vec![w]));
-            }
-            api_results.push((id.clone(), Vec::new()));
             match warning {
                 Ok(bytes) => {
                     schemas.insert(id.clone(), bytes);
-                    results.push((id.clone(), Vec::new()));
                 }
                 Err(e) => {
                     // (a warning in legacy's report, not an error: the component's build doesn't fail)
                     crate::progress::log(&format!("schema of {id}: {e:#}"));
-                    results.push((id.clone(), Vec::new()));
+                    schema_warnings.push((id.clone(), vec![format!("{e:#}")]));
                 }
             }
+            results.push((id.clone(), Vec::new()));
         }
         let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: Vec::new() });
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: schema_warnings });
+        // bitx's API model (ExtractApi): its reader on each component's own files - one failing, a panic included,
+        // is a warning on its task, never a failed sign
+        let start = now();
+        let mut api_results = Vec::new();
+        let mut api_warnings = Vec::new();
+        for (id, hash) in &versions {
+            let read = (|| -> Result<(Vec<u8>, Vec<String>)> {
+                let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+                let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't checked out"))?;
+                let main = v.main_file().unwrap_or("index.ts").to_string();
+                let root = ws.root.join(entry.root_dir());
+                let api = crate::diag::caught(|| {
+                    crate::diag::fault("api-panic");
+                    crate::api::package_api(&id.to_string(), &root, &main)
+                })
+                .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;
+                let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
+                Ok(crate::api_schema::model_artifact(language, &api.main_file, &api.items, &api.problems, crate::api_schema::size_cap()))
+            })();
+            match read {
+                Ok((bytes, warnings)) => {
+                    apis.insert(id.clone(), bytes);
+                    if !warnings.is_empty() {
+                        api_warnings.push((id.clone(), warnings));
+                    }
+                }
+                Err(e) => api_warnings.push((id.clone(), vec![format!("{e:#}")])),
+            }
+            for w in api_warnings.iter().filter(|(i, _)| i == id).flat_map(|(_, w)| w) {
+                crate::progress::log(&format!("api of {id}: {w}"));
+            }
+            api_results.push((id.clone(), Vec::new()));
+        }
         let (_, api_task, _) = crate::api_schema::API_ARTIFACT;
         report.tasks.push(TaskRun { aspect: aspect.into(), name: api_task.into(), description: crate::api_schema::API_TASK_DESCRIPTION.into(), env: None, start, end: now(), components: api_results, skipped: None, native: true, warnings: api_warnings });
     }
@@ -1851,12 +1862,13 @@ fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &Comp
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.to_string());
     // (a reader that panics is a warning too: the build goes on without the schema)
-    let (items, problems) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let (items, problems) = crate::diag::caught(|| {
+        crate::diag::fault("api-panic");
         let mut problems = Vec::new();
         let items = env.api(dir, &main, &mut problems);
         (items, problems)
-    }))
-    .map_err(|p| anyhow!("its API reader failed: {}", panic_text(&p)))?;
+    })
+    .map_err(|p| anyhow!("its API reader failed: {}", crate::diag::panic_message(&*p)))?;
     if items.is_empty() {
         if let Some((file, why)) = problems.first() {
             return Err(anyhow!("{file}: {why}"));
@@ -1864,11 +1876,6 @@ fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &Comp
     }
     let language = env.toolchain().language().to_lowercase();
     Ok(crate::api_schema::artifacts(&json!({ "scope": id.scope, "name": id.name, "version": version }), &main, &language, &items, &problems, crate::api_schema::size_cap()))
-}
-
-/// A caught panic's message.
-fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
-    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".into())
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,
