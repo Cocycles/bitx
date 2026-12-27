@@ -15,7 +15,9 @@
 //!   loaded. That handshake is the page's only script: a README's own HTML is sanitized (no scripts, event handlers
 //!   or `javascript:` URLs).
 //!
-//! The page follows Bit Cloud's theme (`theme=dark` in the iframe's URL hash); the overview shows the component's
+//! The page looks like a JS component's docs on Bit Cloud (legacy's docs app and documenter styles: Bit's CircularXX
+//! font, its inset, heading sizes, tables, code blocks) and follows Bit Cloud's theme (`theme=dark` in the iframe's
+//! URL hash); the overview shows the component's
 //! name, description and package above it, so the README's own leading title is left out, as for JS docs.
 
 use std::collections::HashMap;
@@ -231,11 +233,12 @@ pub fn page(readme: Option<(&str, &str)>, read: &dyn Fn(&str, usize) -> Option<V
     )
 }
 
-/// The page's Content-Security-Policy: no request but its images (data URIs, the web ones a README shows), no script
-/// but its own (by its hash: a README's HTML gets past the sanitizer or not, nothing it adds runs), its own styles.
+/// The page's Content-Security-Policy: no request but its images (data URIs, the web ones a README shows) and Bit's
+/// font (static.bit.dev, as JS docs load it), no script but its own (by its hash: a README's HTML gets past the
+/// sanitizer or not, nothing it adds runs), its own styles.
 fn csp() -> &'static str {
     static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CSP.get_or_init(|| format!("default-src 'none'; script-src '{}'; style-src 'unsafe-inline'; img-src data: https: http:; base-uri 'none'; form-action 'none'", script_hash(SCRIPT)))
+    CSP.get_or_init(|| format!("default-src 'none'; script-src '{}'; style-src 'unsafe-inline'; img-src data: https: http:; font-src https://static.bit.dev; base-uri 'none'; form-action 'none'", script_hash(SCRIPT)))
 }
 
 /// A CSP source for an inline script's text: `sha256-<base64>`
@@ -865,39 +868,54 @@ fn unique_slug(seen: &mut HashMap<String, usize>, slug: &str) -> String {
 
 /// The page's look: Bit Cloud's docs (its light and dark themes' colors), with no web font to fetch.
 const STYLE: &str = r#"
-:root{--fg:#2b2b2b;--fg-low:#707279;--border:#ededed;--surface:#f6f6f6;--code-bg:#f6f8fa;--link:#6c5ce7;--quote:#dddddd;
---tok-k:#cf222e;--tok-s:#0a3069;--tok-c:#6e7781;--tok-n:#0550ae;--tok-l:#0550ae;--tok-f:#8250df;--tok-t:#953800;--tok-m:#116329;--tok-p:#0550ae;color-scheme:light}
-:root[data-theme=dark]{--fg:#ededed;--fg-low:#a3a3a2;--border:#3d3d3c;--surface:#1c1b1f;--code-bg:#100f14;--link:#a9a0ff;--quote:#3d3d3c;
---tok-k:#ff7b72;--tok-s:#a5d6ff;--tok-c:#8b949e;--tok-n:#79c0ff;--tok-l:#79c0ff;--tok-f:#d2a8ff;--tok-t:#ffa657;--tok-m:#7ee787;--tok-p:#79c0ff;color-scheme:dark}
+@font-face{font-family:"CircularXX";src:url("https://static.bit.dev/circular-xx/CircularXXWeb-Regular.woff2") format("woff2");font-display:swap}
+@font-face{font-family:"CircularXX";src:url("https://static.bit.dev/circular-xx/CircularXXWeb-Medium.woff2") format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:"CircularXX";src:url("https://static.bit.dev/circular-xx/CircularXXWeb-Bold.woff2") format("woff2");font-weight:700;font-display:swap}
+@font-face{font-family:"CircularXX";src:url("https://static.bit.dev/circular-xx/CircularXXWeb-Italic.woff2") format("woff2");font-style:italic;font-display:swap}
+:root{--fg:#2b2b2b;--fg-low:#707279;--border:#ededed;--surface:#f6f6f6;--code-bg:#f6f6f6;--inline-code:#a6a6a633;--link:#6c5ce7;--quote-bg:rgba(202,200,200,.2);--quote-bar:#897dec;
+--tok-k:#cf222e;--tok-s:#0a3069;--tok-c:#6e7781;--tok-n:#0550ae;--tok-l:#0550ae;--tok-f:#8250df;--tok-t:#953800;--tok-m:#116329;--tok-p:#0550ae}
+:root[data-theme=dark]{--fg:#ededed;--fg-low:#a3a3a2;--border:#3d3d3c;--surface:#1c1b1f;--code-bg:#100f14;--inline-code:#a6a6a633;--link:#a9a0ff;--quote-bg:rgba(202,200,200,.1);--quote-bar:#6a57fd;
+--tok-k:#ff7b72;--tok-s:#a5d6ff;--tok-c:#8b949e;--tok-n:#79c0ff;--tok-l:#79c0ff;--tok-f:#d2a8ff;--tok-t:#ffa657;--tok-m:#7ee787;--tok-p:#79c0ff}
+/* (no color scheme of its own: one unlike the overview's would paint the frame opaque) */
 html,body{margin:0;padding:0;background:transparent;height:auto}
-body{color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:16px;line-height:1.6;-webkit-font-smoothing:antialiased}
-.docs{box-sizing:border-box;max-width:100%;padding:8px 0 24px;overflow-wrap:break-word}
+body{color:var(--fg);font-family:"CircularXX",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:16px;line-height:1.5;-webkit-font-smoothing:antialiased}
+.docs{box-sizing:border-box;width:100%;max-width:1440px;padding:20px 40px 10px 40px;overflow-wrap:break-word}
 .docs>:first-child{margin-top:0}
-h1,h2,h3,h4,h5,h6{position:relative;font-weight:700;line-height:1.3;margin:32px 0 12px}
-h1{font-size:32px}h2{font-size:24px;padding-bottom:8px;border-bottom:1px solid var(--border)}h3{font-size:20px}h4{font-size:17px}h5,h6{font-size:15px}h6{color:var(--fg-low)}
+.docs::after{content:"";display:table;clear:both}
+h1,h2,h3,h4,h5,h6{position:relative;font-weight:700;line-height:1.3;margin:40px 0 16px}
+h1{font-size:36px}h2{font-size:26px}h3{font-size:24px}h4{font-size:18px}h5,h6{font-size:16px}h6{color:var(--fg-low)}
+h1,h2{padding-bottom:8px;border-bottom:1px solid var(--border)}
 .anchor{position:absolute;left:-20px;padding-right:6px;color:var(--fg-low);text-decoration:none;opacity:0;font-weight:400}
 h1:hover .anchor,h2:hover .anchor,h3:hover .anchor,h4:hover .anchor,h5:hover .anchor,h6:hover .anchor{opacity:1}
-p,ul,ol,dl,table,blockquote,details,.code-block{margin:0 0 16px}
+p{margin:0 0 1em}
+blockquote,details,table,.code-block{margin:0 0 16px}
+[align=center]{text-align:center}[align=right]{text-align:right}[align=left]{text-align:left}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
-ul,ol{padding-left:28px}li+li{margin-top:4px}
+ul,ol{margin:0 0 16px;padding-left:32px}li>ul,li>ol{padding-left:18px;margin-bottom:0}li+li{margin-top:4px}li>p{margin-bottom:0}
 li:has(>input[type=checkbox]){list-style:none;margin-left:-22px}input[type=checkbox]{margin:0 6px 0 0;vertical-align:middle}
-img{max-width:100%;height:auto;border-radius:4px}
-hr{border:0;border-top:1px solid var(--border);margin:24px 0}
-blockquote{padding:0 16px;color:var(--fg-low);border-left:4px solid var(--quote)}
-blockquote[class*=markdown-alert]{color:var(--fg);padding:8px 16px;border-radius:0 6px 6px 0;background:var(--surface)}
-.markdown-alert-note{border-left-color:#2174c6}.markdown-alert-tip{border-left-color:#378751}.markdown-alert-important{border-left-color:#6c5ce7}.markdown-alert-warning{border-left-color:#bb8c25}.markdown-alert-caution{border-left-color:#b6344f}
-table{border-collapse:collapse;display:block;overflow-x:auto;max-width:100%}
-th,td{padding:8px 14px;border:1px solid var(--border);text-align:left}th{font-weight:600;background:var(--surface)}
+img{max-width:100%;box-sizing:content-box;border-style:none}
+img:not([height]){height:auto}
+img[align=right]{float:right;padding-left:20px}img[align=left]{float:left;padding-right:20px}
+hr{height:0;border:0;border-top:1px solid var(--border);margin:30px 0 40px}
+blockquote{padding:1em 10px 1em 18px;color:inherit;background:var(--quote-bg);border-left:5px solid var(--quote-bar);border-radius:5px}
+blockquote>:last-child{margin-bottom:0}
+.markdown-alert-note{border-left-color:#2174c6}.markdown-alert-tip{border-left-color:#378751}.markdown-alert-important{border-left-color:#6a57fd}.markdown-alert-warning{border-left-color:#bb8c25}.markdown-alert-caution{border-left-color:#b6344f}
+blockquote[class*=markdown-alert]::before{display:block;margin-bottom:4px;font-weight:700}
+.markdown-alert-note::before{content:"Note";color:#2174c6}.markdown-alert-tip::before{content:"Tip";color:#378751}.markdown-alert-important::before{content:"Important";color:#6a57fd}.markdown-alert-warning::before{content:"Warning";color:#bb8c25}.markdown-alert-caution::before{content:"Caution";color:#b6344f}
+table{display:block;width:fit-content;max-width:100%;overflow:auto;border-collapse:collapse;border-spacing:0;border:1px solid var(--border);border-radius:8px}
+thead{border-bottom:1px solid var(--border)}tr:not(:last-child){border-bottom:1px solid var(--border)}tbody tr:nth-child(even){background:var(--surface)}
+th,td{padding:12px 20px;text-align:start}th{font-weight:700;font-size:14px}
+th[align=center],td[align=center]{text-align:center}th[align=right],td[align=right]{text-align:right}
 code,kbd,pre,samp{font-family:"Roboto Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:14px}
-:not(pre)>code{padding:2px 6px;border-radius:4px;background:var(--surface);font-size:85%}
+:not(pre)>code{padding:.2em .4em;border-radius:.25em;background:var(--inline-code);font-size:.85em}
 kbd{padding:2px 6px;border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;font-size:12px}
-.code-block{position:relative;border:1px solid var(--border);border-radius:8px;background:var(--code-bg)}
+.code-block{position:relative;border:1px solid var(--border);border-radius:10px;background:var(--code-bg)}
 .code-block pre{margin:0;padding:16px;overflow-x:auto;line-height:1.5}
 .code-lang{position:absolute;top:6px;right:64px;font-size:12px;color:var(--fg-low);font-family:inherit;user-select:none}
 .copy{position:absolute;top:4px;right:6px;padding:2px 8px;font-size:12px;color:var(--fg-low);background:transparent;border:1px solid var(--border);border-radius:4px;cursor:pointer;opacity:0;transition:opacity .15s}
 .code-block:hover .copy,.copy:focus{opacity:1}
 .tok-k{color:var(--tok-k)}.tok-s{color:var(--tok-s)}.tok-c{color:var(--tok-c);font-style:italic}.tok-n{color:var(--tok-n)}.tok-l{color:var(--tok-l)}.tok-f{color:var(--tok-f)}.tok-t{color:var(--tok-t)}.tok-m{color:var(--tok-m)}.tok-p{color:var(--tok-p)}
-details{padding:8px 12px;border:1px solid var(--border);border-radius:6px}summary{cursor:pointer;font-weight:600}
+details{padding:8px 12px;border:1px solid var(--border);border-radius:8px}summary{cursor:pointer;font-weight:500}details[open]>summary{margin-bottom:8px}
 .footnote-definition{font-size:14px;color:var(--fg-low)}
 .empty,.missing-image{color:var(--fg-low)}
 "#;
@@ -984,6 +1002,7 @@ mod tests {
         assert!(html.contains("type=\"checkbox\"") && html.contains("checked"), "{html}");
         assert!(html.contains("<del>old</del>"), "{html}");
         assert!(html.contains("markdown-alert-note"), "{html}");
+        assert!(STYLE.contains(".markdown-alert-note::before{content:\"Note\""), "an alert shows its kind, as on GitHub");
     }
 
     #[test]
@@ -1123,6 +1142,57 @@ mod tests {
         inliner.total.set(MAX_PAGE_IMAGES - 1000);
         assert_eq!(inliner.img("x.png"), None);
         assert!(asked.get() * 4 / 3 + "data:image/png;base64,".len() <= 1000, "asked for {}", asked.get());
+    }
+
+    /// A README's image sizes and alignment as GitHub shows them: `width`/`height` kept (the style scales an image
+    /// down to the page keeping its ratio only where no `height` is given), `align` on blocks and images kept (the
+    /// style centers blocks, floats images), badge rows inline.
+    #[test]
+    fn image_sizes_alignment_and_badge_rows_are_kept() {
+        let web = |s: &str| Some(ImgSrc::url(s));
+        let html = render_markdown(
+            "<div align=\"center\"><img src=\"https://x.dev/logo.svg\" height=\"150\"></div>\n\n<p align=\"center\"><img src=\"https://x.dev/w.png\" width=\"200\"> <img src=\"https://x.dev/wh.png\" width=\"20\" height=\"10\"> <img src=\"https://x.dev/n.png\"></p>\n\n<h1 align=\"center\">Title</h1>\n\n<img align=\"right\" src=\"https://x.dev/r.png\" width=\"80\">\n\n<img align=\"left\" src=\"https://x.dev/l.png\">\n\n<p align=\"center\"><a href=\"https://ci.dev\"><img src=\"https://x.dev/ci.svg\" alt=\"ci\"></a> <a href=\"https://pypi.dev\"><img src=\"https://x.dev/pypi.svg\" alt=\"pypi\"></a></p>\n\n[![ci](https://x.dev/ci.svg)](https://ci.dev) [![pypi](https://x.dev/pypi.svg)](https://pypi.dev)\n",
+            &web,
+        );
+        for kept in [
+            "<div align=\"center\"><img src=\"https://x.dev/logo.svg\" height=\"150\"></div>",
+            "<img src=\"https://x.dev/w.png\" width=\"200\">",
+            "<img src=\"https://x.dev/wh.png\" width=\"20\" height=\"10\">",
+            "<img src=\"https://x.dev/n.png\">",
+            "<h1 align=\"center\">Title</h1>",
+            "<img align=\"right\" src=\"https://x.dev/r.png\" width=\"80\">",
+            "<img align=\"left\" src=\"https://x.dev/l.png\">",
+            // a badge row: links around images, one paragraph, nothing between them but a space
+            "<p align=\"center\"><a href=\"https://ci.dev\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"https://x.dev/ci.svg\" alt=\"ci\"></a> <a href=\"https://pypi.dev\"",
+            "<p><a href=\"https://ci.dev\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"https://x.dev/ci.svg\" alt=\"ci\"></a> <a href=\"https://pypi.dev\"",
+        ] {
+            assert!(html.contains(kept), "{kept} not in {html}");
+        }
+        // the style: an image's attributes win (no `height:auto` on one that has a height, no block display or
+        // rounded corners on badges); `align` centers blocks and floats images, and the page holds its floats
+        let rules: Vec<&str> = STYLE.split('}').map(|r| r.trim()).collect();
+        let rule = |sel: &str| rules.iter().find(|r| r.starts_with(&format!("{sel}{{"))).map(|r| r[sel.len() + 1..].to_string());
+        let img = rule("img").expect("an img rule");
+        assert!(img.contains("max-width:100%") && !img.contains("height") && !img.contains("width:auto") && !img.contains("display") && !img.contains("radius"), "{img}");
+        assert_eq!(rule("img:not([height])").as_deref(), Some("height:auto"));
+        assert!(!STYLE.contains("img{display") && !STYLE.contains("a img{display"), "badges stay inline");
+        assert!(STYLE.contains("[align=center]{text-align:center}") && STYLE.contains("[align=right]{text-align:right}"));
+        assert!(STYLE.contains("img[align=right]{float:right") && STYLE.contains("img[align=left]{float:left"));
+        assert!(STYLE.contains(".docs::after{content:\"\";display:table;clear:both}"), "floats inside the reported height");
+    }
+
+    /// The page looks like a JS component's docs on Bit Cloud: their inset, Bit's font (and the CSP lets it load),
+    /// no color-scheme of its own (one unlike the overview's paints the frame opaque).
+    #[test]
+    fn the_page_is_inset_and_in_bits_font_like_js_docs() {
+        assert!(STYLE.contains(".docs{box-sizing:border-box;width:100%;max-width:1440px;padding:20px 40px 10px 40px;"), "legacy's docsMainBlock inset");
+        for variant in ["Regular", "Medium", "Bold", "Italic"] {
+            assert!(STYLE.contains(&format!("url(\"https://static.bit.dev/circular-xx/CircularXXWeb-{variant}.woff2\")")), "{variant}");
+        }
+        assert_eq!(STYLE.matches("font-display:swap").count(), 4);
+        assert!(STYLE.contains("font-family:\"CircularXX\",-apple-system,"), "Bit's font, then the system's");
+        assert!(csp().contains("font-src https://static.bit.dev;"), "{}", csp());
+        assert!(!STYLE.contains("color-scheme:"), "no color-scheme");
     }
 
     /// Prose naming a tag that's dropped with its content (`the <select> element`) loses only the tag: the rest of the
