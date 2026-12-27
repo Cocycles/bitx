@@ -456,7 +456,8 @@ enum Cmd {
     },
     /// The bit.cloud user this machine is logged in as
     Whoami,
-    /// Log in to bit.cloud (in the browser; the token is saved to Bit's global config)
+    /// Log in to bit.cloud (in the browser; the token is saved to bitx's global config, readable by you alone, or to
+    /// the OS credential store with BITX_KEYCHAIN=1)
     Login {
         /// the local port bit.cloud redirects back to (default 8888, or the next free one)
         #[arg(short, long)]
@@ -474,7 +475,7 @@ enum Cmd {
         #[arg(long)]
         refresh_token: bool,
     },
-    /// Log out of bit.cloud (the token is removed from Bit's global config)
+    /// Log out of bit.cloud (the token is removed from bitx's global config and the OS credential store)
     Logout,
     /// Print bitx's version (--verbose: how it was installed and how to upgrade it)
     Version {
@@ -502,7 +503,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Bit's global config (shared with the classic bit CLI): list, get, set, del
+    /// bitx's global config (the classic bit CLI's is imported once, then left alone): list, get, set, del
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,

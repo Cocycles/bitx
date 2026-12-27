@@ -13,6 +13,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
+  (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
+  written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
+  through a temporary file created 0600 and renamed over the old one, so a file an earlier bitx left 0644 is 0600
+  after the next write. A config directory bitx creates is 0700. The one-time import of the classic CLI's config,
+  which copies its token, is written the same way. `bitx login` creates ~/.npmrc 0600, as npm does; an existing one
+  keeps its mode unless others can read it, and then becomes 0600.
+- Bit's runtime (`bitx run`, `bitx build`, `bitx env get`, the env data probes) now gets the token `bitx login`
+  saved, as BIT_CONFIG_USER_TOKEN. It used to get a token only from the environment or `--token`, and otherwise read
+  the classic CLI's own config, which may hold an expired token or none. bit.cloud then refused its fetches, shown
+  as "the remote scope … was not found", until the user also ran `bit login`. A token from the environment still
+  wins, nothing is passed with `BITX_BIT_CLOUD=off`, and the classic CLI's config is never written. When `bitx run`
+  or `bitx build` fails that way (or with a 401 / 403), a hint suggests `bitx login --refresh-token`.
+- `bitx login --help` said the token is saved to "Bit's global config". It says where it goes: bitx's global config,
+  or the OS credential store with `BITX_KEYCHAIN=1`.
 - `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
   bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
   tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
