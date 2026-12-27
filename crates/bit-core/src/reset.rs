@@ -45,9 +45,20 @@ pub fn reset_soft(ws: &Workspace, patterns: &[String]) -> Result<(Vec<ComponentI
     }
     let mut manifests = crate::workspace::tag_manifests::Restored::default();
     if !out.is_empty() {
-        ws.write_bitmap(&bitmap)?;
         if ws.is_manifest_mode() {
+            // bit.lock, the manifests put back and their records: one transaction, under the records' lock
+            let _records_lock = crate::workspace::tag_manifests::lock(&ws.scope_path);
             manifests = crate::workspace::tag_manifests::restore_soft(&ws.scope_path, &ws.root, &bitmap, &out)?;
+            let mut txn = Transaction::new();
+            for (path, content) in ws.bitmap_files(&bitmap)? {
+                txn.file(path, content);
+            }
+            for (path, content) in std::mem::take(&mut manifests.writes) {
+                txn.file(path, content);
+            }
+            txn.commit(&Repository::open(&ws.scope_path)?)?;
+        } else {
+            ws.write_bitmap(&bitmap)?;
         }
     }
     Ok((out, manifests))
@@ -289,12 +300,17 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
     for (path, content) in ws.bitmap_files(&bitmap)? {
         txn.file(path, content);
     }
-    txn.commit(&repo)?;
-    // manifest mode: the versions the reset tags wrote into the manifests go back (files edited since keep theirs)
+    // manifest mode: the versions the reset tags wrote into the manifests go back (edits since stay), in the same
+    // transaction - under the records' lock until it commits
+    let _records_lock = ws.is_manifest_mode().then(|| crate::workspace::tag_manifests::lock(&ws.scope_path));
     if ws.is_manifest_mode() {
         let removed: std::collections::HashSet<String> = staged.iter().flat_map(|st| if head_only { vec![st.head.clone()] } else { st.versions.clone() }).collect();
         report.manifests = crate::workspace::tag_manifests::restore(&ws.scope_path, &ws.root, &bitmap, &removed)?;
+        for (path, content) in std::mem::take(&mut report.manifests.writes) {
+            txn.file(path, content);
+        }
     }
+    txn.commit(&repo)?;
     // a merge in progress on a reset component is dropped with its local snaps (legacy): it's just modified now
     let mut unmerged = crate::unmerged::Unmerged::load(&repo)?;
     let mut dropped = false;

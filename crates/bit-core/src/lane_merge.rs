@@ -536,6 +536,11 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         }
         lane_moves.push((id.clone(), on_lane.clone()));
     }
+    // manifest mode: the directories this merge creates, and the files it writes in them - all merge-abort removes
+    // (discovery can't tell them from packages the user adds meanwhile)
+    if ws.is_manifest_mode() {
+        record_created(ws, &repo, &co_plans)?;
+    }
     crate::checkout::write_plans(ws, &co_plans, &mut bitmap, &mut co_report)?;
     // on main, the merged components are main's now; on a lane, the lane's (available here)
     for e in bitmap.entries.iter_mut().filter(|e| main_moves.iter().any(|(id, _)| *id == e.id())) {
@@ -821,6 +826,67 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
 
 /// last-merged's copy of a manifest-mode workspace's local lane state
 const MANIFEST_STATE: &str = "workspace-state.json";
+/// last-merged's list of the directories a manifest-mode merge created, each with the files it wrote there
+const CREATED: &str = "created.json";
+
+/// Into last-merged: each new component's directory the merge creates (one that doesn't exist yet) and the files
+/// it writes there.
+fn record_created(ws: &Workspace, repo: &Repository, plans: &[crate::checkout::Plan]) -> Result<()> {
+    let created: Vec<serde_json::Value> = plans
+        .iter()
+        .filter(|p| p.new_entry && p.root_dir != crate::workspace::files::WORKSPACE_ROOT_DIR && !p.root_dir.is_empty() && !ws.root.join(&p.root_dir).exists())
+        .map(|p| serde_json::json!({ "dir": p.root_dir, "files": p.writes.iter().filter(|(_, c)| c.is_some()).map(|(f, _)| f.clone()).collect::<Vec<_>>() }))
+        .collect();
+    let dir = repo.path.join("last-merged");
+    if dir.is_dir() {
+        std::fs::write(dir.join(CREATED), crate::json::stringify_indent(&serde_json::Value::Array(created), 2)?)?;
+    }
+    Ok(())
+}
+
+/// What `lane merge-abort` did with the directories the merge added.
+#[derive(Debug, Default)]
+pub struct MergeAbort {
+    /// directories removed (the merge created them, and they held only its files)
+    pub removed: Vec<String>,
+    /// directories the merge created that were left: (directory, why)
+    pub kept: Vec<(String, String)>,
+}
+
+/// Manifest mode: the merge's files in the directories it created removed, then each directory left empty; one
+/// holding anything else stays, and says so.
+fn remove_created(ws: &Workspace, dir: &std::path::Path, out: &mut MergeAbort) -> Result<()> {
+    let Some(created) = crate::repo::read_json_opt(&dir.join(CREATED))? else { return Ok(()) };
+    for c in created.as_array().into_iter().flatten() {
+        let Some(rel) = c["dir"].as_str().filter(|d| !d.is_empty() && *d != "." && !d.contains("..")) else { continue };
+        let root = ws.root.join(rel);
+        if !root.is_dir() {
+            continue;
+        }
+        let mut parents: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
+        for f in c["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).filter(|f| !f.contains("..")) {
+            let path = root.join(f);
+            if path.is_file() {
+                std::fs::remove_file(&path)?;
+            }
+            let mut at = path.parent();
+            while let Some(p) = at.filter(|p| p.starts_with(&root)) {
+                parents.insert(p.to_path_buf());
+                at = p.parent();
+            }
+        }
+        // deepest first: each emptied directory goes (one with other files stays)
+        for p in parents.iter().rev() {
+            let _ = std::fs::remove_dir(p);
+        }
+        if root.exists() {
+            out.kept.push((rel.to_string(), "it has files the merge didn't write".into()));
+        } else {
+            out.removed.push(rel.to_string());
+        }
+    }
+    Ok(())
+}
 
 fn staged_config_path(repo: &Repository, lane: Option<&LaneId>) -> std::path::PathBuf {
     match lane {
@@ -860,7 +926,7 @@ pub fn merge_move(ws: &Workspace, new_name: &str, scope: Option<&str>) -> Result
     Ok(created)
 }
 
-pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec<String>> {
+pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<MergeAbort> {
     let repo = Repository::open(&ws.scope_path)?;
     let dir = repo.path.join("last-merged");
     if !dir.is_dir() {
@@ -893,19 +959,19 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     }
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go
-    let old_dirs: HashSet<String> = if manifest_mode {
-        // (the components bit.lock had: discovery would find the merge's new directories too)
+    let mut out = MergeAbort::default();
+    if manifest_mode {
+        // (only what the merge itself created goes: discovery also finds the packages the user added)
         std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
         restore_or_remove(&dir, MANIFEST_STATE, &crate::workspace::manifest::state_path(&ws.scope_path))?;
-        crate::workspace::manifest::read_lock(&ws.root)?.into_keys().collect()
+        remove_created(ws, &dir, &mut out)?;
     } else {
         std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
-        ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect()
-    };
-    let mut removed = Vec::new();
-    for e in current.entries.iter().filter(|e| e.root_dir() != "." && !old_dirs.contains(e.root_dir())) {
-        let _ = std::fs::remove_dir_all(ws.root.join(e.root_dir()));
-        removed.push(e.root_dir().to_string());
+        let old_dirs: HashSet<String> = ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect();
+        for e in current.entries.iter().filter(|e| e.root_dir() != "." && !old_dirs.contains(e.root_dir())) {
+            let _ = std::fs::remove_dir_all(ws.root.join(e.root_dir()));
+            out.removed.push(e.root_dir().to_string());
+        }
     }
     if dir.join("workspace.jsonc").exists() {
         std::fs::copy(dir.join("workspace.jsonc"), ws.root.join(crate::workspace::WORKSPACE_JSONC))?;
@@ -921,7 +987,7 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     std::fs::remove_dir_all(&dir)?;
     // the files back to the restored versions
     let _ = crate::checkout::checkout(ws, remote, &crate::checkout::Options { to: crate::checkout::To::Reset, patterns: vec![], all: true, strategy: crate::checkout::Strategy::None, workspace_only: false });
-    Ok(removed)
+    Ok(out)
 }
 
 /// A workspace component main has snaps for that the current lane doesn't (legacy's pending updates from main)
