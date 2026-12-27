@@ -1338,9 +1338,9 @@ fn jar_bases(dir: &Path, t: BuildTool) -> Vec<String> {
         BuildTool::Maven => {
             let Ok(src) = std::fs::read_to_string(dir.join(POM)) else { return out };
             let Some(pom) = parse_pom(&src) else { return out };
-            let code = strip_comments(&src);
-            if let (Some(artifact), Some(i)) = (pom.artifact_id.clone(), code.find("<finalName>")) {
-                let rest = &code[i + "<finalName>".len()..];
+            let build = project_build(&strip_comments(&src)).unwrap_or_default();
+            if let (Some(artifact), Some(i)) = (pom.artifact_id.clone(), build.find("<finalName>")) {
+                let rest = &build[i + "<finalName>".len()..];
                 let version = pom.version.as_ref().map(|v| v.value.clone()).or(pom.parent_version.clone()).unwrap_or_default();
                 let name = rest[..rest.find('<').unwrap_or(rest.len())].trim().replace("${project.artifactId}", &artifact).replace("${artifactId}", &artifact).replace("${project.version}", &version).replace("${version}", &version);
                 if !name.is_empty() && !name.contains("${") {
@@ -1368,6 +1368,24 @@ fn jar_bases(dir: &Path, t: BuildTool) -> Vec<String> {
         }
     }
     out
+}
+
+/// A pom's own `<build>` (not a profile's), without its plugins' (`<plugins>`, `<pluginManagement>`): what a
+/// `<finalName>` directly in it is read from.
+fn project_build(code: &str) -> Option<String> {
+    let cut = |s: &str, tag: &str| -> String {
+        let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+        let mut out = s.to_string();
+        while let Some(a) = out.find(&open) {
+            let b = out[a..].find(&close).map(|b| a + b + close.len()).unwrap_or(out.len());
+            out.replace_range(a..b, "");
+        }
+        out
+    };
+    let code = cut(code, "profiles");
+    let a = code.find("<build>")? + "<build>".len();
+    let b = code[a..].find("</build>").map(|b| a + b).unwrap_or(code.len());
+    Some(cut(&cut(&code[a..b], "pluginManagement"), "plugins"))
 }
 
 /// The module's own jar among those its build wrote: its main artifact's, `<base>-<version>.jar` for the first of
@@ -2120,36 +2138,40 @@ fn base64_runs(s: &str) -> Vec<String> {
 
 /// A base64 run that is a key: upper case, lower case and digits mixed - a random key's, never a path of words
 /// (`org/gradle/api`), a package name or a version - with base64's own marks (`+`, padding); or, without them, at a
-/// random string's entropy: a run split by `/`s judged whole unless it's a path ([`path_like`]), one without a `/` when
-/// 32+ long (`Kotlin2JsCompilerPlugin`, `MyCompanyAndroidSDK2024` are names). When in doubt it's a secret: a dropped
-/// key breaks a build with a note naming it, a recorded one leaks.
+/// random string's entropy: a run split by `/`s judged whole unless it's a path ([`path_like`]), and in a path each part
+/// 20+ long that is neither a word nor a name ([`name_like`]); one without a `/` when 32+ long (`Kotlin2JsCompilerPlugin`,
+/// `MyCompanyAndroidSDK2024` are names). When in doubt it's a secret: a dropped key breaks a build with a note naming
+/// it, a recorded one leaks.
 fn base64_secret(run: &str) -> bool {
     let body = run.trim_end_matches('=');
-    let mixed = body.chars().any(|c| c.is_ascii_uppercase()) && body.chars().any(|c| c.is_ascii_lowercase()) && body.chars().any(|c| c.is_ascii_digit());
-    if !mixed {
+    let mixed = |t: &str| t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit());
+    if !mixed(body) {
         return false;
     }
     if body.contains('+') || run.ends_with('=') {
         return true;
     }
-    let mut counts = std::collections::HashMap::new();
-    for c in body.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
+    let entropy = |t: &str| -> f64 {
+        let mut counts = std::collections::HashMap::new();
+        for c in t.chars() {
+            *counts.entry(c).or_insert(0usize) += 1;
+        }
+        let n = t.len() as f64;
+        counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum()
+    };
+    if !body.contains('/') {
+        return body.len() >= 32 && entropy(body) >= 3.5;
     }
-    let n = body.len() as f64;
-    let entropy: f64 = counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
-    if body.contains('/') {
-        !path_like(body) && entropy >= 3.5
-    } else {
-        body.len() >= 32 && entropy >= 3.5
+    if !path_like(body) {
+        return entropy(body) >= 3.5;
     }
+    body.split('/').any(|p| p.len() >= 20 && !path_word(p) && !name_like(p) && mixed(p) && entropy(p) >= 3.5)
 }
 
-/// Whether a run split by `/`s is a path: of its parts 4+ long, at least as many words as not - a lower-case or
-/// capitalised word (`kotlin`, `JetBrains`), or a name of such words and digits joined by `-`, `_` or `.`
-/// (`Java_Temurin-Hotspot_jdk`) - never a part of mixed case with digits (`Ab3dE7fGh1jK2LmN`) or of case changing at
-/// random (`wJalrXUtnFEMI`).
-fn path_like(run: &str) -> bool {
+/// A word of a path: lower case, capitalised or camel case (`kotlin`, `JetBrains`), or a name of such words and digits
+/// joined by `-`, `_` or `.` (`Java_Temurin-Hotspot_jdk`) - never mixed case with digits (`Ab3dE7fGh1jK2LmN`) nor case
+/// changing at random (`wJalrXUtnFEMI`).
+fn path_word(p: &str) -> bool {
     // (`Jet`, `Brains`: a capital then lower case, or lower case alone)
     let humps = |w: &str| -> bool {
         let b = w.as_bytes();
@@ -2169,9 +2191,49 @@ fn path_like(run: &str) -> bool {
         !b.is_empty()
     };
     let piece = |p: &str| !p.is_empty() && (p.chars().all(|c| c.is_ascii_digit()) || humps(p));
-    let word = |p: &str| if p.contains(['-', '_', '.']) { p.split(['-', '_', '.']).filter(|x| !x.is_empty()).all(piece) } else { humps(p) };
+    if p.contains(['-', '_', '.']) { p.split(['-', '_', '.']).filter(|x| !x.is_empty()).all(piece) } else { humps(p) }
+}
+
+/// A name of words, acronyms and numbers run together (`MyCompanyAndroidSDK2024`, `Kotlin2JsCompilerPlugin`): its runs
+/// - a capitalised or lower-case word, an acronym, a number - 3.5 characters long or more on average, where a random
+/// string's change class every one or two characters.
+fn name_like(p: &str) -> bool {
+    let b: Vec<u8> = p.bytes().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let (mut runs, mut i) = (0usize, 0usize);
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if c.is_ascii_lowercase() {
+            while i < b.len() && b[i].is_ascii_lowercase() {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_uppercase() {
+                i += 1;
+            }
+            // (`SDKVersion`: the acronym, then `Version` - its capital starts the word)
+            if i < b.len() && b[i].is_ascii_lowercase() {
+                if i - start > 1 {
+                    runs += 1;
+                }
+                while i < b.len() && b[i].is_ascii_lowercase() {
+                    i += 1;
+                }
+            }
+        }
+        runs += 1;
+    }
+    runs > 0 && b.len() as f64 / runs as f64 >= 3.5
+}
+
+/// Whether a run split by `/`s is a path: of its parts 4+ long, at least as many words ([`path_word`]) as not.
+fn path_like(run: &str) -> bool {
     let long: Vec<&str> = run.split('/').filter(|p| p.len() >= 4).collect();
-    let words = long.iter().filter(|p| word(p)).count();
+    let words = long.iter().filter(|p| path_word(p)).count();
     words > 0 && words * 2 >= long.len()
 }
 
@@ -3117,6 +3179,10 @@ include 'groovy',
             concat!("Ab3dE7fGh1jK2LmN4oP5/", "qR6sT8uV0wX"),
             concat!("Ab3dE7fGh1jK2LmN/", "4oP5qR6s"),
             concat!("wJalrXUtnFEMI/", "K7MDENG/qz/bPxRfiCYEXAMPLE"),
+            concat!("keys/q8ZtfP2kL9mN", "4vB7xC1dE6/data"),
+            concat!("api/Xk9pL2mQ7rT4", "vW1yZ3aB/v1/token"),
+            concat!("https://example.com/files/je7MtGb", "Clw2Zp9Utkh3yC/latest"),
+            concat!("Main/Abcd/Efgh/b5cD8eF0gH6", "jK9lM2nP4"),
             concat!("je7MtGbClwBF/", "2Zp9Utk/h3yCo8nvbEXAMPLEKEY"),
             concat!("GOC", "SPX-AbCdEfGhIjKlMnOpQrStUvWx"),
             concat!("AAAAabcdEfg:APA", "91bHPRgkFLJu6ckaIwBX6XRMcSzDO0yLdTbYy_hFZF0wFFb7Hx"),
@@ -3148,6 +3214,8 @@ include 'groovy',
             "MyCompanyAndroidSDK2024",
             "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.9-9/x64",
             "com/example/MyCompanyAndroidSDK2024/Main",
+            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.0.21/kotlin-stdlib-2.0.21.jar",
+            "https://repo.maven.apache.org/maven2/com/squareup/okhttp3/okhttp/4.12.0/",
         ] {
             assert!(!secret_value(v), "{v}");
         }
@@ -3265,6 +3333,9 @@ include 'groovy',
         std::fs::create_dir_all(d.join("m")).unwrap();
         std::fs::write(d.join("m").join(POM), "<project><groupId>g</groupId><artifactId>foo-core</artifactId><version>1.0</version><build><finalName>${project.artifactId}-${project.version}-x</finalName></build></project>").unwrap();
         assert_eq!(jar_bases(&d.join("m"), BuildTool::Maven), vec!["=foo-core-1.0-x".to_string(), "foo-core".to_string()]);
+        // (a plugin's finalName - the assembly's, the shade plugin's - names that plugin's jar, not the module's)
+        std::fs::write(d.join("m").join(POM), "<project><groupId>g</groupId><artifactId>foo-core</artifactId><version>1.0</version><build><plugins><plugin><artifactId>maven-assembly-plugin</artifactId><configuration><finalName>bundle</finalName></configuration></plugin></plugins></build><profiles><profile><build><finalName>other</finalName></build></profile></profiles></project>").unwrap();
+        assert_eq!(jar_bases(&d.join("m"), BuildTool::Maven), vec!["foo-core".to_string()]);
         std::fs::create_dir_all(d.join("lib")).unwrap();
         std::fs::write(d.join("lib/build.gradle.kts"), "base { archivesName.set(\"acme-lib\") }\n").unwrap();
         assert_eq!(jar_bases(&d.join("lib"), BuildTool::Gradle), vec!["acme-lib".to_string(), "lib".to_string()]);

@@ -1302,16 +1302,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     // rewrote undone - cargo::built_here)
                     if f.relative_path == "Cargo.toml" {
                         if let Some(old) = old_files.get("Cargo.toml").and_then(|o| o["file"].as_str()).filter(|h| *h != src.hash) {
-                            let rec = repo.load(old).ok().flatten();
-                            // (an imported crate whose mark was lost, its Cargo.toml exactly as the import rewrote it: its
-                            // version's - never exported rewritten)
-                            if let Some(rec) = rec.as_ref().filter(|rec| !crate::cargo::may_be_built_here(&p.entry.value, &rec.body, p.entry.root_dir())) {
-                                let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
-                                if crate::cargo::unmarked_import_rewrite(&ws.root, &rec.body, &src.body, p.entry.root_dir(), &crate_dirs) {
-                                    src = RawObject::source(rec.body.clone());
-                                }
-                            }
-                            if let Some(rec) = rec.filter(|rec| crate::cargo::may_be_built_here(&p.entry.value, &rec.body, p.entry.root_dir())) {
+                            // (a crate without the mark, its Cargo.toml as an import rewrites it: never guessed - status's
+                            // ImportedCrateRewriteUnmarked blocks it above, unless ignored, and then it's recorded as it is)
+                            if let Some(rec) = repo.load(old).ok().flatten().filter(|rec| crate::cargo::may_be_built_here(&p.entry.value, &rec.body, p.entry.root_dir())) {
                                 let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ws.root.join(d)).map(|n| (n, d.clone()))).collect();
                                 let dir = p.entry.root_dir();
                                 if crate::cargo::is_built_here(&rec.body, &src.body, dir, &crate_dirs) {

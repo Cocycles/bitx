@@ -133,8 +133,8 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("issue"), "nothing changed after the snap:\n{status}");
     // the import's mark lost (legacy Bit writes .bitmap entries back without it): its Cargo.toml exactly as the import
-    // rewrote it reads as its version's, with a warning, and a snap records its repository's Cargo.toml - never the
-    // rewritten one; importing it again with bitx marks it
+    // rewrote it is never guessed to be its version's - modified, and the snap stops (it would record the rewritten
+    // one) until it's imported again with bitx, which marks it
     b.write(&rg_file, &b.read(&rg_file).replace("version = \"0.1\", path", "version = \"0.1.0\", path"));
     b.bit("snap -m back --skip-build");
     let map = b.read(".bitmap");
@@ -146,10 +146,10 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     }
     b.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
     let status = b.bit("status");
-    assert!(!status.contains("CHANGED") && status.contains("warning"), "without the mark:\n{status}");
+    assert!(status.contains("import mark lost"), "without the mark:\n{status}");
     b.write(&format!("{}/src/main.rs", dir("rg")), "fn main() { println!(\"{}\", grep_searcher::count(&[\"x\"])); }\n");
-    b.bit("snap -m unmarked --skip-build");
-    assert_eq!(recorded().trim_end(), h.read("Cargo.toml").trim_end(), "the snap of the unmarked crate records its repository's Cargo.toml");
+    let r = b.run("snap -m unmarked --skip-build");
+    assert!(!r.ok && r.out.contains("ImportedCrateRewriteUnmarked") && r.out.contains("--override"), "{}", r.out);
     b.bit("import remote/rg --override");
     assert!(b.read(".bitmap").contains("importedCrate"), "{}", b.read(".bitmap"));
     let status = b.bit("status");
@@ -392,6 +392,39 @@ fn a_crate_moved_in_its_own_repository_is_a_change() {
     h.bit("snap --skip-build -m moved --ignore-issues ImportedCrateRewriteUnmarked");
     let rec = recorded_cargo_toml(&h, &format!("{R}/app"));
     assert!(rec.contains("path = \"../libs/util\""), "{rec}");
+}
+
+/// cargo-fuzz's layout in the crates' own repository: `fuzz/` a standalone crate (its own `[workspace]`), then folded
+/// into the root's workspace - its `[workspace]` removed, `fuzz` among the root's members. Its Cargo.toml then reads
+/// exactly as an import would rewrite it, with no mark: never guessed to be its version's - the snap stops, and with the
+/// issue ignored records the new Cargo.toml.
+#[test]
+fn a_fuzz_crate_folded_into_the_root_workspace_is_a_change() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"lib\"]\nresolver = \"2\"\n");
+    h.write("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    h.write("lib/src/lib.rs", "pub fn one() -> i32 { 1 }\n");
+    let fuzz = "[package]\nname = \"fuzz\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[workspace]\nmembers = [\".\"]\n";
+    h.write("fuzz/Cargo.toml", fuzz);
+    h.write("fuzz/src/lib.rs", "pub fn two() -> i32 { lib::one() * 2 }\n");
+    h.bit("add lib --main src/lib.rs");
+    h.bit("add fuzz --main src/lib.rs");
+    h.bit("snap --skip-build -m first");
+    assert!(!h.bit("status").contains("CHANGED"), "{}", h.bit("status"));
+    let folded = fuzz[..fuzz.find("\n[workspace]").unwrap()].to_string();
+    h.write("fuzz/Cargo.toml", &folded);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"lib\", \"fuzz\"]\nresolver = \"2\"\n");
+    let status = h.bit("status");
+    assert!(status.contains("fuzz") && status.contains("import mark lost"), "the fold-in is a change, said:\n{status}");
+    let r = h.run("snap --skip-build -m folded");
+    assert!(!r.ok && r.out.contains("ImportedCrateRewriteUnmarked"), "{}", r.out);
+    h.bit("snap --skip-build -m folded --ignore-issues ImportedCrateRewriteUnmarked");
+    let rec = recorded_cargo_toml(&h, &format!("{R}/fuzz"));
+    assert_eq!(rec.trim_end(), folded.trim_end(), "the user's new Cargo.toml recorded");
 }
 
 /// An imported member crate whose path dependency the import pointed at its dependency's folder here, its import mark

@@ -45,15 +45,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   other edit is a change, and a snap of one records it with the rewrites undone (its `[workspace]` and paths as its
   repository has them). A crate of the repository's own is never read so: a crate moved there is a change. Legacy Bit
   writes `.bitmap` entries back without the mark (a legacy tag, snap, import or install in the same workspace): the
-  crate is never guessed from its recorded Cargo.toml (a standalone nested crate of a repository's own, cargo-fuzz's
-  `fuzz/`, records `[workspace]` too, and an edit to it must read as one). Only a Cargo.toml exactly as the import
-  rewrote it, of an imported root crate (its `[workspace]` recorded, taken out here) that is a member of the root
-  Cargo workspace, still reads as its version's, with a warning to import it again
-  with bitx to restore the mark, and a snap or tag records its repository's Cargo.toml, never the rewritten one. Any
-  other unmarked crate whose Cargo.toml is exactly as an import rewrites its recorded one (an imported member crate's
-  path dependencies pointed at the crates' folders here) is a tag/snap blocker, `ImportedCrateRewriteUnmarked`: import
-  it again with bitx (`bitx import <id> --override`) to restore the mark, or, for a change of your own (a crate moved
-  in its repository and the path to it edited), go on with `--ignore-issues ImportedCrateRewriteUnmarked`.
+  crate is never guessed from its recorded Cargo.toml. One whose Cargo.toml is exactly as an import rewrites its
+  recorded one (its `[workspace]` out, its path dependencies pointed at the crates' folders here) is a tag/snap blocker,
+  `ImportedCrateRewriteUnmarked` - recorded so, an imported crate would be exported rewritten: import it again with
+  bitx (`bitx import <id> --override`) to restore the mark, or, for a change of your own that reads the same (a crate
+  moved in its repository and the path to it edited, cargo-fuzz's `fuzz/` folded into the root's workspace), go on
+  with `--ignore-issues ImportedCrateRewriteUnmarked`.
 - Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
   `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
 - Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
@@ -68,7 +65,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
   store settings, URLs with user info, webhook and Sentry endpoints, known token formats and prefixes, JWTs, UUIDs,
   random strings, base64 keys with `+`, `/` and `=` padding - an Azure storage key, an AWS secret access key, a key
-  split by `/`s that isn't a path of words; a release URL, a path, a class or SDK name with digits stays), never `org.gradle.java.home`, never a gradle.properties
+  split by `/`s that isn't a path of words, a random part of a path; a release URL, a path, a class or SDK name with digits stays), never `org.gradle.java.home`, never a gradle.properties
   outside the build (a link into Gradle's user home) - so the projects build with what their script reads from it.
 - A Gradle build versioned by gradle.properties' `VERSION_NAME` (as the common publishing plugin reads it) gives its
   projects that version: a build with `VERSION_NAME` and no `version` now takes it as the base its tags bump from,

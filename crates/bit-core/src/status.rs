@@ -82,9 +82,10 @@ pub struct ComponentStatus {
     pub duplicate_package: Option<String>,
     /// non-blocking issues
     pub warnings: Vec<&'static str>,
-    /// a crate without the import's mark whose Cargo.toml is exactly its recorded one as an import rewrites it (its path
-    /// dependencies pointed at the crates' folders here): the import's rewrite with its mark lost - legacy Bit writes
-    /// .bitmap entries back without it - or a repository's own crate moved and its paths edited so. A tag/snap blocker
+    /// a crate without the import's mark whose Cargo.toml is exactly its recorded one as an import rewrites it (its own
+    /// `[workspace]` out, its path dependencies pointed at the crates' folders here): the import's rewrite with its mark
+    /// lost - legacy Bit writes .bitmap entries back without it - or a repository's own crate changed so (moved and its
+    /// paths edited, a cargo-fuzz crate folded into the root's workspace) - never guessed which. A tag/snap blocker
     /// (`ImportedCrateRewriteUnmarked`): recorded so, an imported crate would be exported rewritten
     pub unmarked_rewrite: bool,
     /// issue types the config ignores: workspace.jsonc's and the component's `teambit.component/issues`
@@ -1132,11 +1133,7 @@ fn component_status(
 
     let (on_disk, hashes, file_changes, unmarked) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
     st.file_changes = file_changes;
-    match unmarked {
-        Some(UnmarkedCrate::Restored) => st.warnings.push("ImportedCrateUnmarked"),
-        Some(UnmarkedCrate::Rewritten) => st.unmarked_rewrite = true,
-        None => {}
-    }
+    st.unmarked_rewrite = unmarked;
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
@@ -1276,24 +1273,16 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
 
 /// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
 /// content, as versioned), and what was added, modified or removed since the version.
-/// (and whether it's a crate without the import's mark whose Cargo.toml is as an import rewrites it)
-type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>, Option<UnmarkedCrate>);
-
-/// A crate without the import's mark, its Cargo.toml exactly as an import rewrites its recorded one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnmarkedCrate {
-    /// an imported root crate's (`cargo::unmarked_import_rewrite`): read and recorded as its version's
-    Restored,
-    /// any other crate's: modified, and a tag/snap blocker until imported again (or the issue ignored)
-    Rewritten,
-}
+/// (and whether it's a crate without the import's mark whose Cargo.toml is exactly as an import rewrites its recorded
+/// one: modified, and a tag/snap blocker until imported again or the issue ignored)
+type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>, bool);
 fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
     let mut hashes = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
-    let mut unmarked = None;
+    let mut unmarked = false;
     for f in &on_disk {
         // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
         let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
@@ -1323,14 +1312,10 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
                 let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ignore.root().join(d)).map(|n| (n, d.clone()))).collect();
                 if crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
                     hashes.insert("Cargo.toml".into(), stored_h);
-                } else if crate::cargo::unmarked_import_rewrite(ignore.root(), &rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
-                    // (the import's rewrite, its mark lost: as its version's, and said - importing it again marks it)
-                    hashes.insert("Cargo.toml".into(), stored_h);
-                    unmarked = Some(UnmarkedCrate::Restored);
                 } else if !crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
                     // (exactly as an import rewrites it, without the mark: never recorded so unasked - an imported
                     // crate would be exported rewritten)
-                    unmarked = Some(UnmarkedCrate::Rewritten);
+                    unmarked = true;
                 }
             }
         }
@@ -1467,7 +1452,6 @@ pub fn issue_text(t: &str) -> (&'static str, &'static str) {
     match t {
         "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
         "ImportedCrateRewriteUnmarked" => ("a crate without bitx's import mark (a legacy command wrote .bitmap back) has its Cargo.toml exactly as an import rewrites its version's: tagged or snapped so, the rewritten Cargo.toml would be exported", "import it again with bitx (bitx import <id> --override) to restore the mark; if the change is your own (a crate moved in its repository), go on with --ignore-issues ImportedCrateRewriteUnmarked"),
-        "ImportedCrateUnmarked" => ("an imported crate lost its import mark (a legacy command wrote .bitmap back): its Cargo.toml reads and records as its version's", "import it again with bitx (bitx import <id> --override) to restore the mark"),
         "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
         "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
         "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
