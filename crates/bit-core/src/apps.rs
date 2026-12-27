@@ -591,22 +591,228 @@ fn registered_app_types(src: &str) -> Vec<String> {
     out
 }
 
-/// The app's `name: '…'`: the first `name` property in the file (the app options object), or a class
-/// field `name = '…'` (`readonly name = 'default-gateway'`); else an `appName: '…'` option, which app types such as
-/// Svelte's and Vue's make the app instance's name (`new SvelteApp(options.appName, …)`, the name Bit registers).
+/// The app's `name: '…'`: the `name` of the app options object the file exports ([`exported_object`], its own
+/// properties only - a helper object above it with a `name`, such as a dev-server middleware, or a nested plugin's
+/// `name` isn't the app's), or a class field `name = '…'` (`readonly name = 'default-gateway'`); else an
+/// `appName: '…'` option, which app types such as Svelte's and Vue's make the app instance's name
+/// (`new SvelteApp(options.appName, …)`, the name Bit registers). A file without an exported object: the first
+/// `name` property in it.
 fn app_name(src: &str) -> Option<String> {
-    property_string(src, "name").or_else(|| class_field_string(src, "name")).or_else(|| property_string(src, "appName"))
+    let opt = |key| app_option(src, key);
+    opt("name").or_else(|| class_field_string(src, "name")).or_else(|| opt("appName"))
 }
 
 /// The type an app of type `t` reports (`app.applicationType`): node and react apps set theirs; a generic
-/// bit-app has one only when its source sets `applicationType` (an options property or a class field).
+/// bit-app has one only when its source sets `applicationType` (an option of the exported options object, as
+/// [`app_name`] reads it, or a class field).
 fn application_type(t: &str, src: &str) -> Option<String> {
     match t {
         "node-app" => Some("node".into()),
         "react-app" => Some("react-common-js".into()),
-        "bit-app" => property_string(src, "applicationType").or_else(|| class_field_string(src, "applicationType")),
+        "bit-app" => app_option(src, "applicationType").or_else(|| class_field_string(src, "applicationType")),
         other => Some(other.into()),
     }
+}
+
+/// A string option of the app: a top-level property of the object the file exports ([`exported_object`]), or -
+/// no exported object found - the first such property anywhere in the file.
+fn app_option(src: &str, key: &str) -> Option<String> {
+    match exported_object(src) {
+        Some(obj) => property_string(&top_level_properties(&obj), key),
+        None => property_string(src, key),
+    }
+}
+
+/// The object literal (comments stripped, braces included) an app file exports as the app's options:
+/// `export default {…}`, `export default X.from({…})` / `new X({…})` / `export default X` where `X` is declared as
+/// one of those; else an `export const X = …` / `export const X: T = …` of one of those - the first whose type or
+/// constructor names an `App`, else the first.
+fn exported_object(src: &str) -> Option<String> {
+    let src = strip_comments(src);
+    for (i, _) in src.match_indices("export default") {
+        if !statement_start(&src, i) {
+            continue;
+        }
+        let expr = &src[i + "export default".len()..];
+        if let Some((obj, _)) = value_object(expr) {
+            return Some(obj.to_string());
+        }
+        let ident: String = expr.trim_start().chars().take_while(|c| is_ident_char(*c)).collect();
+        if let Some((obj, _)) = (!ident.is_empty()).then(|| declared_value(&src, &ident)).flatten().and_then(value_object) {
+            return Some(obj.to_string());
+        }
+    }
+    let mut first = None;
+    for kw in ["export const ", "export let ", "export var "] {
+        for (i, _) in src.match_indices(kw) {
+            if !statement_start(&src, i) {
+                continue;
+            }
+            let rest = &src[i + kw.len()..];
+            let name_len = rest.chars().take_while(|c| is_ident_char(*c)).map(char::len_utf8).sum::<usize>();
+            let Some(eq) = assignment(&rest[name_len..]) else { continue };
+            let annotation = &rest[name_len..name_len + eq];
+            let Some((obj, callee)) = value_object(&rest[name_len + eq + 1..]) else { continue };
+            if annotation.contains("App") || callee.contains("App") {
+                return Some(obj.to_string());
+            }
+            if first.as_ref().is_none_or(|(at, _)| i < *at) {
+                first = Some((i, obj.to_string()));
+            }
+        }
+    }
+    first.map(|(_, obj)| obj)
+}
+
+/// `at` starts a statement: the start of the file or a line, or after a `;` or `}`.
+fn statement_start(src: &str, at: usize) -> bool {
+    src[..at].trim_end_matches([' ', '\t']).chars().last().is_none_or(|c| matches!(c, '\n' | '\r' | ';' | '}'))
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The offset of the `=` that assigns a declaration's value in `s` (what follows a declared name: an optional type
+/// annotation, then `=`), not one of `=>`, `==`, `<=`, `>=`, `!=`, nor one inside the annotation's brackets.
+fn assignment(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0usize;
+    for (i, &c) in b.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| b[p]);
+        let next = b.get(i + 1).copied();
+        match c {
+            b'{' | b'(' | b'[' | b'<' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b'>' if prev != Some(b'=') => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return None,
+            b'=' if depth == 0 && !matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) && !matches!(next, Some(b'=' | b'>')) => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The value of a `const` / `let` / `var` `name` declared in `src`: the text after its `=`.
+fn declared_value<'a>(src: &'a str, name: &str) -> Option<&'a str> {
+    for kw in ["const ", "let ", "var "] {
+        for (i, _) in src.match_indices(kw) {
+            if src[..i].chars().last().is_some_and(is_ident_char) {
+                continue;
+            }
+            let rest = src[i + kw.len()..].trim_start();
+            let Some(after) = rest.strip_prefix(name) else { continue };
+            if after.chars().next().is_some_and(is_ident_char) {
+                continue;
+            }
+            if let Some(eq) = assignment(after) {
+                return Some(&after[eq + 1..]);
+            }
+        }
+    }
+    None
+}
+
+/// The object literal an expression starts with (after whitespace): `{…}`, or the first argument of a call
+/// `X.from({…})` / `new X({…})` / `defineX<T>({…})`; with the callee (empty for a bare literal).
+fn value_object(expr: &str) -> Option<(&str, &str)> {
+    let e = expr.trim_start();
+    if e.starts_with('{') {
+        return balanced(e).map(|o| (o, ""));
+    }
+    let e = e.strip_prefix("new ").map(str::trim_start).unwrap_or(e);
+    let callee_len = e.chars().take_while(|c| is_ident_char(*c) || *c == '.').map(char::len_utf8).sum::<usize>();
+    if callee_len == 0 {
+        return None;
+    }
+    let (callee, mut rest) = e.split_at(callee_len);
+    rest = rest.trim_start();
+    if rest.starts_with('<') {
+        let mut depth = 0usize;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            match c {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(i)
+        })?;
+        rest = rest[end + 1..].trim_start();
+    }
+    let arg = rest.strip_prefix('(')?.trim_start();
+    if !arg.starts_with('{') {
+        return None;
+    }
+    balanced(arg).map(|o| (o, callee))
+}
+
+/// The balanced `{…}` `s` starts with (string and template literals skipped).
+fn balanced(s: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// An object literal's own properties: its text with whatever is nested in it (objects, arrays, call arguments)
+/// blanked, line breaks kept, so a property found in it is a top-level one.
+fn top_level_properties(obj: &str) -> String {
+    let inner = obj.strip_prefix('{').and_then(|o| o.strip_suffix('}')).unwrap_or(obj);
+    let mut out = String::with_capacity(inner.len());
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = inner.chars();
+    let keep = |out: &mut String, c: char, depth: usize| out.push(if depth == 0 || c == '\n' { c } else { ' ' });
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            keep(&mut out, c, depth);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    keep(&mut out, n, depth);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                keep(&mut out, c, depth);
+            }
+            '{' | '[' | '(' => {
+                keep(&mut out, c, depth);
+                depth += 1;
+            }
+            '}' | ']' | ')' => {
+                depth = depth.saturating_sub(1);
+                keep(&mut out, c, depth);
+            }
+            _ => keep(&mut out, c, depth),
+        }
+    }
+    out
 }
 
 /// `[modifiers] key = '…'` on its own line (a class field).
@@ -647,7 +853,10 @@ fn default_export_class_source(dir: &Path, app_file: &str, src: &str) -> Option<
     [".ts", ".tsx", ".js", ".mjs", ".cjs"].iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))).find(|p| p.is_file()).and_then(|p| fs::read_to_string(p).ok())
 }
 
+/// The app's `port: <n>`, read as [`app_option`] reads a string option.
 fn app_port(src: &str) -> Option<u16> {
+    let scope = exported_object(src).map(|o| top_level_properties(&o));
+    let src = scope.as_deref().unwrap_or(src);
     let i = find_property(src, "port")?;
     let digits: String = src[i..].chars().skip_while(|c| c.is_whitespace()).take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -754,5 +963,39 @@ mod tests {
         assert_eq!(app_type_name("class C {\n  constructor(r) {\n    this.r = r;\n    _defineProperty(this, \"name\", 'bit-cloud');\n  }\n}").as_deref(), Some("bit-cloud"));
         assert_eq!(app_type_name("class C {\n  constructor() {\n    this.name = 'svc';\n  }\n}").as_deref(), Some("svc"));
         assert_eq!(app_type_name("export class C {\n  name = 'edge';\n}").as_deref(), Some("edge"));
+    }
+
+    /// The app's name, type and port come from the object the file exports, its own properties only: not from a
+    /// helper object above it, nor from an object nested in it.
+    #[test]
+    fn options_from_exported_object() {
+        // a named dev-server middleware above the typed options
+        let rspack = "import type { ReactRspackAppOptions } from '@acme/rspack';\n\nconst relayGuard = {\n  name: 'api-relay-guard',\n  path: '/api-relay',\n  port: 9999,\n  middleware: (req, res, next) => next(),\n};\n\nexport const MyApp: ReactRspackAppOptions = {\n  name: 'my-app',\n  entry: [require.resolve('./my-app.app-root')],\n  port: 3000,\n  devServer: { setupMiddlewares: (m) => [relayGuard, ...m] },\n};\n\nexport default MyApp;\n";
+        assert_eq!(app_name(rspack).as_deref(), Some("my-app"));
+        assert_eq!(app_port(rspack), Some(3000));
+        // `export default X.from({ … })` with a named helper above
+        let from = "const helper = { name: 'helper' };\nconst applicationType = { applicationType: 'nope' };\n\nexport default NodeApp.from({\n  name: 'api',\n  applicationType: 'svc',\n  main: './api.app-root.js',\n});";
+        assert_eq!(app_name(from).as_deref(), Some("api"));
+        assert_eq!(application_type("bit-app", from).as_deref(), Some("svc"));
+        // a nested `name` (a plugin's) isn't the app's: no top-level name, so `appName`
+        let nested = "export const App: Opts = {\n  plugins: [{ name: 'plugin' }, new P({ name: 'p2' })],\n  options: {\n    name: 'inner',\n  },\n  appName: 'outer-app',\n};";
+        assert_eq!(app_name(nested).as_deref(), Some("outer-app"));
+        assert_eq!(application_type("bit-app", "export default new App({\n  meta: { applicationType: 'inner' },\n});"), None);
+        // `export default new X({ … })`, and `export default X` of a `X.from({ … })` declaration
+        assert_eq!(app_name("const p = { name: 'proxy' };\nexport default new MyApp({ name: 'svc' });").as_deref(), Some("svc"));
+        assert_eq!(app_name("const p = { name: 'proxy' };\nconst app = SvelteApp.from({\n  appName: 'sv',\n});\nexport default app;").as_deref(), Some("sv"));
+        // an exported helper: the export whose type names an App wins
+        assert_eq!(app_name("export const guard = { name: 'guard' };\nexport const Web: ReactAppOptions = { name: 'web' };").as_deref(), Some("web"));
+        // a typed `const` (not exported) the file default-exports by name, after a named middleware with a `path`,
+        // and functions with object literals of their own above it
+        let typed_default = "const esmRequire = createRequire(import.meta.url);\nfunction readToken() {\n  return process.env.T;\n}\nconst apiRelay = {\n  context: ['/api-relay/graphql'],\n  target: 'https://api.example.com',\n  on: { proxyReq: (r) => r.setHeader('a', readToken()) },\n};\nfunction isAllowed(origin) {\n  return !origin;\n}\nconst relayGuard = {\n  name: 'api-relay-guard',\n  path: '/api-relay',\n  middleware: (req, res, next) => next(),\n};\n\nconst webApp: ReactRspackAppOptions = {\n  name: 'web-app',\n  clientRoot: esmRequire.resolve('./client.app-root.js'),\n  ssr: false,\n  deploy: Pages.deploy({ projectName: 'web-app', domains: { staging: 'pre.example.com' } }),\n  transformers: [\n    (c) => {\n      c.raw.devServer.setupMiddlewares = (m) => { m.unshift(relayGuard); return m; };\n      return c;\n    },\n  ],\n};\n\nexport default webApp;\n";
+        assert_eq!(app_name(typed_default).as_deref(), Some("web-app"));
+        // a type annotation with `=>` and `;` in it
+        assert_eq!(app_name("const h = { name: 'h' };\nexport const A: { f: () => void; name: string } = { name: 'a', f: () => {} };").as_deref(), Some("a"));
+        // no exported object: the first `name` in the file, as before
+        assert_eq!(app_name("const opts = {\n  name: 'plain',\n};\nmodule.exports = opts;").as_deref(), Some("plain"));
+        assert_eq!(application_type("bit-app", "const o = {\n  name: 'x',\n  applicationType: 'svc',\n};").as_deref(), Some("svc"));
+        // a commented-out export isn't one
+        assert_eq!(app_name("const a = { name: 'real' };\n// export default { name: 'old' };").as_deref(), Some("real"));
     }
 }
