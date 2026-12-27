@@ -501,6 +501,11 @@ body.resizing iframe { pointer-events: none; }
 .frame-empty { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 48px 24px; color: var(--fg2); background: var(--bg); }
 /* a preview frame shows once its page has loaded in the app's colour scheme (live-frame.tsx): never a white flash */
 .live-stage .frame iframe { opacity: 0; transition: opacity .18s; } .live-stage .frame iframe.shown { opacity: 1; }
+/* the previous page's frame, over the stage until the next one shows (live-frame.tsx) */
+.live-stage .frame { position: relative; }
+.live-stage .frame iframe.ghost { position: absolute; top: 0; left: 0; width: 100%; pointer-events: none; transition: none; }
+.live-stage:not(.fit) .frame iframe.ghost { height: 100%; }
+.live-stage .frame .ghost-empty { position: absolute; top: 0; left: 0; right: 0; display: flex; pointer-events: none; z-index: 1; }
 .comps { display: flex; flex: 1; min-height: 0; }
 .comp-list { width: 220px; flex: none; overflow: auto; border-right: 1px solid var(--line); padding: 10px 8px; }
 .comp-list-head { padding: 2px 8px 8px; }

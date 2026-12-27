@@ -61,17 +61,21 @@ function contentHeight(f: HTMLIFrameElement): number | undefined {
 /// background, which would otherwise fill the whole stage below short docs. A composition keeps the stage.
 export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src: string; title: string; toolbar?: React.ReactNode; fit?: boolean; empty?: React.ReactNode }) {
   const [vp, setVp] = useState<string>('100%');
-  const [loaded, setLoaded] = useState(false);
   const [nonce, setNonce] = useState(0);
+  // Each frame's state is its own (keyed by the frame): a new page's frame starts hidden in its first paint. Reset in
+  // an effect instead, the previous page's "shown" lasted that paint - a blank, white frame between two pages.
+  const fk = `${src}#${nonce}`;
+  const [loadedKey, setLoadedKey] = useState<string>();
+  const loaded = loadedKey === fk;
   // hidden (over the themed stage) until its page loaded and took the app's colour scheme: no white flash
-  const [shown, setShown] = useState(false);
-  const [height, setHeight] = useState<number>();
+  const [shownKey, setShownKey] = useState<string>();
+  const shown = shownKey === fk;
+  const [measured, setMeasured] = useState<{ k: string; h: number }>();
+  const height = measured?.k === fk ? measured.h : undefined;
   const frame = useRef<HTMLIFrameElement | null>(null);
-  useEffect(() => {
-    setLoaded(false);
-    setShown(false);
-    setHeight(undefined);
-  }, [src, nonce]);
+  // the last page shown stays over the stage until the next one shows: no empty stage between two units' previews
+  const [lastShown, setLastShown] = useState<{ fk: string; src: string; title: string; style?: React.CSSProperties; emptyNode?: React.ReactNode }>();
+  const ghost = !shown && lastShown && lastShown.fk !== fk ? lastShown : undefined;
   // follows the page as it renders and hot-reloads (the docs render after load, and grow as they do)
   useEffect(() => {
     if (!fit || !loaded) return;
@@ -80,7 +84,7 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
     if (!f || !win) return;
     const measure = () => {
       const h = contentHeight(f);
-      if (h !== undefined) setHeight(h);
+      if (h !== undefined) setMeasured((m) => (m?.k === fk && m.h === h ? m : { k: fk, h }));
     };
     measure();
     let ro: ResizeObserver | undefined;
@@ -106,14 +110,21 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
   }, [fit, loaded, src, nonce]);
   const fitted = fit && loaded && height !== undefined;
   // (only once the page had time to render: a docs page is empty for a moment after load)
-  const [settled, setSettled] = useState(false);
+  const [settledKey, setSettledKey] = useState<string>();
+  const settled = settledKey === fk;
   useEffect(() => {
-    setSettled(false);
     if (!loaded) return;
-    const t = setTimeout(() => setSettled(true), 1500);
+    const t = setTimeout(() => setSettledKey(fk), 1500);
     return () => clearTimeout(t);
-  }, [loaded, src, nonce]);
+  }, [loaded, fk]);
   const empty = fitted && settled && height === 0;
+  const frameStyle: React.CSSProperties | undefined = fitted ? (empty ? { height: 0, position: 'absolute' } : { height: Math.max(height!, 48) }) : undefined;
+  // (the shown page's size, for when it stays as the ghost)
+  useEffect(() => {
+    // (a page with nothing to show stays as what showed instead: the docs starter)
+    if (shown) setLastShown((l) => (l && l.fk === fk ? { ...l, style: frameStyle, emptyNode: empty ? emptyView : undefined } : l));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, fk, height, empty]);
   return (
     <div className="live">
       <div className="canvas-toolbar">
@@ -138,10 +149,14 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
       </div>
       <div className={`live-stage${vp === '100%' ? ' bleed' : ''}${fitted ? ' fit' : ''}`}>
         <div className="frame" style={{ width: vp }}>
+          {/* (siblings keyed by page, the previous first: the next is added after it, neither moves - a moved iframe
+              reloads) */}
+          {ghost && <iframe key={ghost.fk} src={ghost.src} title={ghost.title} className="shown ghost" style={ghost.style} tabIndex={-1} aria-hidden />}
+          {ghost?.emptyNode && <div className="ghost-empty" aria-hidden>{ghost.emptyNode}</div>}
           <iframe
             ref={frame}
-            style={fitted ? (empty ? { height: 0, position: 'absolute' } : { height: Math.max(height!, 48) }) : undefined}
-            key={`${src}#${nonce}`}
+            style={frameStyle}
+            key={fk}
             title={title}
             src={src}
             className={shown ? 'shown' : ''}
@@ -149,8 +164,11 @@ export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src:
               const f = e.currentTarget;
               matchScheme(f);
               // bitx's starting page is themed already; the preview shows once it has painted in the app's scheme
-              setLoaded(!starting(f));
-              requestAnimationFrame(() => setShown(true));
+              setLoadedKey(starting(f) ? undefined : fk);
+              requestAnimationFrame(() => {
+                setShownKey(fk);
+                setLastShown({ fk, src, title });
+              });
             }}
           />
           {empty && (emptyView ?? <div className="frame-empty"><b>Nothing to show</b></div>)}
