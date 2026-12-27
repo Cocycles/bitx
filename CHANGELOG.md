@@ -13,6 +13,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
+  `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
+  without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the
+  local scope without its files. Bit's runtime loads the env from there and doesn't fetch files for a version it
+  already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
+  older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
+  and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
   `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
