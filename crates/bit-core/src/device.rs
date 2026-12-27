@@ -125,19 +125,7 @@ pub fn public_key(key: &SigningKey) -> Result<String> {
 }
 
 fn write_private_file(path: &std::path::Path, contents: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        f.write_all(contents.as_bytes())?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, contents)?;
-    Ok(())
+    crate::platform::write_private(path, contents.as_bytes())
 }
 
 // ---- signing requests
