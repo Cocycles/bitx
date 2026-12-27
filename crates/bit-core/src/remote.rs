@@ -126,21 +126,10 @@ impl GlobalConfig {
         self.values.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect()
     }
 
-    /// Sets (`Some`) or deletes (`None`) a key in the file, read fresh so concurrent writers' other keys stay.
+    /// Sets (`Some`) or deletes (`None`) a key in the file, read fresh so concurrent writers' other keys stay. The
+    /// file can hold the token: written owner-only (0600, `platform::write_private`).
     pub fn write(key: &str, value: Option<&str>) -> anyhow::Result<()> {
-        let path = Self::config_dir().join("config.json");
-        let mut values: serde_json::Map<String, Value> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        match value {
-            Some(v) => {
-                values.insert(key.to_string(), Value::String(v.to_string()));
-            }
-            None => {
-                values.shift_remove(key);
-            }
-        }
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, serde_json::to_vec_pretty(&Value::Object(values))?)?;
-        Ok(())
+        write_config_key(&Self::config_dir().join("config.json"), key, value)
     }
 
     /// bit.cloud's domain (`cloud_domain`, default bit.cloud).
@@ -157,6 +146,20 @@ impl GlobalConfig {
             Some(d) => format!("https://api.{d}"),
         }
     }
+}
+
+/// [`GlobalConfig::write`] to the config file at `path`.
+fn write_config_key(path: &std::path::Path, key: &str, value: Option<&str>) -> Result<()> {
+    let mut values: serde_json::Map<String, Value> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    match value {
+        Some(v) => {
+            values.insert(key.to_string(), Value::String(v.to_string()));
+        }
+        None => {
+            values.shift_remove(key);
+        }
+    }
+    crate::platform::write_private(path, &serde_json::to_vec_pretty(&Value::Object(values))?)
 }
 
 /// `BITX_BIT_CLOUD=off` (sandboxed runs, the test suite): bit.cloud's registry is never asked, nor its API for
@@ -284,6 +287,41 @@ pub fn init_token_env(flag: Option<&str>) {
     }
 }
 
+/// A process that loads Bit's runtime (`node_env::engine_process`: `run`'s app host, the build pipeline, env data
+/// probes, `env get`) given bitx's saved login as BIT_CONFIG_USER_TOKEN, the variable Bit reads: without it Bit falls
+/// back to the legacy CLI's own config - an expired login, or none - and bit.cloud refuses its fetches. Never written
+/// into the legacy CLI's config (its own login stays). Nothing when the environment has a token (`init_token_env`
+/// passed it on already: it wins), with `BITX_BIT_CLOUD=off`, or when there's no login. Read once per process, and
+/// only by commands that start the runtime (the OS store's read isn't on every command's start).
+pub fn give_runtime_token(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    static LOGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    // (unit tests never see the developer's own login)
+    if cfg!(test) || env_token().is_some() || bit_cloud_off() {
+        return cmd;
+    }
+    match LOGIN.get_or_init(|| {
+        let t = GlobalConfig::load().login_token();
+        if let Some(t) = &t {
+            crate::diag::redact::register(t);
+        }
+        t
+    }) {
+        Some(t) => cmd.env(LEGACY_TOKEN_ENV, t),
+        None => cmd,
+    }
+}
+
+/// A hint for an error of Bit's runtime that reads as bit.cloud refusing it: a scope it couldn't fetch from ("the
+/// remote scope … was not found" is how bit.cloud's denial shows), a 401 / 403. None for anything else.
+pub fn runtime_auth_hint(error: &str) -> Option<&'static str> {
+    let lower = error.to_ascii_lowercase();
+    let refused = (lower.contains("remote scope") && lower.contains("was not found"))
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "401" || w == "403");
+    refused.then(|| crate::cmds!("bit.cloud may have refused access (an expired or missing login): try {BIT} login --refresh-token"))
+}
+
 /// `BIT_GLOBALS_DIR`, else `name` under ~/Library/Caches (macOS and Linux alike, legacy's layout); on Windows under
 /// %LOCALAPPDATA%, else `dot_name` in the home dir.
 fn globals_dir(name: &str, dot_name: &str) -> PathBuf {
@@ -312,7 +350,7 @@ fn import_legacy_config(config_dir: &std::path::Path) -> Result<()> {
     let Some(mut values) = std::fs::read(legacy.join("config.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Map<String, Value>>(&b).ok()) else {
         return Ok(());
     };
-    std::fs::create_dir_all(config_dir)?;
+    crate::platform::create_private_dir_all(config_dir)?;
     if let Some(token) = values.get("user.token").and_then(|t| t.as_str()).filter(|t| !t.is_empty()).map(String::from) {
         if crate::keychain::enabled() {
             match crate::keychain::token() {
@@ -333,12 +371,12 @@ fn import_legacy_config(config_dir: &std::path::Path) -> Result<()> {
     let remotes = legacy.join("global-remotes.json");
     let new_remotes = config_dir.join("global-remotes.json");
     if remotes.is_file() && !new_remotes.exists() {
-        std::fs::copy(&remotes, &new_remotes)?;
+        // (a remote's URL can carry credentials: owner-only, like the config)
+        crate::platform::write_private(&new_remotes, &std::fs::read(&remotes)?)?;
     }
-    // written last, through a temporary file: config.json existing is what marks the import done
-    let tmp = config_dir.join(format!("config.json.tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(values))?)?;
-    std::fs::rename(&tmp, config_dir.join("config.json"))?;
+    // written last, through a temporary file, owner-only (it can hold the token): config.json existing is what marks
+    // the import done
+    crate::platform::write_private(&config_dir.join("config.json"), &serde_json::to_vec_pretty(&Value::Object(values))?)?;
     crate::progress::log(&format!("config: imported the legacy CLI's config from {}", legacy.display()));
     Ok(())
 }
@@ -1220,6 +1258,12 @@ impl Remote {
                 let scopes = if failed.is_empty() { entry_scopes(entries) } else { failed.clone() };
                 bail!("{}", export_auth_error(&format!("bit.cloud refused the export: \"{}\"", said.trim()), &scopes));
             }
+            // a sign's push (`bitx sign --push`, origin `sign`): bit.cloud stores the objects, then runs its own sign
+            // step over them - a failure there isn't a failed store, and exporting again doesn't apply
+            let is_sign = serde_json::from_str::<Value>(&push_options).ok().is_some_and(|o| o["origin"] == "sign");
+            if is_sign {
+                bail!("{}", sign_push_error(&failed, &errors, end["message"].as_str().or(data["message"].as_str())));
+            }
             let mut msg = String::from("bit.cloud didn't complete the export");
             if !failed.is_empty() {
                 msg.push_str(&format!(" (failed scopes: {})", failed.join(", ")));
@@ -1449,6 +1493,22 @@ impl std::fmt::Display for ExportQueued {
 }
 
 impl std::error::Error for ExportQueued {}
+
+/// The error of a sign's push (`bitx sign --push`) bit.cloud answered with `isError`: with no failed scope, the
+/// objects were stored and bit.cloud's own sign step over them failed (legacy exits 1 as well); a failed scope wasn't
+/// stored.
+fn sign_push_error(failed: &[String], errors: &[String], message: Option<&str>) -> String {
+    let detail = if !errors.is_empty() && errors.iter().any(|e| !e.trim().is_empty() && e != "{}") {
+        format!(":\n  {}", errors.join("\n  "))
+    } else {
+        message.filter(|m| !m.is_empty()).map(|m| format!(": {m}")).unwrap_or_default()
+    };
+    if failed.is_empty() {
+        format!("bit.cloud stored the signed objects, but its sign step over them failed{detail}")
+    } else {
+        format!("bit.cloud didn't store the signed objects (failed scopes: {}){detail}", failed.join(", "))
+    }
+}
 
 /// An export's answer lost after its objects were sent (the connection dropped): bit.cloud may have stored
 /// it, or be storing it still - not a failed export.
@@ -2060,6 +2120,16 @@ mod push_options_tests {
         assert_eq!(super::push_options_header_from("update-dependencies", None), r#"{"origin":"update-dependencies"}"#);
         assert_eq!(super::push_options_header_from("tag", None), r#"{"origin":"tag"}"#);
     }
+
+    /// bit.cloud's sign step failing after it stored a sign's objects: said so, no export advice
+    #[test]
+    fn a_failed_sign_step_is_not_a_failed_store() {
+        let m = super::sign_push_error(&[], &[], Some("failed to sign components on bit.cloud"));
+        assert_eq!(m, "bit.cloud stored the signed objects, but its sign step over them failed: failed to sign components on bit.cloud");
+        assert!(!m.contains("export"));
+        let m = super::sign_push_error(&["org.s".into()], &["boom".into()], None);
+        assert!(m.starts_with("bit.cloud didn't store the signed objects (failed scopes: org.s)"), "{m}");
+    }
 }
 
 #[cfg(test)]
@@ -2399,5 +2469,42 @@ mod push_retry_tests {
         assert_eq!(rough_duration(Duration::from_secs(45)), "45s");
         assert_eq!(rough_duration(Duration::from_secs(300)), "5m");
         assert_eq!(rough_duration(Duration::from_secs(2 * 3600 + 5 * 60)), "2h 05m");
+    }
+}
+
+#[cfg(test)]
+mod token_store_tests {
+    /// A key written to the config: the file owner-only (0600) - an existing 0644 one too - in a 0700 directory it
+    /// creates, the other keys kept.
+    #[cfg(unix)]
+    #[test]
+    fn config_writes_are_owner_only_and_keep_other_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let base = std::env::temp_dir().join(format!("bitx-config-perms-{}", uuid::Uuid::new_v4().simple()));
+        let file = base.join("config").join("config.json");
+        super::write_config_key(&file, "user.name", Some("someone")).unwrap();
+        assert_eq!(mode(&base.join("config")), 0o700);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_config_key(&file, "user.token", Some("fake-token")).unwrap();
+        assert_eq!(mode(&file), 0o600);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v["user.name"], "someone");
+        assert_eq!(v["user.token"], "fake-token");
+        super::write_config_key(&file, "user.token", None).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({ "user.name": "someone" }));
+        assert_eq!(mode(&file), 0o600);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn runtime_auth_hint() {
+        for refused in ["the remote scope \"acme.design\" was not found", "Error: 401 Unauthorized", "status 403", "Forbidden"] {
+            assert!(super::runtime_auth_hint(refused).is_some_and(|h| h.contains("login --refresh-token")), "{refused}");
+        }
+        for other in ["Cannot find module 'react'", "component acme.design/button was not found", "hash a403b1"] {
+            assert!(super::runtime_auth_hint(other).is_none(), "{other}");
+        }
     }
 }
