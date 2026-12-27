@@ -69,8 +69,8 @@ pub struct SignReport {
     pub error: Option<String>,
     /// the packages the tag pipeline published (`name@version`)
     pub published: Vec<String>,
-    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (as it was asked for,
-    /// else its tag, else its hash)
+    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (as it was asked for, else
+    /// the tag of a tagged version, a snap's hash)
     pub objects: Vec<(ComponentId, String, RawObject)>,
     /// the build's workspace, when kept
     pub workspace: Option<PathBuf>,
@@ -204,8 +204,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         match v.value["buildStatus"].as_str() {
             Some(SKIPPED) => report.skipped.push(id),
             Some(SUCCEED) if !opts.rebuild => report.skipped.push(id),
-            // (the version as it was asked for - Ripple's and legacy's `id@<version>`, a lane snap by its hash even when
-            // main tagged it - else its tag, else its hash)
+            // (named as asked for - `id@1.0.0`, a snap's hash; else the head's tag, or its hash)
             _ => {
                 let named = ver.filter(|v| !v.is_empty() && v != "latest").unwrap_or_else(|| model.tag_of(&hash).unwrap_or_else(|| hash.clone()));
                 versions.push((id, named, hash))
