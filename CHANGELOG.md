@@ -26,6 +26,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   changed class is compared member by member - protected and static members and its constructor's parameters too.
   A non-exported `_`-named type that an export includes counts like any other, and an internal `_` export that
   narrowed is compared through the public exports naming it.
+- `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
+  bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
+  tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
+  sign step does fail, the error says the objects were stored and the sign step failed (still exit code 1, as legacy),
+  instead of "0 components stored, export again".
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
   `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is

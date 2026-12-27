@@ -69,8 +69,9 @@ pub struct SignReport {
     pub error: Option<String>,
     /// the packages the tag pipeline published (`name@version`)
     pub published: Vec<String>,
-    /// the signed Versions as signed, for `--push`
-    pub objects: Vec<(ComponentId, RawObject)>,
+    /// the signed Versions as signed, for `--push`: each with its version as legacy names it (as it was asked for, else
+    /// the tag of a tagged version, a snap's hash)
+    pub objects: Vec<(ComponentId, String, RawObject)>,
     /// the build's workspace, when kept
     pub workspace: Option<PathBuf>,
     /// the build's tasks as they ran (each with its components' errors), in order
@@ -203,7 +204,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
         match v.value["buildStatus"].as_str() {
             Some(SKIPPED) => report.skipped.push(id),
             Some(SUCCEED) if !opts.rebuild => report.skipped.push(id),
-            _ => versions.push((id, ver.unwrap_or_else(|| hash.clone()), hash)),
+            // (named as asked for - `id@1.0.0`, a snap's hash; else the head's tag, or its hash)
+            _ => {
+                let named = ver.filter(|v| !v.is_empty() && v != "latest").unwrap_or_else(|| model.tag_of(&hash).unwrap_or_else(|| hash.clone()));
+                versions.push((id, named, hash))
+            }
         }
     }
     if versions.is_empty() {
@@ -418,10 +423,10 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     report.published = build.built.iter().map(|(_, p)| p.clone()).collect();
     let who = crate::lane::Identity::load(scope_dir);
-    for (id, _, hash) in &versions {
+    for (id, named, hash) in &versions {
         let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
-        report.objects.push((id.clone(), obj));
+        report.objects.push((id.clone(), named.clone(), obj));
         report.signed.push((id.clone(), hash.clone()));
     }
     report.build_status = status.to_string();
@@ -429,7 +434,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // (tasks skipped) never reaches bit.cloud: only a scope directory or a self-hosted scope server (tests)
     if opts.push && (opts.partial || !opts.tasks.is_empty()) {
         let flag = if opts.partial { "--partial" } else { "--tasks" };
-        for (id, _) in &report.objects {
+        for (id, _, _) in &report.objects {
             if matches!(crate::export::resolve_target_in(scope_dir, &id.scope)?, crate::export::Target::Hub) {
                 bail!("{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})");
             }
