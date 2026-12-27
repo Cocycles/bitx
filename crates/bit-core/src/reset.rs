@@ -29,8 +29,9 @@ pub struct ResetReport {
 /// Reset `patterns` (ids, names or Bit patterns: `scope/*`, `scope/**`), or every component with local snaps when `all`.
 /// `head_only` undoes just the latest local snap of each.
 /// `bitx reset --soft` (legacy's): what `bitx tag --soft` recorded is dropped (.bitmap `nextVersion`), for the
-/// matching components or all. Returns the components it was dropped from.
-pub fn reset_soft(ws: &Workspace, patterns: &[String]) -> Result<Vec<ComponentId>> {
+/// matching components or all. Returns the components it was dropped from, and (manifest mode) the manifests put back
+/// to before those soft tags wrote their versions into them.
+pub fn reset_soft(ws: &Workspace, patterns: &[String]) -> Result<(Vec<ComponentId>, crate::workspace::tag_manifests::Restored)> {
     let mut bitmap = ws.bitmap()?;
     let mut out = Vec::new();
     for e in bitmap.entries.iter_mut() {
@@ -42,10 +43,14 @@ pub fn reset_soft(ws: &Workspace, patterns: &[String]) -> Result<Vec<ComponentId
             out.push(id);
         }
     }
+    let mut manifests = crate::workspace::tag_manifests::Restored::default();
     if !out.is_empty() {
         ws.write_bitmap(&bitmap)?;
+        if ws.is_manifest_mode() {
+            manifests = crate::workspace::tag_manifests::restore_soft(&ws.scope_path, &ws.root, &bitmap, &out)?;
+        }
     }
-    Ok(out)
+    Ok((out, manifests))
 }
 
 /// `bitx reset --never-exported` (legacy's): every component of the current lane that was never exported

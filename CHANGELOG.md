@@ -36,7 +36,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
   Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
   the tag left it goes back whole. In one edited since, only the version goes back. A version changed since the tag
-  stays as it is, and reset says so. The message now names the files it put back.
+  stays as it is, and reset says so. The message now names the files it put back. `reset --soft` does the same for
+  the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts back what
+  the soft tag wrote.
 - The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
   (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
   written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written

@@ -1085,7 +1085,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let mut notes = Vec::new();
         if ws.is_manifest_mode() {
             let planned: Vec<(ComponentId, String)> = soft.iter().filter_map(|x| Some((x.id.clone(), x.tag.clone()?))).filter(|(_, v)| Semver::parse(v).is_some()).collect();
+            // (each one's manifest version before, for `bitx reset --soft`)
+            let tagged: Vec<crate::workspace::tag_manifests::Tagged> = planned
+                .iter()
+                .filter_map(|(id, v)| {
+                    let dir = bitmap.entries.iter().find(|e| e.id() == *id)?.root_dir().to_string();
+                    Some(crate::workspace::tag_manifests::Tagged { id: id.clone(), hash: String::new(), from: crate::workspace::manifest_version::read(&ws.root, &dir), to: v.clone() })
+                })
+                .collect();
             let written = crate::workspace::manifest_version::write(&ws.root, &bitmap, &planned)?;
+            if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &written, &tagged, &crate::workspace::tag_manifests::staged(&ws.scope_path), true)? {
+                std::fs::write(path, content)?;
+            }
             for (path, content) in &written.files {
                 std::fs::write(path, content)?;
                 manifests.push(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
@@ -2513,7 +2524,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         .filter_map(|sn| Some(crate::workspace::tag_manifests::Tagged { id: sn.id.clone(), hash: sn.hash.clone(), from: manifest_before.get(&sn.id)?.clone(), to: sn.tag.clone()? }))
         .collect();
     let staged_hashes: std::collections::HashSet<String> = staged.lines().map(String::from).collect();
-    if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &manifest_edits, &tagged_manifests, &staged_hashes)? {
+    if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &bitmap, &manifest_edits, &tagged_manifests, &staged_hashes, false)? {
         txn.file(path, content);
     }
     let manifest_notes = manifest_edits.notes.clone();

@@ -1,7 +1,7 @@
 //! A manifest-mode workspace (bit.lock, no .bitmap) undoing its own work: `bitx reset` puts back the versions a tag
 //! wrote into the manifests (pyproject.toml, package.json, Cargo.toml and Cargo.lock, pom.xml, and the pins other
-//! packages have on them) without touching what was edited since; `lane merge` saves bit.lock and the lane state
-//! for `lane merge-abort`, which puts the workspace back.
+//! packages have on them) without touching what was edited since, and `reset --soft` those of a soft tag; `lane
+//! merge` saves bit.lock and the lane state for `lane merge-abort`, which puts the workspace back.
 
 use crate::common;
 
@@ -182,6 +182,67 @@ fn reset_puts_back_pom_versions_and_the_pins_on_them() {
     h.bit("reset --all");
     assert_eq!(h.read("libs/money/pom.xml"), money);
     assert_eq!(h.read("services/billing/pom.xml"), billing);
+}
+
+/// `tag --soft` writes the versions it plans; `reset --soft` drops the plan and puts them back
+#[test]
+fn reset_soft_puts_back_the_versions_a_soft_tag_wrote() {
+    let h = python_workspace();
+    h.bit("tag --soft -m planned");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\" # the release"));
+    assert!(h.read("py/billing/pyproject.toml").contains("\"acme-money==1.2.1\""));
+    let out = common::strip_ansi(&h.bit("reset --soft"));
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+    assert!(out.contains("py/money/pyproject.toml"), "{out}");
+}
+
+/// a second soft tag over the first: `reset --soft` puts back what was there before both
+#[test]
+fn reset_soft_after_two_soft_tags_puts_back_the_original() {
+    let h = python_workspace();
+    h.bit("tag --soft -m planned");
+    h.bit("tag --soft --minor -m revised");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.3.0\""), "{}", h.read("py/money/pyproject.toml"));
+    h.bit("reset --soft");
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+}
+
+/// edits after the soft tag stay; a version changed since stays, with a warning
+#[test]
+fn reset_soft_keeps_edits_and_changed_versions() {
+    let h = python_workspace();
+    h.bit("tag --soft -m planned");
+    let money = h.read("py/money/pyproject.toml").replace("# the release\n", "# the release\ndependencies = [\"attrs>=23\"]\n");
+    h.write("py/money/pyproject.toml", &money);
+    let billing = h.read("py/billing/pyproject.toml").replace("0.1.1", "0.9.0");
+    h.write("py/billing/pyproject.toml", &billing);
+    let out = common::strip_ansi(&h.bit("reset --soft"));
+    assert_eq!(h.read("py/money/pyproject.toml"), "[project]\nname = \"acme-money\"\nversion = \"1.2.0\" # the release\ndependencies = [\"attrs>=23\"]\n");
+    let billing = h.read("py/billing/pyproject.toml");
+    assert!(billing.contains("version = \"0.9.0\"") && billing.contains("\"acme-money==1.2.0\""), "{billing}");
+    assert!(out.contains("my-scope/billing: its manifest says 0.9.0, changed since the tag: left as is"), "{out}");
+}
+
+/// the soft tag made real (`tag --persist`) owns what the soft tag wrote: a reset of it puts the files back, once
+#[test]
+fn reset_after_persisting_a_soft_tag_puts_back_what_the_soft_tag_wrote() {
+    let h = python_workspace();
+    h.bit("tag --soft -m planned");
+    h.bit("tag --persist=skip-build");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\""));
+    assert_eq!(lock_version(&h, "py/money"), "1.2.1");
+    // nothing left for reset --soft: the soft tag is a tag now
+    let out = common::strip_ansi(&h.bit("reset --soft"));
+    assert!(out.contains("no soft-tags to reset"), "{out}");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\""));
+    h.bit("reset --all");
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+    // the record went with the reset: a new tag starts from the manifest again
+    let out = h.bit("tag -m again");
+    assert!(out.contains("1.2.1"), "{out}");
 }
 
 /// The projects snapped on a lane (never tagged on main, nothing exported: a fresh repo trying a change), back

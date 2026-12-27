@@ -2657,7 +2657,7 @@ pub fn reset(ids: &[String], all: bool, head: bool, force: bool) -> Result<()> {
 
 /// What a reset did to the workspace's files: none, except (manifest mode) the versions the reset tags had written
 /// into the manifests, put back - and those changed since, kept.
-fn print_reset_files(st: &Style, m: &bit_core::workspace::tag_manifests::Restored) {
+pub(crate) fn print_reset_files(st: &Style, m: &bit_core::workspace::tag_manifests::Restored) {
     for (id, v) in &m.kept {
         println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{id}: its manifest says {v}, changed since the tag: left as is")));
     }
