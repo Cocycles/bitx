@@ -802,6 +802,11 @@ impl Previews {
                 }
                 break;
             }
+            // stopped with bitx (the terminal's Ctrl-C reaches it too, often a moment before bitx's handler has run):
+            // not a failure - nothing to report on the way out
+            if interrupted(&server) {
+                return;
+            }
             let mut st = server.state.lock().unwrap();
             if st.failed.is_none() {
                 let log = super::console::get().log_path().map(|p| format!(" (log: {})", p.display())).unwrap_or_default();
@@ -1110,6 +1115,30 @@ fn settled_failure(err: &str) -> bool {
     // a package by name (`@teambit/builder`, `react`), not a file inside one (`pkg/dist/index.js`)
     let parts = module.split('/').count();
     bare && parts <= if module.starts_with('@') { 2 } else { 1 }
+}
+
+/// Whether a dev server that just exited went with bitx: bitx is shutting down (looked at again a moment later -
+/// both got the Ctrl-C at once), or it died of SIGINT / exited 130 (a Ctrl-C bitx's handler hasn't seen yet)
+fn interrupted(server: &Server) -> bool {
+    let by_ctrl_c = {
+        let mut st = server.state.lock().unwrap();
+        st.child.as_mut().and_then(|c| c.try_wait().ok().flatten()).is_some_and(|status| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal() == Some(libc::SIGINT) || status.code() == Some(130)
+            }
+            #[cfg(not(unix))]
+            {
+                status.code() == Some(130) || status.code() == Some(-1073741510)
+            }
+        })
+    };
+    if by_ctrl_c || crate::children::shutting_down() {
+        return true;
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    crate::children::shutting_down()
 }
 
 /// The name of `env`'s dev-server caches: the env id with what a directory name can't hold as `_`

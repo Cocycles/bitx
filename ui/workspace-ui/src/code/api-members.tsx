@@ -90,7 +90,7 @@ function rest(m: ApiMember): string {
   // (a namespace's member: its module's export line, `export default object`, `export const x: T`)
   let sig = m.signature.replace(/^export\s+(default\s+)?/, '').replace(/^(declare\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+/, '');
   sig = sig.replace(/^(static\s+|async\s+|readonly\s+|get\s+|set\s+)+/, '');
-  if (m.value) return m.value;
+  if (m.value) return m.value.replace(/\s+/g, ' ');
   if (m.kind === 'constructor') sig = sig.replace(/^constructor/, '');
   else if (sig.startsWith(m.name)) sig = sig.slice(m.name.length);
   return sig.trim();
@@ -113,7 +113,7 @@ function MemberRow({ m, open }: { m: ApiMember; open: (type: string) => void }) 
       </button>
       {expanded && (
         <div className={s.rowBody}>
-          <pre className="sig-block">{highlight(m.value ? `${m.name} = ${m.value}` : m.signature, 'ts', open)}</pre>
+          <pre className="sig-block">{highlight(m.value ? `${m.name === 'default' ? 'export default' : `${m.name} =`} ${m.value}` : m.signature, 'ts', open)}</pre>
           {m.doc ? <DocComment doc={m.doc} compact /> : <div className={s.noDocLong}>No doc comment. Add a <code>/** … */</code> above it in the source.</div>}
         </div>
       )}

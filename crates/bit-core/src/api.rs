@@ -1702,56 +1702,23 @@ fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMe
     ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
 }
 
-/// An object literal's value at a glance, one level deep: literals as written, arrays by length, nested objects and
-/// functions elided (`{ name: 'checkbox', type: 'object', fields: [6] }`); None for anything but an object literal.
+/// An exported object literal as written (nested objects and arrays included: a schema's fields are what it's
+/// for), capped at [`VALUE_MAX`] characters; None for anything but an object literal. The app shows it on one line,
+/// and whole when opened.
 fn value_preview(e: &Expr) -> Option<String> {
     let obj = match e {
-        Expr::Object(o) => o,
+        Expr::Object(_) => e,
         Expr::TsAs(a) => return value_preview(&a.expr),
         Expr::TsSatisfies(s) => return value_preview(&s.expr),
         Expr::TsConstAssertion(a) => return value_preview(&a.expr),
         Expr::Paren(p) => return value_preview(&p.expr),
         _ => return None,
     };
-    let short = |v: &Expr| -> String {
-        match v {
-            Expr::Lit(l) => {
-                let t = one_line(&code(l));
-                if t.chars().count() > 40 { format!("{}…", t.chars().take(40).collect::<String>()) } else { t }
-            }
-            Expr::Array(a) => format!("[{}]", a.elems.len()),
-            Expr::Object(_) => "{…}".into(),
-            Expr::Arrow(_) | Expr::Fn(_) => "ƒ".into(),
-            Expr::Ident(i) => i.sym.to_string(),
-            other => expr_kind(other).to_string(),
-        }
-    };
-    let mut parts = Vec::new();
-    for p in &obj.props {
-        parts.push(match p {
-            PropOrSpread::Spread(s) => format!("...{}", one_line(&code(&*s.expr))),
-            PropOrSpread::Prop(p) => match &**p {
-                Prop::Shorthand(i) => i.sym.to_string(),
-                Prop::KeyValue(kv) => format!("{}: {}", prop_name(&kv.key), short(&kv.value)),
-                Prop::Method(m) => format!("{}()", prop_name(&m.key)),
-                Prop::Getter(g) => format!("get {}", prop_name(&g.key)),
-                Prop::Setter(s) => format!("set {}", prop_name(&s.key)),
-                Prop::Assign(a) => a.key.sym.to_string(),
-            },
-        });
-    }
-    let mut out = String::from("{ ");
-    for (i, part) in parts.iter().enumerate() {
-        if out.len() + part.len() > 240 {
-            out.push_str(&format!("… {} more ", parts.len() - i));
-            break;
-        }
-        out.push_str(part);
-        out.push_str(if i + 1 < parts.len() { ", " } else { " " });
-    }
-    out.push('}');
-    Some(out)
+    let text = code(obj);
+    Some(if text.chars().count() > VALUE_MAX { format!("{}\n// … ({} more characters)", text.chars().take(VALUE_MAX).collect::<String>(), text.chars().count() - VALUE_MAX) } else { text })
 }
+
+const VALUE_MAX: usize = 20_000;
 
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).

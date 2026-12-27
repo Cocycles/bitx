@@ -61,7 +61,7 @@ export function ApiTab({ u, api, contract }: { u: UnitDetails; api?: Api; contra
               </div>
               {i.doc ? <DocComment doc={i.doc} /> : (i.members?.length ?? 0) === 0 && i.summary && i.summary !== i.signature && <div className="muted small">{i.summary}</div>}
               {(i.members?.length ?? 0) > 0 ? <ItemWithMembers item={i} u={u} exported={exported} /> : <Signature item={i} u={u} exported={exported} />}
-              {i.value && <pre className="sig-block">{i.value}</pre>}
+              {i.value && <pre className="sig-block">{highlight(i.value, 'ts', () => {})}</pre>}
             </div>
           ))}
         </section>
