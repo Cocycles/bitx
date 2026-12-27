@@ -536,8 +536,8 @@ fn api_of(ui: &Ui, c: &Comp) -> Value {
         // (members and docs: the API tab lists a class's methods one by one, each with what its comment says)
         "items": api.items.iter().map(|i| json!({
             "name": i.name, "kind": i.kind, "signature": i.signature, "summary": i.summary, "file": i.file, "typeOnly": i.type_only,
-            "doc": i.doc, "release": i.release,
-            "members": i.members.iter().map(|m| json!({ "name": m.name, "kind": m.kind, "signature": m.signature, "static": m.is_static, "internal": m.internal, "from": m.from, "release": m.release, "doc": m.doc })).collect::<Vec<_>>(),
+            "doc": i.doc, "release": i.release, "value": i.value,
+            "members": i.members.iter().map(|m| json!({ "name": m.name, "kind": m.kind, "signature": m.signature, "static": m.is_static, "internal": m.internal, "from": m.from, "release": m.release, "doc": m.doc, "value": m.value })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "problems": api.problems,
     })

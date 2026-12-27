@@ -48,8 +48,8 @@ export type WorkspaceInfo = { name: string; icon: string; scope: string; lane: s
 export type Me = { username: string; displayName: string | null; image: string | null } | null;
 export type UnitsGraph ={ edges: { source: string; target: string; lifecycle: string }[] };
 /** a class's or interface's member, one line; `doc`: its doc comment's text */
-export type ApiMember = { name: string; kind: string; signature: string; static: boolean; internal: boolean; from: string | null; release: string | null; doc: string | null };
-export type ApiItem = { name: string; kind: string; signature: string; summary: string; file: string; typeOnly: boolean; doc?: string | null; release?: string | null; members?: ApiMember[] };
+export type ApiMember = { name: string; kind: string; signature: string; static: boolean; internal: boolean; from: string | null; release: string | null; doc: string | null; value?: string | null };
+export type ApiItem = { name: string; kind: string; signature: string; summary: string; file: string; typeOnly: boolean; doc?: string | null; release?: string | null; members?: ApiMember[]; value?: string | null };
 export type Api = { mainFile: string; items: ApiItem[]; problems: [string, string][] };
 export type ApiChange = { name: string; kind: string; change: string; before?: string; after?: string; verdict: 'breaking' | 'feature' | 'compatible' | 'review' | string; reason?: string };
 export type Contract = { base: string | null; exports: number; breaking: number; feature: number; review: number; changes: ApiChange[] };

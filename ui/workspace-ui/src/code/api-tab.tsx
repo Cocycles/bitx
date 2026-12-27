@@ -8,6 +8,9 @@ import { ListSkeleton } from '../shell/skeleton';
 import { DocComment } from './doc-comment';
 import { Members, isAspectClass } from './api-members';
 
+/// a group of exports by kind: `export * as ns` is a namespace (a "module" is the unit's own kind, in its header)
+const kindTitle = (kind: string) => (kind === 'aspect runtime' ? 'aspect runtime' : kind === 'module' ? 'namespaces' : kind === 'class' ? 'classes' : `${kind}s`);
+
 export function ApiTab({ u, api, contract }: { u: UnitDetails; api?: Api; contract?: Contract }) {
   const focus = useSearch().get('type');
   if (!api) return <ListSkeleton />;
@@ -47,7 +50,7 @@ export function ApiTab({ u, api, contract }: { u: UnitDetails; api?: Api; contra
       </div>
       {sorted.map(([kind, items]) => (
         <section key={kind}>
-          <div className="eyebrow">{kind === 'aspect runtime' ? 'aspect runtime' : `${kind}s`}</div>
+          <div className="eyebrow">{kindTitle(kind)}</div>
           {items.map((i) => (
             <div key={i.name} id={`api-${i.name}`} className={`api-item${focus === i.name ? ' focus' : ''}${changedNames.has(i.name) ? ' ' + changedNames.get(i.name) : ''}`}>
               <div className="api-name">
@@ -58,6 +61,7 @@ export function ApiTab({ u, api, contract }: { u: UnitDetails; api?: Api; contra
               </div>
               {i.doc ? <DocComment doc={i.doc} /> : (i.members?.length ?? 0) === 0 && i.summary && i.summary !== i.signature && <div className="muted small">{i.summary}</div>}
               {(i.members?.length ?? 0) > 0 ? <ItemWithMembers item={i} u={u} exported={exported} /> : <Signature item={i} u={u} exported={exported} />}
+              {i.value && <pre className="sig-block">{i.value}</pre>}
             </div>
           ))}
         </section>
@@ -83,9 +87,13 @@ function ItemWithMembers({ item, u, exported }: { item: ApiItem; u: UnitDetails;
     <>
       <Members item={item} open={open} />
       {types.length > 0 && <TypeStack u={u} exported={exported} initial={types} key={types.join(',')} onClose={(n) => setTypes((t) => t.filter((x) => x !== n))} />}
-      <button className="more" onClick={() => setFull(!full)}>
-        {full ? 'hide the full declaration' : 'show the full declaration'}
-      </button>
+      {/* (a one-line declaration - a namespace's `export * as ns from …` - has nothing more to show) */}
+      {item.signature.includes('\n') && (
+        <button className="more" onClick={() => setFull(!full)}>
+          {full ? 'hide the full declaration' : 'show the full declaration'}
+        </button>
+      )}
+      {!item.signature.includes('\n') && item.kind === 'module' && <div className="muted small mono">{item.signature}</div>}
       {full && <pre className="sig-block">{highlight(item.signature, 'ts', open)}</pre>}
     </>
   );

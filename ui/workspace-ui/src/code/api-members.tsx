@@ -44,8 +44,14 @@ function groups(item: ApiItem): Group[] {
   ].filter((g) => g.members.length);
 }
 
+/// a namespace's members are its module's exports: one group, named for that
+const namespaceGroups = (item: ApiItem): Group[] => {
+  const ms = (item.members ?? []).filter((m) => !m.internal);
+  return ms.length ? [{ title: 'Exports', members: ms }] : [];
+};
+
 export function Members({ item, open }: { item: ApiItem; open: (type: string) => void }) {
-  const gs = groups(item);
+  const gs = item.kind === 'module' ? namespaceGroups(item) : groups(item);
   if (!gs.length) return null;
   return (
     <div className={s.members}>
@@ -81,7 +87,10 @@ function MemberGroup({ g, open }: { g: Group; open: (type: string) => void }) {
 
 /// `registerRooms(rooms: Room[]): void` → its parameters and return, without the name (and `async`, `static`)
 function rest(m: ApiMember): string {
-  let sig = m.signature.replace(/^(static\s+|async\s+|readonly\s+|get\s+|set\s+)+/, '');
+  // (a namespace's member: its module's export line, `export default object`, `export const x: T`)
+  let sig = m.signature.replace(/^export\s+(default\s+)?/, '').replace(/^(declare\s+)?(const|let|var|function|class|interface|type|enum|namespace)\s+/, '');
+  sig = sig.replace(/^(static\s+|async\s+|readonly\s+|get\s+|set\s+)+/, '');
+  if (m.value) return m.value;
   if (m.kind === 'constructor') sig = sig.replace(/^constructor/, '');
   else if (sig.startsWith(m.name)) sig = sig.slice(m.name.length);
   return sig.trim();
@@ -104,7 +113,7 @@ function MemberRow({ m, open }: { m: ApiMember; open: (type: string) => void }) 
       </button>
       {expanded && (
         <div className={s.rowBody}>
-          <pre className="sig-block">{highlight(m.signature, 'ts', open)}</pre>
+          <pre className="sig-block">{highlight(m.value ? `${m.name} = ${m.value}` : m.signature, 'ts', open)}</pre>
           {m.doc ? <DocComment doc={m.doc} compact /> : <div className={s.noDocLong}>No doc comment. Add a <code>/** … */</code> above it in the source.</div>}
         </div>
       )}

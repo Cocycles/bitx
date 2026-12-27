@@ -60,6 +60,9 @@ pub struct ApiItem {
     /// API. Never compared - a reworded comment isn't an API change
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    /// an exported object literal's value at a glance, for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -81,7 +84,9 @@ pub struct ApiMember {
     pub release: Option<String>,
     /// its doc comment's text, as an item's (never compared)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc: Option<String>,
+    pub doc: Option<String>,    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -846,7 +851,7 @@ impl Extractor {
                 ModuleDecl::ExportDefaultExpr(e) => {
                     let item = match &*e.expr {
                         Expr::Ident(i) => self.binding_item(path, &bindings, &i.sym, "default"),
-                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() }),
+                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), value: value_preview(expr), ..Default::default() }),
                     };
                     if let Some(item) = item {
                         push(&mut out, item);
@@ -1142,7 +1147,7 @@ fn module_members(items: &[ApiItem]) -> Vec<ApiMember> {
         .filter(|i| !i.name.starts_with("* from "))
         .map(|i| {
             let summary = if i.summary.is_empty() { one_line(&i.signature) } else { one_line(&i.summary) };
-            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), ..member(i.name.clone(), &i.kind, summary, false) }
+            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), doc: i.doc.clone(), value: i.value.clone(), ..member(i.name.clone(), &i.kind, summary, false) }
         })
         .collect()
 }
@@ -1695,6 +1700,57 @@ fn prop_name(k: &PropName) -> String {
 
 fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMember {
     ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
+}
+
+/// An object literal's value at a glance, one level deep: literals as written, arrays by length, nested objects and
+/// functions elided (`{ name: 'checkbox', type: 'object', fields: [6] }`); None for anything but an object literal.
+fn value_preview(e: &Expr) -> Option<String> {
+    let obj = match e {
+        Expr::Object(o) => o,
+        Expr::TsAs(a) => return value_preview(&a.expr),
+        Expr::TsSatisfies(s) => return value_preview(&s.expr),
+        Expr::TsConstAssertion(a) => return value_preview(&a.expr),
+        Expr::Paren(p) => return value_preview(&p.expr),
+        _ => return None,
+    };
+    let short = |v: &Expr| -> String {
+        match v {
+            Expr::Lit(l) => {
+                let t = one_line(&code(l));
+                if t.chars().count() > 40 { format!("{}…", t.chars().take(40).collect::<String>()) } else { t }
+            }
+            Expr::Array(a) => format!("[{}]", a.elems.len()),
+            Expr::Object(_) => "{…}".into(),
+            Expr::Arrow(_) | Expr::Fn(_) => "ƒ".into(),
+            Expr::Ident(i) => i.sym.to_string(),
+            other => expr_kind(other).to_string(),
+        }
+    };
+    let mut parts = Vec::new();
+    for p in &obj.props {
+        parts.push(match p {
+            PropOrSpread::Spread(s) => format!("...{}", one_line(&code(&*s.expr))),
+            PropOrSpread::Prop(p) => match &**p {
+                Prop::Shorthand(i) => i.sym.to_string(),
+                Prop::KeyValue(kv) => format!("{}: {}", prop_name(&kv.key), short(&kv.value)),
+                Prop::Method(m) => format!("{}()", prop_name(&m.key)),
+                Prop::Getter(g) => format!("get {}", prop_name(&g.key)),
+                Prop::Setter(s) => format!("set {}", prop_name(&s.key)),
+                Prop::Assign(a) => a.key.sym.to_string(),
+            },
+        });
+    }
+    let mut out = String::from("{ ");
+    for (i, part) in parts.iter().enumerate() {
+        if out.len() + part.len() > 240 {
+            out.push_str(&format!("… {} more ", parts.len() - i));
+            break;
+        }
+        out.push_str(part);
+        out.push_str(if i + 1 < parts.len() { ", " } else { " " });
+    }
+    out.push('}');
+    Some(out)
 }
 
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
