@@ -48,8 +48,9 @@ Top-level signatures are the language's own, for example:
 
 The tab groups a class's members by tsserver's quick-info prefix. A member without that prefix isn't listed at all. So a
 member's signature is `(kind) Owner.<name><the rest of its declaration after the name>`, on one line, for example
-`(method) Money.add(other: 'Money') -> 'Money'` or `(property) Money.cents: long`. Decorators and receivers (`self`,
-`&self`, `&mut self`, `self: Box<Self>`, `cls`) are left out of it. The declaration as written stays in
+`(method) Money.add(other: 'Money') -> 'Money'` or `(property) Money.cents: long`. Decorators and receivers are left out of it:
+Rust's `self` forms (`self`, `&self`, `&mut self`, `self: Box<Self>`), and the first parameter of a Python method,
+class method or property. A Python static method's parameters, and Java's and Kotlin's, are all kept. The declaration as written stays in
 `native.declaration`.
 
 Every callable member is a `(method)`, because the tab renders parameters and return types only in its methods group.
@@ -82,7 +83,8 @@ and the task records a warning:
 2. Also without parameters, doc comments and `native` (in `api.json`: without `reference` and `doc`).
 
 A reader that fails (a panic, or Python's reader running past `BITX_PYTHON_API_TIMEOUT`, default 60 seconds) is a warning on the
-task. The component is built without the schema.
+task. The component is built without the schema. In a build, each component's Python read has its own time limit:
+one that runs past it doesn't skip the reads after it.
 
 ## What renders today and what waits for the UI
 

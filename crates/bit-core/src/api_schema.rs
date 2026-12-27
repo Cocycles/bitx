@@ -267,16 +267,37 @@ fn word_at(s: &str, i: usize, name: &str) -> bool {
     !s[..i].chars().next_back().is_some_and(ident) && !s[i + name.len()..].chars().next().is_some_and(ident)
 }
 
+/// Which parameter of a member's declaration is its receiver, left out of its signature.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Receiver {
+    /// none (Java, Kotlin: `fun register(cls: Class<*>)` keeps `cls`; a Python static method)
+    None,
+    /// Rust's `self` forms: `self`, `&self`, `&mut self`, `&'a self`, `mut self: Box<Self>`, `self: Pin<…>`
+    Rust,
+    /// a Python method's, class method's or property's first parameter (`self`, `cls`, whatever its name)
+    PythonFirst,
+}
+
+impl Receiver {
+    fn of(language: &str, is_static: bool) -> Receiver {
+        match language {
+            "rust" => Receiver::Rust,
+            "python" if !is_static => Receiver::PythonFirst,
+            _ => Receiver::None,
+        }
+    }
+}
+
 /// A member's signature as tsserver's quick info writes one, which the reference groups members by:
 /// `(kind) Owner.name<what follows the name in its declaration>` - `(method) Money.add(other: &Money) -> Money`,
 /// `(property) Money.cents: i64`. The owner by its own name (the reference drops what's before the first dot), the
 /// declaration on one line ([`one_line`]) without its receiver ([`split_receiver`]: the reference shows what follows
 /// the name's first occurrence, and `f(&self)` would show as `(&sel`); `ty` follows a name its declaration ends with
 /// (Java's `public long cents` is `(property) Money.cents: long`).
-fn member_signature(kind: &str, owner: &str, name: &str, declaration: &str, ty: Option<&str>) -> String {
+fn member_signature(kind: &str, owner: &str, name: &str, declaration: &str, ty: Option<&str>, receiver: Receiver) -> String {
     let owner = owner.rsplit("::").next().unwrap_or(owner);
     let owner = owner.rsplit('.').next().unwrap_or(owner);
-    match member_rest(name, declaration) {
+    match member_rest(name, declaration, receiver) {
         Some((r, _)) if r.is_empty() => format!("({kind}) {owner}.{name}{}", ty.filter(|t| !t.is_empty()).map(|t| format!(": {t}")).unwrap_or_default()),
         Some((r, _)) => format!("({kind}) {owner}.{name}{r}"),
         // (a declaration that doesn't name it - an `impl` - as it is)
@@ -285,10 +306,10 @@ fn member_signature(kind: &str, owner: &str, name: &str, declaration: &str, ty: 
 }
 
 /// What follows `name` in its declaration, on one line, without its receiver - and whether it had one.
-fn member_rest(name: &str, declaration: &str) -> Option<(String, bool)> {
+fn member_rest(name: &str, declaration: &str, receiver: Receiver) -> Option<(String, bool)> {
     let body = one_line(declaration);
     let i = body.match_indices(name).map(|(i, _)| i).find(|i| word_at(&body, *i, name))?;
-    Some(split_receiver(body[i + name.len()..].trim_end()))
+    Some(split_receiver(body[i + name.len()..].trim_end(), receiver))
 }
 
 /// A declaration on one line: its decorator lines left out, whitespace runs one space, none inside brackets' edges
@@ -321,55 +342,61 @@ fn one_line(declaration: &str) -> String {
     out.trim().to_string()
 }
 
-/// The byte index of the first `,` or `)` at depth 0 of `s` (after an opening parenthesis).
-fn param_end(s: &str) -> Option<usize> {
+/// The byte index where `s`'s bracket depth comes back below zero, or where `stop` is met at depth 0 - the `>` of
+/// `->` (a Rust closure bound's return: `F: Fn(u8) -> u8`) not a bracket.
+fn depth_end(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
     let mut depth = 0i32;
+    let mut prev = '\0';
     for (i, c) in s.char_indices() {
         match c {
+            '>' if prev == '-' => {}
+            c if depth == 0 && stop(c) => return Some(i),
             '(' | '[' | '<' | '{' => depth += 1,
-            ']' | '>' | '}' => depth -= 1,
-            ')' if depth > 0 => depth -= 1,
-            ')' | ',' if depth == 0 => return Some(i),
+            ')' | ']' | '>' | '}' => depth -= 1,
             _ => {}
         }
+        prev = c;
     }
     None
 }
 
-/// Whether a parameter is a receiver: Rust's `self`, `&self`, `&mut self`, `&'a self`, `mut self: Box<Self>`,
-/// `self: Pin<&mut Self>`, `self : T`; Python's `self`, `cls`.
-fn is_receiver(param: &str) -> bool {
+/// The byte index of the first `,` or `)` at depth 0 of `s` (after an opening parenthesis).
+fn param_end(s: &str) -> Option<usize> {
+    depth_end(s, |c| c == ',' || c == ')')
+}
+
+/// Whether a parameter is a Rust receiver: `self`, `&self`, `&mut self`, `&'a self`, `mut self: Box<Self>`,
+/// `self: Pin<&mut Self>`, `self : T`.
+fn is_rust_receiver(param: &str) -> bool {
     let p = param.trim().trim_start_matches('&').trim_start();
     let p = if p.starts_with('\'') { p.split_once(' ').map(|(_, b)| b).unwrap_or("") } else { p };
     let p = p.strip_prefix("mut ").unwrap_or(p).trim_start();
-    let rest = p.strip_prefix("self").or_else(|| p.strip_prefix("cls"));
-    rest.is_some_and(|r| r.trim().is_empty() || r.trim_start().starts_with(':'))
+    p.strip_prefix("self").is_some_and(|r| r.trim().is_empty() || r.trim_start().starts_with(':'))
 }
 
 /// `<'a>(&'a self, a: u8) -> X` without its receiver - `<'a>(a: u8) -> X` - and whether it had one (Python's
 /// `self, /` goes with it: a positional-only marker with nothing before it).
-fn split_receiver(rest: &str) -> (String, bool) {
-    // (generic parameters first: `fn g<'a>(&'a self)`)
-    let mut open = 0;
-    if rest.starts_with('<') {
-        let mut depth = 0;
-        for (i, c) in rest.char_indices() {
-            match c {
-                '<' => depth += 1,
-                '>' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        open = i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+fn split_receiver(rest: &str, receiver: Receiver) -> (String, bool) {
+    if receiver == Receiver::None {
+        return (rest.to_string(), false);
     }
+    // (generic parameters first: `fn g<'a>(&'a self)`, `fn map<F: Fn(u8) -> u8>(&self, f: F)`)
+    let open = match rest.strip_prefix('<') {
+        Some(g) => match depth_end(g, |c| c == '>') {
+            Some(e) => e + 2,
+            None => return (rest.to_string(), false),
+        },
+        None => 0,
+    };
     let Some(inner) = rest[open..].strip_prefix('(') else { return (rest.to_string(), false) };
     let Some(end) = param_end(inner) else { return (rest.to_string(), false) };
-    if !is_receiver(&inner[..end]) {
+    let first = inner[..end].trim();
+    let is = match receiver {
+        Receiver::Rust => is_rust_receiver(first),
+        // (the first parameter, unless there's none or it's `*args`, `/`, `*`)
+        _ => !first.is_empty() && !first.starts_with('*') && first != "/",
+    };
+    if !is {
         return (rest.to_string(), false);
     }
     let mut after = inner[end..].strip_prefix(',').map(str::trim_start).unwrap_or(&inner[end..]);
@@ -389,7 +416,7 @@ fn callable_kind(m: &ApiMember, declaration: &str, language: &str) -> &'static s
         "class method"
     } else if decorated("@staticmethod") || (m.is_static && language != "rust") {
         "static method"
-    } else if language == "rust" && !member_rest(&m.name, declaration).is_some_and(|(_, receiver)| receiver) {
+    } else if language == "rust" && !member_rest(&m.name, declaration, Receiver::Rust).is_some_and(|(_, receiver)| receiver) {
         "associated function"
     } else {
         "method"
@@ -454,13 +481,15 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
     // (an interface's or trait's member implementers must write; a Protocol's or interface's optional one: `name?`)
     let required = m.kind == "required";
     let mut extra = json!({});
-    let sig = |kind: &str| member_signature(kind, owner, &m.name, &decl, r.ty.as_deref());
+    // (a Python static method's first parameter is its own: not a receiver)
+    let receiver = Receiver::of(language, m.kind.contains("method") && callable_kind(m, &decl, language) == "static method");
+    let sig = |kind: &str| member_signature(kind, owner, &m.name, &decl, r.ty.as_deref(), receiver);
     let mut own_kind: &str = &m.kind;
     let node = match m.kind.as_str() {
         "constructor" => {
             // (`constructor(…)`: its summary shows what follows the word - the parameters as declared)
             let line = one_line(&decl);
-            let ps = split_receiver(line.find('(').map(|i| &line[i..]).unwrap_or("()")).0;
+            let ps = split_receiver(line.find('(').map(|i| &line[i..]).unwrap_or("()"), receiver).0;
             json!({
                 "__schema": "ConstructorSchema",
                 "location": loc,
@@ -514,7 +543,7 @@ fn enum_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Option
     }
     let r = &m.reference;
     let loc = location(file, r.line);
-    let mut node = json!({ "__schema": "EnumMemberSchema", "location": loc, "signature": member_signature("enum member", owner, &m.name, &clip(&m.signature), None), "name": m.name });
+    let mut node = json!({ "__schema": "EnumMemberSchema", "location": loc, "signature": member_signature("enum member", owner, &m.name, &clip(&m.signature), None, Receiver::None), "name": m.name });
     let mut extra = json!({});
     if let Some((_, value)) = m.signature.split_once(" = ") {
         node["value"] = json!(clip(value.trim()));
@@ -781,13 +810,13 @@ mod tests {
 
     #[test]
     fn member_signatures() {
-        assert_eq!(member_signature("method", "a::b::S", "new", "pub fn new() -> Self", None), "(method) S.new() -> Self");
-        assert_eq!(member_signature("getter", "Money", "dollars", "@property\ndef dollars(self) -> float", None), "(getter) Money.dollars() -> float");
-        assert_eq!(member_signature("property", "Money", "cents", "public final long cents", Some("long")), "(property) Money.cents: long");
-        assert_eq!(member_signature("method", "X", "self_", "def self_(self)", None), "(method) X.self_()");
-        assert_eq!(member_signature("method", "X", "e", "def e(self, n: int) -> int", None), "(method) X.e(n: int) -> int");
-        assert_eq!(member_signature("method", "X", "l", "fn l(&'a mut self) -> u8", None), "(method) X.l() -> u8");
-        assert_eq!(member_signature("method", "X", "c", "def c(cls)", None), "(method) X.c()");
+        assert_eq!(member_signature("method", "a::b::S", "new", "pub fn new() -> Self", None, Receiver::Rust), "(method) S.new() -> Self");
+        assert_eq!(member_signature("getter", "Money", "dollars", "@property\ndef dollars(self) -> float", None, Receiver::PythonFirst), "(getter) Money.dollars() -> float");
+        assert_eq!(member_signature("property", "Money", "cents", "public final long cents", Some("long"), Receiver::None), "(property) Money.cents: long");
+        assert_eq!(member_signature("method", "X", "self_", "def self_(self)", None, Receiver::PythonFirst), "(method) X.self_()");
+        assert_eq!(member_signature("method", "X", "e", "def e(self, n: int) -> int", None, Receiver::PythonFirst), "(method) X.e(n: int) -> int");
+        assert_eq!(member_signature("method", "X", "l", "fn l(&'a mut self) -> u8", None, Receiver::Rust), "(method) X.l() -> u8");
+        assert_eq!(member_signature("method", "X", "c", "def c(cls)", None, Receiver::PythonFirst), "(method) X.c()");
     }
 
     /// A long constant: its value clipped in its declaration, the declaration not repeated in `native`.
@@ -927,25 +956,35 @@ mod tests {
 
     #[test]
     fn receivers_are_left_out() {
-        let sig = |name: &str, decl: &str| member_signature("method", "X", name, decl, None);
-        for (name, decl, want) in [
-            ("a", "fn a(self)", "(method) X.a()"),
-            ("a", "fn a(&mut self, n: u8)", "(method) X.a(n: u8)"),
-            ("a", "fn a(&'a self) -> &'a str", "(method) X.a() -> &'a str"),
-            ("a", "fn a(&'a mut self)", "(method) X.a()"),
-            ("a", "fn a(mut self: Box<Self>, n: u8)", "(method) X.a(n: u8)"),
-            ("a", "fn a(self: Pin<&mut Self>)", "(method) X.a()"),
-            ("a", "fn a(self : Rc<Self>)", "(method) X.a()"),
-            ("g", "fn g<'a>(&'a self, x: &'a str)", "(method) X.g<'a>(x: &'a str)"),
-            ("s", "fn s<T: Into<String>>(&self, t: T)", "(method) X.s<T: Into<String>>(t: T)"),
-            ("m", "def m(cls, n: int) -> 'X'", "(method) X.m(n: int) -> 'X'"),
-            ("p", "def p(self, /, a, *, b=1)", "(method) X.p(a, *, b=1)"),
-            ("p", "def p(self, /)", "(method) X.p()"),
-            ("q", "def q(\n    self,\n    a: int,\n    b: str = 'x',\n) -> None", "(method) X.q(a: int, b: str = 'x') -> None"),
-            ("r", "def r( selfish, a )", "(method) X.r(selfish, a)"),
-            ("t", "public static Foo t(int i)", "(method) X.t(int i)"),
+        use Receiver::{None as Keep, PythonFirst as Py, Rust};
+        for (receiver, name, decl, want) in [
+            (Rust, "a", "fn a(self)", "(method) X.a()"),
+            (Rust, "a", "fn a(&mut self, n: u8)", "(method) X.a(n: u8)"),
+            (Rust, "a", "fn a(&'a self) -> &'a str", "(method) X.a() -> &'a str"),
+            (Rust, "a", "fn a(&'a mut self)", "(method) X.a()"),
+            (Rust, "a", "fn a(mut self: Box<Self>, n: u8)", "(method) X.a(n: u8)"),
+            (Rust, "a", "fn a(self: Pin<&mut Self>)", "(method) X.a()"),
+            (Rust, "a", "fn a(self : Rc<Self>)", "(method) X.a()"),
+            (Rust, "a", "fn a(n: u8) -> Self", "(method) X.a(n: u8) -> Self"),
+            (Rust, "g", "fn g<'a>(&'a self, x: &'a str)", "(method) X.g<'a>(x: &'a str)"),
+            (Rust, "s", "fn s<T: Into<String>>(&self, t: T)", "(method) X.s<T: Into<String>>(t: T)"),
+            // (`->` in a bound: not a closing bracket)
+            (Rust, "map", "pub fn map<F: Fn(u8) -> u8>(&self, f: F) -> u8", "(method) X.map<F: Fn(u8) -> u8>(f: F) -> u8"),
+            (Rust, "f", "fn f<'a, T: Fn() -> u8>(&'a self)", "(method) X.f<'a, T: Fn() -> u8>()"),
+            (Rust, "n", "fn n<F: Fn(Box<dyn Fn(u8) -> u8>) -> Vec<u8>>(&mut self, f: F) -> u8", "(method) X.n<F: Fn(Box<dyn Fn(u8) -> u8>) -> Vec<u8>>(f: F) -> u8"),
+            (Rust, "w", "fn w(&self, f: impl Fn(&str) -> Result<u8, E>, g: u8)", "(method) X.w(f: impl Fn(&str) -> Result<u8, E>, g: u8)"),
+            (Py, "m", "def m(cls, n: int) -> 'X'", "(method) X.m(n: int) -> 'X'"),
+            (Py, "p", "def p(self, /, a, *, b=1)", "(method) X.p(a, *, b=1)"),
+            (Py, "p", "def p(self, /)", "(method) X.p()"),
+            (Py, "q", "def q(\n    self,\n    a: int,\n    b: str = 'x',\n) -> None", "(method) X.q(a: int, b: str = 'x') -> None"),
+            (Py, "r", "def r(this, a)", "(method) X.r(a)"),
+            (Py, "v", "def v(*args)", "(method) X.v(*args)"),
+            // (a static method's first parameter, a Kotlin or Java one: their own)
+            (Keep, "s", "@staticmethod\ndef s(cls, x)", "(method) X.s(cls, x)"),
+            (Keep, "register", "fun register(cls: Class<*>, name: String)", "(method) X.register(cls: Class<*>, name: String)"),
+            (Keep, "t", "public static Foo t(int i)", "(method) X.t(int i)"),
         ] {
-            assert_eq!(sig(name, decl), want, "{decl}");
+            assert_eq!(member_signature("method", "X", name, decl, None, receiver), want, "{decl}");
         }
     }
 
@@ -953,7 +992,7 @@ mod tests {
     /// group), told apart by `modifiers` and `native.kind` - an instance method never says static.
     #[test]
     fn callable_kinds() {
-        let dir = project(&[("src/lib.rs", "pub struct S;\nimpl S {\n    pub fn new() -> S { S }\n    pub fn get(&self) -> u8 { 0 }\n}\n")]);
+        let dir = project(&[("src/lib.rs", "pub struct S;\nimpl S {\n    pub fn new() -> S { S }\n    pub fn get(&self) -> u8 { 0 }\n    pub fn map<F: Fn(u8) -> u8>(&self, f: F) -> u8 { f(0) }\n}\n")]);
         let mut problems = Vec::new();
         let items = crate::api_rust::crate_api(&dir, "src/lib.rs", &mut problems);
         let _ = std::fs::remove_dir_all(&dir);
@@ -961,6 +1000,8 @@ mod tests {
         let s = export(&schema, "S");
         assert_eq!((member(s, "new")["signature"].as_str(), member(s, "new")["native"]["kind"].as_str(), member(s, "new")["modifiers"].clone()), (Some("(method) S.new() -> S"), Some("associated function"), json!(["static"])));
         assert_eq!((member(s, "get")["native"]["kind"].as_str(), member(s, "get")["modifiers"].clone()), (Some("method"), json!([])));
+        let map = member(s, "map");
+        assert_eq!((map["signature"].as_str(), map["native"]["kind"].as_str(), map["modifiers"].clone()), (Some("(method) S.map<F: Fn(u8) -> u8>(f: F) -> u8"), Some("method"), json!([])));
 
         let dir = project(&[("src/main/java/x/Foo.java", "package x;\n\npublic class Foo {\n    public static Foo of(int i) { return null; }\n    public int size() { return 0; }\n}\n")]);
         let mut problems = Vec::new();
@@ -971,7 +1012,7 @@ mod tests {
         assert_eq!((member(foo, "of")["native"]["kind"].as_str(), member(foo, "of")["modifiers"].clone()), (Some("static method"), json!(["static"])));
         assert_eq!(member(foo, "size")["native"]["kind"], "method");
 
-        let dir = project(&[("src/m/__init__.py", "class C:\n    @classmethod\n    def make(cls, n: int) -> 'C':\n        return cls()\n\n    @staticmethod\n    def check(n: int) -> bool:\n        return True\n\n    def run(self) -> None:\n        pass\n")]);
+        let dir = project(&[("src/m/__init__.py", "class C:\n    @classmethod\n    def make(cls, n: int) -> 'C':\n        return cls()\n\n    @staticmethod\n    def check(n: int) -> bool:\n        return True\n\n    @staticmethod\n    def s(cls, x):\n        return x\n\n    def run(self) -> None:\n        pass\n")]);
         let mut problems = Vec::new();
         let items = crate::api_python::project_api(&dir, "src/m/__init__.py", &mut problems);
         let _ = std::fs::remove_dir_all(&dir);
@@ -983,6 +1024,8 @@ mod tests {
         let c = export(&schema, "C");
         assert_eq!((member(c, "make")["signature"].as_str(), member(c, "make")["native"]["kind"].as_str()), (Some("(method) C.make(n: int) -> 'C'"), Some("class method")));
         assert_eq!((member(c, "check")["signature"].as_str(), member(c, "check")["native"]["kind"].as_str()), (Some("(method) C.check(n: int) -> bool"), Some("static method")));
+        // (a static method's `cls` is a parameter: kept, as its params keep it)
+        assert_eq!((member(c, "s")["signature"].as_str(), member(c, "s")["params"][0]["name"].as_str()), (Some("(method) C.s(cls, x)"), Some("cls")));
         assert_eq!((member(c, "run")["signature"].as_str(), member(c, "run")["native"]["kind"].as_str(), member(c, "run")["modifiers"].clone()), (Some("(method) C.run() -> None"), Some("method"), json!([])));
     }
 }

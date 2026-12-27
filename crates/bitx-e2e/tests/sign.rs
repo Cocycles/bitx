@@ -420,8 +420,6 @@ fn push_over_http_records_the_build_on_the_scope_server() {
     assert_eq!(v["buildStatus"], "failed", "{v}");
 }
 
-/// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
-/// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
 /// A reader that panics (`BITX_FAULT=api-panic`: injected in the caught section) is the ExtractApi task's warning:
 /// the sign succeeds, says no crash, and bitx.log ends with its normal exit line.
 #[test]
@@ -453,6 +451,8 @@ fn a_panicking_api_reader_is_a_warning_not_a_crash() {
     assert!(out.contains("⚠ [Schema: ExtractApi]") && out.contains("injected fault: api-panic") && out.contains("total 3 tasks"), "{out}");
 }
 
+/// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
+/// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
 #[test]
 fn the_default_view_the_legacy_lines_and_the_report() {
     let (h, id) = exported_unbuilt();

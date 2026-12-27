@@ -16,7 +16,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`docs/api-reference-languages.md`). Beside it, bitx's own API model (`artifacts/api.json`, task ExtractApi), for
   JavaScript and TypeScript builds too. Both are compact and capped (`BITX_API_SCHEMA_MAX_MB`, default 16): past it,
   members are left out with a warning. A reader that fails or times out (`BITX_PYTHON_API_TIMEOUT`, default 60 s) is a
-  warning, never a failed build.
+  warning, never a failed build. In a build, each component's Python API read has its own time limit: one that
+  runs past it no longer skips the reads of the components after it.
 - bitx's core envs are components: `cocycles.envs/python`, `/java` and `/rust`, each a crate in the bitx repository
   (`crates/envs`) whose version is the env's, on a small contract crate (`bitx-env`: the descriptor an env gives - its
   tools, manifest, test, dev and docs patterns). A new component records its env at the version this bitx has
