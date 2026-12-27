@@ -144,6 +144,9 @@ second.
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `sign` now records the test results of JavaScript components it builds natively, as Bit does: each tested
+  component's results go into its build data, with its JUnit report as an artifact, so the component's Tests tab on
+  Bit Cloud shows them. Failing runs are recorded too. Components without tests are unchanged.
 - `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
   named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
   helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
