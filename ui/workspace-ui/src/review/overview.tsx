@@ -36,6 +36,8 @@ export function Overview() {
   const files = changed.reduce((n, c) => n + c.files, 0);
   const add = changed.reduce((n, c) => n + c.additions, 0);
   const del = changed.reduce((n, c) => n + c.deletions, 0);
+  // snapped since the last export with nothing changed on top: `bitx export` is what's left for these
+  const snapped = changed.filter((c) => c.status.staged > 0 && !c.status.modified && !c.status.new).length;
   const direct = new Set(changed.flatMap((c) => c.dependents));
   const reached = v.changes?.impacted.length ?? 0;
   const toFix = v.blockers.length + failing.length;
@@ -58,6 +60,12 @@ export function Overview() {
         </div>
         <div className="muted small">
           {changed.length} unit{changed.length === 1 ? '' : 's'} changed · {files} files · <span className="add">+{add}</span> <span className="del">−{del}</span> · used directly by {direct.size}, reaches {reached}
+          {snapped > 0 && (
+            <>
+              {' '}
+              · {snapped === changed.length ? 'all' : snapped} snapped, not exported
+            </>
+          )}
         </div>
       </header>
 

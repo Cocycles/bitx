@@ -58,7 +58,7 @@ export type FileDiff = { path: string; status: 'added' | 'deleted' | 'modified';
 export type Diff = { base: string | null; files: FileDiff[] };
 export type ChangedUnit = Unit & { files: number; additions: number; deletions: number; testsTouched: boolean; dependents: string[]; base?: string | null; sinceExport?: boolean };
 /** a use, in a dependent's own code, of an API change that can break it: its file (in the dependent) and line */
-export type ApiUse = { file: string; line: number; package: string; export: string; verdict: 'breaks' | 'review' | string; note: string };
+export type ApiUse = { file: string; line: number; package: string; export: string; verdict: 'breaks' | 'review' | 'safe' | string; note: string };
 /** what the API changes do to the units using the changed ones directly - each dependent's code read for uses */
 export type Impact = { checked: number; dependents: { id: string; verdict: 'breaks' | 'review' | 'safe' | 'unknown' | string; uses: ApiUse[]; filesUsing: number }[] };
 export type Changes = { changed: ChangedUnit[]; impacted: string[] };

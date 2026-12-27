@@ -161,7 +161,7 @@ function ImpactDetail() {
           <div className={o.rows}>
             {d.uses.map((u, i) => (
               <button key={i} className={cx(o.row, s.change)} onClick={() => navigate(`${unitPath(d.id, 'code')}/${u.file}?line=${u.line}`)}>
-                <span className={cx('chip', u.verdict === 'breaks' ? 'breaking' : 'review')}>{u.verdict === 'breaks' ? 'breaks' : 'to check'}</span>
+                <span className={cx('chip', u.verdict === 'breaks' ? 'breaking' : u.verdict === 'safe' ? 'compatible' : 'review')}>{u.verdict === 'breaks' ? 'breaks' : u.verdict === 'safe' ? 'safe' : 'to check'}</span>
                 <b>
                   <code>{u.export}</code> <span className="muted small">from {short(u.package)}</span>
                 </b>

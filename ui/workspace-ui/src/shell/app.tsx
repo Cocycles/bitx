@@ -85,6 +85,8 @@ function Shell() {
   const changed = v.changes?.changed.length ?? 0;
   const code = list.filter((u) => u.status.change === 'code' || u.status.new).length;
   const deps = list.filter((u) => u.status.change === 'deps' || u.status.change === 'config').length;
+  // snapped since the last export, with nothing changed on top
+  const toExport = list.filter((u) => u.status.staged > 0 && !u.status.change && !u.status.new).length;
   const unit = route ? list.find((u) => u.id === route.id) : undefined;
   const section = path === '/graph' ? 'Graph' : path.startsWith('/review') ? 'Review' : unit ? unit.scope : '';
   return (
@@ -149,7 +151,7 @@ function Shell() {
           <button className="search-btn" onClick={() => setPalette(true)}>
             <SearchIcon /> {MINIMAL ? 'Search' : 'Search units, pages…'} <kbd>⌘K</kbd>
           </button>
-          {changed > 0 && !MINIMAL && (
+          {(changed > 0 || toExport > 0) && !MINIMAL && (
             <Link to="/review" className="changed-pill">
               {code > 0 && (
                 <>
@@ -159,6 +161,11 @@ function Shell() {
               {deps > 0 && (
                 <>
                   <span className="dot ring" /> {deps} deps
+                </>
+              )}
+              {toExport > 0 && (
+                <>
+                  <span className="dot staged" /> {toExport} to export
                 </>
               )}
             </Link>
