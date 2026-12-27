@@ -32,6 +32,12 @@ TIMINGS=$TARGET/e2e-timings.tsv
 # the last local run's timings, else the ones committed with the suite (CI: a fresh checkout has no target)
 [ -f "$TIMINGS" ] || TIMINGS_IN=scripts/e2e-timings.tsv
 TIMINGS_IN=${TIMINGS_IN:-$TIMINGS}
+# and this platform's own, over those, when committed: Windows runs some files 50 times longer than Linux
+# (build_task_cache: 41 s there, ~2,200 s on Windows), so its shards dealt out by Linux's seconds put ~7,000 s in one
+# - past the 2-hour job limit - and under an hour in others
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) PLATFORM=windows ;; Darwin) PLATFORM=macos ;; *) PLATFORM=linux ;; esac
+TIMINGS_PLATFORM=
+[ "$TIMINGS_IN" = scripts/e2e-timings.tsv ] && [ -f "scripts/e2e-timings-$PLATFORM.tsv" ] && TIMINGS_PLATFORM=scripts/e2e-timings-$PLATFORM.tsv
 # a Python that runs: python3, else python (Windows has a `python3` that only opens the Microsoft Store)
 PY=
 for c in python3 python; do
@@ -113,14 +119,16 @@ fi
 # share - the files dealt out slowest first, each to the shard with the least time so far
 ORDERED=$(mktemp)
 # (Python on Windows ends its lines with \r\n: stripped, or each executable's path ends with a \r)
-"$PY" - "$LIST" "$TIMINGS_IN" "${SHARD:-}" <<'PY' | tr -d '\r' >"$ORDERED"
+"$PY" - "$LIST" "$TIMINGS_IN" "${SHARD:-}" "$TIMINGS_PLATFORM" <<'PY' | tr -d '\r' >"$ORDERED"
 import sys, os
 binaries = [l.split(" ", 1) for l in open(sys.argv[1]).read().splitlines() if l.strip()]
 times = {}
-if os.path.exists(sys.argv[2]):
-    for l in open(sys.argv[2]):
-        n, t = l.rstrip("\n").split("\t")
-        times[n] = float(t)
+# (the platform's own seconds over the shared ones; a file it has none for yet keeps the shared one)
+for path in sys.argv[2], sys.argv[4]:
+    if path and os.path.exists(path):
+        for l in open(path):
+            n, t = l.rstrip("\n").split("\t")
+            times[n] = float(t)
 ordered = sorted(binaries, key=lambda b: (-times.get(b[0], 1e9), b[0]))
 if sys.argv[3]:
     i, n = (int(x) for x in sys.argv[3].split("/"))

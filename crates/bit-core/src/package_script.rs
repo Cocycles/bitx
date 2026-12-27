@@ -129,8 +129,16 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
     let err = child.stderr.take().map(|e| read(Box::new(e)));
     let started = Instant::now();
     let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {}
+            // (not left running: killed and reaped)
+            Err(e) => {
+                crate::children::kill_tree(&mut child);
+                let _ = child.wait();
+                crate::children::unregister_tree(child.id());
+                return Err(e.into());
+            }
         }
         if started.elapsed() >= limit {
             // (the whole tree - npm → sh → node - not just the shell)

@@ -81,7 +81,7 @@ and the task records a warning:
 1. Without members. Every top-level node and its signature are kept.
 2. Also without parameters, doc comments and `native` (in `api.json`: without `reference` and `doc`).
 
-A reader that fails (a panic, or Python's reader running past `BITX_API_TIMEOUT`, default 60 seconds) is a warning on the
+A reader that fails (a panic, or Python's reader running past `BITX_PYTHON_API_TIMEOUT`, default 60 seconds) is a warning on the
 task. The component is built without the schema.
 
 ## What renders today and what waits for the UI

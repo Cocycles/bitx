@@ -266,7 +266,8 @@ jobs:
             target/e2e-registry-cache/errors.log
       # each file's seconds on this runner: the shards' files together refresh scripts/e2e-timings.tsv, which deals the
       # files out (a file missing from it counts as 60s - 72 were, and the shard that got the slow ones ran twice as
-      # long as the rest). Merged with: gh run download <run> -p 'e2e-timings-ubuntu-latest-*' and a sort
+      # long as the rest). Merged with: gh run download <run> -p 'e2e-timings-ubuntu-latest-*' and a sort. Windows' into
+      # scripts/e2e-timings-windows.tsv (-p 'e2e-timings-windows-latest-*'): its seconds differ too much to share Linux's
       - name: test timings
         if: always()
         uses: actions/upload-artifact@v4
