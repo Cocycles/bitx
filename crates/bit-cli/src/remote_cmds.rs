@@ -2661,6 +2661,9 @@ pub(crate) fn print_reset_files(st: &Style, m: &bit_core::workspace::tag_manifes
     for (id, v) in &m.kept {
         println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{id}: its manifest says {v}, changed since the tag: left as is")));
     }
+    for (file, line) in &m.kept_lines {
+        println!("   {} {}", st.yellow("⚠"), st.dim(&format!("{file}: `{line}` changed since the tag: left as is")));
+    }
     if m.files.is_empty() {
         println!("   {}", st.dim("your files are unchanged: snap or tag again when ready"));
     } else {

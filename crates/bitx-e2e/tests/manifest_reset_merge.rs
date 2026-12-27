@@ -418,3 +418,70 @@ fn lane_merge_abort_removes_only_what_the_merge_created() {
     assert_eq!(h.read(&format!("{d}/notes.txt")), "mine\n");
     assert!(out.contains("kept: it has files the merge didn't write"), "{out}");
 }
+
+/// pins set on purpose after the tag survive a reset (and are reported): b's pin moved to 1.3.0, a new c on ^2.0.0
+#[test]
+fn r_probe_deliberate_pins_survive_reset() {
+    let (h, a, _, _) = npm_workspace(Helper::new());
+    h.bit("tag -m first");
+    let b = h.read("packages/b/package.json").replace("\"a\": \"1.4.3\"", "\"a\": \"1.3.0\"");
+    h.write("packages/b/package.json", &b);
+    let d = pretty(&json!({ "name": "d", "version": "1.0.0", "main": "index.js", "dependencies": { "a": "^2.0.0" } }));
+    h.write("packages/d/package.json", &d);
+    h.write("packages/d/index.js", "export const d = 4;\n");
+    let out = common::strip_ansi(&h.bit("reset --all"));
+    assert_eq!(h.read("packages/a/package.json"), a);
+    let b = h.read("packages/b/package.json");
+    assert!(b.contains("\"a\": \"1.3.0\"") && b.contains("\"version\": \"2.0.0\""), "{b}");
+    assert_eq!(h.read("packages/d/package.json"), d);
+    assert!(out.contains("packages/b/package.json: `\"a\": \"1.4.3\"` changed since the tag: left as is"), "{out}");
+}
+
+/// a pin set to a range after the tag (`<1.4.0`) isn't rewritten by a reset
+#[test]
+fn r_probe_lt_pin() {
+    let (h, _, _, _) = npm_workspace(Helper::new());
+    h.bit("tag -m first");
+    let b = h.read("packages/b/package.json").replace("\"a\": \"1.4.3\"", "\"a\": \"<1.4.0\"");
+    h.write("packages/b/package.json", &b);
+    h.bit("reset --all");
+    let b = h.read("packages/b/package.json");
+    assert!(b.contains("\"a\": \"<1.4.0\""), "{b}");
+}
+
+/// a package the merge would overwrite whose files the user changed, while Bit doesn't version it yet: the merge
+/// stops before writing anything
+#[test]
+fn lane_merge_refuses_to_overwrite_a_users_unversioned_package() {
+    let h = python_workspace();
+    h.bit("lane create dev");
+    h.write("py/extra/pyproject.toml", "[project]\nname = \"extra\"\nversion = \"0.1.0\"\n");
+    h.write("py/extra/extra/__init__.py", "E = 1\n");
+    h.bit("snap -m on-dev");
+    h.bit("switch main -x");
+    // (files kept on main) replaced by the user's own
+    h.write("py/extra/pyproject.toml", "[project]\nname = \"extra\"\nversion = \"9.0.0\"\n");
+    h.write("py/extra/extra/__init__.py", "USER = 1\n");
+    h.write("py/extra/extra/mine.py", "MINE = 1\n");
+    let lock = std::fs::read_to_string(h.path("bit.lock")).ok();
+    let err = h.fails("lane merge dev -x");
+    assert!(err.contains("would overwrite files of packages Bit doesn't version yet") && err.contains("py/extra/extra/__init__.py"), "{err}");
+    assert_eq!(h.read("py/extra/extra/__init__.py"), "USER = 1\n");
+    assert_eq!(h.read("py/extra/extra/mine.py"), "MINE = 1\n");
+    assert!(h.read("py/extra/pyproject.toml").contains("9.0.0"));
+    assert_eq!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock);
+    // nothing to abort
+    h.fails("lane merge-abort");
+}
+
+/// a file the user adds inside a merged package after the merge survives merge-abort; the merged files go back
+#[test]
+fn lane_merge_abort_keeps_a_user_file_added_after_the_merge() {
+    let (h, _) = snapped_on_a_lane();
+    let money = h.read("py/money/src/acme_money/__init__.py");
+    h.bit("lane merge dev -x");
+    h.write("py/money/src/acme_money/user_after.py", "AFTER = 1\n");
+    h.bit("lane merge-abort");
+    assert_eq!(h.read("py/money/src/acme_money/user_after.py"), "AFTER = 1\n");
+    assert_eq!(h.read("py/money/src/acme_money/__init__.py"), money);
+}

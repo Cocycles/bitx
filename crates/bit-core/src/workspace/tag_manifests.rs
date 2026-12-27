@@ -3,11 +3,12 @@
 //! back. One record per tag: the versions it made (with each package's manifest version before and after) and every
 //! file it edited, before and after.
 //!
-//! A reset of a whole tag puts back each file still exactly as the tag left it. Then each reset package's version
-//! goes back, with the pins on it and the lock entries (a no-op in the files already put back, the fix in files
-//! edited since): when the manifest still says the tag's version. One changed since stays, and is reported. A
-//! record keeps the entries of versions already exported while any of its versions isn't, so a file a tag shares
-//! with an exported package is never put back whole.
+//! A reset undoes exactly the lines the tag changed, and only those still as the tag left them: each file's current
+//! lines are matched with the tag's `after`, and a matched line the tag changed goes back to its `before`. A line
+//! changed since - a pin set on purpose, a version bumped by hand - stays, and is reported; lines added since stay.
+//! A reset of part of a tag's packages undoes only the lines their version write touches (the package's version, the
+//! pins on it, its lock entries). A record keeps the entries of versions already exported while any of its versions
+//! isn't, so a tag's lines for an exported package are never undone with the rest.
 //!
 //! Reads and writes of the records file happen under [`lock`]; the files a reset puts back are handed to the
 //! caller, to write in the same transaction as the reset itself.
@@ -34,11 +35,17 @@ pub struct Tagged {
 }
 
 /// The records file's lock, held from reading the records until the transaction writing them commits (released
-/// when dropped). None where the filesystem can't lock.
+/// when dropped). Another bitx holding it for over a second is said on stderr. None where the filesystem can't lock.
 pub fn lock(scope_path: &Path) -> Option<std::fs::File> {
     let path = scope_path.join(LOCK);
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok()?;
-    crate::diag::lock::flock(&f, &path, "the tag records' lock", None, || {}).ok()?.then_some(f)
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).ok()?;
+    let what = "the tag records' lock";
+    if crate::diag::lock::flock(&f, &path, what, Some(std::time::Duration::from_secs(1)), || {}).ok()? {
+        return Some(f);
+    }
+    let pid = crate::diag::lock::holder(&path).map(|p| format!(" (pid {p})")).unwrap_or_default();
+    eprintln!("waiting for another bitx{pid} to finish with {}", path.display());
+    crate::diag::lock::flock(&f, &path, what, None, || {}).ok()?.then_some(f)
 }
 
 /// The versions not on their remote yet - main's and the current lane's (`export::staged`) - what a reset can still
@@ -116,6 +123,8 @@ pub struct Restored {
     pub files: Vec<String>,
     /// packages whose manifest version was changed since the tag, left as they are: (component, the version there)
     pub kept: Vec<(ComponentId, String)>,
+    /// lines the tag wrote that were changed since, left as they are: (file, the tag's line)
+    pub kept_lines: Vec<(String, String)>,
     /// what to write, in the reset's transaction: the files put back, and the records file
     pub writes: Vec<(PathBuf, String)>,
 }
@@ -144,6 +153,8 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
     let current = |overlay: &BTreeMap<PathBuf, String>, p: &Path| overlay.get(p).cloned().or_else(|| std::fs::read_to_string(p).ok());
     // each package's manifest version as put back so far (read from its manifest at first)
     let mut versions_now: HashMap<ComponentId, Option<String>> = HashMap::new();
+    // (a kept package's own version line: reported once, as the package's)
+    let mut kept_own: Vec<(String, String)> = Vec::new();
     let mut touched = false;
     // the latest tag first: each puts its files back to what the one before it left
     for r in records.iter_mut().rev() {
@@ -152,8 +163,9 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
             continue;
         }
         touched = true;
-        // each reset package: back to its version before when its manifest still says the tag's (or already says
-        // the one before: its pins and lock entries may not)
+        let whole = hit == versions(r).count();
+        // each reset package whose manifest still says the tag's version (or the one before): its version write, which
+        // says which lines are its own in a tag of several packages
         let mut back: Vec<(ComponentId, String)> = Vec::new();
         for v in versions(r).filter(|v| undone(v)) {
             let (Some(scope), Some(name), Some(to)) = (v["id"]["scope"].as_str(), v["id"]["name"].as_str(), v["to"].as_str()) else { continue };
@@ -168,24 +180,37 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
                     }
                     versions_now.insert(id, Some(from.to_string()));
                 }
-                Some(n) => out.kept.push((id, n.to_string())),
+                Some(n) => {
+                    kept_own.push((dir.clone(), to.to_string()));
+                    if !out.kept.iter().any(|(k, _)| *k == id) {
+                        out.kept.push((id, n.to_string()));
+                    }
+                }
                 None => {}
             }
         }
-        // the whole tag undone: each file still exactly as it left it goes back as it was
-        if hit == versions(r).count() {
-            for (relp, f) in r["files"].as_object().into_iter().flatten() {
-                let p = root.join(relp);
-                let (Some(before), Some(after)) = (f["before"].as_str(), f["after"].as_str()) else { continue };
-                if current(&overlay, &p).is_some_and(|now| now == after) {
-                    overlay.insert(p, before.to_string());
+        // (a part of the tag: only the lines its packages' version write changes)
+        let partial = if whole { None } else { Some(manifest_version::write_over(root, bitmap, &back, &overlay)?) };
+        for (relp, f) in r["files"].as_object().into_iter().flatten() {
+            let p = root.join(relp);
+            let (Some(before), Some(after)) = (f["before"].as_str(), f["after"].as_str()) else { continue };
+            let Some(now) = current(&overlay, &p) else { continue };
+            let only: Option<Vec<&str>> = match &partial {
+                None => None,
+                Some(w) => match w.files.iter().find(|(wp, _)| *wp == p) {
+                    Some((_, c)) => Some(c.split_inclusive('\n').collect()),
+                    None => continue,
+                },
+            };
+            let (undone_text, kept) = undo_lines(before, after, &now, only.as_deref());
+            for line in kept {
+                let k = (relp.clone(), line);
+                if !out.kept_lines.contains(&k) {
+                    out.kept_lines.push(k);
                 }
             }
-        }
-        if !back.is_empty() {
-            let w = manifest_version::write_over(root, bitmap, &back, &overlay)?;
-            for (p, content) in w.files {
-                overlay.insert(p, content);
+            if undone_text != now {
+                overlay.insert(p, undone_text);
             }
         }
         if let Some(vs) = r["versions"].as_array_mut() {
@@ -195,6 +220,8 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
     if !touched {
         return Ok(out);
     }
+    let in_dir = |f: &str, dir: &str| Path::new(f).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default() == if dir == "." { "" } else { dir };
+    out.kept_lines.retain(|(f, l)| !kept_own.iter().any(|(dir, to)| in_dir(f, dir) && l.contains(to.as_str())));
     for (p, content) in overlay {
         if std::fs::read_to_string(&p).ok().as_deref() != Some(content.as_str()) {
             out.files.push(rel(root, &p));
@@ -206,6 +233,88 @@ fn restore_where(scope_path: &Path, root: &Path, bitmap: &BitMap, undone: &dyn F
     out.files.sort();
     Ok(out)
 }
+
+/// `now` with the tag's line changes (`before` → `after`) undone where its lines are still as the tag left them:
+/// each line of `now` matched with one of `after` (a longest common subsequence), a matched line the tag changed
+/// back to its `before`. `only` (a part of a tag: `now` with that part's version write applied, line for line): just
+/// the lines it changes. Returns the text, and the tag's changed lines that `now` no longer has as the tag wrote
+/// them (changed since: kept).
+fn undo_lines(before: &str, after: &str, now: &str, only: Option<&[&str]>) -> (String, Vec<String>) {
+    let b: Vec<&str> = before.split_inclusive('\n').collect();
+    let a: Vec<&str> = after.split_inclusive('\n').collect();
+    let n: Vec<&str> = now.split_inclusive('\n').collect();
+    // the tag edits versions within lines: its before and after line up line for line
+    // (a version write edits within lines too: one that doesn't line up is left alone)
+    if a.len() != b.len() || only.is_some_and(|o| o.len() != n.len()) {
+        return (now.to_string(), Vec::new());
+    }
+    let matched = match_lines(&a, &n);
+    let mut used = vec![false; a.len()];
+    let mut out = String::with_capacity(now.len());
+    for (i, line) in n.iter().enumerate() {
+        match matched[i] {
+            Some(j) if a[j] != b[j] => {
+                used[j] = true;
+                // (a part of the tag: a line its version write leaves is another package's)
+                match only {
+                    Some(o) if o[i] != *line => out.push_str(b[j]),
+                    Some(_) => out.push_str(line),
+                    None => out.push_str(b[j]),
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+    // what's kept: the tag's changed lines with no counterpart now (changed since); for a part of the tag, the lines
+    // its version write would change that aren't the tag's (a pin set since)
+    let kept: Vec<String> = match only {
+        None => (0..a.len()).filter(|&j| a[j] != b[j] && !used[j]).map(|j| a[j].trim().to_string()).collect(),
+        Some(o) => (0..n.len()).filter(|&i| o[i] != n[i] && !matched[i].is_some_and(|j| a[j] != b[j])).map(|i| n[i].trim().to_string()).collect(),
+    };
+    (out, kept)
+}
+
+/// For each line of `n`, the line of `a` it's matched with (a longest common subsequence; the common start and end
+/// first). A middle too large to compare is left unmatched.
+fn match_lines(a: &[&str], n: &[&str]) -> Vec<Option<usize>> {
+    let mut out = vec![None; n.len()];
+    let mut pre = 0;
+    while pre < a.len() && pre < n.len() && a[pre] == n[pre] {
+        out[pre] = Some(pre);
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < a.len() - pre && suf < n.len() - pre && a[a.len() - 1 - suf] == n[n.len() - 1 - suf] {
+        out[n.len() - 1 - suf] = Some(a.len() - 1 - suf);
+        suf += 1;
+    }
+    let (am, nm) = (&a[pre..a.len() - suf], &n[pre..n.len() - suf]);
+    if am.is_empty() || nm.is_empty() || am.len().saturating_mul(nm.len()) > 4_000_000 {
+        return out;
+    }
+    // lcs[i][j]: the longest common subsequence of am[i..] and nm[j..]
+    let w = nm.len() + 1;
+    let mut lcs = vec![0u32; (am.len() + 1) * w];
+    for i in (0..am.len()).rev() {
+        for j in (0..nm.len()).rev() {
+            lcs[i * w + j] = if am[i] == nm[j] { lcs[(i + 1) * w + j + 1] + 1 } else { lcs[(i + 1) * w + j].max(lcs[i * w + j + 1]) };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < am.len() && j < nm.len() {
+        if am[i] == nm[j] {
+            out[pre + j] = Some(pre + i);
+            i += 1;
+            j += 1;
+        } else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
@@ -225,4 +334,31 @@ fn load(path: &Path) -> Vec<Value> {
 
 fn versions(r: &Value) -> impl Iterator<Item = &Value> {
     r["versions"].as_array().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undo_lines;
+
+    #[test]
+    fn a_tag_line_still_as_written_goes_back() {
+        let (t, kept) = undo_lines("v = 1\npin = 1\n", "v = 2\npin = 2\n", "v = 2\npin = 2\nnew = 1\n", None);
+        assert_eq!(t, "v = 1\npin = 1\nnew = 1\n");
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn a_line_changed_since_stays_and_is_reported() {
+        let (t, kept) = undo_lines("v = 1\npin = 1\n", "v = 2\npin = 2\n", "v = 2\npin = 0\n", None);
+        assert_eq!(t, "v = 1\npin = 0\n");
+        assert_eq!(kept, vec!["pin = 2".to_string()]);
+    }
+
+    #[test]
+    fn a_part_of_the_tag_undoes_only_the_lines_its_write_changes() {
+        // the part's write changes line 0 back; line 1 is another package's
+        let only = ["v = 1\n", "pin = 2\n"];
+        let (t, _) = undo_lines("v = 1\npin = 1\n", "v = 2\npin = 2\n", "v = 2\npin = 2\n", Some(&only));
+        assert_eq!(t, "v = 1\npin = 2\n");
+    }
 }

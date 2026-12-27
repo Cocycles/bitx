@@ -10,14 +10,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
   directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
-  the local lane state, and `lane merge-abort` puts them back. It also removes the directories the merge created,
-  and only those: a package you added before or after the merge stays. A created directory that holds files the
-  merge didn't write stays too, and merge-abort says so.
+  the local lane state, and `lane merge-abort` puts them back. Before writing, the merge backs up every file it
+  will overwrite or delete. merge-abort puts back exactly those files, removes the files and directories the merge
+  created, and touches nothing else: packages and files you added before or after the merge stay. A file changed
+  since the merge, or a created directory holding files the merge didn't write, stays, and merge-abort says so. A
+  merge that would overwrite files of a package Bit doesn't version yet, where they differ from the merged ones,
+  stops before writing anything.
 - `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
   package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
   Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
-  the tag left it goes back whole. In files edited since, only the versions, pins and lock entries go back. A
-  version changed since the tag stays as it is, and reset says so. The files are written in the same transaction
+  the tag left it goes back whole. In a file edited since, only the lines the tag wrote that are still as it left
+  them go back: versions, pins and lock entries. A pin or version changed since the tag stays as it is, and reset
+  says so. The files are written in the same transaction
   as the reset itself. The message now names the files it put back. `reset --soft` does the same for
   the versions `tag --soft` wrote. Once `tag --persist` makes a soft tag real, a reset of that tag puts back what
   the soft tag wrote.
