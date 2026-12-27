@@ -771,12 +771,21 @@ pub(crate) fn squash_version(
 }
 
 /// `<scope>/last-merged` (legacy LastMerged): .bitmap, workspace.jsonc, the current lane object, staged-snaps
-/// and the lane's staged config before the merge - either tool's merge-abort restores it.
+/// and the lane's staged config before the merge - either tool's merge-abort restores it. A manifest-mode workspace
+/// has no .bitmap: what stands for it is bit.lock (saved below) and the scope's local lane state; the manifests
+/// are component files, which merge-abort's checkout puts back.
 fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> Result<()> {
     let dir = repo.path.join("last-merged");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    if ws.is_manifest_mode() {
+        let state = crate::workspace::manifest::state_path(&ws.scope_path);
+        if state.exists() {
+            std::fs::copy(&state, dir.join(MANIFEST_STATE))?;
+        }
+    } else {
+        std::fs::copy(ws.root.join(crate::workspace::BITMAP), dir.join("bitmap"))?;
+    }
     if ws.root.join(crate::workspace::WORKSPACE_JSONC).exists() {
         std::fs::copy(ws.root.join(crate::workspace::WORKSPACE_JSONC), dir.join("workspace.jsonc"))?;
     }
@@ -809,6 +818,9 @@ fn save_last_merged(ws: &Workspace, repo: &Repository, lane: Option<&Lane>) -> R
     }
     Ok(())
 }
+
+/// last-merged's copy of a manifest-mode workspace's local lane state
+const MANIFEST_STATE: &str = "workspace-state.json";
 
 fn staged_config_path(repo: &Repository, lane: Option<&LaneId>) -> std::path::PathBuf {
     match lane {
@@ -854,8 +866,13 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     if !dir.is_dir() {
         bail!("unable to abort the last lane-merge: there's no lane-merge to abort (or {BIT} export ran since)");
     }
-    if !dir.join("bitmap").exists() {
+    // (manifest mode: bit.lock stands for .bitmap)
+    let manifest_mode = ws.is_manifest_mode();
+    if !manifest_mode && !dir.join("bitmap").exists() {
         bail!("unable to abort the last lane-merge: the bitmap is missing from {}", dir.display());
+    }
+    if manifest_mode && !dir.join("bit.lock").exists() {
+        bail!("unable to abort the last lane-merge: bit.lock is missing from {}", dir.display());
     }
     let current = ws.bitmap()?;
     let lane_id = current.lane_id().and_then(|l| LaneId::parse(&l));
@@ -876,7 +893,12 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     }
     restore_or_remove(&dir, "staged-config.json", &staged_config_path(&repo, lane_id.as_ref()))?;
     // components the merge added: their directories go
-    let old_dirs: HashSet<String> = {
+    let old_dirs: HashSet<String> = if manifest_mode {
+        // (the components bit.lock had: discovery would find the merge's new directories too)
+        std::fs::copy(dir.join("bit.lock"), ws.root.join(crate::workspace::manifest::LOCK))?;
+        restore_or_remove(&dir, MANIFEST_STATE, &crate::workspace::manifest::state_path(&ws.scope_path))?;
+        crate::workspace::manifest::read_lock(&ws.root)?.into_keys().collect()
+    } else {
         std::fs::copy(dir.join("bitmap"), ws.root.join(crate::workspace::BITMAP))?;
         ws.bitmap()?.entries.iter().map(|e| e.root_dir().to_string()).collect()
     };

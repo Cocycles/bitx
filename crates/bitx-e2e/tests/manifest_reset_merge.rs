@@ -1,0 +1,223 @@
+//! A manifest-mode workspace (bit.lock, no .bitmap) undoing its own work: `bitx reset` puts back the versions a tag
+//! wrote into the manifests (pyproject.toml, package.json, Cargo.toml and Cargo.lock, pom.xml, and the pins other
+//! packages have on them) without touching what was edited since; `lane merge` saves bit.lock and the lane state
+//! for `lane merge-abort`, which puts the workspace back.
+
+use crate::common;
+
+use common::Helper;
+use serde_json::{json, Value};
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap() + "\n"
+}
+
+/// What `bitx init` writes in a new workspace: it takes Python and Java components.
+fn enable_languages(h: &Helper) {
+    let ws = h.read("workspace.jsonc");
+    let edited = ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1);
+    assert_ne!(ws, edited, "no teambit.workspace/workspace in {ws}");
+    h.write("workspace.jsonc", &edited);
+}
+
+fn commit(h: &Helper) {
+    h.git(&["init", "-q"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+}
+
+const MONEY: &str = "[project]\nname = \"acme-money\"\nversion = \"1.2.0\" # the release\n";
+const BILLING: &str = "[project]\nname = \"billing\"\nversion = \"0.1.0\"\ndependencies = [\n  \"acme-money==1.2.0\",\n]\n";
+
+/// Two Python projects (a uv workspace): `acme-money` 1.2.0 and `billing` pinning it at `==1.2.0`. Committed.
+fn python_workspace() -> Helper {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    enable_languages(&h);
+    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"py/*\"]\n");
+    h.write("py/money/pyproject.toml", MONEY);
+    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
+    h.write("py/billing/pyproject.toml", BILLING);
+    h.write("py/billing/billing/__init__.py", "from acme_money import fmt\n\n\ndef invoice() -> str:\n    return fmt(3)\n");
+    commit(&h);
+    h
+}
+
+fn lock_version(h: &Helper, dir: &str) -> String {
+    let lock = h.read("bit.lock");
+    let v: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    v["components"][dir]["version"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn reset_puts_back_the_pyproject_versions_a_tag_wrote() {
+    let h = python_workspace();
+    // a first tag continues the manifest's version: 1.2.0 is the last release, the tag is the next one
+    h.bit("tag -m first");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\" # the release"));
+    assert!(h.read("py/billing/pyproject.toml").contains("\"acme-money==1.2.1\""));
+    let out = common::strip_ansi(&h.bit("reset --all"));
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+    assert!(!out.contains("your files are unchanged:"), "{out}");
+    assert!(out.contains("py/money/pyproject.toml") && out.contains("py/billing/pyproject.toml"), "{out}");
+    assert_eq!(lock_version(&h, "py/money"), "");
+    // the next tag starts again from the manifest's version
+    let out = h.bit("tag -m again");
+    assert!(out.contains("1.2.1"), "{out}");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\""));
+}
+
+#[test]
+fn reset_keeps_what_was_edited_in_a_manifest_after_the_tag() {
+    let h = python_workspace();
+    h.bit("tag -m first");
+    // a dependency added after the tag: the file isn't as the tag left it, only its version goes back
+    let edited = h.read("py/money/pyproject.toml").replace("# the release\n", "# the release\ndependencies = [\"attrs>=23\"]\n");
+    h.write("py/money/pyproject.toml", &edited);
+    h.bit("reset --all");
+    assert_eq!(h.read("py/money/pyproject.toml"), "[project]\nname = \"acme-money\"\nversion = \"1.2.0\" # the release\ndependencies = [\"attrs>=23\"]\n");
+    // (billing's file was as the tag left it: back whole)
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+}
+
+#[test]
+fn reset_keeps_a_manifest_version_changed_after_the_tag() {
+    let h = python_workspace();
+    h.bit("tag -m first");
+    let edited = h.read("py/money/pyproject.toml").replace("1.2.1", "5.0.0");
+    h.write("py/money/pyproject.toml", &edited);
+    let out = common::strip_ansi(&h.bit("reset --all"));
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"5.0.0\""));
+    assert!(out.contains("my-scope/acme-money: its manifest says 5.0.0, changed since the tag: left as is"), "{out}");
+}
+
+#[test]
+fn reset_of_the_latest_tag_puts_back_the_one_before() {
+    let h = python_workspace();
+    h.bit("tag -m first");
+    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"USD {amount}\"\n");
+    h.bit("tag -m second --patch");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.2\""));
+    // --head: the latest tag only, back to the first's version
+    h.bit("reset --all --head");
+    assert!(h.read("py/money/pyproject.toml").contains("version = \"1.2.1\" # the release"));
+    assert!(h.read("py/billing/pyproject.toml").contains("\"acme-money==1.2.1\""));
+    // then the first
+    h.bit("reset --all");
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert_eq!(h.read("py/billing/pyproject.toml"), BILLING);
+}
+
+#[test]
+fn reset_of_one_package_leaves_the_others_tag_in_its_files() {
+    let h = python_workspace();
+    h.bit("tag -m first");
+    // (billing's tag depends on money's: --force)
+    h.bit("reset my-scope/acme-money --force");
+    // money's version and billing's pin on it go back; billing's own version stays its tag's
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    let billing = h.read("py/billing/pyproject.toml");
+    assert!(billing.contains("\"acme-money==1.2.0\"") && billing.contains("version = \"0.1.1\""), "{billing}");
+}
+
+#[test]
+fn reset_puts_back_package_json_versions_and_ranges() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+    let a = pretty(&json!({ "name": "a", "version": "1.4.2", "main": "index.js" }));
+    let b = pretty(&json!({ "name": "b", "version": "2.0.0", "main": "index.js", "dependencies": { "a": "1.4.2" } }));
+    h.write("packages/a/package.json", &a);
+    h.write("packages/a/index.js", "export const a = 1;\n");
+    h.write("packages/b/package.json", &b);
+    h.write("packages/b/index.js", "import { a } from 'a';\nexport const b = a + 1;\n");
+    commit(&h);
+    h.bit("tag -m first");
+    assert!(h.read("packages/a/package.json").contains("\"1.4.3\""));
+    h.bit("reset --all");
+    assert_eq!(h.read("packages/a/package.json"), a);
+    assert_eq!(h.read("packages/b/package.json"), b);
+}
+
+#[test]
+fn reset_puts_back_cargo_versions_and_the_lock() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    let x = "[package]\nname = \"x\"\nversion = \"0.3.1\" # the release\nedition = \"2021\"\n";
+    let y = "[package]\nname = \"y\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nx = { path = \"../x\", version = \"=0.3.1\" }\n";
+    let lock = "# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = \"x\"\nversion = \"0.3.1\"\n\n[[package]]\nname = \"y\"\nversion = \"1.0.0\"\ndependencies = [\n \"x\",\n]\n";
+    h.write("crates/x/Cargo.toml", x);
+    h.write("crates/x/src/lib.rs", "pub fn x() -> i32 { 1 }\n");
+    h.write("crates/y/Cargo.toml", y);
+    h.write("crates/y/src/lib.rs", "pub fn y() -> i32 { x::x() + 1 }\n");
+    h.write("Cargo.lock", lock);
+    commit(&h);
+    h.bit("tag -m first");
+    assert!(h.read("crates/x/Cargo.toml").contains("version = \"0.3.2\""));
+    assert!(h.read("Cargo.lock").contains("version = \"0.3.2\""), "{}", h.read("Cargo.lock"));
+    h.bit("reset --all");
+    assert_eq!(h.read("crates/x/Cargo.toml"), x);
+    assert_eq!(h.read("crates/y/Cargo.toml"), y);
+    assert_eq!(h.read("Cargo.lock"), lock);
+}
+
+#[test]
+fn reset_puts_back_pom_versions_and_the_pins_on_them() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    enable_languages(&h);
+    h.write("pom.xml", "<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.acme</groupId>\n  <artifactId>shop</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>libs/money</module>\n    <module>services/billing</module>\n  </modules>\n</project>\n");
+    let parent = "<parent><groupId>com.acme</groupId><artifactId>shop</artifactId><version>1.0.0</version><relativePath>../../pom.xml</relativePath></parent>";
+    let money = format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  {parent}\n  <artifactId>money</artifactId>\n  <version>0.3.1</version> <!-- the release -->\n</project>\n");
+    let billing = format!("<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  {parent}\n  <artifactId>billing</artifactId>\n  <dependencies>\n    <dependency><groupId>com.acme</groupId><artifactId>money</artifactId><version>0.3.1</version></dependency>\n  </dependencies>\n</project>\n");
+    h.write("libs/money/pom.xml", &money);
+    h.write("libs/money/src/main/java/com/acme/money/Money.java", "package com.acme.money;\n\npublic final class Money {\n    public static String fmt(int amount) { return \"$\" + amount; }\n}\n");
+    h.write("services/billing/pom.xml", &billing);
+    h.write("services/billing/src/main/java/com/acme/billing/Billing.java", "package com.acme.billing;\n\npublic class Billing {\n    public static void main(String[] args) { System.out.println(com.acme.money.Money.fmt(3)); }\n}\n");
+    commit(&h);
+    h.bit("tag -m first");
+    assert!(h.read("libs/money/pom.xml").contains("<version>0.3.2</version>"));
+    h.bit("reset --all");
+    assert_eq!(h.read("libs/money/pom.xml"), money);
+    assert_eq!(h.read("services/billing/pom.xml"), billing);
+}
+
+/// The projects snapped on a lane (never tagged on main, nothing exported: a fresh repo trying a change), back
+/// on main: (the workspace, main's bit.lock, if any)
+fn snapped_on_a_lane() -> (Helper, Option<String>) {
+    let h = python_workspace();
+    let lock_before = std::fs::read_to_string(h.path("bit.lock")).ok();
+    h.bit("lane create dev");
+    h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"USD {amount}\"\n");
+    h.bit("snap -m on-dev");
+    h.bit("switch main -x");
+    (h, lock_before)
+}
+
+/// a snap on a lane merged into main, then the merge aborted: bit.lock, the lane state and the files back
+#[test]
+fn lane_merge_into_main_and_merge_abort() {
+    let (h, _) = snapped_on_a_lane();
+    let lock_main = std::fs::read_to_string(h.path("bit.lock")).ok();
+    let money_main = std::fs::read_to_string(h.path("py/money/src/acme_money/__init__.py")).ok();
+    let out = h.bit("lane merge dev -x");
+    assert!(out.contains("acme-money"), "{out}");
+    assert!(h.read("py/money/src/acme_money/__init__.py").contains("USD"), "the lane's file");
+    assert_ne!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock_main, "the merge moved money");
+    h.bit("lane merge-abort");
+    assert_eq!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock_main);
+    assert_eq!(std::fs::read_to_string(h.path("py/money/src/acme_money/__init__.py")).ok(), money_main, "main's file back");
+    assert_eq!(h.read("py/money/pyproject.toml"), MONEY);
+    assert!(common::strip_ansi(&h.bit("lane current")).contains("main"));
+}
+
+/// a lane merged into main with a snap (no abort): main's bit.lock records the merge snap
+#[test]
+fn lane_merge_into_main_with_a_snap() {
+    let (h, _) = snapped_on_a_lane();
+    h.bit("lane merge dev -m merged -x");
+    assert!(h.read("py/money/src/acme_money/__init__.py").contains("USD"));
+    assert!(!lock_version(&h, "py/money").is_empty(), "{}", h.read("bit.lock"));
+}

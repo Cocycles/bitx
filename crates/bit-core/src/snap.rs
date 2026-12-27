@@ -1220,8 +1220,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // manifest mode: the tags go into the package.json / Cargo.toml versions (and the ranges on them). Computed
     // before the files are read for the versions: a version holds its manifest with its own version in it (else
     // every package tagged would read as modified right after)
+    // (and each one's manifest version before: what `bitx reset` puts back)
+    let mut manifest_before: HashMap<ComponentId, Option<String>> = HashMap::new();
     let manifest_edits = if tagging.is_some() && ws.is_manifest_mode() {
         let tagged: Vec<(ComponentId, String)> = preps.iter().filter_map(|p| Some((p.s.id.clone(), p.tag.clone()?))).collect();
+        for p in preps.iter().filter(|p| p.tag.is_some()) {
+            manifest_before.insert(p.s.id.clone(), crate::workspace::manifest_version::read(&ws.root, p.entry.root_dir()));
+        }
         crate::workspace::manifest_version::write(&ws.root, &bitmap, &tagged)?
     } else {
         Default::default()
@@ -2416,7 +2421,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
         staged.push_str(&sn.hash);
     }
-    txn.file(staged_path, staged);
+    txn.file(staged_path, staged.clone());
 
     // staged-config/<lane>.json (scope/staged-config.ts): per snapped component its id at the new version,
     // its pending .bitmap config (merged on later snaps) and its .bitmap entry before the snap; the config
@@ -2503,6 +2508,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         txn.file(path.clone(), content.clone());
     }
     manifests.sort();
+    let tagged_manifests: Vec<crate::workspace::tag_manifests::Tagged> = snapped
+        .iter()
+        .filter_map(|sn| Some(crate::workspace::tag_manifests::Tagged { id: sn.id.clone(), hash: sn.hash.clone(), from: manifest_before.get(&sn.id)?.clone(), to: sn.tag.clone()? }))
+        .collect();
+    let staged_hashes: std::collections::HashSet<String> = staged.lines().map(String::from).collect();
+    if let Some((path, content)) = crate::workspace::tag_manifests::record(&ws.scope_path, &ws.root, &manifest_edits, &tagged_manifests, &staged_hashes)? {
+        txn.file(path, content);
+    }
     let manifest_notes = manifest_edits.notes.clone();
     let t_commit = std::time::Instant::now();
     txn.commit(&repo)?;

@@ -45,6 +45,8 @@ pub fn bases(root: &Path, bitmap: &BitMap) -> HashMap<ComponentId, Semver> {
 pub struct Written {
     /// absolute path → new content, for the files that change
     pub files: Vec<(PathBuf, String)>,
+    /// absolute path → content before, for the same files (what `bitx reset` puts back)
+    pub before: Vec<(PathBuf, String)>,
     /// what wasn't written, and why
     pub notes: Vec<String>,
 }
@@ -158,7 +160,9 @@ pub fn write(root: &Path, bitmap: &BitMap, tagged: &[(ComponentId, String)]) -> 
             edits.set(&p, src);
         }
     }
-    out.files = edits.files.into_iter().filter(|(_, (a, b))| a != b).map(|(p, (_, b))| (p, b)).collect();
+    let changed: Vec<(PathBuf, (String, String))> = edits.files.into_iter().filter(|(_, (a, b))| a != b).collect();
+    out.before = changed.iter().map(|(p, (a, _))| (p.clone(), a.clone())).collect();
+    out.files = changed.into_iter().map(|(p, (_, b))| (p, b)).collect();
     Ok(out)
 }
 

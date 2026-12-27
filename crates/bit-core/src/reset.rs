@@ -2,7 +2,8 @@
 //! where the remote has them: on a lane the lane's heads move back (a component new on the lane leaves it);
 //! on main the Component drops its local versions and its head moves back. A component that was never
 //! exported goes back to new: its Component object is removed and its .bitmap config restored from
-//! staged-config. Files aren't touched, and the reset Version objects stay (like legacy).
+//! staged-config. Files aren't touched, and the reset Version objects stay (like legacy) - except, in manifest
+//! mode, the versions a reset tag wrote into the manifests, which go back (see `workspace::tag_manifests`).
 
 use std::collections::BTreeSet;
 use crate::program::BIT;
@@ -16,9 +17,13 @@ use crate::object::{ObjectType, RawObject};
 use crate::repo::{read_json_opt, Repository, Transaction};
 use crate::workspace::Workspace;
 
+#[derive(Default)]
 pub struct ResetReport {
     /// (component, its local head before, where it is now: `None` = new again), as tags where tagged
     pub reset: Vec<(ComponentId, String, Option<String>)>,
+    /// manifest mode: the manifest files put back to before the reset tags wrote their versions into them, and the
+    /// packages whose manifest version was changed since (left as is)
+    pub manifests: crate::workspace::tag_manifests::Restored,
 }
 
 /// Reset `patterns` (ids, names or Bit patterns: `scope/*`, `scope/**`), or every component with local snaps when `all`.
@@ -57,7 +62,7 @@ pub fn reset_never_exported(ws: &Workspace, force: bool) -> Result<ResetReport> 
         .map(|e| e.id().to_string())
         .collect();
     if ids.is_empty() {
-        return Ok(ResetReport { reset: Vec::new() });
+        return Ok(ResetReport::default());
     }
     reset_with(ws, &ids, false, false, force)
 }
@@ -108,7 +113,7 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
 
     let staged_config = staged_config(&repo, lane_id.as_ref());
     let mut txn = Transaction::new();
-    let mut report = ResetReport { reset: Vec::new() };
+    let mut report = ResetReport::default();
     let mut lane_v = match &lane {
         Some(l) => Some(repo.load_required(&l.hash)?.json_value()?),
         None => None,
@@ -280,6 +285,11 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
         txn.file(path, content);
     }
     txn.commit(&repo)?;
+    // manifest mode: the versions the reset tags wrote into the manifests go back (files edited since keep theirs)
+    if ws.is_manifest_mode() {
+        let removed: std::collections::HashSet<String> = staged.iter().flat_map(|st| if head_only { vec![st.head.clone()] } else { st.versions.clone() }).collect();
+        report.manifests = crate::workspace::tag_manifests::restore(&ws.scope_path, &ws.root, &bitmap, &removed)?;
+    }
     // a merge in progress on a reset component is dropped with its local snaps (legacy): it's just modified now
     let mut unmerged = crate::unmerged::Unmerged::load(&repo)?;
     let mut dropped = false;

@@ -28,6 +28,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
   older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
   and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
+- `lane merge` works in a manifest-mode workspace (bit.lock, no .bitmap). It failed with "No such file or
+  directory" because it saved .bitmap for `lane merge-abort` without checking it was there. It now saves bit.lock and
+  the local lane state, and `lane merge-abort` puts them back. It also removes the directories the merge added, as it
+  does with .bitmap.
+- `reset` in a manifest-mode workspace puts back the versions the reset tags wrote into the manifests: each
+  package's version in pyproject.toml, package.json, Cargo.toml or pom.xml, the pins other packages have on it, and
+  Cargo.lock. It used to leave them at the tag's versions and say "your files are unchanged". A manifest still as
+  the tag left it goes back whole. In one edited since, only the version goes back. A version changed since the tag
+  stays as it is, and reset says so. The message now names the files it put back.
 - The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
   (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
   written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
