@@ -1068,8 +1068,8 @@ impl ProbeCache {
         self.entries.get(&Self::key(env, dir)?).cloned()
     }
 
-    /// an answer worth keeping: an env's preview, its having none, or a failure its install decides - a module it
-    /// can't find stays missing until an install, which the cache key follows. A timeout or a crash may pass: asked
+    /// an answer worth keeping: an env's preview, its having none, or a failure its install decides - a package it
+    /// can't find stays missing until an install changes the install graph, which the cache key follows. A timeout or a crash may pass: asked
     /// again.
     fn put(&mut self, answer: &Value, dir: &Path) {
         let (Some(env), true) = (answer["id"].as_str(), answer["devEnvId"].is_string() || answer["error"] == "no preview" || answer["error"].as_str().is_some_and(settled_failure)) else { return };
@@ -1096,10 +1096,20 @@ impl ProbeCache {
     }
 }
 
-/// A probe failure that asking again won't change while the install and the env stay the same: a module the env
-/// requires isn't installed (an env written as a Bit aspect needs Bit's runtime), or it has no built env file
+/// A probe failure that asking again won't change while the install and the env stay the same: a package the env
+/// requires isn't installed (an env written as a Bit aspect needs Bit's runtime), or it has no built env file (the
+/// key follows the env's build). Not a missing file - a workspace dependency's `dist` not compiled yet (Node names
+/// its path: `Cannot find module '/…/dist/index.js'`), which a compile fixes without touching the key.
 fn settled_failure(err: &str) -> bool {
-    err.starts_with("Error: Cannot find module") || err.starts_with("Error: no *.bit-env.js")
+    if err.starts_with("Error: no *.bit-env.js") {
+        return true;
+    }
+    let Some(rest) = err.strip_prefix("Error: Cannot find module '") else { return false };
+    let module = rest.split('\'').next().unwrap_or_default();
+    let bare = !module.is_empty() && !module.starts_with('.') && !module.starts_with('/') && !module.contains('\\') && !module.contains(':');
+    // a package by name (`@teambit/builder`, `react`), not a file inside one (`pkg/dist/index.js`)
+    let parts = module.split('/').count();
+    bare && parts <= if module.starts_with('@') { 2 } else { 1 }
 }
 
 /// The name of `env`'s dev-server caches: the env id with what a directory name can't hold as `_`
@@ -1403,6 +1413,12 @@ mod tests {
     #[test]
     fn keeps_failures_the_install_decides() {
         assert!(settled_failure("Error: Cannot find module '@teambit/builder'\nRequire stack: ..."));
+        assert!(settled_failure("Error: Cannot find module 'react'"));
+        // a workspace dependency not compiled yet: a compile fixes it, the key wouldn't follow - asked again
+        assert!(!settled_failure("Error: Cannot find module '/ws/node_modules/@org/ui.button/dist/index.js'. Please verify that the package.json has a valid \"main\" entry"));
+        assert!(!settled_failure("Error: Cannot find module '@org/ui.button/dist/index.js'"));
+        assert!(!settled_failure("Error: Cannot find module 'C:\\ws\\dist\\index.js'"));
+        assert!(!settled_failure("Error: Cannot find module './local'"));
         assert!(settled_failure("Error: no *.bit-env.js in dist"));
         assert!(!settled_failure("timed out after 60s"));
         assert!(!settled_failure("Error: ENOMEM"));

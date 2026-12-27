@@ -566,10 +566,11 @@ fn watch_and_serve(ui: Arc<Ui>, listener: std::net::TcpListener, mut on_url: imp
                 }
             } else if let crate::watch::Event::Components { added, removed } = e {
                 components_changed(&watching, added, removed);
-            } else if matches!(e, crate::watch::Event::Bitmap) {
-                // a snap, tag, lane switch or merge: versions and statuses changed, no file did
+            } else if watching.next && matches!(e, crate::watch::Event::Bitmap) {
+                // a snap, tag, lane switch or merge: versions and statuses changed, no file did (`--next`: the
+                // legacy UI keeps what it followed before)
                 workspace_changed(&watching);
-            } else if let crate::watch::Event::Ipc { name, .. } = e {
+            } else if let (true, crate::watch::Event::Ipc { name, .. }) = (watching.next, e) {
                 // an export (or an install) elsewhere: what's staged, exported or installed changed
                 if name == "onPostExport" || name == "onPostInstall" {
                     workspace_changed(&watching);

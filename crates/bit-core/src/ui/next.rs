@@ -629,8 +629,8 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
 /// The history a component's scope has (its `getLogs`), by hash - for the versions the local scope never imported
-/// (an import brings the head's). Asked once per component and head; a scope that can't answer (offline, no
-/// access) leaves them as tags.
+/// (an import brings the head's). Kept per component and head once the scope answered; a scope that can't answer
+/// (offline, no access) leaves them as tags until the next look.
 fn remote_logs(id: &crate::models::ComponentId, head: &str) -> HashMap<String, Value> {
     static LOGS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, HashMap<String, Value>>>> = std::sync::OnceLock::new();
     let key = format!("{id}@{head}");
@@ -641,17 +641,21 @@ fn remote_logs(id: &crate::models::ComponentId, head: &str) -> HashMap<String, V
     if id.scope.is_empty() {
         return HashMap::new();
     }
-    let remote = crate::remote::Remote::new();
-    let logs = remote
-        .graphql(&id.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": id.to_string() }), "read")
-        .map(|d| d["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
-        .unwrap_or_else(|e| {
+    // (a quick remote: a blackholed network costs the history tab seconds, not minutes)
+    let remote = crate::remote::Remote::quick();
+    match remote.graphql(&id.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": id.to_string() }), "read") {
+        Ok(d) => {
+            let logs = d["scope"]["getLogs"].as_array().cloned().unwrap_or_default();
+            let map: HashMap<String, Value> = logs.into_iter().filter_map(|l| Some((l["hash"].as_str()?.to_string(), l))).collect();
+            cache.lock().unwrap().insert(key, map.clone());
+            map
+        }
+        // not kept: the next look at the history asks again (back online, logged in)
+        Err(e) => {
             crate::progress::log_file(&format!("ui: no history from {} for {id}: {e:#}", id.scope));
-            Vec::new()
-        });
-    let map: HashMap<String, Value> = logs.into_iter().filter_map(|l| Some((l["hash"].as_str()?.to_string(), l))).collect();
-    cache.lock().unwrap().insert(key, map.clone());
-    map
+            HashMap::new()
+        }
+    }
 }
 
 /// An entry's date in epoch ms (local entries carry a number, a scope's a string; none: last)

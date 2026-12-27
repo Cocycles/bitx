@@ -1269,8 +1269,13 @@ fn doc_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
 /// A `/** … */` comment's text: each line without its leading `*`, the common indentation gone, blank edges trimmed.
 fn doc_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw.lines().map(|l| l.trim_start()).map(|l| l.strip_prefix('*').unwrap_or(l)).collect();
-    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
-    let text: Vec<&str> = lines.iter().map(|l| if l.len() >= indent { &l[indent..] } else { l.trim_start() }).map(|l| l.trim_end()).collect();
+    // (counted and cut in characters: a comment's indentation may be a full-width or non-breaking space)
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
+    fn dedent(l: &str, indent: usize) -> &str {
+        let cut = l.char_indices().take(indent).take_while(|(_, c)| c.is_whitespace()).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        &l[cut..]
+    }
+    let text: Vec<&str> = lines.iter().map(|l| dedent(l, indent)).map(|l| l.trim_end()).collect();
     let text = text.join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_string())
@@ -2003,6 +2008,14 @@ fn strip_class(c: &mut Class) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doc_text_dedents_by_characters() {
+        // a full-width (U+3000) or non-breaking space as indentation: cut by character, never inside one
+        assert_eq!(super::doc_text("*\n * 説明\n *\u{3000}全角\n ").as_deref(), Some("説明\n全角"));
+        assert_eq!(super::doc_text("*\n *\u{a0}\n * text\n ").as_deref(), Some("text"));
+        assert_eq!(super::doc_text("*\n *   a\n *     b\n ").as_deref(), Some("a\n  b"));
+    }
+
 
     #[test]
     fn caught_in_the_wild_rules() {
