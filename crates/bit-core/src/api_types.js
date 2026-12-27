@@ -120,6 +120,9 @@ function shareIdentical(ts, opts, host, group) {
     const t = oldTreeOf(f);
     return t ? realOf(t[1] + f.slice(t[0].length)) : null;
   };
+  // byte for byte, but for line endings: a checkout's CRLF (git's autocrlf) and LF are one source to TypeScript - a
+  // template literal's line breaks are LF either way
+  const sameText = (a, b) => a.equals(b) || (a.includes(13) || b.includes(13) ? a.toString('utf8').replace(/\r\n/g, '\n') === b.toString('utf8').replace(/\r\n/g, '\n') : false);
   const read = (f) => {
     try {
       return fs.readFileSync(f);
@@ -206,7 +209,7 @@ function shareIdentical(ts, opts, host, group) {
     nodes.set(f, node);
     const bytes = read(f);
     const twinBytes = node.twin ? read(node.twin) : null;
-    if (!bytes || !twinBytes || !bytes.equals(twinBytes) || node.twin === f) {
+    if (!bytes || !twinBytes || !sameText(bytes, twinBytes) || node.twin === f) {
       bad.add(f);
       if (!bytes) continue;
     }
@@ -342,6 +345,9 @@ function options(ts, project) {
 // how many types a look for declarations compared by identity visits before it gives up (finding none: the types are
 // then compared by assignability)
 const WALK_BUDGET = 4000;
+// and all its looks for one item together: each type visited may be a new instantiation TypeScript keeps (a recursive
+// generic's), so the item's walks share one bound - past it, a look gives up at once
+const ITEM_WALK_BUDGET = 20000;
 
 function judge(ts, item, program) {
   const checker = program.getTypeChecker();
@@ -431,6 +437,7 @@ function judge(ts, item, program) {
   };
   // true when it finds one, false when there's none, 'exhausted' when it ran out of its budget first
   // (an explicit stack, not recursion: no depth to cap)
+  const itemBudget = { left: ITEM_WALK_BUDGET };
   const walkTreeTypes = (start) => {
     const seen = new Set();
     const stack = [start];
@@ -438,7 +445,7 @@ function judge(ts, item, program) {
     while (stack.length) {
       const t = stack.pop();
       if (!t || seen.has(t)) continue;
-      if (--left < 0) return 'exhausted';
+      if (--left < 0 || --itemBudget.left < 0) return 'exhausted';
       seen.add(t);
       // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
       if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
