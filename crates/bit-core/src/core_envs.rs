@@ -288,9 +288,10 @@ impl CoreEnv for Python {
         crate::python::uv_workspace(root).is_some()
     }
     fn read_version(&self, _root: &Path, dir: &Path) -> Option<String> {
-        // `[project] version`, else where a dynamic one lives (a file, git tags)
+        // `[project] version`, else where a dynamic one lives (a file, git tags); a PEP 440 one in semver
         let v = crate::python::read_pyproject(dir)?;
-        crate::python::project_version(&v).or_else(|| crate::python::read_version_source(dir, &crate::python::version_source(dir, &v)?))
+        let version = crate::python::project_version(&v).or_else(|| crate::python::read_version_source(dir, &crate::python::version_source(dir, &v)?))?;
+        Some(crate::pep440::to_semver(&version).unwrap_or(version))
     }
     fn write_versions(&self, w: VersionWrite) -> Result<()> {
         crate::workspace::manifest_version::python_write(w)

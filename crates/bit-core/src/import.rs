@@ -1866,9 +1866,12 @@ fn write_heads(repo: &Repository, objs: &[RawFetched], entries: &[(ComponentId, 
 }
 
 /// The head Versions and VersionHistory objects of `moved` (component, its remote head: a version the local scope
-/// doesn't have) - only what divergence needs, by hash, no files (the head's files come when it's checked out) -
-/// straight from their scopes in parallel batches. Returns what came, the components whose head still can't be traced
-/// (its Version didn't come, or neither its VersionHistory nor its parents are here), and the first error.
+/// doesn't have) - what divergence needs, by hash - and the heads' files, straight from their scopes in parallel
+/// batches. Returns what came, the components whose head still can't be traced (its Version didn't come, or neither
+/// its VersionHistory nor its parents are here) or whose head's files didn't all come, and the first error.
+/// A head's Version is never returned without its files: Bit's runtime loads a component's files with its Version and
+/// fetches nothing when the Version is local ("The Source object is missing from the local scope"). A component moved
+/// to its remote head that way - an env `env set` resolved to its latest - failed every `bitx run` loading it.
 fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId, String)]) -> (Vec<RawFetched>, Vec<ComponentId>, Option<anyhow::Error>) {
     use rayon::prelude::*;
     if moved.is_empty() {
@@ -1896,7 +1899,7 @@ fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId,
     let untraced = |objs: &[RawFetched]| -> Vec<(&ComponentId, String)> { moved.iter().filter(|(id, head)| !head_traced(repo, objs, id, head)).map(|(id, h)| (*id, h.clone())).collect() };
     // a scope with no VersionHistory stored, or one that doesn't list the head yet (legacy builds it only for a
     // component fetch with includeVersionHistory - getAndPopulateVersionHistory): asked again as components at their
-    // heads, for the Version and that history (the files that come along aren't kept)
+    // heads, for the Version and that history (and the head's files, which come along)
     let again = untraced(&objs);
     if !again.is_empty() {
         let opts = json!({ "type": "component", "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
@@ -1909,7 +1912,7 @@ fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId,
         for r in results {
             match r {
                 Ok(o) => {
-                    for f in o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory)) {
+                    for f in o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory | ObjectType::Source)) {
                         objs.retain(|x| x.hash != f.hash);
                         objs.push(f);
                     }
@@ -1920,15 +1923,77 @@ fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId,
             }
         }
     }
-    let failed: Vec<ComponentId> = untraced(&objs).into_iter().map(|(id, _)| id.clone()).collect();
+    let without_files = fetch_head_files(repo, remote, moved, &mut objs, &mut first_err);
+    // (a head whose files didn't come no longer has its Version here: it's reported for its files, not its history)
+    let mut failed: Vec<ComponentId> = untraced(&objs).into_iter().map(|(id, _)| id.clone()).filter(|id| !without_files.contains(id)).collect();
     // (every request here is for these heads: a request that failed while a later one traced them all doesn't count)
-    if failed.is_empty() {
+    if failed.is_empty() && without_files.is_empty() {
         first_err = None;
     }
     if first_err.is_none() && !failed.is_empty() {
         first_err = Some(anyhow!("{} didn't return the history of {}", failed[0].scope, failed.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
     }
+    if first_err.is_none() && !without_files.is_empty() {
+        first_err = Some(anyhow!("{} didn't return the files of {}", without_files[0].scope, without_files.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    for id in without_files {
+        if !failed.contains(&id) {
+            failed.push(id);
+        }
+    }
     (objs, failed, first_err)
+}
+
+/// The files of the moved heads whose Version came (in `objs`), fetched by hash from the components' scopes into
+/// `objs`. A head whose files didn't all come has its Version taken out of `objs` (it isn't written: a Version
+/// without its files is what Bit's runtime can't load); those components are returned. A failed request is kept in
+/// `first_err`.
+fn fetch_head_files(repo: &Repository, remote: &Remote, moved: &[(&ComponentId, String)], objs: &mut Vec<RawFetched>, first_err: &mut Option<anyhow::Error>) -> Vec<ComponentId> {
+    use rayon::prelude::*;
+    let head_files = |objs: &[RawFetched], head: &str| -> Option<Vec<String>> {
+        let v = objs.iter().find(|f| f.hash == head && f.object.kind == ObjectType::Version)?.object.json_value().ok()?;
+        Some(Version { hash: head.to_string(), value: v }.files().into_iter().map(|f| f.hash).filter(|h| !h.is_empty()).collect())
+    };
+    let have = |objs: &[RawFetched], h: &str| repo.has(h) || objs.iter().any(|f| f.hash == h);
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, head) in moved {
+        for h in head_files(objs, head).unwrap_or_default() {
+            if !have(objs, &h) {
+                let hashes = by_scope.entry(id.scope.clone()).or_default();
+                if !hashes.contains(&h) {
+                    hashes.push(h);
+                }
+            }
+        }
+    }
+    if !by_scope.is_empty() {
+        let opts = json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+        let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, hashes)| hashes.chunks(100).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+        let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+        for r in results {
+            match r {
+                Ok(o) => {
+                    for f in o.into_iter().filter(|f| f.object.kind == ObjectType::Source) {
+                        if !objs.iter().any(|x| x.hash == f.hash) {
+                            objs.push(f);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    let mut without = Vec::new();
+    for (id, head) in moved {
+        let Some(files) = head_files(objs, head) else { continue };
+        if files.iter().any(|h| !have(objs, h)) {
+            objs.retain(|f| f.hash != *head);
+            without.push((*id).clone());
+        }
+    }
+    without
 }
 
 /// Whether `head` (a moved main head of `id`) can be traced back to what the local scope knows, through what was
