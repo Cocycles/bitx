@@ -44,6 +44,16 @@ def text(node):
         return ""
 
 
+def clip(value, limit=200):
+    """A value too long to show in a declaration (a constant's whole literal): its first 200 characters, then `…`."""
+    return value if len(value) <= limit else value[:limit] + "\u2026"
+
+
+def assign_declaration(s):
+    """`NAME: T = value` as written, the value clipped."""
+    return text(s.target) + ": " + text(s.annotation) + (" = " + clip(text(s.value)) if s.value is not None else "")
+
+
 def params(args, method):
     out = []
     positional = list(args.posonlyargs) + list(args.args)
@@ -99,7 +109,7 @@ def param(a, default):
     if ann:
         p["type"] = ann
     if default is not None:
-        p["default"] = text(default)
+        p["default"] = clip(text(default))
         p["optional"] = True
     return p
 
@@ -187,12 +197,12 @@ def class_item(node, name, path):
         elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
             n = s.target.id
             ann = text(s.annotation)
-            ref = reference(s, text(s), None, ann)
+            ref = reference(s, assign_declaration(s), None, ann)
             if ann.startswith("ClassVar"):
                 members.append({"name": n, "kind": "property", "signature": n + ": " + ann, "is_static": True, "internal": n.startswith("_"), "reference": ref})
                 continue
             members.append({"name": n, "kind": "property", "signature": n + (": " + ann if ann else ""), "internal": n.startswith("_"), "reference": ref})
-            fields.append((n, ann, s.value is not None, text(s.value) if s.value is not None else None))
+            fields.append((n, ann, s.value is not None, clip(text(s.value)) if s.value is not None else None))
         elif isinstance(s, ast.Assign) and is_enum:
             for t in s.targets:
                 if isinstance(t, ast.Name):
@@ -249,7 +259,7 @@ def module_api(path, depth=0):
                     continue
                 ann = text(s.annotation) if isinstance(s, ast.AnnAssign) else literal_type(s.value)
                 sig = t.id + (": " + ann if ann else "")
-                defs[t.id] = {"name": t.id, "kind": "variable", "signature": sig, "file": rel(path), "summary": sig, "reference": reference(s, text(s) if isinstance(s, ast.AnnAssign) else None, None, ann)}
+                defs[t.id] = {"name": t.id, "kind": "variable", "signature": sig, "file": rel(path), "summary": sig, "reference": reference(s, assign_declaration(s) if isinstance(s, ast.AnnAssign) else None, None, ann)}
         elif isinstance(s, ast.ImportFrom):
             if s.level == 0:
                 for a in s.names:

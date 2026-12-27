@@ -1814,7 +1814,7 @@ fn ci_pr_build_exports_the_built_versions_with_their_artifacts() {
     assert_eq!(v["buildStatus"], "succeed", "{v}");
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
     // legacy's report: the tasks that ran on the component, of the node env's build pipeline then its snap pipeline
-    assert_eq!(tasks, ["teambit.compilation/compiler:TSCompiler", "teambit.defender/tester:JestTest", "teambit.semantics/schema:ExtractSchema", "teambit.preview/preview:GeneratePreview", "teambit.pkg/pkg:PackComponents"], "{data}");
+    assert_eq!(tasks, ["teambit.compilation/compiler:TSCompiler", "teambit.defender/tester:JestTest", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi", "teambit.preview/preview:GeneratePreview", "teambit.pkg/pkg:PackComponents"], "{data}");
     assert_eq!(data["aspectsData"][0]["data"]["tests"]["success"], true, "{data}");
     // the export carried the artifacts: the package tarball's object is in the remote scope
     let tar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").unwrap_or_else(|| panic!("{data}"))["files"][0]["file"].as_str().unwrap().to_string();

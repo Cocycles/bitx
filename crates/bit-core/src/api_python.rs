@@ -37,15 +37,19 @@ pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, Stri
         }
     }
     // (-I: isolated - the project's own modules can't shadow the standard library's; -B: no bytecode written)
-    let out = Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
-        Ok(o) => {
+    let child = Command::new(&python).args(["-I", "-B"]).arg(&script).arg(dir).arg(main_file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let out = match child.map(|c| wait_with_timeout(c, timeout())) {
+        Ok(Ok(Some(o))) if o.status.success() => o,
+        Ok(Ok(Some(o))) => {
             let err = String::from_utf8_lossy(&o.stderr);
             problems.push((main_file.to_string(), format!("reading its API failed: {}", err.lines().last().unwrap_or("python exited with an error"))));
             return Vec::new();
         }
-        Err(e) => {
+        Ok(Ok(None)) => {
+            problems.push((main_file.to_string(), format!("reading its API timed out after {}s (BITX_API_TIMEOUT)", timeout().as_secs())));
+            return Vec::new();
+        }
+        Ok(Err(e)) | Err(e) => {
             problems.push((main_file.to_string(), format!("running Python: {e}")));
             return Vec::new();
         }
@@ -64,6 +68,46 @@ pub fn project_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, Stri
         problems.push((main_file.to_string(), format!("reading its API: {e}")));
         Vec::new()
     })
+}
+
+/// How long the reader may run: `BITX_API_TIMEOUT` seconds, default 60.
+fn timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_API_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|s: &u64| *s > 0).unwrap_or(60))
+}
+
+/// The child's output, or none when it ran past `limit` (then killed). Its pipes are read as it runs: a reader
+/// writing more than a pipe holds doesn't block.
+fn wait_with_timeout(mut child: std::process::Child, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut b);
+        }
+        b
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(Some(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() }))
 }
 
 #[cfg(test)]
@@ -125,5 +169,17 @@ mod tests {
         assert_eq!(v("def f(): ...\ndef g(): ...\n", "def f(): ...\n"), vec![("g".to_string(), BREAKING.to_string())]);
         assert_eq!(v("def f(): ...\n", "def f(): ...\ndef g(): ...\n"), vec![("g".to_string(), FEATURE.to_string())]);
         assert!(v("def _f(a): ...\n", "def _f(a, b): ...\n").iter().all(|(_, v)| v != BREAKING));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_past_its_timeout_is_killed() {
+        let child = Command::new("sleep").arg("30").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let t = std::time::Instant::now();
+        assert!(wait_with_timeout(child, std::time::Duration::from_millis(200)).unwrap().is_none());
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        let child = Command::new("sh").args(["-c", "echo out; echo err >&2"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let o = wait_with_timeout(child, std::time::Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!((o.stdout.as_slice(), o.stderr.as_slice(), o.status.success()), (&b"out\n"[..], &b"err\n"[..], true));
     }
 }

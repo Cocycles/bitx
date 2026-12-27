@@ -78,9 +78,16 @@ pub struct TaskRun {
     pub skipped: Option<String>,
     /// bitx ran it natively (else: the task's own code, through Bit's runtime)
     pub native: bool,
+    /// the components it warned about, each with its warnings (legacy's `warnings`: recorded, the build goes on)
+    pub warnings: Vec<(ComponentId, Vec<String>)>,
 }
 
 impl TaskRun {
+    /// Its warnings about `id` (none: it had none).
+    pub fn warnings_of(&self, id: &ComponentId) -> Vec<String> {
+        self.warnings.iter().find(|(c, _)| c == id).map(|(_, w)| w.clone()).unwrap_or_default()
+    }
+
     /// `<aspect>:<name>`, as legacy names a task in its errors
     pub fn id(&self) -> String {
         format!("{}:{}", self.aspect, self.name)
@@ -317,6 +324,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         components: versions.iter().map(|(id, _)| (id.clone(), compile_errors.iter().filter(|(f, _)| f == id).map(|(_, e)| e.clone()).collect())).collect(),
         skipped: None,
         native: true,
+        warnings: Vec::new(),
     });
     // 1a. the lint (env-compiler builds, components whose env pipeline lints): the env's own linter in the env host,
     // as `bitx lint` runs it; its errors fail the component, as legacy's LinterTask fails it, warnings don't
@@ -350,7 +358,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     components.push((id.clone(), errors));
                 }
                 let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/linter", "EslintLint"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "linting components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "linting components".into(), env: None, start, end: now(), components, skipped: None, native: true, warnings: Vec::new() });
             }
         }
     }
@@ -429,7 +437,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                     components.push((id.clone(), errs));
                 }
                 let (aspect, name) = task.split_once(':').unwrap_or(("teambit.defender/tester", "JestTest"));
-                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "testing components".into(), env: None, start, end: now(), components, skipped: None, native: true });
+                report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "testing components".into(), env: None, start, end: now(), components, skipped: None, native: true, warnings: Vec::new() });
             }
         }
     }
@@ -445,7 +453,10 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         let bitmap = ws.bitmap()?;
         let mut results = Vec::new();
         let mut formatters: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+        let mut api_results = Vec::new();
+        let mut api_warnings = Vec::new();
         for (id, hash) in &versions {
+            let mut api_warning: Option<String> = None;
             let warning = (|| -> Result<Vec<u8>> {
                 let v = Version::load(repo_ref, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
                 let entry = bitmap.entries.iter().find(|e| e.id() == *id).ok_or_else(|| anyhow!("{id} isn't checked out"))?;
@@ -467,13 +478,28 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
                 capsule_tsconfig(ws, id, &dir)?;
                 let deps = schema_deps(&v);
                 let formatter = snippet_formatter(ws, &v, &mut formatters);
-                let api = crate::api::package_api(&id.to_string(), &ws.root.join(entry.root_dir()), &main);
-                let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
-                if let Ok(text) = crate::json::stringify_indent(&crate::api_schema::api_model(language, &api.main_file, &api.items, &api.problems), 2) {
-                    apis.insert(id.clone(), text.into_bytes());
+                // (bitx's reader failing - a panic included - is a warning on its own task, never a failed sign)
+                let root = ws.root.join(entry.root_dir());
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::api::package_api(&id.to_string(), &root, &main))) {
+                    Ok(api) => {
+                        let language = if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| main.ends_with(e)) { "typescript" } else { "javascript" };
+                        let a = crate::api_schema::artifacts(&json!({}), &api.main_file, language, &api.items, &api.problems, crate::api_schema::size_cap());
+                        // (only the model: the schema is legacy's extractor's, below)
+                        let warnings: Vec<String> = a.warnings.into_iter().filter(|w| w.starts_with("the API model")).collect();
+                        if !warnings.is_empty() {
+                            api_warning = Some(warnings.join("; "));
+                        }
+                        apis.insert(id.clone(), a.api);
+                    }
+                    Err(p) => api_warning = Some(format!("its API reader failed: {}", panic_text(&p))),
                 }
                 Ok(crate::ui::artifacts::extract_component_schema(&ws.root, &dir, &main, &files, &json!({ "scope": id.scope, "name": id.name, "version": version }), &deps, &formatter)?.into_bytes())
             })();
+            if let Some(w) = api_warning {
+                crate::progress::log(&format!("api of {id}: {w}"));
+                api_warnings.push((id.clone(), vec![w]));
+            }
+            api_results.push((id.clone(), Vec::new()));
             match warning {
                 Ok(bytes) => {
                     schemas.insert(id.clone(), bytes);
@@ -487,7 +513,9 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             }
         }
         let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: Vec::new() });
+        let (_, api_task, _) = crate::api_schema::API_ARTIFACT;
+        report.tasks.push(TaskRun { aspect: aspect.into(), name: api_task.into(), description: crate::api_schema::API_TASK_DESCRIPTION.into(), env: None, start, end: now(), components: api_results, skipped: None, native: true, warnings: api_warnings });
     }
     // 1c. the preview (env-compiler builds: legacy's GeneratePreview), the env's own bundler from its package
     let mut previews: std::collections::HashMap<ComponentId, Vec<(String, Vec<u8>)>> = std::collections::HashMap::new();
@@ -512,13 +540,13 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         // (only the components it built or failed: an env whose preview isn't native has no result)
         let results: Vec<(ComponentId, Vec<String>)> = results.into_iter().filter(|(id, _)| built.contains_key(id)).collect();
         if !results.is_empty() {
-            report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true });
+            report.tasks.push(TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: "Bundling components for preview".into(), env: None, start, end: now(), components: results, skipped: None, native: true, warnings: Vec::new() });
         }
     }
     // 2. pack and store
     crate::progress::phase("building (pack)", 0);
     let (aspect, task, _) = PACK_ARTIFACT;
-    let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true };
+    let mut pack = TaskRun { aspect: aspect.into(), name: task.into(), description: PACK_DESCRIPTION.into(), env: None, start: now(), end: 0, components: Vec::new(), skipped: None, native: true, warnings: Vec::new() };
     for (id, hash) in &versions {
         if report.failed.iter().any(|(f, _)| f == id) {
             // a failed build is recorded too in an env-compiler build (sign), as legacy records it: the pipeline report
@@ -1192,7 +1220,8 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .flat_map(|(t, errors)| {
             // the compile step reports as each of the env's compilers' tasks
             let names: Vec<(String, String)> = if t.aspect == COMPILER.0 { compilers.iter().map(|c| (c.task.clone(), format!("compile components for artifact {}", c.artifact))).collect() } else { vec![(t.name.clone(), t.description.clone())] };
-            names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": [] }))
+            let warnings = t.warnings_of(id);
+            names.into_iter().map(move |(name, description)| json!({ "taskId": t.aspect, "taskName": name, "taskDescription": description, "startTime": t.start, "endTime": t.end, "errors": errors, "warnings": warnings }))
         })
         .collect();
     if pack_it {
@@ -1483,7 +1512,7 @@ mod tests {
     #[test]
     fn build_errors_name_the_failed_task_and_env_and_loose_leaves_tests_out() {
         let id = ComponentId::new("s", "bar");
-        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: Some("teambit.harmony/node".into()), start: 0, end: 5, components: vec![(id.clone(), errors)], skipped: None, native: false };
+        let task = |aspect: &str, name: &str, errors: Vec<String>| TaskRun { aspect: aspect.into(), name: name.into(), description: String::new(), env: Some("teambit.harmony/node".into()), start: 0, end: 5, components: vec![(id.clone(), errors)], skipped: None, native: false, warnings: Vec::new() };
         let mut r = BuildReport::default();
         r.tasks = vec![task(COMPILER.0, COMPILER.1, vec![]), task(TESTER, "JestTest", vec!["foo.spec.js ✕ should fail".into()])];
         let msg = r.error_message(false).unwrap();
@@ -1571,6 +1600,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
             skipped,
             native: true,
+            warnings: Vec::new(),
         };
         let out = out_root.join(lang);
         // (this group's tasks: what each of its Versions' pipeline report lists)
@@ -1728,16 +1758,30 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
         let mut schemas: std::collections::HashMap<ComponentId, (Vec<u8>, Vec<u8>)> = std::collections::HashMap::new();
         if wants("schema") {
             let start = now();
+            let mut warnings = Vec::new();
             for (id, hash, dir) in &list {
                 match core_schema(&repo, env, id, hash, &ws.root.join(dir)) {
-                    Ok((schema, api)) => {
-                        schemas.insert(id.clone(), (schema.into_bytes(), api.into_bytes()));
+                    Ok(a) => {
+                        for w in &a.warnings {
+                            crate::progress::log(&format!("schema of {id}: {w}"));
+                        }
+                        if !a.warnings.is_empty() {
+                            warnings.push((id.clone(), a.warnings));
+                        }
+                        schemas.insert(id.clone(), (a.schema, a.api));
                     }
-                    Err(e) => crate::progress::log(&format!("schema of {id}: {e:#}")),
+                    Err(e) => {
+                        crate::progress::log(&format!("schema of {id}: {e:#}"));
+                        warnings.push((id.clone(), vec![format!("{e:#}")]));
+                    }
                 }
             }
             let (aspect, name) = crate::build_pipeline::SCHEMA_TASK;
-            report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: task_env.clone(), start, end: now(), components: list.iter().map(|(id, _, _)| (id.clone(), Vec::new())).collect(), skipped: None, native: true });
+            let components: Vec<(ComponentId, Vec<String>)> = list.iter().map(|(id, _, _)| (id.clone(), Vec::new())).collect();
+            report.tasks.push(TaskRun { aspect: aspect.into(), name: name.into(), description: "extract api schema for a set of components".into(), env: task_env.clone(), start, end: now(), components: components.clone(), skipped: None, native: true, warnings: warnings.clone() });
+            // (bitx's API model, from the same read: its own pipeline entry, as its artifact has its own task)
+            let (_, api_task, _) = crate::api_schema::API_ARTIFACT;
+            report.tasks.push(TaskRun { aspect: aspect.into(), name: api_task.into(), description: crate::api_schema::API_TASK_DESCRIPTION.into(), env: task_env.clone(), start, end: now(), components, skipped: None, native: true, warnings });
         }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
@@ -1745,7 +1789,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
             let pipeline: Vec<Value> = report.tasks[group_start..].iter().map(|t| {
                 let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
-                json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
+                json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": t.warnings_of(id) })
             }).collect();
             let mut artifacts = Vec::new();
             let name = id.name.replace('/', "-");
@@ -1801,22 +1845,30 @@ fn schema_artifacts(repo: &Repository, schema: Vec<u8>, api: Option<Vec<u8>>) ->
 /// A core env component's API schema (`api_schema`) and API model (`api_model`): its API read from its directory by
 /// its env's reader, under its id at the version being built. A reader that couldn't run (no Python) gives none: an
 /// error, not an empty API.
-fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &ComponentId, hash: &str, dir: &Path) -> Result<(String, String)> {
+fn core_schema(repo: &Repository, env: &dyn crate::core_envs::CoreEnv, id: &ComponentId, hash: &str, dir: &Path) -> Result<crate::api_schema::Artifacts> {
     let v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
     let main = v.main_file().unwrap_or_default().to_string();
     let model = crate::models::ModelComponent::load(repo, id)?;
     let version = model.as_ref().and_then(|m| m.tag_of(hash)).unwrap_or_else(|| hash.to_string());
-    let mut problems = Vec::new();
-    let items = env.api(dir, &main, &mut problems);
+    // (a reader that panics is a warning too: the build goes on without the schema)
+    let (items, problems) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut problems = Vec::new();
+        let items = env.api(dir, &main, &mut problems);
+        (items, problems)
+    }))
+    .map_err(|p| anyhow!("its API reader failed: {}", panic_text(&p)))?;
     if items.is_empty() {
         if let Some((file, why)) = problems.first() {
             return Err(anyhow!("{file}: {why}"));
         }
     }
     let language = env.toolchain().language().to_lowercase();
-    let schema = crate::api_schema::api_schema_text(&json!({ "scope": id.scope, "name": id.name, "version": version }), &main, &language, &items);
-    let api = crate::json::stringify_indent(&crate::api_schema::api_model(&language, &main, &items, &problems), 2)?;
-    Ok((schema, api))
+    Ok(crate::api_schema::artifacts(&json!({ "scope": id.scope, "name": id.name, "version": version }), &main, &language, &items, &problems, crate::api_schema::size_cap()))
+}
+
+/// A caught panic's message.
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".into())
 }
 
 /// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,

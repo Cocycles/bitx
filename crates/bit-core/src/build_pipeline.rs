@@ -2637,6 +2637,7 @@ fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
                 // (a task bitx didn't run, saying why: an env's tester whose components' own test scripts run instead)
                 skipped: t["notRun"].as_str().map(String::from).or_else(|| pending.then(|| "a task it depends on failed".to_string())),
                 native: t["native"] == true,
+                warnings: Vec::new(),
             }
         })
         .collect()
@@ -2857,7 +2858,7 @@ mod tests {
         let capsules = vec![cap("acme.shop/hooks/use-cart", "/caps/hooks.use-cart"), cap("acme.shop/utils/format-price", "/caps/utils.format-price"), cap("acme.shop/ui/tag", "/caps/ui.tag")];
         let err = "/caps/utils.format-price/format-price.ts(13,9): error TS2322: Type 'string' is not assignable to type 'number'.".to_string();
         let own = "/caps/hooks.use-cart/use-cart.ts(1,1): error TS1: own".to_string();
-        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false };
+        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false, warnings: Vec::new() };
         // the owner's env reports it too: it still fails the other env's component it was filed under, as legacy's
         // builder fails it (typescript-compiler 2.x files it there)
         let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![err.clone()])])];
@@ -2886,7 +2887,7 @@ mod tests {
         let mdx = |file: &str| format!("message:   × Module build failed (from ./node_modules/.pnpm/@teambit+mdx.modules.mdx-pre-loader@0.0.1/node_modules/@teambit/mdx.modules.mdx-pre-loader/dist/index.js):\n  ╰─▶   × card.docs.mdx:21:2: Unexpected character `!`\nmoduleName: ../caps/ui.card/dist/card.docs.mdx\nmoduleIdentifier: /ws/node_modules/babel-loader/lib/index.js??ruleSet[1].rules[3].use[0]!{file}");
         let err = mdx("/caps/ui.card/dist/card.docs.mdx");
         let other = "Cannot find module 'x'".to_string();
-        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false };
+        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false, warnings: Vec::new() };
         let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone(), other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
         bundle_errors_to_their_owner(&mut tasks, &capsules);
         assert_eq!(tasks[0].components, vec![(id("acme.shop/ui/tag"), vec![other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![])]);

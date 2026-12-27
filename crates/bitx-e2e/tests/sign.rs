@@ -489,7 +489,7 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.semantics/schema:ExtractSchema"], "{data}");
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
     assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
     // its API schema, recorded as legacy's ExtractSchema records it: what Bit Cloud's API reference reads
@@ -621,7 +621,7 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
-    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.semantics/schema:ExtractSchema"], "{data}");
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate", "teambit.semantics/schema:ExtractSchema", "teambit.semantics/schema:ExtractApi"], "{data}");
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }

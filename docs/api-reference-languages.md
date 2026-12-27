@@ -47,8 +47,31 @@ Top-level signatures are the language's own, for example:
 - `fn add(&self, other: &Money) -> Money`
 
 The tab groups a class's members by tsserver's quick-info prefix. A member without that prefix isn't listed at all. So a
-member's signature is `(kind) Owner.<declaration>`, for example `(method) Money.def add(self, other: 'Money') -> 'Money'`.
-The tab shows what follows the member's name: `(self, other: 'Money') -> 'Money'`.
+member's signature is `(kind) Owner.<name><the rest of its declaration after the name>`, for example
+`(method) Money.add(self, other: 'Money') -> 'Money'` or `(property) Money.cents: long`. Decorators are left out of it.
+The tab shows what follows the first occurrence of the member's name (`signature.split(name)[1]`), so the signature
+names the member once, right after its owner. A receiver that would repeat a short name (`f(&self)`, `c(cls)`) is
+left out of the signature. The declaration as written stays in `native.declaration`.
+
+One limit remains, the same one TypeScript members have: a name that occurs again later in the rest (a method `i`
+returning `i64`) cuts the summary short there.
+
+### Size
+
+Bit Cloud's tab downloads the whole schema and deserializes it in the browser. So both artifacts are written as
+compact JSON. Values longer than 200 characters (a constant's literal, a default) are cut with `…`. Types, parameters and
+doc comments carry the empty location `{"filePath":"","line":0,"character":0}`, since their declaration has the real one.
+They can't drop the location entirely: the parameter renderer reads `type.location.filePath`, and a missing location
+crashes the page.
+
+Past a size cap (`BITX_API_SCHEMA_MAX_MB`, default 16 MB per artifact), an artifact is written again with less detail,
+and the task records a warning:
+
+1. Without members. Every top-level node and its signature are kept.
+2. Also without parameters, doc comments and `native` (in `api.json`: without `reference` and `doc`).
+
+A reader that fails (a panic, or Python's reader running past `BITX_API_TIMEOUT`, default 60 seconds) is a warning on the
+task. The component is built without the schema.
 
 ## What renders today and what waits for the UI
 

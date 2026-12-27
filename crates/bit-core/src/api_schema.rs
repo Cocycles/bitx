@@ -6,10 +6,10 @@
 //! constants to `VariableLikeSchema`, type aliases to `TypeSchema`; doc comments are `DocSchema`s, types
 //! `TypeRefSchema`s named as written (the schema's other type nodes are TypeScript's syntax).
 //!
-//! Signatures are the language's own (`def …`, `public static …`, `pub fn …`). A member's is prefixed the way the
-//! reference groups members, tsserver's quick-info form (`(method) Money.def add(self, other) -> Money`): it shows
-//! what follows the member's name (`(self, other) -> Money`) under "methods", and lists properties, getters and enum
-//! members by their kind - without the prefix a member isn't listed at all.
+//! Signatures are the language's own (`def …`, `public static …`, `pub fn …`). A member's is the way tsserver's
+//! quick info writes one, which the reference groups members by: `(method) Money.add(self, other) -> Money` - its
+//! kind, its owner, its name and what follows the name in its declaration (the reference shows the part after the
+//! name, under "methods"; without the prefix a member isn't listed at all).
 //!
 //! What the schema's nodes have no field for rides along where legacy's deserializer ignores it (it reads only the
 //! fields it knows, so today's reference renders the standard nodes and drops these): `language` on the schema and
@@ -17,6 +17,11 @@
 //! `variant`, `impl`, `macro`), the declaration as written, decorators and annotations, a variant's fields, the
 //! trait an `impl` implements, whether an implementer must write it (docs/api-reference-languages.md: what Bit
 //! Cloud's reference would need to show them).
+//!
+//! Size: Bit Cloud's reference downloads the whole schema and deserializes it in the browser, so it's written
+//! compact, the nodes inside a declaration (types, parameters, docs) carry an empty location rather than their
+//! declaration's again, and past a size cap (`BITX_API_SCHEMA_MAX_MB`, default 16) members are left out, then
+//! parameters and docs - said as the task's warning.
 
 use serde_json::{json, Value};
 
@@ -45,6 +50,8 @@ pub fn api_schema(component: &Value, main_file: &str, language: &str, items: &[A
 /// it with the workspace UI's components), with the component's `language` and each item's and member's
 /// `reference` (its declaration as written, line, parameters, type, decorators) beside. Format `bitx-api/1`.
 pub const API_ARTIFACT: (&str, &str, &str) = ("api", "ExtractApi", "artifacts/api.json");
+/// ExtractApi's description in the pipeline report
+pub const API_TASK_DESCRIPTION: &str = "extract bitx's api model for a set of components";
 
 /// The `api.json` model (`API_ARTIFACT`): `language` is the component's (`python`, `java`, `rust`, `typescript`,
 /// `javascript`).
@@ -78,13 +85,93 @@ pub fn api_model(language: &str, main_file: &str, items: &[ApiItem], problems: &
     })
 }
 
-/// The schema text as legacy's task writes it: `JSON.stringify(schema, null, 2)`.
-pub fn api_schema_text(component: &Value, main_file: &str, language: &str, items: &[ApiItem]) -> String {
-    crate::json::stringify_indent(&api_schema(component, main_file, language, items), 2).unwrap_or_default()
+/// The two artifacts' files, compact, each within the size cap, and what was left out to fit it.
+pub struct Artifacts {
+    pub schema: Vec<u8>,
+    pub api: Vec<u8>,
+    pub warnings: Vec<String>,
+}
+
+/// The size cap of each artifact: `BITX_API_SCHEMA_MAX_MB` megabytes (default 16).
+pub fn size_cap() -> usize {
+    let mb: f64 = std::env::var("BITX_API_SCHEMA_MAX_MB").ok().and_then(|v| v.parse().ok()).filter(|v: &f64| *v > 0.0).unwrap_or(16.0);
+    (mb * 1024.0 * 1024.0) as usize
+}
+
+/// `api_schema` and `api_model`, written compact; one larger than `cap` bytes is written again with less: its
+/// classes', interfaces' and enums' members left out (top-level nodes and their signatures kept), then also
+/// functions' parameters and doc comments - each step a warning.
+pub fn artifacts(component: &Value, main_file: &str, language: &str, items: &[ApiItem], problems: &[(String, String)], cap: usize) -> Artifacts {
+    let mut warnings = Vec::new();
+    let mb = |n: usize| format!("{:.1} MB", n as f64 / 1024.0 / 1024.0);
+    let mut schema = api_schema(component, main_file, language, items);
+    let mut bytes = serde_json::to_vec(&schema).unwrap_or_default();
+    for (level, what) in [(1, "members"), (2, "members, parameters and doc comments")] {
+        if bytes.len() <= cap {
+            break;
+        }
+        let was = bytes.len();
+        for e in schema["module"]["exports"].as_array_mut().into_iter().flatten() {
+            slim_node(e, level);
+        }
+        bytes = serde_json::to_vec(&schema).unwrap_or_default();
+        warnings.push(format!("the API schema is {} (over the {} cap, BITX_API_SCHEMA_MAX_MB): written without {what}, {}", mb(was), mb(cap), mb(bytes.len())));
+    }
+    let mut model = api_model(language, main_file, items, problems);
+    let mut api = serde_json::to_vec(&model).unwrap_or_default();
+    for (level, what) in [(1, "members"), (2, "members, references and doc comments")] {
+        if api.len() <= cap {
+            break;
+        }
+        let was = api.len();
+        for i in model["items"].as_array_mut().into_iter().flatten() {
+            i["members"] = json!([]);
+            if level > 1 {
+                if let Some(o) = i.as_object_mut() {
+                    o.remove("reference");
+                }
+                i["doc"] = Value::Null;
+            }
+        }
+        api = serde_json::to_vec(&model).unwrap_or_default();
+        warnings.push(format!("the API model is {} (over the {} cap, BITX_API_SCHEMA_MAX_MB): written without {what}, {}", mb(was), mb(cap), mb(api.len())));
+    }
+    Artifacts { schema: bytes, api, warnings }
+}
+
+/// A top-level node with less: its members gone (1), also its parameters, doc and `native` (2).
+fn slim_node(node: &mut Value, level: u8) {
+    if node["members"].is_array() {
+        node["members"] = json!([]);
+    }
+    if level > 1 {
+        if node["params"].is_array() {
+            node["params"] = json!([]);
+        }
+        if let Some(o) = node.as_object_mut() {
+            o.remove("doc");
+            o.remove("native");
+        }
+    }
 }
 
 fn location(file: &str, line: Option<u32>) -> Value {
     json!({ "filePath": file, "line": line.unwrap_or(1), "character": 1 })
+}
+
+/// The location of a node inside a declaration (a type, a parameter, a doc comment): empty - the reference reads only
+/// its `filePath` (a type's, to key a lookup that then finds nothing of the file), and its declaration has the real one.
+fn inner_location() -> Value {
+    json!({ "filePath": "", "line": 0, "character": 0 })
+}
+
+/// A declaration or value too long to show (a constant's whole literal): its first 200 characters, then `…`.
+fn clip(s: &str) -> String {
+    const MAX: usize = 200;
+    if s.chars().count() <= MAX {
+        return s.to_string();
+    }
+    format!("{}…", s.chars().take(MAX).collect::<String>())
 }
 
 /// A file's language where a module mixes them (a Java module's Kotlin files), else the component's.
@@ -96,18 +183,22 @@ fn language_of<'a>(file: &str, component: &'a str) -> &'a str {
     }
 }
 
-fn with_doc(mut node: Value, text: Option<&str>, loc: &Value) -> Value {
+fn with_doc(mut node: Value, text: Option<&str>) -> Value {
     if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
-        node["doc"] = json!({ "__schema": "DocSchema", "location": loc, "raw": text, "comment": text, "tags": [] });
+        node["doc"] = json!({ "__schema": "DocSchema", "location": inner_location(), "raw": text, "comment": text, "tags": [] });
     }
     node
 }
 
-/// The node's `native` object: what the language says that the schema's node can't (`extra`: its kind's own fields).
-fn with_native(mut node: Value, language: &str, kind: &str, r: &ApiReference, extra: Value) -> Value {
+/// The node's `native` object: what the language says that the schema's node can't (`extra`: its kind's own fields);
+/// its declaration only where it isn't the node's signature already.
+fn with_native(mut node: Value, language: &str, kind: &str, r: &ApiReference, declaration: Option<&str>, extra: Value) -> Value {
     let mut native = json!({ "language": language, "kind": kind });
-    if let Some(d) = &r.declaration {
-        native["declaration"] = json!(d);
+    if let Some(d) = declaration.map(clip) {
+        // (not where the signature says it already: an item's own, a member's ending with it - `cents: int`)
+        if !node["signature"].as_str().is_some_and(|s| s == d || s.ends_with(&format!(".{d}"))) {
+            native["declaration"] = json!(d);
+        }
     }
     if !r.decorators.is_empty() {
         native["decorators"] = json!(r.decorators);
@@ -120,20 +211,20 @@ fn with_native(mut node: Value, language: &str, kind: &str, r: &ApiReference, ex
 }
 
 /// A type as written (a Python forward reference unquoted: `'Money'` is `Money`, which links to it), else `unknown`.
-fn type_node(ty: Option<&str>, loc: &Value) -> Value {
+fn type_node(ty: Option<&str>) -> Value {
     let ty = ty.map(str::trim).map(|t| t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).or_else(|| t.strip_prefix('"').and_then(|x| x.strip_suffix('"'))).unwrap_or(t));
     match ty.filter(|t| !t.is_empty()) {
-        Some(t) => json!({ "__schema": "TypeRefSchema", "location": loc, "name": t }),
-        None => json!({ "__schema": "KeywordTypeSchema", "location": loc, "name": "unknown" }),
+        Some(t) => json!({ "__schema": "TypeRefSchema", "location": inner_location(), "name": clip(t) }),
+        None => json!({ "__schema": "KeywordTypeSchema", "location": inner_location(), "name": "unknown" }),
     }
 }
 
-fn params(ps: &[ApiParam], loc: &Value) -> Vec<Value> {
+fn params(ps: &[ApiParam]) -> Vec<Value> {
     ps.iter()
         .map(|p| {
-            let mut v = json!({ "__schema": "ParameterSchema", "location": loc, "name": p.name, "type": type_node(p.ty.as_deref(), loc), "isOptional": p.optional, "isSpread": p.rest });
+            let mut v = json!({ "__schema": "ParameterSchema", "location": inner_location(), "name": p.name, "type": type_node(p.ty.as_deref()), "isOptional": p.optional, "isSpread": p.rest });
             if let Some(d) = &p.default {
-                v["defaultValue"] = json!(d);
+                v["defaultValue"] = json!(clip(d));
             }
             v
         })
@@ -141,33 +232,68 @@ fn params(ps: &[ApiParam], loc: &Value) -> Vec<Value> {
 }
 
 fn function(name: &str, signature: String, r: &ApiReference, doc: Option<&str>, file: &str, modifiers: &[&str]) -> Value {
-    let loc = location(file, r.line);
     let node = json!({
         "__schema": "FunctionLikeSchema",
-        "location": loc,
+        "location": location(file, r.line),
         "signature": signature,
         "name": name,
-        "params": params(&r.params, &loc),
-        "returnType": type_node(r.ty.as_deref(), &loc),
+        "params": params(&r.params),
+        "returnType": type_node(r.ty.as_deref()),
         "modifiers": modifiers,
     });
-    with_doc(node, doc, &loc)
+    with_doc(node, doc)
 }
 
-/// The declaration as written, else bitx's comparison form (a Rust item's is already its own).
+/// The declaration as written, else bitx's comparison form (a Rust item's is already its own), clipped.
 fn declaration(r: &ApiReference, signature: &str) -> String {
-    r.declaration.clone().unwrap_or_else(|| signature.to_string())
+    clip(r.declaration.as_deref().unwrap_or(signature))
 }
 
-/// A member's signature as the reference groups it: `(kind) Owner.declaration` - the owner by its own name (a nested
-/// Java type's or a Rust module's path dropped: the reference splits at the first dot), the declaration on one line
-/// and without its decorators (`@staticmethod`: a member's summary shows what follows its name).
-fn member_signature(kind: &str, owner: &str, declaration: &str) -> String {
+/// Whether `name` is at `i` of `s` as a whole word (not inside `static`, `self` or `public`).
+fn word_at(s: &str, i: usize, name: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    !s[..i].chars().next_back().is_some_and(ident) && !s[i + name.len()..].chars().next().is_some_and(ident)
+}
+
+/// A member's signature as tsserver's quick info writes one, which the reference groups members by:
+/// `(kind) Owner.name<what follows the name in its declaration>` - `(method) Money.add(&self, other: &Money) ->
+/// Money`, `(property) Money.cents: i64`. The owner by its own name (the reference drops what's before the first
+/// dot), the declaration on one line without its decorators; `ty` follows a name its declaration ends with (Java's
+/// `public long cents` is `(property) Money.cents: long`).
+fn member_signature(kind: &str, owner: &str, name: &str, declaration: &str, ty: Option<&str>) -> String {
     let owner = owner.rsplit("::").next().unwrap_or(owner);
     let owner = owner.rsplit('.').next().unwrap_or(owner);
     let lines: Vec<&str> = declaration.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let body: Vec<&str> = lines.iter().copied().skip_while(|l| l.starts_with('@') && lines.len() > 1).collect();
-    format!("({kind}) {owner}.{}", body.join(" "))
+    let body = body.join(" ");
+    let rest = body.match_indices(name).find(|(i, _)| word_at(&body, *i, name)).map(|(i, _)| body[i + name.len()..].trim_end().to_string());
+    let rest = match rest {
+        Some(r) if r.is_empty() => ty.filter(|t| !t.is_empty()).map(|t| format!(": {t}")).unwrap_or_default(),
+        // (the reference shows what follows the name's first occurrence: a receiver naming it again - `f(&self)`,
+        // `c(cls)` - is left out, the declaration keeps it)
+        Some(r) if r.contains(name) => without_receiver(&r).filter(|w| !w.contains(name)).unwrap_or(r),
+        Some(r) => r,
+        // (a declaration that doesn't name it - an `impl` - as it is)
+        None => return format!("({kind}) {owner}.{body}"),
+    };
+    format!("({kind}) {owner}.{name}{rest}")
+}
+
+/// `(&self, a: u8) -> X` without its receiver (Rust's `self`, `&self`, `&mut self`, `&'a self`, `self: Box<Self>`;
+/// Python's `self`, `cls`): `(a: u8) -> X`; none without one.
+fn without_receiver(rest: &str) -> Option<String> {
+    let inner = rest.strip_prefix('(')?;
+    let end = inner.find([',', ')'])?;
+    let first = inner[..end].trim();
+    let bare = first.trim_start_matches('&').trim_start();
+    let bare = if bare.starts_with('\'') { bare.split_once(' ').map(|(_, b)| b).unwrap_or(bare) } else { bare };
+    let bare = bare.strip_prefix("mut ").unwrap_or(bare).trim();
+    if !(bare == "self" || bare == "cls" || bare.starts_with("self:")) {
+        return None;
+    }
+    let after = &inner[end..];
+    let after = after.strip_prefix(',').map(str::trim_start).unwrap_or(after);
+    Some(format!("({after}"))
 }
 
 /// An item's own kind in its language: a Java type's keyword (`record`, `@interface`), a Python Protocol or ABC's
@@ -191,7 +317,7 @@ fn item_node(item: &ApiItem, component_language: &str) -> Value {
     let class_members = || -> Vec<Value> { visible().filter_map(|m| class_member(m, &item.file, name, language)).collect() };
     let mut extra = json!({});
     let node = match item.kind.as_str() {
-        "function" => function(name, signature, r, item.doc.as_deref(), &item.file, &[]),
+        "function" => function(name, signature, r, None, &item.file, &[]),
         "class" | "struct" => json!({ "__schema": "ClassSchema", "location": loc, "signature": signature, "name": name, "members": class_members() }),
         "interface" | "trait" => json!({ "__schema": "InterfaceSchema", "location": loc, "signature": signature, "name": name, "members": class_members() }),
         // its constants as enum members, then its methods, fields and implemented traits as a class's (the reference
@@ -201,22 +327,22 @@ fn item_node(item: &ApiItem, component_language: &str) -> Value {
             members.extend(visible().filter(|m| !is_constant(m)).filter_map(|m| class_member(m, &item.file, name, language)));
             json!({ "__schema": "EnumSchema", "location": loc, "signature": signature, "name": name, "members": members })
         }
-        "variable" => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(r.ty.as_deref(), &loc), "isOptional": false }),
-        "type" => json!({ "__schema": "TypeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(r.ty.as_deref().or(Some(&item.signature)), &loc) }),
+        "variable" => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(r.ty.as_deref()), "isOptional": false }),
+        "type" => json!({ "__schema": "TypeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(r.ty.as_deref().or(Some(&item.signature))) }),
         // a macro, a re-export of another package's item, a submodule, a generated item: a variable by its
         // declaration, its kind its type (no schema node is closer; `native.kind` says which)
         _ => {
             if item.kind == "re-export" {
                 extra = json!({ "target": item.signature.trim_start_matches("pub use ").trim_start_matches("from ") });
             }
-            json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(Some(&item.kind), &loc), "isOptional": false })
+            json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": signature, "name": name, "type": type_node(Some(&item.kind)), "isOptional": false })
         }
     };
     if item.consumer_implemented {
         extra["implementedByConsumers"] = json!(true);
     }
-    let node = with_doc(node, item.doc.as_deref(), &loc);
-    with_native(node, language, &native_kind(item, language), r, extra)
+    let node = with_doc(node, item.doc.as_deref());
+    with_native(node, language, &native_kind(item, language), r, r.declaration.as_deref(), extra)
 }
 
 /// A class's, struct's, interface's or trait's member: its constructor, methods (required or provided), getters,
@@ -228,6 +354,7 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
     // (an interface's or trait's member implementers must write; a Protocol's or interface's optional one: `name?`)
     let required = m.kind == "required";
     let mut extra = json!({});
+    let sig = |kind: &str| member_signature(kind, owner, &m.name, &decl, r.ty.as_deref());
     let node = match m.kind.as_str() {
         "constructor" => {
             // (`constructor(…)`: its summary shows what follows the word - the parameters as declared)
@@ -237,22 +364,22 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
                 "location": loc,
                 "signature": format!("constructor{ps}"),
                 "name": "constructor",
-                "params": params(&r.params, &loc),
-                "returnType": { "__schema": "ThisTypeSchema", "location": loc, "name": owner },
+                "params": params(&r.params),
+                "returnType": { "__schema": "ThisTypeSchema", "location": inner_location(), "name": owner },
                 "modifiers": [],
             })
         }
-        "method" | "required" if m.signature.contains('(') => function(&m.name, member_signature("method", owner, &decl), r, m.doc.as_deref(), file, if m.is_static { &["static"] } else { &[] }),
-        "getter" => json!({ "__schema": "GetAccessorSchema", "location": loc, "signature": member_signature("getter", owner, &decl), "name": m.name, "type": type_node(r.ty.as_deref(), &loc) }),
+        "method" | "required" if m.signature.contains('(') => function(&m.name, sig("method"), r, None, file, if m.is_static { &["static"] } else { &[] }),
+        "getter" => json!({ "__schema": "GetAccessorSchema", "location": loc, "signature": sig("getter"), "name": m.name, "type": type_node(r.ty.as_deref()) }),
         // `impl Trait for Type`: the trait, as its type
         "impl" => {
             let tr = m.name.trim_start_matches("impl ");
             extra = json!({ "trait": tr });
-            json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": member_signature("impl", owner, &decl), "name": m.name, "type": type_node(Some(tr), &loc), "isOptional": false })
+            json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": format!("(impl) {}.{decl}", owner.rsplit("::").next().unwrap_or(owner)), "name": m.name, "type": type_node(Some(tr)), "isOptional": false })
         }
         // a Rust trait's associated type or const
-        "type" | "const" | "required" => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": member_signature(if decl.starts_with("type ") { "type" } else { "const" }, owner, &decl), "name": m.name, "type": type_node(r.ty.as_deref(), &loc), "isOptional": !required }),
-        _ => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": member_signature("property", owner, &decl), "name": m.name, "type": type_node(r.ty.as_deref(), &loc), "isOptional": m.signature.split(':').next().is_some_and(|n| n.ends_with('?')) }),
+        "type" | "const" | "required" => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": sig(if decl.starts_with("type ") { "type" } else { "const" }), "name": m.name, "type": type_node(r.ty.as_deref()), "isOptional": !required }),
+        _ => json!({ "__schema": "VariableLikeSchema", "location": loc, "signature": sig("property"), "name": m.name, "type": type_node(r.ty.as_deref()), "isOptional": m.signature.split(':').next().is_some_and(|n| n.ends_with('?')) }),
     };
     if required {
         extra["required"] = json!(true);
@@ -260,8 +387,8 @@ fn class_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Optio
     if m.is_static {
         extra["static"] = json!(true);
     }
-    let node = with_doc(node, m.doc.as_deref(), &loc);
-    Some(with_native(node, language, &m.kind, r, extra))
+    let node = with_doc(node, m.doc.as_deref());
+    Some(with_native(node, language, &m.kind, r, Some(&decl), extra))
 }
 
 /// A Rust variant, a Java enum's constant or a Python enum's member (a property with no type of its own).
@@ -277,19 +404,19 @@ fn enum_member(m: &ApiMember, file: &str, owner: &str, language: &str) -> Option
     }
     let r = &m.reference;
     let loc = location(file, r.line);
-    let mut node = json!({ "__schema": "EnumMemberSchema", "location": loc, "signature": member_signature("enum member", owner, &m.signature), "name": m.name });
+    let mut node = json!({ "__schema": "EnumMemberSchema", "location": loc, "signature": member_signature("enum member", owner, &m.name, &clip(&m.signature), None), "name": m.name });
     let mut extra = json!({});
     if let Some((_, value)) = m.signature.split_once(" = ") {
-        node["value"] = json!(value.trim());
+        node["value"] = json!(clip(value.trim()));
     } else if let Some(fields) = m.signature.strip_prefix(m.name.as_str()).map(str::trim).filter(|f| f.starts_with('(') || f.starts_with('{')) {
-        extra = json!({ "fields": fields });
+        extra = json!({ "fields": clip(fields) });
     }
     if m.kind == "variant" {
         // (a `#[non_exhaustive]` enum's variants are `member`s: matches elsewhere can't be exhaustive)
         extra["exhaustive"] = json!(true);
     }
-    let node = with_doc(node, m.doc.as_deref(), &loc);
-    Some(with_native(node, language, if language == "rust" { "variant" } else { "constant" }, r, extra))
+    let node = with_doc(node, m.doc.as_deref());
+    Some(with_native(node, language, if language == "rust" { "variant" } else { "constant" }, r, r.declaration.as_deref(), extra))
 }
 
 #[cfg(test)]
@@ -379,11 +506,11 @@ mod tests {
         assert_eq!((money["__schema"].as_str(), money["signature"].as_str(), money["doc"]["comment"].as_str()), (Some("ClassSchema"), Some("@dataclass\nclass Money"), Some("An amount.")));
         assert_eq!(member(money, "constructor")["__schema"], "ConstructorSchema");
         assert_eq!(member(money, "constructor")["params"][1]["defaultValue"], "'USD'");
-        assert_eq!(member(money, "add")["signature"], "(method) Money.def add(self, other: 'Money') -> 'Money'");
+        assert_eq!(member(money, "add")["signature"], "(method) Money.add(self, other: 'Money') -> 'Money'");
         // (the forward reference unquoted: it links to the class)
         assert_eq!(member(money, "add")["returnType"]["name"], "Money");
         assert_eq!(member(money, "constructor")["signature"], "constructor(self, cents: int, currency: str = 'USD')");
-        assert_eq!(member(money, "dollars")["signature"], "(getter) Money.def dollars(self) -> float");
+        assert_eq!(member(money, "dollars")["signature"], "(getter) Money.dollars(self) -> float");
         assert_eq!(member(money, "dollars")["__schema"], "GetAccessorSchema");
         assert_eq!(member(money, "cents")["__schema"], "VariableLikeSchema");
         // (`_raw`: internal, as in the API diffs)
@@ -423,20 +550,20 @@ mod tests {
         assert_eq!(money["doc"]["comment"], "An amount of money.");
         assert_eq!(money["location"], json!({ "filePath": "src/main/java/org/acme/money/Money.java", "line": 6, "character": 1 }));
         let add = member(money, "add");
-        assert_eq!((add["__schema"].as_str(), add["signature"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.public Money add(Money other)")));
+        assert_eq!((add["__schema"].as_str(), add["signature"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.add(Money other)")));
         assert_eq!(add["doc"]["comment"], "Adds two amounts.\n@param other the other");
         assert_eq!(add["returnType"]["name"], "Money");
         let fmt = member(money, "fmt");
-        assert_eq!(fmt["signature"], "(method) Money.public static String fmt(long cents, String... parts)");
+        assert_eq!(fmt["signature"], "(method) Money.fmt(long cents, String... parts)");
         assert_eq!(fmt["modifiers"], json!(["static"]));
         assert_eq!(fmt["params"][1]["isSpread"], true);
         assert_eq!((member(money, "constructor")["__schema"].as_str(), member(money, "constructor")["signature"].as_str()), (Some("ConstructorSchema"), Some("constructor(long cents)")));
         let cents = member(money, "cents");
-        assert_eq!((cents["__schema"].as_str(), cents["signature"].as_str(), cents["doc"]["comment"].as_str()), (Some("VariableLikeSchema"), Some("(property) Money.public final long cents"), Some("The cents.")));
+        assert_eq!((cents["__schema"].as_str(), cents["signature"].as_str(), cents["doc"]["comment"].as_str()), (Some("VariableLikeSchema"), Some("(property) Money.cents: long"), Some("The cents.")));
         assert!(money["members"].as_array().unwrap().iter().all(|m| m["name"] != "hidden"));
         let pricing = export(&schema, "Pricing");
         assert_eq!((pricing["__schema"].as_str(), pricing["doc"]["comment"].as_str()), (Some("InterfaceSchema"), Some("Prices.")));
-        assert_eq!(member(pricing, "price")["signature"], "(method) Pricing.int price(String sku)");
+        assert_eq!(member(pricing, "price")["signature"], "(method) Pricing.price(String sku)");
         let currency = export(&schema, "Currency");
         assert_eq!(currency["__schema"], "EnumSchema");
         let consts: Vec<&str> = currency["members"].as_array().unwrap().iter().filter(|m| m["__schema"] == "EnumMemberSchema").map(|m| m["name"].as_str().unwrap()).collect();
@@ -469,7 +596,7 @@ mod tests {
         let cents = member(money, "cents");
         assert_eq!((cents["__schema"].as_str(), cents["type"]["name"].as_str(), cents["doc"]["comment"].as_str()), (Some("VariableLikeSchema"), Some("i64"), Some("The cents.")));
         let add = member(money, "add");
-        assert_eq!((add["__schema"].as_str(), add["signature"].as_str(), add["doc"]["comment"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.fn add(&self, other: &Money) -> Money"), Some("Adds two amounts.")));
+        assert_eq!((add["__schema"].as_str(), add["signature"].as_str(), add["doc"]["comment"].as_str()), (Some("FunctionLikeSchema"), Some("(method) Money.add(&self, other: &Money) -> Money"), Some("Adds two amounts.")));
         assert_eq!(add["params"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["other"]);
         assert!(money["members"].as_array().unwrap().iter().all(|m| m["name"] != "private" && m["name"] != "secret"));
         let fmt = export(&schema, "fmt");
@@ -504,5 +631,186 @@ mod tests {
         let add = item["members"].as_array().unwrap().iter().find(|m| m["name"] == "add").unwrap();
         assert_eq!((add["signature"].as_str(), add["static"].as_bool(), add["doc"].as_str()), (Some("fn add(&self, other: &Money) -> Money"), Some(false), Some("Adds two amounts.")));
         assert_eq!(add["reference"]["params"][0]["name"], "other");
+    }
+
+    /// Members by short names: the reference's summary is the part of the signature after its name (`.split(name)[1]`),
+    /// so a member's signature names it once, right after its owner - not inside `self`, `long` or `static`.
+    #[test]
+    fn short_member_names() {
+        let dir = project(&[("src/lib.rs", "pub struct S;\nimpl S {\n    pub fn f(&self) {}\n    pub fn i(&self, s: &str) -> u8 { 0 }\n}\n")]);
+        let mut problems = Vec::new();
+        let items = crate::api_rust::crate_api(&dir, "src/lib.rs", &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = api_schema(&id(), "src/lib.rs", "rust", &items);
+        assert_schema(&schema);
+        let s = export(&schema, "S");
+        // (`f(&self)` would show as `(&sel`: the receiver is left out where it names the member again)
+        assert_eq!(member(s, "f")["signature"], "(method) S.f()");
+        assert_eq!(member(s, "f")["native"]["declaration"], "fn f(&self)");
+        assert_eq!(member(s, "i")["signature"], "(method) S.i(&self, s: &str) -> u8");
+        let summary = |sig: &str, name: &str| sig.split_once(") ").unwrap().1.split_once('.').unwrap().1.split(name).nth(1).unwrap().to_string();
+        assert_eq!(summary(member(s, "f")["signature"].as_str().unwrap(), "f"), "()");
+        assert_eq!(summary(member(s, "i")["signature"].as_str().unwrap(), "i"), "(&self, s: &str) -> u8");
+
+        let dir = project(&[("src/main/java/x/Foo.java", "package x;\n\npublic class Foo {\n    public static Foo at(int i) { return null; }\n    public long l() { return 0; }\n    public int at;\n}\n")]);
+        let mut problems = Vec::new();
+        let items = crate::api_java::module_api(&dir, &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = api_schema(&id(), "src/main/java/x/Foo.java", "java", &items);
+        assert_schema(&schema);
+        let foo = export(&schema, "Foo");
+        let sigs: Vec<&str> = foo["members"].as_array().unwrap().iter().map(|m| m["signature"].as_str().unwrap()).collect();
+        assert!(sigs.contains(&"(method) Foo.at(int i)"), "{sigs:?}");
+        assert!(sigs.contains(&"(method) Foo.l()"), "{sigs:?}");
+        assert!(sigs.contains(&"(property) Foo.at: int"), "{sigs:?}");
+        assert_eq!(summary("(method) Foo.l()", "l"), "()");
+        // (the declaration as written stays in `native`: the reference shows it once it reads it)
+        let l = foo["members"].as_array().unwrap().iter().find(|m| m["name"] == "l").unwrap();
+        assert_eq!(l["native"]["declaration"], "public long l()");
+    }
+
+    #[test]
+    fn member_signatures() {
+        assert_eq!(member_signature("method", "a::b::S", "new", "pub fn new() -> Self", None), "(method) S.new() -> Self");
+        assert_eq!(member_signature("getter", "Money", "dollars", "@property\ndef dollars(self) -> float", None), "(getter) Money.dollars(self) -> float");
+        assert_eq!(member_signature("property", "Money", "cents", "public final long cents", Some("long")), "(property) Money.cents: long");
+        assert_eq!(member_signature("method", "X", "self_", "def self_(self)", None), "(method) X.self_(self)");
+        assert_eq!(member_signature("method", "X", "e", "def e(self, n: int) -> int", None), "(method) X.e(n: int) -> int");
+        assert_eq!(member_signature("method", "X", "l", "fn l(&'a mut self) -> u8", None), "(method) X.l() -> u8");
+        assert_eq!(member_signature("method", "X", "c", "def c(cls)", None), "(method) X.c()");
+    }
+
+    /// A long constant: its value clipped in its declaration, the declaration not repeated in `native`.
+    #[test]
+    fn long_values_are_clipped() {
+        let long = format!("'{}'", "x".repeat(5000));
+        let dir = project(&[("src/m/__init__.py", &format!("TABLE: str = {long}\n\ndef f(a: str = {long}) -> str:\n    return a\n"))]);
+        let mut problems = Vec::new();
+        let items = crate::api_python::project_api(&dir, "src/m/__init__.py", &mut problems);
+        let _ = std::fs::remove_dir_all(&dir);
+        if problems.iter().any(|(_, w)| w.contains("isn't installed")) {
+            eprintln!("skipped: no Python on this machine");
+            return;
+        }
+        let schema = api_schema(&id(), "src/m/__init__.py", "python", &items);
+        assert_schema(&schema);
+        let table = export(&schema, "TABLE");
+        let sig = table["signature"].as_str().unwrap();
+        assert!(sig.starts_with("TABLE: str = 'xxx") && sig.ends_with('…') && sig.chars().count() <= 201, "{sig}");
+        assert!(table["native"]["declaration"].is_null(), "{table:#}");
+        let f = export(&schema, "f");
+        assert!(f["signature"].as_str().unwrap().chars().count() <= 201);
+        assert!(f["params"][0]["defaultValue"].as_str().unwrap().ends_with('…'));
+        assert!(serde_json::to_vec(&schema).unwrap().len() < 4000);
+    }
+
+    /// A large package (1500 classes of 60 members): its artifacts compact, then capped - members left out, then
+    /// parameters and docs, each said.
+    #[test]
+    fn a_large_packages_artifacts() {
+        let member = |c: usize, m: usize| ApiMember {
+            name: format!("method{m}"),
+            kind: "method".into(),
+            signature: format!("public Result{c} method{m}(Request{c} request, int count)"),
+            doc: Some(format!("Does thing {m} of class {c}, with a doc comment of a typical length.")),
+            reference: ApiReference {
+                declaration: Some(format!("public Result{c} method{m}(Request{c} request, int count)")),
+                line: Some(m as u32 + 10),
+                params: vec![ApiParam { name: "request".into(), ty: Some(format!("Request{c}")), ..Default::default() }, ApiParam { name: "count".into(), ty: Some("int".into()), ..Default::default() }],
+                ty: Some(format!("Result{c}")),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let items: Vec<ApiItem> = (0..1500)
+            .map(|c| ApiItem {
+                name: format!("Class{c}"),
+                kind: "class".into(),
+                signature: format!("public final class Class{c}"),
+                file: format!("src/main/java/org/acme/big/Class{c}.java"),
+                summary: format!("Class{c}"),
+                doc: Some(format!("Class {c}.")),
+                members: (0..60).map(|m| member(c, m)).collect(),
+                reference: ApiReference { declaration: Some(format!("public final class Class{c}")), line: Some(3), ..Default::default() },
+                ..Default::default()
+            })
+            .collect();
+        let mb = |n: usize| n as f64 / 1024.0 / 1024.0;
+        let full = artifacts(&id(), "src/main/java/org/acme/big/Class0.java", "java", &items, &[], usize::MAX);
+        eprintln!("1500x60, compact: schema.json {:.1} MB, api.json {:.1} MB", mb(full.schema.len()), mb(full.api.len()));
+        assert!(full.warnings.is_empty());
+        assert!(!full.schema.starts_with(b"{\n"), "compact");
+        // over the cap: members left out
+        let capped = artifacts(&id(), "src/main/java/org/acme/big/Class0.java", "java", &items, &[], 16 * 1024 * 1024);
+        eprintln!("capped at 16 MB: schema.json {:.2} MB, api.json {:.2} MB, {:?}", mb(capped.schema.len()), mb(capped.api.len()), capped.warnings);
+        assert!(capped.schema.len() <= 16 * 1024 * 1024 && capped.api.len() <= 16 * 1024 * 1024);
+        assert_eq!(capped.warnings.len(), 2, "{:?}", capped.warnings);
+        assert!(capped.warnings[0].contains("written without members"), "{:?}", capped.warnings);
+        let schema: Value = serde_json::from_slice(&capped.schema).unwrap();
+        assert_schema(&schema);
+        assert_eq!(schema["module"]["exports"].as_array().unwrap().len(), 1500);
+        assert_eq!(export(&schema, "Class7")["signature"], "public final class Class7");
+        assert!(export(&schema, "Class7")["members"].as_array().unwrap().is_empty());
+        // a tiny cap: parameters and docs left out too
+        let tiny = artifacts(&id(), "src/main/java/org/acme/big/Class0.java", "java", &items[..20], &[], 1024);
+        assert!(tiny.warnings.iter().any(|w| w.contains("members, parameters and doc comments")), "{:?}", tiny.warnings);
+        let schema: Value = serde_json::from_slice(&tiny.schema).unwrap();
+        assert!(export(&schema, "Class7")["doc"].is_null() && export(&schema, "Class7")["native"].is_null());
+        let model: Value = serde_json::from_slice(&tiny.api).unwrap();
+        assert!(model["items"][0]["reference"].is_null() && model["items"][0]["doc"].is_null());
+    }
+
+    /// The JS path's model (`api.json` of a TypeScript component): the TS reader's API in the same format.
+    #[test]
+    fn a_typescript_components_model() {
+        let dir = project(&[("index.ts", "/** Formats. */\nexport function fmt(cents: number, sep?: string): string { return ''; }\nexport class Money {\n  constructor(public cents: number) {}\n  add(other: Money): Money { return this; }\n}\n")]);
+        let api = crate::api::package_api("org.scope/money", &dir, "index.ts");
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = artifacts(&json!({}), &api.main_file, "typescript", &api.items, &api.problems, size_cap());
+        let model: Value = serde_json::from_slice(&a.api).unwrap();
+        assert_eq!((model["format"].as_str(), model["language"].as_str()), (Some("bitx-api/1"), Some("typescript")));
+        let fmt = model["items"].as_array().unwrap().iter().find(|i| i["name"] == "fmt").unwrap_or_else(|| panic!("{model:#}"));
+        assert_eq!((fmt["kind"].as_str(), fmt["signature"].as_str()), (Some("function"), Some("function fmt(cents: number, sep?: string): string")));
+        let money = model["items"].as_array().unwrap().iter().find(|i| i["name"] == "Money").unwrap();
+        assert!(money["members"].as_array().unwrap().iter().any(|m| m["name"] == "add"), "{money:#}");
+    }
+
+    /// A doc comment changed, nothing else: no API change in any language (docs and references ride along, the
+    /// verdicts compare signatures).
+    #[test]
+    fn doc_only_changes_keep_verdicts() {
+        let read = |lang: &str, src: &str| -> Option<Vec<ApiItem>> {
+            let (file, main) = match lang {
+                "ts" => ("index.ts", "index.ts"),
+                "py" => ("src/m/__init__.py", "src/m/__init__.py"),
+                _ => ("src/lib.rs", "src/lib.rs"),
+            };
+            let dir = project(&[(file, src)]);
+            let mut problems = Vec::new();
+            let items = match lang {
+                "ts" => crate::api::package_api("x", &dir, main).items,
+                "py" => crate::api_python::project_api(&dir, main, &mut problems),
+                _ => crate::api_rust::crate_api(&dir, main, &mut problems),
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            if problems.iter().any(|(_, w)| w.contains("isn't installed")) {
+                return None;
+            }
+            assert!(!items.is_empty(), "{lang}: {problems:?}");
+            Some(items)
+        };
+        let cases = [
+            ("ts", "/** Old. */\nexport function f(a: number): string { return ''; }\nexport class C {\n  /** Old. */\n  m(): void {}\n}\n", "/** New, longer. */\nexport function f(a: number): string { return ''; }\nexport class C {\n  /** New. */\n  m(): void {}\n}\n"),
+            ("py", "def f(a: int) -> str:\n    \"\"\"Old.\"\"\"\n    return ''\n\nclass C:\n    def m(self) -> None:\n        \"\"\"Old.\"\"\"\n", "def f(a: int) -> str:\n    \"\"\"New, longer.\"\"\"\n    return ''\n\nclass C:\n    def m(self) -> None:\n        \"\"\"New.\"\"\"\n"),
+            ("rs", "/// Old.\npub fn f(a: i64) -> String { String::new() }\npub struct C;\nimpl C {\n    /// Old.\n    pub fn m(&self) {}\n}\n", "/// New, longer.\npub fn f(a: i64) -> String { String::new() }\npub struct C;\nimpl C {\n    /// New.\n    pub fn m(&self) {}\n}\n"),
+        ];
+        for (lang, old, new) in cases {
+            let (Some(old), Some(new)) = (read(lang, old), read(lang, new)) else {
+                eprintln!("{lang}: skipped, no interpreter");
+                continue;
+            };
+            let changes = crate::api::diff(&old, &new);
+            assert!(changes.is_empty(), "{lang}: {changes:?}");
+        }
     }
 }
