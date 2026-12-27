@@ -230,6 +230,22 @@ pub fn partial_reason(api: &PackageApi) -> Option<String> {
     api.problems.iter().find_map(|(_, p)| p.strip_prefix(NOT_FULLY_ANALYSED).map(|r| r.trim_start_matches(':').trim().to_string()))
 }
 
+/// Why a package's API wasn't read at all (its reader stopped: a Python project's past its time limit), when it
+/// wasn't: nothing read isn't an API with nothing in it - compared, every export would read as removed.
+pub fn unread_reason(api: &PackageApi) -> Option<String> {
+    api.problems.iter().find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)).map(|(_, p)| p.clone())
+}
+
+/// How a component in a pass's `partial` is said: "not compared" when its API wasn't read at all (`unread_reason`),
+/// else `NOT_FULLY_ANALYSED`
+pub fn partial_label(why: &str) -> &'static str {
+    if why.starts_with(crate::api_python::NOT_READ) {
+        "not compared"
+    } else {
+        NOT_FULLY_ANALYSED
+    }
+}
+
 /// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
 /// them in: a type is one when it's a parameter of an exported function, of a class's method or constructor, or of
 /// a method of an interface consumers don't implement themselves (an API object they call), or a property of an
@@ -7224,6 +7240,10 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
             let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            // a reader stopped: not compared (an error, as an unreadable version is)
+            if let Some(why) = unread_reason(&now).or_else(|| unread_reason(&before)) {
+                return Err(unreadable(why));
+            }
             Ok((id, Some(package_diff(&before, &now))))
         })
         .collect::<Result<Vec<_>>>()?;

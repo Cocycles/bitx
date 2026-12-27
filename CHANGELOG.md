@@ -54,6 +54,53 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+- `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
+  bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
+  tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
+  sign step does fail, the error says the objects were stored and the sign step failed (still exit code 1, as legacy),
+  instead of "0 components stored, export again".
+- `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
+  anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
+  `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- bitx never writes a version that bit.cloud would refuse to store. Every check of Bit's version validator runs
+  before `snap` and `tag` write a version, with Bit's own error messages: component ids without a version, file
+  paths and names, duplicated files, extensions and artifacts, dependencies and flattened dependencies, package names,
+  overrides, parents, the env and dependency-resolver data, and the schema's fields. A refused snap names the
+  component, lists every failed check and says how to fix it, and nothing is written. Every other command that writes
+  a version runs the same check.
+- `export` runs the same checks on every version it's about to send, before it creates a scope or uploads anything.
+  This includes versions made by an earlier bitx. It lists each invalid version with its failed checks and how to
+  redo it (`bitx reset <component>`, fix, snap, export). `bitx export --check` (hidden) runs only these checks. It
+  contacts no remote, writes nothing, and prints `RESULT: ok, N versions checked` or the failures.
+- A component no longer records itself as one of its own aspects, as in Bit. This happened to an env when a
+  workspace.jsonc variant set the env as an aspect on `*`. bit.cloud refused such a version because the aspect was
+  missing from its flattened dependencies.
+- `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
+  dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
+  75 s to under 1 s.
+  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
+  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
+  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
+  export queue stayed busy for everyone.
+- `export` checks every version it's about to send and refuses one that records a component id without a version
+  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
+- When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
+  Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
+  `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
+  export.
+- `run` no longer fails with "unable to import the following component(s): … the remote scope … was not found" after
+  `lane merge main` (or a checkout) moved the app to a newer version. The version came without its dependency graph,
+  so Bit's runtime imported it again from its scope, which fails where the runtime has no token for that scope. A
+  version the workspace moves to now comes with its dependency graph.
+- `install` names each package variant after the peer versions it links. A variant a stored dependency graph recorded
+  could keep that name after its optional peers resolved to other versions (a `vite` slot named after `@types/node` 18
+  linking 22), or after its peer was laid out as another variant (a `css-loader` slot naming postcss 8.4 inside its
+  webpack group, linking the webpack built with 8.5), or after its peer was laid out where nothing provides one of that
+  peer's own peers (a `webpack-dev-middleware` slot naming postcss 8.4 inside its webpack group, linking the webpack
+  built with no postcss). Installs made before are planned again.
 - Python, Java and Rust components in real repositories:
   - `bitx build` of a Cargo workspace whose root is a crate no longer fails with "File name too long": the root
     crate's build copied the repository, its earlier build output (under `node_modules/.cache`) and the other crates
@@ -83,6 +130,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
+  named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
+  helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
+  now read from the object the file exports (`export const X = {…}`, `export default {…}`, `X.from({…})`,
+  `new X({…})`), its own properties only, as Bit does; a file without one keeps the old lookup.
+- Reading a Python package's API no longer takes minutes, or hangs `tag` and `ci pr`, on packages whose modules
+  import from each other many times (click took over 5 minutes, flask over a minute; both now take under a tenth of a
+  second). Each module is read once, and an import cycle no longer loops. If reading an API still takes over a
+  minute, it stops and says so: `tag` asks for the release type (`--patch`, `--minor`, `--major`), and `impact` and
+  `api --diff` say the API wasn't compared, rather than reading it as empty.
+- Python versions written the PEP 440 way (`9.0.0.dev`, `1.2.3rc1`, `1.0a2`, `2.0.post1`) are understood. A project
+  is no longer tagged from 0.0.1: `1.2.3rc1` reads as `1.2.3-rc.1`, `9.0.0.dev` as `9.0.0-dev`, `1.0a2` as
+  `1.0.0-alpha.2`, and its first tag is the release (`9.0.0`). A post-release such as `2.0.post1` reads as `2.0.0`
+  (`2.0.0+post.1`), so the next tag comes after it (`2.0.1`) rather than before it.
 
 ## [0.1.0-beta.5] - 2026-12-23
 
