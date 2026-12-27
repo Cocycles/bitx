@@ -253,9 +253,9 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
         versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
     if !core.is_empty() {
         let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
-        // (a pipeline skipping tests: every task but the tests)
+        // (a pipeline skipping tests: every task but the tests - the overview page too)
         let only: Vec<String> = match &opts.pipeline {
-            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate", crate::lang_overview::PREVIEW_TASK].iter().map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
         let mut core_report = build_core(ws, &items, &only)?;
@@ -1499,6 +1499,9 @@ mod tests {
 
 // ---- core envs -------------------------------------------------------------------------------------------------
 
+/// a core env's overview step (lang_overview), as its pipeline and report describe it
+const PREVIEW_DESCRIPTION: &str = "the README as the overview page";
+
 /// The builds of components a core env builds (crates, Python projects, Java modules: `items` are (component, its
 /// Version hash, its rootDir in the workspace)), by their env's own toolchain - compile, the tests of those that have
 /// test files, the isolated build - each Version recording its pipeline report and its artifact (a wheel, a jar) as
@@ -1718,6 +1721,12 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 build_how = build_how_other;
             }
         }
+        // its overview on Bit Cloud: the README as a static page, the preview the scope serves (lang_overview) -
+        // unless --tasks leaves it out (`GeneratePreview`, `teambit.preview/preview:GeneratePreview` or the bare
+        // `teambit.preview/preview`); each Version records the preview data either way
+        let (preview_aspect, preview_task) = (crate::lang_overview::PREVIEW_ASPECT, crate::lang_overview::PREVIEW_TASK);
+        let preview_asked = only.is_empty() || only.iter().any(|t| t == preview_task || t == preview_aspect || *t == format!("{preview_aspect}:{preview_task}"));
+        let preview_start = now();
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
             let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
@@ -1740,17 +1749,14 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
-            // its overview on Bit Cloud: the README as a static page, the preview the scope serves (lang_overview) -
-            // unless --tasks leaves it out (`GeneratePreview`, `teambit.preview/preview:GeneratePreview`)
             let mut pipeline = pipeline;
             crate::lang_overview::set_preview_data(&mut v.value);
-            let preview_task = crate::lang_overview::PREVIEW_TASK;
-            if only.is_empty() || only.iter().any(|t| t == preview_task || *t == format!("{}:{preview_task}", crate::lang_overview::PREVIEW_ASPECT)) {
+            if preview_asked {
                 let start = now();
                 let overview = RawObject::source(crate::lang_overview::page_for(&ws.root.join(dir), &v.value).into_bytes());
                 repo.write(&overview)?;
                 artifacts.push(crate::lang_overview::artifact(&overview.hash));
-                pipeline.push(json!({ "taskId": crate::lang_overview::PREVIEW_ASPECT, "taskName": preview_task, "taskDescription": "the README as the overview page", "startTime": start, "endTime": now(), "errors": [], "warnings": [] }));
+                pipeline.push(json!({ "taskId": preview_aspect, "taskName": preview_task, "taskDescription": PREVIEW_DESCRIPTION, "startTime": start, "endTime": now(), "errors": [], "warnings": [] }));
             }
             set_build_data(&mut v, artifacts, pipeline, Vec::new());
             if !failed_why.is_empty() {
@@ -1761,6 +1767,18 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             }
             repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
         }
+        // (the run's report: the overview step, skipped when --tasks leaves it out)
+        report.tasks.push(TaskRun {
+            aspect: preview_aspect.to_string(),
+            name: preview_task.to_string(),
+            description: PREVIEW_DESCRIPTION.to_string(),
+            env: task_env.clone(),
+            start: preview_start,
+            end: now(),
+            components: list.iter().map(|(id, _, _)| (id.clone(), Vec::new())).collect(),
+            skipped: (!preview_asked).then(|| not_asked.clone()),
+            native: true,
+        });
     }
     let _ = std::fs::remove_dir_all(&out_root);
     report.ms = t0.elapsed().as_millis();

@@ -613,12 +613,17 @@ fn sign_runs_only_the_tasks_asked_for() {
     assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
     let data = builder_data(&v);
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
-    // (the overview page is a task too: not asked for, not written)
+    // (the overview page is a task too: not asked for, not written - reported as skipped)
     assert!(!data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{data}");
-    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --rebuild --tasks python:install,GeneratePreview"));
-    assert!(ok, "{out}");
-    let data = builder_data(&version(&h, &scope, &id));
-    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{data}");
+    assert!(!data["pipeline"].as_array().unwrap().iter().any(|t| t["taskName"] == "GeneratePreview"), "{data}");
+    assert!(out.lines().any(|l| l.contains("○ preview") && l.contains("skipped · not among --tasks")), "{out}");
+    assert!(out.lines().any(|l| l.contains("○ test") && l.contains("skipped · not among --tasks")), "{out}");
+    for asked in ["GeneratePreview", "teambit.preview/preview:GeneratePreview", "teambit.preview/preview"] {
+        let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --rebuild --tasks python:install,{asked}"));
+        assert!(ok, "{asked}: {out}");
+        let data = builder_data(&version(&h, &scope, &id));
+        assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview"), "{asked}: {data}");
+    }
 }
 
 #[test]

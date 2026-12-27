@@ -105,59 +105,144 @@ impl ImgSrc {
     }
 }
 
-/// The images a page inlines from the component's files: each file once, up to `MAX_PAGE_IMAGES` of data in all.
+/// How a page shows a README's images.
+pub trait Images {
+    /// an `<img src>`: how the page shows it, None: left out
+    fn img(&self, src: &str) -> Option<ImgSrc>;
+    /// a `srcset`'s candidates: their URLs as the page writes them, all or none
+    fn srcset(&self, urls: &[&str]) -> Option<Vec<String>> {
+        urls.iter().map(|u| self.img(u)?.src).collect()
+    }
+}
+
+impl<F: Fn(&str) -> Option<ImgSrc>> Images for F {
+    fn img(&self, src: &str) -> Option<ImgSrc> {
+        self(src)
+    }
+}
+
+/// The images a page inlines from the component's files: up to `MAX_PAGE_IMAGES` of data in all; a file shown with
+/// a `src` once (its repeats get it from the page's script), a file that couldn't be shown not read again.
 struct Inliner<'a> {
     base: &'a str,
-    read: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+    /// a file of the component (its path) → its bytes when it's at most that many (None: it may not be shown)
+    read: &'a dyn Fn(&str, usize) -> Option<Vec<u8>>,
+    /// the files written as an `<img src>`: their keys
     seen: std::cell::RefCell<HashMap<String, usize>>,
+    /// the files that couldn't be shown: the largest size they were read for
+    rejected: std::cell::RefCell<HashMap<String, usize>>,
+    /// the data written so far
     total: std::cell::Cell<usize>,
 }
 
+/// An image as the page could show it, nothing registered or charged yet.
+enum Resolved {
+    Web(String),
+    /// a file already written with a `src`: its key
+    Seen(usize),
+    /// a file of the component and its data URI
+    Data(String, String),
+}
+
 impl Inliner<'_> {
-    fn image(&self, src: &str) -> Option<ImgSrc> {
+    fn new<'a>(base: &'a str, read: &'a dyn Fn(&str, usize) -> Option<Vec<u8>>) -> Inliner<'a> {
+        Inliner { base, read, seen: Default::default(), rejected: Default::default(), total: Default::default() }
+    }
+
+    /// `src`, with `pending` bytes of data to be written before it (a srcset's earlier candidates); `reuse`: a file
+    /// already written with a `src` is referred to by its key
+    fn resolve(&self, src: &str, pending: usize, reuse: bool) -> Option<Resolved> {
         let s = src.trim();
         let lower = s.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
-            return Some(ImgSrc::url(s));
+            return Some(Resolved::Web(s.to_string()));
         }
         let rel = component_image_path(self.base, s)?;
-        if let Some(k) = self.seen.borrow().get(&rel) {
-            return Some(ImgSrc { src: None, key: Some(*k) });
+        if let Some(k) = self.seen.borrow().get(&rel).filter(|_| reuse) {
+            return Some(Resolved::Seen(*k));
         }
         let mime = image_mime(&rel)?;
-        let bytes = (self.read)(&rel)?;
-        if bytes.len() > MAX_IMAGE {
+        let prefix = format!("data:{mime};base64,");
+        // (the bytes whose data URI fits what's left of the page's budget: checked before reading)
+        let room = MAX_PAGE_IMAGES.saturating_sub(self.total.get() + pending + prefix.len());
+        let max = MAX_IMAGE.min(room / 4 * 3);
+        if self.rejected.borrow().get(&rel).is_some_and(|tried| max <= *tried) {
             return None;
         }
+        let Some(bytes) = (self.read)(&rel, max).filter(|b| b.len() <= max) else {
+            self.rejected.borrow_mut().insert(rel, max);
+            return None;
+        };
         use base64::Engine;
-        let uri = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-        // (past the page's budget: left out - its alt text shows)
-        if self.total.get() + uri.len() > MAX_PAGE_IMAGES {
-            return None;
+        Some(Resolved::Data(rel, prefix + &base64::engine::general_purpose::STANDARD.encode(bytes)))
+    }
+}
+
+impl Images for Inliner<'_> {
+    fn img(&self, src: &str) -> Option<ImgSrc> {
+        Some(match self.resolve(src, 0, true)? {
+            Resolved::Web(url) => ImgSrc::url(url),
+            Resolved::Seen(k) => ImgSrc { src: None, key: Some(k) },
+            Resolved::Data(rel, uri) => {
+                self.total.set(self.total.get() + uri.len());
+                let key = self.seen.borrow().len();
+                self.seen.borrow_mut().insert(rel, key);
+                ImgSrc { src: Some(uri), key: Some(key) }
+            }
+        })
+    }
+
+    /// every candidate resolved before any is charged; a file in a srcset isn't registered (no `<img>` there for its
+    /// repeats to copy)
+    fn srcset(&self, urls: &[&str]) -> Option<Vec<String>> {
+        let mut pending = 0;
+        let mut out = Vec::with_capacity(urls.len());
+        for url in urls {
+            match self.resolve(url, pending, false)? {
+                Resolved::Web(u) => out.push(u),
+                Resolved::Data(_, uri) => {
+                    pending += uri.len();
+                    out.push(uri);
+                }
+                Resolved::Seen(_) => return None,
+            }
         }
-        self.total.set(self.total.get() + uri.len());
-        let key = self.seen.borrow().len();
-        self.seen.borrow_mut().insert(rel, key);
-        Some(ImgSrc { src: Some(uri), key: Some(key) })
+        self.total.set(self.total.get() + pending);
+        Some(out)
     }
 }
 
 /// The overview page: `readme` (its path in the component, and its text) rendered, its relative images read with
-/// `read` (a path in the component → its bytes, None for a file it may not show).
-pub fn page(readme: Option<(&str, &str)>, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> String {
+/// `read` (a path in the component and a size → its bytes when it's at most that size, None for a file it may not
+/// show).
+pub fn page(readme: Option<(&str, &str)>, read: &dyn Fn(&str, usize) -> Option<Vec<u8>>) -> String {
     let body = match readme {
         Some((path, md)) => {
             let md = crate::previews::without_title(md).unwrap_or_else(|| md.to_string());
             let base = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-            let inliner = Inliner { base, read, seen: Default::default(), total: Default::default() };
-            let html = render_markdown(&md, &|src| inliner.image(src));
+            let html = render_markdown(&md, &Inliner::new(base, read));
             if html.trim().is_empty() { empty_note() } else { html }
         }
         None => empty_note(),
     };
+    let csp = csp();
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Overview</title>\n<style>{STYLE}</style>\n<script>{SCRIPT}</script>\n</head>\n<body>\n<main id=\"docs\" class=\"docs\">\n{body}\n</main>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Overview</title>\n<style>{STYLE}</style>\n<script>{SCRIPT}</script>\n</head>\n<body>\n<main id=\"docs\" class=\"docs\">\n{body}\n</main>\n</body>\n</html>\n"
     )
+}
+
+/// The page's Content-Security-Policy: no request but its images (data URIs, the web ones a README shows), no script
+/// but its own (by its hash: a README's HTML gets past the sanitizer or not, nothing it adds runs), its own styles.
+fn csp() -> &'static str {
+    static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CSP.get_or_init(|| format!("default-src 'none'; script-src '{}'; style-src 'unsafe-inline'; img-src data: https: http:; base-uri 'none'; form-action 'none'", script_hash(SCRIPT)))
+}
+
+/// A CSP source for an inline script's text: `sha256-<base64>`
+fn script_hash(script: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(script.as_bytes())))
 }
 
 /// The overview page of a component built from `dir` (its files on disk) at Version `v` (its JSON): its README - the
@@ -167,23 +252,49 @@ pub fn page_for(dir: &std::path::Path, v: &Value) -> String {
     let docs_file = v["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(crate::env_aspects::DOCS_ASPECT)).and_then(|e| e["data"]["doc"]["filePath"].as_str());
     let files: std::collections::HashSet<&str> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str()).collect();
     let readme = readme_path(docs_file, files.iter().copied()).and_then(|p| read_component_file(dir, &p, MAX_README).and_then(|b| String::from_utf8(b).ok()).map(|md| (p, md)));
-    let read = |rel: &str| if files.contains(rel) { read_component_file(dir, rel, MAX_IMAGE) } else { None };
+    let read = |rel: &str, max: usize| if files.contains(rel) { read_component_file(dir, rel, max.min(MAX_IMAGE)) } else { None };
     page(readme.as_ref().map(|(p, md)| (p.as_str(), md.as_str())), &read)
 }
 
 /// A file of the component at `dir` (`rel`), when it's a regular file inside it - a symlink resolving outside it, a
-/// FIFO or a device isn't read - of at most `max` bytes (checked before reading).
+/// FIFO or a device isn't read - of at most `max` bytes. Its path resolved and checked to be inside `dir`, then
+/// opened without following a symlink or blocking, and what's checked and read is that open file - not a path a
+/// file could be swapped in at in between.
 fn read_component_file(dir: &std::path::Path, rel: &str, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
     let root = dir.canonicalize().ok()?;
     let p = dir.join(rel).canonicalize().ok()?;
     if !p.starts_with(&root) {
         return None;
     }
-    let meta = std::fs::metadata(&p).ok()?;
+    let f = open_no_follow(&p).ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max as u64 {
         return None;
     }
-    std::fs::read(p).ok().filter(|b| b.len() <= max)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    f.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
+/// `p` opened to read - not when it's a symlink, and not waiting on a FIFO's writer
+#[cfg(unix)]
+fn open_no_follow(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)
+}
+
+/// `p` opened to read - a symlink (a reparse point) as itself, which then isn't a regular file
+#[cfg(windows)]
+fn open_no_follow(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_no_follow(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(p)
 }
 
 fn empty_note() -> String {
@@ -205,7 +316,7 @@ struct Render {
 /// GitHub-flavored Markdown as sanitized HTML: tables, task lists, strikethrough, footnotes, alerts; headings with
 /// anchors; code highlighted; links to the web open outside the page; images through `image` (a README's `src` →
 /// how the page shows it, None: left out).
-pub fn render_markdown(md: &str, image: &dyn Fn(&str) -> Option<ImgSrc>) -> String {
+pub fn render_markdown(md: &str, image: &dyn Images) -> String {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     let events: Vec<Event> = Parser::new_ext(md, opts).collect();
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
@@ -264,7 +375,7 @@ fn inline_end(e: &TagEnd) -> bool {
 }
 
 /// Events with links, images, code blocks and raw HTML made safe (as `Html` events); the rest as they are.
-fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Option<ImgSrc>, r: &mut Render) -> Vec<Event<'a>> {
+fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Images, r: &mut Render) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
     // the dropped-with-content tags found unclosed in the current block (none closes later in it either)
     let mut unclosed: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -291,7 +402,7 @@ fn render_markdown_events<'a>(events: &[Event<'a>], image: &dyn Fn(&str) -> Opti
             Event::Start(Tag::Image { dest_url, title, .. }) => {
                 let end = (i + 1..events.len()).find(|j| matches!(events[*j], Event::End(TagEnd::Image))).unwrap_or(events.len());
                 let alt: String = events[i + 1..end].iter().filter_map(|e| match e { Event::Text(t) | Event::Code(t) => Some(t.as_ref()), _ => None }).collect();
-                match image(dest_url) {
+                match image.img(dest_url) {
                     Some(img) => {
                         let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", escape(title)) };
                         out.push(Event::Html(CowStr::from(format!("<img{} alt=\"{}\"{title}>", img.attrs(), escape(&alt)))));
@@ -481,7 +592,7 @@ fn allowed_attr(tag: &str, attr: &str) -> bool {
 /// and frames dropped with their content (unclosed: the tag alone); links and images through the same rules as
 /// Markdown's; comments dropped. `open`: the tags opened and not closed yet - a closing tag nothing opened is dropped.
 /// One pass over `raw`: an unterminated tag at its end drops the rest, as a browser does.
-pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<ImgSrc>, open: &mut Vec<String>) -> String {
+pub fn sanitize_html(raw: &str, image: &dyn Images, open: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(raw.len());
     let lower = raw.to_ascii_lowercase();
     // the dropped-with-content tags with no closing tag after where they were last looked for
@@ -539,7 +650,7 @@ pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<ImgSrc>, open: &m
                                 None => continue,
                             },
                             "src" => {
-                                if let Some(img) = image(&decode_entities(value)) {
+                                if let Some(img) = image.img(&decode_entities(value)) {
                                     out.push_str(&img.attrs());
                                 }
                                 continue;
@@ -579,19 +690,25 @@ pub fn sanitize_html(raw: &str, image: &dyn Fn(&str) -> Option<ImgSrc>, open: &m
 /// the allowed tags that have no closing tag
 const VOID_TAGS: &[&str] = &["br", "col", "hr", "img", "source", "wbr"];
 
-/// An `<img srcset>` / `<source srcset>`: each candidate's URL through `image`; None when one is left out (or is an
-/// image the page already showed: its `src` comes from the script).
-fn srcset(value: &str, image: &dyn Fn(&str) -> Option<ImgSrc>) -> Option<String> {
-    let mut out = Vec::new();
-    for candidate in value.split(", ").map(str::trim).filter(|c| !c.is_empty()) {
-        let (url, size) = candidate.split_once(char::is_whitespace).map(|(u, s)| (u, Some(s.trim()))).unwrap_or((candidate, None));
-        let resolved = image(url)?.src?;
-        out.push(match size {
-            Some(s) if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') => format!("{resolved} {s}"),
-            _ => resolved,
-        });
+/// An `<img srcset>` / `<source srcset>`: its candidates' URLs through `image`, all or none (None: the attribute is
+/// left out).
+fn srcset(value: &str, image: &dyn Images) -> Option<String> {
+    let candidates: Vec<(&str, Option<&str>)> =
+        value.split(", ").map(str::trim).filter(|c| !c.is_empty()).map(|c| c.split_once(char::is_whitespace).map(|(u, s)| (u, Some(s.trim()))).unwrap_or((c, None))).collect();
+    if candidates.is_empty() {
+        return None;
     }
-    (!out.is_empty()).then(|| out.join(", "))
+    let urls: Vec<&str> = candidates.iter().map(|(u, _)| *u).collect();
+    let resolved = image.srcset(&urls)?;
+    let out: Vec<String> = resolved
+        .into_iter()
+        .zip(&candidates)
+        .map(|(url, (_, size))| match size {
+            Some(s) if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') => format!("{url} {s}"),
+            _ => url,
+        })
+        .collect();
+    Some(out.join(", "))
 }
 
 /// The few entities a URL in a README's HTML is written with (`&amp;`, numeric ones), decoded - so the URL rules see
@@ -891,7 +1008,7 @@ mod tests {
     fn raw_html_keeps_layout_tags_and_drops_scripts_handlers_and_unsafe_urls() {
         let html = render_markdown(
             "<p align=\"center\"><img src=\"logo.png\" width=\"32\" onerror=\"alert(1)\"></p>\n\n<script>alert('x')</script>\n\n<div onclick=\"x()\" style=\"color:red\">hi <a href=\"javascript:alert(1)\">x</a> <a href=\"jav&#x61;script:alert(1)\">y</a> <a href=\"https://ok.dev\">z</a></div>\n\n<iframe src=\"https://evil\"></iframe>\n\n<details open><summary>More</summary>text</details>\n\ninline <img src=x onerror=alert(1)> <svg><script>alert(1)</script></svg> done <!-- c -->\n",
-            &|src| (src == "logo.png").then(|| ImgSrc::url("data:image/png;base64,AA")),
+            &|src: &str| (src == "logo.png").then(|| ImgSrc::url("data:image/png;base64,AA")),
         );
         assert!(html.contains("<p align=\"center\"><img src=\"data:image/png;base64,AA\" width=\"32\"></p>"), "{html}");
         for bad in ["<script", "alert(", "onerror", "onclick", "style=", "javascript", "<iframe", "<svg", "<!--"] {
@@ -910,12 +1027,13 @@ mod tests {
 
     #[test]
     fn images_from_the_component_are_inlined_web_ones_kept_others_left_out() {
-        let read = |p: &str| match p {
+        let read = |p: &str, max: usize| match p {
             "docs/logo.png" => Some(vec![1, 2, 3]),
             "big.png" => Some(vec![0; MAX_IMAGE + 1]),
             _ => None,
-        };
-        let src = |base: &str, s: &str| Inliner { base, read: &read, seen: Default::default(), total: Default::default() }.image(s).and_then(|i| i.src);
+        }
+        .filter(|b| b.len() <= max);
+        let src = |base: &str, s: &str| Inliner::new(base, &read).img(s).and_then(|i| i.src);
         let img = |s: &str| src("", s);
         assert_eq!(img("docs/logo.png").as_deref(), Some("data:image/png;base64,AQID"));
         assert_eq!(img("./docs/logo.png?raw=true").as_deref(), Some("data:image/png;base64,AQID"));
@@ -937,13 +1055,74 @@ mod tests {
     fn each_image_is_inlined_once_and_the_page_has_a_budget() {
         // (files of 1.9 MB each: their data URIs are 2.5 MB, three fit the 8 MB budget)
         let big = vec![7u8; 1900 * 1024];
-        let read = |p: &str| matches!(p, "a.png" | "b.png" | "c.png" | "d.png").then(|| big.clone());
+        let read = |p: &str, max: usize| matches!(p, "a.png" | "b.png" | "c.png" | "d.png").then(|| big.clone()).filter(|b| b.len() <= max);
         let md = "![a](a.png) ![again](a.png) ![b](b.png) ![c](c.png) ![d](d.png)";
         let html = page(Some(("README.md", md)), &read);
         assert_eq!(html.matches("data:image/png;base64,").count(), 3, "a once, b, c; d past the budget");
         assert!(html.contains("<img data-img=\"0\" alt=\"again\">"), "the repeat refers to the first");
         assert!(html.contains("<span class=\"missing-image\">d</span>"), "past the budget: its alt text");
         assert!(html.contains("img[data-img]"), "the script fills in repeats");
+    }
+
+    /// A file a `<source srcset>` shows first isn't registered as shown: a later `<img>` of it is inlined, not left
+    /// to copy a `src` no `<img>` has. A srcset with a candidate left out is dropped whole, nothing of it charged.
+    #[test]
+    fn a_srcset_registers_nothing_and_is_all_or_nothing() {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |p: &str, _: usize| {
+            reads.borrow_mut().push(p.to_string());
+            (p == "a.png").then(|| vec![1, 2, 3])
+        };
+        let md = "<picture><source srcset=\"a.png\"><img src=\"https://x.dev/y.png\"></picture>\n\n![again](a.png)\n";
+        let html = page(Some(("README.md", md)), &read);
+        assert!(html.contains("<source srcset=\"data:image/png;base64,AQID\">"), "{html}");
+        assert!(html.contains("<img src=\"data:image/png;base64,AQID\" data-img=\"0\" alt=\"again\">"), "the <img> has its own src: {html}");
+        assert!(!html.contains("<img data-img"), "{html}");
+
+        let inliner = Inliner::new("", &read);
+        let mut open = Vec::new();
+        let html = sanitize_html("<picture><source srcset=\"a.png 1x, missing.png 2x\"><img src=\"https://x.dev/y.png\"></picture>", &inliner, &mut open);
+        assert!(html.contains("<source>") && !html.contains("srcset"), "a candidate left out drops the srcset: {html}");
+        assert_eq!(inliner.total.get(), 0, "nothing of it charged");
+        assert!(inliner.seen.borrow().is_empty(), "nothing of it registered");
+        let img = inliner.img("a.png").unwrap();
+        assert_eq!((img.src.as_deref(), img.key), (Some("data:image/png;base64,AQID"), Some(0)));
+        // (the same srcset again: its missing candidate isn't read again)
+        reads.borrow_mut().clear();
+        let _ = sanitize_html("<source srcset=\"missing.png 1x\">", &inliner, &mut open);
+        assert!(reads.borrow().is_empty(), "{:?}", reads.borrow());
+        // a srcset whose candidates all resolve: charged once, all of them
+        let before = inliner.total.get();
+        let html = sanitize_html("<source srcset=\"a.png 1x, https://x.dev/z.png 2x\">", &inliner, &mut open);
+        assert!(html.contains("srcset=\"data:image/png;base64,AQID 1x, https://x.dev/z.png 2x\""), "{html}");
+        assert_eq!(inliner.total.get(), before + "data:image/png;base64,AQID".len());
+    }
+
+    /// An image that can't be shown (past the budget, too large, missing) is read once, however often it's repeated;
+    /// one past what's left of the budget isn't read at all (the reader is asked for no more than fits).
+    #[test]
+    fn an_image_left_out_is_not_read_again() {
+        let reads = std::cell::Cell::new(0);
+        let big = vec![7u8; 1900 * 1024];
+        let read = |p: &str, max: usize| {
+            reads.set(reads.get() + 1);
+            matches!(p, "a.png" | "b.png" | "c.png" | "d.png").then(|| big.clone()).filter(|b| b.len() <= max)
+        };
+        let md = format!("![a](a.png) ![b](b.png) ![c](c.png) {}", "![d](d.png) ![m](missing.png) ".repeat(2000));
+        let html = page(Some(("README.md", &md)), &read);
+        assert_eq!(html.matches("data:image/png;base64,").count(), 3, "a, b, c; d past the budget");
+        assert_eq!(html.matches("<span class=\"missing-image\">d</span>").count(), 2000);
+        assert_eq!(reads.get(), 5, "a, b, c, then d and missing.png once each");
+        // past what's left: the reader is asked for at most what fits, so a file's size is checked before reading
+        let asked = std::cell::Cell::new(usize::MAX);
+        let read = |_: &str, max: usize| {
+            asked.set(max);
+            None
+        };
+        let inliner = Inliner::new("", &read);
+        inliner.total.set(MAX_PAGE_IMAGES - 1000);
+        assert_eq!(inliner.img("x.png"), None);
+        assert!(asked.get() * 4 / 3 + "data:image/png;base64,".len() <= 1000, "asked for {}", asked.get());
     }
 
     /// Prose naming a tag that's dropped with its content (`the <select> element`) loses only the tag: the rest of the
@@ -1026,12 +1205,21 @@ mod tests {
         for alt in ["link", "fifo", "big", "untracked"] {
             assert!(html.contains(&format!("<span class=\"missing-image\">{alt}</span>")), "{alt}: {html}");
         }
+        // what's checked is the open file: a symlink isn't followed when opened, a FIFO opens without waiting
+        assert!(open_no_follow(&dir.join("link.png")).is_err(), "a symlink isn't opened");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = dir.join("fifo.png");
+        std::thread::spawn(move || tx.send(open_no_follow(&f).map(|f| f.metadata().map(|m| m.is_file()))).unwrap());
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opening a FIFO waited for a writer");
+        assert!(matches!(opened, Ok(Ok(false))), "{opened:?}");
+        assert_eq!(read_component_file(&dir, "ok.png", 2).as_deref(), Some(&b"OK"[..]));
+        assert_eq!(read_component_file(&dir, "ok.png", 1), None, "larger than asked");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn the_page_leaves_the_title_out_and_reports_its_size_to_the_overview() {
-        let html = page(Some(("README.md", "# lo-greeter\n\nHello **there**.\n")), &|_| None);
+        let html = page(Some(("README.md", "# lo-greeter\n\nHello **there**.\n")), &|_, _| None);
         assert!(html.starts_with("<!doctype html>"));
         assert!(!html.contains("lo-greeter"), "the overview shows the name: {html}");
         assert!(html.contains("Hello <strong>there</strong>."), "{html}");
@@ -1040,7 +1228,25 @@ mod tests {
             assert!(html.contains(s), "{s} missing");
         }
         assert_eq!(html.matches("<script>").count(), 1, "the page's own script only");
-        let none = page(None, &|_| None);
+        // its CSP: no request but images, its scripts only by their hashes (each inline script's)
+        let csp_at = html.find("<meta http-equiv=\"Content-Security-Policy\" content=\"").expect("a CSP");
+        assert!(csp_at < html.find("<script>").unwrap() && csp_at < html.find("<style>").unwrap(), "before what it governs");
+        let csp = &html[csp_at..];
+        let csp = &csp[csp.find("content=\"").unwrap() + 9..];
+        let csp = &csp[..csp.find('"').unwrap()];
+        assert!(csp.starts_with("default-src 'none'; script-src 'sha256-"), "{csp}");
+        assert!(csp.contains("style-src 'unsafe-inline'") && csp.contains("img-src data: https: http:"), "{csp}");
+        assert!(!csp.contains("unsafe-eval") && !csp.contains("script-src 'unsafe-inline'"), "{csp}");
+        let mut rest = html.as_str();
+        while let Some(at) = rest.find("<script>") {
+            let script = &rest[at + 8..];
+            let end = script.find("</script>").unwrap();
+            assert!(csp.contains(&format!("'{}'", script_hash(&script[..end]))), "an inline script the CSP doesn't allow");
+            rest = &script[end..];
+        }
+        // (the hash is the standard one: sha256 of the text, base64)
+        assert_eq!(script_hash("alert(1)"), "sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=");
+        let none = page(None, &|_, _| None);
         assert!(none.contains("has no README.md"), "{none}");
     }
 
