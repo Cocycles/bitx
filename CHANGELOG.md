@@ -20,13 +20,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
 
-### Changed
-
-- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
-  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
-- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
-  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
-
 ### Fixed
 
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
@@ -56,6 +49,27 @@ version this file doesn't describe, and the section becomes the GitHub release's
   one isn't (a Python, Java or Rust component before its env is released), instead of passing.
 - A Python project a bit.lock workspace tracks outside a git repository is a Python project again, not an npm package
   with an `index.ts` it doesn't have (its env, main file and build were JavaScript's).
+
+## [0.1.0-beta.6] - 2026-12-27
+
+Safety and security fixes since beta.5. `snap`, `tag` and `export` run Bit's full version validator, so bitx never
+writes or sends a version bit.cloud would refuse to store (one such refusal left a scope's export queue busy), and an
+env with no version is recorded at its installed version or reported, as in Bit. The bit.cloud token is saved readable
+by you alone, and Bit's runtime uses bitx's login, so one `bitx login` is enough. `run` no longer fails on an env
+saved without its files, after `lane merge main`, or in a sandbox that runs as root without CAP_CHOWN. `install` links
+every peer at the version its package variant is named after and lists every package whose install scripts didn't
+run. Apps get the right name when their file has several `name:` fields, and preparing a large export takes under a
+second.
+
+### Changed
+
+- `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
+  system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
+  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
+
+### Fixed
+
 - `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
   chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
   '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
@@ -111,12 +125,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of many interdependent components no longer spends minutes before it sends anything. It loaded each
   dependency's head once for every dependent that depends on it. With 500 components, preparing the export went from
   75 s to under 1 s.
-  the `ExternalEnvWithoutVersion` issue, and `bitx env set <component> <env>` pins it at its latest version. Any
-  component id without a version (an aspect, a dependency) also stops the snap, before anything is written. Until now
-  such a version reached bit.cloud, which refused it only when storing the export it had queued, and the scope's
-  export queue stayed busy for everyone.
-- `export` checks every version it's about to send and refuses one that records a component id without a version
-  (made by an earlier bitx), before anything is uploaded. The message names the version and says how to redo it.
 - When bit.cloud refuses an export because a version is invalid, `export` no longer says it "can be run again".
   Exporting again would fail the same way. When a later export is queued behind this workspace's own failed export,
   `export` says so and asks you to have bit.cloud support release it. It no longer says bit.cloud will complete the
@@ -160,6 +168,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
     (`Typing :: Typed`, `Topic :: Software Development :: Libraries`), is a library, not an app.
   - bitx's own `workspace.jsonc` and `bit.lock`, not committed yet, its local scope in `.bit` and its caches in
     `node_modules` no longer show the component at the workspace's root as modified.
+- `sign` now records the test results of JavaScript components it builds natively, as Bit does: each tested
+  component's results go into its build data, with its JUnit report as an artifact, so the component's Tests tab on
+  Bit Cloud shows them. Failing runs are recorded too. Components without tests are unchanged.
 - `bitx app list` and `bitx run` took an app's name from the first `name:` anywhere in its app file, so a file with a
   named helper object above the app options (a dev-server middleware, a plugin config) registered the app under the
   helper's name and `bitx run <app>` failed with `no app named`. The name, `applicationType`, `appName` and port are
@@ -2491,7 +2502,8 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.6...HEAD
+[0.1.0-beta.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.2...v0.1.0-beta.3
