@@ -112,7 +112,12 @@
 .sk-card { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: var(--r); box-shadow: inset 0 0 0 1px var(--line); }
 .sk-card-preview { height: 120px; border-radius: 8px; }
 .side-sk { padding: 6px 12px; }
-@media (prefers-reduced-motion: reduce) { .sk, .skeleton { animation: none; } }
+/* a skeleton shows only when loading takes a while (300ms): most answers land sooner, and a skeleton flashed for a
+   frame between two pages is the blink */
+.skeleton, [aria-busy="true"] { animation: sk-in .2s ease .3s both; }
+.skeleton { animation: sk-in .2s ease .3s both, sk 1.4s infinite; }
+@keyframes sk-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .sk, .skeleton { animation: none; } .skeleton, [aria-busy="true"] { animation: sk-in 0s .3s both; } }
 
 /* home: graph canvas + side panel */
 .home { display: grid; grid-template-columns: 1fr 380px; height: 100%; }

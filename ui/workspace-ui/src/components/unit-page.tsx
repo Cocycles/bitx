@@ -1,5 +1,6 @@
 // A unit, as in the legacy UI: its live Overview and Compositions first, then API, code, dependencies,
 // changes (when it has any) and history.
+import { useEffect } from 'react';
 import { api, useLive, type UnitDetails } from '../api';
 import { Avatar } from '../shell/avatar';
 import { Link, unitPath } from '../shell/router';
@@ -29,6 +30,16 @@ export function UnitPage({ id, tab }: { id: string; tab: string }) {
   const { data: u, error } = useLive(() => api.unit(id), [id], id);
   const a = useLive(() => api.api(id), [id], id);
   const ct = useLive(() => api.contract(id), [id], id);
+  // the tabs' data while the unit is open, so a tab opens with it (history asks the remote scope: seconds)
+  const mainFile = u?.mainFile;
+  useEffect(() => {
+    if (!mainFile) return;
+    const t = setTimeout(() => {
+      api.history(id).catch(() => {});
+      api.file(id, mainFile).catch(() => {});
+    }, 300);
+    return () => clearTimeout(t);
+  }, [id, mainFile]);
   // a failed reload keeps the unit on screen: the error replaces the page only when there's nothing to show
   if (error && !u) return <div className="page error">{error}</div>;
   if (!u) return <UnitSkeleton />;
