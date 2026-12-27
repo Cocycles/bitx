@@ -10,6 +10,8 @@ const BIT_CMD = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
 
 async function main() {
   const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
+  // (a sandbox running as root that may not chown: Bit's object writes keep working)
+  tolerateChownRefusal();
   process.chdir(wsRoot);
   // Bit loads an env from node_modules/.bit_roots/<env>@<version>/node_modules/<package> (legacy install's
   // per-env roots). bitx installs each env version once, in node_modules/.pnpm: those paths resolve there.

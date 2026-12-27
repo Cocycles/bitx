@@ -13,6 +13,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
 - `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
   bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
   tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
