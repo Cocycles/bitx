@@ -650,17 +650,20 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
-/// Whether a request comes from the app's own page: the browser's Sec-Fetch-Site, else an Origin naming this host
+/// Whether a write comes from the app's own page on this machine. The host it was asked as must be a loopback name
+/// (the UI listens on every interface, and a site rebound to 127.0.0.1 by its DNS sends its own name as the host -
+/// with a matching Origin), and the browser must say where it came from: Sec-Fetch-Site same-origin, else an
+/// Origin naming that host. A request saying neither (another machine's curl) isn't a write the app made.
 fn same_origin(req: &Request) -> bool {
+    let Some(host) = req.header("Host") else { return false };
+    let name = if host.starts_with('[') { host.split(']').next().map(|h| format!("{h}]")).unwrap_or_default() } else { host.split(':').next().unwrap_or_default().to_string() };
+    if !matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return false;
+    }
     if let Some(site) = req.header("Sec-Fetch-Site") {
         return site == "same-origin";
     }
-    match (req.header("Origin"), req.header("Host")) {
-        (Some(o), Some(h)) => o.strip_prefix("http://").is_some_and(|o| o.eq_ignore_ascii_case(h)),
-        // (no Origin: not a browser's cross-site request - a script or curl on this machine)
-        (None, _) => true,
-        _ => false,
-    }
+    req.header("Origin").and_then(|o| o.strip_prefix("http://")).is_some_and(|o| o.eq_ignore_ascii_case(host))
 }
 
 /// Write `content` as the unit's README.md (its directory's): refused when it has one, or lives only in the scope
@@ -994,6 +997,26 @@ pub fn events(ui: &Arc<Ui>, mut socket: tungstenite::WebSocket<TcpStream>) {
 
 #[cfg(test)]
 mod tests {
+    fn req(headers: &[(&str, &str)]) -> Request {
+        Request { method: "POST".into(), path: "/api/next/readme".into(), query: String::new(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Vec::new() }
+    }
+
+    /// A write only from the app's page on this machine: a loopback host, and the browser saying same-origin
+    #[test]
+    fn writes_only_from_the_apps_own_page_on_this_machine() {
+        assert!(super::same_origin(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "same-origin")])));
+        assert!(super::same_origin(&req(&[("Host", "127.0.0.1:3001"), ("Origin", "http://127.0.0.1:3001")])));
+        assert!(super::same_origin(&req(&[("Host", "[::1]:3001"), ("Sec-Fetch-Site", "same-origin")])));
+        // another site open in the browser
+        assert!(!super::same_origin(&req(&[("Host", "localhost:3001"), ("Sec-Fetch-Site", "cross-site")])));
+        assert!(!super::same_origin(&req(&[("Host", "localhost:3001"), ("Origin", "http://evil.test")])));
+        // a site rebound to 127.0.0.1 by its DNS: its own name as the host, "same-origin"
+        assert!(!super::same_origin(&req(&[("Host", "evil.test:3001"), ("Sec-Fetch-Site", "same-origin")])));
+        // another machine on the network, or a request saying nothing of where it came from
+        assert!(!super::same_origin(&req(&[("Host", "192.168.1.20:3001")])));
+        assert!(!super::same_origin(&req(&[("Host", "localhost:3001")])));
+    }
+
 
     #[test]
     fn finds_a_local_type_and_its_import() {

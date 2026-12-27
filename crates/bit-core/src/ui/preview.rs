@@ -793,6 +793,10 @@ impl Previews {
                 }
                 // (its output ended: it exited)
                 crate::children::unregister_tree(pid);
+                // (bitx going away: no new server, and its build cache stays for the next start)
+                if crate::children::shutting_down() {
+                    return;
+                }
                 if let Some(file) = stale.take() {
                     super::console::get().detail(&format!("[preview] {name}: its early process loaded code compiled since ({file}): starting a new one"));
                     if let Ok(mut c) = fresh() {
@@ -1181,7 +1185,9 @@ fn recheck_answers(node: &Path, script: &Path, root: &Path, recheck: Vec<(String
     for a in &fresh {
         let Some((env, dir, before)) = a["id"].as_str().and_then(|id| recheck.iter().find(|(e, _, _)| e == id)) else { continue };
         cache.put(a, dir);
-        if a["devEnvId"] != before["devEnvId"] {
+        // (a change only when the new answer is settled: a probe that threw while start compiled isn't one)
+        let settled = a["devEnvId"].is_string() || a["error"] == "no preview" || a["error"].as_str().is_some_and(settled_failure);
+        if settled && a["devEnvId"] != before["devEnvId"] {
             changed.push(env.clone());
         }
     }

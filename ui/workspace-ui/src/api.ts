@@ -170,6 +170,8 @@ const transient = (e: unknown) => e instanceof TypeError || /^5\d\d\b/.test(Stri
 export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string): { data?: T; error?: string; loading: boolean; reload: () => void } {
   // a page's first render already has its last answer, if any (the request starts here, the effect below takes it)
   const started = useRef<Promise<T> | undefined>(undefined);
+  // the data on screen is the previous page's, kept while this one loads (not its own: not kept on an error)
+  const carried = useRef(false);
   const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>(() => {
     takeHit();
     started.current = load();
@@ -187,14 +189,19 @@ export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string)
     // and only an error that persists - or isn't transient - shows
     const attempt = (tries: number) =>
       (tries === 0 && start ? start : load()).then(
-        (data) => n === seq.current && setState({ data, loading: false }),
+        (data) => {
+          if (n !== seq.current) return;
+          carried.current = false;
+          setState({ data, loading: false });
+        },
         (e) => {
           if (n !== seq.current) return;
           if (tries < RETRIES && transient(e)) {
             setTimeout(() => n === seq.current && attempt(tries + 1), 300 * 2 ** tries);
             return;
           }
-          setState((s) => ({ ...s, loading: false, error: String(e?.message ?? e) }));
+          // (a failed reload keeps what's on screen; a failed new page doesn't leave the previous one under its URL)
+          setState((s) => ({ ...(carried.current ? {} : s), loading: false, error: String(e?.message ?? e) }));
         },
       );
     attempt(0);
@@ -216,6 +223,7 @@ export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string)
     takeHit();
     const first = load();
     const h = takeHit();
+    carried.current = !h;
     if (h) setState({ data: h.v as T, loading: true });
     else {
       setState((s) => ({ data: s.data, loading: true }));
