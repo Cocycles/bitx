@@ -15,6 +15,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
 - `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
   `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
   without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the

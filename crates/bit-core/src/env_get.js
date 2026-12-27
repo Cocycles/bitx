@@ -12,6 +12,8 @@ process.stdout.write = process.stderr.write.bind(process.stderr);
 
 async function main() {
   const [bitDir, wsRoot, compId, servicesArg] = process.argv.slice(2);
+  // (a sandbox running as root that may not chown: Bit's object writes keep working)
+  tolerateChownRefusal();
   process.chdir(wsRoot);
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);

@@ -2,7 +2,8 @@
 // env get, the build pipeline host, the env data probes): guardDependenciesCache(<bit package dir>) before loadBit.
 // fetchMissingSources(<bit package dir>) before loadBit: a local Version's missing files fetched as Bit loads it.
 // Also what those scripts and the env host share for old aspect envs: shimBabelCreateTask() before loadBit, and the
-// Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`).
+// Babel plugin and preset names such an env passes (`resolveBabelName`, `withEnvBabelNames`), and
+// tolerateChownRefusal() first, for a sandbox that runs as root but may not chown.
 /**
  * Bit's dependencies cache (`.bit/cache/components/deps`) is kept per workspace, not per Bit version: any Bit that
  * loads the workspace writes it, splitting each component's imports between its own core aspects and component
@@ -162,6 +163,72 @@ function fetchMissingSources(bitDir) {
         return original.apply(this, arguments);
       }
     };
+  }
+}
+
+/**
+ * A chown the system refuses (EPERM, EINVAL, ENOSYS) taken as done. Bit writes an object over an existing one keeping
+ * its owner: write-file-atomic (legacy.utils' writeFile) and Repository.writeObjectFile chown the temp file to the
+ * existing file's uid and gid. Both ignore a refusal only when the process isn't root, as graceful-fs's chownFix does:
+ * a root process is expected to be able to chown. A sandbox that runs as root without CAP_CHOWN (a container with the
+ * capability dropped, a user namespace, a seccomp filter on chown) refuses it, and the write failed, so `bitx run`
+ * failed writing objects. The file keeps the owner it was written with, which is what a non-root user gets. Any other
+ * error is thrown as it was. Patched: `fs` (its callback, Sync and promises chown, fchown, lchown) before anything
+ * copies them, and the graceful-fs and fs-extra this process already loaded (they copy fs's methods when they load).
+ */
+function tolerateChownRefusal() {
+  const fs = require('fs');
+  const Module = require('module');
+  const WRAPPED = Symbol.for('bitx.tolerateChownRefusal');
+  const refused = (err) => Boolean(err) && (err.code === 'EPERM' || err.code === 'EINVAL' || err.code === 'ENOSYS');
+  const mark = (fn) => {
+    Object.defineProperty(fn, WRAPPED, { value: true });
+    return fn;
+  };
+  // (a callback last, or none: fs-extra's universalified methods return a promise then)
+  const callbackStyle = (original) =>
+    mark(function (...args) {
+      const cb = args[args.length - 1];
+      if (typeof cb === 'function') {
+        args[args.length - 1] = function (err, ...rest) {
+          return cb.call(this, refused(err) ? null : err, ...rest);
+        };
+        return original.apply(this, args);
+      }
+      const out = original.apply(this, args);
+      return out && typeof out.then === 'function' ? out.catch((err) => { if (!refused(err)) throw err; }) : out;
+    });
+  const syncStyle = (original) =>
+    mark(function (...args) {
+      try {
+        return original.apply(this, args);
+      } catch (err) {
+        if (!refused(err)) throw err;
+      }
+    });
+  const promiseStyle = (original) =>
+    mark(function (...args) {
+      return original.apply(this, args).catch((err) => { if (!refused(err)) throw err; });
+    });
+  const patch = (target, promises) => {
+    if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+    for (const name of ['chown', 'fchown', 'lchown']) {
+      const keys = promises ? [[name, promiseStyle]] : [[name, callbackStyle], [`${name}Sync`, syncStyle]];
+      for (const [key, wrap] of keys) {
+        const original = target[key];
+        if (typeof original !== 'function' || original[WRAPPED]) continue;
+        try {
+          target[key] = wrap(original);
+        } catch {}
+      }
+    }
+  };
+  patch(fs, false);
+  patch(fs.promises, true);
+  // (graceful-fs and fs-extra loaded before this: their own copies)
+  const copies = /[\\/]node_modules[\\/](graceful-fs[\\/]graceful-fs|fs-extra[\\/]lib[\\/](index|fs[\\/]index))\.js$/;
+  for (const [file, mod] of Object.entries(Module._cache || {})) {
+    if (mod && copies.test(file)) patch(mod.exports, false);
   }
 }
 

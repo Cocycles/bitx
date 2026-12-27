@@ -2482,6 +2482,9 @@ function oneResult(parts, order) {
 }
 
 async function run(job) {
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects and
+  // capsules - before Bit's loader below loads fs-extra)
+  tolerateChownRefusal();
   process.chdir(job.workspaceDir);
   // (test reuse is opt-in: `job.testCache`)
   testCacheOn = !!job.testCache;
