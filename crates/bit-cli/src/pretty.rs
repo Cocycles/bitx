@@ -654,6 +654,8 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "MissingDependenciesOnFs" => "imports files that don't exist",
         "UntrackedDependencies" => "imports untracked files",
         "MainFileRemoved" => "main file removed",
+        "ImportedCrateRewriteUnmarked" => "Cargo.toml as an import rewrites it, its import mark lost (bitx import <id> --override)",
+        "ImportedCrateUnmarked" => "import mark lost (bitx import <id> --override)",
         _ => "issue",
     }
 }

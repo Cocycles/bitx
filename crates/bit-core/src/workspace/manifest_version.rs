@@ -403,6 +403,8 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
     let tagged_dir_version: HashMap<String, String> = tagged.iter().map(|(_, d, _, v)| (crate::core_envs::normalize(d), v.clone())).collect();
     let poms = reactor_poms(root, dirs_all, edits);
     let mut parent_held: Vec<String> = Vec::new();
+    // (modules no component tracks that take their version from a moved pom: their version moves too - said)
+    let mut untracked_moved: Vec<String> = Vec::new();
     for (id, pom_path, coords, old, new) in &maven_moved {
         // (pom, whether it takes its version from its parent, its folder): the parent's children, then an inheriting
         // child's own, ...
@@ -445,9 +447,19 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
             if let Some(span) = crate::java::parse_pom(&src).and_then(|c| c.parent_version_span) {
                 edits.set(p, format!("{}{new}{}", &src[..span.span.0], &src[span.span.1..]));
             }
+            if children.iter().any(|(x, inherits, _)| x == p && *inherits) && !component_dirs.contains(d) {
+                let shown = if d.is_empty() { ".".to_string() } else { d.clone() };
+                let line = format!("{shown} ({new})");
+                if !untracked_moved.contains(&line) {
+                    untracked_moved.push(line);
+                }
+            }
             // (a module taking its version from it moved with it)
             maven_inherited.retain(|i| tagged.iter().find(|(t, ..)| t.to_string() == *i).is_none_or(|(_, td, _, _)| crate::core_envs::normalize(td) != *d));
         }
+    }
+    if !untracked_moved.is_empty() {
+        notes.push(format!("also moved: {} - modules no component tracks, taking their version from a pom the tag moved", untracked_moved.join(", ")));
     }
     if !parent_held.is_empty() {
         notes.push(format!("pom.xml version not changed: {} - the modules taking their version from it move with it (tag them together)", parent_held.join("; ")));
@@ -885,6 +897,8 @@ mod tests {
         assert!(file("mid/pom.xml").contains("<artifactId>root</artifactId><version>2.0.0</version></parent>"));
         assert!(w.files.iter().any(|(f, c)| f == &d.join("pom.xml") && c.contains("<artifactId>root</artifactId><version>2.0.0</version>")));
         assert!(!w.notes.iter().any(|n| n.contains("not changed")), "{:?}", w.notes);
+        // (the aggregator no component tracks moved too: said)
+        assert!(w.notes.iter().any(|n| n.starts_with("also moved: mid (2.0.0)")), "{:?}", w.notes);
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -1324,22 +1324,76 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
     }
     std::fs::create_dir_all(out)?;
     let names: Vec<String> = std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    let Some(name) = main_jar(&names) else { return Ok(false) };
+    let Some(name) = main_jar(&names, &jar_bases(&root.join(dir), t)) else { return Ok(false) };
     std::fs::copy(root.join(dir).join(built).join(&name), out.join(&name))?;
     Ok(true)
 }
 
-/// The module's own jar among those its build wrote (`<artifactId>-<version>.jar`, the shaded one where
-/// maven-shade-plugin replaces it): never maven-shade-plugin's `original-*.jar` (the jar before shading), nor a jar of
-/// sources, javadoc or tests; of the others, the one with the shortest name - a jar with a classifier (`-all`,
-/// `-plain`) is the main one's name and more.
-fn main_jar(names: &[String]) -> Option<String> {
+/// The names a module's main jar is made of, without `-<version>.jar`: Maven's artifactId, or its `<finalName>` whole
+/// (`<finalName>.jar`, `${project.artifactId}` and `${project.version}` filled in); Gradle's `archivesName` /
+/// `archivesBaseName`, else the project's folder name.
+fn jar_bases(dir: &Path, t: BuildTool) -> Vec<String> {
+    let mut out = Vec::new();
+    match t {
+        BuildTool::Maven => {
+            let Ok(src) = std::fs::read_to_string(dir.join(POM)) else { return out };
+            let Some(pom) = parse_pom(&src) else { return out };
+            let code = strip_comments(&src);
+            if let (Some(artifact), Some(i)) = (pom.artifact_id.clone(), code.find("<finalName>")) {
+                let rest = &code[i + "<finalName>".len()..];
+                let version = pom.version.as_ref().map(|v| v.value.clone()).or(pom.parent_version.clone()).unwrap_or_default();
+                let name = rest[..rest.find('<').unwrap_or(rest.len())].trim().replace("${project.artifactId}", &artifact).replace("${artifactId}", &artifact).replace("${project.version}", &version).replace("${version}", &version);
+                if !name.is_empty() && !name.contains("${") {
+                    out.push(format!("={name}"));
+                }
+            }
+            out.extend(pom.artifact_id);
+        }
+        BuildTool::Gradle => {
+            if let Some(code) = gradle_build_file(dir).and_then(|f| std::fs::read_to_string(f).ok()).map(|c| strip_comments(&c)) {
+                for key in ["archivesName", "archivesBaseName"] {
+                    let mut rest = code.as_str();
+                    while let Some(i) = rest.find(key) {
+                        let line = rest[i + key.len()..].lines().next().unwrap_or_default();
+                        rest = &rest[i + key.len()..];
+                        if let Some(v) = quoted(line).into_iter().next() {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+            if let Some(n) = dir.file_name() {
+                out.push(n.to_string_lossy().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The module's own jar among those its build wrote: its main artifact's, `<base>-<version>.jar` for the first of
+/// `bases` ([`jar_bases`]; `=name`: exactly `name.jar`) that names one, the shortest of those - a jar with a classifier
+/// (`-all` of a shadow or shaded jar attached beside the main one, Spring Boot's `-plain`) is the main one's name and
+/// more - and the shaded one where maven-shade-plugin replaces the main jar; else the shortest name of them all. Never
+/// maven-shade-plugin's `original-*.jar` (the jar before shading), nor a jar of sources, javadoc, tests or test
+/// fixtures.
+fn main_jar(names: &[String], bases: &[String]) -> Option<String> {
     let other = ["-sources.jar", "-javadoc.jar", "-tests.jar", "-test.jar", "-test-sources.jar", "-test-javadoc.jar", "-test-fixtures.jar"];
-    names
-        .iter()
-        .filter(|n| n.ends_with(".jar") && !n.starts_with("original-") && !other.iter().any(|o| n.ends_with(o)))
-        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-        .cloned()
+    let jars: Vec<&String> = names.iter().filter(|n| n.ends_with(".jar") && !n.starts_with("original-") && !other.iter().any(|o| n.ends_with(o))).collect();
+    let shortest = |v: Vec<&String>| v.into_iter().min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b))).cloned();
+    for base in bases {
+        if let Some(exact) = base.strip_prefix('=') {
+            if let Some(j) = jars.iter().find(|j| j.as_str() == format!("{exact}.jar")) {
+                return Some((*j).clone());
+            }
+            continue;
+        }
+        let prefix = format!("{base}-");
+        let of: Vec<&String> = jars.iter().copied().filter(|j| j.strip_prefix(&prefix).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))).collect();
+        if !of.is_empty() {
+            return shortest(of);
+        }
+    }
+    shortest(jars)
 }
 
 /// A Maven build's poms as its components' versions have them, where they don't already (`versions`: each component's
@@ -1433,16 +1487,19 @@ pub fn maven_overlay(root: &Path, versions: &[(String, String)]) -> Vec<(String,
 }
 
 /// A copy of a Maven build with its poms at its components' versions ([`maven_overlay`]), for the jars of its modules:
-/// made once per build, removed when dropped (on every path, an error's too). None when the poms have the versions
-/// already: the build builds in place.
+/// made once per build, removed when dropped (on every path, an error's too). It keeps the rewritten poms out of the
+/// workspace - the build's own poms are never written - not what the build does: a plugin writing outside its module
+/// (or through a link the copy keeps, out of the build) writes there as it would in place. None when the poms have the
+/// versions already: the build builds in place.
 pub struct VersionedBuild {
     pub dir: PathBuf,
 }
 
 impl VersionedBuild {
-    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - symlinked ones inside
-    /// the build as real copies, links out of it kept links - with the poms rewritten there, never through a link. The build's own tree is never
-    /// written.
+    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - a link to a file or
+    /// folder inside the build copied as what it points at, a link out of the build kept a link to where it points (what
+    /// it points at is not copied, and a build following it reads and writes there) - with the poms rewritten in the
+    /// copy, never through a link: a pom behind a link out of the build fails the copy.
     pub fn of(root: &Path, versions: &[(String, String)], scratch: &Path) -> Result<Option<VersionedBuild>> {
         if root_tool(root) != Some(BuildTool::Maven) {
             return Ok(None);
@@ -2062,34 +2119,60 @@ fn base64_runs(s: &str) -> Vec<String> {
 }
 
 /// A base64 run that is a key: upper case, lower case and digits mixed - a random key's, never a path of words
-/// (`org/gradle/api`), a package name or a version - with base64's own marks (`+`, padding); or, without them, a part
-/// between `/`s 32+ long at a random string's entropy, or 40 characters of base64 split by `/`s into parts none of which
-/// is a lower-case word (an AWS secret key's shape, never a path's). When in doubt it's a secret: a dropped key breaks a
-/// build with a note naming it, a recorded one leaks.
+/// (`org/gradle/api`), a package name or a version - with base64's own marks (`+`, padding); or, without them, at a
+/// random string's entropy: a run split by `/`s judged whole unless it's a path ([`path_like`]), one without a `/` when
+/// 32+ long (`Kotlin2JsCompilerPlugin`, `MyCompanyAndroidSDK2024` are names). When in doubt it's a secret: a dropped
+/// key breaks a build with a note naming it, a recorded one leaks.
 fn base64_secret(run: &str) -> bool {
     let body = run.trim_end_matches('=');
-    let mixed = |t: &str| t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit());
-    if !mixed(body) {
+    let mixed = body.chars().any(|c| c.is_ascii_uppercase()) && body.chars().any(|c| c.is_ascii_lowercase()) && body.chars().any(|c| c.is_ascii_digit());
+    if !mixed {
         return false;
     }
     if body.contains('+') || run.ends_with('=') {
         return true;
     }
-    let entropy = |t: &str| -> f64 {
-        let mut counts = std::collections::HashMap::new();
-        for c in t.chars() {
-            *counts.entry(c).or_insert(0usize) += 1;
-        }
-        let n = t.len() as f64;
-        counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum()
-    };
-    if body.contains('/') && body.len() == 40 && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '/') {
-        let word = |p: &str| p.len() >= 2 && p.chars().all(|c| c.is_ascii_lowercase());
-        if !body.split('/').any(word) && entropy(body) >= 4.5 {
-            return true;
-        }
+    let mut counts = std::collections::HashMap::new();
+    for c in body.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
     }
-    body.split('/').any(|p| p.len() >= 32 && mixed(p) && entropy(p) >= 3.5)
+    let n = body.len() as f64;
+    let entropy: f64 = counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
+    if body.contains('/') {
+        !path_like(body) && entropy >= 3.5
+    } else {
+        body.len() >= 32 && entropy >= 3.5
+    }
+}
+
+/// Whether a run split by `/`s is a path: of its parts 4+ long, at least as many words as not - a lower-case or
+/// capitalised word (`kotlin`, `JetBrains`), or a name of such words and digits joined by `-`, `_` or `.`
+/// (`Java_Temurin-Hotspot_jdk`) - never a part of mixed case with digits (`Ab3dE7fGh1jK2LmN`) or of case changing at
+/// random (`wJalrXUtnFEMI`).
+fn path_like(run: &str) -> bool {
+    // (`Jet`, `Brains`: a capital then lower case, or lower case alone)
+    let humps = |w: &str| -> bool {
+        let b = w.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_uppercase() {
+                i += 1;
+            }
+            let start = i;
+            while i < b.len() && b[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            if i == start {
+                return false;
+            }
+        }
+        !b.is_empty()
+    };
+    let piece = |p: &str| !p.is_empty() && (p.chars().all(|c| c.is_ascii_digit()) || humps(p));
+    let word = |p: &str| if p.contains(['-', '_', '.']) { p.split(['-', '_', '.']).filter(|x| !x.is_empty()).all(piece) } else { humps(p) };
+    let long: Vec<&str> = run.split('/').filter(|p| p.len() >= 4).collect();
+    let words = long.iter().filter(|p| word(p)).count();
+    words > 0 && words * 2 >= long.len()
 }
 
 /// Whether a string holds a UUID (`8-4-4-4-12` hex digits): the form of many API keys.
@@ -3031,6 +3114,9 @@ include 'groovy',
             "3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=",
             "Xk9pL2mQ7rT4vW1yZ3aB5/cD8eF0gH6jK9lM2nP4qR7=",
             concat!("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            concat!("Ab3dE7fGh1jK2LmN4oP5/", "qR6sT8uV0wX"),
+            concat!("Ab3dE7fGh1jK2LmN/", "4oP5qR6s"),
+            concat!("wJalrXUtnFEMI/", "K7MDENG/qz/bPxRfiCYEXAMPLE"),
             concat!("je7MtGbClwBF/", "2Zp9Utk/h3yCo8nvbEXAMPLEKEY"),
             concat!("GOC", "SPX-AbCdEfGhIjKlMnOpQrStUvWx"),
             concat!("AAAAabcdEfg:APA", "91bHPRgkFLJu6ckaIwBX6XRMcSzDO0yLdTbYy_hFZF0wFFb7Hx"),
@@ -3160,13 +3246,29 @@ include 'groovy',
 
     #[test]
     fn a_modules_artifact_is_its_own_jar_alone() {
-        let n = |v: &[&str]| main_jar(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let n = |v: &[&str], bases: &[&str]| main_jar(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &bases.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         // maven-shade-plugin: the shaded jar replaces the main one, the jar before shading kept as original-*
-        assert_eq!(n(&["original-jackson-core-3.3.1.jar", "jackson-core-3.3.1.jar", "jackson-core-3.3.1-sources.jar", "jackson-core-3.3.1-javadoc.jar", "jackson-core-3.3.1-tests.jar"]).as_deref(), Some("jackson-core-3.3.1.jar"));
-        // a shaded jar attached with a classifier, Spring Boot's plain jar, test fixtures: the main jar
-        assert_eq!(n(&["app-1.0.0-SNAPSHOT-all.jar", "app-1.0.0-SNAPSHOT.jar"]).as_deref(), Some("app-1.0.0-SNAPSHOT.jar"));
-        assert_eq!(n(&["svc-2.1.jar", "svc-2.1-plain.jar", "svc-2.1-test-fixtures.jar"]).as_deref(), Some("svc-2.1.jar"));
-        assert_eq!(n(&["original-x-1.jar", "x-1-sources.jar"]), None);
+        assert_eq!(n(&["original-jackson-core-3.3.1.jar", "jackson-core-3.3.1.jar", "jackson-core-3.3.1-sources.jar", "jackson-core-3.3.1-javadoc.jar", "jackson-core-3.3.1-tests.jar"], &["jackson-core"]).as_deref(), Some("jackson-core-3.3.1.jar"));
+        // the module's own name first: never another jar with a shorter name
+        assert_eq!(n(&["api-1.0.jar", "foo-core-1.0.jar"], &["foo-core"]).as_deref(), Some("foo-core-1.0.jar"));
+        assert_eq!(n(&["api-1.0.jar", "foo-core-1.0.jar"], &["=foo-core-1.0", "foo"]).as_deref(), Some("foo-core-1.0.jar"));
+        // a shaded jar attached with a classifier (maven-shade's shadedArtifactAttached, Gradle shadow's `-all`): the
+        // main jar the project publishes; Spring Boot's boot jar, not its `-plain` one; test fixtures never
+        assert_eq!(n(&["app-1.0.0-SNAPSHOT-all.jar", "app-1.0.0-SNAPSHOT.jar"], &["app"]).as_deref(), Some("app-1.0.0-SNAPSHOT.jar"));
+        assert_eq!(n(&["lib-2.0-all.jar", "lib-2.0.jar"], &["lib"]).as_deref(), Some("lib-2.0.jar"));
+        assert_eq!(n(&["svc-2.1.jar", "svc-2.1-plain.jar", "svc-2.1-test-fixtures.jar"], &["svc"]).as_deref(), Some("svc-2.1.jar"));
+        // no jar of its name: the shortest; none but those never collected: none
+        assert_eq!(n(&["renamed-1.0.jar", "renamed-1.0-all.jar"], &["x"]).as_deref(), Some("renamed-1.0.jar"));
+        assert_eq!(n(&["original-x-1.jar", "x-1-sources.jar"], &["x"]), None);
+        // the bases read from the build
+        let d = std::env::temp_dir().join(format!("bitx-jar-bases-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("m")).unwrap();
+        std::fs::write(d.join("m").join(POM), "<project><groupId>g</groupId><artifactId>foo-core</artifactId><version>1.0</version><build><finalName>${project.artifactId}-${project.version}-x</finalName></build></project>").unwrap();
+        assert_eq!(jar_bases(&d.join("m"), BuildTool::Maven), vec!["=foo-core-1.0-x".to_string(), "foo-core".to_string()]);
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        std::fs::write(d.join("lib/build.gradle.kts"), "base { archivesName.set(\"acme-lib\") }\n").unwrap();
+        assert_eq!(jar_bases(&d.join("lib"), BuildTool::Gradle), vec!["acme-lib".to_string(), "lib".to_string()]);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

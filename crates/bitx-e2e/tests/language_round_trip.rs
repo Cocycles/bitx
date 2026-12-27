@@ -383,11 +383,55 @@ fn a_crate_moved_in_its_own_repository_is_a_change() {
     h.bit("move crates/util libs/util");
     h.write("Cargo.toml", "[workspace]\nmembers = [\"app\", \"libs/util\"]\nresolver = \"2\"\n");
     h.write("app/Cargo.toml", &h.read("app/Cargo.toml").replace("../crates/util", "../libs/util"));
+    // (its Cargo.toml now reads exactly as an import would rewrite it - an imported crate whose mark a legacy command
+    // dropped looks the same: never recorded unasked, the snap stops and says how to go on)
     let status = h.bit("status");
-    assert!(status.contains("app") && status.contains("Cargo.toml"), "app's Cargo.toml changed:\n{status}");
-    h.bit("snap --skip-build -m moved");
+    assert!(status.contains("app") && status.contains("Cargo.toml") && status.contains("import mark lost"), "app's Cargo.toml changed:\n{status}");
+    let r = h.run("snap --skip-build -m moved");
+    assert!(!r.ok && r.out.contains("ImportedCrateRewriteUnmarked") && r.out.contains("--override"), "{}", r.out);
+    h.bit("snap --skip-build -m moved --ignore-issues ImportedCrateRewriteUnmarked");
     let rec = recorded_cargo_toml(&h, &format!("{R}/app"));
     assert!(rec.contains("path = \"../libs/util\""), "{rec}");
+}
+
+/// An imported member crate whose path dependency the import pointed at its dependency's folder here, its import mark
+/// then lost (legacy Bit writes .bitmap entries back without it): its Cargo.toml as the import rewrote it is never
+/// tagged or snapped - the rewritten file would be exported - until imported again with bitx, which marks it.
+#[test]
+fn an_unmarked_imported_member_crate_is_never_tagged_rewritten() {
+    if !has("cargo") {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let h = cargo_workspace();
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.bit(&format!("import {R}/grep-matcher -x"));
+    let out = b.bit(&format!("import {R}/grep-searcher -x --path libs/searcher"));
+    let searcher = b.read("libs/searcher/Cargo.toml");
+    assert!(!searcher.contains("path = \"../matcher\"") && searcher.contains("matcher\""), "the path pointed at the matcher here:\n{searcher}\n{out}");
+    assert!(b.read(".bitmap").contains("importedCrate"), "{out}\n{}", b.read(".bitmap"));
+    assert!(!b.bit("status").contains("CHANGED"), "{}", b.bit("status"));
+    let map = b.read(".bitmap");
+    let mut v: serde_json::Value = serde_json::from_str(&map[map.find('{').unwrap()..]).unwrap();
+    for (_, e) in v.as_object_mut().unwrap().iter_mut() {
+        if let Some(o) = e.as_object_mut() {
+            o.remove("importedCrate");
+        }
+    }
+    b.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
+    let status = b.bit("status");
+    assert!(status.contains("grep-searcher") && status.contains("import mark lost"), "without the mark:\n{status}");
+    b.write("libs/searcher/src/lib.rs", &format!("{}// changed\n", b.read("libs/searcher/src/lib.rs")));
+    for cmd in ["snap --skip-build -m change", "tag --skip-build -m change"] {
+        let r = b.run(cmd);
+        assert!(!r.ok && r.out.contains("ImportedCrateRewriteUnmarked") && r.out.contains("bitx import <id> --override"), "{cmd}:\n{}", r.out);
+    }
+    b.bit(&format!("import {R}/grep-searcher --override"));
+    assert!(b.read(".bitmap").contains("importedCrate"), "{}", b.read(".bitmap"));
+    b.write("libs/searcher/src/lib.rs", &format!("{}// changed\n", b.read("libs/searcher/src/lib.rs")));
+    b.bit("snap --skip-build -m change");
+    let rec = recorded_cargo_toml(&b, &format!("{R}/grep-searcher"));
+    assert!(rec.contains("path = \"../matcher\""), "recorded as its repository has it:\n{rec}");
 }
 
 /// The crates imported into a manifest-mode workspace (no .bitmap; bit.lock): clean, as in a .bitmap one - the import's
