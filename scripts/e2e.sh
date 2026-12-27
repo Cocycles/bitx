@@ -29,8 +29,14 @@ THREADS=${THREADS:-4}
 TARGET=${CARGO_TARGET_DIR:-target}
 LOGS=$TARGET/e2e-logs
 TIMINGS=$TARGET/e2e-timings.tsv
-# the last local run's timings, else the ones committed with the suite (CI: a fresh checkout has no target)
-[ -f "$TIMINGS" ] || TIMINGS_IN=scripts/e2e-timings.tsv
+# the last local run's timings, else the ones committed with the suite (CI: a fresh checkout has no target): this
+# platform's when it has its own (scripts/e2e-timings-windows.tsv), else Linux's. Windows runs each file at a pace of
+# its own (one 40 times its Linux time, another 2): dealt out by Linux's timings, one Windows shard of six got 83
+# minutes of files and another 31, and the long one ran past the job's 2-hour limit on a slower runner
+case $(uname -s) in MINGW*|MSYS*|CYGWIN*) PLATFORM=windows ;; Darwin) PLATFORM=macos ;; *) PLATFORM=linux ;; esac
+COMMITTED=scripts/e2e-timings.tsv
+[ -f "scripts/e2e-timings-$PLATFORM.tsv" ] && COMMITTED=scripts/e2e-timings-$PLATFORM.tsv
+[ -f "$TIMINGS" ] || TIMINGS_IN=$COMMITTED
 TIMINGS_IN=${TIMINGS_IN:-$TIMINGS}
 # a Python that runs: python3, else python (Windows has a `python3` that only opens the Microsoft Store)
 PY=
