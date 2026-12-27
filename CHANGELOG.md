@@ -45,9 +45,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   other edit is a change, and a snap of one records it with the rewrites undone (its `[workspace]` and paths as its
   repository has them). A crate of the repository's own is never read so: a crate moved there is a change. Legacy Bit
   writes `.bitmap` entries back without the mark (a legacy tag, snap, import or install in the same workspace): the
-  crate then reads as it is - modified where the import rewrote it - never guessed from its recorded Cargo.toml (a
-  standalone nested crate of a repository's own, cargo-fuzz's `fuzz/`, records `[workspace]` too, and an edit to it
-  must read as one); import it again with bitx to mark it.
+  crate is never guessed from its recorded Cargo.toml (a standalone nested crate of a repository's own, cargo-fuzz's
+  `fuzz/`, records `[workspace]` too, and an edit to it must read as one). Only a Cargo.toml exactly as the import
+  rewrote it, of an imported root crate (its `[workspace]` recorded, taken out here) that is a member of the root
+  Cargo workspace, still reads as its version's, with a warning to import it again
+  with bitx to restore the mark, and a snap or tag records its repository's Cargo.toml, never the rewritten one.
 - Imported Maven modules keep their pom.xml as exported: the parent pom they inherit from is written where their
   `<relativePath>` (Maven's default `../pom.xml`) has it, instead of their relativePath rewritten.
 - Imported Gradle projects join a Gradle build, not a Maven one: the root build script, version catalogs and
@@ -61,7 +63,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   and a few common settings (`VERSION_NAME`, `GROUP`, `POM_*`, `kotlin.*`, `android.*`, Gradle's caching and
   parallel flags) - never one whose name or value may be a secret (passwords, tokens, keys, credentials, signing and
   store settings, URLs with user info, webhook and Sentry endpoints, known token formats and prefixes, JWTs, UUIDs,
-  random strings, base64 keys with `+`, `/` and `=` padding - an Azure storage key, an AWS secret access key), never `org.gradle.java.home`, never a gradle.properties
+  random strings, base64 keys with `+`, `/` and `=` padding - an Azure storage key, an AWS secret access key; a release
+  URL, a path, a class or SDK name with digits stays), never `org.gradle.java.home`, never a gradle.properties
   outside the build (a link into Gradle's user home) - so the projects build with what their script reads from it.
 - A Gradle build versioned by gradle.properties' `VERSION_NAME` (as the common publishing plugin reads it) gives its
   projects that version: a build with `VERSION_NAME` and no `version` now takes it as the base its tags bump from,
@@ -78,13 +81,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `2.19.0-SNAPSHOT` is `2.19.0`, not `0.0.1`). A tag moving the parent and every module inheriting its version to one
   version writes it back (Maven lockstep): the parent's `<version>` and each module's `<parent><version>`, so status is
   clean after the tag. When they don't all move together, the poms stay and a note says why.
+- A Java component's jar artifact is its module's own jar alone (`<artifactId>-<version>.jar`, the shaded one where
+  maven-shade-plugin replaces it): never the `original-*.jar` maven-shade-plugin keeps, nor sources, javadoc, tests or
+  test-fixtures jars, nor a classifier jar (`-all`, `-plain`) beside the main one.
 - A Maven module's jar carries its tagged version, in `sign` and in a local `--build`, also when it takes its version
   from a parent pom that a tag didn't move: where the poms don't have the components' versions, the build runs in one
   copy of the build (removed after, on failures too) with its poms rewritten there (each module's `<version>`,
   `<parent><version>` and its dependencies on the others by groupId and artifactId, `${project.version}` in
-  dependencyManagement made literal) - linked files copied as files, the workspace and the recorded files never
-  touched. Before, the jar had the parent's version (`-SNAPSHOT`). Maven lockstep moves an aggregator between the root
-  and its modules (and its modules' parent version) with them; the pins a tag writes match groupId and artifactId. The root component no longer holds the workspace's own files (workspace.jsonc,
+  dependencyManagement made literal) - files linked inside the build copied as files, links out of it kept links and
+  never written through, the workspace and the recorded files never touched. Before, the jar had the parent's version (`-SNAPSHOT`). Maven lockstep moves an aggregator between the root
+  and its modules (and its modules' parent version) with them, also when the aggregator is no component; the pins a tag writes match groupId and artifactId. The root component no longer holds the workspace's own files (workspace.jsonc,
   bit.lock, .bitmap, .mcp.json) in a manifest-mode workspace.
 - Gradle runs for imported projects use the project paths the settings give them (`:moshi:jar` for a project included
   as `:moshi` in another folder), not paths made from their folders, which Gradle didn't know: install, compile, test

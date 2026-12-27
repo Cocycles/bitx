@@ -1122,8 +1122,11 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    let (on_disk, hashes, file_changes, unmarked) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
     st.file_changes = file_changes;
+    if unmarked {
+        st.warnings.push("ImportedCrateUnmarked");
+    }
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
@@ -1263,13 +1266,15 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
 
 /// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
 /// content, as versioned), and what was added, modified or removed since the version.
-type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
+/// (and whether it's an imported crate whose import mark was lost: `cargo::unmarked_import_rewrite`)
+type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>, bool);
 fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
     let prefix = format!("{}/", entry.root_dir());
     let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
     let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
     let mut hashes = std::collections::BTreeMap::new();
     let mut changes = Vec::new();
+    let mut unmarked = false;
     for f in &on_disk {
         // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
         let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
@@ -1299,6 +1304,10 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
                 let crate_dirs: Vec<(String, String)> = root_dirs.iter().filter_map(|d| crate::cargo::crate_name(&ignore.root().join(d)).map(|n| (n, d.clone()))).collect();
                 if crate::cargo::may_be_built_here(&entry.value, &rec.body, entry.root_dir()) && crate::cargo::is_built_here(&rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
                     hashes.insert("Cargo.toml".into(), stored_h);
+                } else if crate::cargo::unmarked_import_rewrite(ignore.root(), &rec.body, &fs_src, entry.root_dir(), &crate_dirs) {
+                    // (the import's rewrite, its mark lost: as its version's, and said - importing it again marks it)
+                    hashes.insert("Cargo.toml".into(), stored_h);
+                    unmarked = true;
                 }
             }
         }
@@ -1313,7 +1322,7 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
     let mut removed: Vec<String> = stored.into_keys().collect();
     removed.sort();
     changes.extend(removed.into_iter().map(FileChange::Removed));
-    Ok((on_disk, hashes, changes))
+    Ok((on_disk, hashes, changes, unmarked))
 }
 
 /// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones
@@ -1347,7 +1356,7 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }
-            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
+            let (_, _, changes, _) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
             Ok((id, false, !changes.is_empty()))
         })
         .collect::<Result<_>>()?;
@@ -1434,6 +1443,7 @@ pub fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
 pub fn issue_text(t: &str) -> (&'static str, &'static str) {
     match t {
         "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
+        "ImportedCrateUnmarked" => ("an imported crate lost its import mark (a legacy command wrote .bitmap back): its Cargo.toml reads and records as its version's", "import it again with bitx (bitx import <id> --override) to restore the mark"),
         "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
         "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
         "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),

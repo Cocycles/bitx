@@ -1323,15 +1323,23 @@ pub fn jar(root: &Path, dir: &str, out: &Path) -> Result<bool> {
         return Ok(false);
     }
     std::fs::create_dir_all(out)?;
-    let mut copied = 0;
-    for e in std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.ends_with(".jar") && !name.ends_with("-sources.jar") && !name.ends_with("-javadoc.jar") {
-            std::fs::copy(e.path(), out.join(&name))?;
-            copied += 1;
-        }
-    }
-    Ok(copied > 0)
+    let names: Vec<String> = std::fs::read_dir(root.join(dir).join(built)).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let Some(name) = main_jar(&names) else { return Ok(false) };
+    std::fs::copy(root.join(dir).join(built).join(&name), out.join(&name))?;
+    Ok(true)
+}
+
+/// The module's own jar among those its build wrote (`<artifactId>-<version>.jar`, the shaded one where
+/// maven-shade-plugin replaces it): never maven-shade-plugin's `original-*.jar` (the jar before shading), nor a jar of
+/// sources, javadoc or tests; of the others, the one with the shortest name - a jar with a classifier (`-all`,
+/// `-plain`) is the main one's name and more.
+fn main_jar(names: &[String]) -> Option<String> {
+    let other = ["-sources.jar", "-javadoc.jar", "-tests.jar", "-test.jar", "-test-sources.jar", "-test-javadoc.jar", "-test-fixtures.jar"];
+    names
+        .iter()
+        .filter(|n| n.ends_with(".jar") && !n.starts_with("original-") && !other.iter().any(|o| n.ends_with(o)))
+        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .cloned()
 }
 
 /// A Maven build's poms as its components' versions have them, where they don't already (`versions`: each component's
@@ -1432,8 +1440,8 @@ pub struct VersionedBuild {
 }
 
 impl VersionedBuild {
-    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - symlinked ones as
-    /// real copies, never a link back into the build - with the poms rewritten there. The build's own tree is never
+    /// The copy at `scratch` of the build at `root`, when its poms need the versions: its files - symlinked ones inside
+    /// the build as real copies, links out of it kept links - with the poms rewritten there, never through a link. The build's own tree is never
     /// written.
     pub fn of(root: &Path, versions: &[(String, String)], scratch: &Path) -> Result<Option<VersionedBuild>> {
         if root_tool(root) != Some(BuildTool::Maven) {
@@ -1446,12 +1454,17 @@ impl VersionedBuild {
         let _ = std::fs::remove_dir_all(scratch);
         let copy = VersionedBuild { dir: scratch.to_path_buf() };
         let mut seen = Vec::new();
-        copy_build_tree(root, scratch, &mut seen, 0)?;
+        let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        copy_build_tree(root, scratch, &real_root, &mut seen, 0)?;
         for (rel, text) in &overlay {
             let p = scratch.join(rel);
-            // (a pom in the copy is a file of its own: never written through a link)
-            if std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-                anyhow::bail!("{rel} in the build's copy is a link: not written through");
+            // (a pom in the copy is a file of its own: never written through a link - its own or a folder's above it)
+            let mut at = scratch.to_path_buf();
+            for part in Path::new(rel).components() {
+                at.push(part);
+                if std::fs::symlink_metadata(&at).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    anyhow::bail!("{rel} in the build's copy is behind a link out of the build: not written through");
+                }
             }
             std::fs::write(&p, text)?;
         }
@@ -1465,11 +1478,13 @@ impl Drop for VersionedBuild {
     }
 }
 
-/// The build's tree for a build in a copy: its files - a symlinked file or folder copied as what it points at - but
-/// VCS data, installed packages and bitx's own folders anywhere, and a module's outputs (`target`, `build`, `.gradle`,
-/// `.idea` next to its pom or build script, not a package or resource folder of those names). `seen`: the folders
-/// copied, by their real paths (a link back up isn't followed again).
-fn copy_build_tree(from: &Path, to: &Path, seen: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
+/// The build's tree for a build in a copy: its files - a symlinked file or folder inside the build copied as what it
+/// points at, a link out of the build (or to a folder above it) kept a link, to where it points - but VCS data,
+/// installed packages and bitx's own folders anywhere, and a module's outputs (`target`, `build`, `.gradle`, `.idea`
+/// next to its pom or build script, not a package or resource folder of those names). `root`: the build's real path;
+/// `seen`: the folders being copied above this one, by their real paths (a link back up isn't followed again; a folder
+/// reached twice through links is copied at both places).
+fn copy_build_tree(from: &Path, to: &Path, root: &Path, seen: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
     let real = std::fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
     if depth > 64 || seen.contains(&real) {
         return Ok(());
@@ -1484,14 +1499,33 @@ fn copy_build_tree(from: &Path, to: &Path, seen: &mut Vec<PathBuf>, depth: usize
         }
         let path = e.path();
         let dest = to.join(&name);
-        // (std::fs::metadata follows a link: what it points at is copied)
+        let Ok(own) = std::fs::symlink_metadata(&path) else { continue };
+        if own.file_type().is_symlink() {
+            match std::fs::canonicalize(&path) {
+                Ok(target) if target.starts_with(root) => {}
+                // (out of the build, or dangling: a link in the copy too, never what it points at copied)
+                target => {
+                    let to_link = match target {
+                        Ok(t) => t,
+                        Err(_) => std::fs::read_link(&path)?,
+                    };
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&to_link, &dest)?;
+                    #[cfg(not(unix))]
+                    let _ = to_link;
+                    continue;
+                }
+            }
+        }
+        // (std::fs::metadata follows a link inside the build: what it points at is copied)
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.is_dir() {
-            copy_build_tree(&path, &dest, seen, depth + 1)?;
+            copy_build_tree(&path, &dest, root, seen, depth + 1)?;
         } else if meta.is_file() {
             std::fs::copy(&path, &dest)?;
         }
     }
+    seen.pop();
     Ok(())
 }
 
@@ -2028,24 +2062,34 @@ fn base64_runs(s: &str) -> Vec<String> {
 }
 
 /// A base64 run that is a key: upper case, lower case and digits mixed - a random key's, never a path of words
-/// (`org/gradle/api`), a package name or a version - at a random string's entropy, or with base64's own marks (`+`,
-/// padding). When in doubt it's a secret: a dropped key breaks a build with a note naming it, a recorded one leaks.
+/// (`org/gradle/api`), a package name or a version - with base64's own marks (`+`, padding); or, without them, a part
+/// between `/`s 32+ long at a random string's entropy, or 40 characters of base64 split by `/`s into parts none of which
+/// is a lower-case word (an AWS secret key's shape, never a path's). When in doubt it's a secret: a dropped key breaks a
+/// build with a note naming it, a recorded one leaks.
 fn base64_secret(run: &str) -> bool {
     let body = run.trim_end_matches('=');
-    let mixed = body.chars().any(|c| c.is_ascii_uppercase()) && body.chars().any(|c| c.is_ascii_lowercase()) && body.chars().any(|c| c.is_ascii_digit());
-    if !mixed {
+    let mixed = |t: &str| t.chars().any(|c| c.is_ascii_uppercase()) && t.chars().any(|c| c.is_ascii_lowercase()) && t.chars().any(|c| c.is_ascii_digit());
+    if !mixed(body) {
         return false;
     }
     if body.contains('+') || run.ends_with('=') {
         return true;
     }
-    let mut counts = std::collections::HashMap::new();
-    for c in body.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
+    let entropy = |t: &str| -> f64 {
+        let mut counts = std::collections::HashMap::new();
+        for c in t.chars() {
+            *counts.entry(c).or_insert(0usize) += 1;
+        }
+        let n = t.len() as f64;
+        counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum()
+    };
+    if body.contains('/') && body.len() == 40 && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '/') {
+        let word = |p: &str| p.len() >= 2 && p.chars().all(|c| c.is_ascii_lowercase());
+        if !body.split('/').any(word) && entropy(body) >= 4.5 {
+            return true;
+        }
     }
-    let n = body.len() as f64;
-    let entropy: f64 = counts.values().map(|&k| { let p = k as f64 / n; -p * p.log2() }).sum();
-    entropy >= 3.5
+    body.split('/').any(|p| p.len() >= 32 && mixed(p) && entropy(p) >= 3.5)
 }
 
 /// Whether a string holds a UUID (`8-4-4-4-12` hex digits): the form of many API keys.
@@ -3003,7 +3047,22 @@ include 'groovy',
             assert!(secret_value(v), "{v}");
         }
         // what builds read stays
-        for v in ["1.16.0", "com.squareup.moshi", "https://github.com/square/moshi/", "scm:git:git://github.com/square/moshi.git", "-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8", "org/gradle/api/internal", "kotlin-gradle-plugin-api", "true"] {
+        for v in [
+            "1.16.0",
+            "com.squareup.moshi",
+            "https://github.com/square/moshi/",
+            "scm:git:git://github.com/square/moshi.git",
+            "-Xmx4g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
+            "org/gradle/api/internal",
+            "kotlin-gradle-plugin-api",
+            "true",
+            "https://github.com/JetBrains/kotlin/releases/tag/v2.0.21",
+            "src/main/AndroidManifest2.xml",
+            "Kotlin2JsCompilerPlugin",
+            "MyCompanyAndroidSDK2024",
+            "/opt/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.9-9/x64",
+            "com/example/MyCompanyAndroidSDK2024/Main",
+        ] {
             assert!(!secret_value(v), "{v}");
         }
         let props = concat!("MAPS_VALUE=q8Zt+fP2kL9mN4vB7xC1dE6gH3jK0wQ5rS8tU2yAbcDEfg+", "hIjKlMnOpQrStUvWxYz0123456789ab+cd==\nCLIENT=wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\nENCODED=3q2+7wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhs=\nVERSION_NAME=1.0.0\n");
@@ -3045,15 +3104,19 @@ include 'groovy',
         };
         let parent = "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent>";
         w(&d.join(POM), "<project><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging><modules><module>a</module><module>b</module></modules></project>");
-        // a: a symlinked module folder (absolute); b: a symlinked pom (relative, outside the build)
-        w(&outside.join("a").join(POM), &format!("<project>{parent}<artifactId>a</artifactId></project>"));
-        w(&outside.join("a/src/main/java/com/acme/build/Tool.java"), "package com.acme.build; public class Tool {}");
-        std::os::unix::fs::symlink(outside.join("a"), d.join("a")).unwrap();
-        w(&outside.join("b-pom.xml"), &format!("<project>{parent}<artifactId>b</artifactId></project>"));
+        // inside the build - a: a symlinked module folder (absolute); b: a symlinked pom (relative)
+        w(&d.join("shared/a").join(POM), &format!("<project>{parent}<artifactId>a</artifactId></project>"));
+        w(&d.join("shared/a/src/main/java/com/acme/build/Tool.java"), "package com.acme.build; public class Tool {}");
+        std::os::unix::fs::symlink(d.join("shared/a"), d.join("a")).unwrap();
+        w(&d.join("shared/b-pom.xml"), &format!("<project>{parent}<artifactId>b</artifactId></project>"));
         std::fs::create_dir_all(d.join("b/src/main/resources/target")).unwrap();
         w(&d.join("b/src/main/resources/target/data.txt"), "kept");
         w(&d.join("b/target/stale.jar"), "output");
-        std::os::unix::fs::symlink("../../outside/b-pom.xml", d.join("b").join(POM)).unwrap();
+        std::os::unix::fs::symlink("../shared/b-pom.xml", d.join("b").join(POM)).unwrap();
+        // out of the build - a folder elsewhere (relative), and the folder above the build with its siblings
+        w(&outside.join("docs/secret.txt"), "not the build's");
+        std::os::unix::fs::symlink("../outside/docs", d.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&base, d.join("up")).unwrap();
         let before_repo = snapshot(&d);
         let before_outside = snapshot(&outside);
         let scratch = base.join("scratch");
@@ -3067,6 +3130,12 @@ include 'groovy',
             assert!(copy.dir.join("a/src/main/java/com/acme/build/Tool.java").is_file());
             assert!(copy.dir.join("b/src/main/resources/target/data.txt").is_file());
             assert!(!copy.dir.join("b/target").exists());
+            // links out of the build stay links, to where they pointed: nothing of what they point at is copied
+            for l in ["docs", "up"] {
+                assert!(std::fs::symlink_metadata(copy.dir.join(l)).unwrap().file_type().is_symlink(), "{l}");
+            }
+            assert_eq!(std::fs::read_link(copy.dir.join("docs")).unwrap(), std::fs::canonicalize(outside.join("docs")).unwrap());
+            assert!(!copy.dir.join("outside").exists() && !copy.dir.join("repo").exists());
         }
         assert!(!scratch.exists(), "the copy is removed when dropped");
         assert_eq!(snapshot(&d), before_repo, "the build's tree is untouched");
@@ -3078,7 +3147,26 @@ include 'groovy',
         };
         assert!(failing().is_err());
         assert!(!scratch.exists());
+        // a module out of the build: its pom is never written through the link
+        std::fs::remove_file(d.join("a")).unwrap();
+        std::fs::rename(d.join("shared/a"), outside.join("a")).unwrap();
+        std::os::unix::fs::symlink(outside.join("a"), d.join("a")).unwrap();
+        let before_outside = snapshot(&outside);
+        assert!(VersionedBuild::of(&d, &[(".".into(), "1.0.0".into()), ("a".into(), "1.0.1".into()), ("b".into(), "1.0.0".into())], &scratch).is_err());
+        assert_eq!(snapshot(&outside), before_outside, "a module out of the build is never written");
+        assert!(!scratch.exists());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_modules_artifact_is_its_own_jar_alone() {
+        let n = |v: &[&str]| main_jar(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // maven-shade-plugin: the shaded jar replaces the main one, the jar before shading kept as original-*
+        assert_eq!(n(&["original-jackson-core-3.3.1.jar", "jackson-core-3.3.1.jar", "jackson-core-3.3.1-sources.jar", "jackson-core-3.3.1-javadoc.jar", "jackson-core-3.3.1-tests.jar"]).as_deref(), Some("jackson-core-3.3.1.jar"));
+        // a shaded jar attached with a classifier, Spring Boot's plain jar, test fixtures: the main jar
+        assert_eq!(n(&["app-1.0.0-SNAPSHOT-all.jar", "app-1.0.0-SNAPSHOT.jar"]).as_deref(), Some("app-1.0.0-SNAPSHOT.jar"));
+        assert_eq!(n(&["svc-2.1.jar", "svc-2.1-plain.jar", "svc-2.1-test-fixtures.jar"]).as_deref(), Some("svc-2.1.jar"));
+        assert_eq!(n(&["original-x-1.jar", "x-1-sources.jar"]), None);
     }
 
     #[test]

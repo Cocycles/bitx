@@ -538,6 +538,22 @@ pub fn may_be_built_here(entry: &serde_json::Value, _recorded: &[u8], _dir: &str
     is_imported_crate(entry)
 }
 
+/// A crate without the import's mark ([`may_be_built_here`] says no) whose Cargo.toml is exactly its recorded one as
+/// an import rewrites it ([`is_built_here`]), its recorded `[workspace]` taken out, and a member of this workspace's
+/// Cargo build as imports register their crates: the import's rewrite with its mark lost (legacy Bit writes .bitmap
+/// entries back without it) - read and recorded as its version's, never exported rewritten. A repository's own crate
+/// can't be that: Cargo refuses a crate with a `[workspace]` as another workspace's member, and a standalone one
+/// (cargo-fuzz's `fuzz/`) whose `[workspace]` a user removed isn't a member of the root's build, and reads as edited;
+/// nor is a crate whose path dependencies were edited to a moved crate's folder (no `[workspace]` recorded).
+pub fn unmarked_import_rewrite(root: &Path, recorded: &[u8], fs: &[u8], dir: &str, crate_dirs: &[(String, String)]) -> bool {
+    let had_workspace = toml::from_str::<toml::Table>(&String::from_utf8_lossy(recorded)).is_ok_and(|t| t.contains_key("workspace"));
+    if !had_workspace || !is_built_here(recorded, fs, dir, crate_dirs) {
+        return false;
+    }
+    let dir = crate::core_envs::normalize(dir);
+    crate::core_envs::of(crate::toolchain::Toolchain::Cargo).declared(root).is_ok_and(|members| members.iter().any(|m| crate::core_envs::normalize(m) == dir))
+}
+
 /// A crate's recorded Cargo.toml (`recorded`) as it builds at `dir` in this workspace (`crate_dirs`: each tracked
 /// crate's name and folder), derived from it alone - what an import writes, and what status and snap compare with:
 /// its own `[workspace]` tables out when it isn't this workspace's root (it's a member of the root's), and each path

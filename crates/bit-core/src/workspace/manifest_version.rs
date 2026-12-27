@@ -330,7 +330,8 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
 /// module's build file or gradle.properties version (the root gradle.properties', shared, isn't rewritten per
 /// module), and the literal `<version>` pins on them in every pom.xml.
 pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
-    let VersionWrite { root, tagged, dirs_all, edits, notes, .. } = w;
+    let VersionWrite { root, bitmap, tagged, dirs_all, edits, notes } = w;
+    let component_dirs: Vec<String> = bitmap.entries.iter().map(|e| crate::core_envs::normalize(e.root_dir())).collect();
     // Maven modules by their coordinates (groupId - their parent's when they have none -, artifactId)
     let mut maven_names: HashMap<(String, String), Semver> = HashMap::new();
     let mut gradle_shared: Vec<(String, String, String)> = Vec::new();
@@ -427,8 +428,9 @@ pub(crate) fn java_write(w: VersionWrite) -> Result<()> {
                 }
             }
         }
-        // (a module taking its version from it, not tagged to the same one: it would change version untagged)
-        let behind: Vec<String> = children.iter().filter(|(_, inherits, d)| *inherits && tagged_dir_version.get(d) != Some(new)).map(|(_, _, d)| d.clone()).collect();
+        // (a component taking its version from it, not tagged to the same one: it would change version untagged - an
+        // aggregator that isn't a component moves with it, as its pom does)
+        let behind: Vec<String> = children.iter().filter(|(_, inherits, d)| *inherits && component_dirs.contains(d) && tagged_dir_version.get(d) != Some(new)).map(|(_, _, d)| d.clone()).collect();
         if !behind.is_empty() {
             parent_held.push(format!("{id} (not tagged to {new}: {})", behind.join(", ")));
             continue;
@@ -874,7 +876,8 @@ mod tests {
             ("mid/pom.xml", "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>mid</artifactId><packaging>pom</packaging><modules><module>leaf</module></modules></project>"),
             ("mid/leaf/pom.xml", "<project><parent><groupId>g</groupId><artifactId>mid</artifactId><version>1.0.0</version></parent><artifactId>leaf</artifactId></project>"),
         ]);
-        let bm = BitMap::parse(r#"{"s/root":{"name":"root","scope":"s","version":"1.0.0","rootDir":"."},"s/mid":{"name":"mid","scope":"s","version":"1.0.0","rootDir":"mid"},"s/leaf":{"name":"leaf","scope":"s","version":"1.0.0","rootDir":"mid/leaf"}}"#).unwrap();
+        // (the aggregator `mid` is no component: a `packaging=pom` pom isn't a module)
+        let bm = BitMap::parse(r#"{"s/root":{"name":"root","scope":"s","version":"1.0.0","rootDir":"."},"s/leaf":{"name":"leaf","scope":"s","version":"1.0.0","rootDir":"mid/leaf"}}"#).unwrap();
         let ids: Vec<(ComponentId, String)> = bm.entries.iter().map(|e| (e.id(), "2.0.0".to_string())).collect();
         let w = write(&d, &bm, &ids).unwrap();
         let file = |p: &str| w.files.iter().find(|(f, _)| f.ends_with(p)).map(|(_, c)| c.clone()).unwrap_or_else(|| panic!("{p} not written: {:?} {:?}", w.files, w.notes));

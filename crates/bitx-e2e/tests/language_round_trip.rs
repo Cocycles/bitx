@@ -132,8 +132,9 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     assert!(rec.contains("grep-searcher = { version = \"0.1\", path = \"crates/searcher\" }") && rec.contains("[workspace]\nmembers = [\"crates/matcher\", \"crates/searcher\"]"), "{rec}");
     let status = b.bit("status");
     assert!(!status.contains("CHANGED") && !status.contains("issue"), "nothing changed after the snap:\n{status}");
-    // the import's mark lost (legacy Bit writes .bitmap entries back without it): the root crate reads as it is -
-    // modified, its [workspace] out - never guessed; importing it again with bitx marks it
+    // the import's mark lost (legacy Bit writes .bitmap entries back without it): its Cargo.toml exactly as the import
+    // rewrote it reads as its version's, with a warning, and a snap records its repository's Cargo.toml - never the
+    // rewritten one; importing it again with bitx marks it
     b.write(&rg_file, &b.read(&rg_file).replace("version = \"0.1\", path", "version = \"0.1.0\", path"));
     b.bit("snap -m back --skip-build");
     let map = b.read(".bitmap");
@@ -145,7 +146,10 @@ fn an_imported_cargo_workspace_keeps_each_crates_own_manifest() {
     }
     b.write(".bitmap", &serde_json::to_string_pretty(&v).unwrap());
     let status = b.bit("status");
-    assert!(status.contains("rg") && status.contains("Cargo.toml"), "without the mark:\n{status}");
+    assert!(!status.contains("CHANGED") && status.contains("warning"), "without the mark:\n{status}");
+    b.write(&format!("{}/src/main.rs", dir("rg")), "fn main() { println!(\"{}\", grep_searcher::count(&[\"x\"])); }\n");
+    b.bit("snap -m unmarked --skip-build");
+    assert_eq!(recorded().trim_end(), h.read("Cargo.toml").trim_end(), "the snap of the unmarked crate records its repository's Cargo.toml");
     b.bit("import remote/rg --override");
     assert!(b.read(".bitmap").contains("importedCrate"), "{}", b.read(".bitmap"));
     let status = b.bit("status");
