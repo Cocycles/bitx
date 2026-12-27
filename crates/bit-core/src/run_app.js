@@ -18,6 +18,7 @@ async function main() {
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  fetchMissingSources(bitDir);
   shimBabelCreateTask();
   skipCompileCascade(bitDir);
   skipStoreInPollingWatch();
@@ -254,8 +255,8 @@ for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) 
 main().catch((err) => {
   const first = String((err && err.message) || err).split('\n')[0];
   logLine(`run: failed: ${first}`);
-  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
-  const hint = networkHint(err, BIT_CMD);
+  // a request failing on the network's proxy, or refused by bit.cloud: what to do, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD) || authHint(err, BIT_CMD);
   if (hint) {
     logLine(`run: ${(err && err.stack) || err}`);
     process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);
