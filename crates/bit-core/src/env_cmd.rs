@@ -105,6 +105,9 @@ fn env_for_config(ws: &Workspace, remote: &crate::remote::Remote, env: &str) -> 
     crate::import::fetch_main_heads(&repo, remote, std::slice::from_ref(&id)).map_err(|e| anyhow!("finding {bare} on its scope: {e:#}"))?;
     let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("unable to find {bare} in the workspace or on its scope"))?;
     let head = m.head().ok_or_else(|| anyhow!("{bare} has no versions on main"))?;
+    // (Bit's runtime loads the env at this version from the local scope, its files with it: a Version an older bitx
+    // left there without them gets them now)
+    let _ = crate::checkout::fetch_version(&repo, remote, &id, &head);
     Ok(format!("{bare}@{}", m.tag_of(&head).unwrap_or(head)))
 }
 

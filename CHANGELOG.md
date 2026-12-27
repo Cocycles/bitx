@@ -18,9 +18,44 @@ apps get the right name when their file has several `name:` fields. Preparing a 
 
 - `install` no longer prints "N skipped (native builds for other platforms)": packages built for another operating
   system or CPU are skipped as pnpm skips them, and there's nothing to do about it. `install --verbose` still says so.
+- `install`'s "install scripts not run" line names every package whose scripts didn't run, not the first three and
+  "+N", so you can pick the ones to allow with `--allow-scripts`. `install --verbose` still lists their versions.
 
 ### Fixed
 
+- `bitx run` works in a sandbox that runs as root without CAP_CHOWN (a seccomp filter or user namespace that refuses
+  chown): on a new workspace it failed while Bit's runtime fetched objects, `EPERM: operation not permitted, chown
+  '<workspace>/.bit/objects/…'`. Bit writes an object over an existing one keeping its owner, and ignores a refused
+  chown only when the process isn't root. Every script that loads Bit's runtime (`bitx run`, `env get`, the build
+  pipeline, the env probes, the env host) now takes a chown the system refuses (EPERM, EINVAL, ENOSYS) as done, as
+  Node tools do for a non-root user; any other error is kept.
+- `bitx run` no longer fails with "failed loading file … The Source object is missing from the local scope" after
+  `env set` moved a component to an env's latest version. Commands that fetch main's heads (`env set` and `aspect set`
+  without a version, `show --remote`, `status`, `import`, `checkout`, lane commands) wrote a new head's version to the
+  local scope without its files. Bit's runtime loads the env from there and doesn't fetch files for a version it
+  already has. A new head now comes with its files, and a head whose files don't come isn't written. In a scope an
+  older bitx left like that, `run`, `build` and `env get` fetch the files Bit's runtime finds missing, and `env set`
+  and `aspect set` to a latest version fetch that version's. `bitx import <id>@<version> --objects` also repairs it.
+- The bit.cloud token is no longer readable by other users of the machine. Without the OS credential store
+  (`BITX_KEYCHAIN=1`), `bitx login` and `bitx config set user.token` keep the token in bitx's global config, which was
+  written 0644 in a 0755 directory. bitx's config, its global remotes and the signing key's file are now written
+  through a temporary file created 0600 and renamed over the old one, so a file an earlier bitx left 0644 is 0600
+  after the next write. A config directory bitx creates is 0700. The one-time import of the classic CLI's config,
+  which copies its token, is written the same way. `bitx login` creates ~/.npmrc 0600, as npm does; an existing one
+  keeps its mode unless others can read it, and then becomes 0600.
+- Bit's runtime (`bitx run`, `bitx build`, `bitx env get`, the env data probes) now gets the token `bitx login`
+  saved, as BIT_CONFIG_USER_TOKEN. It used to get a token only from the environment or `--token`, and otherwise read
+  the classic CLI's own config, which may hold an expired token or none. bit.cloud then refused its fetches, shown
+  as "the remote scope … was not found", until the user also ran `bit login`. A token from the environment still
+  wins, nothing is passed with `BITX_BIT_CLOUD=off`, and the classic CLI's config is never written. When `bitx run`
+  or `bitx build` fails that way (or with a 401 / 403), a hint suggests `bitx login --refresh-token`.
+- `bitx login --help` said the token is saved to "Bit's global config". It says where it goes: bitx's global config,
+  or the OS credential store with `BITX_KEYCHAIN=1`.
+- `bitx sign --push` no longer leaves a tagged version's build "pending" on Bit Cloud: it named each component to
+  bit.cloud by its Version hash (`id@<hash>`), and bit.cloud's sign step, run after it stored the objects, failed on a
+  tag's. A version is named as legacy names it - as it was asked for, else its tag, a snap by its hash. When bit.cloud's
+  sign step does fail, the error says the objects were stored and the sign step failed (still exit code 1, as legacy),
+  instead of "0 components stored, export again".
 - `snap` and `tag` no longer write a version whose env isn't core or a workspace component and has no version from
   anywhere: an env set in variants or component.json as `"env": "<scope>/<env>"`, or a `.bitmap` key with its
   `@version` dropped. As in Bit, an installed env is recorded at its installed version. One that isn't installed is
