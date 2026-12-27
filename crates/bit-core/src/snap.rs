@@ -3304,7 +3304,13 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
         let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         let _ = crate::env_aspects::prewarm(&ctx.root, &[(env.clone(), false, main_file.to_string())]);
     }
-    let wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
+    let mut wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
+    // an env that couldn't be asked (not installed: its NonLoadedEnv issue ignored) tells nothing of itself - the envs
+    // data still names it, not the env the component was on before (a custom env set over a core one recorded under
+    // the core env's id, which Bit Cloud and legacy then read as the component's env)
+    if !wanted.iter().any(|(n, _)| *n == crate::fs_version::ENVS_ASPECT) {
+        wanted.push((crate::fs_version::ENVS_ASPECT, json!({ "id": configured })));
+    }
     let rel_paths: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str().map(String::from)).collect();
     let Some(exts) = v["extensions"].as_array_mut() else { return };
     for (name, data) in wanted {

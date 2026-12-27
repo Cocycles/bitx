@@ -509,6 +509,34 @@ fn a_manifest_component_tagged_on_another_env_stays_on_it() {
     assert!(!h.read("bit.lock").contains("teambit.harmony/node"), "{}", h.read("bit.lock"));
 }
 
+/// Manifest mode: a versioned Python project set to a custom env at a version (not a core env) keeps it in bit.lock
+/// across its tag - its next tag is on that env again, not back on its core env.
+#[test]
+fn a_manifest_component_set_to_a_custom_env_keeps_it_across_tags() {
+    if !has("python3") {
+        return;
+    }
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.bit("create python-lib greeter");
+    h.bit("tag --skip-build -m first");
+    h.bit("env set my-scope/greeter some-org.envs/python@1.0.0");
+    // (an env that isn't installed here: its issue is ignored, the choice is what's checked)
+    h.bit("tag --skip-build --ignore-issues NonLoadedEnv -m custom");
+    let lock = h.read("bit.lock");
+    let lock: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    let config = &lock["components"]["my-scope/greeter"]["config"];
+    assert_eq!(config["teambit.envs/envs"]["env"], "some-org.envs/python", "{lock}");
+    assert!(config.get("some-org.envs/python@1.0.0").is_some(), "{lock}");
+    assert_eq!(recorded_env(&h, "my-scope/greeter"), "some-org.envs/python@1.0.0");
+    let list = h.json("list");
+    let env = list.as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with("/greeter"))).map(|c| c["env"].clone());
+    assert_eq!(env, Some(Value::from("some-org.envs/python")), "{list}");
+    // its next tag is on it again (the version records the env it's configured with, not the core env it was on)
+    h.bit("tag --skip-build --unmodified --ignore-issues NonLoadedEnv -m again");
+    assert_eq!(recorded_env(&h, "my-scope/greeter"), "some-org.envs/python@1.0.0");
+}
+
 /// The upgrade path, manifest mode: a versioned Python project whose version records the Node env (an earlier bitx's
 /// default for it) with nothing configured in bit.lock moves to its core env - its next tag records the Python env.
 #[test]

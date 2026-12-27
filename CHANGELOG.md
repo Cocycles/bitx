@@ -59,6 +59,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   packaged too: it was laid out only as the other's dependency, so its own steps were skipped and its version got no
   `.crate`. Each crate's artifact is exactly its own package, not every `.crate` its name prefixes.
 - A Python wheel artifact holds the wheel only, not the `.gitignore` `uv build` writes beside it.
+- A component set to an env that isn't installed (its NonLoadedEnv issue ignored) records that env in its envs data:
+  the data kept the env it was on before (a Python project set to a custom env recorded `cocycles.envs/python`), so
+  Bit Cloud and legacy read the old env.
 - An imported crate's Cargo.toml stays as it was recorded when it needs no change, instead of being rewritten from
   its version's graph (reordered), which made a freshly imported crate read modified.
 - Importing a Python project or a Java module into a workspace that doesn't take its language yet adds the language to
