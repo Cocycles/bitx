@@ -8173,11 +8173,16 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
         if let Some(own) = fs::read(src_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             for top in manifest_output_dirs(&own) {
                 let link = dir.join(&top);
-                // (Windows: a junction to a folder that exists - the next install links one the build made since)
-                let ready = cfg!(unix) || src_dir.join(&top).is_dir();
                 // dist/ too when the package builds itself (its build script's output, never bitx's compile): what
                 // bitx compiled there before goes
                 let own_build = crate::package_script::script(&src_dir, "build").is_some();
+                // (Windows: a junction to a folder that exists - the next install links one the build made since. A
+                // package building itself gets its output folder made now: the junction, by path, finds what the
+                // build writes there, a build after it in the same run resolving it - as a symlink does elsewhere)
+                if cfg!(windows) && own_build && !src_dir.join(&top).exists() {
+                    let _ = fs::create_dir_all(src_dir.join(&top));
+                }
+                let ready = cfg!(unix) || src_dir.join(&top).is_dir();
                 if top == "dist" && own_build {
                     if let Ok(m) = fs::symlink_metadata(&link) {
                         if m.is_dir() && !m.file_type().is_symlink() {
