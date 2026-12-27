@@ -16,6 +16,7 @@ async function main() {
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  fetchMissingSources(bitDir);
   shimBabelCreateTask();
   skipCompileCascade(bitDir);
   skipStoreInPollingWatch();
