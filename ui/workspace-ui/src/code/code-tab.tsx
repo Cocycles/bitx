@@ -36,13 +36,42 @@ function compact(d: Dir): Dir {
   return d;
 }
 
+const ext = (f: string) => f.slice(f.lastIndexOf('.') + 1).toLowerCase();
+const RASTER = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico', 'bmp']);
+const BINARY = new Set(['woff', 'woff2', 'ttf', 'otf', 'eot', 'pdf', 'zip', 'gz', 'tgz', 'mp4', 'webm', 'mov', 'mp3', 'wav', 'ogg', 'wasm', 'node', 'jar', 'class']);
+/// how a file shows: as text (highlighted), as an image, or as a binary file to open
+const viewOf = (f: string): 'image' | 'svg' | 'binary' | 'text' => (RASTER.has(ext(f)) ? 'image' : ext(f) === 'svg' ? 'svg' : BINARY.has(ext(f)) ? 'binary' : 'text');
+const rawUrl = (id: string, f: string) => `/api/next/file?id=${encodeURIComponent(id)}&path=${encodeURIComponent(f)}`;
+
+/// an image file: drawn on a checkerboard (transparency shows), with its size
+function ImageView({ src, name }: { src: string; name: string }) {
+  const [dims, setDims] = useState<string>();
+  return (
+    <div className="image-view">
+      <div className="image-stage">
+        <img src={src} alt={name} onLoad={(e) => setDims(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} />
+      </div>
+      <div className="muted small">
+        {dims ?? 'Loading…'} ·{' '}
+        <a href={src} target="_blank" rel="noreferrer">
+          open
+        </a>
+      </div>
+    </div>
+  );
+}
+
 const count = (d: Dir): number => d.files.length + [...d.dirs.values()].reduce((s, c) => s + count(c), 0);
 const ancestors = (f: string) => f.split('/').slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join('/'));
 
 export function CodeTab({ u, file }: { u: UnitDetails; file?: string }) {
   const current = file && u.files.includes(file) ? file : u.mainFile;
   const line = Number(useSearch().get('line')) || undefined;
-  const content = useLive(() => api.file(u.id, current), [u.id, current], u.id);
+  const view = viewOf(current);
+  const [svgSource, setSvgSource] = useState(false);
+  // (an image or a binary file isn't read as text: its bytes would show as garbage)
+  const asText = view === 'text' || (view === 'svg' && svgSource);
+  const content = useLive(() => (asText ? api.file(u.id, current) : Promise.resolve('')), [u.id, current, asText], u.id);
   const changed = u.status.modified || u.status.new;
   const diff = useLive(() => (changed ? api.diff(u.id) : Promise.resolve(null)), [u.id, changed], u.id);
   const marks = useMemo(() => new Map((diff.data?.files ?? []).map((f) => [f.path, f.status] as const)), [diff.data]);
@@ -110,12 +139,37 @@ export function CodeTab({ u, file }: { u: UnitDetails; file?: string }) {
           </span>
           {marks.get(current) && <span className={`chip st-${marks.get(current)}`}>{marks.get(current)}</span>}
           <div className="grow" />
-          {lines !== undefined && <span className="muted small">{lines} lines</span>}
+          {view === 'svg' && (
+            <div className="seg">
+              <button className={!svgSource ? 'on' : ''} onClick={() => setSvgSource(false)}>
+                Image
+              </button>
+              <button className={svgSource ? 'on' : ''} onClick={() => setSvgSource(true)}>
+                Source
+              </button>
+            </div>
+          )}
+          {asText && lines !== undefined && <span className="muted small">{lines} lines</span>}
           <button className="icon-btn" title="Copy the path" onClick={() => navigator.clipboard?.writeText(current)}>
             <CopyIcon size={13} />
           </button>
         </div>
-        {content.error ? <div className="error">{content.error}</div> : content.data !== undefined ? <CodeBlock source={content.data} path={current} line={line} /> : <div className="skeleton" />}
+        {view === 'image' || (view === 'svg' && !svgSource) ? (
+          <ImageView src={rawUrl(u.id, current)} name={current} />
+        ) : view === 'binary' ? (
+          <div className="image-view">
+            <div className="muted">Binary file: not shown as text.</div>
+            <a className="btn" href={rawUrl(u.id, current)} target="_blank" rel="noreferrer">
+              Open {current.split('/').pop()}
+            </a>
+          </div>
+        ) : content.error ? (
+          <div className="error">{content.error}</div>
+        ) : content.data !== undefined ? (
+          <CodeBlock source={content.data} path={current} line={line} />
+        ) : (
+          <div className="skeleton" />
+        )}
       </div>
     </div>
   );

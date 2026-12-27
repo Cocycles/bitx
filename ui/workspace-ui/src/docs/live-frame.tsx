@@ -59,7 +59,7 @@ function contentHeight(f: HTMLIFrameElement): number | undefined {
 
 /// `fit`: the frame as tall as its page's content (docs): an env's docs page paints its own (often white)
 /// background, which would otherwise fill the whole stage below short docs. A composition keeps the stage.
-export function LiveFrame({ src, title, toolbar, fit }: { src: string; title: string; toolbar?: React.ReactNode; fit?: boolean }) {
+export function LiveFrame({ src, title, toolbar, fit, empty: emptyView }: { src: string; title: string; toolbar?: React.ReactNode; fit?: boolean; empty?: React.ReactNode }) {
   const [vp, setVp] = useState<string>('100%');
   const [loaded, setLoaded] = useState(false);
   const [nonce, setNonce] = useState(0);
@@ -153,12 +153,7 @@ export function LiveFrame({ src, title, toolbar, fit }: { src: string; title: st
               requestAnimationFrame(() => setShown(true));
             }}
           />
-          {empty && (
-            <div className="frame-empty">
-              <b>No docs yet</b>
-              <span className="muted small">Add a README.md or a *.docs.mdx to the component: it shows here as you write it.</span>
-            </div>
-          )}
+          {empty && (emptyView ?? <div className="frame-empty"><b>Nothing to show</b></div>)}
         </div>
       </div>
     </div>

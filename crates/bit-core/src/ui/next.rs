@@ -44,6 +44,11 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
         return None;
     }
     if let Some(api) = p.strip_prefix("/api/next/") {
+        // a write (run checks, add a README) only from the app's own page: another site open in the browser can
+        // send a request to localhost, but not one its browser marks same-origin
+        if req.method != "GET" && req.method != "HEAD" && !same_origin(req) {
+            return Some(Response::new(403, "application/json", json!({ "error": "not from this workspace's UI" }).to_string()));
+        }
         let snap = ui.model.snapshot();
         let q = |k: &str| server::query_param(&req.query, k).unwrap_or_default();
         return Some(match api {
@@ -70,8 +75,12 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
                 Some(c) => Response::json(&component(ui, &snap, &c)),
                 None => Response::new(404, "application/json", json!({ "error": format!("no component {}", q("id")) }).to_string()),
             },
+            // (sandboxed, never sniffed: a component's SVG or HTML opened from here can't run as the app)
             "file" => match ui.model.component(&snap, &q("id")).and_then(|c| c.read_file(&ui.model.ws, &q("path"))) {
-                Some(body) => Response::new(200, server::content_type(&q("path")), body).with_header("Cache-Control", "no-store"),
+                Some(body) => Response::new(200, server::content_type(&q("path")), body)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Content-Security-Policy", "sandbox")
+                    .with_header("X-Content-Type-Options", "nosniff"),
                 None => Response::not_found(),
             },
             "graph" => Response::json(&graph(ui, &snap, &q("id"))),
@@ -127,6 +136,17 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
                 Some(c) => Response::json(&type_decl(ui, &snap, &c, &q("name"))),
                 None => Response::not_found(),
             },
+            // a starter README.md the app wrote from what bitx knows of the unit; never over an existing one
+            "readme" if req.method == "POST" => {
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                match ui.model.component(&snap, body["id"].as_str().unwrap_or_default()) {
+                    Some(c) => match add_readme(ui, &c, body["content"].as_str().unwrap_or_default()) {
+                        Ok(path) => Response::json(&json!({ "path": path })),
+                        Err(e) => Response::new(409, "application/json", json!({ "error": format!("{e:#}") }).to_string()),
+                    },
+                    None => Response::not_found(),
+                }
+            }
             "check" if req.method == "POST" => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let ids: Vec<String> = body["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -143,8 +163,10 @@ pub fn http(ui: &Arc<Ui>, req: &Request) -> Option<Response> {
     }
     Some(match asset(p) {
         Some(r) => r,
-        None if !p.rsplit('/').next().unwrap_or("").contains('.') || p == "/" => asset("index.html").unwrap_or_else(Response::not_found),
-        None => Response::not_found(),
+        // a missing bundle file is missing; any other path is the app's route - a code file's included
+        // (`/u/<id>/code/index.ts`, `…/logo.png`): its last segment's dot doesn't make it a file of ours
+        None if p.starts_with("/assets/") => Response::not_found(),
+        None => asset("index.html").unwrap_or_else(Response::not_found),
     })
 }
 
@@ -628,6 +650,36 @@ fn review_base(ui: &Ui, snap: &Snapshot, c: &Comp) -> Option<(String, crate::mod
 /// The unit's public API changes against its review base: (base, exports now, changes). Kept while its files and
 /// base stay the same - extracting a stored version's API writes it to a temporary directory and parses it.
 type ApiDiff = (Option<String>, usize, Vec<crate::api::ApiChange>);
+/// Whether a request comes from the app's own page: the browser's Sec-Fetch-Site, else an Origin naming this host
+fn same_origin(req: &Request) -> bool {
+    if let Some(site) = req.header("Sec-Fetch-Site") {
+        return site == "same-origin";
+    }
+    match (req.header("Origin"), req.header("Host")) {
+        (Some(o), Some(h)) => o.strip_prefix("http://").is_some_and(|o| o.eq_ignore_ascii_case(h)),
+        // (no Origin: not a browser's cross-site request - a script or curl on this machine)
+        (None, _) => true,
+        _ => false,
+    }
+}
+
+/// Write `content` as the unit's README.md (its directory's): refused when it has one, or lives only in the scope
+fn add_readme(ui: &Ui, c: &Comp, content: &str) -> anyhow::Result<String> {
+    if c.report.files.iter().any(|f| f.eq_ignore_ascii_case("README.md") || f.eq_ignore_ascii_case("readme.mdx")) {
+        anyhow::bail!("{} has a README already", c.key());
+    }
+    let dir = c.root_dir.as_ref().ok_or_else(|| anyhow::anyhow!("{} isn't in the workspace's files", c.key()))?;
+    if content.trim().is_empty() {
+        anyhow::bail!("an empty README");
+    }
+    let path = ui.model.ws.root.join(dir).join("README.md");
+    if path.exists() {
+        anyhow::bail!("{} exists", path.display());
+    }
+    std::fs::write(&path, content)?;
+    Ok(format!("{dir}/README.md"))
+}
+
 /// The history a component's scope has (its `getLogs`), by hash - for the versions the local scope never imported
 /// (an import brings the head's). Kept per component and head once the scope answered; a scope that can't answer
 /// (offline, no access) leaves them as tags until the next look.

@@ -68,10 +68,44 @@ export type History = { head: string | null; current: string; entries: HistoryEn
 export type CheckTask = 'test' | 'check-types' | 'lint';
 export type CheckResult = { task: CheckTask; ok: boolean; results: { ids: string[]; ok: boolean; output: string; ms: number }[] };
 
+/*
+ * The last answer to each request, so a page seen before (or hovered in the sidebar) shows at once while it
+ * refreshes - no skeleton between pages. `useLive` takes the hit a load found synchronously (`takeHit`): a request's
+ * first line runs before its first await.
+ */
+const seen = new Map<string, unknown>();
+const SEEN_MAX = 400;
+let hit: { v: unknown } | undefined;
+function remember(key: string, v: unknown) {
+  seen.delete(key);
+  seen.set(key, v);
+  if (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value!);
+}
+function recall(key: string) {
+  if (seen.has(key)) hit = { v: seen.get(key) };
+}
+export function takeHit(): { v: unknown } | undefined {
+  const h = hit;
+  hit = undefined;
+  return h;
+}
+
 async function get<T>(path: string): Promise<T> {
+  recall(path);
   const res = await fetch(`/api/next/${path}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  return res.json();
+  const v = await res.json();
+  remember(path, v);
+  return v;
+}
+
+/// a unit's page data ahead of a click (a sidebar or card hover): the page then opens with it
+const warming = new Set<string>();
+export function warmUnit(id: string) {
+  const key = `component?id=${encodeURIComponent(id)}`;
+  if (seen.has(key) || warming.has(id)) return;
+  warming.add(id);
+  api.unit(id).catch(() => {}).finally(() => warming.delete(id));
 }
 const q = (id: string) => encodeURIComponent(id);
 
@@ -89,9 +123,17 @@ export const api = {
   history: (id: string) => get<History>(`history?id=${q(id)}`),
   type: (id: string, name: string) => get<TypeDecl>(`type?id=${q(id)}&name=${q(name)}`),
   file: async (id: string, path: string) => {
-    const res = await fetch(`/api/next/file?id=${q(id)}&path=${q(path)}`, { cache: 'no-store' });
+    const key = `file?id=${q(id)}&path=${q(path)}`;
+    recall(key);
+    const res = await fetch(`/api/next/${key}`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`${res.status}`);
-    return res.text();
+    const text = await res.text();
+    remember(key, text);
+    return text;
+  },
+  addReadme: async (id: string, content: string): Promise<{ path?: string; error?: string }> => {
+    const res = await fetch('/api/next/readme', { method: 'POST', body: JSON.stringify({ id, content }) });
+    return res.json();
   },
   check: async (task: CheckTask, ids: string[]): Promise<CheckResult> => {
     const res = await fetch('/api/next/check', { method: 'POST', body: JSON.stringify({ task, ids }) });
@@ -126,15 +168,25 @@ const RETRIES = 6;
 const transient = (e: unknown) => e instanceof TypeError || /^5\d\d\b/.test(String((e as Error)?.message ?? ''));
 
 export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string): { data?: T; error?: string; loading: boolean; reload: () => void } {
-  const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>({ loading: true });
+  // a page's first render already has its last answer, if any (the request starts here, the effect below takes it)
+  const started = useRef<Promise<T> | undefined>(undefined);
+  const [state, setState] = useState<{ data?: T; error?: string; loading: boolean }>(() => {
+    takeHit();
+    started.current = load();
+    started.current.catch(() => {});
+    const h = takeHit();
+    return h ? { data: h.v as T, loading: true } : { loading: true };
+  });
   const seq = useRef(0);
-  const reload = useCallback(() => {
+  const reload = useCallback((first?: unknown) => {
+    // (a handler's event when wired as `onClick={reload}`: only a promise the mount started counts)
+    const start = first instanceof Promise ? (first as Promise<T>) : undefined;
     const n = ++seq.current;
     setState((s) => ({ ...s, loading: true }));
     // bitx still loading the workspace (a refresh right after start) fails a few requests: those retry, still loading,
     // and only an error that persists - or isn't transient - shows
     const attempt = (tries: number) =>
-      load().then(
+      (tries === 0 && start ? start : load()).then(
         (data) => n === seq.current && setState({ data, loading: false }),
         (e) => {
           if (n !== seq.current) return;
@@ -148,12 +200,34 @@ export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string)
     attempt(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
+  // a new page (or unit): its last answer at once if there is one, refreshed behind it; else what was on screen
+  // stays a moment (most answers land within it) before the skeleton - no blink between pages
   useEffect(() => {
-    setState({ loading: true });
-    reload();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // (the first run: the request the first render started, its answer shown already)
+    if (started.current) {
+      const first = started.current;
+      started.current = undefined;
+      reload(first);
+      return () => {
+        seq.current++;
+      };
+    }
+    takeHit();
+    const first = load();
+    const h = takeHit();
+    if (h) setState({ data: h.v as T, loading: true });
+    else {
+      setState((s) => ({ data: s.data, loading: true }));
+      timer = setTimeout(() => setState((s) => (s.loading ? { loading: true } : s)), 250);
+    }
+    first.catch(() => {});
+    reload(first);
     return () => {
+      clearTimeout(timer);
       seq.current++;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
   // a save recompiles several units at once: one reload per burst of events
   useEffect(() => {
@@ -162,7 +236,7 @@ export function useLive<T>(load: () => Promise<T>, deps: unknown[], id?: string)
       // (the previews planned after start: every unit's preview server is known now)
       if (id && e.id !== id && e.type !== 'previews') return;
       clearTimeout(timer);
-      timer = setTimeout(reload, 400);
+      timer = setTimeout(() => reload(), 400);
     });
     return () => {
       clearTimeout(timer);

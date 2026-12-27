@@ -5,12 +5,13 @@ import { CheckIcon, CopyIcon, LayersIcon, MonitorIcon } from '../shell/icons';
 import { Link, unitPath } from '../shell/router';
 import { previewUrl } from './preview';
 import { Markdown } from './markdown';
+import { DocsStarter } from './docs-starter';
 import { LiveFrame } from './live-frame';
 import { useTheme } from '../shell/theme';
 
 export function OverviewTab({ u }: { u: UnitDetails }) {
   const theme = useTheme();
-  if (u.preview) return <LiveFrame src={previewUrl(u.preview, u.id, 'overview', undefined, theme, u.env)} title={`${u.id} overview`} toolbar={<span className="muted small">Docs</span>} fit />;
+  if (u.preview) return <LiveFrame src={previewUrl(u.preview, u.id, 'overview', undefined, theme, u.env)} title={`${u.id} overview`} toolbar={<span className="muted small">Docs</span>} fit empty={<DocsStarter u={u} />} />;
   if (u.previewsPlanned === false && isJs(u)) return <Planning />;
   return <ReadmeOverview u={u} />;
 }

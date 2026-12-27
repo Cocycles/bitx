@@ -262,6 +262,8 @@ fn start_next_serves_the_workspace_ui_from_the_binary() {
     let page = s.request("GET", "/", "").unwrap_or_default();
     assert!(page.contains("<div id=\"root\">"), "no app page at /:\n{page}\nconsole:\n{}", s.console());
     assert_eq!(s.request("GET", "/u/my-scope/comp1", "").unwrap_or_default(), page, "a client-side route gets the app's page");
+    // (a code file's route too: its dot doesn't make it one of the app's files)
+    assert_eq!(s.request("GET", "/u/my-scope/comp1/code/index.js", "").unwrap_or_default(), page, "a code file's route gets the app's page");
     let js = page.split("src=\"").nth(1).and_then(|r| r.split('"').next()).expect("the page's bundle");
     assert!(js.starts_with("/assets/main-") && js.ends_with(".js"), "bundle {js}");
     assert!(s.request("GET", js, "").unwrap_or_default().len() > 10_000, "the bundle {js} is served");
