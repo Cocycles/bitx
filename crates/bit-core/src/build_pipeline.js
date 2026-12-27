@@ -2482,6 +2482,9 @@ function oneResult(parts, order) {
 }
 
 async function run(job) {
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects and
+  // capsules - before Bit's loader below loads fs-extra)
+  tolerateChownRefusal();
   process.chdir(job.workspaceDir);
   // (test reuse is opt-in: `job.testCache`)
   testCacheOn = !!job.testCache;
@@ -2528,6 +2531,8 @@ async function run(job) {
   } catch {}
   // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
   guardDependenciesCache(bitDir);
+  // (a local Version's missing files: fetched as Bit loads it, not a failed load)
+  fetchMissingSources(bitDir);
   // (old aspect envs' `babelCompiler.createTask()`: they load, and build with their own compiler task)
   shimBabelCreateTask();
   // (why an env didn't load, when one doesn't: said before the pipeline runs - see unloadedEnvs)

@@ -355,6 +355,7 @@ mod upgrade;
 mod use_legacy;
 mod validate_legacy;
 mod version_build;
+mod version_sources;
 mod version_validator;
 mod vitest_tester_failures;
 mod watch_legacy;
