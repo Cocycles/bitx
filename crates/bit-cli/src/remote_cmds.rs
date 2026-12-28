@@ -2733,7 +2733,7 @@ pub fn snap(ids: &[String], message: &str, ignore_issues: Option<&str>, unmodifi
         return Ok(());
     }
     let where_ = r.lane.as_ref().map(|l| format!("lane {l}")).unwrap_or_else(|| "main".into());
-    print_new_versions(&st, &format!("snapped {} component{} on {where_}", r.snapped.len(), if r.snapped.len() == 1 { "" } else { "s" }), &r.snapped, started, |s| {
+    print_new_versions(&st, &format!("snapped {} component{} on {where_}", r.snapped.len(), if r.snapped.len() == 1 { "" } else { "s" }), &r.snapped, started, builds_before_keeping(&local_build), |s| {
         let from = if s.previous.is_empty() { "new" } else { &s.previous[..7.min(s.previous.len())] };
         format!("{} → {}", st.dim(from), &s.hash[..7])
     });
@@ -2762,6 +2762,21 @@ pub(crate) fn split_tasks(list: Option<&str>) -> Vec<String> {
     list.unwrap_or_default().split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
 }
 
+/// Whether a tag's or snap's new versions are built before they're kept (`--build`, or the `force_local_build`
+/// config): a failed build resets them, so they're announced as pending, not done.
+fn builds_before_keeping(opts: &LocalBuild) -> bool {
+    opts.build || (force_local_build() && !opts.skip_build)
+}
+
+/// The mark and note a tag's or snap's summary line takes: done (✓), or pending its build (◇, kept once it passes).
+fn new_versions_mark(st: &Style, pending_build: bool) -> (String, &'static str) {
+    if pending_build {
+        (st.cyan("◇"), " · kept once the build passes")
+    } else {
+        (st.green("✓"), "")
+    }
+}
+
 /// Whether the `force_local_build` config (legacy's CFG_FORCE_LOCAL_BUILD) asks every tag and snap to build locally.
 pub(crate) fn force_local_build() -> bool {
     bit_core::remote::GlobalConfig::load().get("force_local_build").is_some_and(|v| v == "true")
@@ -2775,7 +2790,7 @@ pub(crate) fn force_local_build() -> bool {
 /// ever build them - unless `--skip-build`; their failures are warnings (the version is there, not installable as a
 /// package until built). Returns whether anything was built.
 pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core::snap::Snapped], opts: &LocalBuild, deploy: bit_core::build_pipeline::Deploy) -> Result<bool> {
-    let explicit = opts.build || (force_local_build() && !opts.skip_build);
+    let explicit = builds_before_keeping(opts);
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped
         .iter()
@@ -2967,7 +2982,7 @@ fn print_build_task(st: &Style, t: &bit_core::local_build::TaskRun, loose: bool,
 
 /// The result of a snap or tag: the components changed in full (up to a dozen), the dependents
 /// snapped along with them as a count per scope - `bitx log` / `bitx export --dry-run` list them all.
-fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, change: impl Fn(&bit_core::snap::Snapped) -> String) {
+fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, pending_build: bool, change: impl Fn(&bit_core::snap::Snapped) -> String) {
     // dependents snapped along change no files (a component whose only change is config shows with them)
     let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0 || s.removed);
     let mut counts = vec![format!("{} changed", direct.len())];
@@ -2975,7 +2990,8 @@ fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snappe
         counts.push(format!("{} dependent{}", auto.len(), if auto.len() == 1 { "" } else { "s" }));
     }
     counts.push(crate::progress_view::duration(started.elapsed()));
-    println!(" {} {}  {}", st.green("✓"), st.bold(title), st.dim(&counts.join(" · ")));
+    let (mark, note) = new_versions_mark(st, pending_build);
+    println!(" {mark} {}  {}{}", st.bold(title), st.dim(&counts.join(" · ")), st.dim(note));
     const SHOWN: usize = 12;
     for s in direct.iter().take(SHOWN) {
         println!("   {} {}  {}{}", st.cyan("◆"), s.id, change(s), if s.removed { st.dim(" (deleted)") } else { String::new() });
@@ -3103,7 +3119,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         println!("   {}", st.dim(bit_core::cmds!("{BIT} tag --persist tags them · {BIT} reset --soft drops them")));
         return Ok(());
     }
-    println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    let (mark, note) = new_versions_mark(&st, builds_before_keeping(&local_build));
+    println!(" {mark} {}  {}{}", st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())), st.dim(note));
     if !released.is_empty() {
         let list: Vec<String> = released.iter().take(3).map(|i| i.to_string()).collect();
         let more = if released.len() > 3 { format!(" +{} more", released.len() - 3) } else { String::new() };
@@ -3173,7 +3190,9 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         }
     }
     // first tags with no release to compare the API with: bumped as a patch, which may be too little
-    let unjudged: Vec<&(String, String, Option<String>)> = no_release.iter().filter(|(id, _, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto)).collect();
+    // (not one tagged at the version given with its id - `tag acme.envs/python@1.0.0`: nothing was bumped)
+    let pinned = |id: &str| ids.iter().any(|i| i.rsplit_once('@').is_some_and(|(n, v)| !n.is_empty() && bit_core::semver::Semver::parse(v).is_some() && (n == id || id.ends_with(&format!("/{n}")))));
+    let unjudged: Vec<&(String, String, Option<String>)> = no_release.iter().filter(|(id, _, _)| !api_bump.release_given && !pinned(id) && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto)).collect();
     if !unjudged.is_empty() {
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v, why)| format!("{id} ({v}{})", why.as_deref().map(|w| format!(": comparing with its release failed - {w}")).unwrap_or_default())).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };

@@ -34,6 +34,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
   same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
   fails it under `breaking`.
+- `export` of components on a core env checks that the very env version they record is on its scope (through
+  any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
+  of a version recorded with a newer core env than the bitx running it says so, and so does `status` (a warning:
+  built with this bitx's own env until bitx is upgraded). An env version deleted on its scope doesn't count.
 
 ### Changed
 
@@ -189,6 +193,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the bit.lock line (`910 versions resolved from the registry`). Before, "new from the registry" sat next to the
   download counts and was added to them by readers, "from the cache" meant the package store, and packages downloaded
   while planning (to read their manifests) were counted as from the store.
+- `status` shows a Maven module that takes its parent's version (or a crate taking its workspace's) at the version
+  it was tagged at, not the parent's: a tag can't write that version into the module's own manifest.
+- `tag <id>@<version>` no longer warns "first tag, no release to compare the API with - bumped as a patch": the
+  version was given, so nothing was bumped.
+- `tag --build` and `snap --build` show their new versions as pending ("kept once the build passes") rather than done,
+  since a failed build resets them.
 
 ## [0.1.0-beta.6] - 2026-12-27
 

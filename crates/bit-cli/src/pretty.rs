@@ -637,6 +637,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
     match t {
         "MissingPackagesDependenciesOnFs" => "missing packages",
         "MissingManuallyConfiguredPackages" => "configured packages not installed",
+        "NewerCoreEnv" => "recorded with a newer env than this bitx's (upgrade bitx)",
         "RelativeComponentsAuthored" => "relative import into",
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
