@@ -125,6 +125,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact --repo` reports only the type errors the change introduces. A consumer's error that the old version gives
   too is no longer a "breaks": at the same place, with the same code and message elsewhere in the file, or in the
   same statement under another code (TypeScript names one failure TS2322, TS2375 or TS2719 by how it elaborates).
+- An `import "` in JSX text (a docs page showing `bit import "<V k="id" />"`) isn't read as an import. Before, what
+  followed it was taken for a package's name, and `bitx install` failed with "couldn't resolve … invalid uri character".
 
 ## [0.1.0-beta.6] - 2026-12-27
 
