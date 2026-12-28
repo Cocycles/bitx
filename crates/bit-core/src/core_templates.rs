@@ -118,7 +118,7 @@ fn python_files(root: &Path, name: &str, n: &Names) -> Vec<(String, String)> {
             format!("\"\"\"{pkg}: a FastAPI service.\"\"\"\n\nfrom {module}.app import app\n\n__all__ = [\"app\"]\n"),
             vec![
                 (format!("src/{module}/app.py"), "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/health\")\ndef health() -> dict[str, str]:\n    return {\"status\": \"ok\"}\n".to_string()),
-                (format!("src/{module}/main.py"), format!("import uvicorn\n\n\ndef run() -> None:\n    uvicorn.run(\"{module}.app:app\", host=\"0.0.0.0\", port=8000)\n\n\nif __name__ == \"__main__\":\n    run()\n")),
+                (format!("src/{module}/main.py"), format!("import os\n\nimport uvicorn\n\n\ndef run() -> None:\n    uvicorn.run(\"{module}.app:app\", host=\"0.0.0.0\", port=int(os.environ.get(\"PORT\", \"8000\")))\n\n\nif __name__ == \"__main__\":\n    run()\n")),
             ],
             format!("from fastapi.testclient import TestClient\n\nfrom {module}.app import app\n\n\ndef test_health() -> None:\n    response = TestClient(app).get(\"/health\")\n    assert response.status_code == 200\n    assert response.json() == {{\"status\": \"ok\"}}\n"),
         ),

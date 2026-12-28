@@ -10,12 +10,15 @@ const BIT_CMD = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
 
 async function main() {
   const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
+  // (a sandbox running as root that may not chown: Bit's object writes keep working)
+  tolerateChownRefusal();
   process.chdir(wsRoot);
   // Bit loads an env from node_modules/.bit_roots/<env>@<version>/node_modules/<package> (legacy install's
   // per-env roots). bitx installs each env version once, in node_modules/.pnpm: those paths resolve there.
   redirectEnvRoots(path.join(wsRoot, 'node_modules'));
   redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
   guardDependenciesCache(bitDir);
+  fetchMissingSources(bitDir);
   shimBabelCreateTask();
   skipCompileCascade(bitDir);
   skipStoreInPollingWatch();
@@ -252,8 +255,8 @@ for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) 
 main().catch((err) => {
   const first = String((err && err.message) || err).split('\n')[0];
   logLine(`run: failed: ${first}`);
-  // a request failing on the network's proxy: what to set, not Bit's stack (in bitx.log)
-  const hint = networkHint(err, BIT_CMD);
+  // a request failing on the network's proxy, or refused by bit.cloud: what to do, not Bit's stack (in bitx.log)
+  const hint = networkHint(err, BIT_CMD) || authHint(err, BIT_CMD);
   if (hint) {
     logLine(`run: ${(err && err.stack) || err}`);
     process.stderr.write(`${BIT_CMD} run failed: ${first}\n  hint: ${hint}\n`);

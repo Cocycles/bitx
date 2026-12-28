@@ -107,3 +107,35 @@ fn an_env_s_own_tester_s_failed_test_is_named_at_its_line() {
     let md = std::fs::read_to_string(&summary).unwrap();
     assert!(md.contains("❌ failed: 1 failed test") && md.contains("`comp1/comp1.spec.js:3` Test failed · adds two"), "{md}");
 }
+
+/// An env's own tester whose Tests don't serialize (a circular value): its legacy report (`test --json`, the results a
+/// sign records) can't be written, which never fails a passing run.
+const CIRCULAR_ENV: &str = r#"class CircularTester {
+  async test(context) {
+    const components = context.patterns.toArray().map(([component, entry]) => {
+      const results = { testFiles: entry.paths.map((p) => ({ file: p.relative, pass: 1, failed: 0, pending: 0, tests: [{ ancestor: [], name: 'passes', status: 'passed', duration: 1 }] })) };
+      results.self = results;
+      return { componentId: component.id, results };
+    });
+    return { components };
+  }
+}
+class CircularEnv {
+  constructor() { this.name = 'circular-env'; }
+  tester() {
+    return () => new CircularTester();
+  }
+}
+module.exports.default = new CircularEnv();
+"#;
+
+#[test]
+fn an_env_s_own_tester_s_unserializable_results_dont_fail_the_run() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let h = workspace();
+    h.write("framework-env/framework-env.bit-env.js", CIRCULAR_ENV);
+    let r = h.run("test --json");
+    assert!(r.ok, "{}", r.out);
+}

@@ -3,6 +3,7 @@
 //! CI's e2e build. Tests are named `<area>::<case>`; scripts/e2e.sh still runs and times one area at a time.
 
 mod common;
+mod core_env_flow;
 mod harmony_helpers;
 mod lane_support;
 #[path = "common/ci_sync.rs"]
@@ -138,6 +139,7 @@ mod impact_inferred;
 mod impact_precision;
 mod impact_repo;
 mod impact_repo_accuracy;
+mod impact_repo_subpaths;
 mod impact_repo_typescript;
 mod import_all_legacy;
 mod import_harmony_legacy;
@@ -148,6 +150,7 @@ mod import_package_json_legacy;
 mod import_resolves_missing_deps_from_model_legacy;
 mod imported_component_deps_legacy;
 mod init_agents_legacy;
+mod init_gitignore;
 mod init_harmony_legacy;
 mod init_legacy;
 mod install_and_compile_legacy;
@@ -163,6 +166,7 @@ mod install_graph_integrity;
 mod install_graph_only_links;
 mod install_head_refresh;
 mod install_idempotent;
+mod install_lane_snap_workspace_aspect;
 mod install_legacy;
 mod install_missing_dependencies_legacy;
 mod install_npm_config;
@@ -338,6 +342,7 @@ mod tag_harmony_legacy;
 mod tag_legacy;
 mod tag_manifest;
 mod tag_more;
+mod templates_cache;
 mod test_harmony_legacy;
 mod track_directories_legacy;
 mod tsconfig_env_mismatch_legacy;
@@ -354,6 +359,7 @@ mod upgrade;
 mod use_legacy;
 mod validate_legacy;
 mod version_build;
+mod version_sources;
 mod version_validator;
 mod vitest_tester_failures;
 mod watch_legacy;

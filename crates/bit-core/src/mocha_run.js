@@ -101,7 +101,13 @@ async function main() {
       process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
     }
   }
-  if (process.env.BITX_TEST_LEGACY_JSON) require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components: legacy }));
+  if (process.env.BITX_TEST_LEGACY_JSON) {
+    try {
+      require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components: legacy }));
+    } catch (e) {
+      process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
+    }
+  }
   process.exit(failed ? 1 : 0);
 }
 

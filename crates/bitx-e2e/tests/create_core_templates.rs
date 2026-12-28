@@ -144,3 +144,44 @@ fn the_app_templates_run_with_bitx_run() {
         assert!(out.contains("Hello, world!"), "bitx run {app}:\n{out}");
     }
 }
+
+/// The apps a manifest workspace made, exported and imported into a fresh bitmap workspace that takes no Python or Java
+/// yet: they land where they were (`my-scope/<name>`), the workspace takes their languages, the Java modules get the
+/// parent pom they inherit from, the crate's Cargo.toml stays as recorded (not modified) - and each runs there.
+#[test]
+fn imported_apps_land_where_they_were_and_run() {
+    let h = Helper::with_remote("my-scope");
+    git(&h, &["init", "-q"]);
+    h.remove(".bitmap");
+    let mut apps = Vec::new();
+    if has("cargo") {
+        h.bit("create rust-app ledger-cli");
+        apps.push("ledger-cli");
+    }
+    if has("mvn") && has("java") {
+        h.bit("create java-app pricing-cli");
+        apps.push("pricing-cli");
+    }
+    if has("python3") {
+        h.bit("create python-app shop-cli");
+        apps.push("shop-cli");
+    }
+    h.bit("tag --skip-build -m first");
+    let r = h.run_with("export", &[("BITX_EXPORT_BITX_ENVS", "1")]);
+    assert!(r.ok, "{}", r.out);
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let ids: Vec<String> = apps.iter().map(|a| format!("my-scope/{a}")).collect();
+    let out = b.bit(&format!("import {} -x", ids.join(" ")));
+    if apps.contains(&"pricing-cli") {
+        assert!(out.contains("the workspace takes Java components now") && b.read("pom.xml").contains("<module>my-scope/pricing-cli</module>"), "{out}");
+    }
+    if apps.contains(&"shop-cli") {
+        assert!(out.contains("the workspace takes Python components now"), "{out}");
+    }
+    let status = b.bit("status");
+    assert!(!status.contains("modified") && !status.contains('●'), "nothing imported reads modified:\n{status}");
+    for app in &apps {
+        let out = b.bit(&format!("run {app}"));
+        assert!(out.contains("Hello, world!"), "bitx run {app} in the importing workspace:\n{out}");
+    }
+}

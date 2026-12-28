@@ -40,6 +40,7 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     if ws.is_manifest_mode() && !agents.requested {
         agents.only_asked = true;
     }
+    agents.manifest_mode |= ws.is_manifest_mode();
     let st = Style::detect();
     println!(" {} {} {}", st.green("✓"), st.bold("initialized a bit workspace"), st.dim(&ws.root.display().to_string()));
     match scope_from {
@@ -821,7 +822,17 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
     let started = Instant::now();
     let r = bit_core::ws_config::write(&ws, &opts)?;
     let rel = |p: &PathBuf| p.strip_prefix(&ws.root).unwrap_or(p).to_string_lossy().to_string();
+    // the files it generated in .gitignore's bitx block, each at its exact path (never one git tracks), and those it
+    // cleaned out of it
+    let gitignore = if opts.dry_run {
+        Ok(bit_core::agents::GitignoreChange::default())
+    } else {
+        let add = bit_core::agents::gitignore_patterns_for(&ws.root, &r.files);
+        let remove = bit_core::agents::gitignore_patterns_for(&ws.root, &r.cleaned);
+        bit_core::agents::update_managed_gitignore(&ws.root, &add, &remove)
+    };
     if json_out {
+        let gi = gitignore.as_ref().ok();
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({
             "writers": r.writers.iter().map(|(w, a, b)| serde_json::json!({ "id": w, "realConfigFiles": a, "extendingConfigFiles": b })).collect::<Vec<_>>(),
             "changed": r.changed.iter().map(rel).collect::<Vec<_>>(),
@@ -830,6 +841,7 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
             "cleaned": r.cleaned.iter().map(rel).collect::<Vec<_>>(),
             "envsFailed": r.envs_failed.iter().map(|(e, w)| serde_json::json!({ "env": e, "reason": w })).collect::<Vec<_>>(),
             "dryRun": opts.dry_run,
+            "gitignore": { "added": gi.map(|c| c.added.clone()), "removed": gi.map(|c| c.removed.clone()), "tracked": gi.map(|c| c.tracked.clone()) },
         }))?);
         return Ok(());
     }
@@ -866,6 +878,10 @@ pub fn ws_config_write(opts: bit_core::ws_config::WsConfigOptions, verbose: bool
     }
     for (env, why) in &r.envs_failed {
         println!("   {} {env}  {}", st.yellow("·"), st.dim(why));
+    }
+    match gitignore {
+        Ok(c) => crate::agents_view::print_gitignore_change(&c, &st),
+        Err(e) => eprintln!("{}", st.yellow(&format!("Warning: .gitignore not updated: {e:#}"))),
     }
     Ok(())
 }
@@ -912,6 +928,8 @@ pub fn ws_config_clean(writers: Option<Vec<String>>, dry_run: bool, silent: bool
         }
     }
     let (removed, _) = bit_core::ws_config::clean(&ws, &bit_core::ws_config::CleanOptions { writers, dry_run: false })?;
+    // (their lines in .gitignore's bitx block go with them)
+    let gitignore = bit_core::agents::update_managed_gitignore(&ws.root, &[], &bit_core::agents::gitignore_patterns_for(&ws.root, &removed));
     if json_out {
         println!("{}", serde_json::to_string_pretty(&removed.iter().map(rel).collect::<Vec<_>>())?);
         return Ok(());
@@ -919,6 +937,10 @@ pub fn ws_config_clean(writers: Option<Vec<String>>, dry_run: bool, silent: bool
     println!(" {} {}", st.green("✓"), st.bold(&format!("removed {} bit-generated config files", removed.len())));
     for (env, why) in &failed {
         println!("   {} {env}  {}", st.yellow("·"), st.dim(why));
+    }
+    match gitignore {
+        Ok(c) => crate::agents_view::print_gitignore_change(&c, &st),
+        Err(e) => eprintln!("{}", st.yellow(&format!("Warning: .gitignore not updated: {e:#}"))),
     }
     Ok(())
 }
@@ -1371,6 +1393,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             for f in r.failures.iter().take(shown) {
                 // (the URLs and digests behind a failure: --verbose)
                 println!("   {}", st.red(if verbose || tool { f } else { bit_core::install::registry::failure_brief(f) }));
+                // (who asks for it: every requester with --verbose, the first few otherwise; not in Bit's runtime's
+                // install, whose output is parsed for a summary)
+                if let Some(by) = r.requested_by.get(f.split(": ").next().unwrap_or(f)).filter(|_| !tool) {
+                    let max = if verbose { usize::MAX } else { 3 };
+                    let more = if by.len() > max { format!(" (+{} more, --verbose)", by.len() - max) } else { String::new() };
+                    println!("     {}", st.dim(&format!("requested by {}{more}", by.iter().take(max).cloned().collect::<Vec<_>>().join(", "))));
+                }
             }
             if n > shown {
                 println!("   {}", st.dim(&format!("+ {} more", n - shown)));
@@ -1964,7 +1993,7 @@ fn integrity_replaced_line(specs: &[String]) -> (String, String) {
 }
 
 /// The install summary's line for packages whose install scripts weren't allowed to run (head, tail): their names,
-/// each once (the versions: --verbose).
+/// each once and all of them, so each can be allowed (the versions: --verbose).
 fn scripts_ignored_line(specs: &[String]) -> (String, String) {
     let mut names: Vec<String> = Vec::new();
     for spec in specs {
@@ -1973,7 +2002,7 @@ fn scripts_ignored_line(specs: &[String]) -> (String, String) {
             names.push(name);
         }
     }
-    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
+    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), names.join(", ")), format!("{BIT} install --allow-scripts=<pkg>"))
 }
 
 /// What to change for a runtime peer conflict: workspace.jsonc's policy line (changed to, or pinned at, what the envs
@@ -3806,7 +3835,7 @@ fn print_watch_event(st: &Style, e: bit_core::watch::Event) {
                 }
             }
         }
-        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) => {}
+        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) | bit_core::watch::Event::Bitmap => {}
         bit_core::watch::Event::Ipc { name, compiled } => {
             let what = if compiled > 0 { format!("{compiled} component{} recompiled", if compiled == 1 { "" } else { "s" }) } else { "event from another process".into() };
             eprintln!(" {} {name} {}", st.magenta("⇣"), st.dim(&what));
@@ -4555,7 +4584,8 @@ mod install_summary_tests {
         assert!(rows.is_empty());
     }
 
-    /// Accepted integrity and install scripts not run: one line each, naming up to 3.
+    /// Accepted integrity and install scripts not run: one line each. Integrity names up to 3, scripts name every
+    /// package.
     #[test]
     fn integrity_and_scripts_are_one_line() {
         assert_eq!(
@@ -4564,6 +4594,6 @@ mod install_summary_tests {
         );
         assert_eq!(integrity_replaced_line(&specs(&["x@1.0.0"])).0, "1 package's locked integrity replaced by the registry's (x@1.0.0)");
         let ignored = specs(&["@parcel/watcher@2.6.0", "core-js-pure@3.49.0", "core-js-pure@3.51.0", "core-js@2.6.12", "core-js@3.51.0", "es5-ext@0.10.64", "esbuild@0.14.29"]);
-        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, +2)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
+        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, es5-ext, esbuild)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
     }
 }

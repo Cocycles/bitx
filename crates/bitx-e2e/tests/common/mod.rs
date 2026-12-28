@@ -354,8 +354,15 @@ impl Helper {
     /// A fresh case with an initialized workspace whose default scope is `scope`.
     pub fn new_with_scope(scope: &str) -> Self {
         lazy_runtime_by_default();
-        let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&root);
+        // a directory no case uses: Windows reuses process ids, and an earlier test binary's case under this one's id
+        // can outlive its removal (a file still open in it) - the next name, rather than a case on top of its files
+        let root = loop {
+            let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let _ = fs::remove_dir_all(&root);
+            if !root.exists() {
+                break root;
+            }
+        };
         let home = root.join("home");
         fs::create_dir_all(home.join(".bitx")).unwrap();
         let real = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).expect("HOME")).join(".bitx");
@@ -495,7 +502,7 @@ impl Helper {
             // run as bitx (`bin()`), whatever name a shim passed down to the suite
             .env_remove("BITX_INVOKED_AS");
         // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
-        for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+        for k in ["BIT_CLOUD_TOKEN", "BIT_CONFIG_USER_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
             c.env_remove(k);
         }
         // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
