@@ -2683,6 +2683,10 @@ fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRu
                 Artifact { object: Value::Object(object), root: PathBuf::from(a["rootDir"].as_str().unwrap_or_default()), files: a["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() }
             })
             .collect();
+        let mut artifacts: Vec<Artifact> = artifacts;
+        if let Some(junit) = capsules.iter().find(|x| x.id == id).and_then(|cap| written_junit(c, &artifacts, &cap.dir)) {
+            artifacts.push(junit);
+        }
         components.insert(
             id,
             ComponentBuild {
@@ -2696,8 +2700,40 @@ fn read_result(msg: &Value, capsules: &[Capsule], all: &[Capsule]) -> PipelineRu
     PipelineRun { tasks, components, deployed: msg["deployed"] == true }
 }
 
+/// legacy's getJUnitArtifactPath: `<CAPSULE_ARTIFACTS_DIR>/__bit_junit.xml`
+const JUNIT_ARTIFACT: &str = "artifacts/__bit_junit.xml";
+
+/// The junit report the tester task wrote into the component's capsule (`dir`), as its `junit` artifact, when the
+/// tester recorded its tests and the build has no junit artifact: the env's tester task (`defender.tester-task`)
+/// declares the artifact with a `rootDir` that doubles the path, so the builder never finds the file it wrote.
+fn written_junit(c: &Value, artifacts: &[Artifact], dir: &std::path::Path) -> Option<Artifact> {
+    let tested = c["aspectsData"].as_array().into_iter().flatten().any(|d| d["aspectId"] == "teambit.defender/tester" && d["data"]["tests"].is_object());
+    if !tested || artifacts.iter().any(|a| a.object["name"] == "junit") || !dir.join(JUNIT_ARTIFACT).is_file() {
+        return None;
+    }
+    let task = c["pipeline"].as_array().into_iter().flatten().find(|t| t["taskId"] == "teambit.defender/tester").and_then(|t| t["taskName"].as_str()).unwrap_or("TestComponents");
+    let object = serde_json::json!({ "name": "junit", "generatedBy": "teambit.defender/tester", "storage": "default", "task": { "id": "teambit.defender/tester", "name": task } });
+    Some(Artifact { object, root: dir.to_path_buf(), files: vec![JUNIT_ARTIFACT.to_string()] })
+}
+
 #[cfg(test)]
 mod tests {
+    /// A tester that recorded its tests and wrote its junit report into the capsule, without the artifact (the env's
+    /// tester task declares it under a doubled path): the report is the component's junit artifact; with one already,
+    /// or no tests recorded, nothing is added.
+    #[test]
+    fn a_junit_report_the_tester_wrote_is_the_junit_artifact() {
+        let dir = std::env::temp_dir().join(format!("bitx-junit-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("artifacts")).unwrap();
+        std::fs::write(dir.join(super::JUNIT_ARTIFACT), "<testsuites/>").unwrap();
+        let c = serde_json::json!({ "aspectsData": [{ "aspectId": "teambit.defender/tester", "data": { "tests": { "testFiles": [] } } }], "pipeline": [{ "taskId": "teambit.defender/tester", "taskName": "JestTest" }] });
+        let a = super::written_junit(&c, &[], &dir).expect("the junit artifact");
+        assert_eq!((a.object["name"].clone(), a.object["task"]["name"].clone(), a.files.clone()), (serde_json::json!("junit"), serde_json::json!("JestTest"), vec![super::JUNIT_ARTIFACT.to_string()]));
+        assert!(super::written_junit(&c, &[a], &dir).is_none());
+        assert!(super::written_junit(&serde_json::json!({ "aspectsData": [] }), &[], &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A root `@types` package bound to the workspace's copy of another keeps that one from being swapped.
     #[cfg(unix)]
     #[test]
