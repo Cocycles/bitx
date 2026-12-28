@@ -488,7 +488,7 @@ impl Obj for Wrapper {
 
 /// A component's history from `start` (a version or hash) through its parents: Bit's `logs` - oldest first by
 /// date, filtered to tags or snaps, newest first unless `sort: "asc"`, then paged
-fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
+pub(crate) fn logs(ui: &Ui, c: &Comp, start: Option<String>, args: &Args) -> Vec<Value> {
     let (Some(m), Some(start)) = (c.model.as_ref(), start) else { return vec![] };
     let Ok(repo) = crate::repo::Repository::open(&ui.model.ws.scope_path) else { return vec![] };
     let Some(head) = m.resolve(&start).or(Some(start)) else { return vec![] };
