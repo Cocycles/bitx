@@ -1964,7 +1964,7 @@ fn integrity_replaced_line(specs: &[String]) -> (String, String) {
 }
 
 /// The install summary's line for packages whose install scripts weren't allowed to run (head, tail): their names,
-/// each once (the versions: --verbose).
+/// each once and all of them, so each can be allowed (the versions: --verbose).
 fn scripts_ignored_line(specs: &[String]) -> (String, String) {
     let mut names: Vec<String> = Vec::new();
     for spec in specs {
@@ -1973,7 +1973,7 @@ fn scripts_ignored_line(specs: &[String]) -> (String, String) {
             names.push(name);
         }
     }
-    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), first_three(&names)), format!("{BIT} install --allow-scripts=<pkg>"))
+    (format!("{} install script{} not run ({})", specs.len(), plural_s(specs.len()), names.join(", ")), format!("{BIT} install --allow-scripts=<pkg>"))
 }
 
 /// What to change for a runtime peer conflict: workspace.jsonc's policy line (changed to, or pinned at, what the envs
@@ -3118,7 +3118,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     // components whose API was read only in part
     for (id, why) in types.iter().chain(dependents_pass.iter()).flat_map(|t| t.partial.iter()) {
         if r.snapped.iter().any(|s| s.id.to_string() == *id) {
-            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::NOT_FULLY_ANALYSED);
+            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::partial_label(why));
         }
     }
     // the dependents whose API changed through their dependencies, and why: said once, with what it did to them
@@ -3811,7 +3811,7 @@ fn print_watch_event(st: &Style, e: bit_core::watch::Event) {
                 }
             }
         }
-        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) => {}
+        bit_core::watch::Event::Ready(_) | bit_core::watch::Event::Ignored(_) | bit_core::watch::Event::Touched(_) | bit_core::watch::Event::Bitmap => {}
         bit_core::watch::Event::Ipc { name, compiled } => {
             let what = if compiled > 0 { format!("{compiled} component{} recompiled", if compiled == 1 { "" } else { "s" }) } else { "event from another process".into() };
             eprintln!(" {} {name} {}", st.magenta("⇣"), st.dim(&what));
@@ -4560,7 +4560,8 @@ mod install_summary_tests {
         assert!(rows.is_empty());
     }
 
-    /// Accepted integrity and install scripts not run: one line each, naming up to 3.
+    /// Accepted integrity and install scripts not run: one line each. Integrity names up to 3, scripts name every
+    /// package.
     #[test]
     fn integrity_and_scripts_are_one_line() {
         assert_eq!(
@@ -4569,6 +4570,6 @@ mod install_summary_tests {
         );
         assert_eq!(integrity_replaced_line(&specs(&["x@1.0.0"])).0, "1 package's locked integrity replaced by the registry's (x@1.0.0)");
         let ignored = specs(&["@parcel/watcher@2.6.0", "core-js-pure@3.49.0", "core-js-pure@3.51.0", "core-js@2.6.12", "core-js@3.51.0", "es5-ext@0.10.64", "esbuild@0.14.29"]);
-        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, +2)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
+        assert_eq!(scripts_ignored_line(&ignored), ("7 install scripts not run (@parcel/watcher, core-js-pure, core-js, es5-ext, esbuild)".into(), format!("{BIT} install --allow-scripts=<pkg>")));
     }
 }

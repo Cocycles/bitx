@@ -431,4 +431,90 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "found its dependency", "{}", String::from_utf8_lossy(&out.stderr));
     }
+
+    /// A root process that may not chown (every chown refused with EPERM): write-file-atomic writing over an existing
+    /// file - as Bit writes an object - fails without tolerateChownRefusal and succeeds with it, as do fs's Sync and
+    /// promises chown and a graceful-fs copy loaded before it. Any other error is kept. With the write-file-atomic of
+    /// an installed Bit runtime when there is one, else a stand-in doing what it does (keep the existing file's owner,
+    /// ignore a refusal only when not root).
+    #[test]
+    fn a_root_process_that_may_not_chown_still_writes_over_a_file() {
+        let Some(node) = crate::env_host::node_binary() else { return };
+        let root = std::env::temp_dir().join(format!("bitx-run-chown-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let real = fs::read_dir(crate::platform::bitx_dir().join("runtime")).into_iter().flatten().flatten().find_map(|bit| {
+            fs::read_dir(bit.path().join("node_modules/.pnpm")).ok()?.flatten().find_map(|e| {
+                let p = e.path().join("node_modules/write-file-atomic");
+                (e.file_name().to_string_lossy().starts_with("write-file-atomic@") && p.join("package.json").is_file()).then_some(p)
+            })
+        });
+        // (graceful-fs copies fs's methods when it loads)
+        write(&root.join("node_modules/graceful-fs/graceful-fs.js"), "const fs = require('fs');\nmodule.exports = { chown: fs.chown, chownSync: fs.chownSync };\n");
+        let script = root.join("check.cjs");
+        let body = r#"
+const fs = require('fs');
+const path = require('path');
+const util = require('util');
+const [mode, dir, wfaPath] = process.argv.slice(2);
+process.getuid = () => 0;
+const fail = (code, p) => Object.assign(new Error(`${code}: chown '${p}'`), { code });
+const codeFor = (p) => (String(p).endsWith('missing') ? 'ENOENT' : 'EPERM');
+fs.chown = (p, uid, gid, cb) => process.nextTick(cb, fail(codeFor(p), p));
+fs.chownSync = (p) => { throw fail(codeFor(p), p); };
+fs.promises.chown = async (p) => { throw fail(codeFor(p), p); };
+const copy = require(path.join(dir, 'node_modules', 'graceful-fs', 'graceful-fs.js'));
+const standIn = async (file, data) => {
+  const st = fs.statSync(file);
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, data);
+  try {
+    await util.promisify(fs.chown)(tmp, st.uid, st.gid);
+  } catch (err) {
+    const nonroot = process.getuid() !== 0;
+    if (!(err.code === 'ENOSYS' || (nonroot && (err.code === 'EPERM' || err.code === 'EINVAL')))) {
+      fs.unlinkSync(tmp);
+      throw err;
+    }
+  }
+  fs.renameSync(tmp, file);
+};
+const writeAtomic = wfaPath ? require(wfaPath) : standIn;
+if (mode === 'shim') tolerateChownRefusal();
+const target = path.join(dir, 'object');
+fs.writeFileSync(target, 'old');
+const out = {};
+const attempt = async (key, f) => { try { await f(); out[key] = 'ok'; } catch (e) { out[key] = e.code || String(e); } };
+(async () => {
+  await attempt('write', () => writeAtomic(target, 'new'));
+  out.content = fs.readFileSync(target, 'utf8');
+  await attempt('sync', () => fs.chownSync(target, 0, 0));
+  await attempt('promises', () => fs.promises.chown(target, 0, 0));
+  await attempt('copy', () => copy.chownSync(target, 0, 0));
+  await attempt('other', () => util.promisify(fs.chown)(path.join(dir, 'missing'), 0, 0));
+  console.log(JSON.stringify(out));
+})();
+"#;
+        write(&script, &format!("{}\n{body}", include_str!("deps_cache_guard.js")));
+        let run = |mode: &str| {
+            let mut cmd = std::process::Command::new(&node);
+            cmd.arg(&script).arg(mode).arg(&root);
+            if let Some(real) = &real {
+                cmd.arg(real);
+            }
+            let out = cmd.output().unwrap();
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+        };
+        let without = run("none");
+        let with = run("shim");
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(without["write"], "EPERM", "{without}");
+        assert_eq!(without["content"], "old", "{without}");
+        assert_eq!(without["copy"], "EPERM", "{without}");
+        assert_eq!(with["write"], "ok", "{with}");
+        assert_eq!(with["content"], "new", "{with}");
+        assert_eq!(with["sync"], "ok", "{with}");
+        assert_eq!(with["promises"], "ok", "{with}");
+        assert_eq!(with["copy"], "ok", "{with}");
+        assert_eq!(with["other"], "ENOENT", "{with}");
+    }
 }

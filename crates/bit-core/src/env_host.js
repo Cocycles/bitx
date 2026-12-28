@@ -10,6 +10,10 @@ const path = require('path');
 const fs = require('fs');
 const readline = require('readline');
 
+// (deps_cache_guard.js is appended: an env's compiler or linter writing over a file in a sandbox that runs as root but
+// may not chown)
+tolerateChownRefusal();
+
 // Every compiler package (`@teambit/compilation.babel-compiler`, `@teambit/mdx.compilers.mdx-compiler`,
 // `@teambit/typescript.typescript-compiler`) exports its build task from its index, and the task's base
 // (`@teambit/compilation.compiler-task`) requires Bit's core `@teambit/compiler` when it loads - only for the aspect id

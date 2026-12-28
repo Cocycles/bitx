@@ -294,8 +294,15 @@ impl Helper {
     /// A fresh case with an initialized workspace whose default scope is `scope`.
     pub fn new_with_scope(scope: &str) -> Self {
         lazy_runtime_by_default();
-        let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let _ = fs::remove_dir_all(&root);
+        // a directory no case uses: Windows reuses process ids, and an earlier test binary's case under this one's id
+        // can outlive its removal (a file still open in it) - the next name, rather than a case on top of its files
+        let root = loop {
+            let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let _ = fs::remove_dir_all(&root);
+            if !root.exists() {
+                break root;
+            }
+        };
         let home = root.join("home");
         fs::create_dir_all(home.join(".bitx")).unwrap();
         let real = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).expect("HOME")).join(".bitx");
@@ -425,13 +432,17 @@ impl Helper {
             .env("BITX_DEPS_GRAPH", "1")
             // an install plan that breaks its invariants (a package without a dependency it declares) fails the case
             .env("BITX_STRICT_PLAN", "1")
+            // a Version bit.cloud would refuse to store, about to be written by any command, fails the case (recorded
+            // for `Drop` too: whatever the command was expected to do)
+            .env("BITX_STRICT_VERSIONS", "1")
+            .env("BITX_STRICT_VERSIONS_LOG", self.root.join(INVALID_VERSIONS_LOG))
             // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
             .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")
             // run as bitx (`bin()`), whatever name a shim passed down to the suite
             .env_remove("BITX_INVOKED_AS");
         // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
-        for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+        for k in ["BIT_CLOUD_TOKEN", "BIT_CONFIG_USER_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
             c.env_remove(k);
         }
         // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
@@ -642,11 +653,19 @@ impl Drop for Helper {
         for ws in &mine {
             wait_for_background(ws);
         }
+        // a Version bit.cloud would refuse, written (attempted) by any of the case's commands, fails the case
+        let invalid = self.owned.then(|| fs::read_to_string(self.root.join(INVALID_VERSIONS_LOG)).ok()).flatten();
         if self.owned && std::env::var_os("BITX_E2E_KEEP").is_none() {
             let _ = fs::remove_dir_all(&self.root);
         }
+        if let Some(log) = invalid.filter(|_| !std::thread::panicking()) {
+            panic!("bitx was about to write Versions bit.cloud would refuse to store (BITX_STRICT_VERSIONS):\n{log}");
+        }
     }
 }
+
+/// Where a case's bitx records each Version it refused to write as invalid (`BITX_STRICT_VERSIONS_LOG`)
+const INVALID_VERSIONS_LOG: &str = "invalid-versions.log";
 
 /// Arguments as a shell would split them: whitespace, and double quotes around one argument.
 fn split(line: &str) -> Vec<String> {

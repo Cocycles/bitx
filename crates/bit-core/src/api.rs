@@ -56,6 +56,13 @@ pub struct ApiItem {
     /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
     pub merged_const: Option<Box<ApiItem>>,
+    /// its doc comment's text (`/** … */`, the leading `*`s gone, tags kept): what it's for, for whoever reads the
+    /// API. Never compared - a reworded comment isn't an API change
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// an exported object literal's value at a glance, for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -75,6 +82,11 @@ pub struct ApiMember {
     /// `beta`, `alpha` or `experimental`: its TSDoc release tag
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// its doc comment's text, as an item's (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,    /// an exported object literal's value at a glance (`{ name: 'x', fields: [6] }`), for reading (never compared)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -228,6 +240,22 @@ pub const NOT_FULLY_ANALYSED: &str = "not fully analysed";
 /// Whether a package's API was read only in part (`NOT_FULLY_ANALYSED`), and why.
 pub fn partial_reason(api: &PackageApi) -> Option<String> {
     api.problems.iter().find_map(|(_, p)| p.strip_prefix(NOT_FULLY_ANALYSED).map(|r| r.trim_start_matches(':').trim().to_string()))
+}
+
+/// Why a package's API wasn't read at all (its reader stopped: a Python project's past its time limit), when it
+/// wasn't: nothing read isn't an API with nothing in it - compared, every export would read as removed.
+pub fn unread_reason(api: &PackageApi) -> Option<String> {
+    api.problems.iter().find(|(_, p)| p.starts_with(crate::api_python::NOT_READ)).map(|(_, p)| p.clone())
+}
+
+/// How a component in a pass's `partial` is said: "not compared" when its API wasn't read at all (`unread_reason`),
+/// else `NOT_FULLY_ANALYSED`
+pub fn partial_label(why: &str) -> &'static str {
+    if why.starts_with(crate::api_python::NOT_READ) {
+        "not compared"
+    } else {
+        NOT_FULLY_ANALYSED
+    }
 }
 
 /// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
@@ -811,6 +839,7 @@ impl Extractor {
                         let local = item.name.clone();
                         let mut item = with_overloads(item, overloads, &local);
                         item.release = item.release.or_else(|| tag_at(&tags, e.span.lo));
+                        item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                         push(&mut out, item);
                     }
                 }
@@ -832,12 +861,13 @@ impl Extractor {
                         }
                     };
                     item.release = tag_at(&tags, e.span.lo);
+                    item.doc = item.doc.or_else(|| doc_at(&tags, e.span.lo));
                     push(&mut out, with_overloads(item, &overloads, "default"));
                 }
                 ModuleDecl::ExportDefaultExpr(e) => {
                     let item = match &*e.expr {
                         Expr::Ident(i) => self.binding_item(path, &bindings, &i.sym, "default"),
-                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() }),
+                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), value: value_preview(expr), ..Default::default() }),
                     };
                     if let Some(item) = item {
                         push(&mut out, item);
@@ -1133,7 +1163,7 @@ fn module_members(items: &[ApiItem]) -> Vec<ApiMember> {
         .filter(|i| !i.name.starts_with("* from "))
         .map(|i| {
             let summary = if i.summary.is_empty() { one_line(&i.signature) } else { one_line(&i.summary) };
-            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), ..member(i.name.clone(), &i.kind, summary, false) }
+            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), doc: i.doc.clone(), value: i.value.clone(), ..member(i.name.clone(), &i.kind, summary, false) }
         })
         .collect()
 }
@@ -1239,12 +1269,37 @@ fn is_code(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
 }
 
-/// The TSDoc release tag (`@internal`, `@alpha`, `@beta`, `@experimental`) of each declaration whose doc comment
-/// has one, by where the declaration starts.
-type Tags = HashMap<swc_common::BytePos, &'static str>;
+/// Each declaration's doc comment, by where the declaration starts: its TSDoc release tag (`@internal`, `@alpha`,
+/// `@beta`, `@experimental`) and its text.
+type Tags = HashMap<swc_common::BytePos, DocComment>;
+
+#[derive(Debug, Clone, Default)]
+struct DocComment {
+    release: Option<&'static str>,
+    text: Option<String>,
+}
 
 fn tag_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
-    tags.get(&pos).map(|t| t.to_string())
+    tags.get(&pos).and_then(|d| d.release).map(|t| t.to_string())
+}
+
+fn doc_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
+    tags.get(&pos).and_then(|d| d.text.clone())
+}
+
+/// A `/** … */` comment's text: each line without its leading `*`, the common indentation gone, blank edges trimmed.
+fn doc_text(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.lines().map(|l| l.trim_start()).map(|l| l.strip_prefix('*').unwrap_or(l)).collect();
+    // (counted and cut in characters: a comment's indentation may be a full-width or non-breaking space)
+    let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.chars().take_while(|c| c.is_whitespace()).count()).min().unwrap_or(0);
+    fn dedent(l: &str, indent: usize) -> &str {
+        let cut = l.char_indices().take(indent).take_while(|(_, c)| c.is_whitespace()).last().map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        &l[cut..]
+    }
+    let text: Vec<&str> = lines.iter().map(|l| dedent(l, indent)).map(|l| l.trim_end()).collect();
+    let text = text.join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// A doc comment's release tag: `@internal`, `@alpha`, `@beta` or `@experimental` as a whole word.
@@ -1275,7 +1330,8 @@ fn parse_module(path: &Path) -> Result<(Module, Tags)> {
         .iter()
         .filter_map(|(pos, cs)| {
             let doc = cs.iter().rev().find(|c| c.kind == swc_common::comments::CommentKind::Block && c.text.starts_with('*'))?;
-            release_tag(&doc.text).map(|t| (*pos, t))
+            // (`/**` leaves a leading `*` in the comment's text)
+            Some((*pos, DocComment { release: release_tag(&doc.text), text: doc_text(&doc.text[1..]) }))
         })
         .collect();
     Ok((module, tags))
@@ -1377,6 +1433,7 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                     let local = i.name.clone();
                     let mut i = with_overloads(i, &overloads, &local);
                     i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
+                    i.doc = i.doc.or_else(|| doc_at(tags, e.span.lo));
                     // (an interface and the const of its name: the interface is what a base names)
                     match out.get_mut(&local) {
                         Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
@@ -1430,7 +1487,8 @@ fn code<N: swc_ecma_codegen::Node>(node: &N) -> String {
 fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
     use swc_common::Spanned;
     let release = tag_at(tags, decl.span().lo);
-    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), ..Default::default() };
+    let doc = doc_at(tags, decl.span().lo);
+    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), doc: doc.clone(), ..Default::default() };
     match decl {
         Decl::Fn(f) => {
             let mut f = f.clone();
@@ -1660,6 +1718,24 @@ fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMe
     ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
 }
 
+/// An exported object literal as written (nested objects and arrays included: a schema's fields are what it's
+/// for), capped at [`VALUE_MAX`] characters; None for anything but an object literal. The app shows it on one line,
+/// and whole when opened.
+fn value_preview(e: &Expr) -> Option<String> {
+    let obj = match e {
+        Expr::Object(_) => e,
+        Expr::TsAs(a) => return value_preview(&a.expr),
+        Expr::TsSatisfies(s) => return value_preview(&s.expr),
+        Expr::TsConstAssertion(a) => return value_preview(&a.expr),
+        Expr::Paren(p) => return value_preview(&p.expr),
+        _ => return None,
+    };
+    let text = code(obj);
+    Some(if text.chars().count() > VALUE_MAX { format!("{}\n// … ({} more characters)", text.chars().take(VALUE_MAX).collect::<String>(), text.chars().count() - VALUE_MAX) } else { text })
+}
+
+const VALUE_MAX: usize = 20_000;
+
 /// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
 /// anything else, or an object spreading another (its keys aren't all here).
 fn object_keys(e: &Expr) -> Vec<ApiMember> {
@@ -1761,6 +1837,8 @@ fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
             _ => {}
         }
         mark_release(&mut out[before..], tag_at(tags, m.span().lo));
+        let doc = doc_at(tags, m.span().lo);
+        out[before..].iter_mut().for_each(|x| x.doc = doc.clone());
     }
     out
 }
@@ -1803,6 +1881,7 @@ fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
         .zip(body.iter())
         .map(|(mut m, el)| {
             mark_release(std::slice::from_mut(&mut m), tag_at(tags, el.span().lo));
+            m.doc = doc_at(tags, el.span().lo);
             m
         })
         .collect()
@@ -1968,6 +2047,14 @@ fn strip_class(c: &mut Class) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doc_text_dedents_by_characters() {
+        // a full-width (U+3000) or non-breaking space as indentation: cut by character, never inside one
+        assert_eq!(super::doc_text("*\n * 説明\n *\u{3000}全角\n ").as_deref(), Some("説明\n全角"));
+        assert_eq!(super::doc_text("*\n *\u{a0}\n * text\n ").as_deref(), Some("text"));
+        assert_eq!(super::doc_text("*\n *   a\n *     b\n ").as_deref(), Some("a\n  b"));
+    }
+
 
     #[test]
     fn caught_in_the_wild_rules() {
@@ -7224,6 +7311,10 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
             let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            // a reader stopped: not compared (an error, as an unreadable version is)
+            if let Some(why) = unread_reason(&now).or_else(|| unread_reason(&before)) {
+                return Err(unreadable(why));
+            }
             Ok((id, Some(package_diff(&before, &now))))
         })
         .collect::<Result<Vec<_>>>()?;

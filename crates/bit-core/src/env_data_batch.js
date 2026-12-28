@@ -100,6 +100,8 @@ const since = () => Date.now() - T0;
 
 async function main() {
   const [bitDir, nodeModules, jobsFile, probeDir, scopeObjects, workspaceFile, answersFile] = process.argv.slice(2);
+  // (deps_cache_guard.js is appended: a sandbox running as root that may not chown keeps writing Bit's objects)
+  tolerateChownRefusal();
   // (the probe workspace is the cwd while Bit loads; it's left before the probe is removed - Windows can't remove a
   // process's current directory)
   const startDir = process.cwd();
