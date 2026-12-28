@@ -26,6 +26,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `export` of components on a core env checks that the very env version they record is on its scope (through
   any remote: a local `cocycles.envs` scope works), or goes in the same export, instead of refusing them all. `sign`
   of a version recorded with a newer core env than the bitx running it says so.
+- `bitx impact --fail-on breaking|review|never` exits 1 when the report reaches the level: `breaking` on a breaking
+  API change or a consumer (`--repo`, `--package`) that breaks; `review` also on a change or consumer to review, a
+  consumer TypeScript checked none of (`not-checked`), or one that couldn't be read (`unknown`). An API that couldn't
+  be worked out fails either, as in `bitx ci`. The default is `never`: the exit stays 0 for existing callers. The
+  report is unchanged, with one final line on failure (`failing: 2 breaking (--fail-on breaking)`), on stderr after
+  `--json` or `--markdown` so stdout stays the document. `bitx ci`'s check run reads `--impact-repo` consumers the
+  same way: under `--fail-on review` a not-checked or unknown consumer fails the check, and a consumer that breaks
+  fails it under `breaking`.
 
 ### Changed
 

@@ -42,6 +42,21 @@ pub fn level(r: &Impact) -> Level {
     r.api_changes.values().flatten().map(|c| Level::of(&c.verdict)).max().unwrap_or(Level::None)
 }
 
+/// A consumer's verdict as a level: one that breaks is breaking; one to review, not checked (TypeScript checked none
+/// of it) or unknown (it couldn't be read) is to review - nothing there was shown safe.
+pub fn consumer_level(c: &ConsumerReport) -> Level {
+    match c.verdict() {
+        "breaks" => Level::Breaking,
+        "safe" => Level::None,
+        _ => Level::Review,
+    }
+}
+
+/// The worst of the report's API changes and its consumers' verdicts: what a `--fail-on` policy reads.
+pub fn worst(r: &Impact) -> Level {
+    r.consumers.iter().map(consumer_level).fold(level(r), Level::max)
+}
+
 /// How the report is laid out where it goes.
 pub struct Options<'a> {
     /// a component's Bit Cloud page, when it has one
